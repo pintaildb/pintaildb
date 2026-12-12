@@ -53,6 +53,7 @@ on it, Frames.
 
 ### SQL
 
+- `strftime` takes TIMESTAMPTZ_NS.
 - Syntax errors carry a hint on a second line, found by re-parsing the statement with one token changed: `Did you
   mean "GROUP"?` for a misspelled keyword, `Missing ","` or `Missing ")"`, `Unexpected "WHERE"` for a doubled or
   stray token, or what was expected there (`Expected an expression`). The caret points at the token the hint is
@@ -173,6 +174,16 @@ on it, Frames.
   without one.
 - `PER_THREAD_OUTPUT` writes a file for each thread (it wrote one), and with `USE_TMP_FILE false` the file is
   emptied when the copy starts, so a query that fails leaves no old contents behind.
+- A table function given the same named parameter twice fails with "Duplicate named argument", before it opens any
+  file.
+- COPY TO JSON formats TIMESTAMPTZ_NS values and MAP keys with `timestampformat` and `dateformat`, and a list given
+  to a BOOLEAN option such as `write_partition_columns` is an error. `read_json` with a `dateformat` or
+  `timestampformat` that doesn't parse fails when it is bound.
+- `json_execute_serialized_sql` checks VALUES lists as binding does (same lengths, as many expected types and names
+  as columns, no incomplete expected types), refuses MAP values whose entries are not key-value pairs and STRUCT
+  values with a child of the wrong type, and reads UNION constants.
+- The `PARQUET_VARIANT` type name works, as the Parquet extension registers it, and
+  `debug_delta_only_variant_encoding_enabled` shows false and can't be set or reset.
 
 ### Logging and profiling
 
