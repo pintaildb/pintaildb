@@ -68,7 +68,7 @@ const UNHONORED: &[&str] = &[
 
 /// `config.AddExtensionOption` of the Parquet extension, which is compiled in, and `trusted_extension_keys`, a
 /// setting of PintailDB's own. The descriptions are PintailDB's own.
-static EXTENSION_SETTINGS: [SettingDefinition; 10] = [
+static EXTENSION_SETTINGS: [SettingDefinition; 11] = [
     extension_setting(
         "binary_as_string",
         "BOOLEAN",
@@ -80,6 +80,12 @@ static EXTENSION_SETTINGS: [SettingDefinition; 10] = [
         "BOOLEAN",
         Some("false"),
         "Turn off reading ahead the byte ranges a Parquet scan is about to need.",
+    ),
+    extension_setting(
+        "parquet_aggregate_in_scan",
+        "BOOLEAN",
+        Some("true"),
+        "Have a Parquet scan work out the GROUP BY above it by group for the row groups whose group columns are dictionary-encoded, rather than give out their rows.",
     ),
     extension_setting(
         "parquet_native_decoder",

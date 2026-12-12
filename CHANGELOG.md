@@ -204,6 +204,11 @@
 
 ### Performance
 
+- A GROUP BY of string columns with `count`, `sum` and `avg` of integer and decimal columns, read straight from
+  Parquet files, is worked out by the scan for each row group whose strings are dictionary-encoded: it adds the rows
+  up by dictionary entry, and a column of values that is dictionary-encoded too by a count of each value, and gives
+  the aggregate one row per group. On a 108 million row file, `avg` of one column by a string takes 0.37 s of CPU
+  time instead of 0.59 s. The setting `parquet_aggregate_in_scan = false` turns it off.
 - A GROUP BY of one string column of a few distinct values, read from a Parquet file that stores it as a
   dictionary, counts and sums the rows by their dictionary index, then adds those totals into the groups. Before, it
   worked out every row's group first. The Parquet decoder also writes a column's numbers into the vector of its

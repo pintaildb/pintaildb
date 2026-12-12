@@ -45,6 +45,39 @@ pub enum AggregateKind {
     User,
 }
 
+/// What a Parquet scan worked out for the rows of a row group by their groups, rather than giving out the rows
+/// (`docs/PARQUET_DECODER.md`): row `r` of the chunk it comes with has the values of the groups of `rows[r]` rows, and
+/// of each column the aggregates read, the sum of its values in those rows and how many are not NULL. A scan attaches
+/// it to the vectors of such a chunk ([`GroupTotals::of`]), for the aggregate above.
+#[derive(Debug, Default)]
+pub struct GroupTotals {
+    pub rows: Vec<u64>,
+    /// by column read: the sums of each row of the chunk, and the values that are not NULL
+    pub sums: Vec<Vec<i128>>,
+    pub valid: Vec<Vec<u64>>,
+    /// by aggregate: the column it reads, of `sums` and `valid` (none for `count(*)`)
+    pub of_aggregate: Vec<Option<usize>>,
+}
+
+impl GroupTotals {
+    /// The totals attached to a vector of `chunk`, if the chunk is of them.
+    pub fn of(chunk: &pintaildb_common::vector::DataChunk) -> Option<Arc<GroupTotals>> {
+        (0..chunk.column_count()).find_map(|column| {
+            let auxiliary = chunk.column(column).auxiliary()?;
+            Arc::clone(&auxiliary.0).downcast::<GroupTotals>().ok()
+        })
+    }
+}
+
+/// The aggregates [`AggregateFunction::add_totals`] takes totals of.
+pub fn takes_totals(kind: AggregateKind) -> bool {
+    use AggregateKind::*;
+    matches!(
+        kind,
+        CountStar | Count | SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+    )
+}
+
 /// One overload of an aggregate function (`AggregateFunction`).
 #[derive(Debug)]
 pub struct AggregateFunction {
@@ -2604,7 +2637,7 @@ impl ClusteredRows {
 /// `data` through `sel`: each row into one of [`DIRECT_BANKS`] banks of its group in turn, so that an addition doesn't wait for
 /// the one of the row before, in 64 bits where every value is small enough that they can't overflow it, and in 128
 /// otherwise.
-fn direct_sums<T: NativeType + Into<i64>, I: Copy + Into<u32>>(
+pub fn direct_sums<T: NativeType + Into<i64>, I: Copy + Into<u32>>(
     data: &[T],
     sel: &SelectionVector,
     ids: &[I],
@@ -3136,6 +3169,53 @@ impl AggregateFunction {
                 }
             }
             _ => return self.update(input, count, rows, states.states_mut()),
+        }
+        Ok(())
+    }
+
+    /// Adds the totals of rows of group `group` into its state: `rows` rows, and of the column the aggregate reads
+    /// (`None` for `count(*)`), the sum of its values in them and how many are not NULL. As [`combine_states`] puts
+    /// together the states of two threads, from a state made of the totals.
+    pub fn add_totals(
+        &self,
+        states: &mut StateList,
+        group: usize,
+        rows: u64,
+        column: Option<(i128, u64)>,
+    ) -> Result<()> {
+        use AggregateKind::*;
+        let count = |n: u64| i64::try_from(n).map_err(|_| Error::new(ErrorKind::OutOfRange, "Overflow in COUNT"));
+        let partial = match (self.kind, column) {
+            (CountStar, _) => AggregateState::Count(count(rows)?),
+            (Count, Some((_, valid))) => AggregateState::Count(count(valid)?),
+            (SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal, Some((sum, valid))) => {
+                AggregateState::Integer { sum, count: valid }
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("{} takes no totals", self.name),
+                ));
+            }
+        };
+        if let (StateList::Counts(counts), AggregateState::Count(n)) = (&mut *states, &partial) {
+            let slot = &mut counts[group];
+            *slot = slot
+                .checked_add(*n)
+                .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Overflow in COUNT"))?;
+            return Ok(());
+        }
+        let slot = &mut states.states_mut()[group];
+        let current = std::mem::replace(slot, self.kind.initial_state());
+        *slot = combine_states(self.kind, current, partial)?;
+        // the `int64_t` sum, as `update` checks it
+        if let (SumNoOverflow, AggregateState::Integer { sum, .. }) = (self.kind, &*slot)
+            && i64::try_from(*sum).is_err()
+        {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                "Overflow in repeated aggregate state combine",
+            ));
         }
         Ok(())
     }

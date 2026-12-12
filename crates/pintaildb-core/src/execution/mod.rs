@@ -344,6 +344,166 @@ fn partitioned_aggregate(op: &LogicalOperator) -> bool {
     op.children.len() == 1 && single_value_partitions(&op.children[0], columns)
 }
 
+/// Has the Parquet scan below the aggregate `op` work out the aggregate by group, for the row groups it can
+/// (`docs/PARQUET_DECODER.md`): an aggregate of one grouping set, grouped by columns of the scan, of `count(*)`,
+/// `count`, `sum` and `avg` of columns of the scan with nothing else to them, over a scan, through projections of
+/// its columns, that gives its rows as they are in the files (no filter, no columns of its own). The scan then gives
+/// the totals of a row group by group as rows the aggregate adds into its states; it checks for each file and row
+/// group that the columns are as it needs them, and gives the rows otherwise.
+fn aggregate_in_scan(op: &mut LogicalOperator) {
+    use crate::planner::expression::BoundExprKind;
+    let LogicalOperatorKind::Aggregate {
+        groups,
+        aggregates,
+        grouping_sets,
+        grouping_functions,
+        ..
+    } = &op.kind
+    else {
+        return;
+    };
+    if groups.is_empty() || grouping_sets.len() > 1 || !grouping_functions.is_empty() || op.children.len() != 1 {
+        return;
+    }
+    let reference = |expr: &crate::planner::expression::BoundExpr| match expr.kind {
+        BoundExprKind::Reference(at) => Some(at),
+        _ => None,
+    };
+    // a column, or one widened to a larger integer type (as `sum` of a TINYINT is bound), which adds up the same
+    let widened_reference = |expr: &crate::planner::expression::BoundExpr| match &expr.kind {
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } => {
+            use pintaildb_common::types::PhysicalType::*;
+            let width = |ty: &pintaildb_common::types::LogicalType| match (ty.id(), ty.physical_type()) {
+                (pintaildb_common::types::LogicalTypeId::Decimal, _) => None,
+                (_, Int8) => Some(1),
+                (_, Int16) => Some(2),
+                (_, Int32) => Some(4),
+                (_, Int64) => Some(8),
+                _ => None,
+            };
+            match (width(&child.return_type), width(&expr.return_type)) {
+                (Some(from), Some(to)) if from <= to => reference(child),
+                _ => None,
+            }
+        }
+        _ => reference(expr),
+    };
+    let Some(group_columns) = groups.iter().map(reference).collect::<Option<Vec<_>>>() else {
+        return;
+    };
+    let mut inputs = Vec::with_capacity(aggregates.len());
+    for aggregate in aggregates {
+        let function = &aggregate.function;
+        if aggregate.distinct
+            || aggregate.filter.is_some()
+            || !aggregate.order_by.is_empty()
+            || function.export.is_some()
+            || function.user.is_some()
+            || !crate::function::aggregates::takes_totals(function.kind)
+        {
+            return;
+        }
+        match (function.kind, aggregate.children.as_slice()) {
+            (crate::function::aggregates::AggregateKind::CountStar, []) => inputs.push(None),
+            (crate::function::aggregates::AggregateKind::CountStar, _) => return,
+            (_, [child]) => match widened_reference(child) {
+                Some(at) => inputs.push(Some(at)),
+                None => return,
+            },
+            _ => return,
+        }
+    }
+    // down to the scan, through projections of columns, the columns read as those the scan emits
+    let mut columns: Vec<usize> = group_columns
+        .iter()
+        .copied()
+        .chain(inputs.iter().flatten().copied())
+        .collect();
+    let mut below = &mut op.children[0];
+    loop {
+        match &below.kind {
+            LogicalOperatorKind::Projection { expressions, .. } if below.children.len() == 1 => {
+                let Some(mapped) = columns
+                    .iter()
+                    .map(|&at| expressions.get(at).and_then(reference))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return;
+                };
+                columns = mapped;
+                below = &mut below.children[0];
+            }
+            LogicalOperatorKind::ParquetScan { .. } => break,
+            _ => return,
+        }
+    }
+    let LogicalOperatorKind::ParquetScan { scan, .. } = &mut below.kind else {
+        return;
+    };
+    if !scan.aggregate_in_scan
+        || !scan.native_decoder
+        || !scan.filters.is_empty()
+        || !scan.extracts.is_empty()
+        || !scan.byte_lengths.is_empty()
+        || scan.schema.is_some()
+        || !scan.hive_overrides.is_empty()
+    {
+        return;
+    }
+    // the scan's own columns: what it emits, of all it has
+    let own: Option<Vec<usize>> = columns
+        .iter()
+        .map(|&at| {
+            let own = scan
+                .output
+                .as_ref()
+                .map_or(Some(at), |output| output.get(at).copied())?;
+            (own < scan.types.len()).then_some(own)
+        })
+        .collect();
+    let Some(own) = own else {
+        return;
+    };
+    let (group_own, input_own) = own.split_at(group_columns.len());
+    if group_own
+        .iter()
+        .any(|&column| scan.types[column].id() != pintaildb_common::types::LogicalTypeId::Varchar)
+    {
+        return;
+    }
+    let mut values: Vec<usize> = Vec::new();
+    let mut input_own = input_own.iter();
+    let of_aggregate = inputs
+        .iter()
+        .map(|input| {
+            input.map(|_| {
+                let column = *input_own.next().expect("a column for each input");
+                match values.iter().position(|&v| v == column) {
+                    Some(at) => at,
+                    None => {
+                        values.push(column);
+                        values.len() - 1
+                    }
+                }
+            })
+        })
+        .collect();
+    let integral = values.iter().all(|&column| {
+        use pintaildb_common::types::PhysicalType::*;
+        matches!(scan.types[column].physical_type(), Int8 | Int16 | Int32 | Int64)
+    });
+    if !integral {
+        return;
+    }
+    Arc::make_mut(scan).aggregate = Some(Arc::new(parquet::ScanAggregate {
+        groups: group_own.to_vec(),
+        values,
+        of_aggregate,
+    }));
+}
+
 /// `HasSingleValuePartitions`: whether each file of the scan below `op` has one value of its output columns
 /// `columns`, followed through projections and filters (`MultiFileReader::GetPartitionInfo`: they are hive
 /// partitions).
@@ -427,6 +587,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     }
     let types = op.types();
     let partitioned = partitioned_aggregate(&op);
+    aggregate_in_scan(&mut op);
     // `CreatePlan(LogicalSample)`: a SYSTEM sample of rows keeps them at the rate of their number
     // to the child's estimated rows
     let child_cardinality = match &op.kind {

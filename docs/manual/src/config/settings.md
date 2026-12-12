@@ -98,6 +98,7 @@ Reading and writing files. See [Parquet](../data/parquet.md) and [COPY](../data/
 | `file_search_path` | VARCHAR | empty | GLOBAL | Directories, separated by commas, in which relative paths of input files are looked up. |
 | `ignore_unknown_crs` | BOOLEAN | `false` | GLOBAL | Whether a coordinate reference system that cannot be identified is dropped from a GEOMETRY type instead of raising an error. Accepted for compatibility; has no effect. |
 | `parquet_can_have_nan` | BOOLEAN | `false` | GLOBAL | Treat `FLOAT` and `DOUBLE` columns of Parquet files that do not record a NaN count as possibly holding NaN, so their min/max statistics are not used to skip row groups. The default of the `can_have_nan` option of Parquet scans. |
+| `parquet_aggregate_in_scan` | BOOLEAN | `true` | GLOBAL | Have a Parquet scan work out the GROUP BY above it by group for the row groups whose group columns are dictionary-encoded, rather than give out their rows. |
 | `parquet_metadata_cache` | BOOLEAN | `false` | GLOBAL | Keep the metadata of Parquet files in memory, so reading the same files again skips parsing their footers. |
 | `parquet_prefetch_column_gap` | UBIGINT | not set | GLOBAL | When reading ahead, byte ranges of a Parquet file closer than this many bytes are fetched in one request. `NULL` lets PintailDB choose. |
 | `parquet_native_decoder` | BOOLEAN | `true` | GLOBAL | Read Parquet files with PintailDB's own page decoder where it supports every column read; `false` reads every file with the Arrow reader. |
