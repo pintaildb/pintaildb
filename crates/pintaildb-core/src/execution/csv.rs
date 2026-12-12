@@ -847,6 +847,18 @@ impl CsvMorsels {
         // the part's bytes are read before its start is known, while the parts before find theirs
         let to = (target + self.slack).min(size);
         let mut buffer = self.read(index, self.nominal(index), to, memory)?;
+        let mut end = to.min(buffer.1 + buffer.0.len());
+        // where the next part starts, found before the part before says where this one does, from where it most
+        // likely does: after the first `\n` of what this part read. The parts after wait for the next start, and
+        // finding it goes over all of the part; found while waiting, the parts wait one for the other only as long as
+        // it takes to say so, and not for a thread that is not running. A guess that was right is the same search
+        // from the same start in the same bytes, and gives what it would after the wait; one that was wrong, or that
+        // gave no answer in these bytes, is not used.
+        let guessed = if index == 0 {
+            None
+        } else {
+            self.guess_next(&buffer, self.nominal(index), end, target)
+        };
         let Some(start) = self.wait(index)? else {
             return Ok(None);
         };
@@ -854,7 +866,13 @@ impl CsvMorsels {
             self.publish(index + 1, size);
             return Ok(None);
         }
-        let mut end = to.min(buffer.1 + buffer.0.len());
+        if let Some((guess, next)) = guessed
+            && guess == start
+        {
+            self.publish(index + 1, next);
+            let (data, offset) = (&buffer.0, buffer.1);
+            return Ok(Some((Arc::clone(data), start - offset, next - offset)));
+        }
         loop {
             if start < buffer.1 || start >= end {
                 // (a row that started in a part before went on past what this one read)
@@ -877,6 +895,32 @@ impl CsvMorsels {
             self.publish(index + 1, next);
             let data = Arc::clone(data);
             return Ok(Some((data, start - offset, next - offset)));
+        }
+    }
+
+    /// Where this part most likely starts, after the first `\n` in `buffer` from the byte before `nominal` (where it
+    /// is meant to start) up to `end`, and where the next part starts if it does: the search [`Self::find`] makes
+    /// once it knows, in the same bytes. `None` where the search needs more bytes than these or fails (which the
+    /// search after the wait reports).
+    fn guess_next(
+        &self,
+        buffer: &(Arc<Vec<u8>>, usize),
+        nominal: usize,
+        end: usize,
+        target: usize,
+    ) -> Option<(usize, usize)> {
+        let (data, offset) = (&buffer.0, buffer.1);
+        let seen = &data[..end.saturating_sub(offset).min(data.len())];
+        // (a part starts at or after where it is meant to: after a `\n` at or after the byte before)
+        let from = nominal.saturating_sub(1).max(offset) - offset;
+        let guess = offset + from + memchr::memchr(b'\n', seen.get(from..)?)? + 1;
+        if guess >= end {
+            return None;
+        }
+        match self.search_next(seen, offset, guess, target.max(guess + 1))? {
+            NextStart::At(next) => Some((guess, next)),
+            NextStart::End => Some((guess, self.end)),
+            NextStart::More => None,
         }
     }
 
@@ -947,6 +991,20 @@ impl CsvMorsels {
         start: usize,
         target: usize,
     ) -> Result<NextStart> {
+        self.search_next(data, offset, start, target).ok_or_else(|| {
+            // the scan of the file finds the error, with its line
+            first_error(
+                scan,
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "The CSV Parser state machine reached an invalid state.",
+                ),
+            )
+        })
+    }
+
+    /// [`Self::next_start`], `None` where the state machine reached an invalid state.
+    fn search_next(&self, data: &[u8], offset: usize, start: usize, target: usize) -> Option<NextStart> {
         let size = self.end;
         let from = start - offset;
         let to_end = offset + data.len() >= size;
@@ -957,7 +1015,7 @@ impl CsvMorsels {
             .any(|&byte| memchr::memchr(byte, &data[from..]).is_some())
         {
             let at = (target - 1).max(start) - offset;
-            return Ok(match data.get(at..).and_then(|rest| memchr::memchr(b'\n', rest)) {
+            return Some(match data.get(at..).and_then(|rest| memchr::memchr(b'\n', rest)) {
                 Some(newline) if offset + at + newline + 1 < size => NextStart::At(offset + at + newline + 1),
                 Some(_) => NextStart::End,
                 None => none(),
@@ -967,7 +1025,7 @@ impl CsvMorsels {
         if let Some(mut fast) = FastRowEnds::new(&self.dialect) {
             let mut next = target;
             if fast.scan(data, from, offset, size, self.bytes_per_thread, &mut next, &mut starts) {
-                return Ok(starts.first().map_or_else(none, |&at| NextStart::At(at)));
+                return Some(starts.first().map_or_else(none, |&at| NextStart::At(at)));
             }
             starts.clear();
         }
@@ -983,16 +1041,9 @@ impl CsvMorsels {
         };
         machine.process(data, &mut ends);
         if ends.invalid {
-            // the scan of the file finds the error, with its line
-            return Err(first_error(
-                scan,
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "The CSV Parser state machine reached an invalid state.",
-                ),
-            ));
+            return None;
         }
-        Ok(starts.first().map_or_else(none, |&at| NextStart::At(at)))
+        Some(starts.first().map_or_else(none, |&at| NextStart::At(at)))
     }
 }
 

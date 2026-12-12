@@ -193,6 +193,9 @@ on it, Frames.
 
 ### Performance
 
+- The threads of a `read_csv` scan wait less for each other: each finds where the part after its own starts while
+  the threads before it still look for theirs, from where its own most likely starts, and uses that if it guessed
+  right. On a 5 GB file the threads spent 0.8% of their time waiting instead of 6.4%.
 - Parquet files are read faster, most of all by queries that read a few of a file's columns or group by a column
   the file stores as a dictionary. The times below are each change's own, on a file of 108 million rows:
   - PintailDB's own page decoder reads pages straight into vectors, where the Arrow reader decoded them into Arrow
