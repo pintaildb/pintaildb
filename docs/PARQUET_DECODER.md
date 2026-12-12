@@ -36,6 +36,32 @@ problem in it.
   dictionary, with a `DictionaryHashes` per dictionary, as `dictionary_vector` makes them; numbers of a dictionary
   are gathered into flat vectors, as C++ does.
 
+## Phase 541: the aggregate in the scan
+
+A GROUP BY over a Parquet scan can be worked out by the scan, one row group at a time, so that the rows of a row
+group never leave the decoder. The setting `parquet_aggregate_in_scan` (default `true`) allows it.
+
+- **When** (`aggregate_in_scan` in `execution/mod.rs`, as the physical plan is made): an aggregate of one grouping
+  set, grouped by VARCHAR columns of the scan, of `count(*)`, `count`, `sum` and `avg` of integer or decimal
+  columns of the scan stored in at most 64 bits (or such a column cast to a wider integer), with no DISTINCT,
+  FILTER or ORDER BY. Between the aggregate and the scan only projections of columns. The scan has no filters, no
+  columns it computes, and the native decoder on. The planner gives the scan a `ScanAggregate`: the group columns,
+  the columns added up, and the column each aggregate reads.
+- **The scan** (`NativeReader`, `Totals`): a row group whose group columns all come out as dictionary vectors is
+  added up by the combination of their dictionary indices (a code, at most 65,536 of them), with the NULL of a
+  column as one more entry. For each code: the rows, and for each column of values the sum (128 bits) and the values
+  that are not NULL. Of at most 16 codes and flat values with no NULLs, the aggregate's own kernels (`count_codes`,
+  `direct_sums`) add a batch up. A column of values whose pages are all dictionary-encoded and have no NULLs comes
+  out as dictionary indices (`ColumnReader::entry_indices`), and goes into a histogram of code by dictionary entry:
+  the sums are the counts times the entries' values, and the values are never gathered. At the end of a row group the
+  scan gives one row per code present: the group columns as a dictionary vector of their dictionary, the other
+  columns NULL, and a `GroupTotals` attached to every vector of the chunk.
+- **Otherwise** the rows are given as before: a row group whose groups are not dictionary-encoded (a dictionary that
+  filled up partway), or of too many combinations, or a file the native decoder doesn't read.
+- **The aggregate** (`sink_into`): a chunk with `GroupTotals` finds its groups as any chunk does, then
+  `AggregateFunction::add_totals` adds each row's totals into its group's state, as `combine_states` puts two
+  threads' states together, with the same overflow checks. Such a chunk is never spilled with the rows.
+
 ## Later phases
 
 1. TIMESTAMP and TIME of every unit, FIXED_LEN_BYTE_ARRAY decimals and UUIDs, BLOB.
@@ -44,5 +70,5 @@ problem in it.
 4. Strings of plain pages shared with the page buffer rather than copied (`set_strs_shared` with the length
    prefixes stepped over).
 5. Lists and structs (repetition levels).
-6. Aggregates over dictionary codes in the decoder (sums and counts of a dictionary column by group without
-   expanding the values), which the C++ reader does not do.
+6. Aggregates over dictionary codes in the decoder: done in phase 541 for strings, `count`, `sum` and `avg`;
+   `min` and `max`, and groups of integers, are left.

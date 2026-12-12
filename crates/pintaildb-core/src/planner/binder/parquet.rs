@@ -565,6 +565,8 @@ impl Binder<'_> {
                 read_ahead: self.read_ahead_config(),
             },
             native_decoder: self.bool_setting("parquet_native_decoder", true),
+            aggregate_in_scan: self.bool_setting("parquet_aggregate_in_scan", true),
+            aggregate: None,
         };
         let scan = LogicalOperator::new(
             LogicalOperatorKind::ParquetScan {

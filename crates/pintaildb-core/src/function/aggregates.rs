@@ -45,6 +45,39 @@ pub enum AggregateKind {
     User,
 }
 
+/// What a Parquet scan worked out for the rows of a row group by their groups, rather than giving out the rows
+/// (`docs/PARQUET_DECODER.md`): row `r` of the chunk it comes with has the values of the groups of `rows[r]` rows, and
+/// of each column the aggregates read, the sum of its values in those rows and how many are not NULL. A scan attaches
+/// it to the vectors of such a chunk ([`GroupTotals::of`]), for the aggregate above.
+#[derive(Debug, Default)]
+pub struct GroupTotals {
+    pub rows: Vec<u64>,
+    /// by column read: the sums of each row of the chunk, and the values that are not NULL
+    pub sums: Vec<Vec<i128>>,
+    pub valid: Vec<Vec<u64>>,
+    /// by aggregate: the column it reads, of `sums` and `valid` (none for `count(*)`)
+    pub of_aggregate: Vec<Option<usize>>,
+}
+
+impl GroupTotals {
+    /// The totals attached to a vector of `chunk`, if the chunk is of them.
+    pub fn of(chunk: &pintaildb_common::vector::DataChunk) -> Option<Arc<GroupTotals>> {
+        (0..chunk.column_count()).find_map(|column| {
+            let auxiliary = chunk.column(column).auxiliary()?;
+            Arc::clone(&auxiliary.0).downcast::<GroupTotals>().ok()
+        })
+    }
+}
+
+/// The aggregates [`AggregateFunction::add_totals`] takes totals of.
+pub fn takes_totals(kind: AggregateKind) -> bool {
+    use AggregateKind::*;
+    matches!(
+        kind,
+        CountStar | Count | SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+    )
+}
+
 /// One overload of an aggregate function (`AggregateFunction`).
 #[derive(Debug)]
 pub struct AggregateFunction {
@@ -2378,6 +2411,32 @@ const LOCAL_SUM_GROUPS: usize = 1024;
 /// the states of the rows' groups, there in registers' reach), without putting the rows in the order of their groups.
 const DIRECT_GROUPS: usize = 16;
 
+/// The most entries of a dictionary [`ClusteredRows::of_codes`] adds up by.
+pub const CODE_ENTRIES: usize = DIRECT_GROUPS;
+
+/// How many of `codes` are each of `0..CODE_ENTRIES`, the codes all below it: each code adds one to an 8-bit counter
+/// of one of two words, which are emptied into the counts every 255 codes, so that no count in memory is changed for
+/// each code.
+pub fn count_codes(codes: &[u32]) -> [u32; CODE_ENTRIES] {
+    debug_assert!(codes.iter().all(|&code| (code as usize) < CODE_ENTRIES));
+    let mut counts = [0u32; CODE_ENTRIES];
+    for block in codes.chunks(255) {
+        let (mut low, mut high) = (0u64, 0u64);
+        for &code in block {
+            let one = 1u64 << ((code & 7) * 8);
+            // all ones for the codes below 8
+            let below = u64::from(code & 8 == 0).wrapping_neg();
+            low += one & below;
+            high += one & !below;
+        }
+        for byte in 0..8 {
+            counts[byte] += ((low >> (byte * 8)) & 0xff) as u32;
+            counts[8 + byte] += ((high >> (byte * 8)) & 0xff) as u32;
+        }
+    }
+    counts
+}
+
 /// The banks of each group of [`direct_sums`], rows in turn: a row's addition waits for none of the rows just before.
 const DIRECT_BANKS: usize = 8;
 
@@ -2394,6 +2453,13 @@ pub struct ClusteredRows {
 enum ClusteredLayout {
     /// the group of each row, shared with what found them
     Direct(Arc<Vec<u8>>),
+    /// the dictionary index of each row (`codes`, rows `0..rows`) and the group of each of the dictionary's entries
+    /// (fewer than [`DIRECT_GROUPS`]): the values are added up by entry, and the entries' totals into their groups
+    Codes {
+        codes: SelectionVector,
+        rows: usize,
+        groups_of: Vec<u32>,
+    },
     Sorted {
         order: Vec<u32>,
         bounds: Vec<u32>,
@@ -2501,6 +2567,41 @@ impl ClusteredRows {
         })
     }
 
+    /// [`Self::of_bytes`] of rows whose groups are those of their dictionary entries: `codes` (of rows
+    /// `0..rows`) the entry of each row, of fewer than [`DIRECT_GROUPS`] entries, and `groups_of` the group of each
+    /// entry, of `groups`. The rows are counted by entry, and nothing is made with the group of each row.
+    /// `entry_rows` is how many rows each entry has ([`count_codes`]).
+    pub fn of_codes(
+        codes: &SelectionVector,
+        rows: usize,
+        groups_of: &[u32],
+        entry_rows: &[u32; CODE_ENTRIES],
+        groups: usize,
+    ) -> Option<Self> {
+        codes.indices()?.get(..rows)?;
+        if groups_of.is_empty()
+            || groups_of.len() > CODE_ENTRIES
+            || groups == 0
+            || groups > LOCAL_SUM_GROUPS
+            || groups * 4 > rows
+            || groups_of.iter().any(|&group| group as usize >= groups)
+        {
+            return None;
+        }
+        let mut counts = vec![0u32; groups];
+        for (&group, &entry) in groups_of.iter().zip(entry_rows) {
+            counts[group as usize] += entry;
+        }
+        Some(Self {
+            counts,
+            layout: ClusteredLayout::Codes {
+                codes: codes.clone(),
+                rows,
+                groups_of: groups_of.to_vec(),
+            },
+        })
+    }
+
     fn groups(&self) -> usize {
         self.counts.len()
     }
@@ -2508,6 +2609,7 @@ impl ClusteredRows {
     fn rows_total(&self) -> usize {
         match &self.layout {
             ClusteredLayout::Direct(ids) => ids.len(),
+            ClusteredLayout::Codes { rows, .. } => *rows,
             ClusteredLayout::Sorted { order, .. } => order.len(),
         }
     }
@@ -2519,6 +2621,14 @@ impl ClusteredRows {
                 .map(|group| clustered_sum(data, sel, &order[bounds[group] as usize..bounds[group + 1] as usize]))
                 .collect(),
             ClusteredLayout::Direct(ids) => direct_sums(data, sel, ids, self.groups()),
+            ClusteredLayout::Codes { codes, rows, groups_of } => {
+                let indices = &codes.indices().expect("checked as made")[..*rows];
+                let mut sums = vec![0i128; self.groups()];
+                for (&group, sum) in groups_of.iter().zip(direct_sums(data, sel, indices, groups_of.len())) {
+                    sums[group as usize] += sum;
+                }
+                sums
+            }
         }
     }
 }
@@ -2527,11 +2637,16 @@ impl ClusteredRows {
 /// `data` through `sel`: each row into one of [`DIRECT_BANKS`] banks of its group in turn, so that an addition doesn't wait for
 /// the one of the row before, in 64 bits where every value is small enough that they can't overflow it, and in 128
 /// otherwise.
-fn direct_sums<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, ids: &[u8], groups: usize) -> Vec<i128> {
+pub fn direct_sums<T: NativeType + Into<i64>, I: Copy + Into<u32>>(
+    data: &[T],
+    sel: &SelectionVector,
+    ids: &[I],
+    groups: usize,
+) -> Vec<i128> {
     let wide = || {
         let mut sums = vec![0i128; groups];
         for (row, &group) in ids.iter().enumerate() {
-            sums[group as usize] += i128::from(Into::<i64>::into(data[sel.get(row)]));
+            sums[group.into() as usize] += i128::from(Into::<i64>::into(data[sel.get(row)]));
         }
         sums
     };
@@ -2540,9 +2655,9 @@ fn direct_sums<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, ids
     }
     let mut banks = [[0i64; DIRECT_BANKS]; DIRECT_GROUPS];
     let mut bits = 0u64;
-    let mut add = |group: u8, bank: usize, value: i64| {
+    let mut add = |group: I, bank: usize, value: i64| {
         bits |= (value ^ (value >> 63)) as u64;
-        let slot = &mut banks[usize::from(group) % DIRECT_GROUPS][bank];
+        let slot = &mut banks[group.into() as usize % DIRECT_GROUPS][bank];
         *slot = slot.wrapping_add(value);
     };
     let mut runs = ids.chunks_exact(DIRECT_BANKS);
@@ -3054,6 +3169,53 @@ impl AggregateFunction {
                 }
             }
             _ => return self.update(input, count, rows, states.states_mut()),
+        }
+        Ok(())
+    }
+
+    /// Adds the totals of rows of group `group` into its state: `rows` rows, and of the column the aggregate reads
+    /// (`None` for `count(*)`), the sum of its values in them and how many are not NULL. As [`combine_states`] puts
+    /// together the states of two threads, from a state made of the totals.
+    pub fn add_totals(
+        &self,
+        states: &mut StateList,
+        group: usize,
+        rows: u64,
+        column: Option<(i128, u64)>,
+    ) -> Result<()> {
+        use AggregateKind::*;
+        let count = |n: u64| i64::try_from(n).map_err(|_| Error::new(ErrorKind::OutOfRange, "Overflow in COUNT"));
+        let partial = match (self.kind, column) {
+            (CountStar, _) => AggregateState::Count(count(rows)?),
+            (Count, Some((_, valid))) => AggregateState::Count(count(valid)?),
+            (SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal, Some((sum, valid))) => {
+                AggregateState::Integer { sum, count: valid }
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("{} takes no totals", self.name),
+                ));
+            }
+        };
+        if let (StateList::Counts(counts), AggregateState::Count(n)) = (&mut *states, &partial) {
+            let slot = &mut counts[group];
+            *slot = slot
+                .checked_add(*n)
+                .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Overflow in COUNT"))?;
+            return Ok(());
+        }
+        let slot = &mut states.states_mut()[group];
+        let current = std::mem::replace(slot, self.kind.initial_state());
+        *slot = combine_states(self.kind, current, partial)?;
+        // the `int64_t` sum, as `update` checks it
+        if let (SumNoOverflow, AggregateState::Integer { sum, .. }) = (self.kind, &*slot)
+            && i64::try_from(*sum).is_err()
+        {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                "Overflow in repeated aggregate state combine",
+            ));
         }
         Ok(())
     }
@@ -3873,6 +4035,23 @@ impl AggregateFunction {
 
 #[cfg(test)]
 mod tests {
+    /// The counts of codes in 8-bit counters, emptied every 255 codes, are those of a count of each code, for runs
+    /// of one code longer than 255 and codes of all 16 values.
+    #[test]
+    fn count_codes_counts_each_code() {
+        let mut codes: Vec<u32> = (0..5000u32).map(|i| i.wrapping_mul(2_654_435_761) >> 28).collect();
+        codes.extend(std::iter::repeat_n(3, 700));
+        codes.extend(std::iter::repeat_n(15, 300));
+        for len in [0, 1, 254, 255, 256, 511, codes.len()] {
+            let codes = &codes[..len];
+            let mut expected = [0u32; CODE_ENTRIES];
+            for &code in codes {
+                expected[code as usize] += 1;
+            }
+            assert_eq!(count_codes(codes), expected, "{len} codes");
+        }
+    }
+
     use super::*;
 
     /// Counts in a [`StateList`] combine as their states do: the groups new to the list take the counts they come

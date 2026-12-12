@@ -115,3 +115,64 @@ fn other_columns_fall_back() {
     }
     std::fs::remove_file(&path).ok();
 }
+
+/// A GROUP BY of strings over a scan (`parquet_aggregate_in_scan`), which the scan works out by group for the row
+/// groups whose group columns are dictionary-encoded, gives what the aggregate of the rows gives: groups with NULLs,
+/// several group columns, columns of values with NULLs, decimals, values that are dictionary-encoded and not, chunks
+/// that change from dictionary pages to plain ones, and aggregates it can't take, which the rows go to.
+#[test]
+fn aggregate_in_scan_matches_rows() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query(
+        "CREATE TABLE t AS SELECT i AS id, (i % 100)::TINYINT AS ti, (i % 30000)::SMALLINT AS si, \
+         (i * 7919 % 1000003)::INTEGER AS ii, i * 1000000007 AS bi, (i % 200)::UTINYINT AS uti, \
+         CASE WHEN i % 9 = 0 THEN NULL ELSE (i % 50)::DECIMAL(4, 1) END AS d4, \
+         (i * 13 % 100000)::DECIMAL(9, 2) AS d9, (i % 40)::DECIMAL(18, 3) AS d18, \
+         i::DECIMAL(30, 2) AS d30, i::DOUBLE / 3 AS x, \
+         'mode ' || (i % 7) AS s, CASE WHEN i % 8 = 0 THEN NULL ELSE 'kind ' || (i % 3) END AS sn, \
+         CASE WHEN i % 3 = 0 THEN NULL ELSE 'v' || (i % 1500) END AS mixed, \
+         CASE WHEN i % 1000 = 999 THEN 'rare' ELSE NULL END AS sparse \
+         FROM range(40000) r(i)",
+    )
+    .unwrap();
+    let writes = [
+        "",
+        ", COMPRESSION snappy, ROW_GROUP_SIZE 2500",
+        ", DICTIONARY_SIZE_LIMIT 600, ROW_GROUP_SIZE 10000",
+        ", PARQUET_VERSION 'V2', ROW_GROUP_SIZE 3000",
+    ];
+    let queries = [
+        "SELECT s, count(*), sum(ti), sum(si), sum(ii), sum(bi), avg(ii), avg(d9), sum(d18), count(d4), avg(d4) \
+         FROM {} GROUP BY s ORDER BY s",
+        "SELECT s, sn, count(*), sum(d4), count(sn) FROM {} GROUP BY s, sn ORDER BY s, sn NULLS FIRST",
+        "SELECT sn, count(*) FROM {} GROUP BY sn ORDER BY sn NULLS FIRST",
+        "SELECT mixed, count(*), sum(ii), avg(d18) FROM {} GROUP BY mixed ORDER BY mixed NULLS FIRST",
+        "SELECT sparse, s, count(*), sum(ti) FROM {} GROUP BY sparse, s ORDER BY sparse NULLS FIRST, s",
+        "SELECT k, sum(v), count(v), avg(w) FROM (SELECT s AS k, ii AS v, d9 AS w FROM {}) GROUP BY k ORDER BY k",
+        "SELECT sum(ti), s FROM {} GROUP BY s ORDER BY s",
+        // aggregates and columns the scan doesn't work out: the rows go to the aggregate
+        "SELECT s, sum(uti), sum(d30), max(x), min(ii) FROM {} GROUP BY s ORDER BY s",
+        "SELECT s, count(*) FROM {} WHERE ii > 500000 GROUP BY s ORDER BY s",
+        "SELECT s, count(DISTINCT ti), sum(ti) FILTER (WHERE id % 2 = 0) FROM {} GROUP BY s ORDER BY s",
+        "SELECT id % 5 AS k, sum(ti) FROM {} GROUP BY k ORDER BY k",
+        "SELECT s, sum(ti) FROM {} GROUP BY ROLLUP (s) ORDER BY s NULLS FIRST",
+    ];
+    for (at, write) in writes.iter().enumerate() {
+        let path = std::env::temp_dir().join(format!("pintaildb_in_scan_{}_{at}.parquet", std::process::id()));
+        conn.query(&format!("COPY t TO '{}' (FORMAT parquet{write})", path.display()))
+            .unwrap_or_else(|e| panic!("{write}: {e:?}"));
+        let scan = format!("read_parquet('{}')", path.display());
+        for threads in [1, 4] {
+            conn.query(&format!("SET threads = {threads}")).unwrap();
+            for query in queries {
+                let query = query.replace("{}", &scan);
+                conn.query("SET parquet_aggregate_in_scan = false").unwrap();
+                let of_rows = rows(&mut conn, &query);
+                conn.query("SET parquet_aggregate_in_scan = true").unwrap();
+                let in_scan = rows(&mut conn, &query);
+                assert_eq!(in_scan, of_rows, "{write}, {threads} threads: {query}");
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
+}

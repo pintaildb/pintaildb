@@ -17,7 +17,7 @@ use parquet::file::statistics::Statistics;
 use parquet::schema::types::Type;
 use pintaildb_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time, TimeTz, Timestamp};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -125,6 +125,23 @@ pub struct ParquetScanData {
     /// `parquet_native_decoder`: files whose columns read it can decode are read by PintailDB's own decoder
     /// (`docs/PARQUET_DECODER.md`), not the crate's Arrow reader
     pub native_decoder: bool,
+    /// `parquet_aggregate_in_scan`: whether the planner may have the scan work out the aggregate above it by group
+    /// ([`Self::aggregate`])
+    pub aggregate_in_scan: bool,
+    /// the aggregate above the scan, which the scan works out by group for the row groups it can: it gives the totals
+    /// of each group of a row group as a row, with [`crate::function::aggregates::GroupTotals`] attached, rather than
+    /// the rows (`docs/PARQUET_DECODER.md`)
+    pub aggregate: Option<Arc<ScanAggregate>>,
+}
+
+/// What a Parquet scan works out by group for the aggregate above it ([`ParquetScanData::aggregate`]): the scan's
+/// own columns (of [`ParquetScanData::types`]) that it groups by, those whose values it adds up, and by aggregate,
+/// the one of those it reads (none for `count(*)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanAggregate {
+    pub groups: Vec<usize>,
+    pub values: Vec<usize>,
+    pub of_aggregate: Vec<Option<usize>>,
 }
 
 /// `parquet_use_page_index`, and `can_have_nan` (or `parquet_can_have_nan`): how the statistics of a file may prune.
@@ -1700,13 +1717,15 @@ impl RowMap {
 /// What a scan reads a file with: the crate's Arrow reader, or PintailDB's own decoder (`docs/PARQUET_DECODER.md`).
 enum ScanReader {
     Arrow(ParquetRecordBatchReader),
-    Native(native::NativeReader),
+    Native(Box<native::NativeReader>),
 }
 
 /// A batch of rows a [`ScanReader`] read.
 enum ScanBatch {
     Arrow(RecordBatch),
     Native(native::NativeBatch),
+    /// the totals of a row group by group, for the aggregate above ([`ParquetScanData::aggregate`])
+    Totals(native::RowGroupTotals),
 }
 
 impl ScanBatch {
@@ -1714,6 +1733,7 @@ impl ScanBatch {
         match self {
             ScanBatch::Arrow(batch) => batch.num_rows(),
             ScanBatch::Native(batch) => batch.rows,
+            ScanBatch::Totals(totals) => totals.rows.len(),
         }
     }
 }
@@ -1724,7 +1744,12 @@ impl Iterator for ScanReader {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             ScanReader::Arrow(reader) => reader.next().map(|batch| batch.map(ScanBatch::Arrow)),
-            ScanReader::Native(reader) => reader.next().map(|batch| batch.map(ScanBatch::Native)),
+            ScanReader::Native(reader) => reader.next().map(|output| {
+                output.map(|output| match output {
+                    native::NativeOutput::Rows(batch) => ScanBatch::Native(batch),
+                    native::NativeOutput::Totals(totals) => ScanBatch::Totals(totals),
+                })
+            }),
         }
     }
 }
@@ -2664,14 +2689,38 @@ fn open_file(
         }
         false => None,
     };
+    // the aggregate above, worked out by group where the columns it reads are as it needs them
+    let aggregate = match (&native, &scan.aggregate) {
+        (Some(columns), Some(spec)) => {
+            let native_of = |own: usize| {
+                let at = (*mapping.get(own)?)?;
+                (file_types.get(own) == scan.types.get(own)).then_some(at)
+            };
+            let groups: Option<Vec<usize>> = spec
+                .groups
+                .iter()
+                .map(|&own| native_of(own).filter(|&at| columns[at].groups_by_dictionary()))
+                .collect();
+            let values: Option<Vec<usize>> = spec
+                .values
+                .iter()
+                .map(|&own| native_of(own).filter(|&at| columns[at].adds_up()))
+                .collect();
+            groups
+                .zip(values)
+                .map(|(groups, values)| native::NativeAggregate { groups, values })
+        }
+        _ => None,
+    };
     state.reader = Some(match native {
-        Some(columns) => ScanReader::Native(native::NativeReader::new(
+        Some(columns) => ScanReader::Native(Box::new(native::NativeReader::new(
             opened.input.clone(),
             Arc::clone(&metadata),
             columns,
             groups,
             STANDARD_VECTOR_SIZE,
-        )),
+            aggregate,
+        ))),
         None => ScanReader::Arrow(guarded(path, || {
             builder.build().map_err(|e| read_error(path, "Could not read", e))
         })?),
@@ -2906,6 +2955,12 @@ fn batch_chunk(
         let vector = match batch {
             // the native decoder gives the vector of the column as it is in the file
             ScanBatch::Native(native) => native.columns[column].clone(),
+            ScanBatch::Totals(_) => {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "the totals of a row group read as its rows",
+                ));
+            }
             ScanBatch::Arrow(batch) => {
                 let mut array = batch.column(column);
                 // a dictionary read a row at a time is made plain first: `array_value` would cast it for every row
@@ -3201,6 +3256,9 @@ impl PhysicalParquetScan {
     /// The chunk the scan gives of a batch of a file: its columns and the virtual ones, the rows the filter keeps
     /// (`None` if it keeps none), the pushed fields, and of all that the columns the scan puts out.
     fn batch_output(&self, state: &mut ParquetScanState, batch: &ScanBatch, path: &str) -> Result<Option<DataChunk>> {
+        if let ScanBatch::Totals(totals) = batch {
+            return self.totals_chunk(totals).map(Some);
+        }
         let mut chunk = self.batch_columns(state, batch, path)?;
         if let Some(filter) = &self.filter {
             if state.row_group.is_some() {
@@ -3298,6 +3356,40 @@ impl PhysicalParquetScan {
             references(filter, &mut mark);
         }
         needed
+    }
+
+    /// The chunk of the totals of a row group by group: a row for each group, with the values of the group columns
+    /// and NULLs in the others, in the columns the scan emits, and the totals attached to every vector of it.
+    fn totals_chunk(&self, totals: &native::RowGroupTotals) -> Result<DataChunk> {
+        let spec = self
+            .scan
+            .aggregate
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "totals of a scan without an aggregate"))?;
+        let count = totals.rows.len();
+        let attached: Arc<dyn std::any::Any + Send + Sync> = Arc::new(crate::function::aggregates::GroupTotals {
+            rows: totals.rows.clone(),
+            sums: totals.sums.clone(),
+            valid: totals.valid.clone(),
+            of_aggregate: spec.of_aggregate.clone(),
+        });
+        let types = self.scan.emitted_types();
+        let mut columns = Vec::with_capacity(types.len());
+        for (at, ty) in types.iter().enumerate() {
+            let own = self.scan.output.as_ref().map_or(at, |output| output[at]);
+            let mut vector = match spec.groups.iter().position(|&group| group == own) {
+                Some(group) => {
+                    let (dictionary, entries) = &totals.groups[group];
+                    let mut vector = dictionary.clone();
+                    vector.slice(&SelectionVector::from_vec(entries.clone()), count);
+                    vector
+                }
+                None => Vector::constant(&Value::null(ty.clone())),
+            };
+            vector.set_auxiliary(Arc::clone(&attached));
+            columns.push(vector);
+        }
+        Ok(DataChunk::from_columns(columns, count))
     }
 
     /// The columns of a batch of a file, and the virtual ones, before the filter.

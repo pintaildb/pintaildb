@@ -4,12 +4,14 @@
 //! PLAIN and dictionary encodings; a file with another column to read is read by the Arrow reader.
 
 use super::prefetch::PrefetchFile;
+use crate::function::aggregates::{CODE_ENTRIES, count_codes, direct_sums};
 use bytes::Bytes;
 use parquet::basic::{Encoding, Type as Physical};
 use parquet::column::page::{Page, PageReader};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::serialized_reader::SerializedPageReader;
+use pintaildb_common::STANDARD_VECTOR_SIZE;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{DictionaryHashes, SelectionVector, Vector};
 use std::collections::VecDeque;
@@ -493,6 +495,11 @@ struct ColumnReader {
     /// scratch: dictionary indices and definition levels of a batch
     indices: Vec<u32>,
     levels: Vec<u32>,
+    /// the vector of numbers given out last, kept to be written over by the next batch
+    spare: Option<Vector>,
+    /// a batch of numbers all of the dictionary and none NULL is given as a dictionary vector of the dictionary, not
+    /// gathered: for [`Totals`], which adds them up by entry
+    entry_indices: bool,
 }
 
 /// The PLAIN values `pos..` of `buf` of a fixed width, `count` of them.
@@ -516,6 +523,8 @@ impl ColumnReader {
             page: None,
             indices: Vec::new(),
             levels: Vec::new(),
+            spare: None,
+            entry_indices: false,
         })
     }
 
@@ -635,11 +644,22 @@ impl ColumnReader {
 
     /// The next `count` rows of the column, as a vector of its type.
     fn read(&mut self, count: usize) -> Result<Vector> {
-        let mut vector = Vector::new(self.column.ty.clone(), count);
+        // strings are made at the end, from `strings`, with their own validity
+        let is_string = self.column.kind == Kind::String;
+        // the vector of the batch before, written over where nothing else holds it any more (`VectorCache`)
+        let mut vector = match self.spare.take() {
+            Some(mut spare) if !is_string && spare.capacity() == count => {
+                spare.prepare_flat(count);
+                spare
+            }
+            _ => Vector::new(self.column.ty.clone(), if is_string { 0 } else { count }),
+        };
         let mut strings = match self.column.kind {
             Kind::String => Some(StringRows::Indices(Vec::with_capacity(count))),
             _ => None,
         };
+        // the dictionary indices of the rows so far, where they are all of the dictionary and none NULL
+        let mut entries = (self.entry_indices && !is_string).then(|| Vec::with_capacity(count));
         let mut done = 0;
         while done < count {
             if self.page.as_ref().is_none_or(|page| page.rows == 0) && !self.next_page()? {
@@ -658,20 +678,42 @@ impl ColumnReader {
                 Some(levels) => {
                     self.levels.resize(take, 0);
                     levels.read(&mut self.levels)?;
-                    let validity = vector.validity_mut();
-                    let mut valid = 0;
-                    for (row, &level) in self.levels.iter().enumerate() {
-                        if level == 0 {
-                            validity.set_invalid(done + row);
-                        } else {
-                            valid += 1;
+                    if !is_string {
+                        let validity = vector.validity_mut();
+                        for (row, &level) in self.levels.iter().enumerate() {
+                            if level == 0 {
+                                validity.set_invalid(done + row);
+                            }
                         }
                     }
-                    valid
+                    self.levels.iter().filter(|&&level| level != 0).count()
                 }
                 None => take,
             };
             let all_valid = valid == take;
+            let of_dictionary = all_valid
+                && matches!(page.values, Values::Dictionary(_))
+                && matches!(self.dictionary, Some(Dictionary::Values(..)));
+            if let (Some(indices), Some(Dictionary::Values(values, size))) = (entries.as_mut(), &self.dictionary) {
+                if of_dictionary {
+                    let Values::Dictionary(runs) = &mut page.values else {
+                        unreachable!("checked above")
+                    };
+                    let start = indices.len();
+                    indices.resize(start + take, 0);
+                    runs.read(&mut indices[start..])?;
+                    if past_dictionary(&indices[start..], *size) {
+                        return Err(corrupt("a dictionary index past the dictionary"));
+                    }
+                    page.rows -= take;
+                    done += take;
+                    continue;
+                }
+                // the rows so far gathered, the rest read as they come
+                gather(values, indices, &mut vector, 0, indices.len(), true, &[]);
+            }
+            // no dictionary yet: nothing read as indices
+            entries = None;
             // where the values of the rows that are not NULL go: in order, then spread over the rows
             let kind = self.column.kind;
             match (&mut page.values, kind) {
@@ -752,12 +794,29 @@ impl ColumnReader {
                         other => unreachable!("no column of {other:?} is read natively"),
                     }
                 }
+                (Values::Dictionary(runs), Kind::String)
+                    if all_valid
+                        && matches!(strings, Some(StringRows::Indices(_)))
+                        && matches!(self.dictionary, Some(Dictionary::Strings { .. })) =>
+                {
+                    // the indices of strings, unpacked into those of the batch's dictionary vector
+                    let entries = self.dictionary.as_ref().map_or(0, Dictionary::len);
+                    let Some(StringRows::Indices(out)) = strings.as_mut() else {
+                        unreachable!("matched above")
+                    };
+                    let start = out.len();
+                    out.resize(start + take, 0);
+                    runs.read(&mut out[start..])?;
+                    if past_dictionary(&out[start..], entries) {
+                        return Err(corrupt("a dictionary index past the dictionary"));
+                    }
+                }
                 (Values::Dictionary(runs), _) => {
                     self.indices.resize(valid, 0);
                     runs.read(&mut self.indices)?;
                     let dictionary = self.dictionary.as_ref().expect("checked as the page began");
                     let entries = dictionary.len();
-                    if self.indices.iter().any(|&index| index as usize >= entries) {
+                    if past_dictionary(&self.indices, entries) {
                         return Err(corrupt("a dictionary index past the dictionary"));
                     }
                     match (dictionary, strings.as_mut()) {
@@ -799,7 +858,11 @@ impl ColumnReader {
             Some(StringRows::Indices(indices)) => {
                 let Some(Dictionary::Strings { child, hashes }) = &self.dictionary else {
                     // a chunk of no rows, or every row NULL in plain pages
-                    return Ok(vector);
+                    let mut nulls = Vector::new(self.column.ty.clone(), count);
+                    for row in 0..count {
+                        nulls.validity_mut().set_invalid(row);
+                    }
+                    return Ok(nulls);
                 };
                 let mut dictionary = child.clone();
                 dictionary.slice(&SelectionVector::from_vec(indices), count);
@@ -820,9 +883,25 @@ impl ColumnReader {
                 }
                 Ok(flat)
             }
-            None => Ok(vector),
+            None => {
+                if let (Some(indices), Some(Dictionary::Values(values, _))) = (entries, &self.dictionary) {
+                    // every row of the dictionary
+                    let mut of_dictionary = values.clone();
+                    of_dictionary.slice(&SelectionVector::from_vec(indices), count);
+                    self.spare = Some(vector);
+                    return Ok(of_dictionary);
+                }
+                self.spare = Some(vector.clone());
+                Ok(vector)
+            }
         }
     }
+}
+
+/// Whether an index of `indices` is past a dictionary of `entries` entries: their largest, which adds no branch for
+/// each index as `any` would.
+fn past_dictionary(indices: &[u32], entries: usize) -> bool {
+    !indices.is_empty() && indices.iter().fold(0u32, |most, &index| most.max(index)) as usize >= entries
 }
 
 /// The bytes of dictionary entry `index` of `child`, as a row of a batch of bytes.
@@ -1046,6 +1125,298 @@ pub(super) struct NativeBatch {
     pub columns: Vec<Vector>,
 }
 
+impl NativeColumn {
+    /// Whether rows can be grouped by the dictionary indices of this column: strings, which come out as dictionary
+    /// vectors of the chunk's dictionary.
+    pub(super) fn groups_by_dictionary(&self) -> bool {
+        self.kind == Kind::String
+    }
+
+    /// Whether the values of this column can be added up as integers of 64 bits: integers and decimals stored as
+    /// INT32 or INT64, read as a signed type.
+    pub(super) fn adds_up(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Int32(PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64)
+                | Kind::Int64(PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64)
+        )
+    }
+}
+
+/// What the native reader works out by group rather than giving out the rows (`docs/PARQUET_DECODER.md`): of its
+/// columns, those the rows are grouped by ([`NativeColumn::groups_by_dictionary`]) and those whose values are added
+/// up ([`NativeColumn::adds_up`]).
+#[derive(Debug, Clone)]
+pub(super) struct NativeAggregate {
+    pub groups: Vec<usize>,
+    pub values: Vec<usize>,
+}
+
+/// The most combinations of the dictionaries' entries a row group is worked out by; one of more is read as rows.
+const MAX_COMBINATIONS: usize = 1 << 16;
+
+/// The totals of a row group by the combination of the entries of its group columns' dictionaries, of those
+/// combinations its rows have.
+#[derive(Debug)]
+pub(super) struct RowGroupTotals {
+    /// by group column: its dictionary (with the NULL as its last entry), and the entry of each combination
+    pub groups: Vec<(Vector, Vec<u32>)>,
+    pub rows: Vec<u64>,
+    /// by column added up: the sum and the values that are not NULL of each combination
+    pub sums: Vec<Vec<i128>>,
+    pub valid: Vec<Vec<u64>>,
+}
+
+/// What the native reader gives: rows, or the totals of a row group.
+#[derive(Debug)]
+pub(super) enum NativeOutput {
+    Rows(NativeBatch),
+    Totals(RowGroupTotals),
+}
+
+/// The most counters of a [`Histogram`]: combinations by entries of the dictionary.
+const MAX_HISTOGRAM: usize = 1 << 16;
+
+/// How many rows of a row group each combination has with each entry of the dictionary of a column of values, for
+/// the batches that gave the column as dictionary indices ([`ColumnReader::entry_indices`]): its sums are the counts
+/// by the entries' values, and the values are never gathered.
+struct Histogram {
+    dictionary: Vector,
+    entries: usize,
+    /// combination `c`, entry `e`: `counts[c * entries + e]`
+    counts: Vec<u64>,
+}
+
+/// The totals of the batches of a row group whose group columns came out as dictionary vectors.
+struct Totals {
+    /// by group column: the dictionary, its id, and the stride of its index in a combination
+    dictionaries: Vec<(Vector, u64, usize)>,
+    rows: Vec<u64>,
+    sums: Vec<Vec<i128>>,
+    valid: Vec<Vec<u64>>,
+    /// by column of values: its histogram, once a batch gave it as dictionary indices; the rows of the batches
+    /// whose first column of values went into its histogram are counted from it
+    histograms: Vec<Option<Histogram>>,
+    /// scratch: the combination of each row of a batch
+    codes: Vec<u32>,
+}
+
+impl Totals {
+    /// Totals for the dictionaries of `groups` (dictionary vectors), `values` columns added up; none where they make
+    /// too many combinations.
+    fn new(groups: &[&Vector], values: usize) -> Option<Self> {
+        let mut dictionaries = Vec::with_capacity(groups.len());
+        let mut combinations = 1usize;
+        for vector in groups {
+            let (_, child, hashes) = vector.dictionary_hashes()?;
+            let entries = child.capacity().max(1);
+            dictionaries.push((child.clone(), hashes.id(), combinations));
+            combinations = combinations.checked_mul(entries).filter(|&c| c <= MAX_COMBINATIONS)?;
+        }
+        Some(Self {
+            dictionaries,
+            rows: vec![0; combinations],
+            sums: vec![vec![0; combinations]; values],
+            valid: vec![vec![0; combinations]; values],
+            histograms: (0..values).map(|_| None).collect(),
+            codes: Vec::new(),
+        })
+    }
+
+    /// Adds the `count` rows of a batch: `groups` its group columns, `values` the columns added up. False, with
+    /// nothing added, where a group column is not a dictionary vector of the dictionary of the batches before.
+    fn add(&mut self, groups: &[&Vector], values: &[&Vector], count: usize) -> bool {
+        let mut selections = Vec::with_capacity(groups.len());
+        for (vector, (_, id, _)) in groups.iter().zip(&self.dictionaries) {
+            match vector.dictionary_hashes() {
+                Some((sel, _, hashes)) if hashes.id() == *id => match sel.indices() {
+                    Some(indices) if indices.len() >= count => selections.push(&indices[..count]),
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        // the combination of each row: of one group column, its index as it is
+        let codes: &[u32] = match selections.as_slice() {
+            [single] => single,
+            _ => {
+                self.codes.clear();
+                self.codes.resize(count, 0);
+                for (indices, (_, _, stride)) in selections.iter().zip(&self.dictionaries) {
+                    let stride = *stride as u32;
+                    for (code, &index) in self.codes.iter_mut().zip(*indices) {
+                        *code += index * stride;
+                    }
+                }
+                &self.codes
+            }
+        };
+        let combinations = self.rows.len();
+        if codes
+            .iter()
+            .copied()
+            .max()
+            .is_some_and(|code| code as usize >= combinations)
+        {
+            return false;
+        }
+        let few = combinations <= CODE_ENTRIES && count <= STANDARD_VECTOR_SIZE;
+        // the rows of each combination, counted once where a column needs them
+        let mut counted: Option<[u32; CODE_ENTRIES]> = None;
+        let mut rows_counted = false;
+        for (column, vector) in values.iter().enumerate() {
+            if let Some((indices, dictionary)) = vector.dictionary()
+                && let Some(indices) = indices.indices().filter(|indices| indices.len() >= count)
+            {
+                let entries = dictionary.capacity().max(1);
+                let histogram = match &mut self.histograms[column] {
+                    Some(histogram) => Some(histogram),
+                    slot @ None if combinations * entries <= MAX_HISTOGRAM => Some(slot.insert(Histogram {
+                        dictionary: dictionary.clone(),
+                        entries,
+                        counts: vec![0; combinations * entries],
+                    })),
+                    None => None,
+                };
+                if let Some(histogram) = histogram.filter(|histogram| histogram.entries == entries) {
+                    let entries = entries as u32;
+                    for (&code, &index) in codes.iter().zip(&indices[..count]) {
+                        histogram.counts[(code * entries + index) as usize] += 1;
+                    }
+                    rows_counted |= column == 0;
+                    continue;
+                }
+                // too many counters: added up as the values are
+                macro_rules! add_as {
+                    ($t:ty) => {{
+                        let data = dictionary.data::<$t>();
+                        for (&code, &index) in codes.iter().zip(&indices[..count]) {
+                            self.sums[column][code as usize] += i128::from(data[index as usize]);
+                            self.valid[column][code as usize] += 1;
+                        }
+                    }};
+                }
+                add_typed!(dictionary, add_as);
+                continue;
+            }
+            let (sums, valid) = (&mut self.sums[column], &mut self.valid[column]);
+            if few && vector.validity().all_valid() {
+                let counts = *counted.get_or_insert_with(|| count_codes(codes));
+                let identity = SelectionVector::Identity;
+                macro_rules! add_as {
+                    ($t:ty) => {
+                        direct_sums(
+                            &vector.data::<$t>()[..count],
+                            &identity,
+                            codes,
+                            combinations,
+                        )
+                    };
+                }
+                let batch = add_typed!(vector, add_as);
+                for ((sum, add), (valid, &n)) in sums.iter_mut().zip(batch).zip(valid.iter_mut().zip(&counts)) {
+                    *sum += add;
+                    *valid += u64::from(n);
+                }
+                continue;
+            }
+            let validity = vector.validity();
+            macro_rules! add_as {
+                ($t:ty) => {{
+                    let data = &vector.data::<$t>()[..count];
+                    for (row, (&code, &value)) in codes.iter().zip(data).enumerate() {
+                        if validity.is_valid(row) {
+                            sums[code as usize] += i128::from(value);
+                            valid[code as usize] += 1;
+                        }
+                    }
+                }};
+            }
+            add_typed!(vector, add_as);
+        }
+        if !rows_counted {
+            match counted {
+                Some(counts) => self
+                    .rows
+                    .iter_mut()
+                    .zip(&counts)
+                    .for_each(|(total, &n)| *total += u64::from(n)),
+                None if few => {
+                    let counts = count_codes(codes);
+                    self.rows
+                        .iter_mut()
+                        .zip(&counts)
+                        .for_each(|(total, &n)| *total += u64::from(n));
+                }
+                None => codes.iter().for_each(|&code| self.rows[code as usize] += 1),
+            }
+        }
+        true
+    }
+
+    /// The totals of the combinations the rows have.
+    fn finish(mut self) -> Option<RowGroupTotals> {
+        // the histograms' counts by the values of their entries
+        for (column, histogram) in self.histograms.iter().enumerate() {
+            let Some(histogram) = histogram else { continue };
+            let entries = histogram.entries;
+            macro_rules! add_as {
+                ($t:ty) => {{
+                    let data = histogram.dictionary.data::<$t>();
+                    for (code, counts) in histogram.counts.chunks_exact(entries).enumerate() {
+                        let (mut sum, mut rows) = (0i128, 0u64);
+                        for (&n, &value) in counts.iter().zip(data) {
+                            sum += i128::from(value) * i128::from(n);
+                            rows += n;
+                        }
+                        self.sums[column][code] += sum;
+                        self.valid[column][code] += rows;
+                        if column == 0 {
+                            self.rows[code] += rows;
+                        }
+                    }
+                }};
+            }
+            add_typed!(histogram.dictionary, add_as);
+        }
+        let present: Vec<usize> = (0..self.rows.len()).filter(|&code| self.rows[code] > 0).collect();
+        if present.is_empty() {
+            return None;
+        }
+        let groups = self
+            .dictionaries
+            .into_iter()
+            .map(|(child, _, stride)| {
+                let entries = child.capacity().max(1);
+                let of = present.iter().map(|&code| ((code / stride) % entries) as u32).collect();
+                (child, of)
+            })
+            .collect();
+        let pick = |column: &Vec<i128>| present.iter().map(|&code| column[code]).collect();
+        let pick_valid = |column: &Vec<u64>| present.iter().map(|&code| column[code]).collect();
+        Some(RowGroupTotals {
+            groups,
+            rows: present.iter().map(|&code| self.rows[code]).collect(),
+            sums: self.sums.iter().map(pick).collect(),
+            valid: self.valid.iter().map(pick_valid).collect(),
+        })
+    }
+}
+
+/// Runs `$add!(T)` for the integer type `T` of the values of `$vector`, a column [`Totals`] adds up.
+macro_rules! add_typed {
+    ($vector:expr, $add:ident) => {
+        match $vector.logical_type().physical_type() {
+            PhysicalType::Int8 => $add!(i8),
+            PhysicalType::Int16 => $add!(i16),
+            PhysicalType::Int32 => $add!(i32),
+            PhysicalType::Int64 => $add!(i64),
+            other => unreachable!("columns of {other:?} are not added up"),
+        }
+    };
+}
+use add_typed;
+
 /// Reads the row groups `groups` of a file, `STANDARD_VECTOR_SIZE` rows at a time.
 pub(super) struct NativeReader {
     input: PrefetchFile,
@@ -1056,6 +1427,11 @@ pub(super) struct NativeReader {
     /// the rows of the row group being read not read yet
     rows: usize,
     batch_size: usize,
+    /// what is worked out by group, and the totals of the row group being read so far
+    aggregate: Option<NativeAggregate>,
+    totals: Option<Totals>,
+    /// the row group being read has a batch whose groups make too many combinations: read as rows
+    as_rows: bool,
 }
 
 impl std::fmt::Debug for NativeReader {
@@ -1076,6 +1452,7 @@ impl NativeReader {
         columns: Vec<NativeColumn>,
         groups: Vec<usize>,
         batch_size: usize,
+        aggregate: Option<NativeAggregate>,
     ) -> Self {
         Self {
             input,
@@ -1085,37 +1462,73 @@ impl NativeReader {
             readers: Vec::new(),
             rows: 0,
             batch_size,
+            aggregate,
+            totals: None,
+            as_rows: false,
         }
     }
 
-    fn next_batch(&mut self) -> Result<Option<NativeBatch>> {
-        while self.rows == 0 {
-            let Some(group) = self.groups.pop_front() else {
-                return Ok(None);
-            };
-            self.rows = self.metadata.row_group(group).num_rows().max(0) as usize;
-            self.readers = self
-                .columns
-                .iter()
-                .map(|column| ColumnReader::new(&self.input, &self.metadata, group, column))
+    fn next_output(&mut self) -> Result<Option<NativeOutput>> {
+        loop {
+            if self.rows == 0 {
+                // the totals of the row group just read
+                if let Some(totals) = self.totals.take().and_then(Totals::finish) {
+                    return Ok(Some(NativeOutput::Totals(totals)));
+                }
+                let Some(group) = self.groups.pop_front() else {
+                    return Ok(None);
+                };
+                self.rows = self.metadata.row_group(group).num_rows().max(0) as usize;
+                self.as_rows = false;
+                self.readers = self
+                    .columns
+                    .iter()
+                    .map(|column| ColumnReader::new(&self.input, &self.metadata, group, column))
+                    .collect::<Result<_>>()?;
+                if let Some(aggregate) = &self.aggregate {
+                    for &at in &aggregate.values {
+                        self.readers[at].entry_indices = true;
+                    }
+                }
+                continue;
+            }
+            let rows = self.rows.min(self.batch_size);
+            let columns: Vec<Vector> = self
+                .readers
+                .iter_mut()
+                .map(|reader| reader.read(rows))
                 .collect::<Result<_>>()?;
+            self.rows -= rows;
+            if let Some(aggregate) = &self.aggregate
+                && !self.as_rows
+            {
+                let groups: Vec<&Vector> = aggregate.groups.iter().map(|&at| &columns[at]).collect();
+                let values: Vec<&Vector> = aggregate.values.iter().map(|&at| &columns[at]).collect();
+                if self.totals.is_none() {
+                    self.totals = Totals::new(&groups, values.len());
+                    self.as_rows = self.totals.is_none() && groups.iter().all(|g| g.dictionary().is_some());
+                    if self.as_rows {
+                        for &at in &aggregate.values {
+                            self.readers[at].entry_indices = false;
+                        }
+                    }
+                }
+                if let Some(totals) = &mut self.totals
+                    && totals.add(&groups, &values, rows)
+                {
+                    continue;
+                }
+            }
+            return Ok(Some(NativeOutput::Rows(NativeBatch { rows, columns })));
         }
-        let rows = self.rows.min(self.batch_size);
-        let columns = self
-            .readers
-            .iter_mut()
-            .map(|reader| reader.read(rows))
-            .collect::<Result<_>>()?;
-        self.rows -= rows;
-        Ok(Some(NativeBatch { rows, columns }))
     }
 }
 
 impl Iterator for NativeReader {
-    type Item = std::result::Result<NativeBatch, arrow::error::ArrowError>;
+    type Item = std::result::Result<NativeOutput, arrow::error::ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_batch()
+        self.next_output()
             .map_err(|e| arrow::error::ArrowError::ParquetError(e.to_string()))
             .transpose()
     }
