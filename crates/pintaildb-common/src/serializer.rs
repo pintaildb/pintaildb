@@ -2312,7 +2312,22 @@ fn value_is_valid_shallow(ty: &LogicalType, data: &ValueData) -> bool {
             _ => true,
         },
         LogicalTypeId::Struct | LogicalTypeId::Tuple => match data {
-            ValueData::Struct(children) => children.len() == ty.struct_children().len(),
+            ValueData::Struct(children) => {
+                children.len() == ty.struct_children().len()
+                    && children
+                        .iter()
+                        .zip(ty.struct_children())
+                        .all(|(child, (_, child_type))| {
+                            child.logical_type().id() == LogicalTypeId::SqlNull || child.logical_type() == child_type
+                        })
+            }
+            _ => true,
+        },
+        // each entry of a MAP is a STRUCT of its key and value
+        LogicalTypeId::Map => match data {
+            ValueData::List(children) => children
+                .iter()
+                .all(|child| matches!(child.data(), ValueData::Struct(parts) if parts.len() == 2)),
             _ => true,
         },
         LogicalTypeId::Array => match data {

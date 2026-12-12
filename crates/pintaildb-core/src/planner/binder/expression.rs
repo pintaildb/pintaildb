@@ -523,6 +523,10 @@ impl Binder<'_> {
         if name == "json" {
             return Ok(crate::function::json::json_type());
         }
+        // `loader.RegisterType("PARQUET_VARIANT", ...)` of the Parquet extension
+        if name == "parquet_variant" {
+            return Ok(crate::execution::parquet_variant::parquet_variant_type(None)?.with_alias("PARQUET_VARIANT"));
+        }
         let Some(id) = builtin_type(&name) else {
             let closest = BUILTIN_TYPE_NAMES
                 .iter()

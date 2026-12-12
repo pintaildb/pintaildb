@@ -72,7 +72,13 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] `return_stats:180`: `ROW_GROUP_SIZE 1` over a UNION of three one-row SELECTs gives C++ three row groups, as
     each branch is a pipeline of its own with its own chunks; our UNION gathers small inputs into full chunks
     (`ordered_rows.rs`, on purpose, for what reads them), so the copy sees one chunk and writes one row group
-- [ ] 2. JSON: `read_json`/`read_json_auto`, the JSON type, JSON functions (`sql/json`: 8 failing, 94.6%)
+- [ ] 2. JSON: `read_json`/`read_json_auto`, the JSON type, JSON functions (`sql/json`: 5 failing, phase 546)
+  - [x] VALUES lists of serialized statements checked as C++ binds them (lengths, incomplete expected types);
+    UNION constants of serialized statements; MAP entries and STRUCT children checked; a `dateformat` or
+    `timestampformat` that does not parse refused when `read_json` is bound; TIMESTAMPTZ_NS and MAP keys formatted
+    in COPY TO JSON; a list given to `write_partition_columns` refused (phase 546)
+  - [ ] what the 5 still need: `json_geometry_format` (the setting has to reach `to_json`), nested UNNEST of
+    `json_each` with ordinality, the external file cache of remote JSON, the memory limit of `read_json`
   - [x] `json_normalize`, `json_deep_merge`, `json_merge_patch_diff`
   - [x] `json_each` / `json_tree`, with columns as arguments (LATERAL) and the hidden `json`, `root`, `rowid`
   - [x] escaped quotes and backslashes in quoted JSON path keys; no wildcards in `json_set`/`json_remove`/...
@@ -152,8 +158,10 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] reading, writing, auto-shredding, the `SHREDDING` option, VARIANT to JSON
   - [ ] the key dictionary in insertion order (`VariantNode` keeps keys sorted, so bytes differ from C++)
   - [x] `vector_type`, VARIANT ordering and comparison (`variant_comparator`)
+  - [x] `debug_delta_only_variant_encoding_enabled` reads false and can't be set; the `PARQUET_VARIANT` type
+    (phase 546)
   - [ ] `stats()` of VARIANT, `vector_type` of shredded and unnested vectors as C++ has them, case-sensitive shredded
-    extraction, `debug_delta_only_variant_encoding_enabled`
+    extraction
 - [ ] 5. `EXPORT DATABASE` / `IMPORT DATABASE` (`sql/export`: all 28 pass, phase 544)
   - [x] a COPY of each table, `schema.sql` and `load.sql` as C++ writes them, IMPORT of the two, an attached source database
   - [x] macro dependencies: a table whose generated column calls a macro keeps DROP MACRO from dropping it, and goes
@@ -1576,7 +1584,7 @@ Stage 2, the largest test directories
 | P7 | ✅ SQL export: unary `date_part` names, table-function calls, pruned DESCRIBE rows, MATERIALIZED recursive CTEs (phase 533) | 39 | 15 failing: 5 pass, 10 left in item 39 | M |
 | P8 | ✅ Joins: explicit SINGLE joins, empty build sides, NEAREST in old files (phase 537) | 25, 24 | 18 failing: 4 pass, 14 left in items 25 and 24 | M |
 | P9 | ✅ `ATTACH`: `checkpoint_on_detach`, files being detached, `NO_WAL_WRITES` logs, macro dependencies of generated columns, sequences in `COPY FROM DATABASE` (phase 544) | 10, 6, 5 | 12 failing: 5 pass, 7 left in items 10 and 6 | M |
-| P10 | Parquet, JSON and VARIANT leftovers | 2, 3, 4, 8 | ~23 | M |
+| P10 | ✅ JSON and VARIANT leftovers: serialized VALUES checks, UNION constants, TIMESTAMPTZ_NS formats, `PARQUET_VARIANT`, duplicate named arguments (phase 546) | 2, 3, 4, 8 | ~23 failing: see items 2, 3 and 4 | M |
 | P11 | Optimizer test shapes, indexes, table functions | 14–18, 30 | ~30 | M |
 
 Stage 3, the design gaps of [`CPP_COMPARISON.md`](CPP_COMPARISON.md)

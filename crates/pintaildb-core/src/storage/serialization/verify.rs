@@ -8,8 +8,13 @@
 use super::custom::{CastExpression, FunctionExpression, LambdaExpression, WindowExpression};
 use super::generated::{self as g, enums};
 use pintaildb_common::serializer::EnumNames;
+use pintaildb_common::types::LogicalTypeId;
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::{Error, ErrorKind, Result};
+
+fn binder_error(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Binder, message)
+}
 
 fn serialization_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Serialization, message.into())
@@ -211,6 +216,37 @@ fn table_ref(table: &g::TableRef) -> Result<()> {
             expression_tree(expression)?;
         }
         g::TableRefKind::ExpressionListRef(list) => {
+            // `Binder::Bind(ExpressionListRef &)`
+            let columns = list.values.first().map_or(0, Vec::len);
+            if list.values.iter().any(|row| row.len() != columns) {
+                return Err(binder_error("VALUES lists must all be the same length"));
+            }
+            if !list.expected_types.is_empty() && list.expected_types.len() != columns {
+                return Err(binder_error(format!(
+                    "VALUES list has {columns} columns but {} expected types",
+                    list.expected_types.len()
+                )));
+            }
+            if !list.expected_names.is_empty() && list.expected_names.len() != columns {
+                return Err(binder_error(format!(
+                    "VALUES list has {columns} columns but {} expected names",
+                    list.expected_names.len()
+                )));
+            }
+            if let Some(ty) = list
+                .expected_types
+                .iter()
+                .find(|ty| ty.id() != LogicalTypeId::Invalid && !ty.is_complete())
+            {
+                let name = if ty.has_params() {
+                    ty.to_string()
+                } else {
+                    ty.id().name().to_string()
+                };
+                return Err(binder_error(format!(
+                    "VALUES list has an incomplete expected type {name}"
+                )));
+            }
             for value in list.values.iter().flatten() {
                 let Some(value) = value else {
                     return Err(invalid("missing value"));

@@ -2036,6 +2036,19 @@ impl Binder<'_> {
             "hive_file_pattern",
         ];
         for (name, value) in options {
+            // `BindCopyOption`: an option of one value given several
+            if !reading
+                && BOOLEAN_WRITE_OPTIONS.contains(&name.as_str())
+                && matches!(
+                    value.logical_type().id(),
+                    LogicalTypeId::List | LogicalTypeId::Struct | LogicalTypeId::Tuple
+                )
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Copy option \"{name}\" did not expect a list as argument"),
+                ));
+            }
             // `BindCopyOption`: a string that is no BOOLEAN can't be cast to one
             if !reading
                 && BOOLEAN_WRITE_OPTIONS.contains(&name.as_str())
@@ -3123,6 +3136,18 @@ impl PartitionOptions {
     pub(super) fn take(&mut self, name: &str, value: &Value) -> Result<bool> {
         match name {
             "partition_by" | "partitioned_by" => self.columns = Some(strings(value)?),
+            // `GetJSONCopyBoolean` and `BindCopyOption`: one value, not a list
+            "write_partition_columns"
+                if matches!(
+                    value.logical_type().id(),
+                    LogicalTypeId::List | LogicalTypeId::Struct | LogicalTypeId::Tuple
+                ) =>
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Copy option \"{name}\" did not expect a list as argument"),
+                ));
+            }
             "write_partition_columns" => self.write_columns = is_true(value, name)?,
             "overwrite_or_ignore" | "overwrite" | "append" => {
                 if self.overwrite_mode_given {
