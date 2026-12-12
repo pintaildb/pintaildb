@@ -2068,6 +2068,7 @@ dependencies = [
  "pintaildb-httpfs",
  "pintaildb-main",
  "pintaildb-parser",
+ "regex",
 ]
 
 [[package]]

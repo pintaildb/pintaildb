@@ -514,6 +514,7 @@ fn to_ordinary_join(op: &mut LogicalOperator) {
             conditions,
             predicate,
             algorithm: Default::default(),
+            error_on_multiple_rows: false,
         },
     };
 }

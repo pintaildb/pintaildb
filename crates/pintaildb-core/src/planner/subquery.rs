@@ -965,6 +965,7 @@ impl Flatten<'_> {
                 conditions,
                 predicate: None,
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             },
             vec![get, aggregate],
         );
@@ -1128,6 +1129,7 @@ impl Flatten<'_> {
             conditions: self.state_conditions(&left_state, &right_state),
             predicate: None,
             algorithm: Default::default(),
+            error_on_multiple_rows: false,
         };
         Ok(left_state)
     }

@@ -28,6 +28,7 @@ pintaildb-main = { path = "../pintaildb-main", version = "=0.1.2", default-featu
     "fts",
 ] }
 arrow.workspace = true
+regex.workspace = true
 
 [features]
 default = ["linked-excel"]

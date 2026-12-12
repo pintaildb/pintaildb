@@ -729,9 +729,37 @@ pub fn select_statement(stored: &ast::SelectStatement) -> Result<g::SelectStatem
     })
 }
 
+thread_local! {
+    /// the storage version what is converted is written in, when that limits what it can hold
+    static TARGET: std::cell::Cell<Option<pintaildb_common::serializer::StorageVersion>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` converting for a file of `version`.
+pub fn for_version<R>(version: pintaildb_common::serializer::StorageVersion, f: impl FnOnce() -> R) -> R {
+    let before = TARGET.with(|t| t.replace(Some(version)));
+    let result = f();
+    TARGET.with(|t| t.set(before));
+    result
+}
+
 fn join_ref(stored: &ast::JoinRef) -> Result<g::JoinRef> {
     use ast::JoinType as J;
     use enums::{join_ref_type, join_type};
+    use pintaildb_common::serializer::StorageVersion;
+    // `JoinRef::SerializedRefType`: the NEAREST properties are only written from v2.0.0 on
+    if stored.ref_type == ast::JoinRefType::Nearest
+        && let Some(version) = TARGET.with(std::cell::Cell::get)
+        && version < StorageVersion::V2_0_0
+    {
+        return Err(Error::new(
+            ErrorKind::Serialization,
+            format!(
+                "Cannot serialize a NEAREST BY join to storage version \"{}\" - NEAREST BY requires storage version \"v2.0.0\" or newer",
+                version.display_name(false)
+            ),
+        ));
+    }
     Ok(g::JoinRef {
         left: Some(Box::new(table_ref(&stored.left)?)),
         right: Some(Box::new(table_ref(&stored.right)?)),

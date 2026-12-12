@@ -356,6 +356,7 @@ impl Binder<'_> {
                 conditions: join_conditions,
                 predicate: conjunction_of(predicate),
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             },
             vec![source_plan, target_plan],
         );

@@ -174,6 +174,8 @@ be read only once, as in pyarrow.
 
 ## Relations
 
+To write queries as Polars does, with typed expressions (`col("price") * 2`), use a [frame](frames.md).
+
 A relation is a query you build one step at a time. It runs only when you ask for its rows:
 
 ```python

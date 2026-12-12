@@ -74,6 +74,8 @@ them.
 | a `Database` or `Connection` method | `src/lib.rs`, forwarding to a `ClientContext` or `DatabaseInstance` method of `pintaildb-main` |
 | an Arrow type mapping | `arrow_type` and `typed_array` / `nested_array` in `src/arrow_export.rs`; `arrow_logical_type` and `column_vector` in `src/arrow_import.rs` |
 | a `Relation` step | `src/relation.rs` |
+| a `Frame` step | a `Node` variant and `Frame` method in `src/frame/mod.rs`, and its case in `Lowering::query` |
+| an `Expr` method | `src/frame/expr.rs` |
 | a re-export for users | the `pub use` lines and the `settings`, `udf`, `logging` and `profiling` modules at the top of `src/lib.rs` |
 
 ## Files
@@ -84,6 +86,10 @@ Every source file.
 |---|---|
 | `src/lib.rs` | `Database` (`open_in_memory`, `open`, `open_remote`, `connect`), `Connection` (`query`, `prepare`, `execute`, `stream`, `query_arrow`, `appender`, function and type registration), `Appender`, `PreparedStatement`, `ChunkedResult`, `WeakDatabase`, and the re-exports of the public types. |
 | `src/relation.rs` | `Relation`: a query built step by step (`table`, `from_sql`, `values`, then `filter`, `project`, `aggregate`, `order`, `limit`, `distinct`, joins) that runs on a connection. |
+| `src/frame/mod.rs` | `Frame`: a query written as a method chain (`table`, `scan_parquet`, `sql`, then `filter`, `select`, `with_columns`, `drop`, `rename`, `group_by().agg()`, `sort`, `slice`, `unique`, `join`, `concat`, `join_asof`, `pivot`, `unpivot`, `explode`, `fill_null`, `tail`, `sample`, `cache`, ...), turned into a parsed statement (`Lowering`) and run with `Connection::query_statement` (`collect`, `to_arrow`, `schema`, `explain`, `to_sql`). |
+| `src/frame/expr.rs` | `Expr`: typed expressions (`col`, `lit`, operators, `when/then/otherwise`, casts, aggregates, windows with `over`, ranks, `shift`, cumulative functions, `call` for any function), named as Polars names them. |
+| `src/frame/namespaces.rs` | `Expr::str()`, `dt()` and `list()`: string, date and list functions grouped as Polars groups them. |
+| `src/frame/selectors.rs` | Selectors (`numeric()`, `by_name(...)`, `matches(...)`, ...): columns picked by name or type while lowering, each expression built on one repeated for every column it picks. |
 | `src/arrow_export.rs` | Results as Arrow: `arrow_type`, `arrow_schema`, `arrow_array`, `record_batches` and `chunk_batch` convert result types and rows to Arrow `Schema`s and `RecordBatch`es. |
 | `src/arrow_import.rs` | Arrow as data chunks: `arrow_logical_type`, `arrow_into_vector` and `arrow_chunks` read Arrow record batches (for example a Flight SQL bulk ingest) into typed vectors. |
 

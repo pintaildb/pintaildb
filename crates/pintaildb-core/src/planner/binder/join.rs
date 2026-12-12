@@ -319,9 +319,6 @@ impl Binder<'_> {
         if join.ref_type == JoinRefType::Nearest {
             return self.bind_nearest_join(table_ref, join);
         }
-        if join.join_type == JoinType::Single {
-            return Err(not_implemented(join.join_type.name()));
-        }
         let left = self.bind_table_ref(&join.left)?;
         let left_context = std::mem::take(&mut self.bind_context);
         self.left_of_join.push(left_context);
@@ -412,7 +409,8 @@ impl Binder<'_> {
         };
         // a positional join NULL-extends the shorter side, whichever it is
         let positional = join.ref_type == JoinRefType::Positional;
-        if positional || matches!(join.join_type, JoinType::Left | JoinType::Outer) {
+        // a SINGLE join NULL-extends the right side as a LEFT join does
+        if positional || matches!(join.join_type, JoinType::Left | JoinType::Outer | JoinType::Single) {
             extends(&right_context, &mut self.null_extended);
         }
         if positional || matches!(join.join_type, JoinType::Right | JoinType::Outer) {
@@ -513,6 +511,7 @@ impl Binder<'_> {
                 conditions,
                 predicate,
                 algorithm: Default::default(),
+                error_on_multiple_rows: join.join_type == JoinType::Single && self.options.scalar_subquery_error,
             },
             vec![left, right],
         ))
@@ -627,6 +626,7 @@ impl Binder<'_> {
                     conditions,
                     predicate: residual,
                     algorithm: Default::default(),
+                    error_on_multiple_rows: false,
                 },
                 vec![left, right],
             ));

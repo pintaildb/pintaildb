@@ -268,6 +268,7 @@ fn visit(op: &mut LogicalOperator, next: &mut usize, replacements: &mut HashMap<
                 conditions,
                 predicate: None,
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             },
             vec![original, aggregate],
         )

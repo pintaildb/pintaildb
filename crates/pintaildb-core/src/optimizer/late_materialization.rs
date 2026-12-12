@@ -351,6 +351,7 @@ fn try_late_materialization(op: &mut LogicalOperator, next: &mut usize, root: bo
             conditions,
             predicate: None,
             algorithm: Default::default(),
+            error_on_multiple_rows: false,
         },
         vec![lhs, rhs.clone()],
     );

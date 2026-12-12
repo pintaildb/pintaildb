@@ -1229,6 +1229,7 @@ test/sql/alter/struct/rename_col_struct_case_insensitive.test
 test/sql/alter/test_alter_if_exists.test
 test/sql/attach/attach_all_types.test
 test/sql/attach/attach_catalog_error_early_out.test
+test/sql/attach/attach_checkpoint_on_detach.test
 test/sql/attach/attach_checkpoint_vacuum.test
 test/sql/attach/attach_conflicting_options.test
 test/sql/attach/attach_copy.test
@@ -1254,6 +1255,7 @@ test/sql/attach/attach_encrypted_storage_version.test
 test/sql/attach/attach_encrypted_v1_4_file.test
 test/sql/attach/attach_encryption_block_header.test
 test/sql/attach/attach_encryption_downgrade_prevention.test
+test/sql/attach/attach_encryption_fallback_readonly.test
 test/sql/attach/attach_enums.test
 test/sql/attach/attach_export_import.test
 test/sql/attach/attach_expr.test
@@ -1265,6 +1267,7 @@ test/sql/attach/attach_home_directory.test
 test/sql/attach/attach_huggingface_index.test
 test/sql/attach/attach_icu_collation.test
 test/sql/attach/attach_if_not_exists.test
+test/sql/attach/attach_if_not_exists_detach.test
 test/sql/attach/attach_index.test
 test/sql/attach/attach_issue16122.test
 test/sql/attach/attach_issue7567.test
@@ -1286,6 +1289,7 @@ test/sql/attach/attach_pragma_storage_info.test
 test/sql/attach/attach_prefetch_header.test
 test/sql/attach/attach_read_only.test
 test/sql/attach/attach_read_only_transaction.test
+test/sql/attach/attach_replay_with_no_wal_writes.test
 test/sql/attach/attach_reserved.test
 test/sql/attach/attach_row_group_size.test
 test/sql/attach/attach_same_db.test
@@ -2501,6 +2505,7 @@ test/sql/export/export_database.test
 test/sql/export/export_exhausted_sequence.test
 test/sql/export/export_external_access.test
 test/sql/export/export_functions.test
+test/sql/export/export_generated_columns.test
 test/sql/export/export_hive_path.test
 test/sql/export/export_indexes.test
 test/sql/export/export_legacy_options.test
@@ -3316,9 +3321,11 @@ test/sql/join/mark/residual_vector_reuse.test
 test/sql/join/mark/test_null_safe_semi_uncommitted_stats.test
 test/sql/join/mark/tuple_inequality.test
 test/sql/join/mark/tuple_value_semantics.test
+test/sql/join/natural/natural_join.test
 test/sql/join/nearest/nearest_basic.test
 test/sql/join/nearest/nearest_errors.test
 test/sql/join/nearest/nearest_parser.test
+test/sql/join/nearest/nearest_storage.test
 test/sql/join/non_inner_decorrelation_regressions.test
 test/sql/join/non_inner_join_subquery.test
 test/sql/join/non_inner_join_subquery_binding.test
@@ -3346,6 +3353,7 @@ test/sql/join/runtime_filter_row_number.test
 test/sql/join/runtime_filter_scalar_pushdown.test
 test/sql/join/runtime_filter_target_safety.test
 test/sql/join/semianti/10406-anti-on-ints-strings.test
+test/sql/join/semianti/antijoin.test
 test/sql/join/semianti/constant_comparison_join.test
 test/sql/join/semianti/mix_equality_inequality.test
 test/sql/join/semianti/plan_blockwise_NL_join_with_mutliple_conditions.test
@@ -3360,6 +3368,7 @@ test/sql/join/test_between_null_bound_join.test
 test/sql/join/test_complex_join_expr.test
 test/sql/join/test_complex_range_join.test
 test/sql/join/test_join_always_true_conditions.test
+test/sql/join/test_join_by.test
 test/sql/join/test_join_on_aggregates.test
 test/sql/join/test_merge_join_predicate.test
 test/sql/join/test_nested_inequality.test
@@ -4312,6 +4321,7 @@ test/sql/sql_export/geometry_values.test
 test/sql/sql_export/grouped_mark_roundtrip.test
 test/sql/sql_export/grouped_tuple_mark_roundtrip.test
 test/sql/sql_export/icu_datepart_roundtrip.test
+test/sql/sql_export/join_multiplicities.test
 test/sql/sql_export/json_ordering.test
 test/sql/sql_export/legacy_source_serialization.test
 test/sql/sql_export/mark_collation.test

@@ -2840,6 +2840,12 @@ impl SchemaCatalogEntry {
         let Some(current) = self.get_sequence(name) else {
             return Vec::new();
         };
+        self.tables_using_sequence_entry(&current)
+    }
+
+    /// The tables of this schema whose defaults or CHECK constraints call `current`, a sequence of any schema.
+    fn tables_using_sequence_entry(&self, current: &Arc<SequenceCatalogEntry>) -> Vec<String> {
+        let current = current.clone();
         let mut users = Vec::new();
         for entry in self.tables.read().values() {
             let TableOrView::Table(table) = entry else {
@@ -2942,16 +2948,35 @@ impl SchemaCatalogEntry {
             .collect()
     }
 
-    /// `DROP SEQUENCE`: the tables that use it stop it, or go with it under CASCADE.
-    pub fn drop_sequence_checked(&self, name: &str, cascade: bool) -> Result<bool> {
-        if self.get_sequence(name).is_none() {
+    /// `DROP SEQUENCE`: the tables that use it stop it, or go with it under CASCADE, those of the other schemas
+    /// `others` of its catalog too.
+    pub fn drop_sequence_checked(&self, name: &str, cascade: bool, others: &[Arc<SchemaCatalogEntry>]) -> Result<bool> {
+        let Some(current) = self.get_sequence(name) else {
             return Ok(false);
-        }
+        };
         let mut users: Vec<(&'static str, String)> = self
             .tables_using_sequence(name)
             .into_iter()
             .map(|t| ("table", t))
             .collect();
+        let elsewhere: Vec<(&Arc<SchemaCatalogEntry>, String)> = others
+            .iter()
+            .filter(|schema| !std::ptr::eq(Arc::as_ptr(schema), self))
+            .flat_map(|schema| {
+                schema
+                    .tables_using_sequence_entry(&current)
+                    .into_iter()
+                    .map(move |table| (schema, table))
+            })
+            .collect();
+        if !elsewhere.is_empty() && !cascade {
+            let mut named = users.clone();
+            named.extend(elsewhere.iter().map(|(_, table)| ("table", table.clone())));
+            return Err(entries_in_use(name, "sequence", &named));
+        }
+        for (schema, table) in &elsewhere {
+            schema.drop_entry(table, "Table")?;
+        }
         // the entry that owns it depends on it too
         if let Some(owner) = self.owner_of(name)
             && !users

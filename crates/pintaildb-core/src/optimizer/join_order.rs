@@ -1206,6 +1206,7 @@ impl Tree {
                 conditions,
                 predicate: (!residual.is_empty()).then(|| conjunction_of(residual)),
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             },
             vec![left, right],
         )

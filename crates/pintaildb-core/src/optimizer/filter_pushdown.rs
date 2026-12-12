@@ -636,6 +636,7 @@ impl FilterPushdown {
                 conditions,
                 predicate: (!predicates.is_empty()).then(|| conjunction_of(predicates)),
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             };
             LogicalOperator::new(kind, children)
         };
@@ -1428,6 +1429,7 @@ fn mark_to_semi(op: &mut LogicalOperator, reads: &HashMap<ColumnBinding, usize>)
         conditions,
         predicate,
         algorithm: Default::default(),
+        error_on_multiple_rows: false,
     };
     if expressions.is_empty() {
         *op = op.children.remove(0);

@@ -440,6 +440,7 @@ fn join_branches(
                     .collect(),
                 predicate: None,
                 algorithm: JoinAlgorithm::default(),
+                error_on_multiple_rows: false,
             }
         };
         result = LogicalOperator::new(kind, vec![result, plan]);

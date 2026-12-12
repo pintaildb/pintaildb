@@ -154,14 +154,18 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `vector_type`, VARIANT ordering and comparison (`variant_comparator`)
   - [ ] `stats()` of VARIANT, `vector_type` of shredded and unnested vectors as C++ has them, case-sensitive shredded
     extraction, `debug_delta_only_variant_encoding_enabled`
-- [ ] 5. `EXPORT DATABASE` / `IMPORT DATABASE` (`sql/export`: 1 failing, 27 of 28 pass)
+- [ ] 5. `EXPORT DATABASE` / `IMPORT DATABASE` (`sql/export`: all 28 pass, phase 544)
   - [x] a COPY of each table, `schema.sql` and `load.sql` as C++ writes them, IMPORT of the two, an attached source database
-  - [ ] macro dependencies (`export_macros`, `export_generated_columns`), `enable_external_access`
+  - [x] macro dependencies: a table whose generated column calls a macro keeps DROP MACRO from dropping it, and goes
+    with it under CASCADE (`export_generated_columns`, phase 544)
   - [x] HUGEINT and UHUGEINT written as VARCHAR to Parquet, as `ParquetWriteSelect` does for an EXPORT
   - [ ] UNION columns in Parquet
 - [ ] 6. `COPY FROM DATABASE` (`sql/copy_database`: 11 of 12 pass)
   - [x] `(SCHEMA)`, `(DATA)` and `PRAGMA copy_database`, read in one database and appended in the other
-  - [ ] `currval('db.schema.seq')` of a sequence in another database
+  - [x] `(SCHEMA)` copies the state of each sequence; DROP SEQUENCE finds tables of other schemas whose DEFAULT
+    uses it; a name that is both a schema of this database and another database is ambiguous (phase 544)
+  - [ ] a DEFAULT on a sequence of another database refused at commit (`copy_table_with_sequence`:94), which needs
+    dependencies across catalogs
 - [x] 7. MultiFileReader: hive partitioning, `union_by_name`, filename column (`sql/multi_file`: all 4 pass)
   - [x] the `schema` option for `read_csv` and `read_json`: each file mapped onto the schema by its own column names
     (phase 519); files given as STRUCTs (or VARIANTs) taken as they are, not globbed, by every reader and `glob`,
@@ -355,7 +359,13 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `partial_delete_checkpoint_mask`, `partial_delete_pending_compress`, `noop_string_update_memory`,
     `pintaildb_memory_convert_to_persistent`, `compact_update_allocation`, `test_update_string_heap_compaction`,
     `materialized_cte_prepared`)
-- [ ] 10. `ATTACH`/`DETACH` and multi-database features (`sql/attach`: 10 failing, 90.5%)
+- [ ] 10. `ATTACH`/`DETACH` and multi-database features (`sql/attach`: 6 failing, phase 544)
+  - [x] `checkpoint_on_detach`; a file whose database was detached while a transaction holds it can't be attached
+    until that ends; `NO_WAL_WRITES` keeps a replayed log until a checkpoint; httpfs autoloads only where
+    `autoload_known_extensions` is on (phase 544)
+  - [ ] what the 6 still need: DETACH that takes effect at commit (`attach_filepath_roundtrip`), row groups smaller
+    than the ones already written (`attach_row_group_size_decreasing`), a view binding its own catalog's macros
+    before the search path (`searchpath_fallback`), ducklake, fsspec, remote HTTP logging
   - [x] the search path (`CatalogSearchPath`): `SET schema`, `SET search_path`, `USE`, RESET; unqualified names
     looked up along it and created in its default schema; `current_schema(s)`, `current_query()`, SHOW SCHEMAS
   - [x] COPY, casts to a database's types and `PRAGMA table_info('db.t')` run in the database they name
@@ -734,7 +744,18 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `lateral_nested_domain_filter`, which times out), the correlation key plan of a correlated aggregate
     (`test_correlated_aggregate_correlation_key_plan`), `TRY` of a subquery planned with HAS_ERROR
     (`test_try_subquery`)
-- [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 14 failing, 92.0%)
+- [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 10 failing; phase 537)
+  - [x] `JOIN BY (TYPE single)`: bound as a SINGLE join, NULL-extending its right side, refusing more than one match
+    under `scalar_subquery_error_on_multiple_rows` and exported as `JOIN BY (TYPE SINGLE)`; a SINGLE join that does
+    not refuse keeps the last match built, as the baseline's chains give it (`antijoin`, `test_join_by`)
+  - [x] a hash join whose build side is empty gives nothing for INNER, RIGHT, SEMI, RIGHT SEMI and RIGHT ANTI without
+    evaluating the probe keys (`EmptyResultIfRHSIsEmpty`, `natural_join`)
+  - [x] a NEAREST join in a view or macro of a file before v2.0.0 is refused when it is created
+    (`JoinRef::SerializedRefType`, `nearest_storage`); a hash join logs `PhysicalHashJoin` `Finalize` with `external`
+  - [ ] what the 10 still need: `debug_force_external`, which no operator honours yet
+    (`null_safe_runtime_filter_external`); the rest compare plans: residual predicates of a hash join, the order of
+    join filters, prefix range filters (4 files), inferred MARK join groups, a FULL join of a pair-dependent CTE, the
+    runtime filter scheduling profile
 - [ ] 26. Set operations, `SAMPLE`, `RETURNING`, `WITH ORDINALITY`, `UNNEST` (`setops` 8, `sample` 7, `returning` 2, `ordinality` 0, `unnest` 2)
 - [x] 27. SQL variables: `SET VARIABLE`, `getvariable` (`sql/variables`: all 3 pass)
 - [x] 28. `EXPLAIN` / `EXPLAIN ANALYZE` and profiling (`explain` 9 of 9 pass, phase 523)
@@ -924,7 +945,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 1 failing, 14 of 17 pass, 2 skipped)
   - [x] `secret_autoloading_errors` does not apply: it expects the S3 and Azure secret types to be missing
   - [ ] `create_secret_persistence_no_client_context` needs `INSTALL x FROM '<url>'` (item 49d)
-- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 91 of 101 pass; phase 533)
+- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 92 of 101 pass; phases 533, 537)
   - [x] `EXPLAIN (SQL)` of SELECT, INSERT (with ON CONFLICT), UPDATE, DELETE, MERGE INTO, RETURNING,
     CREATE TABLE AS and COPY TO from the optimized plan; the `explain_sql` and `explain_sql_strict`
     statement verification
@@ -940,8 +961,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `test_all_types(...)` in place of its rows; unread columns of DESCRIBE and SHOW rows pruned (`VALUES (NULL)`);
     a Parquet scan that took in `strlen` refused; a recursive CTE MATERIALIZED (or with `cte_inlining` off) runs to
     the end under a LIMIT; a USING KEY recursion runs its recursive part after an empty anchor (phase 533)
-  - [ ] the rest of `sql/sql_export` (10 failing, 2026-12-12): secure views (`secure_view_predicates`,
-    `secure_view_sql_export`), correlated subqueries (`correlated_metadata`), SINGLE joins (`join_multiplicities`),
+  - [ ] the rest of `sql/sql_export` (9 failing, 2026-12-12): secure views (`secure_view_predicates`,
+    `secure_view_sql_export`), correlated subqueries (`correlated_metadata`),
     collated aggregate states (`collated_aggregate_state`), `PARQUET_VARIANT` (`parquet_variant_type`), USING KEY
     aggregates over an expression (`recursive_payload_results`), COPY in a CTE (`write_statements`), MERGE planned
     as C++ does, a RIGHT JOIN of only the columns read (`dml_statements`), MARK join plans (`mark_strategies`)
@@ -1553,8 +1574,8 @@ Stage 2, the largest test directories
 | P5 | ✅ COPY and CSV: identifier conversion, COPY options, per-thread output, `USE_TMP_FILE` (phase 525) | 1 (+ 67) | 30 failing: 7 pass, 1 not applicable, the rest left in item 1 | L |
 | P6 | ✅ Storage: truncation after a checkpoint, constant RLE vectors, `OVERFLOW_STRINGS`, WAL entry counts (phase 531) | 9 | 29 failing: 6 pass, 23 left in item 9 | L |
 | P7 | ✅ SQL export: unary `date_part` names, table-function calls, pruned DESCRIBE rows, MATERIALIZED recursive CTEs (phase 533) | 39 | 15 failing: 5 pass, 10 left in item 39 | M |
-| P8 | Joins (ASOF, positional, lateral) and subquery edge cases | 25, 24 | 18 | M |
-| P9 | `ATTACH` and multi-database features, `COPY FROM DATABASE`, `EXPORT` / `IMPORT DATABASE` | 10, 6, 5 | 12 | M |
+| P8 | ✅ Joins: explicit SINGLE joins, empty build sides, NEAREST in old files (phase 537) | 25, 24 | 18 failing: 4 pass, 14 left in items 25 and 24 | M |
+| P9 | ✅ `ATTACH`: `checkpoint_on_detach`, files being detached, `NO_WAL_WRITES` logs, macro dependencies of generated columns, sequences in `COPY FROM DATABASE` (phase 544) | 10, 6, 5 | 12 failing: 5 pass, 7 left in items 10 and 6 | M |
 | P10 | Parquet, JSON and VARIANT leftovers | 2, 3, 4, 8 | ~23 | M |
 | P11 | Optimizer test shapes, indexes, table functions | 14–18, 30 | ~30 | M |
 

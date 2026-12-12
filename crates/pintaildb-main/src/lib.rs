@@ -111,6 +111,9 @@ pub struct DatabaseInstance {
     name: String,
     /// What `ATTACH` added to this database, which connections go to with `USE` or by name.
     attached: RwLock<BTreeMap<String, Arc<DatabaseInstance>>>,
+    /// databases detached from this one that a transaction still holds, whose files can't be attached again yet
+    /// (`DatabaseFilePathManager` keeps their paths until they close)
+    detaching: Mutex<Vec<std::sync::Weak<DatabaseInstance>>>,
     /// `DETACH` of the database the connections were made to (`DatabaseManager::DetachDatabase` of the
     /// default one): it is gone by name, and only keeps what is attached
     detached: AtomicBool,
@@ -605,6 +608,7 @@ impl DatabaseInstance {
             log_sync_failed: AtomicBool::new(false),
             name: DEFAULT_CATALOG.to_string(),
             attached: RwLock::default(),
+            detaching: Mutex::default(),
             detached: AtomicBool::new(false),
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
@@ -1053,9 +1057,10 @@ impl DatabaseInstance {
         }
         // a log that was replayed can end in anything a crash leaves, so it isn't added to: its
         // records go to the file, and the next commit starts a new one
+        // `RecoveryMode::NO_WAL_WRITES`: the log stays until a checkpoint writes what it replayed
         if db.file_access.is_none() && storage::has_log(path) {
             db.changed.store(true, AtomicOrdering::SeqCst);
-            if db.write_checkpoint().is_err() {
+            if !options.no_wal_writes && db.write_checkpoint().is_err() {
                 db.changed.store(false, AtomicOrdering::SeqCst);
                 db.file_access = Some(FileAccess::WritesNotPorted);
             }
@@ -6091,6 +6096,29 @@ impl ClientContext {
                 .into_iter()
                 .collect();
             databases.extend(self.home.attached.read().values().cloned());
+            // a file whose database was detached but is still held is not free yet
+            let detaching: Vec<Arc<DatabaseInstance>> = self
+                .home
+                .detaching
+                .lock()
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect();
+            for existing in detaching {
+                let Some(file) = &existing.file else { continue };
+                let same = canonical.as_ref().map_or(file.path == Path::new(&path), |c| {
+                    std::fs::canonicalize(&file.path).is_ok_and(|p| p == *c)
+                });
+                if same {
+                    return Err(Error::new(
+                        ErrorKind::ResourceInUse,
+                        format!(
+                            "Unique file handle conflict: Cannot attach {name} - the database file \"{path}\" is in \
+                             the process of being detached"
+                        ),
+                    ));
+                }
+            }
             for existing in databases {
                 let Some(file) = &existing.file else { continue };
                 let same = canonical.as_ref().map_or(file.path == Path::new(&path), |c| {
@@ -6182,11 +6210,17 @@ impl ClientContext {
         Ok(false)
     }
 
-    /// `ExtensionHelper::TryAutoLoadExtension` of httpfs: it is compiled in, so loading it succeeds, unless this
-    /// build leaves it out.
+    /// `ExtensionHelper::TryAutoLoadExtension` of httpfs: it is compiled in, so loading it succeeds where
+    /// `autoload_known_extensions` lets it (or it is loaded already), unless this build leaves it out.
     fn autoload_httpfs(&self) -> Result<bool> {
         #[cfg(feature = "httpfs")]
         {
+            if self.lookup_setting("http_timeout").is_some() {
+                return Ok(true);
+            }
+            if self.setting_text("autoload_known_extensions") != "true" {
+                return Ok(false);
+            }
             self.load_httpfs()?;
             Ok(true)
         }
@@ -6250,6 +6284,11 @@ impl ClientContext {
         };
         // `AttachedDatabase::Close`: the last one to hold it checkpoints it, here or once a transaction that still
         // has it ends
+        if Arc::strong_count(&database) > 1 {
+            let mut detaching = self.home.detaching.lock();
+            detaching.retain(|weak| weak.strong_count() > 0);
+            detaching.push(Arc::downgrade(&database));
+        }
         self.close_detached(database)
     }
 
@@ -6257,6 +6296,12 @@ impl ClientContext {
     fn close_detached(&self, database: Arc<DatabaseInstance>) -> Result<()> {
         if Arc::strong_count(&database) > 1 {
             return Ok(());
+        }
+        // `InvokeCloseIfLastReference`: `checkpoint_on_detach` decides, and by default `checkpoint_on_shutdown` does
+        match self.setting_text("checkpoint_on_detach").to_uppercase().as_str() {
+            "ENABLED" => database.checkpoint_on_shutdown.store(true, AtomicOrdering::SeqCst),
+            "DISABLED" => database.checkpoint_on_shutdown.store(false, AtomicOrdering::SeqCst),
+            _ => {}
         }
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
         database.close_checkpoint(&abort).map_err(|error| {
@@ -8436,6 +8481,11 @@ impl ClientContext {
         // without the name it keeps working when the database is attached under another one
         let mut query = (**query).clone();
         strip_view_catalog(&mut query, &self.db.name, &catalog);
+        if !info.temporary {
+            check_storable_in(&catalog, || {
+                pintaildb_core::storage::serialization::to_stored::select_statement(&query).map(drop)
+            })?;
+        }
         schema.create_view(
             &info.name.name,
             query,
@@ -8516,6 +8566,16 @@ impl ClientContext {
                     pintaildb_parser::transformer::visit_query_node_exprs_mut(body, &mut to_keyword)
                 }
             }
+        }
+        if !info.temporary {
+            use pintaildb_core::storage::serialization::to_stored;
+            let catalog = self.catalog();
+            check_storable_in(&catalog, || {
+                macros.iter().try_for_each(|function| match &function.body {
+                    pintaildb_parser::ast::MacroBody::Scalar(body) => to_stored::expression(body).map(drop),
+                    pintaildb_parser::ast::MacroBody::Table(body) => to_stored::query_node(body).map(drop),
+                })
+            })?;
         }
         schema.create_macro(
             &info.name.name,
@@ -8756,7 +8816,7 @@ impl ClientContext {
                     schema = search_path_schema(&catalog, |s| s.get_sequence(&info.name.name).is_some());
                 }
                 let dropped = match catalog.schema_for(schema.as_deref()) {
-                    Ok(schema) => schema.drop_sequence_checked(&info.name.name, info.cascade)?,
+                    Ok(schema) => schema.drop_sequence_checked(&info.name.name, info.cascade, &catalog.schemas())?,
                     Err(_) if info.if_exists => false,
                     Err(error) => return Err(missing_schema(error, "Sequence", &info.name)),
                 };
@@ -13480,11 +13540,23 @@ fn drop_macro_dependents(
     cascade: bool,
 ) -> Result<()> {
     let dependents = macro_dependents(catalog, schema, name, kind);
-    if dependents.is_empty() {
+    // `ExtractDependencies` of a generated column: the table depends on the scalar macro its expression calls
+    let tables = if kind == Some(false) {
+        generated_column_dependents(catalog, name)
+    } else {
+        Vec::new()
+    };
+    if dependents.is_empty() && tables.is_empty() {
         return Ok(());
     }
     if !cascade {
         let mut message = format!("Cannot drop entry \"{name}\" because there are entries that depend on it.\n");
+        for (_, table) in &tables {
+            message += &format!(
+                "table \"{table}\" depends on {} \"{name}\".\n",
+                type_name.to_lowercase()
+            );
+        }
         for (_, entry) in &dependents {
             message += &format!(
                 "{} \"{}\" depends on {} \"{name}\".\n",
@@ -13499,7 +13571,34 @@ fn drop_macro_dependents(
     for (schema, entry) in dependents {
         schema.drop_macro(&entry.name, entry.table_macro);
     }
+    for (schema, table) in tables {
+        schema.drop_entry(&table, "Table")?;
+    }
     Ok(())
+}
+
+/// The tables of `catalog` with a generated column that calls the function `name`.
+fn generated_column_dependents(catalog: &Catalog, name: &str) -> Vec<(Arc<SchemaCatalogEntry>, String)> {
+    let mut found = Vec::new();
+    for schema in catalog.schemas() {
+        for entry in schema.tables_and_views() {
+            let pintaildb_core::catalog::TableOrView::Table(table) = entry else {
+                continue;
+            };
+            let mut calls = false;
+            for column in &table.generated {
+                pintaildb_parser::transformer::visit_expr_mut(&mut column.expr.clone(), &mut |e: &mut Expr| {
+                    if let pintaildb_parser::ast::ExprKind::Function(function) = &e.kind {
+                        calls |= function.name.name.eq_ignore_ascii_case(name);
+                    }
+                });
+            }
+            if calls {
+                found.push((schema.clone(), table.name.clone()));
+            }
+        }
+    }
+    found
 }
 
 /// `DependencyManager::AlterObject`: an entry that views read changes only in ways that keep what they read.
@@ -13576,4 +13675,18 @@ fn configuring_select(statement: &Statement) -> Option<Expr> {
         .iter()
         .any(|name| call.name.name.eq_ignore_ascii_case(name));
     (plain && configuring).then(|| (**function).clone())
+}
+
+/// What a file of an older storage version can't hold is refused before it is created, as the baseline's
+/// serializer refuses it (`JoinRef::SerializedRefType` of a NEAREST join before v2.0.0).
+fn check_storable_in(catalog: &pintaildb_core::catalog::Catalog, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    match catalog.storage_version() {
+        Some(version) if version < pintaildb_common::serializer::StorageVersion::V2_0_0 => {
+            match pintaildb_core::storage::serialization::to_stored::for_version(version, check) {
+                Err(error) if error.kind == ErrorKind::Serialization => Err(error),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
 }

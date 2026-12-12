@@ -238,6 +238,7 @@ impl Rewriter {
                 conditions: vec![condition],
                 predicate: (!exclusions.is_empty()).then(|| super::conjunction_of(exclusions)),
                 algorithm: JoinAlgorithm::default(),
+                error_on_multiple_rows: false,
             },
             vec![cte_ref(left, left_ref), cte_ref(right, right_ref)],
         )
@@ -286,6 +287,7 @@ impl Rewriter {
                     conditions: vec![join_condition(branch, &probe_map, &build_map)],
                     predicate: None,
                     algorithm: JoinAlgorithm::default(),
+                    error_on_multiple_rows: false,
                 },
                 vec![current, cte_ref(build, build_ref)],
             );

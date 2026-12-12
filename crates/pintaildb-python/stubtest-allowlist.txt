@@ -4,3 +4,5 @@
 pintaildb._pintaildb.__all__
 # rel.column_name: PyO3 implements __getattr__ as the type's attribute slot, which stubtest can't see as a method.
 pintaildb._pintaildb.Relation.__getattr__
+# Selector.__getattr__ hands Expr's methods on (numeric().sum()); the same slot as Relation's.
+pintaildb._pintaildb.Selector.__getattr__

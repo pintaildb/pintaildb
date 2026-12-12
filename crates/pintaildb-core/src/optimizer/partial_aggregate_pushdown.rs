@@ -418,6 +418,7 @@ impl Pass {
                 conditions,
                 predicate: None,
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             },
             lower_operators,
         );

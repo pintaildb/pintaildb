@@ -255,6 +255,7 @@ fn loop_join(op: &LogicalOperator) -> Option<LogicalOperator> {
             conditions: join_conditions,
             predicate: join_predicate,
             algorithm: JoinAlgorithm::NestedLoop,
+            error_on_multiple_rows: false,
         },
         vec![build.clone(), window],
     );

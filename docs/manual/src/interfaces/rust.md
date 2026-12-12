@@ -302,6 +302,10 @@ con.query_arrow_stream("SELECT * FROM cities", |item| {
 To go the other way, `pintaildb::arrow_chunks` turns Arrow record batches into data chunks you can append to a table
 with `Connection::append_chunks`.
 
+## Frames
+
+`pintaildb::frame` builds a query as a chain of method calls over typed expressions. See [Frames](frames.md).
+
 ## Prepared statements and parameters
 
 `prepare` parses and plans a statement once; `execute` runs it with values for its parameters. Write parameters

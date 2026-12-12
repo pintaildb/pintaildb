@@ -1463,7 +1463,8 @@ impl Exporter<'_> {
             } => {
                 let left = self.export_child(op, 0)?;
                 let right = self.export_child(op, 1)?;
-                if *join_type == JoinType::Single || *join_type == JoinType::Mark {
+                // a SINGLE join is written as one, `JOIN BY (TYPE SINGLE)`
+                if *join_type == JoinType::Mark {
                     return Err(format!("A {} join has no SQL export", join_type.name()));
                 }
                 self.join(

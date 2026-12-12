@@ -20,6 +20,7 @@
 - [Notebook](interfaces/notebook.md)
 - [Python](interfaces/python.md)
 - [Rust](interfaces/rust.md)
+- [Frames (DataFrame API)](interfaces/frames.md)
 - [C API](interfaces/c-api.md)
 - [Server](interfaces/server.md)
 

@@ -263,6 +263,16 @@ fn expressions(value: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
 }
 
 impl PyRelation {
+    /// The names of its columns.
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The types of its columns.
+    pub(crate) fn logical_types(&self) -> &[LogicalType] {
+        &self.types
+    }
+
     /// What a query that names this relation reads in its place ([`crate::arrow_io::ScanState`]): the connection it
     /// was made on, its query, and the Python objects the query reads.
     pub(crate) fn source(&self) -> (&Py<PyConnection>, &str, &HashMap<String, Py<PyAny>>, bool) {

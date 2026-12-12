@@ -791,6 +791,7 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
             conditions,
             predicate,
             algorithm,
+            ..
         } if physical && !conditions.is_empty() => {
             let mut conditions = conditions.clone();
             match algorithm {

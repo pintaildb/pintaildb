@@ -459,6 +459,7 @@ fn materialize(op: &mut LogicalOperator, next: &mut usize, null_rejecting: bool)
                 conditions,
                 predicate: None,
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             },
             vec![left, right],
         );
@@ -539,6 +540,7 @@ fn materialize(op: &mut LogicalOperator, next: &mut usize, null_rejecting: bool)
             conditions,
             predicate: None,
             algorithm: Default::default(),
+            error_on_multiple_rows: false,
         },
         vec![cte_ref(left_ref_index), right],
     );
@@ -880,6 +882,7 @@ impl Eliminator<'_> {
                     conditions,
                     predicate: None,
                     algorithm: Default::default(),
+                    error_on_multiple_rows: false,
                 },
                 vec![other, generated_side],
             );

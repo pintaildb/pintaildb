@@ -469,6 +469,7 @@ fn rewrite(op: &mut LogicalOperator, limit: i64, next: &mut usize, replacements:
                 conditions: vec![condition],
                 predicate: None,
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             },
             vec![late.lhs, plan],
         );

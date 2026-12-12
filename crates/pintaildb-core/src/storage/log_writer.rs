@@ -847,7 +847,7 @@ impl WriteAheadLog {
         }
         for (k, (original, view)) in &current.views {
             if !self.durable.views.get(k).is_some_and(|(_, old)| Arc::ptr_eq(old, view)) {
-                view_info(name, &*catalog.schema_for(Some(&original.0))?, view)?;
+                view_info(name, &*catalog.schema_for(Some(&original.0))?, view, self.version)?;
             }
         }
         for table_macro in [0, 1] {
@@ -1105,7 +1105,7 @@ impl WriteAheadLog {
         for (k, (original, view)) in &current.views {
             let same = self.durable.views.get(k).is_some_and(|(_, old)| Arc::ptr_eq(old, view));
             if !same {
-                let info = view_info(name, &*schema_of(original)?, view)?;
+                let info = view_info(name, &*schema_of(original)?, view, self.version)?;
                 let entry = g::WALCreateView {
                     view: Some(Box::new(info)),
                 };
@@ -1145,7 +1145,8 @@ impl WriteAheadLog {
         flush: bool,
     ) -> Result<bool> {
         let current = Durable::of(catalog);
-        self.check_storable(catalog, name, &current)?;
+        let version = self.version;
+        super::serialization::to_stored::for_version(version, || self.check_storable(catalog, name, &current))?;
         let mut records = crate::execution::profiler::time_metric("storage.commit_local_storage_latency", || {
             self.differences(catalog, name, &current, block_size, ahead)
         })?;

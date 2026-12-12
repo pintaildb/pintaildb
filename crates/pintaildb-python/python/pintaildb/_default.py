@@ -15,7 +15,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional, TypeVar, Union
 
-from pintaildb._pintaildb import Connection, Notebook, Relation
+from pintaildb._pintaildb import Connection, Frame, Notebook, Relation
 from pintaildb._pintaildb import connect as _connect
 from pintaildb._pintaildb import open_notebook as _open_notebook
 from pintaildb.exceptions import InvalidInputException
@@ -311,6 +311,26 @@ def read_parquet(path_or_paths: Any, *, connection: Optional[Connection] = None,
 
 
 from_parquet = read_parquet
+
+
+def frame(source: object, *, connection: Optional[Connection] = None) -> Frame:
+    """A frame over a table or view by name, a Relation, or an Arrow-readable object (pyarrow, pandas, Polars)."""
+    return _connection(connection).frame(source)
+
+
+def scan_parquet(path_or_paths: Any, *, connection: Optional[Connection] = None, **options: Any) -> Frame:
+    """A frame that reads Parquet files."""
+    return _connection(connection).scan_parquet(path_or_paths, **options)
+
+
+def scan_csv(path_or_paths: Any, *, connection: Optional[Connection] = None, **options: Any) -> Frame:
+    """A frame that reads CSV files."""
+    return _connection(connection).scan_csv(path_or_paths, **options)
+
+
+def scan_json(path_or_paths: Any, *, connection: Optional[Connection] = None, **options: Any) -> Frame:
+    """A frame that reads JSON files."""
+    return _connection(connection).scan_json(path_or_paths, **options)
 
 
 def from_arrow(arrow_object: object, *, connection: Optional[Connection] = None) -> Relation:

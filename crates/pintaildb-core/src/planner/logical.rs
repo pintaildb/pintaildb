@@ -370,6 +370,8 @@ pub enum LogicalOperatorKind {
         predicate: Option<BoundExpr>,
         /// the operator its comparisons make, which the end of the optimizer picks
         algorithm: JoinAlgorithm,
+        /// of a SINGLE join, `scalar_subquery_error_on_multiple_rows`: a left row with more than one match fails
+        error_on_multiple_rows: bool,
     },
     /// `LogicalAsOfJoin`: for each left row, the closest right row with `left op right` among those
     /// with equal `conditions` that `predicate` lets through.

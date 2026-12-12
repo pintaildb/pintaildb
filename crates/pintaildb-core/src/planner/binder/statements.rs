@@ -1073,6 +1073,7 @@ impl Binder<'_> {
                 conditions,
                 predicate: None,
                 algorithm: Default::default(),
+                error_on_multiple_rows: false,
             },
             vec![left, right],
         );

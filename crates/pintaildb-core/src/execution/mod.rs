@@ -1051,9 +1051,13 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             conditions,
             predicate,
             algorithm,
-        } => Box::new(join::PhysicalJoin::for_algorithm(
-            types, join_type, conditions, predicate, algorithm, children,
-        )),
+            error_on_multiple_rows,
+        } => {
+            let mut join =
+                join::PhysicalJoin::for_algorithm(types, join_type, conditions, predicate, algorithm, children);
+            join.error_on_multiple_rows = error_on_multiple_rows;
+            Box::new(join)
+        }
         LogicalOperatorKind::AsOfJoin {
             join_type,
             conditions,

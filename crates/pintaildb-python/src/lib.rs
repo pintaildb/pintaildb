@@ -5,6 +5,7 @@
 mod arrow_io;
 mod convert;
 mod error;
+mod frame;
 mod notebook;
 mod params;
 mod pytypes;
@@ -640,7 +641,7 @@ impl PyConnection {
 }
 
 /// A Python value as a SQL literal: a string, number, boolean or `None`, or a list or dict of them.
-fn sql_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
+pub(crate) fn sql_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
     use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
     if value.is_none() {
         return Ok("NULL".to_owned());
@@ -1035,6 +1036,42 @@ impl PyConnection {
         )
     }
 
+    /// A frame (`Frame`) over `source`: a table or view by name, a `Relation`, or an object that can be read as Arrow
+    /// (pyarrow, pandas, Polars, ...).
+    fn frame(slf: &Bound<'_, Self>, source: &Bound<'_, PyAny>) -> PyResult<frame::PyFrame> {
+        frame::frame_of(slf, source)
+    }
+
+    /// A frame of the Parquet file(s) `path_or_paths`; keyword arguments are `read_parquet`'s options.
+    #[pyo3(signature = (path_or_paths, **options))]
+    fn scan_parquet(
+        slf: &Bound<'_, Self>,
+        path_or_paths: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<frame::PyFrame> {
+        frame::scan_of(slf, "read_parquet", path_or_paths, options)
+    }
+
+    /// A frame of the CSV file(s) `path_or_paths`; keyword arguments are `read_csv`'s options.
+    #[pyo3(signature = (path_or_paths, **options))]
+    fn scan_csv(
+        slf: &Bound<'_, Self>,
+        path_or_paths: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<frame::PyFrame> {
+        frame::scan_of(slf, "read_csv", path_or_paths, options)
+    }
+
+    /// A frame of the JSON file(s) `path_or_paths`; keyword arguments are `read_json`'s options.
+    #[pyo3(signature = (path_or_paths, **options))]
+    fn scan_json(
+        slf: &Bound<'_, Self>,
+        path_or_paths: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<frame::PyFrame> {
+        frame::scan_of(slf, "read_json", path_or_paths, options)
+    }
+
     /// The same as `from_arrow`, for a pandas DataFrame.
     fn from_df(slf: &Bound<'_, Self>, df: Bound<'_, PyAny>) -> PyResult<relation::PyRelation> {
         Self::from_arrow(slf, df)
@@ -1358,6 +1395,11 @@ fn setting_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
 
 #[pymodule]
 mod _pintaildb {
+    #[pymodule_export]
+    use super::frame::{
+        _selector, PyDtNamespace, PyExpr, PyFrame, PyGroupBy, PyListNamespace, PySelector, PyStrNamespace, PyThen,
+        PyWhen, all, call, col, concat, exclude, len, lit, row_number, sql_expr, when,
+    };
     #[pymodule_export]
     use super::notebook::{PyNotebook, notebook_main, open_notebook};
     #[pymodule_export]

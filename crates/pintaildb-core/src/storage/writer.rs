@@ -1053,12 +1053,18 @@ pub(super) fn trigger_info(
     Ok(info)
 }
 
-pub(super) fn view_info(catalog: &str, schema: &SchemaCatalogEntry, view: &ViewCatalogEntry) -> Result<g::CreateInfo> {
+pub(super) fn view_info(
+    catalog: &str,
+    schema: &SchemaCatalogEntry,
+    view: &ViewCatalogEntry,
+    version: StorageVersion,
+) -> Result<g::CreateInfo> {
+    let query = to_stored::for_version(version, || to_stored::select_statement(&view.query))?;
     let kind = g::CreateInfoKind::CreateViewInfo(g::CreateViewInfo {
         view_name: view.name.clone(),
         aliases: view.aliases.clone(),
         types: Vec::new(),
-        query: Some(Box::new(to_stored::select_statement(&view.query)?)),
+        query: Some(Box::new(query)),
         names: Vec::new(),
         column_comments: Vec::new(),
         column_comments_map: view
@@ -3724,7 +3730,10 @@ impl<'a> Writer<'a> {
             entries.push(s.into_bytes());
         }
         for view in views {
-            entries.push(simple(catalog_type::VIEW_ENTRY, view_info(&name, schema, &view)?));
+            entries.push(simple(
+                catalog_type::VIEW_ENTRY,
+                view_info(&name, schema, &view, self.version)?,
+            ));
         }
         for table in &tables {
             for index in table.indexes.read().iter() {

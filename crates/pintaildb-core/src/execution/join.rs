@@ -214,6 +214,8 @@ pub struct PhysicalJoin {
     bounds: Vec<(BoundExpr, std::sync::Arc<super::join_filter::TopNFilter>)>,
     /// the name of the operator, if it is not a hash join or a blockwise nested loop join
     operator_name: Option<&'static str>,
+    /// the logger of the statement, which a hash join tells whether it spilled
+    logger: Option<Arc<crate::logging::LogTarget>>,
 }
 
 /// How many positions of the sorted build side a leaf of [`SecondIndex`] has.
@@ -1669,6 +1671,7 @@ impl PhysicalJoin {
             range: Vec::new(),
             bounds: Vec::new(),
             operator_name: None,
+            logger: crate::logging::current_file_logger(),
         }
     }
 
@@ -2253,6 +2256,18 @@ impl PhysicalJoin {
             probe: slot,
             input: kept,
         } = state;
+        // `EmptyResultIfRHSIsEmpty`: without build rows these joins give nothing, and the keys of the probe rows are
+        // not evaluated (a cast of them that would fail does not)
+        if build.total_count == 0
+            && slot.is_none()
+            && kept.is_none()
+            && matches!(
+                self.join_type,
+                JoinType::Inner | JoinType::Right | JoinType::Semi | JoinType::RightSemi | JoinType::RightAnti
+            )
+        {
+            return Ok((empty_chunk(), OperatorResult::NeedMoreInput));
+        }
         // a join that only tells which rows found a match, on one integer or short string key whose build keys are in
         // an array or are few: the rows look their keys up there, with no key or group of each kept
         let kind = key_kind(&self.conditions);
@@ -2482,13 +2497,13 @@ impl PhysicalJoin {
                     Some((sel, matched)) => (0..*matched).map(|i| (left[sel.get(i)], right[sel.get(i)])).collect(),
                     None => left.iter().copied().zip(right.iter().copied()).collect(),
                 };
+                // the baseline's chains put the last row built first, so the match it keeps is the last one
                 for (left, right) in pairs_found {
                     let slot = &mut probe.single[left as usize];
-                    if slot.is_none() {
-                        *slot = Some(right);
-                    } else if self.error_on_multiple_rows {
+                    if slot.is_some() && self.error_on_multiple_rows {
                         return Err(Error::new(ErrorKind::InvalidInput, MULTIPLE_ROWS));
                     }
+                    *slot = Some(right);
                 }
             }
             if !emit_pairs {
@@ -2538,11 +2553,7 @@ impl PhysicalJoin {
 
     /// Whether a left row is done at its first match.
     fn first_match_only(&self) -> bool {
-        match self.join_type {
-            JoinType::Semi | JoinType::Anti | JoinType::Mark => true,
-            JoinType::Single => !self.error_on_multiple_rows,
-            _ => false,
-        }
+        matches!(self.join_type, JoinType::Semi | JoinType::Anti | JoinType::Mark)
     }
 
     /// Looks up the keys of each partition, on up to `threads` threads.
@@ -2993,6 +3004,15 @@ impl PhysicalOperator for PhysicalJoin {
             *spill.build_files.lock() = spill.build.take()?;
         }
         let complete = build.spilled_rows == 0;
+        if self.name() == "HASH_JOIN" {
+            crate::logging::log_operator(
+                self.logger.as_ref(),
+                "HASH_JOIN",
+                "PhysicalHashJoin",
+                "Finalize",
+                &[("external", (!complete).to_string())],
+            );
+        }
         let mut finished = Self::finish_build(&mut build, threads, total_count, has_null_key);
         if !self.range.is_empty() {
             finished.range = Some(self.range_index(&finished.data, finished.count)?);

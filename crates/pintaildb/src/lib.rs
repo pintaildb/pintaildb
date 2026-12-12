@@ -118,6 +118,7 @@ fn arrow_stream(mut on_item: impl FnMut(ArrowStreamItem) -> Result<()>) -> impl 
 }
 pub use arrow_export::{arrow_schema, arrow_schema_of, arrow_type, chunk_batch, chunk_batches, record_batches};
 pub use arrow_import::{arrow_chunks, arrow_into_vector, arrow_logical_type};
+pub mod frame;
 mod instance_cache;
 mod relation;
 pub use relation::{JoinKind, Relation};

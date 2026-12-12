@@ -106,6 +106,7 @@ from the PEP 249 class it belongs under, so `except pintaildb.ProgrammingError` 
 | a `Connection` method | the `#[pymethods]` block in `src/lib.rs`, and its stub in `python/pintaildb/_pintaildb.pyi` |
 | a module-level function | `python/pintaildb/_default.py`, exported from `python/pintaildb/__init__.py` |
 | a `Relation` method | `src/relation.rs`, and its stub |
+| a `Frame` or `Expr` method | `src/frame.rs` (over `pintaildb::frame` in the Rust crate), and its stub |
 | a Python type as a parameter | `to_value` in `src/params.rs` |
 | a SQL type as a Python value | `column` in `src/convert.rs` |
 | an exception | `python/pintaildb/exceptions.py`, mapped from the engine's error kind in `src/error.rs` |
@@ -119,6 +120,8 @@ Every source file, by part.
 | File | What it does |
 |---|---|
 | `python/pintaildb/__init__.py` | The `pintaildb` module: re-exports `Connection` and `Relation` from the native module, `connect` and the module-level functions from `_default`, and the exceptions. |
+| `python/pintaildb/frames.py` | `pintaildb.frames`: the frame API's names (`col`, `lit`, `when`, `len`, `all`, `exclude`, `call`, `sql_expr`, `concat`, `Frame`, `Expr`) from the native module. |
+| `python/pintaildb/selectors.py` | `pintaildb.selectors`: `numeric()`, `string()`, `by_name(...)`, ... as `Selector`s, made by the native `_selector`. |
 | `python/pintaildb/_default.py` | The default connection (an in-memory database opened when first needed): `connect`, `default_connection`, `set_default_connection`, `notebook`, and module-level `execute`, `fetchone`, `fetchall`, ... that run on it or on `connection=`. |
 | `python/pintaildb/__main__.py` | `python -m pintaildb notebook`: the shell's `notebook` command, run with the package. |
 | `python/pintaildb/exceptions.py` | The exceptions: the PEP 249 classes (`Error`, `DatabaseError`, `ProgrammingError`, ...) and the engine's own errors, which derive from them. |
@@ -132,6 +135,7 @@ Every source file, by part.
 |---|---|
 | `src/lib.rs` | The `pintaildb._pintaildb` module: `PyConnection` (`Connection`), the DB-API connection that is its own cursor, with `execute`, the `fetch*` methods, Arrow results, `register`, `append`, `create_function` and `interrupt`. |
 | `src/relation.rs` | `PyRelation` (`Relation`): a query built a step at a time (`filter`, `aggregate`, `join`, ...), bound when made and run when its rows are asked for. |
+| `src/frame.rs` | `PyFrame` (`Frame`), `PyExpr` (`Expr`), `PyGroupBy`, `PyWhen` / `PyThen`, the `str` / `dt` / `list` namespaces, `PySelector` and the functions `col`, `lit`, `when`, `concat`, ...: the Rust frame API for Python. A frame turns into SQL on its connection when its rows are asked for and runs as a `PyRelation` of it. |
 | `src/stream.rs` | Streamed results: `start` runs the query on a thread of its own and sends record batches through a `Channel`, so `fetchmany`, iteration and record batch readers read a result larger than memory. |
 | `src/arrow_io.rs` | Arrow across the Python boundary through `pyo3-arrow`: results out to pyarrow, pandas and Polars, and Python dataframes in (`read`, `ScanState`). |
 | `src/scan.rs` | Python dataframes read as a table function while the query runs: `register` adds the function, `replacement` maps an object's name to it, and only the columns the query reads are converted. |

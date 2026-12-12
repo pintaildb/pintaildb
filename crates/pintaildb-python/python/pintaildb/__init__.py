@@ -14,7 +14,8 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version as _version
 
-from pintaildb._pintaildb import Connection, Notebook, Relation
+from pintaildb._pintaildb import Connection, Expr, Frame, Notebook, Relation
+from pintaildb.frames import col as col, concat as concat, lit as lit, when as when
 from pintaildb._default import (
     connect as connect,
     default_connection as default_connection,
@@ -53,6 +54,10 @@ from pintaildb._default import (
     read_json as read_json,
     read_parquet as read_parquet,
     from_parquet as from_parquet,
+    frame as frame,
+    scan_parquet as scan_parquet,
+    scan_csv as scan_csv,
+    scan_json as scan_json,
     from_arrow as from_arrow,
     arrow as arrow,
     from_df as from_df,
@@ -113,6 +118,16 @@ __all__ = [
     "Connection",
     "Notebook",
     "Relation",
+    "Expr",
+    "Frame",
+    "col",
+    "lit",
+    "when",
+    "concat",
+    "frame",
+    "scan_parquet",
+    "scan_csv",
+    "scan_json",
     "connect",
     "default_connection",
     "set_default_connection",
