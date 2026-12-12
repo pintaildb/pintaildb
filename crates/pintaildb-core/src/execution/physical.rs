@@ -6293,9 +6293,12 @@ impl PhysicalAggregate {
                     }
                     let groups = state.states[i].len();
                     let clustered = clustered
-                        .get_or_insert_with(|| match &found.narrow {
-                            Some(ids) => ClusteredRows::of_bytes(ids, groups),
-                            None => ClusteredRows::new(found.ids(), groups),
+                        .get_or_insert_with(|| match (&found.codes, &found.narrow) {
+                            (Some((codes, groups_of, entry_rows)), _) => {
+                                ClusteredRows::of_codes(codes, found.rows, groups_of, entry_rows, groups)
+                            }
+                            (None, Some(ids)) => ClusteredRows::of_bytes(ids, groups),
+                            (None, None) => ClusteredRows::new(found.ids(), groups),
                         })
                         .as_ref()
                         .filter(|_| !ungrouped);
@@ -6409,6 +6412,10 @@ const _: () = assert!(SMALL_DICTIONARY_COMBINATIONS.is_power_of_two());
 /// The groups of the rows of a chunk whose group columns are the dictionaries `map` has the groups of the
 /// combinations of ([`AggregateSinkState::dictionary_groups`]), in one pass over their indices. `None` where a row
 /// has a combination `map` has no group of yet, or a dictionary has no indices to read.
+/// Up to this many entries of the one dictionary a chunk is grouped by, [`known_dictionary_groups`] leaves the groups
+/// of the rows as their dictionary indices (`ClusteredRows::of_codes`).
+const DICTIONARY_CODE_GROUPS: usize = crate::function::aggregates::CODE_ENTRIES;
+
 fn known_dictionary_groups(
     dictionaries: &[(&SelectionVector, usize)],
     map: &[u32],
@@ -6426,6 +6433,38 @@ fn known_dictionary_groups(
         .iter()
         .map(|(sel, _)| sel.indices().map(|indices| &indices[..count]))
         .collect::<Option<_>>()?;
+    // of one dictionary of few entries, each of a known group: the rows' groups are left as their indices
+    if let ([(sel, entries)], [indices]) = (dictionaries, indices.as_slice())
+        && *entries <= DICTIONARY_CODE_GROUPS
+        && let Some(groups_of) = map.get(..*entries)
+        && (indices.iter().fold(0, |all, &index| all | index) as usize) < DICTIONARY_CODE_GROUPS
+    {
+        // the rows of each entry; those the rows use must all be of known groups, and an entry no row uses, as the
+        // NULL often is, may have none
+        let entry_rows = crate::function::aggregates::count_codes(indices);
+        let used = entry_rows
+            .iter()
+            .enumerate()
+            .filter(|&(_, &rows)| rows > 0)
+            .fold(0u64, |used, (entry, _)| used | 1 << entry);
+        let known = groups_of
+            .iter()
+            .enumerate()
+            .filter(|&(_, &group)| (group as usize) < groups)
+            .fold(0u64, |known, (entry, _)| known | 1 << entry);
+        if used & !known == 0 {
+            let groups_of = groups_of
+                .iter()
+                .map(|&group| if (group as usize) < groups { group } else { 0 })
+                .collect();
+            return Some(RowGroups {
+                narrow: None,
+                wide: std::cell::OnceCell::new(),
+                rows: count,
+                codes: Some(((*sel).clone(), groups_of, entry_rows)),
+            });
+        }
+    }
     if groups <= usize::from(u8::MAX) {
         // a group not known yet is `u32::MAX`, which sets bits no group below 256 has
         let mut seen = 0u32;
@@ -6469,6 +6508,13 @@ struct RowGroups {
     /// The rows of the chunk, all of group 0 when neither of the above is given: an aggregate without groups,
     /// whose ids are made only if something reads them.
     rows: usize,
+    /// of a chunk grouped by one dictionary column of few entries, every one of a known group: the dictionary index
+    /// of each row and the group of each entry, from which the ids are made only if something needs them
+    codes: Option<(
+        SelectionVector,
+        Vec<u32>,
+        [u32; crate::function::aggregates::CODE_ENTRIES],
+    )>,
 }
 
 impl RowGroups {
@@ -6477,6 +6523,7 @@ impl RowGroups {
             narrow: None,
             rows: ids.len(),
             wide: std::cell::OnceCell::from(ids),
+            codes: None,
         }
     }
 
@@ -6485,6 +6532,7 @@ impl RowGroups {
             rows: ids.len(),
             narrow: Some(Arc::new(ids)),
             wide: std::cell::OnceCell::new(),
+            codes: None,
         }
     }
 
@@ -6493,14 +6541,18 @@ impl RowGroups {
             narrow: None,
             wide: std::cell::OnceCell::new(),
             rows,
+            codes: None,
         }
     }
 
     fn ids(&self) -> &[usize] {
         self.wide
-            .get_or_init(|| match self.narrow.as_deref().map(Vec::as_slice) {
-                Some(narrow) => narrow.iter().map(|&id| usize::from(id)).collect(),
-                None => vec![0; self.rows],
+            .get_or_init(|| match (self.narrow.as_deref().map(Vec::as_slice), &self.codes) {
+                (Some(narrow), _) => narrow.iter().map(|&id| usize::from(id)).collect(),
+                (None, Some((codes, groups_of, _))) => {
+                    (0..self.rows).map(|row| groups_of[codes.get(row)] as usize).collect()
+                }
+                (None, None) => vec![0; self.rows],
             })
     }
 }

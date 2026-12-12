@@ -493,6 +493,8 @@ struct ColumnReader {
     /// scratch: dictionary indices and definition levels of a batch
     indices: Vec<u32>,
     levels: Vec<u32>,
+    /// the vector of numbers given out last, kept to be written over by the next batch
+    spare: Option<Vector>,
 }
 
 /// The PLAIN values `pos..` of `buf` of a fixed width, `count` of them.
@@ -516,6 +518,7 @@ impl ColumnReader {
             page: None,
             indices: Vec::new(),
             levels: Vec::new(),
+            spare: None,
         })
     }
 
@@ -635,7 +638,16 @@ impl ColumnReader {
 
     /// The next `count` rows of the column, as a vector of its type.
     fn read(&mut self, count: usize) -> Result<Vector> {
-        let mut vector = Vector::new(self.column.ty.clone(), count);
+        // strings are made at the end, from `strings`, with their own validity
+        let is_string = self.column.kind == Kind::String;
+        // the vector of the batch before, written over where nothing else holds it any more (`VectorCache`)
+        let mut vector = match self.spare.take() {
+            Some(mut spare) if !is_string && spare.capacity() == count => {
+                spare.prepare_flat(count);
+                spare
+            }
+            _ => Vector::new(self.column.ty.clone(), if is_string { 0 } else { count }),
+        };
         let mut strings = match self.column.kind {
             Kind::String => Some(StringRows::Indices(Vec::with_capacity(count))),
             _ => None,
@@ -658,16 +670,15 @@ impl ColumnReader {
                 Some(levels) => {
                     self.levels.resize(take, 0);
                     levels.read(&mut self.levels)?;
-                    let validity = vector.validity_mut();
-                    let mut valid = 0;
-                    for (row, &level) in self.levels.iter().enumerate() {
-                        if level == 0 {
-                            validity.set_invalid(done + row);
-                        } else {
-                            valid += 1;
+                    if !is_string {
+                        let validity = vector.validity_mut();
+                        for (row, &level) in self.levels.iter().enumerate() {
+                            if level == 0 {
+                                validity.set_invalid(done + row);
+                            }
                         }
                     }
-                    valid
+                    self.levels.iter().filter(|&&level| level != 0).count()
                 }
                 None => take,
             };
@@ -752,6 +763,23 @@ impl ColumnReader {
                         other => unreachable!("no column of {other:?} is read natively"),
                     }
                 }
+                (Values::Dictionary(runs), Kind::String)
+                    if all_valid
+                        && matches!(strings, Some(StringRows::Indices(_)))
+                        && matches!(self.dictionary, Some(Dictionary::Strings { .. })) =>
+                {
+                    // the indices of strings, unpacked into those of the batch's dictionary vector
+                    let entries = self.dictionary.as_ref().map_or(0, Dictionary::len);
+                    let Some(StringRows::Indices(out)) = strings.as_mut() else {
+                        unreachable!("matched above")
+                    };
+                    let start = out.len();
+                    out.resize(start + take, 0);
+                    runs.read(&mut out[start..])?;
+                    if out[start..].iter().any(|&index| index as usize >= entries) {
+                        return Err(corrupt("a dictionary index past the dictionary"));
+                    }
+                }
                 (Values::Dictionary(runs), _) => {
                     self.indices.resize(valid, 0);
                     runs.read(&mut self.indices)?;
@@ -799,7 +827,11 @@ impl ColumnReader {
             Some(StringRows::Indices(indices)) => {
                 let Some(Dictionary::Strings { child, hashes }) = &self.dictionary else {
                     // a chunk of no rows, or every row NULL in plain pages
-                    return Ok(vector);
+                    let mut nulls = Vector::new(self.column.ty.clone(), count);
+                    for row in 0..count {
+                        nulls.validity_mut().set_invalid(row);
+                    }
+                    return Ok(nulls);
                 };
                 let mut dictionary = child.clone();
                 dictionary.slice(&SelectionVector::from_vec(indices), count);
@@ -820,7 +852,10 @@ impl ColumnReader {
                 }
                 Ok(flat)
             }
-            None => Ok(vector),
+            None => {
+                self.spare = Some(vector.clone());
+                Ok(vector)
+            }
         }
     }
 }
