@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Attached databases
+
+- `SET checkpoint_on_detach` (`ENABLED`, `DISABLED`, `DEFAULT`) decides whether DETACH checkpoints the database;
+  by default `checkpoint_on_shutdown` does.
+- ATTACH of a file whose database was detached while a transaction still holds it fails with "in the process of
+  being detached", instead of opening the file twice.
+- `RECOVERY_MODE NO_WAL_WRITES` keeps a replayed log until the next CHECKPOINT.
+- httpfs is loaded on its own only where `autoload_known_extensions` is on, so without it, writing an encrypted
+  database needs `force_mbedtls_unsafe`.
+- `DROP MACRO` fails if a table's generated column calls the macro, and drops the table under CASCADE.
+- `COPY FROM DATABASE ... (SCHEMA)` copies each sequence's current value; `DROP SEQUENCE` finds the tables of other
+  schemas that use it; a name that is both a schema and another attached database is an ambiguous reference.
+
 ### Joins
 
 - `JOIN BY (TYPE single)` works: each left row gets its one match or NULLs. More than one match is an error unless
