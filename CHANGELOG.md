@@ -2,84 +2,168 @@
 
 ## Unreleased
 
-### Attached databases
+### Changes that may need attention
 
-- `SET checkpoint_on_detach` (`ENABLED`, `DISABLED`, `DEFAULT`) decides whether DETACH checkpoints the database;
-  by default `checkpoint_on_shutdown` does.
-- ATTACH of a file whose database was detached while a transaction still holds it fails with "in the process of
-  being detached", instead of opening the file twice.
-- `RECOVERY_MODE NO_WAL_WRITES` keeps a replayed log until the next CHECKPOINT.
-- httpfs is loaded on its own only where `autoload_known_extensions` is on, so without it, writing an encrypted
-  database needs `force_mbedtls_unsafe`.
-- `DROP MACRO` fails if a table's generated column calls the macro, and drops the table under CASCADE.
-- `COPY FROM DATABASE ... (SCHEMA)` copies each sequence's current value; `DROP SEQUENCE` finds the tables of other
-  schemas that use it; a name that is both a schema and another attached database is an ambiguous reference.
+- Python: `df()` and `fetchdf()` give DECIMAL columns as `float64` and DATE columns as `datetime64[us]`, where they
+  gave a `decimal.Decimal` or `datetime.date` object for each value. A `float64` does not hold every decimal exactly:
+  `arrow()` and `pl()` keep the exact decimals, and the dates.
+- Python: two `pintaildb.connect()` calls on the same file in one process are connections to one database (see
+  Python below). Connecting with another `read_only` than the open database has raises `ConnectionException`.
+- `SET GLOBAL schema`, `SET GLOBAL search_path` and their `RESET GLOBAL` fail, as these are settings of the session.
+  They were taken as settings of the session.
+- A bare name given to a table function (`glob(file.csv)`) logs a deprecation warning, which is an error under
+  `warnings_as_errors`. Write it as a string (`glob('file.csv')`), or see `table_function_identifier_conversion`
+  under COPY and table functions.
 
-### Joins
+### DataFrame API
 
+Queries can be written as method chains over typed expressions, as in Polars, from Python and from Rust. A frame
+turns into the same statement SQL parses to, so it is planned and optimized as that SQL is. The manual has a chapter
+on it, Frames.
+
+- Python: `con.frame(...)` (a table, a Relation or a pandas, Polars or pyarrow frame), `con.scan_parquet`,
+  `scan_csv` and `scan_json` start a frame. Its steps are `filter(col("price") > 3)`, `select`,
+  `with_columns(total=col("price") * col("qty"))`, `drop`, `rename`, `group_by(...).agg(...)` (with
+  `maintain_order=True` to keep the groups in the order they first come), `sort`, `head` / `slice` / `tail`,
+  `unique`, `join` (inner, left, right, full, semi, anti, cross, with expressions as keys:
+  `left_on=col("name").str.to_lowercase()`), `join_asof`, `concat`, `union`, `intersect`, `except_`, `pivot`,
+  `unpivot`, `explode`, `fill_null`, `drop_nulls`, `with_row_index`, `sample` and `cache`. `collect()` /
+  `to_arrow()`, `to_pandas()`, `to_polars()`, `fetchall()`, `show()`, `write_parquet()` and `write_csv()` run it;
+  `sql()` and `explain()` show it.
+- Python expressions: `col`, `lit`, `when` and `concat` are in `pintaildb`, and `pintaildb.frames` has the rest
+  (`len`, `all`, `exclude`, `call`, `sql_expr`). Windows (`col("price").sum().over("region")`,
+  `over(order_by=...)`, `rank`, `row_number`, `shift`, `diff`, `cum_sum` / `cum_count` / `cum_min` / `cum_max`,
+  `forward_fill` / `backward_fill`), the `Expr.str`, `Expr.dt` and `Expr.list` namespaces, and
+  `pintaildb.selectors` (`numeric()`, `string()`, `by_name()`, `matches()`, ..., combined with `|`, `&`, `-`, `~`).
+  The type stubs match the module under `mypy.stubtest`.
+- A frame's errors name the step that causes them: ``Binder Error: in `select` (step 3): Referenced column
+  "pricee" not found``. In Rust, `Frame::diagnose` gives the first step that doesn't bind.
+- Rust: `pintaildb::frame` has the same steps and expressions. `Frame::table`, `scan_parquet`, `scan_csv`,
+  `scan_json`, `sql` and `values` start a frame; `collect`, `to_arrow`, `stream_arrow`, `schema`, `explain`,
+  `to_sql`, `create_table`, `write_parquet` and `write_csv` run or show it. Expressions are `col`, `lit`,
+  `when(...).then(...).otherwise(...)`, operators (`+ - * / % ! & |`), comparisons, casts, aggregates, windows
+  (`Expr::over`, `over_ordered`, ...), `Expr::str()` / `dt()` / `list()`, selectors (`frame::selectors`) and
+  `call(name, args)` for any function.
+- Rust: `Connection::query_statement` runs a statement already parsed or built from parts (`pintaildb::ast`), as
+  running its text would; `prepare_parsed` prepares one, which gives the names and types of its result without
+  running it, and `query_statement_arrow`, `query_statement_stream` and `query_statement_arrow_stream` give its rows
+  as their text counterparts do. `Connection::parse` and `Connection::parse_expression` parse with the session's
+  settings (`integer_division`, `preserve_identifier_case`, ...); `pintaildb_parser::parse_expression` parses one
+  select-list expression.
+
+### SQL
+
+- Syntax errors carry a hint on a second line, found by re-parsing the statement with one token changed: `Did you
+  mean "GROUP"?` for a misspelled keyword, `Missing ","` or `Missing ")"`, `Unexpected "WHERE"` for a doubled or
+  stray token, or what was expected there (`Expected an expression`). The caret points at the token the hint is
+  about.
 - `JOIN BY (TYPE single)` works: each left row gets its one match or NULLs. More than one match is an error unless
   `scalar_subquery_error_on_multiple_rows` is off, and then the row gets the last match, as a scalar subquery does.
   `EXPLAIN (SQL)` writes it as `JOIN BY (TYPE SINGLE)`.
-- A join whose right side has no rows no longer evaluates the join keys of the left side, so a key cast that would
-  fail (`BOOLEAN` to `DATE`) does not.
-- `CREATE VIEW` and `CREATE MACRO` with a NEAREST join in a database of a storage version before v2.0.0 fail, instead
-  of writing what the file can't hold.
-
-### Rust API
-
-- `pintaildb::frame`: `Frame::union`, `intersect`, `except`, `join_on` (expression keys) and
-  `GroupBy::maintain_order`; `explode` of several columns refuses lists of different lengths.
-- `pintaildb::frame`: errors name the frame step that causes them (``in `filter` (step 2): ...``), and
-  `Frame::diagnose` gives the first step that doesn't bind.
-- `pintaildb::frame`: windows (`Expr::over`, `over_ordered`, `rank`, `dense_rank`, `row_number`, `shift`, `diff`,
-  the cumulative functions, `forward_fill`, `backward_fill`), `Expr::str()` / `dt()` / `list()`, selectors
-  (`frame::selectors`), and `Frame::join_asof`, `pivot`, `unpivot`, `explode`, `fill_null`, `drop_nulls`,
-  `with_row_index`, `tail`, `sample`, `cache`, `create_table`, `write_parquet` and `write_csv`.
-- `Connection::query_statement` runs a statement already parsed or built from parts (`pintaildb::ast`), as running its
-  text would; `prepare_parsed` prepares one, which gives the names and types of its result without running it, and
-  `query_statement_arrow`, `query_statement_stream` and `query_statement_arrow_stream` give its rows as their text
-  counterparts do. `Connection::parse` and `Connection::parse_expression` parse with the session's settings
-  (`integer_division`, `preserve_identifier_case`, ...); `pintaildb_parser::parse_expression` parses one
-  select-list expression. These are the base of the DataFrame API (`docs/DATAFRAME_DESIGN.md`).
-- `pintaildb::frame`: queries as method chains over typed expressions, as in Polars. `Frame::table`, `scan_parquet`,
-  `scan_csv`, `scan_json`, `sql` and `values` start one; `filter`, `select`, `with_columns`, `drop`, `rename`,
-  `group_by(...).agg(...)`, `sort`, `limit`/`slice`, `unique`, `join` (inner, left, right, full, semi, anti),
-  `cross_join` and `concat` (vertical, diagonal) build on it; `collect`, `to_arrow`, `stream_arrow`, `schema`,
-  `explain` and `to_sql` run or show it. Expressions are `col`, `lit`, `when(...).then(...).otherwise(...)`,
-  operators (`+ - * / % ! & |`), comparisons, casts, aggregates and `call(name, args)` for any function. A frame
-  turns into the same statement SQL parses to, so it is planned and optimized as that SQL is.
-
-### SQL export and recursive CTEs
-
-- `EXPLAIN (SQL)` names a `date_part` call with a constant part after the part's own function for every type
-  (`main.epoch(ts)`), spells `test_all_types(...)` as the call rather than its rows, and leaves the unread columns
-  of DESCRIBE and SHOW rows out. It refuses a Parquet scan that computes `strlen` or `octet_length` itself.
+- `EXPLAIN` works in a prepared statement. It failed with "EXPLAIN statements is not yet ported" whenever it went
+  through one: run with parameters, from Python's `execute()` with values or `con.sql()` with `params=`, and
+  `Relation.explain()` of a relation made with `params=`.
+- EXPLAIN works on statements that have no query plan (`ALTER`, `SET`, `ATTACH`, `PREPARE`, `CHECKPOINT`, ...),
+  showing one operator of the statement's name, and shows the percentage of `LIMIT x%`.
+- `@x` is the absolute value of `x`, as `abs(x)`.
+- `*COLUMNS(...)` and `UNPACK(expr)` repeat the expression around the star for each column (`[UNPACK(a +
+  COLUMNS(['a', 'b']))]` is `[a + a, a + b]`), and an UNPACK without a star, or inside another, is an error.
+- `ANALYZE t` and `VACUUM t` count the distinct values of all rows of the table's columns (or the columns named),
+  so `stats()` and the join order see a closer `approx_unique` than the sample taken as rows are inserted. They
+  checked their arguments and did nothing else.
 - A recursive CTE declared `MATERIALIZED`, or any recursive CTE when `cte_inlining` is disabled, runs to the end even
   when a LIMIT reads only part of it, so an error in a later round is raised.
 - A recursive CTE with USING KEY runs its recursive part once even when the anchor has no rows.
+- A join whose right side has no rows no longer evaluates the join keys of the left side, so a key cast that would
+  fail (`BOOLEAN` to `DATE`) does not.
+- `EXPLAIN (SQL)` names a `date_part` call with a constant part after the part's own function for every type
+  (`main.epoch(ts)`), spells `test_all_types(...)` as the call rather than its rows, and leaves the unread columns
+  of DESCRIBE and SHOW rows out. It refuses a Parquet scan that computes `strlen` or `octet_length` itself.
+- `FROM t AT (VERSION => ...)` fails with "Catalog type does not support time travel", or with "AT clause cannot
+  contain column names" or "... subqueries". It gave "AT clauses is not yet ported".
+- `COPY ... (FORMAT name)` of a format no COPY function has fails with "Copy Function with name ... does not
+  exist!". `CREATE TABLE ... PARTITIONED BY` / `SORTED BY` say which clause is not supported.
+- `CONNECT` and `DISCONNECT` say why they fail, as no database in PintailDB supports `CONNECT`: `CONNECT name` says
+  the database is not attached or does not support CONNECT, and `DISCONNECT` that there is no active CONNECT. They
+  said they were not yet ported.
+- Transaction conflicts quote the table name: `attempting to insert into table "t"`.
 
-### Storage
+### Python
 
-- A checkpoint cuts the free blocks at the end of the database file off it, so the file shrinks after a DROP.
-- A scan of an RLE column gives constant vectors where a whole vector is one run.
-- `pintaildb_memory()` counts the blocks of overflow strings and ZSTD pages as `OVERFLOW_STRINGS`, and
-  `pragma_storage_info(..., include_segment_info = true)` lists their block ids.
-- A VARIANT column is refused as the key of an index or a UNIQUE or PRIMARY KEY constraint.
-- `force_compression = 'roaring'` on a BOOLEAN column of a file before v1.5.0 stores it uncompressed.
-- The profiling metric `storage.wal_replay_entry_count` counts every entry of the log, its version and commits too.
+- Two `pintaildb.connect()` calls on the same file in one process are connections to one database, as cursors are, so
+  each sees the other's commits. They opened two separate databases on the file, and the one to close last undid the
+  other's commits. `Database::open_shared` in the Rust API does the same.
+- `close()` and the end of a `with` block close the database when that was its last connection: the write-ahead log
+  goes into the file, and the file can be opened again read-only. The database stayed open until Python collected
+  the connection object.
+- Two streaming results open at once no longer hang: `execute()` of a large query on one connection or cursor, then
+  on another, never returned on a machine with 8 or more cores (`SET threads` at the number of cores). The first
+  query, with nobody reading its rows, held all the threads, so the second got none. The same held for
+  `query_stream` in Rust.
+- A relation's `fetchmany` gives `[]` once when its rows run out, so a `while rows := rel.fetchmany(n)` loop ends. It
+  ran the query again after the last rows, unless the number of rows was a multiple of `n`. `fetchall`, `df()` and
+  `arrow()` after the last rows give none, where they ran the query again.
+- Results reach Python faster: the record batches are made on several threads, string columns are copied in one
+  piece, and `df()`'s float and datetime columns are made batch by batch on all threads. Of a Parquet file of 9.6
+  million rows with 4 DECIMAL and 3 DATE columns, `fetchdf()` takes 0.7 s, where it took 7 to 9 s (with the new
+  types of DECIMAL and DATE columns above), `to_arrow_table()` 0.4 s (1.4 s) and `pl()` 0.7 s (1.6 s).
 
 ### Notebook
 
 - The **Tables** panel can drop a table or view: the bin at the right of its row asks first, then runs `DROP TABLE` or
   `DROP VIEW` on the notebook's connection. A drop the database refuses says why and keeps the table.
-- **Run this and the cells that read name**, in a named SQL cell's ⋯ menu and in Commands, runs the cell and every cell
-  that reads its result, directly or through other named cells. Each cell runs after the cells it reads, not in the
-  notebook's order, so a cell that joins two named results runs after both, even when it is above them. **Run the N
-  cells that read it**, a changed input and **Run the cells that are out of date** use the same order; before, a
-  reader placed above what it reads ran first and failed.
+- **Run this and the cells that read name**, in a named SQL cell's ⋯ menu and in Commands, runs the cell and every
+  cell that reads its result, directly or through other named cells. Each cell runs after the cells it reads, not in
+  the notebook's order, so a cell that joins two named results runs after both, even when it is above them. **Run
+  the N cells that read it**, a changed input and **Run the cells that are out of date** use the same order; before,
+  a reader placed above what it reads ran first and failed.
+
+### Extensions
+
+- Extension files can be signed. `pintaildb-pack keygen` makes an ed25519 key pair, `--sign KEY` signs while
+  packing, `pintaildb-pack sign` signs a packed file and `pintaildb-pack info` shows who signed one. A file signed
+  by a key in the new setting `trusted_extension_keys` loads without `allow_unsigned_extensions`. A file changed
+  after it was signed is refused even with unsigned extensions allowed; one signed by a key that is not trusted
+  loads only as an unsigned one would. Signed files were refused before.
+- `LOAD` of a file that is not a `.pintaildb_extension` file fails with a Permission Error that says so. It gave
+  "IO Error: Extension ... not found", or "LOAD statements is not yet ported" for a path without a folder.
+- `LOAD` of a name that is neither built in nor installed fails with "Extension "name" not found." and the known
+  extensions closest to it (`LOAD motherduk` suggests motherduck). It gave "LOAD statements is not yet ported".
+- `ATTACH` of a database file for writing refuses names reserved for extension files (`name.pintaildb_extension`,
+  `name.pintaildb_extension.info`), as `COPY ... TO` does. The check ignores case in both.
+
+### Attached databases and storage
+
+- `SET checkpoint_on_detach` (`ENABLED`, `DISABLED`, `DEFAULT`) decides whether DETACH checkpoints the database;
+  by default `checkpoint_on_shutdown` does.
+- ATTACH of a file whose database was detached while a transaction still holds it fails with "in the process of
+  being detached", instead of opening the file twice.
+- A checkpoint cuts the free blocks at the end of the database file off it, so the file shrinks after a DROP.
+- `RECOVERY_MODE NO_WAL_WRITES` keeps a replayed log until the next CHECKPOINT.
+- With `autoload_known_extensions` off, httpfs is no longer loaded on its own, so writing an encrypted database
+  needs `force_mbedtls_unsafe`.
+- `DROP MACRO` fails if a table's generated column calls the macro, and drops the table under CASCADE.
+- `COPY FROM DATABASE ... (SCHEMA)` copies each sequence's current value; `DROP SEQUENCE` finds the tables of other
+  schemas that use it; a name that is both a schema and another attached database is an ambiguous reference.
+- `CREATE VIEW` and `CREATE MACRO` with a NEAREST join in a database of a storage version before v2.0.0 fail, instead
+  of writing what the file can't hold.
+- A VARIANT column is refused as the key of an index or a UNIQUE or PRIMARY KEY constraint.
+- `force_compression = 'roaring'` on a BOOLEAN column of a file before v1.5.0 stores it uncompressed.
+- `pintaildb_memory()` counts the blocks of overflow strings and ZSTD pages as `OVERFLOW_STRINGS`, and
+  `pragma_storage_info(..., include_segment_info = true)` lists their block ids.
 
 ### COPY and table functions
 
+- `read_csv` and `read_json` with the `schema` option read files whose columns differ: each file is mapped onto the
+  schema by its own column names, and a column a file lacks gets the schema's default. `read_csv` failed with
+  "Schema mismatch between globbed files"; `read_json` did not take the option.
+- A file given as a STRUCT (or VARIANT) of its `filename` and options is read as it is, not as a glob pattern, by
+  `read_csv`, `read_json`, `read_parquet` and `glob`. The options `footer_size`, `file_size`,
+  `validate_external_file_cache`, `force_full_download` and `last_modified` must have a value of their type, and
+  `read_parquet` checks `footer_size` against the file and refuses an `encryption_key` for a file that is not
+  encrypted. `read_csv`, `read_json` and `glob` did not take STRUCTs.
+- `read_csv(..., file_row_number=true)` and `read_json(..., file_row_number=true)` fail with "The file_row_number
+  option is not supported by this reader", as only Parquet has the column. They said it was not yet ported.
 - `table_function_identifier_conversion` works: a bare name given to a table function (`glob(file.csv)`) is still
   read as its text but logs a deprecation warning (an error under `warnings_as_errors`); `ENABLE_IMPLICIT_STRING`
   takes it silently and `DISABLE_IMPLICIT_STRING` refuses it. The column lists of COPY (`PARTITION_BY p`,
@@ -89,155 +173,48 @@
   without one.
 - `PER_THREAD_OUTPUT` writes a file for each thread (it wrote one), and with `USE_TMP_FILE false` the file is
   emptied when the copy starts, so a query that fails leaves no old contents behind.
-- With `enable_profiling` in the `query_tree` format and a `profiling_output` file, the text profile (its total
-  time and operator tree) is written to the file; nothing was written before.
 
 ### Logging and profiling
 
-- `SET warnings_as_errors = true` is refused while logging is off, as there is no logger to turn warnings into
-  errors, and NULL is refused.
+- Profiles are written to `profiling_output` in the `html`, `compact`, `graphviz`, `mermaid` and `yaml` formats
+  too, not only `json`, and in the `query_tree` format the text profile (its total time and operator tree) is
+  written there too, where nothing was. The operator tree of a profile starts at `RESULT_COLLECTOR`, and profiles
+  have `parser.total_time`, `planner.binding_time` and the physical planner's `column_binding`, `create_plan` and
+  `resolve_types`. The bytes COPY TO writes count in `io.total_bytes_written`.
+- With `Metrics` logging on, a profiled query logs each tracked metric with its value, and the timing metrics with
+  their start and end time. The metric `storage.wal_replay_entry_count` counts every entry of the log, its version
+  and commits too.
 - A query that applies OFFSET to rows whose order is not fixed logs a warning that suggests an ORDER BY.
 - A failed `LOAD` logs `Failed to load extension <name>: <error>` at INFO.
 - The database file logs its opening, its writes (with size and position) and its closing as `FileSystem` trace
   entries.
-- Profiles are written to `profiling_output` in the `html`, `compact`, `graphviz`, `mermaid` and `yaml` formats
-  too, not only `json`. The operator tree of a profile starts at `RESULT_COLLECTOR`, and profiles have
-  `parser.total_time`, `planner.binding_time` and the physical planner's `column_binding`, `create_plan` and
-  `resolve_types`. The bytes COPY TO writes count in `io.total_bytes_written`.
-- With `Metrics` logging on, a profiled query logs each tracked metric with its value, and the timing metrics with
-  their start and end time.
-- EXPLAIN works on statements that have no query plan (`ALTER`, `SET`, `ATTACH`, `PREPARE`, `CHECKPOINT`, ...),
-  showing one operator of the statement's name, and shows the percentage of `LIMIT x%`.
-
-### Extensions
-
-- Extension files can be signed. `pintaildb-pack keygen` makes an ed25519 key pair, `--sign KEY` signs while
-  packing, `pintaildb-pack sign` signs a packed file and `pintaildb-pack info` shows who signed one. A file signed
-  by a key in the new setting `trusted_extension_keys` loads without `allow_unsigned_extensions`. A file changed
-  after it was signed is refused even with unsigned extensions allowed; one signed by a key that is not trusted
-  loads only as an unsigned one would. Signed files were refused before.
-
-### SQL
-
-- Syntax errors carry a hint on a second line, found by re-parsing the statement with one token changed: `Did you
-  mean "GROUP"?` for a misspelled keyword, `Missing ","` or `Missing ")"`, `Unexpected "WHERE"` for a doubled or
-  stray token, or what was expected there (`Expected an expression`). The caret points at the token the hint is
-  about.
-- `@x` is the absolute value of `x`, as `abs(x)`.
-- `*COLUMNS(...)` and `UNPACK(expr)` repeat the expression around the star for each column (`[UNPACK(a +
-  COLUMNS(['a', 'b']))]` is `[a + a, a + b]`), and an UNPACK without a star, or inside another, is an error.
-- `FROM t AT (VERSION => ...)` fails with "Catalog type does not support time travel", or with "AT clause cannot
-  contain column names" or "... subqueries". It gave "AT clauses is not yet ported".
-- `COPY ... (FORMAT name)` of a format no COPY function has fails with "Copy Function with name ... does not
-  exist!". `CREATE TABLE ... PARTITIONED BY` / `SORTED BY` say which clause is not supported.
-- Transaction conflicts quote the table name: `attempting to insert into table "t"`.
-
-- `EXPLAIN` works in a prepared statement. It failed with "EXPLAIN statements is not yet ported" whenever it went
-  through one: run with parameters, from Python's `execute()` with values or `con.sql()` with `params=`, and
-  `Relation.explain()` of a relation made with `params=`.
-- `LOAD` of a file that is not a `.pintaildb_extension` file fails with a Permission Error that says so. It gave
-  "IO Error: Extension ... not found", or "LOAD statements is not yet ported" for a path without a folder.
-- `LOAD` of a name that is neither built in nor installed fails with "Extension "name" not found." and the known
-  extensions closest to it (`LOAD motherduk` suggests motherduck). It gave "LOAD statements is not yet ported".
-- `ATTACH` of a database file for writing refuses names reserved for extension files (`name.pintaildb_extension`,
-  `name.pintaildb_extension.info`), as `COPY ... TO` does. The check ignores case in both.
-- `ANALYZE t` and `VACUUM t` count the distinct values of all rows of the table's columns (or the columns named),
-  so `stats()` and the join order see a closer `approx_unique` than the sample taken as rows are inserted. They
-  checked their arguments and did nothing else.
-- `read_csv` and `read_json` with the `schema` option read files whose columns differ: each file is mapped onto the
-  schema by its own column names, and a column a file lacks gets the schema's default. `read_csv` failed with
-  "Schema mismatch between globbed files"; `read_json` did not take the option.
-- A file given as a STRUCT (or VARIANT) of its `filename` and options is read as it is, not as a glob pattern, by
-  `read_csv`, `read_json`, `read_parquet` and `glob`. The options C++ reads back (`footer_size`, `file_size`,
-  `validate_external_file_cache`, `force_full_download`, `last_modified`) must have a value of their type, and
-  `read_parquet` checks `footer_size` against the file and refuses an `encryption_key` for a file that is not
-  encrypted. `read_csv`, `read_json` and `glob` did not take STRUCTs.
-- `read_csv(..., file_row_number=true)` and `read_json(..., file_row_number=true)` fail with "The file_row_number
-  option is not supported by this reader", as only Parquet has the column. They said it was not yet ported.
-- `CONNECT` and `DISCONNECT` give the errors C++ gives when no database supports `CONNECT`, which none in PintailDB
-  does: `CONNECT name` says the database is not attached or does not support CONNECT, and `DISCONNECT` that there
-  is no active CONNECT. They said they were not yet ported.
-- `SET GLOBAL schema`, `SET GLOBAL search_path` and their `RESET GLOBAL` fail, as these are settings of the session.
-  They were taken as settings of the session.
-
-### Python
-
-- Frames: a value on the left of `//` and `%` with an expression (`100 // col("a")`), and of `-`, `/`, `&`, `|`
-  with a selector (`1 - cs.numeric()`), now works; the operator stubs match the module under `mypy.stubtest`.
-- Frames: `union`, `intersect` and `except_`; `group_by(..., maintain_order=True)`; expressions as join keys
-  (`left_on=col("name").str.to_lowercase()`); `explode` of several columns refuses lists of different lengths.
-- A frame's errors name the step that causes them: ``Binder Error: in `select` (step 3): Referenced column
-  "pricee" not found``.
-- Frames, more operations: windows (`col("price").sum().over("region")`, `over(order_by=...)`, `rank`,
-  `row_number`, `shift`, `diff`, `cum_sum` / `cum_count` / `cum_min` / `cum_max`, `forward_fill` /
-  `backward_fill`); the `Expr.str`, `Expr.dt` and `Expr.list` namespaces; `pintaildb.selectors` (`numeric()`,
-  `string()`, `by_name()`, `matches()`, ..., combined with `|`, `&`, `-`, `~`); and the frame steps `pivot`,
-  `unpivot`, `explode`, `fill_null`, `drop_nulls`, `with_row_index`, `tail`, `sample`, `join_asof` and `cache`.
-- Frames: `con.frame(...)` (a table, a Relation or a pandas / Polars / pyarrow frame), `con.scan_parquet`,
-  `scan_csv` and `scan_json` start a query written as a method chain over typed expressions, as in Polars:
-  `filter(col("price") > 3)`, `select`, `with_columns(total=col("price") * col("qty"))`, `drop`, `rename`,
-  `group_by(...).agg(...)`, `sort`, `head` / `slice`, `unique`, `join` (inner, left, right, full, semi, anti, cross)
-  and `concat`. `collect()` / `to_arrow()`, `to_pandas()`, `to_polars()`, `fetchall()`, `show()`, `write_parquet()`
-  and `write_csv()` run it; `sql()` and `explain()` show it. `col`, `lit`, `when` and `concat` are in `pintaildb`;
-  `pintaildb.frames` has the rest (`len`, `all`, `exclude`, `call`, `sql_expr`).
-- A relation's `fetchmany` gives `[]` once when its rows run out, so a `while rows := rel.fetchmany(n)` loop ends. It
-  ran the query again after the last rows, unless the number of rows was a multiple of `n`. `fetchall`, `df()` and
-  `arrow()` after the last rows give none, where they ran the query again.
-- Two `pintaildb.connect()` calls on the same file in one process are connections to one database, as cursors are, so
-  each sees the other's commits. They opened two separate databases on the file, and the one to close last undid the
-  other's commits. Connecting with another `read_only` than the open database has raises `ConnectionException`.
-  `Database::open_shared` in the Rust API does the same.
-- `close()` and the end of a `with` block close the database when that was its last connection: the write-ahead log
-  goes into the file, and the file can be opened again read-only. The database stayed open until Python collected
-  the connection object.
-- `df()` and `fetchdf()` give DECIMAL columns as `float64` and DATE columns as `datetime64[us]`, the types the C++
-  baseline gives pandas, where they gave a Python `decimal.Decimal` or `datetime.date` object for each value. Of a
-  Parquet file of 9.6 million rows with 4 DECIMAL and 3 DATE columns, `fetchdf()` takes 2 s, where it took 7 to 9 s.
-  `arrow()`, `pl()` and nested values keep the exact decimals and the dates.
-- Two streaming results open at once no longer hang: `execute()` of a large query on one connection or cursor, then
-  on another, never returned on a machine with 8 or more cores (`SET threads` at the number of cores). The first
-  query, with nobody reading its rows, held all the threads, so the second got none. The same held for
-  `query_stream` in Rust.
-- Results reach Python faster: the record batches are made on several threads, string columns are copied in one
-  piece, and `df()`'s float and datetime columns are made batch by batch on all threads. Of the same Parquet file,
-  `fetchdf()` takes 0.7 s (it took 2 s), `to_arrow_table()` 0.4 s (1.4 s) and `pl()` 0.7 s (1.6 s).
+- `SET warnings_as_errors = true` is refused while logging is off, as there is no logger to turn warnings into
+  errors, and NULL is refused.
 
 ### Performance
 
-- A GROUP BY of string columns with `count`, `sum` and `avg` of integer and decimal columns, read straight from
-  Parquet files, is worked out by the scan for each row group whose strings are dictionary-encoded: it adds the rows
-  up by dictionary entry, and a column of values that is dictionary-encoded too by a count of each value, and gives
-  the aggregate one row per group. On a 108 million row file, `avg` of one column by a string takes 0.37 s of CPU
-  time instead of 0.59 s. The setting `parquet_aggregate_in_scan = false` turns it off.
-- A GROUP BY of one string column of a few distinct values, read from a Parquet file that stores it as a
-  dictionary, counts and sums the rows by their dictionary index, then adds those totals into the groups. Before, it
-  worked out every row's group first. The Parquet decoder also writes a column's numbers into the vector of its
-  batch before, rather than a new one, once nothing else holds it.
-- Parquet files are read with PintailDB's own page decoder, which decodes pages straight into vectors where the Arrow
-  reader decoded them into Arrow arrays that were then copied. It reads flat columns of integers, decimals stored as
-  integers, dates, floats, booleans and strings, in PLAIN and dictionary pages of either version. A file with another
-  column to read, or whose pages the page index skips, is still read by the Arrow reader, and the setting
-  `parquet_native_decoder = false` reads every file that way. On a 108 million row file, `sum` of one column takes
-  0.25 s of CPU time instead of 0.32 s.
-- A Parquet scan sends on only the columns the rest of the query reads. Before, it sent every column of the
-  file, the unread ones as NULLs, through every operator above it. A GROUP BY of string columns that the file
-  stores as dictionaries now finds each chunk's groups in one pass, reusing what earlier chunks of the same row
-  group found. On a 108 million row file, `sum` of one column takes 0.34 s of CPU time instead of 0.43 s, and
-  grouping by a string column and averaging another takes 0.78 s instead of 0.97 s.
-- Parquet DECIMAL columns stored as INT32 or INT64 are read at that width, where each value was widened to 128 bits
-  and narrowed again, and a GROUP BY of up to 16 groups sorts its rows into their groups in one copy. Together with
-  the next entry, grouping 108 million rows of a Parquet file by one column and averaging a DECIMAL takes 0.19 s,
-  where it took 0.41 s.
-- Parquet scans that read a few of a file's columns do less for each chunk: the columns nothing reads and the virtual
-  columns are made once per row group, not for each chunk; the file row numbers are worked out only when something
-  reads them; and a row group's column chunks are checked as it is read, not every row group of the file each time.
-  Grouping 108 million rows of a Parquet file by one column and averaging another takes 0.25 s, where it took 0.41 s,
-  and a third less CPU time.
-- Files and queries of thousands of columns bind as fast as narrow ones. Binding looked each column's name up by
-  going through all the names, copied the select list's aliases once per entry, and a Parquet scan found each
-  column's statistics by going through all the file's columns. Of a Parquet file of 5000 columns and 40,000 rows,
-  `count(*)` takes 0.06 s (it took 1.3 s), `DESCRIBE` 0.1 s (2.7 s), `SELECT *` 2.1 s (5.7 s) and `SELECT * ...
-  LIMIT 5` 2 s (4 s).
+- Parquet files are read faster, most of all by queries that read a few of a file's columns or group by a column
+  the file stores as a dictionary. The times below are each change's own, on a file of 108 million rows:
+  - PintailDB's own page decoder reads pages straight into vectors, where the Arrow reader decoded them into Arrow
+    arrays that were then copied. It reads flat columns of integers, decimals stored as integers, dates, floats,
+    booleans and strings, in PLAIN and dictionary pages of either version; other files, and files whose pages the
+    page index skips, are still read by the Arrow reader, and `parquet_native_decoder = false` reads every file that
+    way. `sum` of one column takes 0.25 s of CPU time instead of 0.32 s.
+  - A scan sends on only the columns the rest of the query reads, where it sent the unread ones as NULLs through
+    every operator above it, and it does the work of the unread columns, the virtual columns and the row numbers
+    once per row group, or only when something reads them. Grouping by one column and averaging another takes
+    0.25 s, where it took 0.41 s, and `sum` of one column 0.34 s of CPU time instead of 0.43 s.
+  - A GROUP BY of string columns with `count`, `sum` and `avg` of integer and decimal columns is worked out by the
+    scan, for each row group whose strings are dictionary-encoded: it adds the rows up by dictionary entry and gives
+    the aggregate one row per group. `avg` of one column by a string takes 0.37 s of CPU time instead of 0.59 s.
+    `parquet_aggregate_in_scan = false` turns it off. Other groupings of a dictionary-encoded column count and sum
+    their rows by dictionary index first, then add those totals into the groups.
+  - DECIMAL columns stored as INT32 or INT64 are read at that width, where each value was widened to 128 bits and
+    narrowed again, and a GROUP BY of up to 16 groups sorts its rows into their groups in one copy. Grouping by one
+    column and averaging a DECIMAL takes 0.19 s, where it took 0.41 s.
+- Files and queries of thousands of columns bind as fast as narrow ones. Of a Parquet file of 5000 columns and
+  40,000 rows, `count(*)` takes 0.06 s (it took 1.3 s), `DESCRIBE` 0.1 s (2.7 s), `SELECT *` 2.1 s (5.7 s) and
+  `SELECT * ... LIMIT 5` 2 s (4 s).
 - `range` and `generate_series` make their values on all threads, so the query over them runs on all threads too:
   summing 100 million values of `range` takes 0.15 s, where it took 0.65 s, and making a table of 20 million rows
   from it 0.36 s, where it took 1.4 s.
