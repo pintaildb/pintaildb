@@ -533,6 +533,20 @@ impl ClientContext {
                     };
                     self.run_in_statement(&statement)?;
                 }
+                // `CreateSequenceInfo` of `GetInfo` carries the state of the sequence: `currval` reads the copy as it
+                // reads the original
+                let copied = self.catalog();
+                for schema in catalog.schemas() {
+                    let Ok(into) = copied.schema_for(Some(&schema.name)) else {
+                        continue;
+                    };
+                    for sequence in schema.sequence_entries() {
+                        if let Some(copy) = into.get_sequence(&sequence.name) {
+                            let data = sequence.data();
+                            copy.replay_value(data.usage_count, data.counter, data.last_value);
+                        }
+                    }
+                }
                 Ok(())
             })
         } else {

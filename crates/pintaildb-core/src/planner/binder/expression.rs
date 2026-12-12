@@ -3436,6 +3436,18 @@ impl Binder<'_> {
                 .is_some_and(|version| version < pintaildb_common::serializer::StorageVersion::V2_0_0)
         };
         let session = self.session.as_ref();
+        // `BindSchemaOrCatalog`: a lone qualifier that names both a schema here and another database is ambiguous
+        if let (Some(session), [first]) = (session, name.qualification.as_slice())
+            && self.catalog.get_schema(first).is_some()
+            && !first.eq_ignore_ascii_case(&session.database)
+            && (session.attached_catalog)(first).is_some_and(|other| !std::ptr::eq(Arc::as_ptr(&other), self.catalog))
+        {
+            return Err(binder_error(format!(
+                "Ambiguous reference to catalog or schema \"{first}\" - use a fully qualified path like '{}.{}'",
+                pintaildb_parser::ast::sql_identifier(&session.database),
+                pintaildb_parser::ast::sql_identifier(first),
+            )));
+        }
         if let Some((catalog, schema)) = self.other_database_of(name) {
             let sequence = catalog.get_sequence(schema.as_deref(), None, &name.name)?;
             return Ok((sequence, name.qualification.first().cloned(), prior_to_v2(&catalog)));
