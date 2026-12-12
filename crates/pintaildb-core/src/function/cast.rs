@@ -557,6 +557,7 @@ fn try_cast_string_to_uhugeint(input: &[u8]) -> Option<u128> {
 }
 
 /// `TryIntegerCast` (non-strict): the integer a string spells, rounding a fraction.
+#[inline]
 pub fn try_cast_string_to_integer(input: &[u8]) -> Option<i128> {
     string_to_integer(input, false)
 }
@@ -566,6 +567,7 @@ pub fn try_cast_string_to_hugeint(input: &[u8]) -> Option<i128> {
     string_to_integer(input, true)
 }
 
+#[inline]
 fn string_to_integer(input: &[u8], hugeint: bool) -> Option<i128> {
     plain_integer(input).or_else(|| any_integer(input, hugeint))
 }

@@ -399,12 +399,43 @@ pub fn is_null(field: &Field<'_>, options: &CsvReadOptions, dialect: &Dialect) -
     })
 }
 
+/// [`is_null`] for the values of a chunk: the options are looked at once, and not for each value. With only the
+/// empty string meaning NULL (the default), a value is NULL when it is empty and not quoted (or quoted NULLs are
+/// allowed): an escaped value that is empty is no `\N`, which leaves one byte.
+#[derive(Clone, Copy)]
+struct NullCheck<'o> {
+    options: &'o CsvReadOptions,
+    dialect: &'o Dialect,
+    only_empty: bool,
+}
+
+impl<'o> NullCheck<'o> {
+    fn new(options: &'o CsvReadOptions, dialect: &'o Dialect) -> Self {
+        let only_empty = matches!(options.null_strs.as_slice(), [null] if null.is_empty());
+        Self {
+            options,
+            dialect,
+            only_empty,
+        }
+    }
+
+    #[inline]
+    fn is_null(&self, field: &Field<'_>) -> bool {
+        if self.only_empty {
+            field.text.is_empty() && (!field.quoted || self.options.allow_quoted_nulls)
+        } else {
+            is_null(field, self.options, self.dialect)
+        }
+    }
+}
+
 fn varchar_vector(fields: &[Option<&Field<'_>>], options: &CsvReadOptions, dialect: &Dialect) -> Vector {
     let mut result = Vector::new(LogicalType::VARCHAR, fields.len());
     let mut nulls = Vec::new();
+    let nulls_are = NullCheck::new(options, dialect);
     // (`read_rows` let through only values that are UTF-8)
     result.set_strs(fields.iter().enumerate().map(|(row, field)| match field {
-        Some(field) if !is_null(field, options, dialect) => &*field.text,
+        Some(field) if !nulls_are.is_null(field) => &*field.text,
         _ => {
             nulls.push(row);
             &[][..]
@@ -2312,10 +2343,11 @@ fn typed_chunk(
         // a type parsed as a cast from VARCHAR parses the values where they are; where one doesn't parse, the
         // cast from the strings below says which
         if !not_null && plain(ty, &scan.parsing) {
+            let nulls_are = NullCheck::new(&scan.options, &file.dialect);
             let text = |row: usize| {
                 column
                     .and_then(|c| rows.row(row).get(c))
-                    .filter(|field| !is_null(field, &scan.options, &file.dialect))
+                    .filter(|field| !nulls_are.is_null(field))
                     .map(|field| &*field.text)
             };
             if let Some(typed) = parse_strings(ty, count, text) {
