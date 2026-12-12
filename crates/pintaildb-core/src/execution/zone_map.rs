@@ -182,12 +182,21 @@ fn compute_zones(table: &TableCatalogEntry, column: usize, known: &[ColumnZone])
     {
         return Vec::new();
     }
-    if let Some(source) = table
-        .source()
-        .filter(|source| TableCursor::is_aligned(&**source, table.row_group_size()))
-    {
+    if let Some(source) = table.source() {
         // what the file knows of its row groups: a query need not read those that it doesn't want
-        return source.zones(column).unwrap_or_default();
+        let group_rows = table.row_group_size();
+        if TableCursor::is_aligned(&*source, group_rows) {
+            return source.zones(column).unwrap_or_default();
+        }
+        // groups of other sizes (written by several threads): a group of the table takes the bounds of every
+        // group of the file that it overlaps, wider than its own but known without reading a value
+        let stored_rows: Vec<usize> = (0..source.group_count()).map(|g| source.group_rows(g)).collect();
+        if stored_rows.iter().sum::<usize>() == table.row_count()
+            && let Ok(stored) = source.zones(column)
+            && stored.len() == stored_rows.len()
+        {
+            return regroup_zones(&stored, &stored_rows, group_rows);
+        }
     }
     let mut zones = known.to_vec();
     let chunks_per_group = table.chunks_per_row_group();
@@ -207,6 +216,62 @@ fn compute_zones(table: &TableCatalogEntry, column: usize, known: &[ColumnZone])
         return Vec::new();
     }
     zones
+}
+
+/// The zones of groups of `group_rows` rows, from `zones` of groups of `rows[i]` rows that hold the same rows in
+/// the same order: each takes in every one of `zones` that shares a row with it.
+fn regroup_zones(zones: &[ColumnZone], rows: &[usize], group_rows: usize) -> Vec<ColumnZone> {
+    let total: usize = rows.iter().sum();
+    let group_rows = group_rows.max(1);
+    let mut result: Vec<Option<ColumnZone>> = vec![None; total.div_ceil(group_rows)];
+    let mut start = 0;
+    for (zone, &count) in zones.iter().zip(rows) {
+        if count > 0 {
+            let groups = start / group_rows..=(start + count - 1) / group_rows;
+            for slot in &mut result[groups] {
+                match slot {
+                    Some(into) => merge_zone(into, zone),
+                    slot => *slot = Some(zone.clone()),
+                }
+            }
+        }
+        start += count;
+    }
+    result.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// `into` widened to hold the values of `zone` too.
+fn merge_zone(into: &mut ColumnZone, zone: &ColumnZone) {
+    // a group with no value that is not NULL says nothing of lengths
+    let no_values = |z: &ColumnZone| z.min.is_none() && z.max.is_none() && !z.unknown;
+    let into_empty = no_values(into);
+    let wider = |current: &mut Option<Value>, other: &Option<Value>, op: ComparisonOp| {
+        if let Some(other) = other
+            && current
+                .as_ref()
+                .is_none_or(|old| compare_values(op, other, old) == Some(true))
+        {
+            *current = Some(other.clone());
+        }
+    };
+    wider(&mut into.min, &zone.min, ComparisonOp::LessThan);
+    wider(&mut into.max, &zone.max, ComparisonOp::GreaterThan);
+    into.has_null |= zone.has_null;
+    into.unknown |= zone.unknown;
+    into.has_unicode |= zone.has_unicode;
+    into.lengths = match (into.lengths, zone.lengths) {
+        (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+        (known, None) if no_values(zone) => known,
+        (None, known) if into_empty => known,
+        _ => None,
+    };
+    into.elements = match (into.elements.take(), &zone.elements) {
+        (Some(mut a), Some(b)) => {
+            merge_zone(&mut a, b);
+            Some(a)
+        }
+        _ => None,
+    };
 }
 
 /// What `count` values of `vector` add to `zone`: their bounds by the keys they sort by, NULLs, and the lengths of

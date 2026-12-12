@@ -221,6 +221,11 @@ on it, Frames.
 - `range` and `generate_series` make their values on all threads, so the query over them runs on all threads too:
   summing 100 million values of `range` takes 0.15 s, where it took 0.65 s, and making a table of 20 million rows
   from it 0.36 s, where it took 1.4 s.
+- The first filtered query on a table of a database file whose row groups are not all full (written by several
+  threads, or by inserts with a checkpoint after each) no longer reads the whole table first. The bounds of each row
+  group come from what the file says of the groups it overlaps, as they do for files of full groups. On TPC-H at
+  scale factor 10, the first Q6 takes 0.8 s instead of 15 s, and the 22 queries, each run on its own, 11 s instead of
+  159 s.
 
 ## 0.1.2
 
