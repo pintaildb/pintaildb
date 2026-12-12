@@ -148,6 +148,10 @@
 
 ### Performance
 
+- A GROUP BY of one string column of a few distinct values, read from a Parquet file that stores it as a
+  dictionary, counts and sums the rows by their dictionary index, then adds those totals into the groups. Before, it
+  worked out every row's group first. The Parquet decoder also writes a column's numbers into the vector of its
+  batch before, rather than a new one, once nothing else holds it.
 - Parquet files are read with PintailDB's own page decoder, which decodes pages straight into vectors where the Arrow
   reader decoded them into Arrow arrays that were then copied. It reads flat columns of integers, decimals stored as
   integers, dates, floats, booleans and strings, in PLAIN and dictionary pages of either version. A file with another
