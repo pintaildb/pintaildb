@@ -68,7 +68,7 @@ and 1.8×). Q16 is level at SF1 and 0.9× at SF10, and Q10 0.96× at SF10. To ru
 
 ## Status
 
-Version 0.1.2. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
+Version 0.1.3. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md).
 

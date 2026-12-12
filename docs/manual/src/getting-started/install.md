@@ -28,7 +28,7 @@ It goes to `~/.local/bin`, or to `/usr/local/bin` when run as root (`| sudo bash
 to another directory, or another release, set these for `bash`:
 
 ```bash
-wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.1.2 bash
+wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.1.3 bash
 ```
 
 To uninstall, delete the `pintaildb` file. On Linux the shell needs glibc 2.35 or later (Ubuntu 22.04, Debian 12);

@@ -7,7 +7,7 @@
 # It goes to ~/.local/bin, or to /usr/local/bin when run as root. Running it again updates it. Settings:
 #
 #   PINTAILDB_INSTALL_DIR   the directory to install to
-#   PINTAILDB_VERSION       the release to install, such as 0.1.2 (the latest by default)
+#   PINTAILDB_VERSION       the release to install, such as 0.1.3 (the latest by default)
 set -eu
 
 REPO="pintaildb/pintaildb"
