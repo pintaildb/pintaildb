@@ -6970,6 +6970,21 @@ impl ClientContext {
         {
             self.load_iceberg()?;
         }
+        // `DebugDeltaOnlyVariantEncodingEnabledSetting::SetGlobal` and `ResetGlobal`
+        if let Statement::SetVariable { name, scope, .. } | Statement::ResetVariable { name, scope } = statement
+            && *scope != pintaildb_parser::ast::SetScope::Variable
+            && [
+                "debug_delta_only_variant_encoding_enabled",
+                "__delta_only_variant_encoding_enabled",
+            ]
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "This setting is not adjustable by a user",
+            ));
+        }
         match statement {
             Statement::Export { database, info } => return self.export_database(database, info),
             // statistics here are made when they are needed, and in-memory tables have nothing to

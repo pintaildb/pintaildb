@@ -170,6 +170,18 @@ fn constant(value: Value) -> Result<Expr> {
         }
         return Ok(Expr::cast(Expr::constant(literal), CastType::Resolved(ty)));
     }
+    // a UNION is its member's value under the member's name, cast to the whole union
+    if ty.id() == LogicalTypeId::Union
+        && let pintaildb_common::value::ValueData::Struct(children) = value.data()
+        && let Some(pintaildb_common::value::ValueData::UInt8(tag)) = children.first().map(Value::data)
+        && let Some((member, _)) = ty.struct_children().get(usize::from(*tag) + 1)
+        && let Some(member_value) = children.get(usize::from(*tag) + 1)
+    {
+        let mut call = ast::FunctionExpr::new("union_value", vec![constant(member_value.clone())?]);
+        call.args[0].name.clone_from(member);
+        let union_value: Expr = ast::ExprKind::Function(call).into();
+        return Ok(Expr::cast(union_value, CastType::Resolved(ty)));
+    }
     // `StringCast`: the text of the value, cast
     Ok(Expr::cast(
         Expr::constant(Literal::string(value.try_to_string()?)),

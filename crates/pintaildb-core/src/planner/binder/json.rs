@@ -199,8 +199,23 @@ impl Binder<'_> {
                     sample_size = if size < 0 { usize::MAX } else { size as usize };
                 }
                 "maximum_depth" => maximum_depth = number()?,
-                "dateformat" | "date_format" => formats.date = Some(value.try_to_string()?),
-                "timestampformat" | "timestamp_format" => formats.timestamp = Some(value.try_to_string()?),
+                // `JSONScan` binding: a format must parse (`StrpTimeFormat::ParseFormatSpecifier`)
+                "dateformat" | "date_format" | "timestampformat" | "timestamp_format" => {
+                    let text = value.try_to_string()?;
+                    if let Err(error) = crate::function::strptime::StrpFormat::new(&text) {
+                        let key = if option.contains("date") {
+                            "dateformat"
+                        } else {
+                            "timestampformat"
+                        };
+                        return Err(binder_error(format!("read_json could not parse \"{key}\": '{error}'.")));
+                    }
+                    if option.contains("date") {
+                        formats.date = Some(text);
+                    } else {
+                        formats.timestamp = Some(text);
+                    }
+                }
                 "compression" => compression = Compression::parse(&value.try_to_string()?)?,
                 // -1 (`DConstants::INVALID_INDEX`): no objects become MAPs
                 "map_inference_threshold" => {

@@ -56,7 +56,10 @@ fn moment(value: &Value) -> Option<Moment> {
             };
             Moment::Interval(*interval)
         }
-        LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs | LogicalTypeId::TimestampNs => {
+        LogicalTypeId::TimestampSec
+        | LogicalTypeId::TimestampMs
+        | LogicalTypeId::TimestampNs
+        | LogicalTypeId::TimestampTzNs => {
             let raw = int? as i64;
             Moment::Timestamp(match value.logical_type().id() {
                 LogicalTypeId::TimestampSec => raw.saturating_mul(MICROS_PER_SEC),
@@ -2001,9 +2004,14 @@ fn strftime(args: &DataChunk, result: &mut Vector) -> Result<()> {
         let Some((days, time)) = moment(value).and_then(split) else {
             return Ok(Value::varchar(value.try_to_string()?));
         };
-        let zoned = value.logical_type().id() == LogicalTypeId::TimestampTz;
+        let zoned = matches!(
+            value.logical_type().id(),
+            LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
+        );
         let nanos = match value.logical_type().id() {
-            LogicalTypeId::TimestampNs => value.as_i128().map_or(0, |raw| (raw as i64).rem_euclid(1000)),
+            LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => {
+                value.as_i128().map_or(0, |raw| (raw as i64).rem_euclid(1000))
+            }
             _ => 0,
         };
         Ok(Value::varchar(strftime_text_nanos(
@@ -2588,7 +2596,13 @@ pub fn date_functions() -> Vec<ScalarFunctionSet> {
         vec![(vec![d.clone()], L::INTERVAL, to_milliseconds as ScalarCallback)],
     );
     let mut format_overloads: Vec<(Vec<LogicalType>, LogicalType, ScalarCallback)> = Vec::new();
-    for input in [L::DATE, L::TIMESTAMP, L::new(LogicalTypeId::TimestampNs), tz.clone()] {
+    for input in [
+        L::DATE,
+        L::TIMESTAMP,
+        L::new(LogicalTypeId::TimestampNs),
+        tz.clone(),
+        L::new(LogicalTypeId::TimestampTzNs),
+    ] {
         format_overloads.push((vec![input.clone(), v.clone()], v.clone(), strftime as ScalarCallback));
         format_overloads.push((vec![v.clone(), input], v.clone(), strftime));
     }

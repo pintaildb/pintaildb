@@ -864,6 +864,7 @@ test/parquet/variant/variant_group_by.test
 test/parquet/variant/variant_invalid_layout.test
 test/parquet/variant/variant_invalid_type.test
 test/parquet/variant/variant_json_copy.test
+test/parquet/variant/variant_legacy_encoding.test
 test/parquet/variant/variant_list_of_struct_partial_shredding.test
 test/parquet/variant/variant_list_of_struct_shredding.test
 test/parquet/variant/variant_list_shredding.test
@@ -3378,6 +3379,7 @@ test/sql/json/copy_geojson.test
 test/sql/json/copy_geojson_column_option_constant.test
 test/sql/json/copy_geojson_write_bbox_constant.test
 test/sql/json/copy_json_null_options.test
+test/sql/json/copy_json_partition_by.test
 test/sql/json/issues/internal_issue1035.test
 test/sql/json/issues/internal_issue2732.test
 test/sql/json/issues/internal_issue3146.test
@@ -3472,6 +3474,7 @@ test/sql/json/table/read_geojson_ndjson.test
 test/sql/json/table/read_geojson_nested.test
 test/sql/json/table/read_geojson_pseudo_columns.test
 test/sql/json/table/read_json_case_insensitive_keys.test
+test/sql/json/table/read_json_dates.test
 test/sql/json/table/read_json_dates_vector_boundary.test
 test/sql/json/table/read_json_decimal.test
 test/sql/json/table/read_json_ignore_errors_spanning.test
@@ -3499,9 +3502,11 @@ test/sql/json/test_json_deserialize_depth.test
 test/sql/json/test_json_deserialize_grouping_sets.test
 test/sql/json/test_json_deserialize_invalid_statements.test
 test/sql/json/test_json_deserialize_invalid_types.test
+test/sql/json/test_json_deserialize_invalid_values.test
 test/sql/json/test_json_deserialize_missing_refs.test
 test/sql/json/test_json_deserialize_pointer.test
 test/sql/json/test_json_empty_object.test
+test/sql/json/test_json_execute_serialized_types.test
 test/sql/json/test_json_export.test
 test/sql/json/test_json_group_window_macro.test
 test/sql/json/test_json_macros.test
