@@ -204,6 +204,9 @@
 
 ### Performance
 
+- The threads of a `read_csv` scan wait less for each other: each finds where the part after its own starts while
+  the threads before it still look for theirs, from where its own most likely starts, and uses that if it guessed
+  right. On a 5 GB file the threads spent 0.8% of their time waiting instead of 6.4%.
 - A GROUP BY of string columns with `count`, `sum` and `avg` of integer and decimal columns, read straight from
   Parquet files, is worked out by the scan for each row group whose strings are dictionary-encoded: it adds the rows
   up by dictionary entry, and a column of values that is dictionary-encoded too by a count of each value, and gives
