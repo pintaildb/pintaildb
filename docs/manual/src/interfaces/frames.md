@@ -44,16 +44,17 @@ columns used are read, and so on. `sql()` shows that SQL and `explain()` the pla
 | `with_columns(expr, ..., name=expr)` | adds columns; one with the name of an existing column replaces it in place |
 | `drop(name, ...)` | every column but these |
 | `rename({old: new})` | renames, keeping the column's place |
-| `group_by(key, ...).agg(expr, ..., name=expr)` | one row per group: the keys, then the aggregates |
+| `group_by(key, ..., maintain_order=False).agg(expr, ..., name=expr)` | one row per group: the keys, then the aggregates; with `maintain_order=True` the groups come in the order their first rows do |
 | `sort(key, ..., descending=..., nulls_last=...)` | orders the rows; `descending` is one flag or one per key |
 | `limit(n)`, `head(n)`, `slice(offset, length)` | some of the rows |
 | `unique(subset=None)` | distinct rows, or one row per distinct value of `subset` |
-| `join(other, on=..., how=...)` | `how` is `inner`, `left`, `right`, `full`, `semi`, `anti` or `cross`; `left_on` / `right_on` for keys of different names |
+| `join(other, on=..., how=...)` | `how` is `inner`, `left`, `right`, `full`, `semi`, `anti` or `cross`; `left_on` / `right_on` for keys of different names, or expressions (`left_on=col("name").str.to_lowercase()`) |
+| `union(other)`, `intersect(other)`, `except_(other)` | the distinct rows in either, in both, or in this one only (`UNION`, `INTERSECT`, `EXCEPT`; Rust: `except`) |
 | `concat([frames], how=...)` | rows one after the other: `vertical` matches columns by position, `diagonal` by name |
 | `join_asof(other, on=..., by=..., strategy=...)` | each row with the row of `other` whose key is nearest at or before it (`backward`) or at or after it (`forward`), among rows of the same `by` values |
 | `pivot(on, index=..., values=..., aggregate_function=...)` | one row per `index`, one column per distinct value of `on` |
 | `unpivot(on=None, index=..., variable_name=..., value_name=...)` | wide to long: a row per row and column of `on` (every column but `index` when not given) |
-| `explode(column, ...)` | a row per element of these list columns |
+| `explode(column, ...)` | a row per element of these list columns; lists of one row read side by side must have the same length |
 | `fill_null(value, subset=None)` | nulls replaced by `value`, in `subset` or in every column whose type the value fits |
 | `drop_nulls(subset=None)` | the rows with no null in `subset`, or in any column |
 | `with_row_index(name="index", offset=0)` | a first column numbering the rows |
@@ -61,7 +62,7 @@ columns used are read, and so on. `sql()` shows that SQL and `explain()` the pla
 | `sample(n)`, `sample(fraction=...)`, `seed=` | a random sample of the rows |
 | `cache()` | runs the query once into a temporary table; frames built on the result read that table |
 
-A join keeps the left side's columns, then the right side's without its keys (`full` keeps them). A right column
+A join keeps the left side's columns, then the right side's without its keys (`full` keeps them, and so does a key that is an expression). A right column
 whose name the left has gets the suffix `_right` (`suffix=` changes it).
 
 `pivot` reads the distinct values of `on` when the frame becomes SQL, as Polars' pivot does: its columns are those

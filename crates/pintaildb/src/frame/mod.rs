@@ -75,6 +75,14 @@ pub enum ConcatHow {
     Diagonal,
 }
 
+/// The set operation of [`Frame::union`], [`Frame::intersect`] and [`Frame::except`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
 /// Which right row [`Frame::join_asof`] matches a left row with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsofStrategy {
@@ -112,6 +120,7 @@ enum Node {
         input: Frame,
         keys: Vec<Expr>,
         aggregates: Vec<Expr>,
+        maintain_order: bool,
     },
     Sort(Frame, Vec<SortExpr>),
     Slice {
@@ -123,8 +132,8 @@ enum Node {
     Join {
         left: Frame,
         right: Frame,
-        left_on: Vec<String>,
-        right_on: Vec<String>,
+        left_on: Vec<Expr>,
+        right_on: Vec<Expr>,
         how: JoinHow,
         suffix: String,
     },
@@ -134,6 +143,7 @@ enum Node {
         suffix: String,
     },
     Concat(Vec<Frame>, ConcatHow),
+    SetOperation(Frame, Frame, SetOp),
     AsofJoin {
         left: Frame,
         right: Frame,
@@ -200,6 +210,7 @@ impl Node {
                 vec![left, right]
             }
             Node::Concat(frames, _) => frames.iter().collect(),
+            Node::SetOperation(left, right, _) => vec![left, right],
         }
     }
 
@@ -219,6 +230,9 @@ impl Node {
             Node::Join { .. } => "join",
             Node::CrossJoin { .. } => "cross_join",
             Node::Concat(..) => "concat",
+            Node::SetOperation(_, _, SetOp::Union) => "union",
+            Node::SetOperation(_, _, SetOp::Intersect) => "intersect",
+            Node::SetOperation(_, _, SetOp::Except) => "except",
             Node::AsofJoin { .. } => "join_asof",
             Node::Pivot { .. } => "pivot",
             Node::Unpivot { .. } => "unpivot",
@@ -237,15 +251,24 @@ impl Node {
 pub struct GroupBy {
     frame: Frame,
     keys: Vec<Expr>,
+    maintain_order: bool,
 }
 
 impl GroupBy {
+    /// The groups in the order their first rows come in the input, as Polars' `maintain_order=True`; else in no
+    /// set order.
+    pub fn maintain_order(mut self) -> Self {
+        self.maintain_order = true;
+        self
+    }
+
     /// One row per group: the keys, then the aggregates.
     pub fn agg<E: Into<Expr>>(self, aggregates: impl IntoIterator<Item = E>) -> Frame {
         self.frame.wrap(Node::Aggregate {
             input: self.frame.clone(),
             keys: self.keys,
             aggregates: aggregates.into_iter().map(Into::into).collect(),
+            maintain_order: self.maintain_order,
         })
     }
 }
@@ -384,6 +407,7 @@ impl Frame {
         GroupBy {
             frame: self.clone(),
             keys: keys.into_iter().map(Into::into).collect(),
+            maintain_order: false,
         }
     }
 
@@ -433,14 +457,50 @@ impl Frame {
         how: JoinHow,
         suffix: &str,
     ) -> Self {
+        self.join_on(
+            other,
+            left_on.iter().map(|n| col(n)),
+            right_on.iter().map(|n| col(n)),
+            how,
+            suffix,
+        )
+    }
+
+    /// [`Frame::join_with_suffix`] with expressions as keys: `left.join_on(&right,
+    /// [col("name").str().to_lowercase()], [col("name")], ...)`. A key that is a bare column of the right side is
+    /// left out of the result as a named key is; the columns an expression key reads are kept.
+    pub fn join_on(
+        &self,
+        other: &Frame,
+        left_on: impl IntoIterator<Item = Expr>,
+        right_on: impl IntoIterator<Item = Expr>,
+        how: JoinHow,
+        suffix: &str,
+    ) -> Self {
         self.wrap(Node::Join {
             left: self.clone(),
             right: other.clone(),
-            left_on: left_on.iter().map(|n| n.to_string()).collect(),
-            right_on: right_on.iter().map(|n| n.to_string()).collect(),
+            left_on: left_on.into_iter().collect(),
+            right_on: right_on.into_iter().collect(),
             how,
             suffix: suffix.to_string(),
         })
+    }
+
+    /// The distinct rows of this frame and `other`, columns matched by position (`UNION`). [`Frame::concat`] keeps
+    /// every row.
+    pub fn union(&self, other: &Frame) -> Self {
+        self.wrap(Node::SetOperation(self.clone(), other.clone(), SetOp::Union))
+    }
+
+    /// The distinct rows that are in this frame and in `other` (`INTERSECT`).
+    pub fn intersect(&self, other: &Frame) -> Self {
+        self.wrap(Node::SetOperation(self.clone(), other.clone(), SetOp::Intersect))
+    }
+
+    /// The distinct rows of this frame that aren't in `other` (`EXCEPT`).
+    pub fn except(&self, other: &Frame) -> Self {
+        self.wrap(Node::SetOperation(self.clone(), other.clone(), SetOp::Except))
     }
 
     /// Every row of this frame with every row of `other`.
@@ -784,6 +844,31 @@ fn no_selector(expr: &Expr, step: &str) -> Result<()> {
     }
 }
 
+/// The column an expression is, if it is a bare column.
+fn bare(expr: &Expr) -> Option<String> {
+    match &expr.to_ast().kind {
+        ExprKind::ColumnRef(names) if names.len() == 1 => Some(names[0].clone()),
+        _ => None,
+    }
+}
+
+/// `expr` with each column it reads taken from the FROM entry `alias`.
+fn qualified(expr: &Expr, alias: &str) -> ast::Expr {
+    fn qualify(node: &mut ast::Expr, alias: &str) {
+        if let ExprKind::ColumnRef(names) = &mut node.kind {
+            if names.len() == 1 {
+                names.insert(0, alias.to_string());
+            }
+            return;
+        }
+        expr::for_each_child_mut(node, &mut |child| qualify(child, alias));
+    }
+    let mut node = expr.to_ast();
+    node.alias.clear();
+    qualify(&mut node, alias);
+    node
+}
+
 fn sql_of(query: QueryNode) -> String {
     SelectStatement { node: query }.to_string()
 }
@@ -913,10 +998,24 @@ impl Lowering<'_> {
                 input,
                 keys,
                 aggregates,
+                maintain_order,
             } => {
                 keys.iter().try_for_each(|k| no_selector(k, "group_by"))?;
                 let query = self.query(input)?;
                 let aggregates = self.expand(&query, aggregates)?;
+                if *maintain_order {
+                    // number the input's rows, keep each group's first number, sort by it and drop it
+                    const FIRST: &str = "__pintaildb_first_row";
+                    let mut with_first = aggregates;
+                    with_first.push(col(FIRST).min().alias(FIRST));
+                    let ordered = Frame::new(Node::Query(query))
+                        .with_row_index(FIRST, 0)
+                        .group_by(keys.clone())
+                        .agg(with_first)
+                        .sort([FIRST])
+                        .drop([FIRST]);
+                    return self.query(&ordered);
+                }
                 let mut select = over(query);
                 select.select_list = keys.iter().chain(&aggregates).map(Expr::select_item).collect();
                 select.groups.group_expressions = keys.iter().map(Expr::to_ast).collect();
@@ -997,6 +1096,20 @@ impl Lowering<'_> {
                 QueryNodeKind::SetOperation(ast::SetOperationNode {
                     setop_type,
                     setop_all: true,
+                    children,
+                })
+                .into()
+            }
+            Node::SetOperation(left, right, op) => {
+                let children = vec![self.query(left)?, self.query(right)?];
+                let setop_type = match op {
+                    SetOp::Union => ast::SetOpType::Union,
+                    SetOp::Intersect => ast::SetOpType::Intersect,
+                    SetOp::Except => ast::SetOpType::Except,
+                };
+                QueryNodeKind::SetOperation(ast::SetOperationNode {
+                    setop_type,
+                    setop_all: false,
                     children,
                 })
                 .into()
@@ -1121,6 +1234,31 @@ impl Lowering<'_> {
                     ..ast::StarExpr::default()
                 };
                 select.select_list = vec![ExprKind::Star(star).into()];
+                // lists of one row are read side by side: refuse lengths that differ, as Polars does, rather
+                // than pad the shorter ones with NULLs
+                if let Some((first, rest)) = columns.split_first()
+                    && !rest.is_empty()
+                {
+                    let differ = rest
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "len({}) <> len({})",
+                                ast::sql_quoted_identifier(first),
+                                ast::sql_quoted_identifier(c)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    let message = ast::sql_string(&format!(
+                        "explode: the lists of {} differ in length in a row",
+                        columns.join(", ")
+                    ));
+                    let check = pintaildb_parser::parse_expression(&format!(
+                        "CASE WHEN {differ} THEN error({message}) ELSE true END"
+                    ))?;
+                    select.where_clause = Some(and(select.where_clause.take(), check));
+                }
                 select.into()
             }
             Node::FillNull(input, value, subset) => {
@@ -1342,8 +1480,8 @@ impl Lowering<'_> {
         &mut self,
         left: &Frame,
         right: &Frame,
-        left_on: &[String],
-        right_on: &[String],
+        left_on: &[Expr],
+        right_on: &[Expr],
         how: JoinHow,
         suffix: &str,
     ) -> Result<QueryNode> {
@@ -1357,11 +1495,15 @@ impl Lowering<'_> {
                 ),
             ));
         }
+        left_on
+            .iter()
+            .chain(right_on)
+            .try_for_each(|k| no_selector(k, "join"))?;
         let ((left_ref, left_names, la), (right_ref, right_names, ra)) = self.sides(left, right)?;
         let condition = left_on
             .iter()
             .zip(right_on)
-            .map(|(l, r)| ast::Expr::comparison(ast::ComparisonOp::Equal, column(&la, l), column(&ra, r)))
+            .map(|(l, r)| ast::Expr::comparison(ast::ComparisonOp::Equal, qualified(l, &la), qualified(r, &ra)))
             .reduce(|a, b| *and(Some(Box::new(a)), b))
             .expect("one key at least");
         let (join_type, coalesce_keys) = match how {
@@ -1372,20 +1514,34 @@ impl Lowering<'_> {
             JoinHow::Semi => (ast::JoinType::Semi, true),
             JoinHow::Anti => (ast::JoinType::Anti, true),
         };
+        // a pair of bare columns is a named key: the right one is left out, and a right join takes it from the right
+        let named: Vec<(Option<String>, Option<String>)> = left_on
+            .iter()
+            .zip(right_on)
+            .map(|(l, r)| match (bare(l), bare(r)) {
+                (Some(l), Some(r)) => (Some(l), Some(r)),
+                _ => (None, None),
+            })
+            .collect();
         let mut select_list: Vec<ast::Expr> = left_names
             .iter()
             .map(|name| {
-                // a right join's key comes from the right, where every row has it
-                let key = left_on.iter().position(|k| k.eq_ignore_ascii_case(name));
+                let key = named
+                    .iter()
+                    .find(|(l, _)| l.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(name)));
                 match key {
-                    Some(i) if how == JoinHow::Right => column(&ra, &right_on[i]).with_alias(name.clone()),
+                    Some((_, Some(r))) if how == JoinHow::Right => column(&ra, r).with_alias(name.clone()),
                     _ => column(&la, name),
                 }
             })
             .collect();
         if !matches!(how, JoinHow::Semi | JoinHow::Anti) {
-            let skip: &[String] = if coalesce_keys { right_on } else { &[] };
-            select_list.extend(Self::right_columns(&ra, &right_names, skip, &left_names, suffix));
+            let skip: Vec<String> = if coalesce_keys {
+                named.iter().filter_map(|(_, r)| r.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            select_list.extend(Self::right_columns(&ra, &right_names, &skip, &left_names, suffix));
         }
         let join = ast::JoinRef {
             left: Box::new(left_ref),

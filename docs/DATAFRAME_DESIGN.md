@@ -401,8 +401,7 @@ text, and frames are the typed API next to it.
 - `cache()` runs the query into a temporary table (`_pintaildb_frame_cache_N`) and gives a frame of it: Polars'
   `collect().lazy()`, not the shared-CTE design of §5, which would only help a frame used twice in one query.
 - Writers (`create_table`, `write_parquet`, `write_csv`) are in Rust; Python's go through `Relation`.
-- **Not yet:** `union` / `intersect` / `except_`, `maintain_order` for `group_by`, expression join keys, `explode`
-  of several columns of unequal lengths as Polars errors on them (the engine pads with NULLs), and phase 6.
+- The items left out of phase 5 came in phase 542 (§17).
 
 ## 16. Phase 6 as built
 
@@ -416,4 +415,18 @@ value) keep the engine's message. The rebinding costs nothing until there is an 
 
 Python frames run as a `Relation` of their SQL, so their errors come from binding that relation; the frame then
 asks `Frame::diagnose` on its connection, with its Python objects in scope.
+
+## 17. Phase 542: the rest
+
+- `union` / `intersect` / `except` (Python `except_`) are `SetOperationNode`s without `ALL`; `concat` stays the
+  `UNION ALL`.
+- `group_by(...).maintain_order()` lowers as `with_row_index` → aggregate with `min(index)` → sort by it → drop
+  it, built from frame steps over the lowered input. It relies on `row_number() OVER ()` numbering rows in scan
+  order, which holds (checked on 2M rows over several threads), as Polars' row order does.
+- `join_on` takes expressions as keys; each column a key reads is qualified with its side's alias. A key pair of
+  two bare columns is a named key (the right one left out, a right join's taken from the right); any other key
+  keeps both sides' columns. Python's `on` / `left_on` / `right_on` take names or expressions.
+- `explode` of several columns adds `WHERE CASE WHEN len(a) <> len(b) ... THEN error(...) ELSE true END`, so lists
+  of different lengths in one row are an error, as in Polars, instead of padded with NULLs. A NULL list matches
+  any length.
 

@@ -103,8 +103,14 @@ impl PyExpr {
     fn __floordiv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self(frame::call("//", [self.0.clone(), operand(other)?])))
     }
+    fn __rfloordiv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self(frame::call("//", [operand(other)?, self.0.clone()])))
+    }
     fn __mod__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self(self.0.clone() % operand(other)?))
+    }
+    fn __rmod__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self(operand(other)? % self.0.clone()))
     }
     fn __neg__(&self) -> Self {
         Self(-self.0.clone())
@@ -694,6 +700,18 @@ impl PySelector {
     fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
         self.expr().__radd__(other)
     }
+    fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__rsub__(other)
+    }
+    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__rand__(other)
+    }
+    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__ror__(other)
+    }
+    fn __rtruediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__rtruediv__(other)
+    }
     fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
         self.expr().__mul__(other)
     }
@@ -872,6 +890,14 @@ fn sort_keys(
         .collect())
 }
 
+/// Join keys: a column name, an expression, or a list of them.
+fn join_keys(value: &Bound<'_, PyAny>) -> PyResult<Vec<Expr>> {
+    if value.cast::<PyList>().is_ok() || value.cast::<PyTuple>().is_ok() {
+        return value.try_iter()?.map(|k| column_or_expr(&k?)).collect();
+    }
+    Ok(vec![column_or_expr(value)?])
+}
+
 fn names(value: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
     match value {
         None => Ok(Vec::new()),
@@ -932,14 +958,31 @@ impl PyFrame {
         self.derive(py, self.frame.rename(pairs), None)
     }
 
-    /// Groups the rows by these keys; `.agg(...)` gives one row per group.
-    #[pyo3(signature = (*keys))]
-    fn group_by(&self, py: Python<'_>, keys: &Bound<'_, PyTuple>) -> PyResult<PyGroupBy> {
+    /// Groups the rows by these keys; `.agg(...)` gives one row per group, in the order the groups first come
+    /// with `maintain_order=True`.
+    #[pyo3(signature = (*keys, maintain_order = false))]
+    fn group_by(&self, py: Python<'_>, keys: &Bound<'_, PyTuple>, maintain_order: bool) -> PyResult<PyGroupBy> {
         let keys = self::exprs(keys, None)?;
         Ok(PyGroupBy {
             frame: self.derive(py, self.frame.clone(), None)?,
             keys,
+            maintain_order,
         })
+    }
+
+    /// The distinct rows of this frame and `other` (`UNION`); `concat` keeps every row.
+    fn union(&self, py: Python<'_>, other: &PyFrame) -> PyResult<Self> {
+        self.derive(py, self.frame.union(&other.frame), Some(other))
+    }
+
+    /// The distinct rows in both frames (`INTERSECT`).
+    fn intersect(&self, py: Python<'_>, other: &PyFrame) -> PyResult<Self> {
+        self.derive(py, self.frame.intersect(&other.frame), Some(other))
+    }
+
+    /// The distinct rows of this frame that aren't in `other` (`EXCEPT`).
+    fn except_(&self, py: Python<'_>, other: &PyFrame) -> PyResult<Self> {
+        self.derive(py, self.frame.except(&other.frame), Some(other))
     }
 
     /// Sorts by these keys; `descending` is one flag or one per key, NULLs come first unless `nulls_last`.
@@ -1016,15 +1059,13 @@ impl PyFrame {
         };
         let (left, right) = match (on, left_on, right_on) {
             (Some(on), None, None) => {
-                let on = names(Some(on))?;
+                let on = join_keys(on)?;
                 (on.clone(), on)
             }
-            (None, Some(l), Some(r)) => (names(Some(l))?, names(Some(r))?),
+            (None, Some(l), Some(r)) => (join_keys(l)?, join_keys(r)?),
             _ => return Err(refuse("join needs on=, or left_on= and right_on=".into())),
         };
-        let left: Vec<&str> = left.iter().map(String::as_str).collect();
-        let right: Vec<&str> = right.iter().map(String::as_str).collect();
-        let joined = self.frame.join_with_suffix(&other.frame, &left, &right, how, suffix);
+        let joined = self.frame.join_on(&other.frame, left, right, how, suffix);
         self.derive(py, joined, Some(other))
     }
 
@@ -1289,6 +1330,7 @@ impl PyFrame {
 pub struct PyGroupBy {
     frame: PyFrame,
     keys: Vec<Expr>,
+    maintain_order: bool,
 }
 
 #[pymethods]
@@ -1302,7 +1344,11 @@ impl PyGroupBy {
         named: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyFrame> {
         let aggregates = exprs(aggregates, named)?;
-        let frame = self.frame.frame.group_by(self.keys.clone()).agg(aggregates);
+        let mut grouped = self.frame.frame.group_by(self.keys.clone());
+        if self.maintain_order {
+            grouped = grouped.maintain_order();
+        }
+        let frame = grouped.agg(aggregates);
         self.frame.derive(py, frame, None)
     }
 }

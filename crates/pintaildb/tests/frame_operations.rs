@@ -488,3 +488,108 @@ fn errors_name_their_step() {
     assert!(!err.message.starts_with("in `"), "{}", err.message);
     assert!(cast.diagnose(&mut conn).is_none());
 }
+
+#[test]
+fn set_operations() {
+    let mut conn = connection();
+    let a = Frame::table("orders").select(["region"]);
+    let b = Frame::values([vec![lit(1)], vec![lit(5)]], &["region"]);
+    same(
+        &mut conn,
+        &a.union(&b).sort(["region"]),
+        "SELECT region FROM orders UNION SELECT 1 UNION SELECT 5 ORDER BY 1",
+    );
+    same(
+        &mut conn,
+        &a.intersect(&b),
+        "SELECT region FROM orders INTERSECT SELECT 1",
+    );
+    same(
+        &mut conn,
+        &a.except(&b).sort(["region"]),
+        "SELECT region FROM orders EXCEPT SELECT 1 ORDER BY 1",
+    );
+}
+
+#[test]
+fn group_by_maintains_order() {
+    let mut conn = connection();
+    conn.query("CREATE TABLE seq AS SELECT (i * 7919) % 1000 AS k, i AS v FROM range(200000) r(i)")
+        .unwrap();
+    let frame = Frame::table("seq")
+        .group_by(["k"])
+        .maintain_order()
+        .agg([col("v").count()]);
+    assert_eq!(frame.columns(&mut conn).unwrap(), ["k", "v"]);
+    same(
+        &mut conn,
+        &frame,
+        "SELECT k, count(v) FROM (SELECT *, row_number() OVER () AS rn FROM seq) GROUP BY k ORDER BY min(rn)",
+    );
+    let first: Vec<String> = {
+        let result = frame.head(3).collect(&mut conn).unwrap();
+        (0..3).map(|r| result.value(0, r).try_to_string().unwrap()).collect()
+    };
+    assert_eq!(first, ["0", "919", "838"]);
+}
+
+#[test]
+fn join_on_expressions() {
+    let mut conn = connection();
+    conn.query("CREATE TABLE names AS SELECT * FROM (VALUES ('NORTH', 'N'), ('South', 'S')) v(label, code)")
+        .unwrap();
+    let joined = Frame::table("regions")
+        .join_on(
+            &Frame::table("names"),
+            [col("name").str().to_uppercase()],
+            [col("label").str().to_uppercase()],
+            pintaildb::frame::JoinHow::Inner,
+            "_right",
+        )
+        .sort(["region"]);
+    assert_eq!(joined.columns(&mut conn).unwrap(), ["region", "name", "label", "code"]);
+    same(
+        &mut conn,
+        &joined,
+        "SELECT r.region, r.name, n.label, n.code FROM regions r JOIN names n ON upper(r.name) = upper(n.label) \
+         ORDER BY r.region",
+    );
+    // keys of arithmetic, mixed with a named key
+    let shifted = Frame::table("orders")
+        .select(["id", "region"])
+        .join_on(
+            &Frame::table("regions"),
+            [col("region") + lit(1)],
+            [col("region")],
+            pintaildb::frame::JoinHow::Left,
+            "_right",
+        )
+        .sort(["id"]);
+    assert_eq!(
+        shifted.columns(&mut conn).unwrap(),
+        ["id", "region", "region_right", "name"]
+    );
+    same(
+        &mut conn,
+        &shifted,
+        "SELECT o.id, o.region, r.region, r.name FROM orders o LEFT JOIN regions r ON o.region + 1 = r.region ORDER BY o.id",
+    );
+}
+
+#[test]
+fn explode_refuses_lists_of_different_lengths() {
+    let mut conn = connection();
+    conn.query("CREATE TABLE pairs AS SELECT * FROM (VALUES (1, [1, 2], ['a', 'b']), (2, [3], NULL)) v(id, n, s)")
+        .unwrap();
+    same(
+        &mut conn,
+        &Frame::table("pairs").explode(["n", "s"]).sort(["id", "n"]),
+        "SELECT * REPLACE (unnest(n) AS n, unnest(s) AS s) FROM pairs ORDER BY id, n",
+    );
+    conn.query("INSERT INTO pairs VALUES (3, [1, 2, 3], ['x'])").unwrap();
+    let err = Frame::table("pairs")
+        .explode(["n", "s"])
+        .collect(&mut conn)
+        .unwrap_err();
+    assert!(err.message.contains("differ in length"), "{}", err.message);
+}

@@ -329,3 +329,39 @@ def test_errors_name_their_step(con, orders):
     regions = con.frame("regions").filter(col("nam") == "x")
     with pytest.raises(pintaildb.BinderException, match=r"in `filter` \(step 3\)"):
         orders.join(regions, on="region").fetchall()
+
+
+def test_set_operations_and_ordered_groups(con, orders):
+    a = orders.select("region")
+    b = con.frame(pa.table({"region": [1, 5]}))
+    assert a.union(b).sort("region").fetchall() == [(0,), (1,), (2,), (5,)]
+    assert a.intersect(b).fetchall() == [(1,)]
+    assert a.except_(b).sort("region").fetchall() == [(0,), (2,)]
+    con.execute("CREATE TABLE seq AS SELECT (i * 7919) % 1000 AS k, i AS v FROM range(100000) r(i)")
+    ordered = con.frame("seq").group_by("k", maintain_order=True).agg(col("v").min())
+    assert [r[0] for r in ordered.head(3).fetchall()] == [0, 919, 838]
+
+
+def test_join_on_expressions(con, orders):
+    con.execute("CREATE TABLE names AS SELECT * FROM (VALUES ('NORTH', 'N'), ('South', 'S')) v(label, code)")
+    joined = con.frame("regions").join(
+        con.frame("names"), left_on=col("name").str.to_uppercase(), right_on=col("label").str.to_uppercase()
+    )
+    assert joined.sort("region").fetchall() == [(0, "north", "NORTH", "N"), (1, "south", "South", "S")]
+    mixed = orders.select("id", "region").join(con.frame("regions"), left_on=[col("region") + 1], right_on=["region"])
+    assert mixed.columns == ["id", "region", "region_right", "name"]
+
+
+def test_explode_lengths_must_match(con):
+    con.execute("CREATE TABLE pairs AS SELECT * FROM (VALUES (1, [1, 2], ['a', 'b']), (2, [3], ['x', 'y'])) v(id, n, s)")
+    with pytest.raises(pintaildb.Error, match="differ in length"):
+        con.frame("pairs").explode("n", "s").fetchall()
+
+
+def test_reflected_operators(con, orders):
+    import pintaildb.selectors as cs
+
+    frame = orders.select("id", a=100 // (col("id") + 1), b=7 % (col("id") + 1)).sort("id")
+    assert frame.fetchall() == rows(con, "SELECT id, 100 // (id + 1), 7 % (id + 1) FROM orders ORDER BY id")
+    flipped = orders.select(1 - cs.by_name("qty"), 12 / cs.by_name("price")).filter(col("price") > 0).head(1)
+    assert flipped.columns == ["qty", "price"]
