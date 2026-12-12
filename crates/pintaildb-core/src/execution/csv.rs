@@ -2741,6 +2741,24 @@ impl CsvWriteOptions {
                 )
                 .map(Some)
             }
+            // `TIMESTAMPTZ_NS`: in the session's zone, as a TIMESTAMPTZ, with the nanoseconds past the microsecond
+            (LogicalTypeId::TimestampTzNs, ValueData::Int64(nanos))
+                if self.timestamp_format.is_some() && *nanos != i64::MAX && *nanos != -i64::MAX =>
+            {
+                const NANOS_PER_DAY: i64 = MICROS_PER_DAY * 1000;
+                let zone = crate::function::icu::current();
+                let offset = zone.as_ref().map_or(0, |zone| zone.offset_at(nanos.div_euclid(1000)));
+                let local = nanos.saturating_add(i64::from(offset) * 1_000_000_000);
+                let time = local.rem_euclid(NANOS_PER_DAY);
+                crate::function::dates::strftime_in_zone(
+                    self.timestamp_format.as_deref().unwrap_or_default(),
+                    local.div_euclid(NANOS_PER_DAY) as i32,
+                    time / 1000,
+                    time % 1000,
+                    Some((offset, zone.as_ref().map_or("UTC", |zone| zone.name.as_str()))),
+                )
+                .map(Some)
+            }
             // `TIMESTAMP_NS`: the nanoseconds past the microsecond go to `%n`
             (LogicalTypeId::TimestampNs, ValueData::Int64(nanos)) if self.timestamp_format.is_some() => {
                 const NANOS_PER_DAY: i64 = MICROS_PER_DAY * 1000;
@@ -2782,6 +2800,21 @@ impl CsvWriteOptions {
                     .map(|item| self.formatted_json(item))
                     .collect::<Result<_>>()?,
             ),
+            // a MAP's keys are text, formatted as its values are
+            (LogicalTypeId::Map, ValueData::List(entries)) => {
+                let mut items = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let ValueData::Struct(parts) = entry.data() else {
+                        return value_to_json(value);
+                    };
+                    let key = match self.formatted_temporal(&parts[0])? {
+                        Some(text) => text,
+                        None => parts[0].try_to_string()?,
+                    };
+                    items.push((key, self.formatted_json(&parts[1])?));
+                }
+                Json::Object(items)
+            }
             _ => value_to_json(value)?,
         })
     }

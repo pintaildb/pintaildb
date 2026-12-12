@@ -841,6 +841,30 @@ impl LogicalType {
         !matches!(self.params(), Params::None)
     }
 
+    /// `LogicalType::IsComplete`: no part of the type lacks the parameters it needs.
+    pub fn is_complete(&self) -> bool {
+        use LogicalTypeId as T;
+        match self.id {
+            T::Invalid | T::Unknown | T::Any | T::Template => return false,
+            T::List | T::Map | T::Struct | T::Tuple | T::Union | T::Variant | T::Array | T::Decimal | T::Enum
+                if !self.has_params() =>
+            {
+                return false;
+            }
+            T::Union | T::Variant if self.struct_children().is_empty() => return false,
+            T::Decimal => {
+                if let Some((width, scale)) = self.decimal_properties()
+                    && !((1..=38).contains(&width) && scale <= width)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        self.child_type().is_none_or(LogicalType::is_complete)
+            && self.struct_children().iter().all(|(_, child)| child.is_complete())
+    }
+
     /// The physical type (`LogicalType::InternalType`).
     pub fn physical_type(&self) -> PhysicalType {
         match (self.id, self.params()) {

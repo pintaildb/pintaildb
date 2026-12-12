@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### JSON, Parquet and VARIANT
+
+- A table function given the same named parameter twice fails with "Duplicate named argument", before it opens any
+  file.
+- `strftime` takes TIMESTAMPTZ_NS. COPY TO JSON formats TIMESTAMPTZ_NS values and MAP keys with `timestampformat`
+  and `dateformat`.
+- `read_json` with a `dateformat` or `timestampformat` that doesn't parse fails when it is bound.
+- COPY TO with a list for a BOOLEAN option such as `write_partition_columns` is an error.
+- `json_execute_serialized_sql` checks VALUES lists as binding does (same lengths, as many expected types and names
+  as columns, no incomplete expected types), refuses MAP values whose entries are not key-value pairs and STRUCT
+  values with a child of the wrong type, and reads UNION constants.
+- The `PARQUET_VARIANT` type name works, as the Parquet extension registers it.
+- `debug_delta_only_variant_encoding_enabled` shows false and can't be set or reset.
+
 ### Attached databases
 
 - `SET checkpoint_on_detach` (`ENABLED`, `DISABLED`, `DEFAULT`) decides whether DETACH checkpoints the database;

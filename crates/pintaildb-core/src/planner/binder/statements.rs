@@ -2951,6 +2951,23 @@ impl Binder<'_> {
             ExprKind::Function(call) => call.name.name.to_lowercase(),
             _ => String::new(),
         };
+        // `FunctionBindError::DuplicateArgument`: a named parameter given twice
+        if let ExprKind::Function(call) = &function.kind {
+            let named: Vec<String> = call
+                .args
+                .iter()
+                .map(|a| super::table_functions::named_argument(a).name)
+                .filter(|n| !n.is_empty())
+                .collect();
+            for (at, argument) in named.iter().enumerate() {
+                if named[..at].iter().any(|n| n.eq_ignore_ascii_case(argument)) {
+                    return Err(binder_error(format!(
+                        "Duplicate named argument \"{argument}\" in '{}'",
+                        call.name.name
+                    )));
+                }
+            }
+        }
         let saved = std::mem::replace(&mut self.table_function_name, name);
         let bound = self.bind_unsampled_table_ref_inner(table_ref);
         self.table_function_name = saved;

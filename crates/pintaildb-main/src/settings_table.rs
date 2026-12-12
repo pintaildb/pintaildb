@@ -488,7 +488,7 @@ pub(super) static SETTINGS: &[SettingDefinition] = &[
         aliases: &["__delta_only_variant_encoding_enabled"],
         input_type: "BOOLEAN",
         scope: SettingScope::GlobalOnly,
-        default_value: None,
+        default_value: Some("false"),
         enum_name: None,
         enum_values: &[],
         description: "For testing: whether the Parquet reader recognizes a Variant column by its structure alone. Accepted for compatibility; has no effect.",
