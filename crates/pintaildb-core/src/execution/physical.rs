@@ -4584,6 +4584,9 @@ impl PhysicalAggregate {
         states: &mut [AggregateSinkState],
         target: Option<&SpillTarget>,
     ) -> Result<()> {
+        // the totals of a row group by group, a few rows that are not rows of the input: they go into the states as
+        // they are, never spilled with the rows
+        let target = target.filter(|_| crate::function::aggregates::GroupTotals::of(chunk).is_none());
         let Some(target) = target else {
             let inputs = self.sink_inputs(chunk)?;
             self.sink_into(chunk, &inputs, states)?;
@@ -6272,8 +6275,23 @@ impl PhysicalAggregate {
         (vectors, inputs): &(Vec<Vector>, Vec<AggregateInput>),
         states: &mut [AggregateSinkState],
     ) -> Result<()> {
+        // the totals of rows by group that a Parquet scan worked out for a row group, a row of the chunk each
+        let totals = crate::function::aggregates::GroupTotals::of(chunk);
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
             let found = self.find_groups(set, vectors, chunk.len(), state)?;
+            if let Some(totals) = &totals {
+                let ids = found.ids();
+                for (i, aggregate) in self.aggregates.iter().enumerate() {
+                    let column = totals.of_aggregate.get(i).copied().flatten();
+                    for (row, &group) in ids.iter().enumerate() {
+                        let read = column.map(|column| (totals.sums[column][row], totals.valid[column][row]));
+                        aggregate
+                            .function
+                            .add_totals(&mut state.states[i], group, totals.rows[row], read)?;
+                    }
+                }
+                continue;
+            }
             // the rows of the aggregates without a filter are the same: made once, if one needs them
             let mut all_rows: Option<Vec<(usize, usize)>> = None;
             // the rows in the order of their groups, made once for the aggregates that add a group's values together
