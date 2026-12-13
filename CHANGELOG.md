@@ -25,6 +25,9 @@
   0.08 s. `EXPLAIN ANALYZE` counts the row groups these skip.
 - Reading strings from plain-encoded Parquet pages holds each page once per batch, not once per string: a
   filter on a string column of a 30M-row file went from 1.33 s to 1.07 s.
+- A `WHERE col IN (...)` of six or more values over Parquet files reads only the row groups that can hold the
+  values. The list is still a join, and the scan now gets it as well, to skip row groups by their statistics, or by
+  their row numbers for `file_row_number`. Ten row numbers of a 30M-row file took 0.9 s and now take 0.03 s.
 - `GROUP BY` of a few hundred to a thousand integer keys is faster: `sum` adds rows straight into their
   groups where its per-chunk banks cost more than they save, and integer keys find their slot without a lookup
   per row. A group-by of 1000 keys over a 30M-row Parquet file went from 0.50 s to 0.44 s.
