@@ -155,3 +155,52 @@ fn refuses_what_it_cannot_run() {
     // nothing was written
     assert!(!dir.join("out.txt").exists());
 }
+
+/// A cell whose Chart tab is open has its chart in the HTML report, of every row: the one it saved, or the one the
+/// page suggests; lines over dates, a pie, a stack split by a column.
+#[test]
+fn an_html_report_draws_the_charts_of_cells_showing_them() {
+    let dir = temp_dir();
+    let notebook = write(
+        &dir,
+        "charts.pnb",
+        json!([
+            { "kind": "sql", "source": "SELECT 'r' || (range % 3) AS region, range AS amount FROM range(5000)", "view": { "tab": "chart" } },
+            { "kind": "sql", "source": "SELECT DATE '2024-01-01' + range::INTEGER AS day, range * 1.5 AS n FROM range(60)",
+              "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "none", "kind": "line", "of": "day\u{0}n" } } },
+            { "kind": "sql", "source": "SELECT 'k' || (range % 4) AS k, range AS v FROM range(100)",
+              "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "sum", "kind": "pie", "of": "k\u{0}v" } } },
+            { "kind": "sql", "source": "SELECT range % 5 AS x, 's' || (range % 2) AS s, 1 AS one FROM range(1000)",
+              "view": { "tab": "chart", "chart": { "x": 0, "y": [2], "by": 1, "aggregate": "count", "kind": "column", "stack": "normal", "of": "x\u{0}s\u{0}one" } } },
+            { "kind": "sql", "source": "SELECT 1 AS a", "view": { "tab": "plan" } },
+        ]),
+    );
+    let report = dir.join("charts.html");
+    let code = run(&[
+        notebook.to_str().unwrap(),
+        "--run",
+        "--report",
+        report.to_str().unwrap(),
+        "--rows",
+        "5",
+    ]);
+    assert_eq!(code, 0);
+    let html = std::fs::read_to_string(&report).unwrap();
+    assert_eq!(html.matches("<figure class=\"chart\"><svg").count(), 4, "{html}");
+    assert!(!html.contains("<script"), "{html}");
+    // suggested: the regions across, the amounts summed, of all 5,000 rows though the report shows 5
+    assert!(html.contains("Charted from all 5,000 rows of the result"), "{html}");
+    assert!(html.contains(">sum(amount)</text>"), "{html}");
+    assert!(html.contains(">r2</text>"), "{html}");
+    assert!(html.contains("the first 5 of 5,000 rows"), "{html}");
+    // a line over the days, its axis by month
+    assert!(html.contains(">2024-02</text>"), "{html}");
+    assert!(html.contains("stroke-width=\"2\""), "{html}");
+    // a pie: its slices are arcs, its legend the categories
+    assert!(html.contains(" 0 0 1 ") || html.contains(" 0 1 1 "), "{html}");
+    assert!(html.contains(">k3</text>"), "{html}");
+    // split by s: a legend of its two values
+    assert!(html.contains(">s0</text>") && html.contains(">s1</text>"), "{html}");
+    // a cell showing its plan has no chart
+    assert_eq!(html.matches("<figcaption>").count(), 4, "{html}");
+}

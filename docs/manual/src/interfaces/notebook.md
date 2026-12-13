@@ -448,8 +448,11 @@ Wrote sales.md.
 ```
 
 The report is written even when a cell fails: it shows the error, and the cells after it as not run. Each result's
-line says how many rows it had, since the run reads every result to the end. Charts are drawn by the page, so a report
-made with `--run` has none. The database is the one the notebook was saved with, or the one you give on the command
+line says how many rows it had, since the run reads every result to the end. A cell that shows its **Chart** tab has
+its chart in an HTML report: the chart you set up (or the one the tab suggests), of every row of the result, as the
+database works it out, with a line under it saying how many rows it charted. The notebook draws it itself, without a
+browser, so it looks close to the chart in the page but not exactly the same. A Markdown report has no charts. The
+database is the one the notebook was saved with, or the one you give on the command
 line, as when you open the notebook in the browser.
 
 ## Notebook files
