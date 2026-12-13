@@ -32,7 +32,7 @@
     "@lezer/highlight": "^1.2.5",
     "apache-arrow": "^21.2.0",
     "codemirror": "^6.0.2",
-    "facetviz": "file:../../../../../facetviz",
+    "facetviz": "^0.2.3",
     "markdown-it": "^15.0.3"
   }
 }
