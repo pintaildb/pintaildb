@@ -6,7 +6,7 @@
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
   import RunButton from './RunButton.svelte';
-  import { ApiError, cancel, closeResult, explain, exportResult, formatSql, nextPage, refine as refineSql, run as runSql, type CellView, type ExportFormat, type RefineSpec, type SavedOutput, type SqlError } from './api.svelte';
+  import { ApiError, cancel, chartRows, closeResult, explain, exportResult, formatSql, nextPage, refine as refineSql, run as runSql, type ChartBy, type CellView, type ExportFormat, type RefineSpec, type SavedOutput, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
   import { SAVED_BYTES, SAVED_ROWS, cellName, cleanView, fromBase64, newId, toBase64 } from './notebook';
   import { setCellView } from './catalog.svelte';
@@ -573,6 +573,28 @@
     }
   }
 
+  // a chart of every row of a result the page hasn't all of, worked out on the server: the last one asked for goes on
+  let chartRun: string | null = null;
+  function chartOfAll(sql: string, spec: RefineSpec | null, chart: ChartBy) {
+    if (chartRun) cancel(chartRun);
+    const id = newId();
+    chartRun = id;
+    return inTurn(async () => {
+      try {
+        return await chartRows(sql, spec, chart, id);
+      } finally {
+        if (chartRun === id) chartRun = null;
+      }
+    });
+  }
+  // a result read to its end is charted in the page; a saved one isn't run again just to chart it
+  const chartServer = $derived(
+    cell.kind === 'rows' && cell.query && !cell.done && !cell.saved
+      ? ((sql: string, spec: RefineSpec | null) => (chart: ChartBy) => chartOfAll(sql, spec, chart))(cell.sql, cell.refine ?? null)
+      : undefined,
+  );
+  const chartOf = $derived(cell.kind === 'rows' ? JSON.stringify([cell.sql, cell.refine ?? null, cell.refine ? 0 : cell.id]) : '');
+
   // the server keeps the rows of a result the page hasn't read yet, past other runs, until the page lets it go
   function release(of: CellState = cell) {
     if (of.kind === 'rows' && !of.done && !of.closed && of.id >= 0) closeResult(of.id);
@@ -825,7 +847,7 @@
           {#await chartView()}
             <p class="hint">Loading the chart…</p>
           {:then { default: ChartView }}
-            <ChartView table={cell.table} done={cell.done || cell.closed} loading={loadingMore} spec={chartSpec} onspec={(s) => ((chartSpec = s), keepView())} onloadall={loadAll} />
+            <ChartView table={cell.table} done={cell.done || cell.closed} loading={loadingMore} spec={chartSpec} onspec={(s) => ((chartSpec = s), keepView())} onloadall={loadAll} server={chartServer} serverOf={chartOf} />
           {:catch e}
             <pre class="err">Can't load the chart: {(e as Error).message}</pre>
           {/await}

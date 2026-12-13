@@ -1,7 +1,7 @@
 // The notebook server's API. The token comes once in the URL the terminal prints (`?token=`); it is kept in
 // sessionStorage, taken out of the address bar, and sent as a bearer token on every request.
 
-import type { ChartSpec } from './chart';
+import type { Aggregate, ChartSpec } from './chart';
 import type { Profile } from './profile';
 import { tableFromIPC, type Table } from 'apache-arrow';
 
@@ -234,6 +234,30 @@ export async function refine(sql: string, spec: RefineSpec, runId: string, rows 
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql, rows, run: runId, params: params(), filter: spec.filter, sort: spec.sort }),
+    });
+    return await outcome(response);
+  } finally {
+    active.delete(runId);
+  }
+}
+
+/** A chart of a result by its columns' places, as the server works it out. */
+export interface ChartBy {
+  x: number;
+  y: number[];
+  by: number | null;
+  aggregate: Aggregate;
+}
+
+/** A chart of every row of the last statement of `sql`, a query, filtered and sorted as `spec` says, worked out by
+ * the engine as run `runId`: the rows `plotServer` draws. */
+export async function chartRows(sql: string, spec: RefineSpec | null, chart: ChartBy, runId: string): Promise<Outcome> {
+  active.add(runId);
+  try {
+    const response = await send('/chart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, run: runId, params: params(), filter: spec?.filter ?? null, sort: spec?.sort ?? null, chart }),
     });
     return await outcome(response);
   } finally {

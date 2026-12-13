@@ -50,6 +50,25 @@ test('a result scrolls to its last row after another cell ran', async ({ page })
   await expect(meta(first)).not.toContainText('run the cell again');
 });
 
+test('a chart of a result the page has not all of is worked out of every row by the database', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "SELECT 'k' || (range % 3) AS k, range AS n FROM range(600000)");
+  await expect(meta(first)).toContainText('rows so far');
+  await first.getByRole('tab', { name: 'Chart' }).click();
+  await expect(first.getByLabel('Aggregate')).toHaveValue('sum');
+  await expect(first.locator('.note')).toContainText('Charted from all 600,000 rows of the result', { timeout: 20_000 });
+  await expect(first.locator('.warn')).toHaveCount(0);
+  await expect(first.locator('.chart')).toContainText('k2');
+  // another aggregate asks again; the grid's result still reads on
+  await first.getByLabel('Aggregate').selectOption('count');
+  await expect(first.locator('.note')).toContainText('Charted from all 600,000 rows');
+  await expect(first.locator('.chart')).toContainText('200K');
+  await first.getByRole('tab', { name: 'Table' }).click();
+  await first.getByRole('table').evaluate((g) => g.scrollTo({ top: g.scrollHeight }));
+  await expect(meta(first)).not.toContainText('run the cell again');
+});
+
 test('Stop ends a query that runs on', async ({ page }) => {
   await open(page);
   const first = cell(page, 0);

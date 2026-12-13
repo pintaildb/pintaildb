@@ -1,10 +1,11 @@
 <script lang="ts">
   // The Chart tab of a result: pick the columns, an aggregate and a kind of chart; FacetViz draws it.
   import type { Table } from 'apache-arrow';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { FacetViz } from 'facetviz/core';
   import { theme } from './theme.svelte';
-  import { axisOf, columnsOf, plot, suggest, type Aggregate, type ChartKind, type ChartSpec, type Stack } from './chart';
+  import { axisOf, columnsOf, plot, plotServer, suggest, type Aggregate, type ChartKind, type ChartSpec, type ServerPlotted, type Stack } from './chart';
+  import type { ChartBy, Outcome } from './api.svelte';
   import { chartOptions, stackWhy as whyNot } from './chartOptions';
 
   interface Props {
@@ -15,12 +16,46 @@
     spec: ChartSpec | null;
     onspec: (spec: ChartSpec) => void;
     onloadall: () => void;
+    /** works the chart out of every row on the server; given when the page hasn't all the result's rows */
+    server?: (chart: ChartBy) => Promise<Outcome>;
+    /** what the server's chart is of (the run, its SQL and filter): a new one asks again */
+    serverOf?: string;
   }
-  let { table, done, loading, spec, onspec, onloadall }: Props = $props();
+  let { table, done, loading, spec, onspec, onloadall, server, serverOf = '' }: Props = $props();
 
   const columns = $derived(columnsOf(table));
   const current = $derived(suggest(table, columns, spec));
-  const plotted = $derived(current ? plot(table, current) : { error: 'There are no columns to chart.' });
+
+  // the rows of the chart of every row, from the server, for the columns and aggregate they were asked for (the kind
+  // of chart and the stack are drawn in the page, from the same rows)
+  let remote = $state<{ key: string; table?: Table; error?: string } | null>(null);
+  let asked = 0;
+  const wanted = $derived<ChartBy | null>(current ? { x: current.x, y: current.y, by: current.kind === 'pie' ? null : (current.by ?? null), aggregate: current.aggregate } : null);
+  const key = $derived(wanted ? `${serverOf}\u0000${JSON.stringify(wanted)}` : '');
+  $effect(() => {
+    const ask = server;
+    const chart = wanted;
+    const k = key;
+    if (!ask || !chart) return;
+    if (untrack(() => remote?.key === k && (remote.table || remote.error))) return;
+    const seq = ++asked;
+    remote = { key: k };
+    ask(chart)
+      .then((outcome) => {
+        if (seq !== asked) return;
+        remote = outcome.ok ? { key: k, table: outcome.page.table } : { key: k, error: `${outcome.error.kind} Error: ${outcome.error.message}` };
+      })
+      .catch((e) => {
+        if (seq === asked) remote = { key: k, error: (e as Error).message };
+      });
+  });
+  const serverRows = $derived(server && remote?.key === key ? (remote.table ?? null) : null);
+  const working = $derived(!!server && !!current && (remote?.key !== key || (!remote.table && !remote.error)));
+  const serverError = $derived(server && remote?.key === key ? (remote.error ?? null) : null);
+  const plotted = $derived(
+    !current ? { error: 'There are no columns to chart.' } : serverRows ? plotServer(serverRows, current, columns) : plot(table, current),
+  );
+  const charted = $derived(serverRows && !('error' in plotted) ? (plotted as ServerPlotted).rows : null);
   // stacking needs a kind that stacks and two series or more (more Y columns, or a split)
   const stackWhy = $derived(whyNot(plotted));
   const stack = $derived<Stack>(stackWhy ? 'none' : (current?.stack ?? 'none'));
@@ -40,7 +75,7 @@
       chart = undefined;
       return;
     }
-    const options = chartOptions(table, spec, theme.dark);
+    const options = chartOptions(table, spec, theme.dark, 360, plotted);
     if (!options) return;
     chart?.destroy();
     chart = new FacetViz(host, options);
@@ -78,7 +113,7 @@
     columns.map((c, i) => (columns.some((o, j) => j !== i && o.name === c.name) ? `${c.name} (${i + 1})` : c.name)),
   );
   // totals of the rows loaded so far differ from the result's: said above the chart, not in small print
-  const partial = $derived(!done && !!current && current.aggregate !== 'none');
+  const partial = $derived(!done && !serverRows && !working && !!current && current.aggregate !== 'none');
 
   const aggregates: Aggregate[] = ['none', 'sum', 'avg', 'count', 'min', 'max'];
   const kinds: ChartKind[] = ['auto', 'column', 'bar', 'line', 'area', 'scatter', 'pie'];
@@ -151,8 +186,14 @@
 {/if}
 
 <p class="note">
-  Charted from the {fmt.format(table.numRows)} rows loaded{done ? '' : ', not the whole result'}{!('error' in plotted) && plotted.notes.length ? `; ${plotted.notes.join('; ')}` : ''}.
-  {#if !done && !partial}
+  {#if charted !== null}
+    Charted from all {fmt.format(charted)} rows of the result, worked out by the database{!('error' in plotted) && plotted.notes.length ? `; ${plotted.notes.join('; ')}` : ''}.
+  {:else}
+    {#if working}<span>Working out the chart of the whole result…</span>{/if}
+    {#if serverError}<span class="bad">The chart of the whole result failed: {serverError}</span>{/if}
+    Charted from the {fmt.format(table.numRows)} rows loaded{done ? '' : ', not the whole result'}{!('error' in plotted) && plotted.notes.length ? `; ${plotted.notes.join('; ')}` : ''}.
+  {/if}
+  {#if !done && !partial && charted === null && !working}
     <button type="button" class="link" onclick={onloadall} disabled={loading}>{loading ? 'Loading…' : 'Load all rows'}</button>
   {/if}
 </p>
@@ -173,5 +214,6 @@
   .warn .link { color: var(--err); font-weight: 600; }
   select:disabled { opacity: 0.5; }
   .note { font-size: 12.5px; color: var(--mute); margin: 6px 2px 0; }
+  .note .bad { color: var(--err); }
   .link { border: 0; background: none; color: var(--kw); cursor: pointer; font: inherit; padding: 0; text-decoration: underline; }
 </style>

@@ -38,11 +38,12 @@ function chartTheme(dark: boolean): ThemeInput {
 }
 
 /** The options to draw `spec` (or the chart suggested) of `table` with; null when there is nothing to draw. */
-export function chartOptions(table: Table, spec: ChartSpec | null, dark: boolean, height = 360): ChartOptions | null {
+export function chartOptions(table: Table, spec: ChartSpec | null, dark: boolean, height = 360, plotted?: Plotted | { error: string }): ChartOptions | null {
   const columns = columnsOf(table);
   const current = suggest(table, columns, spec);
   if (!current) return null;
-  const p = plot(table, current);
+  // what the server worked out of every row, or the page's rows
+  const p = plotted ?? plot(table, current);
   if ('error' in p) return null;
   const stack: Stack = stackWhy(p) ? 'none' : (current.stack ?? 'none');
   const x = columns[current.x].name;
