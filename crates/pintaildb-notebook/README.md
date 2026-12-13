@@ -57,7 +57,7 @@ came from, so an engine error's `LINE n:` and caret are mapped back to a line an
 (`location.rs`), and the editor marks that place. A run cell runs another notebook of the folder on the same
 connection, at most 8 deep and never round a cycle (`chain.rs`).
 
-**A notebook is a small JSON file with a version.** `notebooks::Notebook` is `{"format": "pintaildb-notebook/1",
+**A notebook is a small JSON file with a version.** `notebooks::Notebook` is `{"format": "pintaildb-notebook/2",
 "database", "results", "cells"}`; each cell has an id, a kind (`sql`, `markdown`, `input`, `run`), its source, and,
 only when set, its name, what is folded, how its result is shown, an input's kind, a run cell's arguments and, when
 the notebook keeps results, its last output. The server reads only what it needs and keeps the rest as written. A
@@ -66,7 +66,9 @@ from and is refused with 409 when the file changed since, so an edit made elsewh
 writes beside the file and moves it into place. Paths must end in `.pnb` and stay inside the folder: no `..`, no
 root, no hidden folder, no link leading out. A notebook records the database it was saved with, and opening the
 notebook alone opens that database. The Untitled notebook is kept in the user's data folder (`state.rs`), not in the
-browser.
+browser. The file is written to diff well (`notebooks::to_file`): each source a list of its lines, keys in one order;
+`/1` files, whose sources are one string, are read too. `pintaildb notebook diff OLD NEW` (`diff.rs`) shows two
+notebooks' changes cell by cell, and serves as git's diff driver for `.pnb` files.
 
 **The server is reachable only by the page that was given the token.** It listens on 127.0.0.1 (port 8765, or a free
 one), prints a URL with a 48-hex-digit token, and opens the browser there. The page takes the token out of the
@@ -116,6 +118,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/lib.rs` | The server: `main` parses the options (`Options`, `Startup`), `App` holds the database, kernel, notebook folder and token, `serve` and `router` answer the `/api` routes (`/run`, `/results/{id}`, `/notebooks`, `/schema`, `/explain`, `/format`, `/export`, ...) and check the bearer token and `Host`; `run_cell` runs one cell. |
 | `src/main.rs` | The `pintaildb-notebook` binary: calls `pintaildb_notebook::main`, the same as `pintaildb notebook`. |
 | `src/kernel.rs` | `Kernel`: one connection on a thread of its own that runs every cell, streams result rows in `Page`s (`run`, `page`), keeps the rest of a result when the next run needs the connection (`Kept`, in memory then in a file, within `Limits`), and closes or cancels results (`close`, `cancel`). |
+| `src/diff.rs` | `pintaildb notebook diff`: two notebooks compared cell by cell (matched by id; added, removed, moved, a source as a line diff), also as git's diff driver. |
 | `src/explore.rs` | What the page needs around a result: the catalog for the schema tree and completion (`schema`), a table's first rows (`peek`), a column's profile (`column_profile`), a cell's plan, its result written to a file to download, and the query that works a chart out of every row of a result (`chart_sql`). |
 | `src/notebooks.rs` | Notebook files: `Notebook` and `Cell` (the `.pnb` JSON format), and `Folder`, which lists, reads, writes, renames and deletes them, refusing paths outside the folder and saves based on an older version. |
 | `src/chain.rs` | Run cells: `run` runs another notebook's SQL cells on the same connection with the inputs given (`inputs_given`), at most `MAX_DEPTH` deep, refusing cycles. |
@@ -138,6 +141,7 @@ The Rust and web sources, their tests, and the build files.
 | `tests/large.rs` | Results too large to hold: paging to the end, cancel and close while rows stream. |
 | `tests/notebooks.rs` | Notebook files through the API and the command line: list, read, save with versions, opening a notebook with the database it was saved with. |
 | `tests/chain.rs` | Run cells: one notebook running another's cells on its connection, with saved or given inputs and the views of named cells. |
+| `tests/diff.rs` | `pintaildb notebook diff`: exit codes, `/1` and `/2` files, git's diff driver arguments. |
 | `tests/explore.rs` | The schema, a cell's plan, and exports. |
 | `tests/chart.rs` | Charts worked out by the engine: aggregates of every row, the split column's first values, a sample of every row, the filter and inputs. |
 | `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown, with the charts of cells showing them. |

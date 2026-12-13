@@ -15,6 +15,11 @@
 - An HTML report made with `pintaildb notebook FILE --run --report` has the charts of the cells that show their Chart
   tab, of every row of the result, drawn by the notebook itself without a browser. Before, such a report had no
   charts.
+- Notebook files diff well under version control: each cell's source is saved as a list of its lines, in a file of
+  format `pintaildb-notebook/2` with its keys in one order. Notebooks of format `/1` are still read, and saved as
+  `/2`; PintailDB 0.1.3 and before can't open a `/2` notebook.
+- `pintaildb notebook diff OLD NEW` shows what changed between two notebooks cell by cell (cells added, removed or
+  moved, a source as a line diff), and can be git's diff driver for `.pnb` files.
 
 ## 0.1.3
 

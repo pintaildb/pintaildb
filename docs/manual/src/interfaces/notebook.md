@@ -392,7 +392,7 @@ Take this notebook, `sales.pnb`, with a Markdown cell, an input `$region`, and t
 
 ```json
 {
-  "format": "pintaildb-notebook/1",
+  "format": "pintaildb-notebook/2",
   "database": ":memory:",
   "cells": [
     { "id": "a1", "kind": "markdown", "source": "# Sales by region" },
@@ -476,13 +476,13 @@ A `.pnb` file is JSON:
 
 ```json
 {
-  "format": "pintaildb-notebook/1",
+  "format": "pintaildb-notebook/2",
   "database": "sales.db",
   "cells": [
-    { "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } },
-    { "id": "b2", "kind": "sql", "source": "SELECT day, sales FROM t", "name": "daily",
+    { "id": "a1", "kind": "sql", "source": ["SELECT 42"], "collapsed": { "output": true } },
+    { "id": "b2", "kind": "sql", "source": ["SELECT day, sales", "FROM t"], "name": "daily",
       "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "sum", "kind": "line", "of": "day\u0000sales" } } },
-    { "id": "c3", "kind": "input", "source": "north", "name": "region",
+    { "id": "c3", "kind": "input", "source": ["north"], "name": "region",
       "input": { "type": "choice", "sql": "SELECT DISTINCT region FROM t", "of": "text" } }
   ]
 }
@@ -491,7 +491,9 @@ A `.pnb` file is JSON:
 - `database` is the database the notebook was saved with: a path relative to the notebook's folder, an absolute
   path, or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has
   another database open; a banner says so, and **Use this database** changes it to the open one.
-- A cell's `kind` is `sql`, `markdown`, `input` or `run`, and `source` is its text.
+- A cell's `kind` is `sql`, `markdown`, `input` or `run`, and `source` is its text as a list of its lines. A file
+  can also give it as one string, as notebooks of format `pintaildb-notebook/1` (PintailDB 0.1.3 and before) do;
+  this version reads those and saves them as `/2`. A version before this one can't open a `/2` notebook.
 - `collapsed` says what is folded (`source`, `output`); it is left out when nothing is.
 - `view` is the tab and chart the cell shows: columns by their position in the result, `of` the column names they were
   picked for, and `hidden` the names of hidden columns. It is left out when the cell shows its table as at first.
@@ -524,6 +526,43 @@ how many cells differ. If the file was deleted, you can save it again or close i
 
 A save that fails (because the notebook server stopped, say) is tried again, with a banner, and your edits are kept in
 the browser meanwhile. The page asks before you leave a notebook, or close the tab, with edits that aren't saved.
+
+### Notebooks in git
+
+A saved notebook is laid out to diff well: each cell's source is a list of its lines, the keys come in the same order
+every time, a cell keeps its id across saves, and a notebook saved with no change is the same file to the byte. So a
+change to one line of a cell is a change to one line of the file.
+
+`pintaildb notebook diff OLD NEW` shows what changed between two notebooks, cell by cell: cells added, removed or
+moved, a changed source as a line diff, and the other parts of a cell that changed (its name, view, input, folds,
+kept result) one line each. Its exit code is that of `diff`: 0 when they are the same, 1 when they differ, 2 when one
+can't be read. `--color always|never|auto` colours the lines added and removed (auto: on a terminal, unless
+`NO_COLOR` is set).
+
+```text
+--- a/sales.pnb
++++ b/sales.pnb
+cell 2 (sql "SELECT region,"): changed
+  view: none → {"tab":"chart"}
+  @@ -1,4 +1,4 @@
+   SELECT region,
+  -  sum(amount)
+  +  sum(amount) AS total
+   FROM sales
+   GROUP BY 1
+cell 3 (sql "SELECT 3"): added
+  +SELECT 3
+```
+
+To have `git diff`, `git log -p` and `git show` show notebooks this way, make it git's diff driver for `.pnb` files:
+
+```bash
+echo '*.pnb diff=pintaildb' >> .gitattributes
+```
+
+```bash
+git config diff.pintaildb.command "pintaildb notebook diff"
+```
 
 ### The Untitled notebook
 

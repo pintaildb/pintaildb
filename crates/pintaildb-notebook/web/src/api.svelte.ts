@@ -364,7 +364,7 @@ export interface CellView {
 }
 
 export interface NotebookFile {
-  format: 'pintaildb-notebook/1';
+  format: 'pintaildb-notebook/2';
   database?: string | null;
   /** whether the file keeps each SQL cell's result (its `output`) */
   results?: boolean;
