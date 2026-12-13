@@ -27,6 +27,7 @@ use tokio::net::TcpListener;
 
 mod chain;
 pub mod chart;
+pub mod diff;
 pub mod explore;
 mod format;
 pub mod headless;
@@ -298,6 +299,12 @@ async fn listen(port: u16) -> std::io::Result<TcpListener> {
 
 /// Runs `pintaildb notebook` with `args` (the program name first); returns the exit code.
 pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
+    let args: Vec<String> = args.into_iter().collect();
+    // `pintaildb notebook diff OLD NEW`
+    if args.get(1).map(String::as_str) == Some("diff") {
+        let program = format!("{} diff", args.first().map_or("pintaildb notebook", String::as_str));
+        return diff::main(std::iter::once(program).chain(args.into_iter().skip(2)));
+    }
     let options = match Options::try_parse_from(args) {
         Ok(options) => options,
         Err(error) => {
@@ -611,7 +618,8 @@ async fn write_notebook(
     Json(request): Json<SaveRequest>,
 ) -> Response {
     let mut notebook = request.notebook;
-    if notebook.format != notebooks::FORMAT {
+    // a page of the version before still sends its format; the file is written in this one
+    if !notebooks::readable(&notebook.format) {
         return error(
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!("this version writes {}", notebooks::FORMAT),

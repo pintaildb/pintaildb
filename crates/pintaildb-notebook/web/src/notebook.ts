@@ -18,7 +18,7 @@ export function newCell(kind: CellKind = 'sql', source = ''): NotebookCell {
  * SQL cell's result, by cell id. */
 export function toFile(cells: NotebookCell[], database: string | null = null, outputs: Record<string, SavedOutput | null> | null = null): NotebookFile {
   return {
-    format: 'pintaildb-notebook/1',
+    format: 'pintaildb-notebook/2',
     database,
     ...(outputs ? { results: true } : {}),
     cells: cells.map(({ id, kind, source, collapsed, view, name, input, args }) => {

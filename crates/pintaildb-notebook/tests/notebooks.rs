@@ -495,3 +495,50 @@ async fn a_dropped_file_is_kept_in_the_folder_and_read_by_its_name() {
     assert!(!names.iter().any(|n| n.ends_with(".part")), "{names:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A saved notebook diffs well: format /2, each cell's source a list of its lines, keys in one order; the page still
+/// gets each source as one string, and a page of the version before (format /1) still saves.
+#[tokio::test]
+async fn a_saved_notebook_keeps_each_source_as_lines() {
+    let dir = temp_dir();
+    let address = start(&dir, Database::open_in_memory().unwrap()).await;
+    let (status, saved) = request(
+        address,
+        "PUT",
+        "/api/notebooks/lines.pnb",
+        Some(serde_json::json!({ "notebook": notebook("SELECT region,\n  sum(amount)\nFROM sales"), "base_version": null })),
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    let text = std::fs::read_to_string(dir.join("lines.pnb")).unwrap();
+    assert!(
+        text.starts_with("{\n  \"format\": \"pintaildb-notebook/2\",\n  \"database\": "),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "\"source\": [\n        \"SELECT region,\",\n        \"  sum(amount)\",\n        \"FROM sales\"\n      ]"
+        ),
+        "{text}"
+    );
+    assert!(text.ends_with("}\n"), "{text}");
+    let (_, read) = request(address, "GET", "/api/notebooks/lines.pnb", None).await;
+    assert_eq!(read["notebook"]["format"], "pintaildb-notebook/2");
+    assert_eq!(
+        read["notebook"]["cells"][1]["source"],
+        "SELECT region,\n  sum(amount)\nFROM sales"
+    );
+    // saved again unchanged, the file is the same to the byte
+    let mut again = read["notebook"].clone();
+    again["format"] = "pintaildb-notebook/2".into();
+    let (status, resaved) = request(
+        address,
+        "PUT",
+        "/api/notebooks/lines.pnb",
+        Some(serde_json::json!({ "notebook": again, "base_version": read["version"] })),
+    )
+    .await;
+    assert_eq!(status, 200, "{resaved}");
+    assert_eq!(resaved["version"], read["version"]);
+    assert_eq!(std::fs::read_to_string(dir.join("lines.pnb")).unwrap(), text);
+}
