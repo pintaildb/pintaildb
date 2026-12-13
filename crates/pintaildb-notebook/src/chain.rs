@@ -238,6 +238,7 @@ pub(crate) fn stopped_at(path: &str, cell: usize, failure: CellFailure) -> Stopp
             (message, Some(e.kind.name().to_string()))
         }
         Failure::Gone => ("the result was closed".to_string(), None),
+        Failure::Cut(rows) => (crate::cut_message(*rows), None),
         Failure::Stopped => ("the kernel thread stopped".to_string(), None),
     };
     Stopped {

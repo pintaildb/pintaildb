@@ -2,7 +2,7 @@
   // A SQL cell: the editor, Run / Stop, and the result under it (a grid of rows, or the error). The notebook runs it
   // through `run()` too (Run all), and moves on after a run through `onran`.
   import { tableFromIPC, tableToIPC, type Table } from 'apache-arrow';
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
   import RunButton from './RunButton.svelte';
@@ -66,7 +66,7 @@
     // `sql` is what ran, which Export and Plan use; `query`: the rows are a query's, not a statement's (Count)
     // `refine`: the rows are the query's run again on the server, filtered and sorted so
     // `saved`: the rows the file kept, from the run then (when, and how many rows the result had)
-    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; sql: string; query: boolean; refine?: RefineSpec | null; saved?: { ran: string; rows: number; done: boolean } }
+    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; closedWhy?: string; sql: string; query: boolean; refine?: RefineSpec | null; saved?: { ran: string; rows: number; done: boolean } }
     | { kind: 'error'; error: SqlError; elapsedMs: number; sql: string; saved?: { ran: string; rows: number; done: boolean } }
     | { kind: 'cancelled'; elapsedMs: number | null }
     | { kind: 'failed'; message: string };
@@ -304,7 +304,7 @@
   /** Takes the result away (not while it runs): the cell is as if it never ran. */
   export function clear() {
     if (cell.kind === 'running' || cell.kind === 'queued') return;
-    if (cell.kind === 'rows' && !cell.done) resultClosed();
+    release();
     cell = { kind: 'idle' };
     plan = { kind: 'none' };
     exportNote = null;
@@ -350,6 +350,8 @@
   }
 
   async function runNow(): Promise<boolean> {
+    // the server keeps the rest of every result until the page lets it go: the one shown now is replaced
+    release();
     if (!text.trim()) {
       cell = { kind: 'idle' };
       onresult?.(null);
@@ -451,6 +453,7 @@
       }
       if (outcome.ok) {
         const p = outcome.page;
+        release(now);
         cell = { ...now, id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false, refine: spec };
         pageRows = 5000;
       } else {
@@ -537,7 +540,7 @@
       }
     } catch (e) {
       if (cell !== current) return;
-      if (e instanceof ApiError && e.status === 410) cell = { ...current, closed: true };
+      if (e instanceof ApiError && e.status === 410) cell = { ...current, closed: true, closedWhy: e.message };
       else cell = { kind: 'failed', message: (e as Error).message };
     } finally {
       loadingMore = false;
@@ -570,10 +573,11 @@
     }
   }
 
-  // the plan and an export run on the notebook's connection, which closes the result being read
-  function resultClosed() {
-    if (cell.kind === 'rows' && !cell.done) cell = { ...cell, closed: true };
+  // the server keeps the rows of a result the page hasn't read yet, past other runs, until the page lets it go
+  function release(of: CellState = cell) {
+    if (of.kind === 'rows' && !of.done && !of.closed && of.id >= 0) closeResult(of.id);
   }
+  onDestroy(() => release());
 
   // the SQL that made the result on screen, which the plan and the export are of; the editor may have moved on
   const ranSql = $derived(cell.kind === 'rows' ? cell.sql : null);
@@ -586,7 +590,6 @@
     onrunning(true);
     try {
       const outcome = await inTurn(() => explain(sql, analyze));
-      resultClosed();
       plan = outcome.ok
         ? { kind: 'text', text: outcome.plan, analyze, sql }
         : { kind: 'error', message: `${outcome.error.kind} Error: ${outcome.error.message}` };
@@ -608,7 +611,6 @@
       const stem = (notebook ?? 'result').replace(/\.pnb$/, '').split('/').pop() ?? 'result';
       const name = count === null ? stem : `${stem}-${count}`;
       const outcome = await inTurn(() => exportResult(sql, format, name));
-      resultClosed();
       if (!outcome.ok) {
         exportNote = { ok: false, text: `${outcome.error.kind} Error: ${outcome.error.message}` };
         return;
@@ -755,7 +757,7 @@
             · {cell.table.numCols} {cell.table.numCols === 1 ? 'column' : 'columns'}{#if tab === 'table' && hiddenRight > 0}&nbsp;<span class="scroll" title="{hiddenRight} {hiddenRight === 1 ? 'column is' : 'columns are'} to the right">(scroll →)</span>{/if} · {ms(cell.elapsedMs)}
             {#if loadingMore}<span>· loading more…</span>{/if}
             {#if cell.saved}<span class="kept" title="Kept in the notebook file from the run then; run the cell for the rows now">· saved {savedTime(cell.saved.ran)}{cell.table.numRows < cell.saved.rows ? `: the first ${fmt.format(cell.table.numRows)} of ${cell.saved.done ? '' : 'the '}${fmt.format(cell.saved.rows)} rows${cell.saved.done ? '' : ' loaded then'}` : cell.saved.done ? '' : ': the rows loaded then'}</span>
-            {:else if cell.closed}<span>· closed when another cell ran; run again for the rest</span>{/if}
+            {:else if cell.closed}<span>· {cell.closedWhy ?? 'closed; run the cell again for the rest'}</span>{/if}
           {/if}
         {:else if cell.kind === 'error'}
           {#if cell.error.line}Error at line {cell.error.line}, column {cell.error.column}{:else}Error{/if}

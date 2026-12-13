@@ -1352,12 +1352,16 @@ fn failure_response(done: Result<Result<(), Failure>, tokio::task::JoinError>, s
     match done {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(Failure::Sql(e))) => sql_error(&e, sql),
-        Ok(Err(Failure::Gone)) => error(
-            StatusCode::GONE,
-            "this result was closed when another cell ran; run it again",
-        ),
+        Ok(Err(Failure::Gone)) => error(StatusCode::GONE, "this result was closed; run the cell again"),
+        Ok(Err(Failure::Cut(rows))) => error(StatusCode::GONE, &cut_message(rows)),
         Ok(Err(Failure::Stopped)) | Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the kernel thread stopped"),
     }
+}
+
+/// What the page says of a result cut when another run took the connection.
+pub(crate) fn cut_message(rows: u64) -> String {
+    let plural = if rows == 1 { "row" } else { "rows" };
+    format!("kept the first {rows} {plural} when another cell ran; run the cell again for the rest")
 }
 
 /// A page as an Arrow IPC stream, with its id, whether it is the last, its row count and the time taken in headers.

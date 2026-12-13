@@ -31,6 +31,25 @@ test('a million rows scroll to the last one', async ({ page }) => {
   await expect(meta(first)).toContainText('1,000,000 rows');
 });
 
+test('a result scrolls to its last row after another cell ran', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT range AS n FROM range(300000)');
+  await expect(meta(first)).toContainText('rows so far');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const second = cell(page, 1);
+  await runIn(second, 'SELECT 42 AS answer');
+  await expect(second.getByRole('cell', { name: '42' })).toBeVisible();
+  // the first result's rest was kept: it scrolls on to its end
+  const grid = first.getByRole('table');
+  await expect(async () => {
+    await grid.evaluate((g) => g.scrollTo({ top: g.scrollHeight }));
+    await expect(first.getByRole('cell', { name: '299999', exact: true })).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 30_000 });
+  await expect(meta(first)).toContainText('300,000 rows');
+  await expect(meta(first)).not.toContainText('run the cell again');
+});
+
 test('Stop ends a query that runs on', async ({ page }) => {
   await open(page);
   const first = cell(page, 0);

@@ -134,22 +134,39 @@ async fn errors_say_where_they_are() {
     assert_eq!(run(address, "SELECT 7::BIGINT", 10).await.first_column(), vec![7]);
 }
 
+/// The rows of a result not yet read are kept when another cell runs: both read to their ends, in order.
 #[tokio::test]
-async fn running_a_cell_closes_the_open_result() {
+async fn running_a_cell_keeps_the_result_before_it() {
     let address = start().await;
-    let first = run(address, "SELECT range FROM range(1000000)", 100).await;
+    let first = run(address, "SELECT range FROM range(300000)", 100).await;
     assert_eq!(first.header("x-done"), "false");
     let id = first.header("x-result-id").to_string();
+    let mut last = *first.first_column().last().unwrap();
+    let mut seen = first.first_column().len();
     assert_eq!(run(address, "SELECT 5::BIGINT", 10).await.first_column(), vec![5]);
+    loop {
+        let page = request(address, "GET", &format!("/api/results/{id}?rows=50000"), None).await;
+        assert_eq!(page.status, 200, "{}", String::from_utf8_lossy(&page.body));
+        let values = page.first_column();
+        assert_eq!(values.first().copied(), Some(last + 1));
+        last = *values.last().unwrap();
+        seen += values.len();
+        if page.header("x-done") == "true" {
+            break;
+        }
+    }
+    assert_eq!(seen, 300_000);
+    // read to its end, it is gone
     assert_eq!(
         request(address, "GET", &format!("/api/results/{id}"), None)
             .await
             .status,
         410
     );
-    // and closing one by hand
+    // and closing one by hand, kept or open
     let second = run(address, "SELECT range FROM range(1000000)", 100).await;
     let id = second.header("x-result-id").to_string();
+    assert_eq!(run(address, "SELECT 6::BIGINT", 10).await.first_column(), vec![6]);
     assert_eq!(
         request(address, "DELETE", &format!("/api/results/{id}"), None)
             .await
@@ -162,7 +179,7 @@ async fn running_a_cell_closes_the_open_result() {
             .status,
         410
     );
-    assert_eq!(run(address, "SELECT 6::BIGINT", 10).await.first_column(), vec![6]);
+    assert_eq!(run(address, "SELECT 7::BIGINT", 10).await.first_column(), vec![7]);
 }
 
 #[tokio::test]
