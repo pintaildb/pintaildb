@@ -1482,6 +1482,7 @@
       onjump={jumpTo}
       connections={usedConnections}
       canUse={path !== null}
+      withConnections={!conn.info.shared}
       onconnections={(names) => {
         usedConnections = names;
         changed();
@@ -1716,6 +1717,13 @@
   <footer class="status">
     {#if conn.kind === 'ready'}
       <span>PintailDB {conn.info.version}</span><span>{cells.length} {cells.length === 1 ? 'cell' : 'cells'}</span>
+      {#if conn.info.shared}
+        <span class="who">
+          {conn.info.shared.user}
+          {#if conn.info.shared.databases.length > 1}<a href="/choose">Change database</a>{/if}
+          <form method="post" action="/logout"><button type="submit">Log out</button></form>
+        </span>
+      {/if}
     {:else}
       <span>&nbsp;</span>
     {/if}
@@ -1940,6 +1948,9 @@
   .banner span { flex: 1; min-width: 20ch; }
   .err { background: var(--errbg); color: var(--err); border-radius: 8px; padding: 12px 14px; }
   .status { grid-column: 1 / -1; display: flex; gap: 16px; padding: 6px 16px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12.5px; color: var(--mute); flex-wrap: wrap; }
+  .status .who { margin-left: auto; display: flex; gap: 12px; align-items: center; color: var(--ink); }
+  .status .who form { display: contents; }
+  .status .who a, .status .who button { color: var(--kw); font: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
   .dropping { position: fixed; inset: 8px; z-index: 30; pointer-events: none; border: 2px dashed var(--cell-on-bar); border-radius: 14px; background: color-mix(in srgb, var(--cell-on-tint) 70%, transparent); display: grid; place-items: center; }
   .dropping p { margin: 0; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; font-size: 14px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
   .toast { position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 8px; display: flex; gap: 14px; align-items: center; font-size: 14px; z-index: 20; max-width: calc(100vw - 32px); }

@@ -33,6 +33,7 @@ fn test_config() -> Config {
         databases: Vec::new(),
         s3: None,
         flight: None,
+        notebook: None,
         users: vec![User {
             name: "alice".into(),
             salt: to_hex(&salt),

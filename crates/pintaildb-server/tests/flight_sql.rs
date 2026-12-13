@@ -34,6 +34,7 @@ fn config() -> Config {
         oidc: None,
         databases: Vec::new(),
         s3: None,
+        notebook: None,
         flight: Some(Flight {
             listen: "127.0.0.1:0".parse().unwrap(),
             session_idle_secs: 600,

@@ -796,6 +796,19 @@ red what failed. Every text colour has a contrast of at least 4.5:1 with its bac
 The notebook can read and write whatever the database and SQL can (`COPY`, `ATTACH`, files you query). Open only
 notebooks you trust, as you would run only SQL scripts you trust.
 
+## A notebook for a team
+
+`pintaildb-server` serves the notebook to its users when its configuration has a `[notebook]` section (see
+[the server's notebook](server.md#the-notebook)). Each person logs in with their server user and password, or through
+the single sign-on proxy in front of the server, and gets a kernel of their own on a database they may open. The
+notebooks are one folder everyone shares. The status bar shows who is logged in, **Change database**, and **Log out**.
+What differs from the notebook on your own machine:
+
+- the database's limits and file sandbox apply: without the server's `external_access = true`, exports to a file and
+  dropped data files are refused;
+- the Connections section is not there: the server's operator sets up the credentials for remote data;
+- `--run`, `diff` and `schedule` are commands of your own machine, on a copy of the folder.
+
 ## Limits
 
 - A result whose rest takes more than 5 seconds or 1 GB to read is cut when another cell runs (see

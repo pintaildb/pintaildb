@@ -41,6 +41,7 @@ pub mod notebooks;
 mod params;
 pub mod schedule;
 pub mod server;
+pub mod shared;
 pub mod state;
 mod upload;
 pub mod webhook;
@@ -247,6 +248,8 @@ pub struct App {
     exports: explore::Exports,
     /// the Untitled notebook, kept for every notebook this user runs; `None`: the page keeps it
     state: Option<state::Store>,
+    /// whose app it is, when a shared server ([`shared`]) made it for one of its users
+    shared: Option<shared::Owner>,
 }
 
 impl App {
@@ -273,6 +276,7 @@ impl App {
             opened: None,
             exports,
             state: None,
+            shared: None,
         })
     }
 
@@ -295,7 +299,8 @@ impl App {
         // notebook beside its data works wherever the server was started
         let root = self.folder.root().display().to_string().replace('\'', "''");
         let set = format!("SET file_search_path = '{root}'");
-        if explore::run_to_end(&self.kernel, &set).is_err() {
+        // a shared server's databases may keep their configuration locked: nothing to tell its log then
+        if explore::run_to_end(&self.kernel, &set).is_err() && self.shared.is_none() {
             eprintln!("Relative file names will be looked for in the current folder only.");
         }
         Ok(self)
@@ -512,7 +517,37 @@ pub async fn serve(
 
 /// The routes: `/api/*` behind the token, everything else the web app's files.
 pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
-    let api = Router::new()
+    Router::new()
+        .nest(
+            "/api",
+            api_routes().route_layer(middleware::from_fn_with_state(app.clone(), require_token)),
+        )
+        // a link the browser follows to save a file can't send the token: the ticket, made for one export and good
+        // once, is the secret instead
+        .route("/download/{ticket}", get(download))
+        .fallback(asset)
+        .layer(middleware::from_fn_with_state(
+            Arc::new(allowed_hosts(address)),
+            check_host,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
+        .with_state(app)
+}
+
+/// The routes of an app a shared server ([`shared`]) has made for one user: as [`router`]'s, with the user found
+/// by the server in place of the token and the host check.
+pub(crate) fn user_routes(app: Arc<App>) -> Router {
+    Router::new()
+        .nest("/api", api_routes())
+        .route("/download/{ticket}", get(download))
+        .fallback(asset)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
+        .with_state(app)
+}
+
+/// The `/api` routes, of either.
+fn api_routes() -> Router<Arc<App>> {
+    Router::new()
         .route("/info", get(info))
         .route("/run", post(run_sql))
         .route("/run-notebook", post(run_notebook))
@@ -544,19 +579,6 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
             put(add_file).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such API route") })
-        .route_layer(middleware::from_fn_with_state(app.clone(), require_token));
-    Router::new()
-        .nest("/api", api)
-        // a link the browser follows to save a file can't send the token: the ticket, made for one export and good
-        // once, is the secret instead
-        .route("/download/{ticket}", get(download))
-        .fallback(asset)
-        .layer(middleware::from_fn_with_state(
-            Arc::new(allowed_hosts(address)),
-            check_host,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
-        .with_state(app)
 }
 
 /// The largest notebook a save may send.
@@ -813,16 +835,23 @@ async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, n
         );
     }
     let mut response = next.run(request).await;
+    secure(&mut response);
+    response
+}
+
+/// The headers every answer carries: nothing sniffed, framed or referred, and the page's content security policy.
+pub(crate) fn secure(response: &mut Response) {
+    secure_with(response, CONTENT_SECURITY_POLICY);
+}
+
+/// As [`secure`], with policy `policy`.
+pub(crate) fn secure_with(response: &mut Response, policy: &'static str) {
     let headers = response.headers_mut();
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     // the page loads nothing from elsewhere: an image in a notebook someone sent can't call out
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
-    );
-    response
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
 }
 
 /// What the page may load: its own files, and images and fonts that are data in the page; styles inline too
@@ -830,6 +859,9 @@ async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, n
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
      img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; \
      object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// A shared server's ([`shared`]): as [`CONTENT_SECURITY_POLICY`], but its login and log-out forms post to it.
+pub(crate) const SHARED_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'      'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:;      object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 async fn require_token(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     if !has_token(request.headers(), &app.token) {
@@ -869,6 +901,11 @@ async fn info(State(app): State<Arc<App>>) -> Response {
             "notebook": app.opened,
             // the Untitled notebook is kept by the server (`/api/untitled`)
             "keeps_state": app.state.is_some(),
+            // a shared server's user, the databases they may open, and where they log out and pick another
+            "shared": app.shared.as_ref().map(|owner| serde_json::json!({
+                "user": owner.user,
+                "databases": owner.databases,
+            })),
         }))
         .into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -1131,6 +1168,9 @@ async fn export(State(app): State<Arc<App>>, Json(request): Json<ExportRequest>)
 /// `GET /api/connections`: the connections the database has (their secrets redacted), where persistent ones are
 /// kept, and the kinds of connection the page can make, with their options.
 async fn list_connections(State(app): State<Arc<App>>) -> Response {
+    if app.shared.is_some() {
+        return not_shared();
+    }
     let worker = app.clone();
     let listed = tokio::task::spawn_blocking(move || -> Result<_, Failure> {
         let list = connections::list(&worker.kernel)?;
@@ -1150,6 +1190,9 @@ async fn list_connections(State(app): State<Arc<App>>) -> Response {
 
 /// `POST /api/connections`: makes a connection, a persistent secret, or replaces the one of its name.
 async fn create_connection(State(app): State<Arc<App>>, Json(new): Json<connections::New>) -> Response {
+    if app.shared.is_some() {
+        return not_shared();
+    }
     let worker = app.clone();
     let made = tokio::task::spawn_blocking(move || connections::create(&worker.kernel, &new)).await;
     match made {
@@ -1160,6 +1203,9 @@ async fn create_connection(State(app): State<Arc<App>>, Json(new): Json<connecti
 
 /// `DELETE /api/connections/{name}`: removes a connection.
 async fn remove_connection(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if app.shared.is_some() {
+        return not_shared();
+    }
     let worker = app.clone();
     let removed = tokio::task::spawn_blocking(move || connections::remove(&worker.kernel, &name)).await;
     match removed {
@@ -1167,6 +1213,14 @@ async fn remove_connection(State(app): State<Arc<App>>, Path(name): Path<String>
         Ok(Ok(false)) => error(StatusCode::NOT_FOUND, "no such connection"),
         other => failure_response(other.map(|r| r.map(|_| ())), None),
     }
+}
+
+/// A shared server's connections are its operator's: a persistent secret one user made would be every user's.
+fn not_shared() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "on a shared notebook server the connections are the server's, set up by its operator",
+    )
 }
 
 #[derive(Deserialize)]

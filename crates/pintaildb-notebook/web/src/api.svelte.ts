@@ -72,6 +72,25 @@ let refusedAt = 0;
 
 async function send(path: string, init: RequestInit = {}): Promise<Response> {
   if (!token) {
+    // no token: a shared server (pintaildb-server's notebook) knows the user by their login cookie
+    let response: Response;
+    try {
+      response = await fetch(`/api${path}`, init);
+    } catch {
+      connection.online = false;
+      throw new ApiError(0, 'The notebook server is not answering.');
+    }
+    connection.online = true;
+    if (response.ok || (response.status !== 401 && response.status !== 409)) return response;
+    const body = await response
+      .clone()
+      .json()
+      .catch(() => ({}));
+    if (typeof body.login === 'string' && body.login.startsWith('/')) {
+      // logged out, or the login ran out: log in (or pick a database) again
+      window.location.assign(body.login);
+      throw new ApiError(response.status, body.error ?? 'Log in again.');
+    }
     connection.refused = true;
     throw new ApiError(401, 'Open the link printed in the terminal; it carries the token.');
   }
@@ -116,6 +135,8 @@ export interface Info {
   notebook: string | null;
   /** the server keeps the Untitled notebook, for every notebook this user runs; else the page does */
   keeps_state?: boolean;
+  /** on a shared server: who is logged in, and the databases they may open */
+  shared?: { user: string; databases: string[] } | null;
 }
 
 export async function info(): Promise<Info> {
