@@ -96,6 +96,17 @@ not read, data that does not decompress) hands the chunk to the crate's page rea
 a damaged file reads, or fails, as it did before. Index pages are skipped and page statistics are not read, as the
 native decoder never used them. Other codecs still go through the crate.
 
+## Batches read past by their row numbers (phase 572)
+
+Filters that read only the file row number (the conjuncts of the scan's filters, and the active join filters of
+the semi join of a Top-N's late materialization) go to the reader as a `RowSkip` (`row_skip` in `parquet.rs`), as
+C++'s `RowNumberColumnReader::Filter` checks each vector with `CheckRowIdFilter`. Before each batch the reader
+checks the batch's row numbers, as a zone, against them; a batch they rule out is read past (`ColumnReader::skip`)
+and given as no rows (`NativeBatch::read_past`), which the scan only counts (`pass_rows`), so the row map keeps the
+numbers of the batches after it. A scan whose reader may skip always keeps a row map. A skip at the end of a page
+passes over the whole data pages it covers from their headers alone, without reading or decompressing them (only
+in the Snappy page reader); the rest of a page is decoded and dropped.
+
 ## Later phases
 
 1. TIMESTAMP and TIME of every unit, FIXED_LEN_BYTE_ARRAY decimals and UUIDs, BLOB.
