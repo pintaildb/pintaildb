@@ -44,6 +44,9 @@ pub struct Config {
     /// The Arrow Flight SQL listener; none without the section.
     #[serde(default)]
     pub flight: Option<Flight>,
+    /// The notebook, served to the users in the browser; none without the section.
+    #[serde(default)]
+    pub notebook: Option<Notebook>,
     /// Backups of the database files on a schedule; none without the section.
     #[serde(default)]
     pub backup: Option<Backup>,
@@ -213,6 +216,52 @@ pub struct Http {
 
 fn default_http_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9187))
+}
+
+/// The `[notebook]` section: the notebook in the browser, for the server's users, with the TLS of `[tls]` when there
+/// is one. Each user logs in with their password (or is named by a trusted proxy) and gets a kernel of their own on a
+/// database they may open; the notebooks are one folder they all share.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notebook {
+    #[serde(default = "default_notebook_listen")]
+    pub listen: SocketAddr,
+    /// The notebooks, which every user reads and saves.
+    pub dir: PathBuf,
+    /// Each user's own files (their Untitled notebook); `<data_dir>/notebook` when left out.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
+    /// How long a user's kernel is kept without a request.
+    #[serde(default = "default_notebook_idle")]
+    pub idle_minutes: u64,
+    /// How long a login lasts.
+    #[serde(default = "default_notebook_session")]
+    pub session_hours: u64,
+    /// A header naming the user, set by the proxy in front of the notebook once it has logged them in (single
+    /// sign-on); taken only from `trusted_proxies`.
+    #[serde(default)]
+    pub trusted_header: Option<String>,
+    #[serde(default)]
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+}
+
+fn default_notebook_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8766))
+}
+
+fn default_notebook_idle() -> u64 {
+    30
+}
+
+fn default_notebook_session() -> u64 {
+    12
+}
+
+impl Notebook {
+    /// Where each user's own files go.
+    pub fn state_dir(&self, data_dir: Option<&Path>) -> Option<PathBuf> {
+        self.state_dir.clone().or_else(|| data_dir.map(|d| d.join("notebook")))
+    }
 }
 
 /// The `[flight]` section: where Arrow Flight SQL clients connect, with the TLS of `[tls]` when there is one, and how
@@ -520,6 +569,21 @@ impl Config {
         }
         if self.limits.threads == Some(0) {
             return Err("limits.threads must be at least 1".into());
+        }
+        if let Some(notebook) = &self.notebook {
+            if notebook.state_dir(self.data_dir.as_deref()).is_none() {
+                return Err("[notebook] needs state_dir, as the server has no data_dir".into());
+            }
+            if notebook.idle_minutes == 0 || notebook.session_hours == 0 {
+                return Err("notebook.idle_minutes and notebook.session_hours must be at least 1".into());
+            }
+            match (&notebook.trusted_header, notebook.trusted_proxies.is_empty()) {
+                (Some(_), true) => {
+                    return Err("notebook.trusted_header needs trusted_proxies: the addresses it is taken from".into());
+                }
+                (None, false) => return Err("notebook.trusted_proxies is for trusted_header".into()),
+                _ => {}
+            }
         }
         if let Some(limit) = &self.limits.memory_limit
             && !is_size(limit)

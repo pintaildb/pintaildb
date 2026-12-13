@@ -2341,6 +2341,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tower",
  "webpki-roots",
 ]
 
@@ -2381,6 +2382,7 @@ dependencies = [
  "pgwire",
  "pintaildb",
  "pintaildb-httpfs",
+ "pintaildb-notebook",
  "postgres-types",
  "prost",
  "ring",

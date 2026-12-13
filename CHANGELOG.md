@@ -34,6 +34,10 @@
   HTTP credentials as the database's persistent secrets, readable by you alone, checks which one a URL uses, and
   marks the ones the open notebook uses. The notebook file keeps only their names; `--run` stops early, naming any
   the machine lacks.
+- A notebook for a team: `pintaildb-server` serves the notebook when its configuration has a `[notebook]` section.
+  Users log in with their server password (or through a single sign-on proxy's `trusted_header`), each gets a kernel
+  of their own on a database they may open, under its limits and sandbox, and the notebooks are one shared folder.
+  Logins count towards the lockout and go to the audit log.
 
 ## 0.1.3
 

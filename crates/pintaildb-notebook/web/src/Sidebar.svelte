@@ -27,8 +27,10 @@
     connections: string[];
     canUse: boolean;
     onconnections: (names: string[]) => void;
+    /** a shared server's connections are its operator's: no section */
+    withConnections?: boolean;
   }
-  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, outline, inView, onjump, connections, canUse, onconnections }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, outline, inView, onjump, connections, canUse, onconnections, withConnections = true }: Props = $props();
   let panel = $state<Connections>();
 
   const FOLDED = 'pintaildb-notebook-folded';
@@ -138,6 +140,7 @@
     {/if}
   </section>
 
+  {#if withConnections}
   <section>
     <div class="head">
       <h2>
@@ -151,6 +154,7 @@
       <Connections bind:this={panel} used={connections} onused={onconnections} {canUse} />
     </div>
   </section>
+  {/if}
 </aside>
 
 <style>

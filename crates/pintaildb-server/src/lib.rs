@@ -19,6 +19,7 @@ mod flight_sql_info;
 pub mod http;
 mod lockout;
 pub mod metrics;
+pub mod notebook;
 mod oidc;
 mod pgtypes;
 mod quota;
