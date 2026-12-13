@@ -328,3 +328,47 @@ async fn inputs_are_read_as_dollar_names_and_follow_into_a_named_view() {
     .await;
     assert!(unknown.json()["error"].as_str().unwrap().contains("missing"));
 }
+
+/// What a cell expects of its result is checked on the server: its rows (counted to the end when the first page isn't
+/// all of them, which the page then reads on as before) or its first value.
+#[tokio::test]
+async fn a_cell_expectation_is_checked_on_the_server() {
+    let address = start().await;
+    let expect = |sql: &str, of: &str, op: &str, value: &str| serde_json::json!({ "sql": sql, "rows": 100, "expect": { "of": of, "op": op, "value": value } });
+    let r = run_with(address, expect("SELECT 1 WHERE false", "rows", "=", "0")).await;
+    assert_eq!(r.header("x-expect"), "pass");
+    assert_eq!(r.header("x-expect-text"), "Expected rows = 0: 0 rows.");
+
+    // 10,000 rows, the first page 100 of them: all counted
+    let r = run_with(
+        address,
+        expect("SELECT range AS i FROM range(10000)", "rows", "<", "10000"),
+    )
+    .await;
+    assert_eq!(r.header("x-expect"), "fail");
+    assert_eq!(r.header("x-done"), "false");
+    assert_eq!(
+        r.header("x-expect-text"),
+        "Expected rows < 10000, but there are 10,000 rows."
+    );
+    let first = r.first_column().len();
+    let id = r.header("x-result-id").to_string();
+    let rest = request(address, "GET", &format!("/api/results/{id}?rows=100000"), None).await;
+    assert_eq!(rest.header("x-done"), "true");
+    // the rows the count read on are all still there for the page
+    assert_eq!(first + rest.first_column().len(), 10000);
+
+    let r = run_with(address, expect("SELECT 812 AS total", "value", ">=", "1000")).await;
+    assert_eq!(r.header("x-expect"), "fail");
+    // ≥ is not ASCII: sent as %XX
+    assert_eq!(
+        r.header("x-expect-text"),
+        "Expected the first value %E2%89%A5 1000, but it is 812."
+    );
+    let r = run_with(address, expect("SELECT 'ok' AS s", "value", "=", "ok")).await;
+    assert_eq!(r.header("x-expect"), "pass");
+    // no expectation, no header; a wrong one is refused
+    assert_eq!(run(address, "SELECT 1", 10).await.header("x-expect"), "");
+    let r = run_with(address, expect("SELECT 1", "rows", "=", "many")).await;
+    assert_eq!(r.status, 400);
+}

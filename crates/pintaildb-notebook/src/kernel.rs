@@ -107,6 +107,8 @@ struct Kept {
     elapsed: Duration,
     /// when it was last read, to drop the one read longest ago first
     used: u64,
+    /// the rows of the result, from its first: all of them when it ends `Done`, else those before the end
+    rows: u64,
 }
 
 /// Rows of a kept result written to a file of its own, as an Arrow IPC stream: written while it is kept, read as the
@@ -336,6 +338,22 @@ impl Kernel {
         self.read_live(cursor, rows)
     }
 
+    /// Reads the rest of result `id`, when it is the open one, into a kept result, as the next run would ([`Limits`]),
+    /// and says how many rows the result has: all of them (`true`), or as many as the limits let it keep (`false`).
+    /// `None` when there is no such result.
+    pub fn keep_rest(&self, id: u64) -> Option<(u64, bool)> {
+        // the turn, as a run takes it: no run opens a result meanwhile, which would be kept in place of this one
+        let _turn = self.take_turn(None).ok()?;
+        if lock(&self.results).live_id == Some(id) {
+            lock(&self.turns).keeping = true;
+            self.keep_live();
+            lock(&self.turns).keeping = false;
+        }
+        let results = lock(&self.results);
+        let kept = results.kept.get(&id)?;
+        Some((kept.rows, matches!(kept.end, Ending::Done)))
+    }
+
     /// The next `rows` rows of result `id`: the open one, or one kept.
     pub fn page(&self, id: u64, rows: usize) -> Result<Page, Failure> {
         enum Taken {
@@ -548,6 +566,7 @@ impl Kernel {
             end: Ending::Done,
             elapsed: Duration::ZERO,
             used: 0,
+            rows: 0,
         };
         let given = cursor.given;
         let mut rows = given;
@@ -593,6 +612,7 @@ impl Kernel {
             }
         }
         kept.elapsed = started.map(|s| s.elapsed()).unwrap_or_default();
+        kept.rows = rows;
         // a cut result's query stops here, as the kernel thread finds no one to send its rows to
         drop(cursor);
         if let Some(spill) = &mut kept.spill
@@ -606,6 +626,7 @@ impl Kernel {
             drop(results);
             kept.spill = None;
             kept.end = Ending::Cut(rows_in_memory);
+            kept.rows = rows_in_memory;
         }
         kept
     }

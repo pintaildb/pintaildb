@@ -21,7 +21,7 @@ use crate::chain;
 use crate::kernel::{Failure, MAX_PAGE_ROWS, Page};
 use crate::notebooks::{Cell, CellKind, Refusal};
 use crate::params::Param;
-use crate::{App, CellRun, chart, explore, history, named, params, run_cell, webhook};
+use crate::{App, CellRun, chart, expect, explore, history, named, params, run_cell, webhook};
 
 /// The most rows of a result a report shows.
 pub const MAX_REPORT_ROWS: usize = 1000;
@@ -230,6 +230,9 @@ fn failure_of(cells: &[ReportCell], number: usize) -> String {
             shown: Shown::Error(message),
             ..
         }) => message.clone(),
+        Some(ReportCell::Sql {
+            check: Some(outcome), ..
+        }) => outcome.text().to_string(),
         Some(ReportCell::Run { error: Some(error), .. }) => error.clone(),
         _ => "failed".into(),
     }
@@ -318,6 +321,8 @@ pub enum ReportCell {
         source: String,
         name: Option<String>,
         shown: Shown,
+        /// whether the result held to what the cell expects ([`crate::expect`]), when it expects something
+        check: Option<expect::Outcome>,
     },
     /// a run cell: the notebook it runs, and why that stopped, if it did
     Run {
@@ -368,22 +373,31 @@ fn run_cells(
                 });
             }
             CellKind::Sql => {
-                let shown = if blank || run.failed.is_some() {
-                    Shown::NotRun
+                let (shown, check) = if blank || run.failed.is_some() {
+                    (Shown::NotRun, None)
                 } else {
                     run.ran += 1;
                     let keep = if report { settings.rows } else { 0 };
-                    let shown = run_sql(app, number, cell, inputs, setup, keep);
+                    let (shown, check) = run_sql(app, number, cell, inputs, setup, keep);
                     if let Shown::Error(message) = &shown {
                         println!("cell {number}: failed: {message}");
                         run.failed = Some(number);
                     }
-                    shown
+                    match &check {
+                        Some(outcome) if outcome.passed() => println!("cell {number}: {}", outcome.text()),
+                        Some(outcome) => {
+                            println!("cell {number}: failed: {}", outcome.text());
+                            run.failed = Some(number);
+                        }
+                        None => {}
+                    }
+                    (shown, check)
                 };
                 run.cells.push(ReportCell::Sql {
                     source: cell.source.clone(),
                     name: cell.name.clone(),
                     shown,
+                    check,
                 });
             }
             CellKind::Run => {
@@ -424,8 +438,32 @@ fn run_cells(
     run
 }
 
-/// Runs a SQL cell; keeps the first `keep` rows of its result and counts the rest.
-fn run_sql(app: &App, number: usize, cell: &Cell, inputs: &[Param], setup: &str, keep: usize) -> Shown {
+/// Runs a SQL cell; keeps the first `keep` rows of its result and counts the rest. With what the cell expects of the
+/// result, whether it held to it.
+fn run_sql(
+    app: &App,
+    number: usize,
+    cell: &Cell,
+    inputs: &[Param],
+    setup: &str,
+    keep: usize,
+) -> (Shown, Option<expect::Outcome>) {
+    let expected = match expect::Expect::of_cell(cell.expect.as_ref()) {
+        Ok(expected) => expected,
+        Err(why) => return (Shown::Error(why), None),
+    };
+    run_sql_shown(app, number, cell, inputs, setup, keep, expected.as_ref())
+}
+
+fn run_sql_shown(
+    app: &App,
+    number: usize,
+    cell: &Cell,
+    inputs: &[Param],
+    setup: &str,
+    keep: usize,
+    expected: Option<&expect::Expect>,
+) -> (Shown, Option<expect::Outcome>) {
     let view = cell.name.as_deref().filter(|n| named::check_name(n).is_ok());
     let ran = run_cell(
         app,
@@ -442,17 +480,20 @@ fn run_sql(app: &App, number: usize, cell: &Cell, inputs: &[Param], setup: &str,
     );
     let ran = match ran {
         Ok(ran) => ran,
-        Err(failure) => return Shown::Error(failure_text(failure)),
+        Err(failure) => return (Shown::Error(failure_text(failure)), None),
     };
     let page = ran.page;
     let number = label(number, cell);
+    let first = expect::first_value(&page.batches);
     let summary = if ran.query { None } else { statement_summary(&page) };
     if let Some(summary) = summary {
+        let rows: u64 = page.batches.iter().map(|b| b.num_rows() as u64).sum();
+        let check = expected.map(|e| e.outcome(rows, page.done, first.as_ref().map(|v| v.as_deref())));
         if !page.done {
             app.kernel.close(page.id);
         }
         println!("{number}{summary}, {} ms", group(page.elapsed.as_millis()));
-        return Shown::Summary(summary);
+        return (Shown::Summary(summary), check);
     }
     let hidden = hidden_columns(cell);
     let (columns, rows) = first_rows(&page.schema, &page.batches, keep, &hidden);
@@ -474,23 +515,26 @@ fn run_sql(app: &App, number: usize, cell: &Cell, inputs: &[Param], setup: &str,
                 done = last;
             }
             Err(failure) => {
-                return Shown::Error(failure_text(crate::CellFailure {
+                let failed = failure_text(crate::CellFailure {
                     failure,
                     located: None,
                     in_cell: true,
-                }));
+                });
+                return (Shown::Error(failed), None);
             }
         }
     }
     let rows_text = plural(total as u128, "row");
     println!("{number}{rows_text}, {} ms", group(elapsed.as_millis()));
     let chart = chart_open(cell).then(|| chart_of(app, cell, inputs, &page));
-    Shown::Rows(Rows {
+    let check = expected.map(|e| e.outcome(total as u64, true, first.as_ref().map(|v| v.as_deref())));
+    let shown = Shown::Rows(Rows {
         columns,
         rows,
         total,
         chart,
-    })
+    });
+    (shown, check)
 }
 
 /// Whether the cell shows its Chart tab (its saved view's `tab`).
@@ -770,7 +814,12 @@ pub fn report_html(title: &str, cells: &[ReportCell], options: &ReportOptions, m
                 }
                 parts.push(out);
             }
-            ReportCell::Sql { source, name, shown } => {
+            ReportCell::Sql {
+                source,
+                name,
+                shown,
+                check,
+            } => {
                 let mut out: Vec<String> = Vec::new();
                 if options.code {
                     let name = match name.as_deref().filter(|n| !n.is_empty()) {
@@ -780,6 +829,17 @@ pub fn report_html(title: &str, cells: &[ReportCell], options: &ReportOptions, m
                     out.push(format!(
                         "{name}<pre class=\"sql\"><code>{}</code></pre>",
                         escape(source)
+                    ));
+                }
+                if let Some(outcome) = check {
+                    let (class, mark) = if outcome.passed() {
+                        ("pass", "✓")
+                    } else {
+                        ("fail", "✗")
+                    };
+                    out.push(format!(
+                        "<p class=\"expect {class}\">{mark} {}</p>",
+                        escape(outcome.text())
                     ));
                 }
                 match shown {
@@ -895,7 +955,12 @@ pub fn report_markdown(title: &str, cells: &[ReportCell], options: &ReportOption
                     parts.push(quote(error));
                 }
             }
-            ReportCell::Sql { source, name, shown } => {
+            ReportCell::Sql {
+                source,
+                name,
+                shown,
+                check,
+            } => {
                 if options.code {
                     // a fence longer than any run of backticks in the SQL
                     let longest = source.split(|c| c != '`').map(str::len).max().unwrap_or(0);
@@ -905,6 +970,13 @@ pub fn report_markdown(title: &str, cells: &[ReportCell], options: &ReportOption
                         None => String::new(),
                     };
                     parts.push(format!("{name}{fence}sql\n{source}\n{fence}"));
+                }
+                if let Some(outcome) = check {
+                    parts.push(if outcome.passed() {
+                        format!("✓ {}", outcome.text())
+                    } else {
+                        format!("**✗ {}**", outcome.text())
+                    });
                 }
                 match shown {
                     Shown::NotRun => parts.push("*Not run.*".into()),
@@ -978,6 +1050,9 @@ section { margin: 18px 0; }
 .sql { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; white-space: pre-wrap; }
 .error { margin: 8px 0 0; color: var(--err); white-space: pre-wrap; background: #fdecea; border-radius: 8px; padding: 10px 12px; }
 .note { margin: 8px 0 4px; color: var(--mute); font-size: 13px; }
+.expect { margin: 8px 0 4px; font-size: 13px; font-weight: 600; }
+.expect.pass { color: #1f7a4d; }
+.expect.fail { color: var(--err); }
 .chart { margin: 10px 0; }
 .chart svg { max-width: 100%; height: auto; }
 .chart figcaption { color: var(--mute); font-size: 12.5px; margin-top: 4px; }

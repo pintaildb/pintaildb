@@ -1798,3 +1798,53 @@ test('a schedule is set from the menu and kept in the file through saves', async
   await expect(page.locator('.save')).toHaveText('Saved');
   await expect.poll(() => readNotebook(path).schedule).toBeUndefined();
 });
+
+test('a cell expects something of its result: it fails when that does not hold, and Run all stops there', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-expect');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-expect.pnb');
+  const first = cell(page, 0);
+  await write(first, 'SELECT * FROM range(3)');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  await write(cell(page, 1), "SELECT 'after' AS s");
+
+  // rows = 0, set from the chip
+  await first.getByRole('button', { name: 'Expect something of the result' }).click();
+  await first.getByLabel('Expected').fill('x');
+  await first.getByLabel('Expected').press('Enter');
+  await expect(first.locator('.expecting .problem')).toHaveText('Rows are compared with a whole number.');
+  await first.getByLabel('Expected').fill('0');
+  await first.getByRole('button', { name: 'Set', exact: true }).click();
+  await expect(first.getByRole('button', { name: 'Expect rows = 0; change' })).toBeVisible();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await expect.poll(() => readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-expect.pnb`).cells[0].expect).toEqual({ of: 'rows', op: '=', value: '0' });
+
+  // run: three rows, not none
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(first.locator('.checked')).toHaveText('✗ Expected rows = 0, but there are 3 rows.');
+  await expect(first.locator('.checked')).toHaveClass(/fail/);
+
+  // Run all stops at it: the cell after doesn't run
+  await page.getByRole('button', { name: 'Run all' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Run all stopped' })).toContainText('Run all stopped at cell 1 (not as expected)');
+  await expect(meta(cell(page, 1))).toHaveCount(0);
+
+  // the first value instead: the count, at least 3
+  await first.getByRole('button', { name: 'Expect rows = 0; change' }).click();
+  await first.getByLabel('What to check').selectOption('value');
+  await first.getByLabel('How it compares').selectOption('>=');
+  await first.getByLabel('Expected').fill('0');
+  await first.getByLabel('Expected').press('Enter');
+  // changed: the outcome shown was of the old expectation
+  await expect(first.locator('.checked')).toHaveCount(0);
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(first.locator('.checked')).toHaveText('✓ Expected the first value ≥ 0: it is 0.');
+
+  // removed
+  await first.getByRole('button', { name: /^Expect the first value/ }).click();
+  await first.getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(first.getByRole('button', { name: 'Expect something of the result' })).toBeVisible();
+  await expect.poll(() => readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-expect.pnb`).cells[0].expect).toBeUndefined();
+});

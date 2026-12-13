@@ -146,6 +146,16 @@ export interface Page {
   query: boolean;
   /** the view a named cell made, which later cells read its rows by */
   view: string | null;
+  /** whether the result held to what the cell expects, checked on the server; null when it expects nothing */
+  expect: { pass: boolean; text: string } | null;
+}
+
+/** What a SQL cell expects of its result: its rows, or its first value (first column, first row), compared with
+ * `value`. A result that doesn't hold to it fails the cell. */
+export interface Expect {
+  of: 'rows' | 'value';
+  op: '=' | '!=' | '<' | '<=' | '>' | '>=';
+  value: string;
 }
 
 export type Outcome = { ok: true; page: Page } | { ok: false; error: SqlError };
@@ -165,8 +175,21 @@ async function outcome(response: Response): Promise<Outcome> {
       elapsedMs: Number(response.headers.get('x-elapsed-ms') ?? 0),
       query: response.headers.get('x-query') !== 'false',
       view: response.headers.get('x-view') || null,
+      expect: expectOf(response),
     },
   };
+}
+
+function expectOf(response: Response): Page['expect'] {
+  const verdict = response.headers.get('x-expect');
+  if (!verdict) return null;
+  let text = response.headers.get('x-expect-text') ?? '';
+  try {
+    text = decodeURIComponent(text);
+  } catch {
+    // shown as it came
+  }
+  return { pass: verdict === 'pass', text };
 }
 
 /** An input as the server takes it: a SQL cell reads it as `$name`. No value is NULL. */
@@ -204,13 +227,18 @@ export async function readChoices(sql: string): Promise<{ ok: true; values: stri
 const active = new Set<string>();
 
 /** Runs a cell's SQL as run `runId` (which `cancel` stops it by); answers with its first `rows` rows or its error. */
-export async function run(sql: string, runId: string, rows = 2000, named: { view?: string | null; forget?: string | null } = {}): Promise<Outcome> {
+export async function run(
+  sql: string,
+  runId: string,
+  rows = 2000,
+  named: { view?: string | null; forget?: string | null; expect?: Expect | null } = {},
+): Promise<Outcome> {
   active.add(runId);
   try {
     const response = await send('/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql, rows, run: runId, view: named.view || undefined, forget: named.forget || undefined, params: params() }),
+      body: JSON.stringify({ sql, rows, run: runId, view: named.view || undefined, forget: named.forget || undefined, params: params(), expect: named.expect || undefined }),
     });
     return await outcome(response);
   } finally {
@@ -339,6 +367,8 @@ export interface NotebookCell {
   collapsed?: { source?: boolean; output?: boolean };
   /** how a SQL cell's result shows: the tab open (Table when missing), the chart picked (suggested when missing) */
   view?: CellView;
+  /** what a SQL cell expects of its result; a result that doesn't hold to it fails the cell */
+  expect?: Expect;
   /** a SQL cell's name: its rows are a temporary view of that name for later cells; an input's, which SQL reads as
    * `$name` */
   name?: string;

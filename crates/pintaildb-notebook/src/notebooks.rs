@@ -59,6 +59,10 @@ pub struct Cell {
     /// as it was written; left out when the result shows as it does by default
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<serde_json::Map<String, serde_json::Value>>,
+    /// what a SQL cell expects of its result ([`crate::expect`]): `{"of": "rows" | "value", "op", "value"}`; a result
+    /// that doesn't hold to it fails the cell. Left out when it expects nothing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<serde_json::Map<String, serde_json::Value>>,
     /// a SQL cell's name, which a later cell reads its rows by (a temporary view), or an input's, which SQL reads as
     /// `$name`; left out when it has none
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +393,8 @@ pub fn to_file(notebook: &Notebook) -> Result<String, String> {
         #[serde(skip_serializing_if = "Option::is_none")]
         view: &'a Option<serde_json::Map<String, serde_json::Value>>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        expect: &'a Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         name: &'a Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         input: &'a Option<serde_json::Map<String, serde_json::Value>>,
@@ -421,6 +427,7 @@ pub fn to_file(notebook: &Notebook) -> Result<String, String> {
                 source: lines_of(&c.source),
                 collapsed: c.collapsed,
                 view: &c.view,
+                expect: &c.expect,
                 name: &c.name,
                 input: &c.input,
                 args: &c.args,
@@ -550,6 +557,7 @@ mod tests {
                 source: source.into(),
                 collapsed: Collapsed::default(),
                 view: None,
+                expect: None,
                 name: None,
                 input: None,
                 args: Default::default(),
