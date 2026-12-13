@@ -1659,10 +1659,13 @@ fn push_into(op: &mut LogicalOperator, column: usize, casts: &[(LogicalType, boo
                 None => column,
             };
             // a column of the files, or a hive partition, whose files the filter can rule out before they are opened
+            // or the row numbers, by which the row groups outside the rows a semi join keeps are skipped
+            let row_number = LogicalType::BIGINT;
             let (ty, name) = match (scan.types.get(position), scan.names.get(position)) {
                 (Some(ty), Some(name)) => (ty, name.as_str()),
                 _ => match scan.hive_column(position) {
                     Some((name, ty)) => (ty, name),
+                    None if scan.is_file_row_number(position) => (&row_number, "file_row_number"),
                     None => return false,
                 },
             };

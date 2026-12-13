@@ -3565,7 +3565,7 @@ impl PhysicalOrder {
         local.data.append(&rows);
         let held = local.data.len() as u64;
         let first_boundary = local.boundary.is_none() && held >= keep;
-        if first_boundary || held > keep.saturating_mul(2).max(TOP_N_MIN_BUFFERED_ROWS) {
+        if first_boundary || held > self.top_n_buffered_rows(keep) {
             local.data = rows_of_collection(&sort_collection(&local.data, &orders)?, 0, keep);
             if local.data.len() as u64 == keep {
                 self.lower_boundary(local, &orders)?;
@@ -3612,6 +3612,17 @@ impl PhysicalOrder {
         all.combine(std::mem::replace(data, ColumnDataCollection::new(self.types.clone())));
         *data = all;
         Ok(())
+    }
+
+    /// How many rows a Top-N that keeps `keep` holds before it sorts them and lowers its boundary. With scans below
+    /// that skip by the boundary (`TopNHeap`, which moves its boundary with each chunk), as soon as it holds twice
+    /// what it keeps: once the boundary is near the end, few rows get in, and those few must still move it.
+    fn top_n_buffered_rows(&self, keep: u64) -> u64 {
+        if self.dynamic.is_some() {
+            keep.saturating_mul(2)
+        } else {
+            keep.saturating_mul(2).max(TOP_N_MIN_BUFFERED_ROWS)
+        }
     }
 
     /// The sort key of each row of `chunk`.
@@ -3669,7 +3680,7 @@ impl PhysicalOperator for PhysicalOrder {
         // what is behind the first rows now never gets back in. The first time it has the rows it keeps it has
         // a boundary, as `TopNHeap` does, for the rows to come and the scans below
         let first_boundary = boundary.is_none() && data.len() as u64 >= keep;
-        if keep > 0 && (first_boundary || data.len() as u64 > keep.saturating_mul(2).max(TOP_N_MIN_BUFFERED_ROWS)) {
+        if keep > 0 && (first_boundary || data.len() as u64 > self.top_n_buffered_rows(keep)) {
             *data = rows_of_collection(&sort_collection(&data, &self.orders)?, 0, keep);
             if data.len() as u64 == keep {
                 let last = data.chunk(data.chunk_count() - 1);
