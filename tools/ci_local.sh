@@ -9,8 +9,7 @@
 #   --no-corpus     skip the sqllogictest corpus and the parser corpus (about 15 minutes)
 #   --no-notebook   skip the notebook's end-to-end tests in a browser
 #
-# The notebook's end-to-end tests run in a browser (Playwright's Chromium) and need FacetViz built next to the
-# checkouts, as CI does it (../../facetviz from here, at FACETVIZ_REF of ci.yml); --no-notebook skips them.
+# The notebook's end-to-end tests run in a browser: Playwright's Chromium (npx playwright install chromium).
 # Differences from CI: cargo test uses --no-fail-fast, so one failing test binary does not hide the others.
 set -u
 cd "$(dirname "$0")/.."

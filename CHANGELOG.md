@@ -154,6 +154,8 @@ on it, Frames.
   Users log in with their server password (or through a single sign-on proxy's `trusted_header`), each gets a kernel
   of their own on a database they may open, under its limits and sandbox, and the notebooks are one shared folder.
   Logins count towards the lockout and go to the audit log.
+- Building the notebook from source takes its chart library, FacetViz 0.2.3, from npm. It needed a FacetViz checkout
+  built next to PintailDB's.
 
 ### Extensions
 
