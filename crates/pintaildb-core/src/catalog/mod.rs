@@ -1645,6 +1645,11 @@ impl TableCatalogEntry {
         let storage = self.storage.write();
         *self.read_from.write() = None;
         let mut statistics = self.statistics.lock();
+        // a write before this one that nobody said the rows of (a commit that replaces them all): what is known
+        // can be of rows that moved since, and the report of this write covers only its own rows
+        if statistics.unreported {
+            statistics.forget();
+        }
         statistics.version += 1;
         statistics.unreported = true;
         statistics.distinct = None;

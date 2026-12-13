@@ -54,6 +54,15 @@
   none of them: the Top-N of 10 rows went from 24 ms to 13 ms. Bounds of FLOAT and DOUBLE compare without
   evaluating an expression.
 
+### Fixes
+
+- A scan of a table in memory could miss rows after a transaction that deleted rows and committed, when a query
+  before the transaction had filtered the table and a write followed the commit (an `INSERT`, say). The commit
+  rewrites the rows without saying which moved, and the next write said only what it did itself, so the bounds of
+  the table's vectors that the first query worked out were kept although rows had moved into other vectors; a
+  filter then skipped a vector that held rows it wanted. A write now drops what was known when one before it went
+  unreported.
+
 ### Documentation
 
 - A new logo: the pintail now has a neck, an eye and a raised tail. It is the documentation site's icon and
