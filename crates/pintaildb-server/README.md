@@ -26,6 +26,8 @@ Postgres client ──► TCP listener ──► pgwire ─┐            Flight
                                        (Postgres DataRows / Arrow record batches)
 
 HTTP listener ([http]): GET /healthz, /readyz, /metrics only; it runs no SQL.
+Notebook listener ([notebook]): the notebook in the browser, a login per user, a kernel (a connection) per user and
+database (pintaildb_notebook::shared, asking src/notebook.rs who may log in).
 ```
 
 ## Design
@@ -148,6 +150,7 @@ The sources, the configuration examples and the tests.
 
 | File | What it does |
 |---|---|
+| `src/notebook.rs` | The notebook (`[notebook]`): `Users`, the server's `[[users]]` as `pintaildb_notebook::shared::Directory` (password logins against the SCRAM salted passwords, with lockout and audit; the databases a user may open, opened as the server shares them), and `serve`. |
 | `src/http.rs` | The operations listener (`[http]`): `GET /healthz`, `GET /readyz` and `GET /metrics`. |
 | `src/metrics.rs` | `Metrics`: counters of sessions, queries and their outcomes and durations, rows and bytes, rendered for Prometheus. |
 | `src/audit.rs` | `AuditLog` (`[audit]`): a JSON-lines file of logins, refusals, session ends and each statement's SQL and outcome, reopened on SIGHUP. |

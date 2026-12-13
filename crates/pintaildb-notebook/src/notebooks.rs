@@ -5,14 +5,20 @@
 //! from a root, or pass through a hidden folder, and may not lead out of the folder through a link. A save names the
 //! version it was made from (the SHA-256 of the file it read): when the file changed since, the save is refused, so
 //! an edit made elsewhere is never overwritten without the page knowing.
+//!
+//! The file is written to diff well under version control ([`to_file`]): each cell's source is a list of its lines,
+//! keys come in one order every time, and a cell keeps its id across saves, so a change to a cell is a few lines of
+//! one cell. `pintaildb notebook diff` ([`crate::diff`]) shows the changes between two notebooks cell by cell.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The `format` of the notebooks this version writes and reads.
-pub const FORMAT: &str = "pintaildb-notebook/1";
+/// The `format` of the notebooks this version writes and reads: a cell's source is a list of its lines.
+pub const FORMAT: &str = "pintaildb-notebook/2";
+/// The format before: a cell's source is one string. Read as the same, and saved as [`FORMAT`].
+const FORMAT_1: &str = "pintaildb-notebook/1";
 /// What [`FORMAT`] was called before the rename to pintaildb: read as the same format, and saved under the new name.
 const OLD_FORMAT: &str = "pintail-notebook/1";
 /// The most notebooks the list gives.
@@ -30,6 +36,14 @@ pub struct Notebook {
     /// when it doesn't
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub results: bool,
+    /// when `pintaildb notebook schedule` runs the notebook: a cron line in UTC ([`crate::schedule`]); left out when
+    /// it has none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// the connections the notebook reads with, by name ([`crate::connections`]): their credentials stay out of the
+    /// file; left out when it names none
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<String>,
     pub cells: Vec<Cell>,
 }
 
@@ -39,6 +53,8 @@ pub struct Cell {
     #[serde(default)]
     pub id: String,
     pub kind: CellKind,
+    /// the cell's text; in the file a list of its lines ([`to_file`]), read from that or from one string
+    #[serde(deserialize_with = "text_or_lines")]
     pub source: String,
     /// what of the cell is folded away in the page; left out of the file when nothing is
     #[serde(default, skip_serializing_if = "Collapsed::is_none")]
@@ -47,6 +63,10 @@ pub struct Cell {
     /// as it was written; left out when the result shows as it does by default
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<serde_json::Map<String, serde_json::Value>>,
+    /// what a SQL cell expects of its result ([`crate::expect`]): `{"of": "rows" | "value", "op", "value"}`; a result
+    /// that doesn't hold to it fails the cell. Left out when it expects nothing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<serde_json::Map<String, serde_json::Value>>,
     /// a SQL cell's name, which a later cell reads its rows by (a temporary view), or an input's, which SQL reads as
     /// `$name`; left out when it has none
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,8 +197,7 @@ impl Folder {
         if current.as_deref() != base {
             return Err(Refusal::Changed { version: current });
         }
-        let mut text = serde_json::to_string_pretty(notebook).map_err(|e| Refusal::Invalid(e.to_string()))?;
-        text.push('\n');
+        let text = to_file(notebook).map_err(Refusal::Invalid)?;
         replace(&file, text.as_bytes())?;
         Ok(version(text.as_bytes()))
     }
@@ -310,15 +329,13 @@ pub fn parse(bytes: &[u8]) -> Result<Notebook, Refusal> {
             cell.view = None;
         }
     }
-    if notebook.format == OLD_FORMAT {
-        notebook.format = FORMAT.into();
-    }
-    if notebook.format != FORMAT {
+    if !readable(&notebook.format) {
         return Err(Refusal::Invalid(format!(
-            "a notebook of format {:?}; this version reads {FORMAT}",
+            "a notebook of format {:?}; this version reads {FORMAT} and {FORMAT_1}",
             notebook.format
         )));
     }
+    notebook.format = FORMAT.into();
     let mut seen = std::collections::HashSet::new();
     let taken: std::collections::HashSet<String> = notebook.cells.iter().map(|c| c.id.clone()).collect();
     let mut next = 0;
@@ -335,6 +352,99 @@ pub fn parse(bytes: &[u8]) -> Result<Notebook, Refusal> {
         }
     }
     Ok(notebook)
+}
+
+/// Whether this version reads notebooks of `format`: its own, the one before, and that under the old name.
+pub fn readable(format: &str) -> bool {
+    format == FORMAT || format == FORMAT_1 || format == OLD_FORMAT
+}
+
+/// A source as one string or as a list of lines (joined by `\n`).
+fn text_or_lines<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Text {
+        One(String),
+        Lines(Vec<String>),
+    }
+    Ok(match Text::deserialize(deserializer)? {
+        Text::One(text) => text,
+        Text::Lines(lines) => lines.join("\n"),
+    })
+}
+
+/// The lines of `text` as the file keeps them: split at each `\n`, none when it is empty. Joined by `\n` they are
+/// `text` again.
+pub fn lines_of(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').collect()
+    }
+}
+
+/// `notebook` as its file: [`FORMAT`], two-space JSON with its keys in one order, each cell's source a list of its
+/// lines, and a newline at the end; so a change to a cell changes the lines of that cell only.
+pub fn to_file(notebook: &Notebook) -> Result<String, String> {
+    /// A cell as its file has it: the fields of [`Cell`], in its order, the source as lines.
+    #[derive(Serialize)]
+    struct FileCell<'a> {
+        id: &'a str,
+        kind: CellKind,
+        source: Vec<&'a str>,
+        #[serde(skip_serializing_if = "Collapsed::is_none")]
+        collapsed: Collapsed,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        view: &'a Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expect: &'a Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input: &'a Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        args: &'a std::collections::BTreeMap<String, String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: &'a Option<serde_json::Map<String, serde_json::Value>>,
+    }
+    #[derive(Serialize)]
+    struct File<'a> {
+        format: &'a str,
+        database: &'a Option<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        results: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        schedule: &'a Option<String>,
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        connections: &'a [String],
+        cells: Vec<FileCell<'a>>,
+    }
+    let file = File {
+        format: FORMAT,
+        database: &notebook.database,
+        results: notebook.results,
+        schedule: &notebook.schedule,
+        connections: &notebook.connections,
+        cells: notebook
+            .cells
+            .iter()
+            .map(|c| FileCell {
+                id: &c.id,
+                kind: c.kind,
+                source: lines_of(&c.source),
+                collapsed: c.collapsed,
+                view: &c.view,
+                expect: &c.expect,
+                name: &c.name,
+                input: &c.input,
+                args: &c.args,
+                output: &c.output,
+            })
+            .collect(),
+    };
+    let mut text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+    text.push('\n');
+    Ok(text)
 }
 
 /// Refuses a notebook path that isn't plain: it must end in `.pnb`, stay inside the folder (no `..`, no root, no
@@ -447,12 +557,15 @@ mod tests {
             format: FORMAT.into(),
             database: None,
             results: false,
+            schedule: None,
+            connections: Vec::new(),
             cells: vec![Cell {
                 id: "a".into(),
                 kind: CellKind::Sql,
                 source: source.into(),
                 collapsed: Collapsed::default(),
                 view: None,
+                expect: None,
                 name: None,
                 input: None,
                 args: Default::default(),

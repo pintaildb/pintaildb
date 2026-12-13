@@ -1,7 +1,7 @@
 // The notebook server's API. The token comes once in the URL the terminal prints (`?token=`); it is kept in
 // sessionStorage, taken out of the address bar, and sent as a bearer token on every request.
 
-import type { ChartSpec } from './chart';
+import type { Aggregate, ChartSpec } from './chart';
 import type { Profile } from './profile';
 import { tableFromIPC, type Table } from 'apache-arrow';
 
@@ -72,6 +72,25 @@ let refusedAt = 0;
 
 async function send(path: string, init: RequestInit = {}): Promise<Response> {
   if (!token) {
+    // no token: a shared server (pintaildb-server's notebook) knows the user by their login cookie
+    let response: Response;
+    try {
+      response = await fetch(`/api${path}`, init);
+    } catch {
+      connection.online = false;
+      throw new ApiError(0, 'The notebook server is not answering.');
+    }
+    connection.online = true;
+    if (response.ok || (response.status !== 401 && response.status !== 409)) return response;
+    const body = await response
+      .clone()
+      .json()
+      .catch(() => ({}));
+    if (typeof body.login === 'string' && body.login.startsWith('/')) {
+      // logged out, or the login ran out: log in (or pick a database) again
+      window.location.assign(body.login);
+      throw new ApiError(response.status, body.error ?? 'Log in again.');
+    }
     connection.refused = true;
     throw new ApiError(401, 'Open the link printed in the terminal; it carries the token.');
   }
@@ -116,6 +135,8 @@ export interface Info {
   notebook: string | null;
   /** the server keeps the Untitled notebook, for every notebook this user runs; else the page does */
   keeps_state?: boolean;
+  /** on a shared server: who is logged in, and the databases they may open */
+  shared?: { user: string; databases: string[] } | null;
 }
 
 export async function info(): Promise<Info> {
@@ -146,6 +167,16 @@ export interface Page {
   query: boolean;
   /** the view a named cell made, which later cells read its rows by */
   view: string | null;
+  /** whether the result held to what the cell expects, checked on the server; null when it expects nothing */
+  expect: { pass: boolean; text: string } | null;
+}
+
+/** What a SQL cell expects of its result: its rows, or its first value (first column, first row), compared with
+ * `value`. A result that doesn't hold to it fails the cell. */
+export interface Expect {
+  of: 'rows' | 'value';
+  op: '=' | '!=' | '<' | '<=' | '>' | '>=';
+  value: string;
 }
 
 export type Outcome = { ok: true; page: Page } | { ok: false; error: SqlError };
@@ -165,8 +196,21 @@ async function outcome(response: Response): Promise<Outcome> {
       elapsedMs: Number(response.headers.get('x-elapsed-ms') ?? 0),
       query: response.headers.get('x-query') !== 'false',
       view: response.headers.get('x-view') || null,
+      expect: expectOf(response),
     },
   };
+}
+
+function expectOf(response: Response): Page['expect'] {
+  const verdict = response.headers.get('x-expect');
+  if (!verdict) return null;
+  let text = response.headers.get('x-expect-text') ?? '';
+  try {
+    text = decodeURIComponent(text);
+  } catch {
+    // shown as it came
+  }
+  return { pass: verdict === 'pass', text };
 }
 
 /** An input as the server takes it: a SQL cell reads it as `$name`. No value is NULL. */
@@ -204,13 +248,18 @@ export async function readChoices(sql: string): Promise<{ ok: true; values: stri
 const active = new Set<string>();
 
 /** Runs a cell's SQL as run `runId` (which `cancel` stops it by); answers with its first `rows` rows or its error. */
-export async function run(sql: string, runId: string, rows = 2000, named: { view?: string | null; forget?: string | null } = {}): Promise<Outcome> {
+export async function run(
+  sql: string,
+  runId: string,
+  rows = 2000,
+  named: { view?: string | null; forget?: string | null; expect?: Expect | null } = {},
+): Promise<Outcome> {
   active.add(runId);
   try {
     const response = await send('/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql, rows, run: runId, view: named.view || undefined, forget: named.forget || undefined, params: params() }),
+      body: JSON.stringify({ sql, rows, run: runId, view: named.view || undefined, forget: named.forget || undefined, params: params(), expect: named.expect || undefined }),
     });
     return await outcome(response);
   } finally {
@@ -234,6 +283,30 @@ export async function refine(sql: string, spec: RefineSpec, runId: string, rows 
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sql, rows, run: runId, params: params(), filter: spec.filter, sort: spec.sort }),
+    });
+    return await outcome(response);
+  } finally {
+    active.delete(runId);
+  }
+}
+
+/** A chart of a result by its columns' places, as the server works it out. */
+export interface ChartBy {
+  x: number;
+  y: number[];
+  by: number | null;
+  aggregate: Aggregate;
+}
+
+/** A chart of every row of the last statement of `sql`, a query, filtered and sorted as `spec` says, worked out by
+ * the engine as run `runId`: the rows `plotServer` draws. */
+export async function chartRows(sql: string, spec: RefineSpec | null, chart: ChartBy, runId: string): Promise<Outcome> {
+  active.add(runId);
+  try {
+    const response = await send('/chart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, run: runId, params: params(), filter: spec?.filter ?? null, sort: spec?.sort ?? null, chart }),
     });
     return await outcome(response);
   } finally {
@@ -315,6 +388,8 @@ export interface NotebookCell {
   collapsed?: { source?: boolean; output?: boolean };
   /** how a SQL cell's result shows: the tab open (Table when missing), the chart picked (suggested when missing) */
   view?: CellView;
+  /** what a SQL cell expects of its result; a result that doesn't hold to it fails the cell */
+  expect?: Expect;
   /** a SQL cell's name: its rows are a temporary view of that name for later cells; an input's, which SQL reads as
    * `$name` */
   name?: string;
@@ -340,10 +415,14 @@ export interface CellView {
 }
 
 export interface NotebookFile {
-  format: 'pintaildb-notebook/1';
+  format: 'pintaildb-notebook/2';
   database?: string | null;
   /** whether the file keeps each SQL cell's result (its `output`) */
   results?: boolean;
+  /** when `pintaildb notebook schedule` runs it: a cron line, in UTC */
+  schedule?: string;
+  /** the connections it reads with, by name: their credentials are kept by the engine, not in the file */
+  connections?: string[];
   cells: NotebookCell[];
 }
 
@@ -546,6 +625,80 @@ export async function getUntitled(): Promise<Untitled | null> {
 /** `sql` laid out: clauses on lines of their own, keywords in capitals; the tokens as they are. */
 export async function formatSql(sql: string): Promise<string> {
   return (await json<{ sql: string }>('/format', { method: 'POST', body: JSON.stringify({ sql }) })).sql;
+}
+
+// Connections: the engine's persistent secrets, for cloud storage and web files.
+
+export interface ConnectionOption {
+  key: string;
+  label: string;
+  secret: boolean;
+  boolean: boolean;
+  required: boolean;
+  hint: string;
+}
+
+export interface ConnectionKind {
+  type: string;
+  label: string;
+  prefixes: string[];
+  providers: { name: string; label: string; options: ConnectionOption[] }[];
+}
+
+export interface Connection {
+  name: string;
+  type: string;
+  provider: string;
+  persistent: boolean;
+  scope: string[];
+  /** its options, secrets as `redacted` */
+  details: [string, string][];
+}
+
+export interface Connections {
+  connections: Connection[];
+  /** where persistent ones are kept */
+  directory: string | null;
+  kinds: ConnectionKind[];
+}
+
+export interface NewConnection {
+  name: string;
+  type: string;
+  provider: string;
+  scope: string[];
+  options: Record<string, string>;
+}
+
+export interface ConnectionCheck {
+  type?: string;
+  /** the connection the URL would use; none when no scope matches */
+  connection?: string;
+  files?: string[];
+  more?: boolean;
+  error?: string;
+}
+
+export async function connections(): Promise<Connections> {
+  return json<Connections>('/connections');
+}
+
+export async function addConnection(connection: NewConnection): Promise<void> {
+  const response = await send('/connections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(connection),
+  });
+  if (!response.ok) throw await failure(response);
+}
+
+export async function removeConnection(name: string): Promise<void> {
+  const response = await send(`/connections/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  if (!response.ok) throw await failure(response);
+}
+
+export async function checkConnection(path: string): Promise<ConnectionCheck> {
+  return json<ConnectionCheck>('/connections/check', { method: 'POST', body: JSON.stringify({ path }) });
 }
 
 /** The data files a cell reads by name, which a drop on the page takes. */

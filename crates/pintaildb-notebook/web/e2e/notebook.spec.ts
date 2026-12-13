@@ -3,6 +3,13 @@ import { expect, test, type Locator } from '@playwright/test';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cell, meta, open, runIn, write } from './helpers';
 
+/** A notebook file as saved, each cell's source (a list of its lines in the file) as one string. */
+function readNotebook(path: string) {
+  const notebook = JSON.parse(readFileSync(path, 'utf8'));
+  for (const c of notebook.cells ?? []) if (Array.isArray(c.source)) c.source = c.source.join('\n');
+  return notebook;
+}
+
 test('a query shows its rows, and an error its place', async ({ page }) => {
   await open(page);
   const first = cell(page, 0);
@@ -31,6 +38,44 @@ test('a million rows scroll to the last one', async ({ page }) => {
   await expect(meta(first)).toContainText('1,000,000 rows');
 });
 
+test('a result scrolls to its last row after another cell ran', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT range AS n FROM range(300000)');
+  await expect(meta(first)).toContainText('rows so far');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const second = cell(page, 1);
+  await runIn(second, 'SELECT 42 AS answer');
+  await expect(second.getByRole('cell', { name: '42' })).toBeVisible();
+  // the first result's rest was kept: it scrolls on to its end
+  const grid = first.getByRole('table');
+  await expect(async () => {
+    await grid.evaluate((g) => g.scrollTo({ top: g.scrollHeight }));
+    await expect(first.getByRole('cell', { name: '299999', exact: true })).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 30_000 });
+  await expect(meta(first)).toContainText('300,000 rows');
+  await expect(meta(first)).not.toContainText('run the cell again');
+});
+
+test('a chart of a result the page has not all of is worked out of every row by the database', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "SELECT 'k' || (range % 3) AS k, range AS n FROM range(600000)");
+  await expect(meta(first)).toContainText('rows so far');
+  await first.getByRole('tab', { name: 'Chart' }).click();
+  await expect(first.getByLabel('Aggregate')).toHaveValue('sum');
+  await expect(first.locator('.note')).toContainText('Charted from all 600,000 rows of the result', { timeout: 20_000 });
+  await expect(first.locator('.warn')).toHaveCount(0);
+  await expect(first.locator('.chart')).toContainText('k2');
+  // another aggregate asks again; the grid's result still reads on
+  await first.getByLabel('Aggregate').selectOption('count');
+  await expect(first.locator('.note')).toContainText('Charted from all 600,000 rows');
+  await expect(first.locator('.chart')).toContainText('200K');
+  await first.getByRole('tab', { name: 'Table' }).click();
+  await first.getByRole('table').evaluate((g) => g.scrollTo({ top: g.scrollHeight }));
+  await expect(meta(first)).not.toContainText('run the cell again');
+});
+
 test('Stop ends a query that runs on', async ({ page }) => {
   await open(page);
   const first = cell(page, 0);
@@ -52,7 +97,7 @@ test('a notebook saves itself and opens again', async ({ page }) => {
   await expect(page.locator('.title')).toHaveText('e2e-saved.pnb');
   await write(cell(page, 0), 'SELECT 7 AS seven');
   await expect(page.locator('.save')).toHaveText('Saved');
-  const file = JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/e2e-saved.pnb`, 'utf8'));
+  const file = readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-saved.pnb`);
   expect(file.cells[0].source).toBe('SELECT 7 AS seven');
 
   await page.reload();
@@ -163,7 +208,7 @@ test('a cell folds its SQL and its result, and the file keeps the folds', async 
   await expect(first.locator('.folded')).toContainText('SELECT range AS n');
   await expect(first.locator('.folded')).toContainText('2 lines');
   await expect(page.locator('.save')).toHaveText('Saved');
-  const file = JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/e2e-folds.pnb`, 'utf8'));
+  const file = readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-folds.pnb`);
   expect(file.cells[0].collapsed).toEqual({ source: true, output: true });
 
   // opened again: still folded; a run shows the line, not the rows
@@ -180,7 +225,7 @@ test('a cell folds its SQL and its result, and the file keeps the folds', async 
   await first.getByRole('button', { name: 'Show the result' }).click();
   await expect(first.getByRole('table')).toBeVisible();
   await expect(page.locator('.save')).toHaveText('Saved');
-  await expect.poll(() => JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/e2e-folds.pnb`, 'utf8')).cells[0].collapsed).toBeUndefined();
+  await expect.poll(() => readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-folds.pnb`).cells[0].collapsed).toBeUndefined();
 });
 
 test('an error that names candidates puts one in with a click; an edited cell says so briefly', async ({ page }) => {
@@ -527,16 +572,16 @@ test('a refused link says so, stops retrying, and the new link saves the edits k
   // a link to another port is another page
   const link = page.getByLabel('The link printed in the terminal');
   await link.fill('http://127.0.0.1:1/?token=abcdefabcdefabcdef');
-  await page.getByRole('button', { name: 'Connect' }).click();
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('open it in the browser instead');
   // the server takes the new link: the page goes on, and saves
   await page.unroute('**/api/**');
   await link.fill(process.env.NOTEBOOK_URL!);
-  await page.getByRole('button', { name: 'Connect' }).click();
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await expect(page.locator('.save')).toHaveText('Saved');
   await expect(page.locator('.conn')).not.toHaveText('needs the new link');
   await expect(page.getByRole('alert')).toHaveCount(0);
-  const file = JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/e2e-relink.pnb`, 'utf8'));
+  const file = readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-relink.pnb`);
   expect(file.cells[0].source).toBe('SELECT 8 AS kept_in_page');
 });
 
@@ -654,7 +699,7 @@ test('Query runs its cell, the title renames, and a file changed on disk offers 
   await page.locator('#notebook-name').press('Enter');
   await expect(page.locator('.title')).toHaveText('beh-two-copy.pnb');
   await expect(page.locator('.save')).toHaveText('Saved');
-  const copy = JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/beh-two-copy.pnb`, 'utf8'));
+  const copy = readNotebook(`${process.env.NOTEBOOK_DIR}/beh-two-copy.pnb`);
   expect(copy.cells.map((c: { source: string }) => c.source)).toEqual(['SELECT 1 AS mine', 'SELECT 3 AS mine']);
   expect(readFileSync(file, 'utf8')).toBe(theirs);
   await runIn(cell(page, 0), 'DROP TABLE beh_t');
@@ -773,8 +818,8 @@ test('the file keeps the tab open and the chart picked, and opens with them', as
   await first.getByRole('button', { name: 'm', exact: true }).click();
   await expect(page.locator('.save')).toHaveText('Saved');
   const path = `${process.env.NOTEBOOK_DIR}/e2e-view.pnb`;
-  await expect.poll(() => JSON.parse(readFileSync(path, 'utf8')).cells[0].view?.chart?.kind).toBe('line');
-  const view = JSON.parse(readFileSync(path, 'utf8')).cells[0].view;
+  await expect.poll(() => readNotebook(path).cells[0].view?.chart?.kind).toBe('line');
+  const view = readNotebook(path).cells[0].view;
   expect(view.tab).toBe('chart');
   expect(view.chart.y).toEqual([1, 2]);
 
@@ -787,8 +832,8 @@ test('the file keeps the tab open and the chart picked, and opens with them', as
   await expect(first.getByRole('button', { name: 'm', exact: true })).toHaveAttribute('aria-pressed', 'true');
   // back to Table: the tab is no longer kept, the chart still is
   await first.getByRole('tab', { name: 'Table' }).click();
-  await expect.poll(() => JSON.parse(readFileSync(path, 'utf8')).cells[0].view?.tab ?? 'table').toBe('table');
-  expect(JSON.parse(readFileSync(path, 'utf8')).cells[0].view.chart.kind).toBe('line');
+  await expect.poll(() => readNotebook(path).cells[0].view?.tab ?? 'table').toBe('table');
+  expect(readNotebook(path).cells[0].view.chart.kind).toBe('line');
 });
 
 test('the filter box keeps the loaded rows that have the text, in any column or one', async ({ page }) => {
@@ -885,8 +930,8 @@ test('a named cell is read by its name in later cells, and the file keeps the na
 
   await expect(page.locator('.save')).toHaveText('Saved');
   const path = `${process.env.NOTEBOOK_DIR}/e2e-named.pnb`;
-  await expect.poll(() => JSON.parse(readFileSync(path, 'utf8')).cells[0].name).toBe('fruit');
-  expect(JSON.parse(readFileSync(path, 'utf8')).cells[1].name).toBeUndefined();
+  await expect.poll(() => readNotebook(path).cells[0].name).toBe('fruit');
+  expect(readNotebook(path).cells[1].name).toBeUndefined();
 
   // renamed and run again: the old name is gone
   await first.getByRole('button', { name: 'Rename fruit' }).click();
@@ -1149,7 +1194,7 @@ test('an input cell is read as $name, and changing it runs the cells that read i
   await expect(page.locator('.save')).toHaveText('Saved');
   const path = `${process.env.NOTEBOOK_DIR}/e2e-inputs.pnb`;
   await expect
-    .poll(() => JSON.parse(readFileSync(path, 'utf8')).cells.filter((c: { kind: string }) => c.kind === 'input'))
+    .poll(() => readNotebook(path).cells.filter((c: { kind: string }) => c.kind === 'input'))
     .toEqual([
       expect.objectContaining({ kind: 'input', name: 'low', source: '25', input: { type: 'number' } }),
       expect.objectContaining({ kind: 'input', name: 'region', source: 'south', input: { type: 'choice', sql: 'SELECT DISTINCT region FROM inp_sales ORDER BY 1', of: 'text' } }),
@@ -1259,7 +1304,7 @@ test('the editor completes $ with the inputs and shows a value on hover; Save as
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.locator('.title')).toHaveText('e2e-south.pnb');
   await expect(cell(page, 1).locator('.row .td').first()).toHaveText('south');
-  const file = (name: string) => JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/${name}.pnb`, 'utf8')).cells[0].source;
+  const file = (name: string) => readNotebook(`${process.env.NOTEBOOK_DIR}/${name}.pnb`).cells[0].source;
   expect(file('e2e-south')).toBe('south');
   expect(file('e2e-north')).toBe('north');
 });
@@ -1463,11 +1508,11 @@ test('a run cell runs another notebook here: its inputs given, its views read af
 
     // kept in the file: the path is the source, the values its args
     await expect
-      .poll(() => JSON.parse(readFileSync(`${dir}/e2e-runner.pnb`, 'utf8')).cells[1])
+      .poll(() => readNotebook(`${dir}/e2e-runner.pnb`).cells[1])
       .toMatchObject({ kind: 'run', source: 'e2e-prep.pnb', args: { region: 'south' } });
 
     // a failing cell stops the run and says which, and Run all stops there too
-    const bad = JSON.parse(readFileSync(prep, 'utf8'));
+    const bad = readNotebook(prep);
     bad.cells[2].source = 'SELECT nope FROM e2e_runs';
     writeFileSync(prep, JSON.stringify(bad));
     await page.getByRole('button', { name: 'Run all' }).click();
@@ -1589,7 +1634,7 @@ test('a notebook that saves its results opens with them shown, until a cell runs
   await page.getByRole('menuitemcheckbox', { name: 'Save results in the file' }).click();
   await expect(page.locator('.save')).toHaveText('Saved');
   const path = `${process.env.NOTEBOOK_DIR}/e2e-kept.pnb`;
-  const file = JSON.parse(readFileSync(path, 'utf8'));
+  const file = readNotebook(path);
   expect(file.results).toBe(true);
   expect(file.cells[0].output.rows).toBe(1500);
   expect(file.cells[0].output.done).toBe(true);
@@ -1612,7 +1657,7 @@ test('a notebook that saves its results opens with them shown, until a cell runs
   await page.getByRole('button', { name: 'Notebook menu' }).click();
   await page.getByRole('menuitemcheckbox', { name: 'Save results in the file' }).click();
   await expect(page.locator('.save')).toHaveText('Saved');
-  const plain = JSON.parse(readFileSync(path, 'utf8'));
+  const plain = readNotebook(path);
   expect(plain.results).toBeUndefined();
   expect(plain.cells[0].output).toBeUndefined();
 });
@@ -1713,4 +1758,140 @@ test('a table drops from the tables panel once asked again, and a failed drop sa
   await page.getByRole('alertdialog', { name: 'Drop drop_view?' }).getByRole('button', { name: 'Drop', exact: true }).click();
   await expect(tree.getByRole('button', { name: 'Drop drop_view' })).toHaveCount(0);
   await runIn(cell(page, 0), 'DROP TABLE drop_child; DROP TABLE drop_kept');
+});
+
+test('a schedule is set from the menu and kept in the file through saves', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-scheduled');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-scheduled.pnb');
+  const path = `${process.env.NOTEBOOK_DIR}/e2e-scheduled.pnb`;
+
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitem', { name: 'Schedule…' }).click();
+  // a line cron can't read says why, and nothing is saved
+  await page.locator('#schedule-line').fill('0 25 * * *');
+  await page.getByRole('button', { name: 'Schedule', exact: true }).click();
+  await expect(page.locator('.dialog .formerr')).toHaveText('hour: 25 is not from 0 to 23.');
+  await page.locator('#schedule-line').fill('30 6 * * mon-fri');
+  await page.locator('#schedule-line').press('Enter');
+  await expect(page.locator('.dialog')).toHaveCount(0);
+  await expect(page.locator('.save')).toHaveText('Saved');
+  expect(readNotebook(path).schedule).toBe('30 6 * * mon-fri');
+
+  // an edit saves the notebook again with its schedule
+  await runIn(cell(page, 0), 'SELECT 7 AS n');
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await expect.poll(() => readNotebook(path).cells[0].source).toBe('SELECT 7 AS n');
+  expect(readNotebook(path).schedule).toBe('30 6 * * mon-fri');
+
+  // opened again, the menu shows it
+  await page.reload();
+  await expect(page.locator('.title')).toHaveText('e2e-scheduled.pnb');
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await expect(page.getByRole('menuitem', { name: /Schedule…/ })).toContainText('30 6 * * mon-fri');
+
+  // removed
+  await page.getByRole('menuitem', { name: /Schedule…/ }).click();
+  await page.getByRole('button', { name: 'Remove the schedule' }).click();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await expect.poll(() => readNotebook(path).schedule).toBeUndefined();
+});
+
+test('a cell expects something of its result: it fails when that does not hold, and Run all stops there', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-expect');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-expect.pnb');
+  const first = cell(page, 0);
+  await write(first, 'SELECT * FROM range(3)');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  await write(cell(page, 1), "SELECT 'after' AS s");
+
+  // rows = 0, set from the chip
+  await first.getByRole('button', { name: 'Expect something of the result' }).click();
+  await first.getByLabel('Expected').fill('x');
+  await first.getByLabel('Expected').press('Enter');
+  await expect(first.locator('.expecting .problem')).toHaveText('Rows are compared with a whole number.');
+  await first.getByLabel('Expected').fill('0');
+  await first.getByRole('button', { name: 'Set', exact: true }).click();
+  await expect(first.getByRole('button', { name: 'Expect rows = 0; change' })).toBeVisible();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await expect.poll(() => readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-expect.pnb`).cells[0].expect).toEqual({ of: 'rows', op: '=', value: '0' });
+
+  // run: three rows, not none
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(first.locator('.checked')).toHaveText('✗ Expected rows = 0, but there are 3 rows.');
+  await expect(first.locator('.checked')).toHaveClass(/fail/);
+
+  // Run all stops at it: the cell after doesn't run
+  await page.getByRole('button', { name: 'Run all' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Run all stopped' })).toContainText('Run all stopped at cell 1 (not as expected)');
+  await expect(meta(cell(page, 1))).toHaveCount(0);
+
+  // the first value instead: the count, at least 3
+  await first.getByRole('button', { name: 'Expect rows = 0; change' }).click();
+  await first.getByLabel('What to check').selectOption('value');
+  await first.getByLabel('How it compares').selectOption('>=');
+  await first.getByLabel('Expected').fill('0');
+  await first.getByLabel('Expected').press('Enter');
+  // changed: the outcome shown was of the old expectation
+  await expect(first.locator('.checked')).toHaveCount(0);
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(first.locator('.checked')).toHaveText('✓ Expected the first value ≥ 0: it is 0.');
+
+  // removed
+  await first.getByRole('button', { name: /^Expect the first value/ }).click();
+  await first.getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(first.getByRole('button', { name: 'Expect something of the result' })).toBeVisible();
+  await expect.poll(() => readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-expect.pnb`).cells[0].expect).toBeUndefined();
+});
+
+test('a connection is set up from the sidebar, its secret kept out of the notebook file', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-connections');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-connections.pnb');
+
+  await page.getByRole('button', { name: 'Add a connection' }).click();
+  const form = page.getByRole('dialog', { name: 'Add a connection' });
+  await expect(form).toBeVisible();
+  await form.getByLabel('Name').fill('api');
+  await form.getByLabel('Kind').selectOption('http');
+  await form.getByLabel('Bearer token').fill('very-secret-token');
+  await form.getByLabel('For the URLs starting with (optional)').fill('https://api.example.com/');
+  await expect(form.getByLabel('This notebook uses it')).toBeChecked();
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(form).toBeHidden();
+
+  const side = page.locator('#side-connections');
+  await expect(side.getByText('api', { exact: true })).toBeVisible();
+  await expect(side.getByText('HTTP(S)')).toBeVisible();
+  await expect(side.getByLabel('This notebook uses api')).toBeChecked();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  // the file names it, and holds no secret
+  const file = `${process.env.NOTEBOOK_DIR}/e2e-connections.pnb`;
+  await expect.poll(() => readNotebook(file).connections).toEqual(['api']);
+  expect(readFileSync(file, 'utf8')).not.toContain('very-secret-token');
+
+  // the check says which connection a URL uses
+  await page.getByRole('button', { name: 'Add a connection' }).click();
+  await form.getByLabel('Kind').selectOption('http');
+  await form.getByLabel(/^Check a URL/).fill('https://api.example.com/v1/x.csv');
+  await form.getByRole('button', { name: 'Check' }).click();
+  await expect(form.getByRole('status')).toHaveText('Uses api.');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+
+  // not used: out of the file
+  await side.getByLabel('This notebook uses api').uncheck();
+  await expect.poll(() => readNotebook(file).connections).toBeUndefined();
+
+  // removed, after a confirmation
+  await side.getByText('api', { exact: true }).hover();
+  await side.getByRole('button', { name: 'Remove api' }).click();
+  await side.getByRole('group', { name: 'Remove api?' }).getByRole('button', { name: 'Remove' }).click();
+  await expect(side.getByText('api', { exact: true })).toHaveCount(0);
 });

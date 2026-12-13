@@ -1,6 +1,6 @@
 // The notebook in the page: its cells, and small helpers around them.
 
-import type { CellKind, CellView, InputSpec, NotebookCell, NotebookFile, Param, SavedOutput } from './api.svelte';
+import type { CellKind, CellView, Expect, InputSpec, NotebookCell, NotebookFile, Param, SavedOutput } from './api.svelte';
 import type { Aggregate, ChartKind, Stack } from './chart';
 
 export function newId(): string {
@@ -16,12 +16,20 @@ export function newCell(kind: CellKind = 'sql', source = ''): NotebookCell {
 /** The notebook as its file holds it. `database` is the one it was saved with, which a save keeps; null records the
  * database open now (a new notebook, or one moved to this database). `outputs`, when the notebook keeps results: each
  * SQL cell's result, by cell id. */
-export function toFile(cells: NotebookCell[], database: string | null = null, outputs: Record<string, SavedOutput | null> | null = null): NotebookFile {
+export function toFile(
+  cells: NotebookCell[],
+  database: string | null = null,
+  outputs: Record<string, SavedOutput | null> | null = null,
+  schedule: string | null = null,
+  connections: string[] = [],
+): NotebookFile {
   return {
-    format: 'pintaildb-notebook/1',
+    format: 'pintaildb-notebook/2',
     database,
     ...(outputs ? { results: true } : {}),
-    cells: cells.map(({ id, kind, source, collapsed, view, name, input, args }) => {
+    ...(schedule ? { schedule } : {}),
+    ...(connections.length ? { connections: [...connections] } : {}),
+    cells: cells.map(({ id, kind, source, collapsed, view, expect, name, input, args }) => {
       const kept = kind === 'sql' && outputs?.[id] ? { output: outputs[id]! } : {};
       // only what is folded, and nothing when nothing is
       const folded = { ...(collapsed?.source ? { source: true } : {}), ...(collapsed?.output ? { output: true } : {}) };
@@ -29,9 +37,69 @@ export function toFile(cells: NotebookCell[], database: string | null = null, ou
       const named = (kind === 'sql' || kind === 'input') && name && cellName(name) === null ? { name } : {};
       const spec = kind === 'input' ? { input: cleanInput(input) } : {};
       const given = kind === 'run' && args && Object.keys(args).length ? { args: { ...args } } : {};
-      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named, ...spec, ...given, ...kept };
+      const expected = kind === 'sql' && expect ? { expect: { of: expect.of, op: expect.op, value: expect.value } } : {};
+      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...expected, ...named, ...spec, ...given, ...kept };
     }),
   };
+}
+
+/** An expectation in words, as the server says it: `rows = 0`, `the first value ≥ 1000`. */
+export function describeExpect(e: Expect): string {
+  const op = { '=': '=', '!=': '≠', '<': '<', '<=': '≤', '>': '>', '>=': '≥' }[e.op];
+  return e.of === 'rows' ? `rows ${op} ${e.value.trim()}` : `the first value ${op} ${e.value}`;
+}
+
+/** An expectation short, for the chip that shows it: `rows = 0`, `value ≥ 1000`. */
+export function shortExpect(e: Expect): string {
+  const op = { '=': '=', '!=': '≠', '<': '<', '<=': '≤', '>': '>', '>=': '≥' }[e.op];
+  return `${e.of === 'rows' ? 'rows' : 'value'} ${op} ${e.value.trim()}`;
+}
+
+/** What is wrong with an expectation; null when nothing. */
+export function expectError(e: Expect): string | null {
+  if (e.of === 'rows' && !/^\s*\d+\s*$/.test(e.value)) return 'Rows are compared with a whole number.';
+  return null;
+}
+
+const SCHEDULE_WORDS = ['@hourly', '@daily', '@midnight', '@weekly', '@monthly', '@yearly', '@annually'];
+const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const DAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+/** What is wrong with cron line `line`, as `pintaildb notebook schedule` reads it (`schedule.rs`); null when nothing. */
+export function scheduleError(line: string): string | null {
+  const text = line.trim();
+  if (text.startsWith('@')) return SCHEDULE_WORDS.includes(text.toLowerCase()) ? null : `There is no schedule ${text}.`;
+  const fields = text.split(/\s+/).filter(Boolean);
+  if (fields.length !== 5) return 'Give five fields: minute, hour, day of the month, month, day of the week.';
+  const specs: [string, number, number, string[], number][] = [
+    ['minute', 0, 59, [], 0],
+    ['hour', 0, 23, [], 0],
+    ['day of the month', 1, 31, [], 0],
+    ['month', 1, 12, MONTH_NAMES, 1],
+    ['day of the week', 0, 7, DAY_NAMES, 0],
+  ];
+  for (let i = 0; i < 5; i++) {
+    const [what, low, high, names, first] = specs[i];
+    const value = (v: string): number | string => {
+      const named = names.indexOf(v.toLowerCase());
+      if (named >= 0) return named + first;
+      if (!/^\d+$/.test(v)) return `${what}: "${v}" is not a number`;
+      const n = Number(v);
+      return n < low || n > high ? `${what}: ${n} is not from ${low} to ${high}` : n;
+    };
+    for (const item of fields[i].split(',')) {
+      const [range, step, more] = item.split('/');
+      if (more !== undefined || (step !== undefined && !/^[1-9]\d*$/.test(step))) return `${what}: "${item}" has a wrong step.`;
+      if (range === '*') continue;
+      const ends = range.split('-');
+      if (ends.length > 2) return `${what}: "${range}" is not a range.`;
+      const read = ends.map(value);
+      const bad = read.find((r) => typeof r === 'string');
+      if (bad !== undefined) return `${bad}.`;
+      if (read.length === 2 && (read[0] as number) > (read[1] as number)) return `${what}: ${range} goes backwards.`;
+    }
+  }
+  return null;
 }
 
 /** The most rows of a result the file keeps, and the most bytes of one (fewer rows when they are wider), and of all. */

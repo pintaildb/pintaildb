@@ -611,6 +611,108 @@ pub fn refined(statement: &str, refine: &Refine) -> String {
     sql
 }
 
+/// A chart of a result as the page asks the engine for it: its columns by their place in the result (two may share a
+/// name), and what to do with the rows that share an x.
+#[derive(Deserialize, Debug)]
+pub struct ChartBy {
+    pub x: usize,
+    #[serde(default)]
+    pub y: Vec<usize>,
+    /// a column whose values each get a series of their own
+    #[serde(default)]
+    pub by: Option<usize>,
+    /// `none` (every row a point), `sum`, `avg`, `count`, `min` or `max`
+    pub aggregate: String,
+}
+
+/// The most groups a chart of a result is given: more than any chart draws, which samples or cuts them.
+pub const CHART_GROUPS: usize = 100_000;
+/// The rows of a sample a chart of every row is drawn from.
+pub const CHART_SAMPLE: usize = 50_000;
+/// The values of the split column that get a series: the first that come.
+pub const CHART_LINES: usize = 12;
+
+/// The query that works out a chart of `source`'s rows in the engine. Its columns are `x`, then `by` when split,
+/// then `y0`, `y1`, ... (DOUBLE; one `y0`, the row count, for `count`), in the order the result first has each x;
+/// then `pintail_rows`, the rows charted, `pintail_groups`, the groups before [`CHART_GROUPS`] cut them (for `none`,
+/// the rows before the sample), and `pintail_lines`, the values of the split column before [`CHART_LINES`] cut them.
+/// Every row of the result is read: an aggregate is of them all, and `none` is an even sample of [`CHART_SAMPLE`]
+/// rows kept in the result's order.
+pub fn chart_sql(source: &str, chart: &ChartBy) -> Result<String, String> {
+    let aggregate = match chart.aggregate.as_str() {
+        a @ ("none" | "sum" | "avg" | "count" | "min" | "max") => a,
+        other => return Err(format!("there is no aggregate {other}")),
+    };
+    if aggregate != "count" && chart.y.is_empty() {
+        return Err("pick a number column to plot, or count the rows".to_string());
+    }
+    if chart.by == Some(chart.x) {
+        return Err("a chart isn't split by the column across".to_string());
+    }
+    let last = chart.y.iter().chain(chart.by.iter()).fold(chart.x, |a, b| a.max(*b));
+    let aliases: Vec<String> = (0..=last).map(|i| format!("c{i}")).collect();
+    let mut sql = format!(
+        "WITH pintail_numbered AS (\nSELECT *, row_number() OVER () AS pintail_rn, count(*) OVER () AS pintail_all \
+         FROM (\n{source}\n) AS pintail_src({})\n)",
+        aliases.join(", ")
+    );
+    let x = format!("c{}", chart.x);
+    let mut select = vec![format!("{x} AS x")];
+    let mut from = "pintail_numbered".to_string();
+    let lines = match chart.by {
+        Some(by) => {
+            sql.push_str(&format!(
+                ",\npintail_lines AS (SELECT c{by} AS v FROM pintail_numbered GROUP BY 1 ORDER BY min(pintail_rn) \
+                 LIMIT {CHART_LINES})"
+            ));
+            from.push_str(&format!(
+                " JOIN pintail_lines ON c{by} IS NOT DISTINCT FROM pintail_lines.v"
+            ));
+            select.push(format!("c{by} AS by"));
+            format!("(SELECT count(*) FROM (SELECT DISTINCT c{by} FROM pintail_numbered))")
+        }
+        None => "1".to_string(),
+    };
+    if aggregate == "none" {
+        for (k, y) in chart.y.iter().enumerate() {
+            select.push(format!("CAST(c{y} AS DOUBLE) AS y{k}"));
+        }
+        select.push("count(*) OVER () AS pintail_rows".to_string());
+        select.push("pintail_all AS pintail_groups".to_string());
+        select.push(format!("{lines} AS pintail_lines"));
+        sql.push_str(&format!(
+            "\nSELECT {} FROM (SELECT * FROM {from} USING SAMPLE reservoir({CHART_SAMPLE} ROWS) REPEATABLE (1)) \
+             ORDER BY pintail_rn",
+            select.join(", ")
+        ));
+    } else {
+        if aggregate == "count" {
+            select.push("count(*) AS y0".to_string());
+        } else {
+            for (k, y) in chart.y.iter().enumerate() {
+                select.push(format!("CAST({aggregate}(c{y}) AS DOUBLE) AS y{k}"));
+            }
+        }
+        select.push("CAST(sum(count(*)) OVER () AS BIGINT) AS pintail_rows".to_string());
+        select.push("count(*) OVER () AS pintail_groups".to_string());
+        select.push(format!("{lines} AS pintail_lines"));
+        let group = match chart.by {
+            Some(by) => format!("{x}, c{by}"),
+            None => x.clone(),
+        };
+        sql.push_str(&format!(
+            "\nSELECT {} FROM {from} GROUP BY {group} ORDER BY min(pintail_rn) LIMIT {CHART_GROUPS}",
+            select.join(", ")
+        ));
+    }
+    Ok(sql)
+}
+
+/// The refusal of a chart on the server for a statement that isn't a query.
+pub fn refuse_chart(statement: &str) -> Option<Failure> {
+    (!is_query(statement)).then(|| not_a_query("A chart of the whole result", statement))
+}
+
 /// The refusal of a filter or sort on the server for a statement that isn't a query.
 pub fn refuse_refine(statement: &str) -> Option<Failure> {
     (!is_query(statement)).then(|| not_a_query("Filtering and sorting on the server", statement))
@@ -675,7 +777,7 @@ pub enum Format {
 }
 
 impl Format {
-    fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             Format::Csv => "csv",
             Format::Parquet => "parquet",
@@ -691,7 +793,7 @@ impl Format {
         }
     }
 
-    fn options(self) -> &'static str {
+    pub(crate) fn options(self) -> &'static str {
         match self {
             Format::Csv => "FORMAT csv, HEADER",
             Format::Parquet => "FORMAT parquet",

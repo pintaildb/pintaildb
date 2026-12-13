@@ -134,22 +134,39 @@ async fn errors_say_where_they_are() {
     assert_eq!(run(address, "SELECT 7::BIGINT", 10).await.first_column(), vec![7]);
 }
 
+/// The rows of a result not yet read are kept when another cell runs: both read to their ends, in order.
 #[tokio::test]
-async fn running_a_cell_closes_the_open_result() {
+async fn running_a_cell_keeps_the_result_before_it() {
     let address = start().await;
-    let first = run(address, "SELECT range FROM range(1000000)", 100).await;
+    let first = run(address, "SELECT range FROM range(300000)", 100).await;
     assert_eq!(first.header("x-done"), "false");
     let id = first.header("x-result-id").to_string();
+    let mut last = *first.first_column().last().unwrap();
+    let mut seen = first.first_column().len();
     assert_eq!(run(address, "SELECT 5::BIGINT", 10).await.first_column(), vec![5]);
+    loop {
+        let page = request(address, "GET", &format!("/api/results/{id}?rows=50000"), None).await;
+        assert_eq!(page.status, 200, "{}", String::from_utf8_lossy(&page.body));
+        let values = page.first_column();
+        assert_eq!(values.first().copied(), Some(last + 1));
+        last = *values.last().unwrap();
+        seen += values.len();
+        if page.header("x-done") == "true" {
+            break;
+        }
+    }
+    assert_eq!(seen, 300_000);
+    // read to its end, it is gone
     assert_eq!(
         request(address, "GET", &format!("/api/results/{id}"), None)
             .await
             .status,
         410
     );
-    // and closing one by hand
+    // and closing one by hand, kept or open
     let second = run(address, "SELECT range FROM range(1000000)", 100).await;
     let id = second.header("x-result-id").to_string();
+    assert_eq!(run(address, "SELECT 6::BIGINT", 10).await.first_column(), vec![6]);
     assert_eq!(
         request(address, "DELETE", &format!("/api/results/{id}"), None)
             .await
@@ -162,7 +179,7 @@ async fn running_a_cell_closes_the_open_result() {
             .status,
         410
     );
-    assert_eq!(run(address, "SELECT 6::BIGINT", 10).await.first_column(), vec![6]);
+    assert_eq!(run(address, "SELECT 7::BIGINT", 10).await.first_column(), vec![7]);
 }
 
 #[tokio::test]
@@ -310,4 +327,145 @@ async fn inputs_are_read_as_dollar_names_and_follow_into_a_named_view() {
     )
     .await;
     assert!(unknown.json()["error"].as_str().unwrap().contains("missing"));
+}
+
+/// What a cell expects of its result is checked on the server: its rows (counted to the end when the first page isn't
+/// all of them, which the page then reads on as before) or its first value.
+#[tokio::test]
+async fn a_cell_expectation_is_checked_on_the_server() {
+    let address = start().await;
+    let expect = |sql: &str, of: &str, op: &str, value: &str| serde_json::json!({ "sql": sql, "rows": 100, "expect": { "of": of, "op": op, "value": value } });
+    let r = run_with(address, expect("SELECT 1 WHERE false", "rows", "=", "0")).await;
+    assert_eq!(r.header("x-expect"), "pass");
+    assert_eq!(r.header("x-expect-text"), "Expected rows = 0: 0 rows.");
+
+    // 10,000 rows, the first page 100 of them: all counted
+    let r = run_with(
+        address,
+        expect("SELECT range AS i FROM range(10000)", "rows", "<", "10000"),
+    )
+    .await;
+    assert_eq!(r.header("x-expect"), "fail");
+    assert_eq!(r.header("x-done"), "false");
+    assert_eq!(
+        r.header("x-expect-text"),
+        "Expected rows < 10000, but there are 10,000 rows."
+    );
+    let first = r.first_column().len();
+    let id = r.header("x-result-id").to_string();
+    let rest = request(address, "GET", &format!("/api/results/{id}?rows=100000"), None).await;
+    assert_eq!(rest.header("x-done"), "true");
+    // the rows the count read on are all still there for the page
+    assert_eq!(first + rest.first_column().len(), 10000);
+
+    let r = run_with(address, expect("SELECT 812 AS total", "value", ">=", "1000")).await;
+    assert_eq!(r.header("x-expect"), "fail");
+    // ≥ is not ASCII: sent as %XX
+    assert_eq!(
+        r.header("x-expect-text"),
+        "Expected the first value %E2%89%A5 1000, but it is 812."
+    );
+    let r = run_with(address, expect("SELECT 'ok' AS s", "value", "=", "ok")).await;
+    assert_eq!(r.header("x-expect"), "pass");
+    // no expectation, no header; a wrong one is refused
+    assert_eq!(run(address, "SELECT 1", 10).await.header("x-expect"), "");
+    let r = run_with(address, expect("SELECT 1", "rows", "=", "many")).await;
+    assert_eq!(r.status, 400);
+}
+
+/// The Connections panel: a connection is a persistent secret, made from the options the server lists, shown with its
+/// secret values redacted, matched to the URLs of its scope, and removed.
+#[tokio::test]
+async fn connections_are_persistent_secrets_listed_redacted() {
+    let address = start().await;
+    let dir = std::env::temp_dir().join(format!("pintail-notebook-secrets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // before the secret manager starts, so the test keeps its secrets to itself
+    let set = request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": format!("SET secret_directory = '{}'", dir.display()), "rows": 10 })),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", String::from_utf8_lossy(&set.body));
+
+    let listed = request(address, "GET", "/api/connections", None).await.json();
+    assert_eq!(listed["connections"], serde_json::json!([]));
+    assert_eq!(listed["directory"], dir.display().to_string());
+    let kinds: Vec<&str> = listed["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["s3", "r2", "gcs", "azure", "http"]);
+
+    let made = request(
+        address,
+        "POST",
+        "/api/connections",
+        Some(serde_json::json!({
+            "name": "api", "type": "http", "scope": ["https://api.example.com/"],
+            "options": { "bearer_token": "very-secret-token" },
+        })),
+    )
+    .await;
+    assert_eq!(made.status, 204, "{}", String::from_utf8_lossy(&made.body));
+    // refused before any SQL: an option the way has no
+    let refused = request(
+        address,
+        "POST",
+        "/api/connections",
+        Some(serde_json::json!({ "name": "x", "type": "http", "options": { "bearer_token": "t", "secret')--": "y" } })),
+    )
+    .await;
+    assert_eq!(refused.status, 400, "{}", String::from_utf8_lossy(&refused.body));
+    assert!(String::from_utf8_lossy(&refused.body).contains("no option"));
+
+    let listed = request(address, "GET", "/api/connections", None).await.json();
+    let api = &listed["connections"][0];
+    assert_eq!(api["name"], "api");
+    assert_eq!(api["type"], "http");
+    assert_eq!(api["persistent"], true);
+    assert_eq!(api["scope"], serde_json::json!(["https://api.example.com/"]));
+    assert!(!listed.to_string().contains("very-secret-token"), "{listed}");
+    // on disk, for its owner alone
+    let file = dir.join("api.pintaildb_secret");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let checked = request(
+        address,
+        "POST",
+        "/api/connections/check",
+        Some(serde_json::json!({ "path": "https://api.example.com/v1/data.csv" })),
+    )
+    .await
+    .json();
+    assert_eq!(checked["type"], "http");
+    assert_eq!(checked["connection"], "api");
+    let checked = request(
+        address,
+        "POST",
+        "/api/connections/check",
+        Some(serde_json::json!({ "path": "/data/x.parquet" })),
+    )
+    .await
+    .json();
+    assert!(checked["error"].as_str().unwrap().starts_with("Give a URL"));
+
+    assert_eq!(
+        request(address, "DELETE", "/api/connections/api", None).await.status,
+        204
+    );
+    assert_eq!(
+        request(address, "DELETE", "/api/connections/api", None).await.status,
+        404
+    );
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

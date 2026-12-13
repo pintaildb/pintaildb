@@ -37,12 +37,15 @@ for rows, an Arrow IPC stream with the result id, row count, elapsed time and wh
 headers. The page decodes the stream with `apache-arrow` and reads values from the Arrow buffers, so timestamps,
 decimals and large integers keep their full value.
 
-**One kernel, one result open at a time.** `Kernel` owns one `Connection` on a thread of its own and runs every job
+**One kernel, and every result kept.** `Kernel` owns one `Connection` on a thread of its own and runs every job
 there. A run streams its rows through a channel of a few chunks (`Connection::query_stream`), so a result of millions
 of rows is never all in memory: `/api/run` answers with the first page (2,000 rows unless the page asks for another
 number), and the grid asks for the next pages as it scrolls. The connection stays in that query until its rows have
-been read or the result is closed, so running a cell closes the result before it; a later page request for the old
-one answers 410. Runs take turns in the order they came, and each can carry a name so Stop (`/api/cancel`) interrupts
+been read or the result is closed, so before a run takes the connection the kernel reads the rest of the open result
+and keeps it (`Kept`): in memory up to `Limits::memory` for all kept results together, then as an Arrow IPC stream in
+a file of its own, read back as the page asks. A result that takes longer than `Limits::time` or writes more than
+`Limits::disk` is cut there, and a page past its rows answers 410 with how many it kept; the page closes a result it
+no longer shows (`DELETE /api/results/{id}`), and past `Limits::results` the one read longest ago goes. Runs take turns in the order they came, and each can carry a name so Stop (`/api/cancel`) interrupts
 that run, or takes it out of the queue, and nothing else. The page keeps the same order on its side (`turns.ts`), so a
 waiting cell shows "Queued".
 
@@ -54,7 +57,7 @@ came from, so an engine error's `LINE n:` and caret are mapped back to a line an
 (`location.rs`), and the editor marks that place. A run cell runs another notebook of the folder on the same
 connection, at most 8 deep and never round a cycle (`chain.rs`).
 
-**A notebook is a small JSON file with a version.** `notebooks::Notebook` is `{"format": "pintaildb-notebook/1",
+**A notebook is a small JSON file with a version.** `notebooks::Notebook` is `{"format": "pintaildb-notebook/2",
 "database", "results", "cells"}`; each cell has an id, a kind (`sql`, `markdown`, `input`, `run`), its source, and,
 only when set, its name, what is folded, how its result is shown, an input's kind, a run cell's arguments and, when
 the notebook keeps results, its last output. The server reads only what it needs and keeps the rest as written. A
@@ -63,7 +66,9 @@ from and is refused with 409 when the file changed since, so an edit made elsewh
 writes beside the file and moves it into place. Paths must end in `.pnb` and stay inside the folder: no `..`, no
 root, no hidden folder, no link leading out. A notebook records the database it was saved with, and opening the
 notebook alone opens that database. The Untitled notebook is kept in the user's data folder (`state.rs`), not in the
-browser.
+browser. The file is written to diff well (`notebooks::to_file`): each source a list of its lines, keys in one order;
+`/1` files, whose sources are one string, are read too. `pintaildb notebook diff OLD NEW` (`diff.rs`) shows two
+notebooks' changes cell by cell, and serves as git's diff driver for `.pnb` files.
 
 **The server is reachable only by the page that was given the token.** It listens on 127.0.0.1 (port 8765, or a free
 one), prints a URL with a 48-hex-digit token, and opens the browser there. The page takes the token out of the
@@ -76,13 +81,16 @@ and for two minutes.
 **Exploring never disturbs the kernel.** The schema tree and completion (`/api/schema`), a table's first rows, a
 column's profile and an input's list of choices are read on connections of their own (`explore.rs`), so they never
 close the result a cell has open; they see the database's tables but not the kernel's temporary ones. A cell's
-plan, an export (`COPY` to CSV, Parquet or JSON) and a filter or sort over more rows than the page holds run on the
-kernel, in the notebook's session, on the cell's last statement.
+plan, an export (`COPY` to CSV, Parquet or JSON), a filter or sort over more rows than the page holds, and a chart of
+a result the page hasn't all of (`/api/chart`: the statement grouped by the chart's x and split column in the engine,
+`chart_sql`) run on the kernel, in the notebook's session, on the cell's last statement.
 
 **Headless runs are the same runs.** `--run` (`headless.rs`) runs the cells in order as Run all does in the page:
 inputs set first (saved values, or `--set NAME=VALUE`), named cells' views made, run cells run in place. The first
 failing cell stops the run with exit code 1. `--report FILE` writes what the cells show as one HTML file with no
-script or as Markdown, without charts, which only the page draws.
+script or as Markdown. A cell showing its Chart tab has its chart in the HTML report: worked out of every row by
+`chart_sql`, plotted by the page's rules and drawn as SVG by `chart.rs`, since FacetViz needs a browser to lay text
+out.
 
 **The web app is built into the binary.** `build.rs` embeds every file of `web/dist` (the output of
 `npm run build`) as the `ASSETS` table. `web/dist` is not in git and cargo doesn't build it, so the build serves
@@ -109,15 +117,23 @@ The Rust and web sources, their tests, and the build files.
 | `build.rs` | Embeds every file of `web/dist` (the output of `npm run build`) as the `ASSETS` table in `$OUT_DIR/assets.rs`; falls back to `src/fallback.html` when `web/dist` is missing, and warns when the web sources are newer than `web/dist`. |
 | `src/lib.rs` | The server: `main` parses the options (`Options`, `Startup`), `App` holds the database, kernel, notebook folder and token, `serve` and `router` answer the `/api` routes (`/run`, `/results/{id}`, `/notebooks`, `/schema`, `/explain`, `/format`, `/export`, ...) and check the bearer token and `Host`; `run_cell` runs one cell. |
 | `src/main.rs` | The `pintaildb-notebook` binary: calls `pintaildb_notebook::main`, the same as `pintaildb notebook`. |
-| `src/kernel.rs` | `Kernel`: one connection on a thread of its own that runs every cell, streams result rows in `Page`s (`run`, `page`), and closes or cancels results (`close`, `cancel`). |
-| `src/explore.rs` | What the page needs around a result: the catalog for the schema tree and completion (`schema`), a table's first rows (`peek`), a column's profile (`column_profile`), a cell's plan and its result written to a file to download. |
+| `src/kernel.rs` | `Kernel`: one connection on a thread of its own that runs every cell, streams result rows in `Page`s (`run`, `page`), keeps the rest of a result when the next run needs the connection (`Kept`, in memory then in a file, within `Limits`), and closes or cancels results (`close`, `cancel`). |
+| `src/connections.rs` | The Connections panel's server side (`/api/connections`): the kinds of connection and their options (`KINDS`), a connection made as a persistent secret from them alone (`create_sql`), listed redacted, removed, a URL checked (`which_secret`, `glob`), and the ones a notebook names but the machine lacks (`missing`, which `--run` checks). |
+| `src/diff.rs` | `pintaildb notebook diff`: two notebooks compared cell by cell (matched by id; added, removed, moved, a source as a line diff), also as git's diff driver. |
+| `src/expect.rs` | What a SQL cell expects of its result (`Expect`: its rows or its first value, compared), checked by `/api/run` (`x-expect`, `x-expect-text`; a result longer than its page is counted with `Kernel::keep_rest`) and by `--run`. |
+| `src/explore.rs` | What the page needs around a result: the catalog for the schema tree and completion (`schema`), a table's first rows (`peek`), a column's profile (`column_profile`), a cell's plan, its result written to a file to download, and the query that works a chart out of every row of a result (`chart_sql`). |
 | `src/notebooks.rs` | Notebook files: `Notebook` and `Cell` (the `.pnb` JSON format), and `Folder`, which lists, reads, writes, renames and deletes them, refusing paths outside the folder and saves based on an older version. |
 | `src/chain.rs` | Run cells: `run` runs another notebook's SQL cells on the same connection with the inputs given (`inputs_given`), at most `MAX_DEPTH` deep, refusing cycles. |
 | `src/named.rs` | Named cells: `Script` runs the cell with its last query also kept as a temporary view of that name (`check_name` checks the name), and maps an error's place back to the cell. |
 | `src/params.rs` | Inputs: `setup` sets each input as a connection variable from a checked `literal`, and `rewrite` / `inline` turn `$name` in a cell into `getvariable('name')`. |
 | `src/location.rs` | `locate`: reads the `LINE n:` and caret lines of an engine error back into a line and column of the cell's SQL for the editor to mark. |
 | `src/format.rs` | `format`: formats SQL (keywords in capitals, a clause a line, long lists and conditions one item a line), changing only whitespace and keyword case. |
-| `src/headless.rs` | `pintaildb notebook FILE --run`: `main` runs the cells in order without a browser, exits 1 on the first failure, and writes a report with `report_html` or `report_markdown`. |
+| `src/chart.rs` | Charts for a report made without a browser: the spec a cell saved or the page would suggest (`spec_of`), plotted from the rows `chart_sql` works out (`plot`, the page's rules), drawn as one SVG in the page's light colours (`svg`). |
+| `src/history.rs` | The history of runs (`--history`): each run's folder with `run.json`, its report and a CSV snapshot of each result, compared with the run before; the oldest runs dropped past `--keep`. |
+| `src/schedule.rs` | `pintaildb notebook schedule DIR`: cron lines (`Cron`) read from the notebooks' `schedule`, the notebooks due run each minute as `--run --history` runs them. |
+| `src/webhook.rs` | The POST a failed (or recovered) run sends to `--webhook URL`, over http or https (rustls, the Mozilla roots), in 10 seconds. |
+| `src/headless.rs` | `pintaildb notebook FILE --run`: `main` runs the cells in order without a browser, exits 1 on the first failure, and writes a report with `report_html` or `report_markdown`; takes inputs from a JSON file (`--set-file`), writes the named cells' results with `COPY` to a folder (`--output`), and prints a JSON summary (`--json`, cells as `history::cell_entry` gives them). |
+| `src/shared.rs` | The notebook as a service many log in to (`pintaildb-server`'s `[notebook]`): a `Hub` of sessions (a login form or a trusted proxy's header, an HttpOnly cookie) and of apps, one per user and database, made at the first request and swept when idle; the host says who may log in through `Directory`. |
 | `src/server.rs` | `Server`: the notebook served in the background of another program, on files it opens or a database already open, until `stop`. |
 | `src/state.rs` | `Store`: keeps the cells of the Untitled notebook in the user's data folder (`default_dir`, or `PINTAILDB_NOTEBOOK_DATA`). |
 | `src/upload.rs` | A data file dropped on the page: `check_name` and `place` save a copy in the notebook folder under a free name, never writing over a file. |
@@ -127,12 +143,15 @@ The Rust and web sources, their tests, and the build files.
 
 | File | What it does |
 |---|---|
-| `tests/run.rs` | Running SQL through the API: pages of rows as Arrow, errors with their place, one open result at a time, cancel. |
+| `tests/run.rs` | Running SQL through the API: pages of rows as Arrow, errors with their place, a result kept and read on after another run, cancel. |
 | `tests/large.rs` | Results too large to hold: paging to the end, cancel and close while rows stream. |
 | `tests/notebooks.rs` | Notebook files through the API and the command line: list, read, save with versions, opening a notebook with the database it was saved with. |
 | `tests/chain.rs` | Run cells: one notebook running another's cells on its connection, with saved or given inputs and the views of named cells. |
+| `tests/diff.rs` | `pintaildb notebook diff`: exit codes, `/1` and `/2` files, git's diff driver arguments. |
 | `tests/explore.rs` | The schema, a cell's plan, and exports. |
-| `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown. |
+| `tests/chart.rs` | Charts worked out by the engine: aggregates of every row, the split column's first values, a sample of every row, the filter and inputs. |
+| `tests/schedule.rs` | Runs recorded and compared (`--history`), the webhook on a failure and a recovery, and `schedule` running the notebooks due at a minute. |
+| `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown, with the charts of cells showing them. |
 | `tests/serve.rs` | The server over real HTTP: the web app's files, the token on `/api`, and the `Host` check. |
 
 ### Web app (`web/src/`)
@@ -153,7 +172,8 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/TableColumnProfile.svelte` | The profile of a table's column in the tables panel, read by the server. |
 | `web/src/TablePeek.svelte` | The first rows of a table or view, shown beside the tables panel. |
 | `web/src/SchemaTree.svelte` | The tables panel: tables and views with their columns, a filter, and "Query" to add a cell. |
-| `web/src/Sidebar.svelte` | The notebooks of the folder and the outline of the open one. |
+| `web/src/Sidebar.svelte` | The notebooks of the folder, the outline of the open one, and its connections. |
+| `web/src/Connections.svelte` | The Connections section: the database's connections (redacted), which the open notebook uses, the form that adds one, and the URL check. |
 | `web/src/CommandPalette.svelte` | The command palette: finds an action by its words and runs it. |
 | `web/src/FindBar.svelte` | Find and replace in the text of every cell. |
 | `web/src/api.svelte.ts` | The client of the server's API: keeps the token, sends it on each request, and wraps the routes (`info`, runs, pages, notebooks, ...). |
@@ -161,7 +181,7 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/completion.ts` | SQL completion from the catalog: `completionNamespace`, `looseCompletions`, `ranked`, and `quoter` for names that need quotes. |
 | `web/src/notebook.ts` | The notebook in the page: `newCell`, `toFile`, and helpers for inputs and named cells (`paramsOf`, `usersOf`, `reads`). |
 | `web/src/format.ts` | Text of result cells read from the Arrow buffers (`columnOf`), with timestamps, decimals and large integers in full. |
-| `web/src/chart.ts` | A chart of a result's rows: `ChartSpec`, the aggregate over x and the sampled points FacetViz draws. |
+| `web/src/chart.ts` | A chart of a result's rows: `ChartSpec`, the aggregate over x and the sampled points FacetViz draws (`plot`), or the same from the rows the server worked out of every row (`plotServer`). |
 | `web/src/chartOptions.ts` | `chartOptions` and `chartSvg`: the FacetViz options of a result's chart, for the page and as an SVG. |
 | `web/src/profile.ts` | `profile`: a column's profile worked out from the rows the page holds. |
 | `web/src/report.ts` | `reportHtml` and `reportMarkdown`: the notebook as one offline HTML file or Markdown, from what the cells show. |

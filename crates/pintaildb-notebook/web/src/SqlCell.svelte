@@ -2,13 +2,13 @@
   // A SQL cell: the editor, Run / Stop, and the result under it (a grid of rows, or the error). The notebook runs it
   // through `run()` too (Run all), and moves on after a run through `onran`.
   import { tableFromIPC, tableToIPC, type Table } from 'apache-arrow';
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
   import RunButton from './RunButton.svelte';
-  import { ApiError, cancel, closeResult, explain, exportResult, formatSql, nextPage, refine as refineSql, run as runSql, type CellView, type ExportFormat, type RefineSpec, type SavedOutput, type SqlError } from './api.svelte';
+  import { ApiError, cancel, chartRows, closeResult, explain, exportResult, formatSql, nextPage, refine as refineSql, run as runSql, type ChartBy, type CellView, type Expect, type ExportFormat, type RefineSpec, type SavedOutput, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
-  import { SAVED_BYTES, SAVED_ROWS, cellName, cleanView, fromBase64, newId, toBase64 } from './notebook';
+  import { SAVED_BYTES, SAVED_ROWS, cellName, cleanView, describeExpect, expectError, shortExpect, fromBase64, newId, toBase64 } from './notebook';
   import { setCellView } from './catalog.svelte';
   import { columnOf } from './format';
   import { busy, inTurn } from './turns';
@@ -38,6 +38,9 @@
     name?: string;
     onname?: (name: string | undefined) => void;
     nameTaken?: (name: string) => boolean;
+    /** what the cell expects of its result, checked on the server as it runs; a result that doesn't hold fails it */
+    expect?: Expect;
+    onexpect?: (expect: Expect | undefined) => void;
     /** how many cells read this one's name; running them */
     readers?: number;
     onrunreaders?: () => void;
@@ -55,7 +58,7 @@
     /** the result the file kept, shown until the cell runs; read when the cell is made */
     output?: SavedOutput | null;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, readers = 0, onrunreaders, namedCell, onrunnamed, onaddinput, stale = null, onstart, onresult, output = null }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, expect, onexpect, readers = 0, onrunreaders, namedCell, onrunnamed, onaddinput, stale = null, onstart, onresult, output = null }: Props = $props();
   // svelte-ignore state_referenced_locally
   const opened = cleanView(view);
 
@@ -66,7 +69,7 @@
     // `sql` is what ran, which Export and Plan use; `query`: the rows are a query's, not a statement's (Count)
     // `refine`: the rows are the query's run again on the server, filtered and sorted so
     // `saved`: the rows the file kept, from the run then (when, and how many rows the result had)
-    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; sql: string; query: boolean; refine?: RefineSpec | null; saved?: { ran: string; rows: number; done: boolean } }
+    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; closedWhy?: string; sql: string; query: boolean; refine?: RefineSpec | null; saved?: { ran: string; rows: number; done: boolean } }
     | { kind: 'error'; error: SqlError; elapsedMs: number; sql: string; saved?: { ran: string; rows: number; done: boolean } }
     | { kind: 'cancelled'; elapsedMs: number | null }
     | { kind: 'failed'; message: string };
@@ -161,6 +164,34 @@
     naming = false;
     if (draft !== name) onname?.(draft);
     return true;
+  }
+  // The expectation: edited in place in the header; whether the last run's result held to it
+  let expecting = $state(false);
+  let expectDraft = $state<Expect>({ of: 'rows', op: '=', value: '0' });
+  let expectProblem = $state<string | null>(null);
+  let checked = $state<{ pass: boolean; text: string } | null>(null);
+  async function editExpect() {
+    expectDraft = expect ? { ...expect } : { of: 'rows', op: '=', value: '0' };
+    expectProblem = null;
+    expecting = true;
+    await tick();
+    document.getElementById(`expect-value-${uid}`)?.focus();
+  }
+  function commitExpect(next: Expect | undefined) {
+    if (next) {
+      const problem = expectError(next);
+      if (problem) {
+        expectProblem = problem;
+        return;
+      }
+    }
+    expecting = false;
+    const same = JSON.stringify(next ?? null) === JSON.stringify(expect ?? null);
+    if (!same) {
+      // the result shown was checked against the expectation before
+      checked = null;
+      onexpect?.(next ? { ...next } : undefined);
+    }
   }
   /** Shows a tab, and tells the notebook, which keeps it in the file. */
   function pickTab(next: typeof tab) {
@@ -304,7 +335,7 @@
   /** Takes the result away (not while it runs): the cell is as if it never ran. */
   export function clear() {
     if (cell.kind === 'running' || cell.kind === 'queued') return;
-    if (cell.kind === 'rows' && !cell.done) resultClosed();
+    release();
     cell = { kind: 'idle' };
     plan = { kind: 'none' };
     exportNote = null;
@@ -325,6 +356,7 @@
         chart: chartSpec,
         chartOpen: tab === 'chart',
         hidden: hiddenColumns,
+        expect: checked,
       };
     if (cell.kind === 'error') return { kind: 'error', message: `${cell.error.kind} Error: ${cell.error.message}` };
     if (cell.kind === 'cancelled') return { kind: 'stopped', message: 'Stopped.' };
@@ -350,6 +382,8 @@
   }
 
   async function runNow(): Promise<boolean> {
+    // the server keeps the rest of every result until the page lets it go: the one shown now is replaced
+    release();
     if (!text.trim()) {
       cell = { kind: 'idle' };
       onresult?.(null);
@@ -367,6 +401,7 @@
     let started = Date.now();
     now = started;
     cell = busy() ? { kind: 'queued' } : { kind: 'running', started };
+    checked = null;
     onrunning(true);
     try {
       const outcome = await inTurn(async () => {
@@ -375,7 +410,7 @@
         now = started;
         cell = { kind: 'running', started };
         onstart?.();
-        return runSql(sql, id, undefined, { view: name, forget: madeAs !== (name ?? null) ? madeAs : null });
+        return runSql(sql, id, undefined, { view: name, forget: madeAs !== (name ?? null) ? madeAs : null, expect: expect ?? null });
       });
       if (outcome === null) {
         cell = { kind: 'cancelled', elapsedMs: null };
@@ -396,7 +431,9 @@
           madeAs = p.view;
         }
         reveal();
-        return true;
+        // a result that doesn't hold to what the cell expects fails it: Run all stops here
+        checked = p.expect;
+        return !p.expect || p.expect.pass;
       }
       const elapsedMs = Date.now() - started;
       const stoppedHere = outcome.error.kind === 'INTERRUPT';
@@ -451,6 +488,7 @@
       }
       if (outcome.ok) {
         const p = outcome.page;
+        release(now);
         cell = { ...now, id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false, refine: spec };
         pageRows = 5000;
       } else {
@@ -494,6 +532,7 @@
     if (cell.kind === 'error') return `${cell.error.kind} Error`;
     if (cell.kind === 'cancelled') return 'Stopped';
     if (cell.kind === 'failed') return cell.message;
+    if (cell.kind === 'rows' && checked && !checked.pass) return 'not as expected';
     return null;
   }
 
@@ -537,7 +576,7 @@
       }
     } catch (e) {
       if (cell !== current) return;
-      if (e instanceof ApiError && e.status === 410) cell = { ...current, closed: true };
+      if (e instanceof ApiError && e.status === 410) cell = { ...current, closed: true, closedWhy: e.message };
       else cell = { kind: 'failed', message: (e as Error).message };
     } finally {
       loadingMore = false;
@@ -570,10 +609,33 @@
     }
   }
 
-  // the plan and an export run on the notebook's connection, which closes the result being read
-  function resultClosed() {
-    if (cell.kind === 'rows' && !cell.done) cell = { ...cell, closed: true };
+  // a chart of every row of a result the page hasn't all of, worked out on the server: the last one asked for goes on
+  let chartRun: string | null = null;
+  function chartOfAll(sql: string, spec: RefineSpec | null, chart: ChartBy) {
+    if (chartRun) cancel(chartRun);
+    const id = newId();
+    chartRun = id;
+    return inTurn(async () => {
+      try {
+        return await chartRows(sql, spec, chart, id);
+      } finally {
+        if (chartRun === id) chartRun = null;
+      }
+    });
   }
+  // a result read to its end is charted in the page; a saved one isn't run again just to chart it
+  const chartServer = $derived(
+    cell.kind === 'rows' && cell.query && !cell.done && !cell.saved
+      ? ((sql: string, spec: RefineSpec | null) => (chart: ChartBy) => chartOfAll(sql, spec, chart))(cell.sql, cell.refine ?? null)
+      : undefined,
+  );
+  const chartOf = $derived(cell.kind === 'rows' ? JSON.stringify([cell.sql, cell.refine ?? null, cell.refine ? 0 : cell.id]) : '');
+
+  // the server keeps the rows of a result the page hasn't read yet, past other runs, until the page lets it go
+  function release(of: CellState = cell) {
+    if (of.kind === 'rows' && !of.done && !of.closed && of.id >= 0) closeResult(of.id);
+  }
+  onDestroy(() => release());
 
   // the SQL that made the result on screen, which the plan and the export are of; the editor may have moved on
   const ranSql = $derived(cell.kind === 'rows' ? cell.sql : null);
@@ -586,7 +648,6 @@
     onrunning(true);
     try {
       const outcome = await inTurn(() => explain(sql, analyze));
-      resultClosed();
       plan = outcome.ok
         ? { kind: 'text', text: outcome.plan, analyze, sql }
         : { kind: 'error', message: `${outcome.error.kind} Error: ${outcome.error.message}` };
@@ -608,7 +669,6 @@
       const stem = (notebook ?? 'result').replace(/\.pnb$/, '').split('/').pop() ?? 'result';
       const name = count === null ? stem : `${stem}-${count}`;
       const outcome = await inTurn(() => exportResult(sql, format, name));
-      resultClosed();
       if (!outcome.ok) {
         exportNote = { ok: false, text: `${outcome.error.kind} Error: ${outcome.error.message}` };
         return;
@@ -715,6 +775,54 @@
         aria-label={name ? `Rename ${name}` : 'Name the result'}
         title={name ? `Later cells read this result with FROM ${name} (a temporary view of its last query). Click to rename; empty takes the name away` : 'Name the result, so later cells read it with FROM name'}>{#if name}<span class="as">as</span> {name}{:else}+ name{/if}</button>
     {/if}
+    {#if expecting}
+      <span class="expecting" role="group" aria-label="What the result should be">
+        <select bind:value={expectDraft.of} aria-label="What to check">
+          <option value="rows">rows</option>
+          <option value="value">first value</option>
+        </select>
+        <select bind:value={expectDraft.op} aria-label="How it compares">
+          <option value="=">=</option>
+          <option value="!=">≠</option>
+          <option value="<">&lt;</option>
+          <option value="<=">≤</option>
+          <option value=">">&gt;</option>
+          <option value=">=">≥</option>
+        </select>
+        <input
+          id="expect-value-{uid}"
+          bind:value={expectDraft.value}
+          class:bad={!!expectProblem}
+          aria-label="Expected"
+          aria-invalid={!!expectProblem}
+          placeholder={expectDraft.of === 'rows' ? '0' : '1000'}
+          spellcheck="false"
+          autocomplete="off"
+          oninput={() => (expectProblem = null)}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitExpect(expectDraft);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              expecting = false;
+            }
+          }} />
+        <button type="button" class="name set" onclick={() => commitExpect(expectDraft)}>Set</button>
+        {#if expect}<button type="button" class="name" onclick={() => commitExpect(undefined)}>Remove</button>{/if}
+        <button type="button" class="name" onclick={() => (expecting = false)}>Cancel</button>
+        {#if expectProblem}<span class="problem" role="alert">{expectProblem}</span>{/if}
+      </span>
+    {:else}
+      <button
+        type="button"
+        class="name expect"
+        class:set={!!expect}
+        onclick={editExpect}
+        aria-label={expect ? `Expect ${describeExpect(expect)}; change` : 'Expect something of the result'}
+        title={expect ? 'The cell fails when its result doesn\'t hold to this: Run all and a run from the command line stop here. Click to change or remove' : 'Expect something of the result (no rows, at least so many, a value): the cell fails when it doesn\'t hold'}>{#if expect}<span class="as">expect</span> {shortExpect(expect)}{:else}+ expect{/if}</button>
+    {/if}
     {#if name && readers > 0 && cell.kind === 'rows' && cell.query}
       <button type="button" class="readers" onclick={() => onrunreaders?.()} title="Run the cells that read {name}, and those that read them, each after the cells it reads">{readers === 1 ? 'Run the cell that reads it' : `Run the ${readers} cells that read it`}</button>
     {/if}
@@ -733,6 +841,9 @@
     <Editor bind:this={editor} value={source} onchange={(v) => ((text = v), onchange(v))} onrun={runFromKeys} {onfocus} {mark} {autofocus} {onleave} />
   </div>
 
+  {#if checked && cell.kind === 'rows'}
+    <p class="checked" class:fail={!checked.pass} role={checked.pass ? 'status' : 'alert'}>{checked.pass ? '✓' : '✗'} {checked.text}</p>
+  {/if}
   {#if cell.kind !== 'idle'}
     <!-- edited here, at once; else what the notebook says (something the cell reads changed since) -->
     {@const outdated = cell.kind === 'rows' || cell.kind === 'error' ? (edited ? 'edited since it ran' : stale) : null}
@@ -755,7 +866,7 @@
             · {cell.table.numCols} {cell.table.numCols === 1 ? 'column' : 'columns'}{#if tab === 'table' && hiddenRight > 0}&nbsp;<span class="scroll" title="{hiddenRight} {hiddenRight === 1 ? 'column is' : 'columns are'} to the right">(scroll →)</span>{/if} · {ms(cell.elapsedMs)}
             {#if loadingMore}<span>· loading more…</span>{/if}
             {#if cell.saved}<span class="kept" title="Kept in the notebook file from the run then; run the cell for the rows now">· saved {savedTime(cell.saved.ran)}{cell.table.numRows < cell.saved.rows ? `: the first ${fmt.format(cell.table.numRows)} of ${cell.saved.done ? '' : 'the '}${fmt.format(cell.saved.rows)} rows${cell.saved.done ? '' : ' loaded then'}` : cell.saved.done ? '' : ': the rows loaded then'}</span>
-            {:else if cell.closed}<span>· closed when another cell ran; run again for the rest</span>{/if}
+            {:else if cell.closed}<span>· {cell.closedWhy ?? 'closed; run the cell again for the rest'}</span>{/if}
           {/if}
         {:else if cell.kind === 'error'}
           {#if cell.error.line}Error at line {cell.error.line}, column {cell.error.column}{:else}Error{/if}
@@ -823,7 +934,7 @@
           {#await chartView()}
             <p class="hint">Loading the chart…</p>
           {:then { default: ChartView }}
-            <ChartView table={cell.table} done={cell.done || cell.closed} loading={loadingMore} spec={chartSpec} onspec={(s) => ((chartSpec = s), keepView())} onloadall={loadAll} />
+            <ChartView table={cell.table} done={cell.done || cell.closed} loading={loadingMore} spec={chartSpec} onspec={(s) => ((chartSpec = s), keepView())} onloadall={loadAll} server={chartServer} serverOf={chartOf} />
           {:catch e}
             <pre class="err">Can't load the chart: {(e as Error).message}</pre>
           {/await}
@@ -890,6 +1001,13 @@
   .name:hover { color: var(--ink); border-color: var(--mute); }
   .name.set { border-style: solid; color: var(--ink); background: var(--panel); }
   .name .as { color: var(--mute); font-family: Inter, system-ui, sans-serif; }
+  .expecting { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .expecting select, .expecting input { font: 12px var(--mono); padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+  .expecting input { width: 12ch; }
+  .expecting input.bad { border-color: var(--err); }
+  .expecting .problem { color: var(--err); font-size: 12px; }
+  .checked { margin: 6px 12px 0; font-size: 13px; font-weight: 600; color: var(--ok, #1f7a4d); }
+  .checked.fail { color: var(--err); }
   .name:focus-visible, .naming input:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .naming { display: inline-flex; align-items: center; gap: 6px; }
   .naming input { font: 12px var(--mono); width: 14ch; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); }

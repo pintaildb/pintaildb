@@ -262,6 +262,39 @@ compression = "none"            # result buffers: "none", "lz4" or "zstd"
 
 Without the section, the server serves no Flight SQL. Flight SQL uses the certificate of `[tls]`.
 
+### The notebook
+
+```toml
+[notebook]
+listen = "0.0.0.0:8766"          # where browsers connect
+dir = "/srv/notebooks"           # the notebooks, one folder every user shares
+state_dir = "/srv/notebook-state"  # each user's own files; <data_dir>/notebook when left out
+idle_minutes = 30                # a user's kernel unused this long is closed
+session_hours = 12               # how long a login lasts
+# single sign-on through a proxy that logs users in (oauth2-proxy, a load balancer):
+# trusted_header = "X-Forwarded-User"
+# trusted_proxies = ["10.0.0.5"]
+```
+
+With the section, the server also serves the [notebook](notebook.md) to its users in the browser, over the certificate
+of `[tls]` (without one, passwords cross the network as typed: the server warns). A user logs in with the name and
+password of their `[[users]]` entry, the same as `psql` takes; failed logins count towards `max_failed_logins` of their
+address and go to the audit log as protocol `notebook`. A user who may open more than one database picks one, and can
+change it from the notebook's status bar.
+
+Each user gets a kernel of their own: one connection on the database the server shares with its Postgres and Flight
+SQL sessions, so tables are shared and temporary tables, settings and running queries are the user's. The database's
+limits (`memory_limit`, `threads`, `statement_timeout_ms`) and its file sandbox apply to it: unless
+`external_access = true`, a notebook can't read local files, export results to them, or take dropped data files.
+Notebook queries don't take the permits of `max_running_queries`. The notebooks are one folder all users read and
+save; a save over a newer version is refused, as in the single-user notebook. Each user has an Untitled notebook of
+their own. The Connections section is not offered: the server's credentials for remote data are its operator's
+(`[s3]` and the database entries).
+
+With `trusted_header`, a request from one of `trusted_proxies` that carries the header is logged in as the user it
+names, with no password, if that name is one of `[[users]]` (a user without a password, for token logins, is fine).
+From any other address the header is ignored, so a client can't name itself.
+
 ### Logs, audit log and backups
 
 ```toml

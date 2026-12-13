@@ -26,17 +26,25 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 mod chain;
+pub mod chart;
+pub mod connections;
+pub mod diff;
+pub mod expect;
 pub mod explore;
 mod format;
 pub mod headless;
+pub mod history;
 pub mod kernel;
 mod location;
 mod named;
 pub mod notebooks;
 mod params;
+pub mod schedule;
 pub mod server;
+pub mod shared;
 pub mod state;
 mod upload;
+pub mod webhook;
 
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
@@ -80,13 +88,41 @@ pub struct Options {
     /// With --run: write what the cells show to FILE, a report as Export makes: HTML (.html) or Markdown (.md).
     #[arg(long, value_name = "FILE", requires = "run")]
     pub report: Option<PathBuf>,
-    /// With --report: the most rows of each result in it, 1 to 1000.
-    #[arg(long, value_name = "N", default_value_t = 50, requires = "report",
+    /// With --report or --history: the most rows of each result in the report and the snapshot, 1 to 1000.
+    #[arg(long, value_name = "N", default_value_t = 50, requires = "run",
           value_parser = clap::value_parser!(u16).range(1..=headless::MAX_REPORT_ROWS as i64))]
     pub rows: u16,
-    /// With --report: leave each cell's SQL out of it.
-    #[arg(long, requires = "report")]
+    /// With --report or --history: leave each cell's SQL out of the report.
+    #[arg(long, requires = "run")]
     pub no_sql: bool,
+    /// With --run: record the run under DIR (its outcome, an HTML report, a snapshot of each result) and say which
+    /// results changed since the run before.
+    #[arg(long, value_name = "DIR", requires = "run")]
+    pub history: Option<PathBuf>,
+    /// With --history: the most runs of the notebook to keep.
+    #[arg(long, value_name = "N", default_value_t = history::DEFAULT_KEEP, requires = "history",
+          value_parser = clap::value_parser!(usize))]
+    pub keep: usize,
+    /// With --run: POST to URL (http:// or https://) when the run fails, and when it runs without errors after a
+    /// run that failed (that needs --history).
+    #[arg(long, value_name = "URL", requires = "run")]
+    pub webhook: Option<String>,
+    /// With --run: the inputs' values from FILE, a JSON object ({"region": "north", "year": 2026}); --set overrides
+    /// it.
+    #[arg(long, value_name = "FILE", requires = "run")]
+    pub set_file: Option<PathBuf>,
+    /// With --run: when every cell runs, write the result of each named cell to DIR as NAME.parquet (or .csv,
+    /// .jsonl with --output-format), all its rows.
+    #[arg(long, value_name = "DIR", requires = "run")]
+    pub output: Option<PathBuf>,
+    /// With --output: the files' format.
+    #[arg(long, value_name = "FORMAT", default_value = "parquet", requires = "output",
+          value_parser = ["parquet", "csv", "json"])]
+    pub output_format: String,
+    /// With --run: print a summary of the run as JSON on stdout (each cell's status, rows and error, the files
+    /// written), and the usual lines on stderr.
+    #[arg(long, requires = "run")]
+    pub json: bool,
 }
 
 /// What the command line asks to open.
@@ -212,6 +248,8 @@ pub struct App {
     exports: explore::Exports,
     /// the Untitled notebook, kept for every notebook this user runs; `None`: the page keeps it
     state: Option<state::Store>,
+    /// whose app it is, when a shared server ([`shared`]) made it for one of its users
+    shared: Option<shared::Owner>,
 }
 
 impl App {
@@ -238,6 +276,7 @@ impl App {
             opened: None,
             exports,
             state: None,
+            shared: None,
         })
     }
 
@@ -260,7 +299,8 @@ impl App {
         // notebook beside its data works wherever the server was started
         let root = self.folder.root().display().to_string().replace('\'', "''");
         let set = format!("SET file_search_path = '{root}'");
-        if explore::run_to_end(&self.kernel, &set).is_err() {
+        // a shared server's databases may keep their configuration locked: nothing to tell its log then
+        if explore::run_to_end(&self.kernel, &set).is_err() && self.shared.is_none() {
             eprintln!("Relative file names will be looked for in the current folder only.");
         }
         Ok(self)
@@ -297,6 +337,17 @@ async fn listen(port: u16) -> std::io::Result<TcpListener> {
 
 /// Runs `pintaildb notebook` with `args` (the program name first); returns the exit code.
 pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
+    let args: Vec<String> = args.into_iter().collect();
+    // `pintaildb notebook diff OLD NEW`
+    if args.get(1).map(String::as_str) == Some("diff") {
+        let program = format!("{} diff", args.first().map_or("pintaildb notebook", String::as_str));
+        return diff::main(std::iter::once(program).chain(args.into_iter().skip(2)));
+    }
+    // `pintaildb notebook schedule [DIR]`
+    if args.get(1).map(String::as_str) == Some("schedule") {
+        let program = format!("{} schedule", args.first().map_or("pintaildb notebook", String::as_str));
+        return schedule::main(std::iter::once(program).chain(args.into_iter().skip(2)));
+    }
     let options = match Options::try_parse_from(args) {
         Ok(options) => options,
         Err(error) => {
@@ -346,6 +397,10 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
                 .map_err(|e| e.to_string())
         });
     if options.run {
+        if let Some(Err(why)) = options.webhook.as_deref().map(webhook::check) {
+            eprintln!("pintaildb notebook: {why}");
+            return 1;
+        }
         return match (app, &startup.notebook) {
             (Ok(app), Some(path)) => headless::main(
                 &app,
@@ -355,6 +410,17 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
                     report: options.report.as_deref(),
                     rows: usize::from(options.rows),
                     code: !options.no_sql,
+                    history: options.history.as_deref(),
+                    keep: options.keep,
+                    webhook: options.webhook.as_deref(),
+                    set_file: options.set_file.as_deref(),
+                    output: options.output.as_deref(),
+                    output_format: match options.output_format.as_str() {
+                        "csv" => explore::Format::Csv,
+                        "json" => explore::Format::Json,
+                        _ => explore::Format::Parquet,
+                    },
+                    json: options.json,
                 },
             ),
             (Err(error), _) => {
@@ -451,7 +517,37 @@ pub async fn serve(
 
 /// The routes: `/api/*` behind the token, everything else the web app's files.
 pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
-    let api = Router::new()
+    Router::new()
+        .nest(
+            "/api",
+            api_routes().route_layer(middleware::from_fn_with_state(app.clone(), require_token)),
+        )
+        // a link the browser follows to save a file can't send the token: the ticket, made for one export and good
+        // once, is the secret instead
+        .route("/download/{ticket}", get(download))
+        .fallback(asset)
+        .layer(middleware::from_fn_with_state(
+            Arc::new(allowed_hosts(address)),
+            check_host,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
+        .with_state(app)
+}
+
+/// The routes of an app a shared server ([`shared`]) has made for one user: as [`router`]'s, with the user found
+/// by the server in place of the token and the host check.
+pub(crate) fn user_routes(app: Arc<App>) -> Router {
+    Router::new()
+        .nest("/api", api_routes())
+        .route("/download/{ticket}", get(download))
+        .fallback(asset)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
+        .with_state(app)
+}
+
+/// The `/api` routes, of either.
+fn api_routes() -> Router<Arc<App>> {
+    Router::new()
         .route("/info", get(info))
         .route("/run", post(run_sql))
         .route("/run-notebook", post(run_notebook))
@@ -470,8 +566,12 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/profile", get(column_profile))
         .route("/explain", post(explain))
         .route("/refine", post(refine))
+        .route("/chart", post(chart))
         .route("/format", post(format_sql))
         .route("/export", post(export))
+        .route("/connections", get(list_connections).post(create_connection))
+        .route("/connections/check", post(check_connection))
+        .route("/connections/{name}", delete(remove_connection))
         .route("/untitled", get(read_untitled).put(keep_untitled))
         // a data file is far larger than a notebook: its own limit, checked as it is written
         .route(
@@ -479,19 +579,6 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
             put(add_file).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such API route") })
-        .route_layer(middleware::from_fn_with_state(app.clone(), require_token));
-    Router::new()
-        .nest("/api", api)
-        // a link the browser follows to save a file can't send the token: the ticket, made for one export and good
-        // once, is the secret instead
-        .route("/download/{ticket}", get(download))
-        .fallback(asset)
-        .layer(middleware::from_fn_with_state(
-            Arc::new(allowed_hosts(address)),
-            check_host,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
-        .with_state(app)
 }
 
 /// The largest notebook a save may send.
@@ -609,7 +696,8 @@ async fn write_notebook(
     Json(request): Json<SaveRequest>,
 ) -> Response {
     let mut notebook = request.notebook;
-    if notebook.format != notebooks::FORMAT {
+    // a page of the version before still sends its format; the file is written in this one
+    if !notebooks::readable(&notebook.format) {
         return error(
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!("this version writes {}", notebooks::FORMAT),
@@ -747,16 +835,23 @@ async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, n
         );
     }
     let mut response = next.run(request).await;
+    secure(&mut response);
+    response
+}
+
+/// The headers every answer carries: nothing sniffed, framed or referred, and the page's content security policy.
+pub(crate) fn secure(response: &mut Response) {
+    secure_with(response, CONTENT_SECURITY_POLICY);
+}
+
+/// As [`secure`], with policy `policy`.
+pub(crate) fn secure_with(response: &mut Response, policy: &'static str) {
     let headers = response.headers_mut();
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     // the page loads nothing from elsewhere: an image in a notebook someone sent can't call out
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
-    );
-    response
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
 }
 
 /// What the page may load: its own files, and images and fonts that are data in the page; styles inline too
@@ -764,6 +859,9 @@ async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, n
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
      img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; \
      object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// A shared server's ([`shared`]): as [`CONTENT_SECURITY_POLICY`], but its login and log-out forms post to it.
+pub(crate) const SHARED_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'      'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:;      object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 async fn require_token(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     if !has_token(request.headers(), &app.token) {
@@ -803,6 +901,11 @@ async fn info(State(app): State<Arc<App>>) -> Response {
             "notebook": app.opened,
             // the Untitled notebook is kept by the server (`/api/untitled`)
             "keeps_state": app.state.is_some(),
+            // a shared server's user, the databases they may open, and where they log out and pick another
+            "shared": app.shared.as_ref().map(|owner| serde_json::json!({
+                "user": owner.user,
+                "databases": owner.databases,
+            })),
         }))
         .into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -947,7 +1050,7 @@ async fn values(State(app): State<Arc<App>>, Json(request): Json<ValuesRequest>)
 }
 
 /// `sql` reading the inputs `params` ([`params`]), which are set on the notebook's connection first.
-fn with_inputs(kernel: &Kernel, sql: &str, params: &[params::Param]) -> Result<String, Failure> {
+pub(crate) fn with_inputs(kernel: &Kernel, sql: &str, params: &[params::Param]) -> Result<String, Failure> {
     if params.is_empty() {
         return Ok(sql.to_string());
     }
@@ -1062,6 +1165,78 @@ async fn export(State(app): State<Arc<App>>, Json(request): Json<ExportRequest>)
     }
 }
 
+/// `GET /api/connections`: the connections the database has (their secrets redacted), where persistent ones are
+/// kept, and the kinds of connection the page can make, with their options.
+async fn list_connections(State(app): State<Arc<App>>) -> Response {
+    if app.shared.is_some() {
+        return not_shared();
+    }
+    let worker = app.clone();
+    let listed = tokio::task::spawn_blocking(move || -> Result<_, Failure> {
+        let list = connections::list(&worker.kernel)?;
+        Ok((list, connections::directory(&worker.kernel)))
+    })
+    .await;
+    match listed {
+        Ok(Ok((list, directory))) => Json(serde_json::json!({
+            "connections": list,
+            "directory": directory,
+            "kinds": connections::KINDS,
+        }))
+        .into_response(),
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
+    }
+}
+
+/// `POST /api/connections`: makes a connection, a persistent secret, or replaces the one of its name.
+async fn create_connection(State(app): State<Arc<App>>, Json(new): Json<connections::New>) -> Response {
+    if app.shared.is_some() {
+        return not_shared();
+    }
+    let worker = app.clone();
+    let made = tokio::task::spawn_blocking(move || connections::create(&worker.kernel, &new)).await;
+    match made {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        other => failure_response(other, None),
+    }
+}
+
+/// `DELETE /api/connections/{name}`: removes a connection.
+async fn remove_connection(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if app.shared.is_some() {
+        return not_shared();
+    }
+    let worker = app.clone();
+    let removed = tokio::task::spawn_blocking(move || connections::remove(&worker.kernel, &name)).await;
+    match removed {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => error(StatusCode::NOT_FOUND, "no such connection"),
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
+    }
+}
+
+/// A shared server's connections are its operator's: a persistent secret one user made would be every user's.
+fn not_shared() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "on a shared notebook server the connections are the server's, set up by its operator",
+    )
+}
+
+#[derive(Deserialize)]
+struct CheckRequest {
+    path: String,
+}
+
+/// `POST /api/connections/check`: which connection a URL would use, and the first files there.
+async fn check_connection(State(app): State<Arc<App>>, Json(request): Json<CheckRequest>) -> Response {
+    let worker = app.clone();
+    match tokio::task::spawn_blocking(move || connections::check(&worker.kernel, &request.path)).await {
+        Ok(found) => Json(found).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the check stopped"),
+    }
+}
+
 /// `GET /download/{ticket}`: an export's file, as an attachment; the ticket is good once.
 async fn download(State(app): State<Arc<App>>, Path(ticket): Path<String>) -> Response {
     let Some(found) = app.exports.take(&ticket) else {
@@ -1112,6 +1287,34 @@ struct RunRequest {
     /// the notebook's inputs, set before the cell runs; its `$name`s read them ([`params`])
     #[serde(default)]
     params: Vec<params::Param>,
+    /// what the cell expects of its result ([`expect`]): checked here, the outcome in `x-expect` and `x-expect-text`
+    expect: Option<expect::Expect>,
+}
+
+/// Whether the result a run gave holds to `expect`. A result not read to its end is read on into a kept result
+/// ([`Kernel::keep_rest`]), to count its rows.
+pub(crate) fn expectation(app: &App, page: &Page, expect: &expect::Expect) -> expect::Outcome {
+    let given: u64 = page.batches.iter().map(|b| b.num_rows() as u64).sum();
+    let (rows, exact) = if page.done || expect.of != "rows" {
+        (given, page.done)
+    } else {
+        app.kernel.keep_rest(page.id).unwrap_or((given, false))
+    };
+    let first = expect::first_value(&page.batches);
+    expect.outcome(rows, exact, first.as_ref().map(|v| v.as_deref()))
+}
+
+/// `text` for a header: bytes other than printable ASCII, and `%`, as `%XX`, which the page decodes.
+fn header_text(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if (0x20..0x7f).contains(&byte) && byte != b'%' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// `POST /api/run` with `{"sql": ..., "rows": n}`: runs the SQL and answers with the first rows of the last
@@ -1123,6 +1326,9 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
     if let Some(name) = &request.view
         && let Err(message) = named::check_name(name)
     {
+        return error(StatusCode::BAD_REQUEST, &message);
+    }
+    if let Some(Err(message)) = request.expect.as_ref().map(expect::Expect::check) {
         return error(StatusCode::BAD_REQUEST, &message);
     }
     let setup = match params::setup(&request.params) {
@@ -1145,14 +1351,26 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
                 rows,
                 run: request.run.as_deref(),
             };
-            run_cell(&worker, &cell)
+            run_cell(&worker, &cell).map(|ran| {
+                let outcome = request.expect.as_ref().map(|e| expectation(&worker, &ran.page, e));
+                (ran, outcome)
+            })
         })
         .await
     };
     match ran {
-        Ok(Ok(ran)) => {
+        Ok(Ok((ran, outcome))) => {
             let mut response = arrow_response(&ran.page);
             let headers = response.headers_mut();
+            if let Some(outcome) = outcome {
+                headers.insert(
+                    "x-expect",
+                    HeaderValue::from_static(if outcome.passed() { "pass" } else { "fail" }),
+                );
+                if let Ok(text) = HeaderValue::from_str(&header_text(outcome.text())) {
+                    headers.insert("x-expect-text", text);
+                }
+            }
             headers.insert(
                 "x-query",
                 HeaderValue::from_static(if ran.query { "true" } else { "false" }),
@@ -1310,6 +1528,53 @@ async fn run_notebook(State(app): State<Arc<App>>, Json(request): Json<RunNotebo
 }
 
 #[derive(Deserialize)]
+struct ChartRequest {
+    /// the SQL that made the result
+    sql: String,
+    #[serde(default)]
+    params: Vec<params::Param>,
+    /// the grid's filter and sort, which the chart is of
+    #[serde(flatten)]
+    refine: explore::Refine,
+    chart: explore::ChartBy,
+    /// the page's name for this run, to stop it by (`/api/cancel`)
+    run: Option<String>,
+}
+
+/// `POST /api/chart` with `{"sql", "params", "filter", "sort", "chart": {"x", "y", "by", "aggregate"}, "run"}`: a
+/// chart of every row of the cell's last statement, a query, worked out by the engine ([`explore::chart_sql`]), for a
+/// result with more rows than the page has read. Answers with all its rows as one Arrow stream; the result the page
+/// reads stays open.
+async fn chart(State(app): State<Arc<App>>, Json(request): Json<ChartRequest>) -> Response {
+    let worker = app.clone();
+    let ran = tokio::task::spawn_blocking(move || -> Result<Page, Failure> {
+        let sql = with_inputs(&worker.kernel, &request.sql, &request.params)?;
+        let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
+        if let Some(refused) = explore::refuse_chart(&statement) {
+            return Err(refused);
+        }
+        let source = explore::refined(&statement, &request.refine);
+        let charted = explore::chart_sql(&source, &request.chart)
+            .map_err(|message| Failure::Sql(pintaildb::Error::new(pintaildb::ErrorKind::InvalidInput, message)))?;
+        let mut page = worker
+            .kernel
+            .run_as(&charted, kernel::MAX_PAGE_ROWS, request.run.as_deref())?;
+        let id = page.id;
+        while !page.done {
+            let mut more = worker.kernel.page(id, kernel::MAX_PAGE_ROWS)?;
+            more.batches.splice(0..0, std::mem::take(&mut page.batches));
+            page = more;
+        }
+        Ok(page)
+    })
+    .await;
+    match ran {
+        Ok(Ok(page)) => arrow_response(&page),
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
+    }
+}
+
+#[derive(Deserialize)]
 struct PageRequest {
     rows: Option<usize>,
 }
@@ -1352,12 +1617,16 @@ fn failure_response(done: Result<Result<(), Failure>, tokio::task::JoinError>, s
     match done {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(Failure::Sql(e))) => sql_error(&e, sql),
-        Ok(Err(Failure::Gone)) => error(
-            StatusCode::GONE,
-            "this result was closed when another cell ran; run it again",
-        ),
+        Ok(Err(Failure::Gone)) => error(StatusCode::GONE, "this result was closed; run the cell again"),
+        Ok(Err(Failure::Cut(rows))) => error(StatusCode::GONE, &cut_message(rows)),
         Ok(Err(Failure::Stopped)) | Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the kernel thread stopped"),
     }
+}
+
+/// What the page says of a result cut when another run took the connection.
+pub(crate) fn cut_message(rows: u64) -> String {
+    let plural = if rows == 1 { "row" } else { "rows" };
+    format!("kept the first {rows} {plural} when another cell ran; run the cell again for the rest")
 }
 
 /// A page as an Arrow IPC stream, with its id, whether it is the last, its row count and the time taken in headers.

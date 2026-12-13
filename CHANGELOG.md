@@ -4,6 +4,8 @@
 
 ### Changes that may need attention
 
+- Notebook files are saved in format `pintaildb-notebook/2` (each cell's source as a list of its lines), which
+  PintailDB 0.1.2 and before can't open. Notebooks of format `/1` are still read.
 - Python: `df()` and `fetchdf()` give DECIMAL columns as `float64` and DATE columns as `datetime64[us]`, where they
   gave a `decimal.Decimal` or `datetime.date` object for each value. A `float64` does not hold every decimal exactly:
   `arrow()` and `pl()` keep the exact decimals, and the dates.
@@ -118,6 +120,40 @@ on it, Frames.
   the notebook's order, so a cell that joins two named results runs after both, even when it is above them. **Run
   the N cells that read it**, a changed input and **Run the cells that are out of date** use the same order; before,
   a reader placed above what it reads ran first and failed.
+- Every cell's result can be scrolled to its end after other cells ran: running a cell, a plan or an export reads the
+  rest of the open result first and keeps it, in memory up to 256 MB for all results, then in a file of its own.
+  Before, it was closed, and scrolling past its loaded rows asked to run it again. A result whose rest takes over 5
+  seconds or 1 GB to read keeps the rows it has, and says how many.
+- The chart of a result larger than the rows the page has loaded is worked out by the database, of every row: the
+  cell's last statement runs again grouped by the chart's x and split column, with the cell's inputs and the table's
+  filter. Before, sums and counts were of the rows loaded, and **Load all rows** went to 1,000,000 rows at most. A
+  chart of every row as a point is an even sample of 50,000 rows.
+- An HTML report made with `pintaildb notebook FILE --run --report` has the charts of the cells that show their Chart
+  tab, of every row of the result, drawn by the notebook itself without a browser. Before, such a report had no
+  charts.
+- Notebook files diff well under version control: each cell's source is saved as a list of its lines, in a file of
+  format `pintaildb-notebook/2` with its keys in one order. Notebooks of format `/1` are still read, and saved as
+  `/2`; PintailDB 0.1.2 and before can't open a `/2` notebook.
+- `pintaildb notebook diff OLD NEW` shows what changed between two notebooks cell by cell (cells added, removed or
+  moved, a source as a line diff), and can be git's diff driver for `.pnb` files.
+- Scheduled runs: a notebook keeps a cron line (`"schedule"`, set from the notebook menu's **Schedule…**), and
+  `pintaildb notebook schedule DIR` runs the folder's notebooks when theirs say. Each run is recorded with
+  `run.json`, an HTML report and a CSV snapshot of each result, compared with the run before (`--history`, also for
+  `--run`), and `--webhook URL` is called when a run fails and when the next one succeeds.
+- Expectations: a SQL cell can expect something of its result (**+ expect**: rows `= 0`, `≥ 1`, or its first value
+  compared with a number or text). The server checks it on every run; a result that doesn't hold fails the cell, so
+  Run all, `--run` (exit code 1) and scheduled runs stop there. Notebooks become data tests for CI.
+- A notebook as a pipeline step: `--run --set-file inputs.json` takes the inputs from a JSON object, `--output DIR`
+  writes each named cell's result as Parquet (or `--output-format csv|json`), and `--json` prints a summary of the
+  run (each cell's status, rows and error, the files written) on stdout.
+- Connections: the sidebar's Connections section sets up S3 (and S3-compatible), R2, Google Cloud Storage, Azure and
+  HTTP credentials as the database's persistent secrets, readable by you alone, checks which one a URL uses, and
+  marks the ones the open notebook uses. The notebook file keeps only their names; `--run` stops early, naming any
+  the machine lacks.
+- A notebook for a team: `pintaildb-server` serves the notebook when its configuration has a `[notebook]` section.
+  Users log in with their server password (or through a single sign-on proxy's `trusted_header`), each gets a kernel
+  of their own on a database they may open, under its limits and sandbox, and the notebooks are one shared folder.
+  Logins count towards the lockout and go to the audit log.
 
 ### Extensions
 
