@@ -67,6 +67,8 @@
   let recordedDb: string | null = null;
   // when `pintaildb notebook schedule` runs the notebook: a cron line in UTC, kept in its file
   let schedule = $state<string | null>(null);
+  // the connections the notebook reads with, by name, kept in its file (their credentials are the engine's)
+  let usedConnections = $state<string[]>([]);
   // set when that isn't the database open now: a banner says so
   let otherDb = $state<string | null>(null);
   let saveState = $state<'saved' | 'unsaved' | 'saving' | 'error' | 'conflict'>('saved');
@@ -400,6 +402,7 @@
     version = null;
     recordedDb = null;
     schedule = null;
+    usedConnections = [];
     otherDb = null;
     restorable = null;
     saveState = 'saved';
@@ -456,6 +459,7 @@
       cells = read?.notebook.cells.length ? read.notebook.cells : [newCell()];
       keepResults = !!read?.notebook.results;
       schedule = read?.notebook.schedule ?? null;
+      usedConnections = read?.notebook.connections ?? [];
       version = read?.version ?? null;
       recordedDb = read?.notebook.database ?? null;
       otherDb = read?.other_database ?? null;
@@ -537,7 +541,7 @@
     const target = path;
     saveState = 'saving';
     try {
-      const saved = await saveNotebook(target, toFile(cells, recordedDb, keepResults ? outputs() : null, schedule), base);
+      const saved = await saveNotebook(target, toFile(cells, recordedDb, keepResults ? outputs() : null, schedule, usedConnections), base);
       if (path !== target) return;
       version = saved;
       retryMs = 2000;
@@ -695,7 +699,9 @@
       // a copy keeps the results as this notebook does; a new notebook has none. Neither has a schedule: the notebook
       // scheduled stays so, and a copy doesn't run beside it
       const keep = kind !== 'new' && keepResults;
-      const saved = await saveNotebook(target, toFile(content, database, keep ? outputs() : null, null), null);
+      // a copy reads with the same connections
+      const uses = kind === 'new' ? [] : usedConnections;
+      const saved = await saveNotebook(target, toFile(content, database, keep ? outputs() : null, null, uses), null);
       if (kind === 'save-as' && !path) {
         untitledCells = null;
         keepUntitled(null);
@@ -708,6 +714,7 @@
       version = saved;
       recordedDb = database;
       schedule = null;
+      usedConnections = uses;
       if (kind === 'new') otherDb = null;
       restorable = null;
       saveState = 'saved';
@@ -1473,6 +1480,12 @@
       {outline}
       {inView}
       onjump={jumpTo}
+      connections={usedConnections}
+      canUse={path !== null}
+      onconnections={(names) => {
+        usedConnections = names;
+        changed();
+      }}
     />
   {/if}
 

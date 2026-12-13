@@ -27,6 +27,7 @@ use tokio::net::TcpListener;
 
 mod chain;
 pub mod chart;
+pub mod connections;
 pub mod diff;
 pub mod expect;
 pub mod explore;
@@ -533,6 +534,9 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/chart", post(chart))
         .route("/format", post(format_sql))
         .route("/export", post(export))
+        .route("/connections", get(list_connections).post(create_connection))
+        .route("/connections/check", post(check_connection))
+        .route("/connections/{name}", delete(remove_connection))
         .route("/untitled", get(read_untitled).put(keep_untitled))
         // a data file is far larger than a notebook: its own limit, checked as it is written
         .route(
@@ -1121,6 +1125,61 @@ async fn export(State(app): State<Arc<App>>, Json(request): Json<ExportRequest>)
             Json(serde_json::json!({ "url": format!("/download/{ticket}"), "bytes": bytes })).into_response()
         }
         other => failure_response(other.map(|r| r.map(|_| ())), None),
+    }
+}
+
+/// `GET /api/connections`: the connections the database has (their secrets redacted), where persistent ones are
+/// kept, and the kinds of connection the page can make, with their options.
+async fn list_connections(State(app): State<Arc<App>>) -> Response {
+    let worker = app.clone();
+    let listed = tokio::task::spawn_blocking(move || -> Result<_, Failure> {
+        let list = connections::list(&worker.kernel)?;
+        Ok((list, connections::directory(&worker.kernel)))
+    })
+    .await;
+    match listed {
+        Ok(Ok((list, directory))) => Json(serde_json::json!({
+            "connections": list,
+            "directory": directory,
+            "kinds": connections::KINDS,
+        }))
+        .into_response(),
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
+    }
+}
+
+/// `POST /api/connections`: makes a connection, a persistent secret, or replaces the one of its name.
+async fn create_connection(State(app): State<Arc<App>>, Json(new): Json<connections::New>) -> Response {
+    let worker = app.clone();
+    let made = tokio::task::spawn_blocking(move || connections::create(&worker.kernel, &new)).await;
+    match made {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        other => failure_response(other, None),
+    }
+}
+
+/// `DELETE /api/connections/{name}`: removes a connection.
+async fn remove_connection(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    let worker = app.clone();
+    let removed = tokio::task::spawn_blocking(move || connections::remove(&worker.kernel, &name)).await;
+    match removed {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => error(StatusCode::NOT_FOUND, "no such connection"),
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckRequest {
+    path: String,
+}
+
+/// `POST /api/connections/check`: which connection a URL would use, and the first files there.
+async fn check_connection(State(app): State<Arc<App>>, Json(request): Json<CheckRequest>) -> Response {
+    let worker = app.clone();
+    match tokio::task::spawn_blocking(move || connections::check(&worker.kernel, &request.path)).await {
+        Ok(found) => Json(found).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the check stopped"),
     }
 }
 

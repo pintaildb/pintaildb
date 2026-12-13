@@ -572,12 +572,12 @@ test('a refused link says so, stops retrying, and the new link saves the edits k
   // a link to another port is another page
   const link = page.getByLabel('The link printed in the terminal');
   await link.fill('http://127.0.0.1:1/?token=abcdefabcdefabcdef');
-  await page.getByRole('button', { name: 'Connect' }).click();
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('open it in the browser instead');
   // the server takes the new link: the page goes on, and saves
   await page.unroute('**/api/**');
   await link.fill(process.env.NOTEBOOK_URL!);
-  await page.getByRole('button', { name: 'Connect' }).click();
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await expect(page.locator('.save')).toHaveText('Saved');
   await expect(page.locator('.conn')).not.toHaveText('needs the new link');
   await expect(page.getByRole('alert')).toHaveCount(0);
@@ -1847,4 +1847,51 @@ test('a cell expects something of its result: it fails when that does not hold, 
   await first.getByRole('button', { name: 'Remove', exact: true }).click();
   await expect(first.getByRole('button', { name: 'Expect something of the result' })).toBeVisible();
   await expect.poll(() => readNotebook(`${process.env.NOTEBOOK_DIR}/e2e-expect.pnb`).cells[0].expect).toBeUndefined();
+});
+
+test('a connection is set up from the sidebar, its secret kept out of the notebook file', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-connections');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-connections.pnb');
+
+  await page.getByRole('button', { name: 'Add a connection' }).click();
+  const form = page.getByRole('dialog', { name: 'Add a connection' });
+  await expect(form).toBeVisible();
+  await form.getByLabel('Name').fill('api');
+  await form.getByLabel('Kind').selectOption('http');
+  await form.getByLabel('Bearer token').fill('very-secret-token');
+  await form.getByLabel('For the URLs starting with (optional)').fill('https://api.example.com/');
+  await expect(form.getByLabel('This notebook uses it')).toBeChecked();
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(form).toBeHidden();
+
+  const side = page.locator('#side-connections');
+  await expect(side.getByText('api', { exact: true })).toBeVisible();
+  await expect(side.getByText('HTTP(S)')).toBeVisible();
+  await expect(side.getByLabel('This notebook uses api')).toBeChecked();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  // the file names it, and holds no secret
+  const file = `${process.env.NOTEBOOK_DIR}/e2e-connections.pnb`;
+  await expect.poll(() => readNotebook(file).connections).toEqual(['api']);
+  expect(readFileSync(file, 'utf8')).not.toContain('very-secret-token');
+
+  // the check says which connection a URL uses
+  await page.getByRole('button', { name: 'Add a connection' }).click();
+  await form.getByLabel('Kind').selectOption('http');
+  await form.getByLabel(/^Check a URL/).fill('https://api.example.com/v1/x.csv');
+  await form.getByRole('button', { name: 'Check' }).click();
+  await expect(form.getByRole('status')).toHaveText('Uses api.');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+
+  // not used: out of the file
+  await side.getByLabel('This notebook uses api').uncheck();
+  await expect.poll(() => readNotebook(file).connections).toBeUndefined();
+
+  // removed, after a confirmation
+  await side.getByText('api', { exact: true }).hover();
+  await side.getByRole('button', { name: 'Remove api' }).click();
+  await side.getByRole('group', { name: 'Remove api?' }).getByRole('button', { name: 'Remove' }).click();
+  await expect(side.getByText('api', { exact: true })).toHaveCount(0);
 });

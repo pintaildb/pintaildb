@@ -372,3 +372,100 @@ async fn a_cell_expectation_is_checked_on_the_server() {
     let r = run_with(address, expect("SELECT 1", "rows", "=", "many")).await;
     assert_eq!(r.status, 400);
 }
+
+/// The Connections panel: a connection is a persistent secret, made from the options the server lists, shown with its
+/// secret values redacted, matched to the URLs of its scope, and removed.
+#[tokio::test]
+async fn connections_are_persistent_secrets_listed_redacted() {
+    let address = start().await;
+    let dir = std::env::temp_dir().join(format!("pintail-notebook-secrets-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // before the secret manager starts, so the test keeps its secrets to itself
+    let set = request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": format!("SET secret_directory = '{}'", dir.display()), "rows": 10 })),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", String::from_utf8_lossy(&set.body));
+
+    let listed = request(address, "GET", "/api/connections", None).await.json();
+    assert_eq!(listed["connections"], serde_json::json!([]));
+    assert_eq!(listed["directory"], dir.display().to_string());
+    let kinds: Vec<&str> = listed["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["s3", "r2", "gcs", "azure", "http"]);
+
+    let made = request(
+        address,
+        "POST",
+        "/api/connections",
+        Some(serde_json::json!({
+            "name": "api", "type": "http", "scope": ["https://api.example.com/"],
+            "options": { "bearer_token": "very-secret-token" },
+        })),
+    )
+    .await;
+    assert_eq!(made.status, 204, "{}", String::from_utf8_lossy(&made.body));
+    // refused before any SQL: an option the way has no
+    let refused = request(
+        address,
+        "POST",
+        "/api/connections",
+        Some(serde_json::json!({ "name": "x", "type": "http", "options": { "bearer_token": "t", "secret')--": "y" } })),
+    )
+    .await;
+    assert_eq!(refused.status, 400, "{}", String::from_utf8_lossy(&refused.body));
+    assert!(String::from_utf8_lossy(&refused.body).contains("no option"));
+
+    let listed = request(address, "GET", "/api/connections", None).await.json();
+    let api = &listed["connections"][0];
+    assert_eq!(api["name"], "api");
+    assert_eq!(api["type"], "http");
+    assert_eq!(api["persistent"], true);
+    assert_eq!(api["scope"], serde_json::json!(["https://api.example.com/"]));
+    assert!(!listed.to_string().contains("very-secret-token"), "{listed}");
+    // on disk, for its owner alone
+    let file = dir.join("api.pintaildb_secret");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let checked = request(
+        address,
+        "POST",
+        "/api/connections/check",
+        Some(serde_json::json!({ "path": "https://api.example.com/v1/data.csv" })),
+    )
+    .await
+    .json();
+    assert_eq!(checked["type"], "http");
+    assert_eq!(checked["connection"], "api");
+    let checked = request(
+        address,
+        "POST",
+        "/api/connections/check",
+        Some(serde_json::json!({ "path": "/data/x.parquet" })),
+    )
+    .await
+    .json();
+    assert!(checked["error"].as_str().unwrap().starts_with("Give a URL"));
+
+    assert_eq!(
+        request(address, "DELETE", "/api/connections/api", None).await.status,
+        204
+    );
+    assert_eq!(
+        request(address, "DELETE", "/api/connections/api", None).await.status,
+        404
+    );
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

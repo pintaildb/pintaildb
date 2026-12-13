@@ -358,3 +358,30 @@ fn inputs_from_a_file_results_to_a_folder_and_a_summary_as_json() {
         assert!(stderr.contains(why), "{text}: {stderr}");
     }
 }
+
+#[test]
+fn a_connection_the_notebook_names_but_the_machine_lacks_stops_the_run() {
+    let dir = temp_dir();
+    let path = dir.join("lake.pnb");
+    let notebook = json!({
+        "format": "pintaildb-notebook/2",
+        "database": ":memory:",
+        "connections": ["no_such_connection_here_42"],
+        "cells": [{ "kind": "sql", "source": "CREATE TABLE ran AS SELECT 1" }],
+    });
+    std::fs::write(&path, notebook.to_string()).unwrap();
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_pintaildb-notebook"))
+        .args([path.to_str().unwrap(), "--run"])
+        // the secrets of a home of its own, not the user's
+        .env("HOME", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(ran.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        stderr.contains("reads with connection no_such_connection_here_42, which is not set up here"),
+        "{stderr}"
+    );
+    // no cell ran
+    assert!(!String::from_utf8_lossy(&ran.stdout).contains("cell 1"));
+}

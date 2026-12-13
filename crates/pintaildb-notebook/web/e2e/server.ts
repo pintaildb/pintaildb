@@ -11,9 +11,12 @@ export default async function setup(): Promise<() => Promise<void>> {
   const folder = mkdtempSync(join(tmpdir(), 'pintaildb-notebook-e2e-'));
   // the Untitled notebook: a folder of the tests' own, not the user's data folder
   const data = mkdtempSync(join(tmpdir(), 'pintaildb-notebook-e2e-data-'));
+  // a home of the tests' own: the connections the tests make (persistent secrets, under ~/.pintaildb) stay out of
+  // the user's
+  const home = mkdtempSync(join(tmpdir(), 'pintaildb-notebook-e2e-home-'));
   const server = spawn(binary, ['--no-browser', '--port', '0', '--dir', folder], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, PINTAILDB_NOTEBOOK_DATA: data },
+    env: { ...process.env, PINTAILDB_NOTEBOOK_DATA: data, HOME: home },
   });
   let printed = '';
   const url = await new Promise<string>((ok, fail) => {
@@ -38,5 +41,6 @@ export default async function setup(): Promise<() => Promise<void>> {
     server.kill();
     rmSync(folder, { recursive: true, force: true });
     rmSync(data, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   };
 }

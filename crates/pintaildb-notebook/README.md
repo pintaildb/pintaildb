@@ -118,6 +118,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/lib.rs` | The server: `main` parses the options (`Options`, `Startup`), `App` holds the database, kernel, notebook folder and token, `serve` and `router` answer the `/api` routes (`/run`, `/results/{id}`, `/notebooks`, `/schema`, `/explain`, `/format`, `/export`, ...) and check the bearer token and `Host`; `run_cell` runs one cell. |
 | `src/main.rs` | The `pintaildb-notebook` binary: calls `pintaildb_notebook::main`, the same as `pintaildb notebook`. |
 | `src/kernel.rs` | `Kernel`: one connection on a thread of its own that runs every cell, streams result rows in `Page`s (`run`, `page`), keeps the rest of a result when the next run needs the connection (`Kept`, in memory then in a file, within `Limits`), and closes or cancels results (`close`, `cancel`). |
+| `src/connections.rs` | The Connections panel's server side (`/api/connections`): the kinds of connection and their options (`KINDS`), a connection made as a persistent secret from them alone (`create_sql`), listed redacted, removed, a URL checked (`which_secret`, `glob`), and the ones a notebook names but the machine lacks (`missing`, which `--run` checks). |
 | `src/diff.rs` | `pintaildb notebook diff`: two notebooks compared cell by cell (matched by id; added, removed, moved, a source as a line diff), also as git's diff driver. |
 | `src/expect.rs` | What a SQL cell expects of its result (`Expect`: its rows or its first value, compared), checked by `/api/run` (`x-expect`, `x-expect-text`; a result longer than its page is counted with `Kernel::keep_rest`) and by `--run`. |
 | `src/explore.rs` | What the page needs around a result: the catalog for the schema tree and completion (`schema`), a table's first rows (`peek`), a column's profile (`column_profile`), a cell's plan, its result written to a file to download, and the query that works a chart out of every row of a result (`chart_sql`). |
@@ -170,7 +171,8 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/TableColumnProfile.svelte` | The profile of a table's column in the tables panel, read by the server. |
 | `web/src/TablePeek.svelte` | The first rows of a table or view, shown beside the tables panel. |
 | `web/src/SchemaTree.svelte` | The tables panel: tables and views with their columns, a filter, and "Query" to add a cell. |
-| `web/src/Sidebar.svelte` | The notebooks of the folder and the outline of the open one. |
+| `web/src/Sidebar.svelte` | The notebooks of the folder, the outline of the open one, and its connections. |
+| `web/src/Connections.svelte` | The Connections section: the database's connections (redacted), which the open notebook uses, the form that adds one, and the URL check. |
 | `web/src/CommandPalette.svelte` | The command palette: finds an action by its words and runs it. |
 | `web/src/FindBar.svelte` | Find and replace in the text of every cell. |
 | `web/src/api.svelte.ts` | The client of the server's API: keeps the token, sends it on each request, and wraps the routes (`info`, runs, pages, notebooks, ...). |

@@ -40,6 +40,10 @@ pub struct Notebook {
     /// it has none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
+    /// the connections the notebook reads with, by name ([`crate::connections`]): their credentials stay out of the
+    /// file; left out when it names none
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<String>,
     pub cells: Vec<Cell>,
 }
 
@@ -411,6 +415,8 @@ pub fn to_file(notebook: &Notebook) -> Result<String, String> {
         results: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         schedule: &'a Option<String>,
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        connections: &'a [String],
         cells: Vec<FileCell<'a>>,
     }
     let file = File {
@@ -418,6 +424,7 @@ pub fn to_file(notebook: &Notebook) -> Result<String, String> {
         database: &notebook.database,
         results: notebook.results,
         schedule: &notebook.schedule,
+        connections: &notebook.connections,
         cells: notebook
             .cells
             .iter()
@@ -551,6 +558,7 @@ mod tests {
             database: None,
             results: false,
             schedule: None,
+            connections: Vec::new(),
             cells: vec![Cell {
                 id: "a".into(),
                 kind: CellKind::Sql,

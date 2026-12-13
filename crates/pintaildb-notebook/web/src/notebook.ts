@@ -21,12 +21,14 @@ export function toFile(
   database: string | null = null,
   outputs: Record<string, SavedOutput | null> | null = null,
   schedule: string | null = null,
+  connections: string[] = [],
 ): NotebookFile {
   return {
     format: 'pintaildb-notebook/2',
     database,
     ...(outputs ? { results: true } : {}),
     ...(schedule ? { schedule } : {}),
+    ...(connections.length ? { connections: [...connections] } : {}),
     cells: cells.map(({ id, kind, source, collapsed, view, expect, name, input, args }) => {
       const kept = kind === 'sql' && outputs?.[id] ? { output: outputs[id]! } : {};
       // only what is folded, and nothing when nothing is
