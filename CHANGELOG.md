@@ -23,6 +23,9 @@
   again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by
   `file_row_number`, as does a `WHERE` on `file_row_number`. A Top-N on a 30M-row file took 0.8 s and now takes
   0.08 s. `EXPLAIN ANALYZE` counts the row groups these skip.
+- `GROUP BY` of a few hundred to a thousand integer keys is faster: `sum` adds rows straight into their
+  groups where its per-chunk banks cost more than they save, and integer keys find their slot without a lookup
+  per row. A group-by of 1000 keys over a 30M-row Parquet file went from 0.50 s to 0.44 s.
 
 ## 0.1.3
 

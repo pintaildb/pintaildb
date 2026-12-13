@@ -2950,10 +2950,11 @@ fn add_proven<T: NativeType + Into<i64>>(
     let data = u.data::<T>();
     let validity = &u.validity;
     let groups = states.len();
-    if groups <= LOCAL_SUM_GROUPS && rows.len() >= groups {
-        // rows in turn go to one of `BANKS` sums of their group, so that an addition doesn't wait for the one of
-        // the row before, which is often of the same group
-        const BANKS: usize = 4;
+    // rows in turn go to one of `BANKS` sums of their group, so that an addition doesn't wait for the one of the row
+    // before, which is often of the same group. The banks are cleared and added to the states for each chunk: of
+    // more groups than a quarter of the rows, that costs more than the rows do (1000 groups: 64 KiB a chunk)
+    const BANKS: usize = 4;
+    if groups <= LOCAL_SUM_GROUPS && rows.len() >= groups * BANKS {
         let mut sums = vec![0i64; BANKS * groups];
         let mut seen = vec![0u64; BANKS * groups];
         let mut add = |row: usize, group: usize, value: T| {
