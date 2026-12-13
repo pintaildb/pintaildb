@@ -17,6 +17,8 @@
   again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by
   `file_row_number`, as does a `WHERE` on `file_row_number`. A Top-N on a 30M-row file took 0.8 s and now takes
   0.08 s. `EXPLAIN ANALYZE` counts the row groups these skip.
+- Reading strings from plain-encoded Parquet pages holds each page once per batch, not once per string: a
+  filter on a string column of a 30M-row file went from 1.33 s to 1.07 s.
 
 ## 0.1.3
 

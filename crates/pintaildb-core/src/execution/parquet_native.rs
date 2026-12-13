@@ -483,7 +483,49 @@ impl Dictionary {
 /// encoded, with the null entry for a NULL; otherwise each row's bytes.
 enum StringRows {
     Indices(Vec<u32>),
-    Bytes(Vec<Option<(Bytes, usize, usize)>>),
+    Bytes(ByteRows),
+}
+
+/// The bytes of a batch of strings: the page buffers they lie in, each held once for the batch (a clone of the page
+/// for each row was a tenth of a scan of strings), the bytes of dictionary entries copied in, and of each row the
+/// buffer and the range of its bytes, or `None` for a NULL.
+#[derive(Default)]
+struct ByteRows {
+    buffers: Vec<Bytes>,
+    /// dictionary entries of rows that came as indices before a plain page in the same batch
+    copied: Vec<u8>,
+    rows: Vec<Option<(u32, usize, usize)>>,
+}
+
+impl ByteRows {
+    /// Where `copied` is, as a buffer of a row.
+    const COPIED: u32 = u32::MAX;
+
+    /// The index of `buffer` among the buffers of the batch, held once.
+    fn buffer(&mut self, buffer: &Bytes) -> u32 {
+        let same = |held: &Bytes| held.as_ptr() == buffer.as_ptr() && held.len() == buffer.len();
+        if !self.buffers.last().is_some_and(same) {
+            self.buffers.push(buffer.clone());
+        }
+        (self.buffers.len() - 1) as u32
+    }
+
+    /// A row of the bytes of dictionary entry `index` of `child`, copied.
+    fn push_dictionary(&mut self, child: &Vector, index: usize) {
+        let string = child.str_at(index).unwrap_or_default();
+        let from = self.copied.len();
+        self.copied.extend_from_slice(string);
+        self.rows.push(Some((Self::COPIED, from, self.copied.len())));
+    }
+
+    /// The bytes of a row that is not NULL.
+    fn bytes(&self, (buffer, from, to): (u32, usize, usize)) -> &[u8] {
+        if buffer == Self::COPIED {
+            &self.copied[from..to]
+        } else {
+            &self.buffers[buffer as usize][from..to]
+        }
+    }
 }
 
 /// Reads one column chunk a batch at a time.
@@ -718,18 +760,19 @@ impl ColumnReader {
             let kind = self.column.kind;
             match (&mut page.values, kind) {
                 (Values::Plain { pos }, Kind::String) => {
-                    let rows = strings.get_or_insert_with(|| StringRows::Bytes(Vec::new()));
+                    let rows = strings.get_or_insert_with(|| StringRows::Bytes(ByteRows::default()));
                     let rows = to_bytes(rows, self.dictionary.as_ref(), done);
+                    let buffer = rows.buffer(&page.buf);
                     let mut level = self.levels.iter();
                     for _ in 0..take {
                         if !all_valid && level.next().is_some_and(|&l| l == 0) {
-                            rows.push(None);
+                            rows.rows.push(None);
                             continue;
                         }
                         let (string, next) = plain_string(&page.buf[..page.end], *pos)?;
                         check_utf8(string)?;
                         let start = *pos + 4;
-                        rows.push(Some((page.buf.clone(), start, start + string.len())));
+                        rows.rows.push(Some((buffer, start, start + string.len())));
                         *pos = next;
                     }
                 }
@@ -837,11 +880,11 @@ impl ColumnReader {
                             let mut next = self.indices.iter();
                             for row in 0..take {
                                 if !all_valid && self.levels[row] == 0 {
-                                    rows.push(None);
+                                    rows.rows.push(None);
                                     continue;
                                 }
                                 let index = *next.next().expect("a value per valid row") as usize;
-                                rows.push(Some(dictionary_string(child, index)));
+                                rows.push_dictionary(child, index);
                             }
                         }
                         (Dictionary::Values(values, _), _) => {
@@ -871,12 +914,12 @@ impl ColumnReader {
             }
             Some(StringRows::Bytes(rows)) => {
                 let mut flat = Vector::new(self.column.ty.clone(), count);
-                flat.set_strs(rows.iter().map(|row| match row {
-                    Some((buf, from, to)) => &buf[*from..*to],
+                flat.set_strs(rows.rows.iter().map(|row| match row {
+                    Some(row) => rows.bytes(*row),
                     None => &[][..],
                 }));
                 let validity = flat.validity_mut();
-                for (row, value) in rows.iter().enumerate() {
+                for (row, value) in rows.rows.iter().enumerate() {
                     if value.is_none() {
                         validity.set_invalid(row);
                     }
@@ -904,28 +947,22 @@ fn past_dictionary(indices: &[u32], entries: usize) -> bool {
     !indices.is_empty() && indices.iter().fold(0u32, |most, &index| most.max(index)) as usize >= entries
 }
 
-/// The bytes of dictionary entry `index` of `child`, as a row of a batch of bytes.
-fn dictionary_string(child: &Vector, index: usize) -> (Bytes, usize, usize) {
-    let string = child.str_at(index).unwrap_or_default();
-    (Bytes::copy_from_slice(string), 0, string.len())
-}
-
 /// The rows of a batch of strings as bytes, the `done` rows before turned from dictionary indices where they were.
-fn to_bytes<'a>(
-    rows: &'a mut StringRows,
-    dictionary: Option<&Dictionary>,
-    done: usize,
-) -> &'a mut Vec<Option<(Bytes, usize, usize)>> {
+fn to_bytes<'a>(rows: &'a mut StringRows, dictionary: Option<&Dictionary>, done: usize) -> &'a mut ByteRows {
     if let StringRows::Indices(indices) = rows {
-        let bytes = match dictionary {
-            Some(Dictionary::Strings { child, .. }) => indices[..done]
-                .iter()
-                .map(|&index| (index as usize) < child.capacity() - 1)
-                .zip(&indices[..done])
-                .map(|(valid, &index)| valid.then(|| dictionary_string(child, index as usize)))
-                .collect(),
-            _ => vec![None; done],
-        };
+        let mut bytes = ByteRows::default();
+        match dictionary {
+            Some(Dictionary::Strings { child, .. }) => {
+                for &index in &indices[..done] {
+                    if (index as usize) < child.capacity() - 1 {
+                        bytes.push_dictionary(child, index as usize);
+                    } else {
+                        bytes.rows.push(None);
+                    }
+                }
+            }
+            _ => bytes.rows.resize(done, None),
+        }
         *rows = StringRows::Bytes(bytes);
     }
     match rows {
