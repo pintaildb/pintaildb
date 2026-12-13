@@ -199,7 +199,22 @@ ends. **Run the cells that read inputs** in Commands runs every cell that reads 
 
 In a SQL cell, typing `$` offers the inputs' names, with their kinds and values. Hovering over `$name` shows its value,
 or that no input has that name. A cell that reads `$name` when there is no input of that name says so, with **Add an
-input $name**.
+input $name**, which opens the Inputs panel's form with the name filled in and the kind the SQL suggests (a number
+in arithmetic or a `LIMIT`, a date before `::DATE` or an interval, text otherwise).
+
+#### The Inputs panel
+
+**Inputs**, the first tab of the panel on the right, lists every input of the notebook as a card: its label, its
+`$name`, its kind, its value to set, a help line, and how many cells it runs when it changes. A card under the pointer
+outlines the cells that read it. **Run the cells that read a changed input**, at the bottom, can be turned off to
+set several inputs before running (Run all then runs with them); the browser remembers it.
+
+**+ New input** opens a form: the name, a label, the kind, the value (for a choice, the query of its values), for a
+number the smallest and largest value it takes, and a help line. An input made there shows in the panel alone,
+unless **Also show it as a cell in the notebook** is ticked. The **⋯** of a card changes it, shows it as a cell (or
+goes to its cell), or deletes it; an input cell's **⋯** has **Show in the Inputs panel only**. A notebook with inputs
+in the panel alone opens with the panel on them. A number out of its range is refused, in the panel, in its cell and
+in `--set`.
 
 Each run sets every input as a variable of the connection (`SET VARIABLE "name" = value`), and `$name` reads it as
 `getvariable('name')`. The value goes in as a typed literal, never as SQL text. `$name` inside a string, a quoted
@@ -400,8 +415,9 @@ credentials: use the Connections section for anything you will share or commit.
 
 ## Tables and completion
 
-**Tables**, the panel on the right, lists the tables and views with their columns. The table-grid button in the
-header (or **Show the tables** in Commands) shows and hides it, and the browser remembers which. In a window narrower
+**Tables**, the second tab of the panel on the right (the first is [Inputs](#the-inputs-panel)), lists the tables
+and views with their columns. The table-grid button in the header (or **Show the tables** in Commands) shows and
+hides the panel, and the browser remembers which, and which tab. In a window narrower
 than 1100 pixels it is a drawer over the cells; Escape or a click beside it closes it. Type in **Find a table or
 column** to filter by name.
 
@@ -681,7 +697,9 @@ A `.pnb` file is JSON:
 - `name` is the name later cells read the result by.
 - `expect` is what the cell expects of its result ([Expectations](#expectations)); left out when it expects nothing.
 - An input cell's `source` is its value, `name` the `$name` SQL reads it as, and `input` its kind (`type`: `text`,
-  `number`, `date`, `boolean` or `choice`; for a choice, its `sql` and the type `of` its values).
+  `number`, `date`, `boolean` or `choice`; for a choice, its `sql` and the type `of` its values). `input` may also
+  give its `label` and `help` in the Inputs panel, a number's `min` and `max`, and `"panel": true` for an input shown
+  in the panel alone. A version before 0.1.3 ignores these and shows the input as a cell.
 - A run cell (`"kind": "run"`) has the path of the notebook it runs, in the folder, as its `source`, and in `args` the
   values it gives that notebook's inputs, by name (`{"region": "south"}`, or `{"region": "$where"}` for this
   notebook's `$where`). `args` is left out when it gives none.

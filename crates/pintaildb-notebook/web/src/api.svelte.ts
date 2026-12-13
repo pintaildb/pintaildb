@@ -378,6 +378,15 @@ export interface InputSpec {
   sql?: string;
   /** for a choice: the kind of those values, found when they were read */
   of?: 'text' | 'number' | 'date';
+  /** what the Inputs panel calls it; `$name` when missing */
+  label?: string;
+  /** a line under it in the Inputs panel */
+  help?: string;
+  /** for a number: the smallest and the largest value it takes */
+  min?: number;
+  max?: number;
+  /** shown in the Inputs panel alone, not as a cell among the others */
+  panel?: boolean;
 }
 
 export interface NotebookCell {
