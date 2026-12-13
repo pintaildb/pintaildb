@@ -135,6 +135,7 @@ pintaildb < bad.sql
 │     1 │
 └───────┘
 Parser Error: syntax error at or near "SELEC"
+Did you mean "SELECT"?
 
 LINE 1: SELEC 2;
         ^^^^^
