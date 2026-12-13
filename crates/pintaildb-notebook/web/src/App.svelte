@@ -25,7 +25,7 @@
   import type { RunMode } from './Editor.svelte';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { SAVED_TOTAL_BYTES, cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, runOrder, sourcesOf, store, toFile, usersOf } from './notebook';
+  import { SAVED_TOTAL_BYTES, cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, runOrder, scheduleError, sourcesOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
   import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
@@ -56,6 +56,7 @@
     | { kind: 'delete'; error: string }
     | { kind: 'leave'; error: string }
     | { kind: 'keys' }
+    | { kind: 'schedule'; line: string; error: string }
     | { kind: 'export'; format: 'html' | 'md'; code: boolean; rows: number; runFirst: boolean; busy: boolean; error: string };
 
   let conn = $state<{ kind: 'loading' } | { kind: 'ready'; info: Info } | { kind: 'error'; message: string }>({ kind: 'loading' });
@@ -64,6 +65,8 @@
   let version = $state<string | null>(null);
   // the database the notebook was saved with, which saves keep; null: the one open now
   let recordedDb: string | null = null;
+  // when `pintaildb notebook schedule` runs the notebook: a cron line in UTC, kept in its file
+  let schedule = $state<string | null>(null);
   // set when that isn't the database open now: a banner says so
   let otherDb = $state<string | null>(null);
   let saveState = $state<'saved' | 'unsaved' | 'saving' | 'error' | 'conflict'>('saved');
@@ -146,6 +149,22 @@
       out[c.id] = o;
     }
     return out;
+  }
+  function scheduleDialog() {
+    menuOpen = false;
+    dialog = { kind: 'schedule', line: schedule ?? '0 6 * * 1-5', error: '' };
+  }
+  function setSchedule(line: string | null) {
+    const text = line?.trim() || null;
+    const wrong = text ? scheduleError(text) : null;
+    if (wrong) {
+      if (dialog?.kind === 'schedule') dialog.error = wrong;
+      return;
+    }
+    schedule = text;
+    dialog = null;
+    changed();
+    showToast(text ? `Scheduled at ${text} (UTC): pintaildb notebook schedule runs it.` : 'The notebook has no schedule now.');
   }
   function toggleResults() {
     menuOpen = false;
@@ -380,6 +399,7 @@
     path = null;
     version = null;
     recordedDb = null;
+    schedule = null;
     otherDb = null;
     restorable = null;
     saveState = 'saved';
@@ -435,6 +455,7 @@
       const read = await readNotebook(target);
       cells = read?.notebook.cells.length ? read.notebook.cells : [newCell()];
       keepResults = !!read?.notebook.results;
+      schedule = read?.notebook.schedule ?? null;
       version = read?.version ?? null;
       recordedDb = read?.notebook.database ?? null;
       otherDb = read?.other_database ?? null;
@@ -516,7 +537,7 @@
     const target = path;
     saveState = 'saving';
     try {
-      const saved = await saveNotebook(target, toFile(cells, recordedDb, keepResults ? outputs() : null), base);
+      const saved = await saveNotebook(target, toFile(cells, recordedDb, keepResults ? outputs() : null, schedule), base);
       if (path !== target) return;
       version = saved;
       retryMs = 2000;
@@ -671,9 +692,10 @@
     }
     const database = kind === 'new' ? null : recordedDb;
     try {
-      // a copy keeps the results as this notebook does; a new notebook has none
+      // a copy keeps the results as this notebook does; a new notebook has none. Neither has a schedule: the notebook
+      // scheduled stays so, and a copy doesn't run beside it
       const keep = kind !== 'new' && keepResults;
-      const saved = await saveNotebook(target, toFile(content, database, keep ? outputs() : null), null);
+      const saved = await saveNotebook(target, toFile(content, database, keep ? outputs() : null, null), null);
       if (kind === 'save-as' && !path) {
         untitledCells = null;
         keepUntitled(null);
@@ -685,6 +707,7 @@
       path = target;
       version = saved;
       recordedDb = database;
+      schedule = null;
       if (kind === 'new') otherDb = null;
       restorable = null;
       saveState = 'saved';
@@ -1043,6 +1066,7 @@
       { id: 'export', label: 'Export as a report (HTML or Markdown)…', group: 'Notebook', run: exportDialog },
       { id: 'save-as', label: 'Save as…', group: 'Notebook', run: () => nameDialog('save-as') },
       ...(path ? [{ id: 'rename', label: 'Rename…', group: 'Notebook', run: () => nameDialog('rename') }] : []),
+      ...(path ? [{ id: 'schedule', label: 'Schedule runs…', group: 'Notebook', run: scheduleDialog }] : []),
       ...(path ? [{ id: 'keep-results', label: keepResults ? 'Stop saving results in the file' : 'Save results in the file', group: 'Notebook', run: toggleResults }] : []),
       { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
       { id: 'add-md', label: 'Add a Markdown cell', group: 'Cells', run: () => addCell(after(), 'markdown') },
@@ -1377,6 +1401,7 @@
             <button type="button" role="menuitemcheckbox" aria-checked={keepResults} onclick={toggleResults} title="Keep each cell's first rows (up to 1,000) in the notebook file, so it opens with them shown">
               <span class="tick" aria-hidden="true">{keepResults ? '✓' : ''}</span>Save results in the file
             </button>
+            <button type="button" role="menuitem" onclick={scheduleDialog}>Schedule…{#if schedule}<span class="key">{schedule}</span>{/if}</button>
             <button type="button" role="menuitem" onclick={() => nameDialog('rename')}>Rename…</button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'delete', error: '' }))}>Delete…</button>
           {/if}
@@ -1739,6 +1764,24 @@
             <button class="btn pri" type="submit" disabled={d.busy}>{d.busy ? (d.runFirst ? 'Running…' : 'Exporting…') : 'Export'}</button>
           </div>
         </form>
+      {:else if dialog.kind === 'schedule'}
+        {@const d = dialog}
+        <h2 id="dialog-title">Schedule {path}</h2>
+        <form class="schedule" onsubmit={(e) => (e.preventDefault(), setSchedule(d.line))}>
+          <label for="schedule-line">When to run it: minute, hour, day of the month, month, day of the week, in UTC</label>
+          <input id="schedule-line" bind:value={d.line} placeholder="0 6 * * 1-5" autocomplete="off" spellcheck="false" />
+          <p class="hint">
+            <code>0 6 * * 1-5</code> is 06:00 UTC on weekdays, <code>*/15 * * * *</code> every quarter hour; <code>@daily</code>
+            and <code>@hourly</code> work too. <code>pintaildb notebook schedule</code> run on the notebook folder runs it then,
+            keeps a history of its runs, and can call a webhook when one fails.
+          </p>
+          {#if d.error}<p class="formerr">{d.error}</p>{/if}
+          <div class="actions">
+            {#if schedule}<button class="btn" type="button" onclick={() => setSchedule(null)}>Remove the schedule</button>{/if}
+            <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
+            <button class="btn pri" type="submit">Schedule</button>
+          </div>
+        </form>
       {:else if dialog.kind === 'delete'}
         <h2 id="dialog-title">Delete {path}?</h2>
         <p>The file is removed from the notebook folder. This can't be undone.</p>
@@ -1909,6 +1952,8 @@
   .dialog .export label.choice input { width: auto; }
   .export select { font: 14px Inter, system-ui, sans-serif; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
   .export .hint { color: var(--mute); font-size: 13px; margin-top: 4px; }
+  .schedule .hint { color: var(--mute); font-size: 13px; margin: 8px 0 0; }
+  #schedule-line { font-family: var(--mono); }
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
   .drawer-scrim { position: fixed; inset: 51px 0 0 0; background: rgb(0 0 0 / 0.3); z-index: 9; }
   @media (max-width: 760px) {

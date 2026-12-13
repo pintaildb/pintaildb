@@ -127,6 +127,9 @@ The Rust and web sources, their tests, and the build files.
 | `src/location.rs` | `locate`: reads the `LINE n:` and caret lines of an engine error back into a line and column of the cell's SQL for the editor to mark. |
 | `src/format.rs` | `format`: formats SQL (keywords in capitals, a clause a line, long lists and conditions one item a line), changing only whitespace and keyword case. |
 | `src/chart.rs` | Charts for a report made without a browser: the spec a cell saved or the page would suggest (`spec_of`), plotted from the rows `chart_sql` works out (`plot`, the page's rules), drawn as one SVG in the page's light colours (`svg`). |
+| `src/history.rs` | The history of runs (`--history`): each run's folder with `run.json`, its report and a CSV snapshot of each result, compared with the run before; the oldest runs dropped past `--keep`. |
+| `src/schedule.rs` | `pintaildb notebook schedule DIR`: cron lines (`Cron`) read from the notebooks' `schedule`, the notebooks due run each minute as `--run --history` runs them. |
+| `src/webhook.rs` | The POST a failed (or recovered) run sends to `--webhook URL`, over http or https (rustls, the Mozilla roots), in 10 seconds. |
 | `src/headless.rs` | `pintaildb notebook FILE --run`: `main` runs the cells in order without a browser, exits 1 on the first failure, and writes a report with `report_html` or `report_markdown`. |
 | `src/server.rs` | `Server`: the notebook served in the background of another program, on files it opens or a database already open, until `stop`. |
 | `src/state.rs` | `Store`: keeps the cells of the Untitled notebook in the user's data folder (`default_dir`, or `PINTAILDB_NOTEBOOK_DATA`). |
@@ -144,6 +147,7 @@ The Rust and web sources, their tests, and the build files.
 | `tests/diff.rs` | `pintaildb notebook diff`: exit codes, `/1` and `/2` files, git's diff driver arguments. |
 | `tests/explore.rs` | The schema, a cell's plan, and exports. |
 | `tests/chart.rs` | Charts worked out by the engine: aggregates of every row, the split column's first values, a sample of every row, the filter and inputs. |
+| `tests/schedule.rs` | Runs recorded and compared (`--history`), the webhook on a failure and a recovery, and `schedule` running the notebooks due at a minute. |
 | `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown, with the charts of cells showing them. |
 | `tests/serve.rs` | The server over real HTTP: the web app's files, the token on `/api`, and the `Host` check. |
 

@@ -64,8 +64,14 @@ In a program, `pintaildb.notebook("sales.db")` or `con.notebook()` starts it in 
 | `--run` | run the notebook's cells here, with no browser, and stop (see [Run a notebook from the command line](#run-a-notebook-from-the-command-line)) |
 | `--set NAME=VALUE` | with `--run`: the value of input `$NAME` |
 | `--report FILE` | with `--run`: write a report to FILE |
-| `--rows N` | with `--report`: the most rows of each result in the report |
-| `--no-sql` | with `--report`: leave the SQL of each cell out of the report |
+| `--rows N` | with `--report` or `--history`: the most rows of each result in the report and the snapshot |
+| `--no-sql` | with `--report` or `--history`: leave the SQL of each cell out of the report |
+| `--history DIR` | with `--run`: record the run under DIR (see [Scheduled runs](#scheduled-runs)) |
+| `--keep N` | with `--history`: the most runs of the notebook to keep (default 100) |
+| `--webhook URL` | with `--run`: call URL when the run fails, and when it succeeds after a failed run |
+
+`pintaildb notebook diff OLD NEW` compares two notebooks ([Notebooks in git](#notebooks-in-git)), and
+`pintaildb notebook schedule DIR` runs a folder's notebooks on their schedules ([Scheduled runs](#scheduled-runs)).
 
 ## Cells
 
@@ -455,6 +461,81 @@ browser, so it looks close to the chart in the page but not exactly the same. A 
 database is the one the notebook was saved with, or the one you give on the command
 line, as when you open the notebook in the browser.
 
+## Scheduled runs
+
+A notebook can run on a schedule, with a history of its runs and a webhook called when one fails.
+
+**Give it a schedule.** In the page, the notebook menu's **Schedule…** takes a cron line, in UTC: minute, hour, day of
+the month, month, day of the week. A field is `*`, a number, a range `1-5`, a list `1,15`, any of these with a step
+(`*/15`, `9-17/2`); months and days can be named (`jan`, `mon`), and Sunday is 0 or 7. When both the day of the month
+and the day of the week are given, either one matching is enough, as in cron. `@hourly`, `@daily`, `@weekly`,
+`@monthly` and `@yearly` work too. The line is kept in the notebook file as `"schedule": "30 6 * * mon-fri"`, so you can
+also write it there. **Save as** and **New** make notebooks with no schedule.
+
+**Run the scheduler.** `pintaildb notebook schedule` runs the notebooks of a folder (and its subfolders, three deep)
+when their schedules say, until you stop it. Run it where it can keep running: a terminal, a systemd or launchd
+service, a container.
+
+```bash
+pintaildb notebook schedule reports/ --webhook https://hooks.slack.com/services/...
+```
+
+```text
+Running the scheduled notebooks of /srv/reports (times in UTC; 2 now); history in /srv/reports/.pintaildb-runs. Ctrl-C stops.
+  daily.pnb  0 6 * * *  next: 2026-12-14 06:00 UTC
+  team/checks.pnb  */30 9-17 * * mon-fri  next: 2026-12-14 09:00 UTC
+2026-12-14 06:00 UTC: running daily.pnb
+cell 2: 3 rows, 12 ms
+Ran 1 cell in 15 ms.
+Changed since the last run: cell 2 (2 → 3 rows).
+Recorded the run in /srv/reports/.pintaildb-runs/daily/20261214T060000Z.
+2026-12-14 06:00 UTC: daily.pnb ran
+```
+
+It reads the folder each minute, so a schedule you add, change or remove counts from the next minute. Notebooks due at
+the same minute run one after another, each as `--run` runs it, on the database it was saved with; a minute that
+passes while runs take long is skipped, and the log says so. A schedule it can't read is named once, with why.
+`--list` prints the scheduled notebooks and when each runs next, and stops.
+
+| Option | |
+|---|---|
+| `--history DIR` | where runs are recorded; default `DIR/.pintaildb-runs` in the notebook folder (hidden from the notebook list) |
+| `--keep N` | the most runs of each notebook to keep, default 100 |
+| `--webhook URL` | the URL to call when a run fails (below) |
+| `--rows N`, `--no-sql` | as for `--report`: the rows of each result in a run's report and snapshot, and its SQL left out |
+
+**The history of runs.** Each run gets a folder of its own, `<history>/<notebook>/<UTC time>/`:
+
+- `run.json`: when it started, how long it took, `ok` or `failed` (with the cell and the error), the inputs' values,
+  and each SQL or run cell's outcome: its rows, its statement's summary, or its error;
+- `report.html`: the report `--report` would write;
+- `cell-N.csv`: a snapshot of each result, its first rows (`--rows`) as CSV.
+
+Each run is compared with the one before: a result whose snapshot or number of rows changed is marked `"changed":
+true` in `run.json`, and the run's last lines say which. Compare two runs' snapshots with any diff tool. Only the newest
+`--keep` runs of a notebook are kept.
+
+`--run` records a run the same way when you give it `--history DIR`, for a notebook you run from your own scheduler
+or from CI:
+
+```bash
+pintaildb notebook daily.pnb --run --history runs/ --webhook https://example.com/hook
+```
+
+**Webhooks.** With `--webhook URL` (http:// or https://), a run that fails sends a POST with JSON, and so does the
+first run without errors after one that failed (that needs a history to know). The `text` line is what Slack,
+Mattermost and Teams incoming webhooks show; the rest is for your own tools:
+
+```json
+{ "text": "PintailDB notebook daily.pnb failed at cell 2: Binder Error: ...", "status": "failed",
+  "notebook": "daily.pnb", "started": "2026-12-14T06:00:00Z", "ms": 15, "cell": 2, "error": "Binder Error: ...",
+  "run": "/srv/reports/.pintaildb-runs/daily/20261214T060000Z" }
+```
+
+`"status": "recovered"` has no `cell` or `error`. A webhook that fails, or doesn't answer in 10 seconds, is reported
+on the log and doesn't change the run's outcome. The URL is given on the command line, not kept in the notebook: a
+webhook URL is a secret, and notebook files go into git.
+
 ## Notebook files
 
 **New** saves a notebook to a `.pnb` file in the notebook folder. A name like `reports/q1` creates the folder too
@@ -488,6 +569,8 @@ A `.pnb` file is JSON:
 }
 ```
 
+- `schedule`, when there is one, is when `pintaildb notebook schedule` runs the notebook: a cron line in UTC
+  ([Scheduled runs](#scheduled-runs)).
 - `database` is the database the notebook was saved with: a path relative to the notebook's folder, an absolute
   path, or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has
   another database open; a banner says so, and **Use this database** changes it to the open one.

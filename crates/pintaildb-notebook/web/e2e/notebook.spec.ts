@@ -1759,3 +1759,42 @@ test('a table drops from the tables panel once asked again, and a failed drop sa
   await expect(tree.getByRole('button', { name: 'Drop drop_view' })).toHaveCount(0);
   await runIn(cell(page, 0), 'DROP TABLE drop_child; DROP TABLE drop_kept');
 });
+
+test('a schedule is set from the menu and kept in the file through saves', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-scheduled');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-scheduled.pnb');
+  const path = `${process.env.NOTEBOOK_DIR}/e2e-scheduled.pnb`;
+
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitem', { name: 'Schedule…' }).click();
+  // a line cron can't read says why, and nothing is saved
+  await page.locator('#schedule-line').fill('0 25 * * *');
+  await page.getByRole('button', { name: 'Schedule', exact: true }).click();
+  await expect(page.locator('.dialog .formerr')).toHaveText('hour: 25 is not from 0 to 23.');
+  await page.locator('#schedule-line').fill('30 6 * * mon-fri');
+  await page.locator('#schedule-line').press('Enter');
+  await expect(page.locator('.dialog')).toHaveCount(0);
+  await expect(page.locator('.save')).toHaveText('Saved');
+  expect(readNotebook(path).schedule).toBe('30 6 * * mon-fri');
+
+  // an edit saves the notebook again with its schedule
+  await runIn(cell(page, 0), 'SELECT 7 AS n');
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await expect.poll(() => readNotebook(path).cells[0].source).toBe('SELECT 7 AS n');
+  expect(readNotebook(path).schedule).toBe('30 6 * * mon-fri');
+
+  // opened again, the menu shows it
+  await page.reload();
+  await expect(page.locator('.title')).toHaveText('e2e-scheduled.pnb');
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await expect(page.getByRole('menuitem', { name: /Schedule…/ })).toContainText('30 6 * * mon-fri');
+
+  // removed
+  await page.getByRole('menuitem', { name: /Schedule…/ }).click();
+  await page.getByRole('button', { name: 'Remove the schedule' }).click();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await expect.poll(() => readNotebook(path).schedule).toBeUndefined();
+});

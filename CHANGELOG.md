@@ -20,6 +20,10 @@
   `/2`; PintailDB 0.1.3 and before can't open a `/2` notebook.
 - `pintaildb notebook diff OLD NEW` shows what changed between two notebooks cell by cell (cells added, removed or
   moved, a source as a line diff), and can be git's diff driver for `.pnb` files.
+- Scheduled runs: a notebook keeps a cron line (`"schedule"`, set from the notebook menu's **Schedule…**), and
+  `pintaildb notebook schedule DIR` runs the folder's notebooks when theirs say. Each run is recorded with
+  `run.json`, an HTML report and a CSV snapshot of each result, compared with the run before (`--history`, also for
+  `--run`), and `--webhook URL` is called when a run fails and when the next one succeeds.
 
 ## 0.1.3
 

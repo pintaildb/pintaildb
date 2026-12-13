@@ -368,6 +368,8 @@ export interface NotebookFile {
   database?: string | null;
   /** whether the file keeps each SQL cell's result (its `output`) */
   results?: boolean;
+  /** when `pintaildb notebook schedule` runs it: a cron line, in UTC */
+  schedule?: string;
   cells: NotebookCell[];
 }
 

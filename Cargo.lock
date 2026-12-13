@@ -2325,16 +2325,23 @@ version = "0.1.3"
 dependencies = [
  "arrow-ipc",
  "axum",
+ "bytes",
  "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "markdown",
  "pintaildb",
  "pintaildb-common",
  "pintaildb-parser",
  "ring",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
+ "webpki-roots",
 ]
 
 [[package]]

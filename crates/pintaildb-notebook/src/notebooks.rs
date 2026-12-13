@@ -36,6 +36,10 @@ pub struct Notebook {
     /// when it doesn't
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub results: bool,
+    /// when `pintaildb notebook schedule` runs the notebook: a cron line in UTC ([`crate::schedule`]); left out when
+    /// it has none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
     pub cells: Vec<Cell>,
 }
 
@@ -399,12 +403,15 @@ pub fn to_file(notebook: &Notebook) -> Result<String, String> {
         database: &'a Option<String>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         results: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        schedule: &'a Option<String>,
         cells: Vec<FileCell<'a>>,
     }
     let file = File {
         format: FORMAT,
         database: &notebook.database,
         results: notebook.results,
+        schedule: &notebook.schedule,
         cells: notebook
             .cells
             .iter()
@@ -536,6 +543,7 @@ mod tests {
             format: FORMAT.into(),
             database: None,
             results: false,
+            schedule: None,
             cells: vec![Cell {
                 id: "a".into(),
                 kind: CellKind::Sql,
