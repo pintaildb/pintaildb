@@ -135,12 +135,55 @@ const VALUE_TYPES = ['text', 'number', 'date'];
 export function cleanInput(input: unknown): InputSpec {
   const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   const type = INPUT_TYPES.includes(i.type as string) ? (i.type as InputSpec['type']) : 'text';
-  if (type !== 'choice') return { type };
+  const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+  const finite = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+  const label = text(i.label);
+  const help = text(i.help);
+  const min = type === 'number' ? finite(i.min) : undefined;
+  const max = type === 'number' ? finite(i.max) : undefined;
+  const shared = {
+    ...(label ? { label } : {}),
+    ...(help ? { help } : {}),
+    ...(min !== undefined ? { min } : {}),
+    ...(max !== undefined && (min === undefined || max >= min) ? { max } : {}),
+    ...(i.panel === true ? { panel: true } : {}),
+  };
+  if (type !== 'choice') return { type, ...shared };
   return {
     type,
     sql: typeof i.sql === 'string' ? i.sql : '',
     ...(VALUE_TYPES.includes(i.of as string) ? { of: i.of as InputSpec['of'] } : {}),
+    ...shared,
   };
+}
+
+/** Why `value` is no value of the number input `spec`: outside its range; null when it is one (or empty). */
+export function outOfRange(spec: InputSpec, value: string): string | null {
+  if (spec.type !== 'number' || value.trim() === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const { min, max } = spec;
+  if (min !== undefined && max !== undefined && (n < min || n > max)) return `Between ${min} and ${max}`;
+  if (min !== undefined && n < min) return `At least ${min}`;
+  if (max !== undefined && n > max) return `At most ${max}`;
+  return null;
+}
+
+/** The kind an input `$name` likely has, from how `sql` uses it: a number in arithmetic, a LIMIT or a cast to a
+ * number; a date in a cast to a date or next to an interval; text otherwise. */
+export function guessKind(sql: string, name: string): InputSpec['type'] {
+  const at = `\\$${name}(?![\\w$])`;
+  const has = (pattern: string) => new RegExp(pattern, 'i').test(sql);
+  if (has(`${at}\\s*::\\s*date\\b`) || has(`\\bdate\\s*\\(?\\s*${at}`) || has(`${at}\\s*[-+]\\s*interval\\b`)) return 'date';
+  if (has(`${at}\\s*::\\s*boolean\\b`)) return 'boolean';
+  if (
+    has(`${at}\\s*::\\s*(tinyint|smallint|int|integer|bigint|hugeint|float|real|double|decimal|numeric)\\b`) ||
+    has(`\\b(limit|offset)\\s+${at}`) ||
+    has(`[-+*/%]\\s*${at}`) ||
+    has(`${at}\\s*[-+*/%]`)
+  )
+    return 'number';
+  return 'text';
 }
 
 /** The inputs of `cells` as the server takes them: those with a name that can be one, the first of a name. An empty

@@ -633,9 +633,9 @@ test('the sidebar: names without .pnb, tables by name per schema; the tables pan
     await expect(side.getByLabel('Find a table or column')).toHaveCount(0);
     const panel = page.locator('aside.data');
     expect((await panel.boundingBox())!.x).toBeGreaterThan((await page.locator('main.cells').boundingBox())!.x);
-    await panel.getByRole('button', { name: 'Hide the tables' }).click();
+    await panel.getByRole('button', { name: 'Hide the panel' }).click();
     await expect(tree).toHaveCount(0);
-    const toggle = page.getByRole('button', { name: 'Show or hide the tables' });
+    const toggle = page.getByRole('button', { name: 'Show or hide the inputs and tables' });
     await expect(toggle).toHaveAttribute('aria-expanded', 'false');
     await page.reload();
     await expect(page.locator('section.cell').first()).toBeVisible();
@@ -1155,6 +1155,8 @@ test('an input cell is read as $name, and changing it runs the cells that read i
   await runIn(reader, 'SELECT count(*) AS n FROM inp_sales WHERE amount >= $low');
   await expect(reader.locator('.notrun')).toContainText('No input is named $low');
   await reader.getByRole('button', { name: 'Add an input $low' }).click();
+  // the hint opens the Inputs panel's form, the name filled in, to be a cell before the reader
+  await page.getByRole('form', { name: 'New input' }).getByRole('button', { name: 'Create input' }).click();
   const low = cell(page, 1);
   await expect(low.getByRole('button', { name: 'Rename $low' })).toBeVisible();
   await low.getByRole('combobox', { name: 'Kind of $low' }).selectOption('number');
@@ -1419,7 +1421,7 @@ test('the tables panel shows keys, NOT NULL, defaults, comments and row counts, 
   // in a narrower window the panel is a drawer from the right, which Escape closes
   await page.setViewportSize({ width: 900, height: 800 });
   await expect(panel).toHaveCount(0);
-  await page.getByRole('button', { name: 'Show or hide the tables' }).click();
+  await page.getByRole('button', { name: 'Show or hide the inputs and tables' }).click();
   await expect(panel).toBeVisible();
   expect((await panel.boundingBox())!.x + (await panel.boundingBox())!.width).toBeCloseTo(900, 0);
   await page.keyboard.press('Escape');
@@ -1440,7 +1442,7 @@ test('the tabs, the filter, Columns, Copy and Export share one bar over the tabl
     );
   // in a wide cell, all in one row
   await page.getByRole('button', { name: 'Show or hide the sidebar' }).click();
-  await page.getByRole('button', { name: 'Show or hide the tables' }).click();
+  await page.getByRole('button', { name: 'Show or hide the inputs and tables' }).click();
   await expect(page.locator('.side')).toHaveCount(0);
   await expect(page.locator('aside.data')).toHaveCount(0);
   await expect(first.getByRole('tab', { name: 'Table' })).toBeInViewport();
@@ -1567,6 +1569,7 @@ test('a result older than what it reads says it is out of date, and runs again f
   const cast = cell(page, 2);
   await runIn(cast, 'SELECT CAST($stale_k AS INTEGER) AS v');
   await cast.getByRole('button', { name: 'Add an input $stale_k' }).click();
+  await page.getByRole('form', { name: 'New input' }).getByRole('button', { name: 'Create input' }).click();
   const k = cell(page, 2);
   const value = k.getByRole('textbox', { name: 'Value of $stale_k' });
   await value.fill('7');
@@ -1894,4 +1897,78 @@ test('a connection is set up from the sidebar, its secret kept out of the notebo
   await side.getByRole('button', { name: 'Remove api' }).click();
   await side.getByRole('group', { name: 'Remove api?' }).getByRole('button', { name: 'Remove' }).click();
   await expect(side.getByText('api', { exact: true })).toHaveCount(0);
+});
+
+test('the Inputs panel makes an input, sets it within its range, and moves it between the panel and the cells', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT 100 * (1 - $disc) AS net');
+  await expect(first.locator('.notrun')).toContainText('No input is named $disc');
+  // the hint opens the form in the Inputs panel: the name filled in, the kind guessed from the SQL
+  await first.getByRole('button', { name: 'Add an input $disc' }).click();
+  const panel = page.locator('aside.data');
+  await expect(panel.getByRole('tab', { name: /Inputs/ })).toHaveAttribute('aria-selected', 'true');
+  const form = panel.getByRole('form', { name: 'New input' });
+  await expect(form.getByLabel('Name, as SQL reads it')).toHaveValue('disc');
+  await expect(form.getByRole('button', { name: 'Number' })).toHaveAttribute('aria-pressed', 'true');
+  await form.getByLabel('Label').fill('Discount rate');
+  await form.getByLabel('Value', { exact: true }).fill('0.1');
+  await form.getByRole('textbox', { name: 'Smallest value' }).fill('0');
+  await form.getByRole('textbox', { name: 'Largest value' }).fill('1');
+  await form.getByLabel('Help').fill('Share of the price taken off.');
+  await form.getByRole('checkbox', { name: /Also show it as a cell/ }).uncheck();
+  await form.getByRole('button', { name: 'Create input' }).click();
+
+  // in the panel alone: no cell for it among the others
+  await expect(form).toHaveCount(0);
+  await expect(page.locator('section.cell')).toHaveCount(1);
+  await expect(first).toHaveAttribute('aria-label', 'Cell 1');
+  const card = panel.getByRole('listitem').filter({ hasText: '$disc' });
+  await expect(card).toContainText('Discount rate');
+  await expect(card).toContainText('Share of the price taken off.');
+  await expect(card).toContainText('Runs 1 cell when it changes');
+
+  // a value outside its range isn't kept; one inside runs the cell that reads it
+  const value = card.getByRole('textbox', { name: 'Value of Discount rate' });
+  await value.fill('2');
+  await value.press('Enter');
+  await expect(card.getByRole('alert')).toHaveText('Between 0 and 1');
+  await value.fill('0.25');
+  await value.press('Enter');
+  await expect(first.locator('.row .td').first()).toContainText('75');
+
+  // the card under the pointer marks the cells that read it
+  await card.hover();
+  await expect(first).toHaveClass(/reads-hovered/);
+
+  // ⋯ shows it as a cell, and the cell's ⋯ puts it back in the panel alone
+  await card.getByRole('button', { name: 'More for $disc' }).click();
+  await page.getByRole('menuitem', { name: 'Show as a cell in the notebook' }).click();
+  await expect(page.locator('section.cell')).toHaveCount(2);
+  const asCell = cell(page, 0);
+  await expect(asCell.getByRole('button', { name: 'Rename $disc' })).toBeVisible();
+  await expect(asCell.getByRole('textbox', { name: 'Value of $disc' })).toHaveValue('0.25');
+  await asCell.getByRole('button', { name: 'More for cell 1' }).click();
+  await page.getByRole('menuitem', { name: 'Show in the Inputs panel only' }).click();
+  await expect(page.locator('section.cell')).toHaveCount(1);
+
+  // opened again, a notebook with inputs in the panel alone opens on them
+  await panel.getByRole('tab', { name: 'Tables' }).click();
+  await page.reload();
+  await expect(page.locator('section.cell').first()).toBeVisible();
+  await expect(page.locator('aside.data').getByRole('tab', { name: /Inputs/ })).toHaveAttribute('aria-selected', 'true');
+  const kept = page.locator('aside.data').getByRole('listitem').filter({ hasText: '$disc' });
+  await expect(kept.getByRole('textbox', { name: 'Value of Discount rate' })).toHaveValue('0.25');
+
+  // changed: a new label; then deleted
+  await kept.getByRole('button', { name: 'More for $disc' }).click();
+  await page.getByRole('menuitem', { name: 'Change…' }).click();
+  const change = page.getByRole('form', { name: 'Change $disc' });
+  await change.getByLabel('Label').fill('Discount');
+  await change.getByRole('button', { name: 'Save' }).click();
+  await expect(kept.getByRole('textbox', { name: 'Value of Discount' })).toHaveValue('0.25');
+  await kept.getByRole('button', { name: 'More for $disc' }).click();
+  await page.getByRole('menuitem', { name: 'Delete input' }).click();
+  await expect(page.locator('aside.data')).toContainText('No inputs yet');
+  await runIn(cell(page, 0), 'SELECT 1');
 });

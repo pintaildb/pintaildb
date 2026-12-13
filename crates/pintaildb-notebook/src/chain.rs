@@ -278,8 +278,39 @@ pub fn inputs_given(
             None if value.is_empty() && input.kind != Kind::Text => None,
             None => Some(value.clone()),
         };
+        let cell = notebook
+            .cells
+            .iter()
+            .find(|c| c.kind == CellKind::Input && c.name.as_deref() == Some(name));
+        if let (Some(cell), Some(value)) = (cell, input.value.as_deref()) {
+            outside_range(cell, name, value)?;
+        }
     }
     Ok(inputs)
+}
+
+/// Refuses `value` for the number input `cell` (`$name`) when it lies outside the range the cell gives it
+/// (`"min"`, `"max"`), as the page does.
+fn outside_range(cell: &Cell, name: &str, value: &str) -> Result<(), String> {
+    let spec = cell.input.as_ref();
+    if spec.and_then(|s| s.get("type")).and_then(|v| v.as_str()) != Some("number") {
+        return Ok(());
+    }
+    let bound = |key: &str| spec.and_then(|s| s.get(key)).and_then(|v| v.as_f64());
+    let Ok(number) = value.trim().parse::<f64>() else {
+        return Ok(());
+    };
+    let (min, max) = (bound("min"), bound("max"));
+    let range = match (min, max) {
+        (Some(min), Some(max)) => format!("between {min} and {max}"),
+        (Some(min), None) => format!("at least {min}"),
+        (None, Some(max)) => format!("at most {max}"),
+        (None, None) => return Ok(()),
+    };
+    if min.is_some_and(|min| number < min) || max.is_some_and(|max| number > max) {
+        return Err(format!("${name} is given as {}, but it is {range}", value.trim()));
+    }
+    Ok(())
 }
 
 /// An input cell's value as saved, as the page sends it: a choice of numbers or dates is of that kind; an empty

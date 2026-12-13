@@ -1,6 +1,6 @@
 <script lang="ts">
   // The notebook: its cells, the file it is saved in, and the sidebar of notebooks, outline and tables.
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import {
     ApiError,
     Conflict,
@@ -25,13 +25,14 @@
   import type { RunMode } from './Editor.svelte';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { SAVED_TOTAL_BYTES, cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, runOrder, scheduleError, sourcesOf, store, toFile, usersOf } from './notebook';
+  import { SAVED_TOTAL_BYTES, cellName, cleanInput, cleanPath, guessKind, newCell, outlineOf, paramsOf, readersOf, runOrder, scheduleError, sourcesOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
   import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
   import FindBar from './FindBar.svelte';
   import CommandPalette, { type Command } from './CommandPalette.svelte';
   import SchemaTree from './SchemaTree.svelte';
+  import InputsPanel, { type InputDraft, type PanelInput } from './InputsPanel.svelte';
   import Sidebar from './Sidebar.svelte';
   import { refreshCatalog } from './catalog.svelte';
   import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
@@ -106,6 +107,15 @@
   const dockQuery = window.matchMedia('(min-width: 1100px)');
   let docked = $state(dockQuery.matches);
   let dataOpen = $state(dockQuery.matches && store.get(DATA, true));
+  // the right panel's tab: the notebook's inputs, or the tables
+  const SIDE_TAB = 'pintaildb-notebook-side-tab';
+  let sideTab = $state<'inputs' | 'tables'>(store.get<string>(SIDE_TAB, 'tables') === 'inputs' ? 'inputs' : 'tables');
+  // a changed input runs the cells that read it, unless turned off in the Inputs panel
+  const RUN_ON_CHANGE = 'pintaildb-notebook-run-on-change';
+  let runOnChange = $state(store.get<boolean>(RUN_ON_CHANGE, true) !== false);
+  // the input whose card the pointer is on: the cells that read it are marked
+  let hoveredInput = $state<string | null>(null);
+  let inputsPanel = $state<InputsPanel>();
   let loaded = $state(false);
   // the Untitled notebook has cells kept in this browser, so the sidebar lists it
   let scratchKept = $state(false);
@@ -795,7 +805,10 @@
   }
 
   function focusNext(id: string, direction: 'up' | 'down') {
-    const index = cells.findIndex((c) => c.id === id) + (direction === 'up' ? -1 : 1);
+    const step = direction === 'up' ? -1 : 1;
+    let index = cells.findIndex((c) => c.id === id) + step;
+    // an input shown in the panel alone is no cell to move to
+    while (index >= 0 && index < cells.length && inPanelOnly(cells[index])) index += step;
     if (index >= 0 && index < cells.length) focusCell(cells[index].id, direction === 'up' ? 'end' : 'start');
   }
 
@@ -979,20 +992,105 @@
     if (cell.source !== value) changedAt[id] = ++clock;
     cell.source = value;
     changed();
+    if (!runOnChange) return;
     const ids = usersOf(cells, id);
     if (ids.length) runList(runOrder(cells, ids));
   }
+
+  /** An input shown in the Inputs panel alone, not among the cells. */
+  function inPanelOnly(cell: NotebookCell): boolean {
+    return cell.kind === 'input' && cleanInput(cell.input).panel === true;
+  }
+
+  // the inputs the panel lists: the input cells with a name, the first of a name
+  const panelInputs: PanelInput[] = $derived.by(() => {
+    const seen = new Set<string>();
+    const out: PanelInput[] = [];
+    for (const c of cells) {
+      if (c.kind !== 'input' || !c.name || cellName(c.name) !== null || seen.has(c.name.toLowerCase())) continue;
+      seen.add(c.name.toLowerCase());
+      out.push({ id: c.id, name: c.name, value: c.source, spec: cleanInput(c.input), users: usersOf(cells, c.id).length });
+    }
+    return out;
+  });
+  // each cell's number as the page shows it: inputs in the panel alone are no cells there
+  const shown: Record<string, number> = $derived.by(() => {
+    const out: Record<string, number> = {};
+    let n = 0;
+    for (const c of cells) if (!inPanelOnly(c)) out[c.id] = ++n;
+    return out;
+  });
+  // the cells that read the input under the pointer in the panel
+  const hoveredReaders = $derived(new Set(hoveredInput ? usersOf(cells, hoveredInput) : []));
+
+  function showSide(tab: 'inputs' | 'tables') {
+    sideTab = tab;
+    store.set(SIDE_TAB, tab);
+    if (!dataOpen) toggleData();
+  }
+
+  /** Opens the Inputs panel's form for a new input `name`, of the kind cell `id`'s SQL suggests. */
+  async function createInputFor(name: string, id: string) {
+    const sql = cells.find((c) => c.id === id)?.source ?? '';
+    showSide('inputs');
+    await tick();
+    inputsPanel?.create({ name, type: guessKind(sql, name), before: id });
+  }
+
+  /** Makes an input from the panel's form: a cell after the focused one when it is to show, else at the top. */
+  function createInput(draft: InputDraft) {
+    const cell = newCell('input', draft.value);
+    cell.name = draft.name;
+    cell.input = draft.spec;
+    const before = draft.before ? cells.findIndex((c) => c.id === draft.before) : -1;
+    const at = cells.findIndex((c) => c.id === focused);
+    const index = !draft.asCell ? 0 : before >= 0 ? before : at >= 0 ? at + 1 : 0;
+    cells.splice(index, 0, cell);
+    changedAt[cell.id] = ++clock;
+    changed();
+    if (draft.asCell) document.querySelector(`[data-cell="${cell.id}"]`)?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function editInput(id: string, draft: InputDraft) {
+    const cell = cells.find((c) => c.id === id);
+    if (!cell) return;
+    cell.name = draft.name;
+    cell.input = draft.spec;
+    changed();
+    if (draft.value !== cell.source) inputChanged(id, draft.value);
+  }
+
+  function placeInput(id: string, panel: boolean) {
+    const cell = cells.find((c) => c.id === id);
+    if (!cell) return;
+    const { panel: _, ...rest } = cleanInput(cell.input);
+    cell.input = panel ? { ...rest, panel: true } : rest;
+    changed();
+    if (panel) showSide('inputs');
+    else gotoCell(id);
+  }
+
+  async function gotoCell(id: string) {
+    await tick();
+    document.querySelector(`[data-cell="${id}"]`)?.scrollIntoView({ block: 'center' });
+    focusCell(id);
+  }
+
+  // a notebook opened with inputs shown in the panel alone opens the panel on them, as they show nowhere else
+  $effect(() => {
+    void generation;
+    untrack(() => {
+      if (loaded && docked && cells.some(inPanelOnly)) {
+        sideTab = 'inputs';
+        dataOpen = true;
+      }
+    });
+  });
 
   /** Runs every cell that reads an input, and the cells that read theirs, in order. */
   function runInputUsers() {
     const ids = new Set(cells.filter((c) => c.kind === 'input').flatMap((c) => usersOf(cells, c.id)));
     runList(runOrder(cells, ids));
-  }
-
-  /** Adds an input named `name` before cell `id`, which reads `$name`. */
-  function addInputFor(name: string, id: string) {
-    const index = cells.findIndex((c) => c.id === id);
-    addCell(Math.max(0, index), 'input', '', name);
   }
 
   /** Runs the cells that read cell `id`'s name, and those that read theirs, each after the cells it reads; with `self`,
@@ -1447,7 +1545,7 @@
       {/if}
     </div>
     <button class="icon wide" type="button" onclick={() => (dialog = { kind: 'keys' })} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
-    <button class="icon tables-toggle" class:on={dataOpen} type="button" onclick={toggleData} aria-label="Show or hide the tables" aria-expanded={dataOpen} title="Tables and columns"
+    <button class="icon tables-toggle" class:on={dataOpen} type="button" onclick={toggleData} aria-label="Show or hide the inputs and tables" aria-expanded={dataOpen} title="Inputs, tables and columns"
       ><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M1.75 6.25h12.5M1.75 9.75h12.5M6 6.25v7" fill="none" stroke="currentColor" stroke-width="1.2" /></svg></button>
     {#if conn.kind === 'ready'}
       <span
@@ -1541,13 +1639,14 @@
     {:else if loaded}
       {#key generation}
       {#each cells as cell, i (cell.id)}
+        {#if !inPanelOnly(cell)}
         <div class="add" role="group" aria-label="Add a cell">
           <button type="button" onclick={() => addCell(i, 'sql')}>+ SQL</button>
           <button type="button" onclick={() => addCell(i, 'markdown')}>+ Markdown</button>
           <button type="button" onclick={() => addCell(i, 'input')}>+ Input</button>
           <button type="button" onclick={() => addCell(i, 'run')} title="A cell that runs another notebook's cells here">+ Run notebook</button>
         </div>
-        <section data-cell={cell.id} class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {i + 1}">
+        <section data-cell={cell.id} class="cell" class:reads-hovered={hoveredReaders.has(cell.id)} class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {shown[cell.id]}">
           {#if cell.kind === 'sql'}
             <SqlCell
               bind:this={refs[cell.id]}
@@ -1585,7 +1684,7 @@
               onrunreaders={() => runReaders(cell.id)}
               namedCell={(n) => cells.some((c) => c.id !== cell.id && c.kind === 'sql' && c.name?.toLowerCase() === n.toLowerCase())}
               onrunnamed={(n) => runNamedThen(n, cell.id)}
-              onaddinput={(n) => addInputFor(n, cell.id)}
+              onaddinput={(n) => createInputFor(n, cell.id)}
               stale={staleWhy(cell)}
               output={cell.output}
               onstart={() => (started[cell.id] = ++clock)}
@@ -1654,7 +1753,7 @@
             />
           {/if}
           <!-- after the cell, so Tab reaches Run and the editor first; it is shown at the top right all the same -->
-          <div class="tools" role="toolbar" aria-label="Cell {i + 1}">
+          <div class="tools" role="toolbar" aria-label="Cell {shown[cell.id]}">
             <button type="button" onclick={() => moveCell(cell.id, -1)} disabled={i === 0} aria-label="Move up" title="Move the cell up">↑</button>
             <button type="button" onclick={() => moveCell(cell.id, 1)} disabled={i === cells.length - 1} aria-label="Move down" title="Move the cell down">↓</button>
             {#if cell.kind === 'sql'}
@@ -1665,13 +1764,13 @@
                 type="button"
                 id="more-{cell.id}"
                 onclick={() => openCellMenu(cell.id)}
-                aria-label="More for cell {i + 1}"
+                aria-label="More for cell {shown[cell.id]}"
                 aria-haspopup="menu"
                 aria-expanded={cellMenu === cell.id}
                 aria-controls={cellMenu === cell.id ? `menu-${cell.id}` : undefined}
                 title="More: change kind, duplicate, clear output, delete">⋯</button>
               {#if cellMenu === cell.id}
-                <div class="menu" role="menu" id="menu-{cell.id}" aria-label="Cell {i + 1}" tabindex="-1" onkeydown={cellMenuKeys}>
+                <div class="menu" role="menu" id="menu-{cell.id}" aria-label="Cell {shown[cell.id]}" tabindex="-1" onkeydown={cellMenuKeys}>
                   {#if cell.kind === 'sql' || cell.kind === 'markdown'}
                     <button type="button" role="menuitem" onclick={() => fromMenu(() => toggleKind(cell.id))}>Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}</button>
                   {/if}
@@ -1687,6 +1786,9 @@
                     <button type="button" role="menuitem" disabled={!!runAll} onclick={() => fromMenu(() => runCells(i))}>Run this and below</button>
                     <button type="button" role="menuitem" disabled={!refs[cell.id]?.hasOutput?.()} onclick={() => fromMenu(() => refs[cell.id]?.clear?.())}>Clear output</button>
                   {/if}
+                  {#if cell.kind === 'input' && cell.name && !cellName(cell.name)}
+                    <button type="button" role="menuitem" onclick={() => fromMenu(() => placeInput(cell.id, true))}>Show in the Inputs panel only</button>
+                  {/if}
                   <hr />
                   <button type="button" role="menuitem" class="danger" onclick={() => fromMenu(() => removeCell(cell.id))}>Delete <span class="key">undo: Ctrl/⌘+Z</span></button>
                 </div>
@@ -1694,6 +1796,7 @@
             </div>
           </div>
         </section>
+        {/if}
       {/each}
       {/key}
       <div class="add end">
@@ -1709,14 +1812,55 @@
     {#if !docked}
       <div class="drawer-scrim" role="presentation" onclick={() => (dataOpen = false)}></div>
     {/if}
-    <aside class="data" class:drawer={!docked} aria-label="Tables and columns">
-      <SchemaTree oninsert={insertName} onquery={queryTable} onclose={toggleData} />
+    <aside class="data" class:drawer={!docked} aria-label="Inputs and tables">
+      <div class="side-tabs">
+        <div class="tablist" role="tablist" aria-label="Right panel">
+        <button type="button" role="tab" id="side-tab-inputs" aria-selected={sideTab === 'inputs'} aria-controls="side-inputs" onclick={() => showSide('inputs')}
+          >Inputs{#if panelInputs.length}<span class="count">{panelInputs.length}</span>{/if}</button>
+        <button type="button" role="tab" id="side-tab-tables" aria-selected={sideTab === 'tables'} aria-controls="side-tables-panel" onclick={() => showSide('tables')}>Tables</button>
+        </div>
+        <button class="side-close" type="button" onclick={toggleData} aria-label="Hide the panel" title="Hide the panel">✕</button>
+      </div>
+      {#if sideTab === 'inputs'}
+        <div id="side-inputs" role="tabpanel" aria-labelledby="side-tab-inputs">
+          <InputsPanel
+            bind:this={inputsPanel}
+            inputs={panelInputs}
+            {runOnChange}
+            onrunonchange={(run) => {
+              runOnChange = run;
+              store.set(RUN_ON_CHANGE, run);
+            }}
+            nameTaken={(n, except) => cells.some((c) => c.id !== except && c.name?.toLowerCase() === n.toLowerCase())}
+            oncommit={inputChanged}
+            onspec={(id, spec) => {
+              const cell = cells.find((c) => c.id === id);
+              if (cell) {
+                cell.input = spec;
+                changed();
+              }
+            }}
+            oncreate={createInput}
+            onedit={editInput}
+            ondelete={(id) => {
+              hoveredInput = null;
+              removeCell(id);
+            }}
+            onplace={placeInput}
+            ongoto={gotoCell}
+            onhover={(id) => (hoveredInput = id)} />
+        </div>
+      {:else}
+        <div id="side-tables-panel" role="tabpanel" aria-labelledby="side-tab-tables">
+          <SchemaTree oninsert={insertName} onquery={queryTable} />
+        </div>
+      {/if}
     </aside>
   {/if}
 
   <footer class="status">
     {#if conn.kind === 'ready'}
-      <span>PintailDB {conn.info.version}</span><span>{cells.length} {cells.length === 1 ? 'cell' : 'cells'}</span>
+      <span>PintailDB {conn.info.version}</span><span>{Object.keys(shown).length} {Object.keys(shown).length === 1 ? 'cell' : 'cells'}</span>
       {#if conn.info.shared}
         <span class="who">
           {conn.info.shared.user}
@@ -1854,7 +1998,16 @@
 <style>
   .app { display: grid; grid-template-rows: auto 1fr auto; height: 100%; }
   /* the tables panel: the third column, or a drawer from the right */
-  .data { border-left: 1px solid var(--line); background: var(--panel); padding: 14px 12px; overflow-y: auto; font-size: 14px; min-width: 0; }
+  .data { border-left: 1px solid var(--line); background: var(--panel); padding: 0 12px 14px; overflow-y: auto; font-size: 14px; min-width: 0; }
+  .side-tabs { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 2px; margin: 0 -12px 12px; padding: 6px 8px 0; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .side-tabs [role='tab'] { font: 600 13px Inter, system-ui, sans-serif; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--mute); padding: 8px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+  .side-tabs [role='tab'][aria-selected='true'] { color: var(--ink); border-bottom-color: var(--kw); }
+  .side-tabs [role='tab']:focus-visible, .side-close:focus-visible { outline: 2px solid var(--kw); outline-offset: -2px; }
+  .side-tabs .tablist { display: flex; gap: 2px; }
+  .side-tabs .count { font-weight: 500; font-size: 11.5px; color: var(--mute); }
+  .side-close { margin-left: auto; border: 1px solid transparent; background: none; color: var(--mute); border-radius: 6px; padding: 2px 7px; cursor: pointer; }
+  .side-close:hover { border-color: var(--line); color: var(--ink); }
+  .cell.reads-hovered { outline: 2px solid var(--kw); outline-offset: 2px; }
   .data.drawer { position: fixed; top: 51px; bottom: 0; right: 0; width: min(340px, 90vw); z-index: 10; box-shadow: -8px 0 24px rgb(0 0 0 / 0.12); }
   .tables-toggle.on { color: var(--cell-on-bar); }
   .skip { position: absolute; left: 8px; top: -60px; z-index: 40; background: var(--ink); color: var(--bg); padding: 8px 12px; border-radius: 8px; }

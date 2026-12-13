@@ -385,3 +385,27 @@ fn a_connection_the_notebook_names_but_the_machine_lacks_stops_the_run() {
     // no cell ran
     assert!(!String::from_utf8_lossy(&ran.stdout).contains("cell 1"));
 }
+
+/// A number input with a range takes no `--set` value outside it, as the page takes none; an input shown in the
+/// Inputs panel alone is an input all the same.
+#[test]
+fn a_value_outside_an_inputs_range_is_refused() {
+    let dir = temp_dir();
+    let notebook = write(
+        &dir,
+        "discount.pnb",
+        json!([
+            { "kind": "input", "name": "discount", "source": "0.1",
+              "input": { "type": "number", "min": 0, "max": 1, "label": "Discount rate", "panel": true } },
+            { "kind": "sql", "source": "SELECT 100 * (1 - $discount) AS net" },
+        ]),
+    );
+    let path = notebook.to_str().unwrap();
+    let report = dir.join("out.md");
+    let out = report.to_str().unwrap();
+    assert_eq!(run(&[path, "--run", "--set", "discount=0.25", "--report", out]), 0);
+    assert!(std::fs::read_to_string(&report).unwrap().contains("75"));
+    assert_eq!(run(&[path, "--run", "--set", "discount=1.5"]), 1);
+    assert_eq!(run(&[path, "--run", "--set", "discount=-1"]), 1);
+    assert_eq!(run(&[path, "--run", "--set", "discount=1"]), 0);
+}

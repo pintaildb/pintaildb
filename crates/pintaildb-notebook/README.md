@@ -164,6 +164,8 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/RunButton.svelte` | The round run / stop button at the left of a SQL cell and a run cell. |
 | `web/src/MarkdownCell.svelte` | A Markdown cell, shown rendered and edited on double-click or Enter. |
 | `web/src/InputCell.svelte` | An input cell: a value SQL cells read as `$name`; changing it runs the cells that read it. |
+| `web/src/InputControl.svelte` | The control that sets an input's value (a field, a switch, a choice's pills or list), shared by the cell and the Inputs panel; a number out of range is not kept. |
+| `web/src/InputsPanel.svelte` | The Inputs panel: each input as a card, the New input and Change form, and moving an input between the panel and the cells. |
 | `web/src/RunCell.svelte` | A run cell: picks another notebook of the folder and its inputs, and runs it on this connection. |
 | `web/src/Editor.svelte` | The CodeMirror 6 editor of a SQL or Markdown cell, with the run keys and error marks. |
 | `web/src/ResultGrid.svelte` | The rows of a result, drawn only where in view, fetching more pages as it scrolls. |
