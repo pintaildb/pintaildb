@@ -12,6 +12,9 @@
   cell's last statement runs again grouped by the chart's x and split column, with the cell's inputs and the table's
   filter. Before, sums and counts were of the rows loaded, and **Load all rows** went to 1,000,000 rows at most. A
   chart of every row as a point is an even sample of 50,000 rows.
+- An HTML report made with `pintaildb notebook FILE --run --report` has the charts of the cells that show their Chart
+  tab, of every row of the result, drawn by the notebook itself without a browser. Before, such a report had no
+  charts.
 
 ## 0.1.3
 

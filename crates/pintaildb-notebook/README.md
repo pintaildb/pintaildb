@@ -86,7 +86,9 @@ a result the page hasn't all of (`/api/chart`: the statement grouped by the char
 **Headless runs are the same runs.** `--run` (`headless.rs`) runs the cells in order as Run all does in the page:
 inputs set first (saved values, or `--set NAME=VALUE`), named cells' views made, run cells run in place. The first
 failing cell stops the run with exit code 1. `--report FILE` writes what the cells show as one HTML file with no
-script or as Markdown, without charts, which only the page draws.
+script or as Markdown. A cell showing its Chart tab has its chart in the HTML report: worked out of every row by
+`chart_sql`, plotted by the page's rules and drawn as SVG by `chart.rs`, since FacetViz needs a browser to lay text
+out.
 
 **The web app is built into the binary.** `build.rs` embeds every file of `web/dist` (the output of
 `npm run build`) as the `ASSETS` table. `web/dist` is not in git and cargo doesn't build it, so the build serves
@@ -121,6 +123,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/params.rs` | Inputs: `setup` sets each input as a connection variable from a checked `literal`, and `rewrite` / `inline` turn `$name` in a cell into `getvariable('name')`. |
 | `src/location.rs` | `locate`: reads the `LINE n:` and caret lines of an engine error back into a line and column of the cell's SQL for the editor to mark. |
 | `src/format.rs` | `format`: formats SQL (keywords in capitals, a clause a line, long lists and conditions one item a line), changing only whitespace and keyword case. |
+| `src/chart.rs` | Charts for a report made without a browser: the spec a cell saved or the page would suggest (`spec_of`), plotted from the rows `chart_sql` works out (`plot`, the page's rules), drawn as one SVG in the page's light colours (`svg`). |
 | `src/headless.rs` | `pintaildb notebook FILE --run`: `main` runs the cells in order without a browser, exits 1 on the first failure, and writes a report with `report_html` or `report_markdown`. |
 | `src/server.rs` | `Server`: the notebook served in the background of another program, on files it opens or a database already open, until `stop`. |
 | `src/state.rs` | `Store`: keeps the cells of the Untitled notebook in the user's data folder (`default_dir`, or `PINTAILDB_NOTEBOOK_DATA`). |
@@ -137,7 +140,7 @@ The Rust and web sources, their tests, and the build files.
 | `tests/chain.rs` | Run cells: one notebook running another's cells on its connection, with saved or given inputs and the views of named cells. |
 | `tests/explore.rs` | The schema, a cell's plan, and exports. |
 | `tests/chart.rs` | Charts worked out by the engine: aggregates of every row, the split column's first values, a sample of every row, the filter and inputs. |
-| `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown. |
+| `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown, with the charts of cells showing them. |
 | `tests/serve.rs` | The server over real HTTP: the web app's files, the token on `/api`, and the `Host` check. |
 
 ### Web app (`web/src/`)

@@ -26,6 +26,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 mod chain;
+pub mod chart;
 pub mod explore;
 mod format;
 pub mod headless;
@@ -948,7 +949,7 @@ async fn values(State(app): State<Arc<App>>, Json(request): Json<ValuesRequest>)
 }
 
 /// `sql` reading the inputs `params` ([`params`]), which are set on the notebook's connection first.
-fn with_inputs(kernel: &Kernel, sql: &str, params: &[params::Param]) -> Result<String, Failure> {
+pub(crate) fn with_inputs(kernel: &Kernel, sql: &str, params: &[params::Param]) -> Result<String, Failure> {
     if params.is_empty() {
         return Ok(sql.to_string());
     }

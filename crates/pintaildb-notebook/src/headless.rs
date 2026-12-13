@@ -5,7 +5,8 @@
 //! the notebook, or those `--set` gives), a named cell's view made for the cells after it, a run cell's notebook run
 //! in its place. The first cell that fails stops the run; the exit code is then 1. `--report FILE` writes what the
 //! cells show, as the page's **Export as a report…** does: HTML (one file, no script, nothing fetched) or Markdown.
-//! Charts are drawn in the page only, so a report made here has none.
+//! A SQL cell whose Chart tab is open has its chart in an HTML report: worked out of every row by the engine and
+//! drawn as SVG here ([`crate::chart`]), as the page's report has the chart the page draws.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -17,10 +18,10 @@ use pintaildb::arrow::datatypes::{DataType, SchemaRef};
 use pintaildb::arrow::util::display::{ArrayFormatter, FormatOptions};
 
 use crate::chain;
-use crate::kernel::{MAX_PAGE_ROWS, Page};
+use crate::kernel::{Failure, MAX_PAGE_ROWS, Page};
 use crate::notebooks::{Cell, CellKind, Refusal};
 use crate::params::Param;
-use crate::{App, CellRun, named, params, run_cell};
+use crate::{App, CellRun, chart, explore, named, params, run_cell};
 
 /// The most rows of a result a report shows.
 pub const MAX_REPORT_ROWS: usize = 1000;
@@ -188,6 +189,17 @@ pub struct Rows {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Option<String>>>,
     pub total: usize,
+    /// the chart, when the cell shows its Chart tab
+    pub chart: Option<Charted>,
+}
+
+/// A cell's chart in the report.
+#[derive(Debug)]
+pub enum Charted {
+    /// the SVG, and the line under it
+    Drawn { svg: String, caption: String },
+    /// why there is none
+    Failed(String),
 }
 
 #[derive(Debug)]
@@ -378,7 +390,62 @@ fn run_sql(app: &App, number: usize, cell: &Cell, inputs: &[Param], setup: &str,
     }
     let rows_text = plural(total as u128, "row");
     println!("{number}{rows_text}, {} ms", group(elapsed.as_millis()));
-    Shown::Rows(Rows { columns, rows, total })
+    let chart = chart_open(cell).then(|| chart_of(app, cell, inputs, &page));
+    Shown::Rows(Rows {
+        columns,
+        rows,
+        total,
+        chart,
+    })
+}
+
+/// Whether the cell shows its Chart tab (its saved view's `tab`).
+fn chart_open(cell: &Cell) -> bool {
+    cell.view.as_ref().and_then(|v| v.get("tab")).and_then(|t| t.as_str()) == Some("chart")
+}
+
+/// How wide and high a chart is in the report, as the page's report draws it.
+const CHART_WIDTH: f64 = 760.0;
+const CHART_HEIGHT: f64 = 340.0;
+
+/// The chart of the cell's result, `first` its first page: of every row, worked out by the engine.
+fn chart_of(app: &App, cell: &Cell, inputs: &[Param], first: &Page) -> Charted {
+    let columns = chart::columns_of(&first.schema);
+    let saved = cell.view.as_ref().and_then(|v| v.get("chart"));
+    let Some(spec) = chart::spec_of(saved, &columns, &first.batches) else {
+        return Charted::Failed("There are no columns to chart.".into());
+    };
+    let rows = (|| -> Result<Vec<RecordBatch>, String> {
+        let text = |failure: Failure| match failure {
+            Failure::Sql(e) => e.message,
+            Failure::Gone | Failure::Cut(_) => "the result was closed".into(),
+            Failure::Stopped => "the kernel thread stopped".into(),
+        };
+        let sql = crate::with_inputs(&app.kernel, &cell.source, inputs).map_err(text)?;
+        let statement = explore::last_statement(&app.database, &sql).map_err(|e| e.message)?;
+        if explore::refuse_chart(&statement).is_some() {
+            return Err("only a query's result has a chart".into());
+        }
+        let source = explore::refined(&statement, &explore::Refine::default());
+        let charted = explore::chart_sql(&source, &chart::chart_by(&spec, &columns))?;
+        explore::run_to_end(&app.kernel, &charted).map_err(text)
+    })();
+    let plotted = rows.and_then(|rows| chart::plot(&rows, &spec, &columns));
+    match plotted {
+        Ok(p) => {
+            let mut caption = format!("Charted from all {} of the result", plural(p.rows as u128, "row"));
+            if !p.notes.is_empty() {
+                caption.push_str("; ");
+                caption.push_str(&p.notes.join("; "));
+            }
+            caption.push('.');
+            Charted::Drawn {
+                svg: chart::svg(&p, CHART_WIDTH, CHART_HEIGHT),
+                caption,
+            }
+        }
+        Err(message) => Charted::Failed(message),
+    }
 }
 
 /// "cell 3: " for the line printed, "cell 3 (by_region): " for a named cell.
@@ -457,13 +524,7 @@ pub fn first_rows(
             }
         })
         .collect();
-    // dates and times as the engine writes them: a space, not a `T`, and only the digits of the fraction there are
-    let options = FormatOptions::new()
-        .with_date_format(Some("%Y-%m-%d"))
-        .with_datetime_format(Some("%Y-%m-%d %H:%M:%S%.f"))
-        .with_timestamp_format(Some("%Y-%m-%d %H:%M:%S%.f"))
-        .with_timestamp_tz_format(Some("%Y-%m-%d %H:%M:%S%.f%:z"))
-        .with_time_format(Some("%H:%M:%S%.f"));
+    let options = format_options();
     let mut rows = Vec::new();
     for batch in batches {
         if rows.len() >= keep {
@@ -496,7 +557,18 @@ pub fn first_rows(
     (columns, rows)
 }
 
-fn is_numeric(data_type: &DataType) -> bool {
+/// Values as text, dates and times as the engine writes them: a space, not a `T`, and only the digits of the fraction
+/// there are.
+pub(crate) fn format_options() -> FormatOptions<'static> {
+    FormatOptions::new()
+        .with_date_format(Some("%Y-%m-%d"))
+        .with_datetime_format(Some("%Y-%m-%d %H:%M:%S%.f"))
+        .with_timestamp_format(Some("%Y-%m-%d %H:%M:%S%.f"))
+        .with_timestamp_tz_format(Some("%Y-%m-%d %H:%M:%S%.f%:z"))
+        .with_time_format(Some("%H:%M:%S%.f"))
+}
+
+pub(crate) fn is_numeric(data_type: &DataType) -> bool {
     data_type.is_numeric()
 }
 
@@ -621,6 +693,16 @@ pub fn report_html(title: &str, cells: &[ReportCell], options: &ReportOptions, m
                     Shown::Error(message) => out.push(format!("<pre class=\"error\">{}</pre>", escape(message))),
                     Shown::Summary(summary) => out.push(format!("<p class=\"note\">{}</p>", escape(summary))),
                     Shown::Rows(r) => {
+                        match &r.chart {
+                            Some(Charted::Drawn { svg, caption }) => out.push(format!(
+                                "<figure class=\"chart\">{svg}<figcaption>{}</figcaption></figure>",
+                                escape(caption)
+                            )),
+                            Some(Charted::Failed(why)) => {
+                                out.push(format!("<p class=\"note\">No chart: {}</p>", escape(why)))
+                            }
+                            None => {}
+                        }
                         out.push(format!(
                             "<p class=\"note\">{}</p>",
                             escape(&rows_line(r.total, r.rows.len()))
@@ -802,6 +884,9 @@ section { margin: 18px 0; }
 .sql { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; white-space: pre-wrap; }
 .error { margin: 8px 0 0; color: var(--err); white-space: pre-wrap; background: #fdecea; border-radius: 8px; padding: 10px 12px; }
 .note { margin: 8px 0 4px; color: var(--mute); font-size: 13px; }
+.chart { margin: 10px 0; }
+.chart svg { max-width: 100%; height: auto; }
+.chart figcaption { color: var(--mute); font-size: 12.5px; margin-top: 4px; }
 .scroll { overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
 table { border-collapse: collapse; font-size: 13px; width: max-content; min-width: 100%; }
 thead th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 600; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
