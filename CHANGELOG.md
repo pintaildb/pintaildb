@@ -10,6 +10,14 @@
   back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
   outside the input's range.
 
+### Performance
+
+- `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the
+  scan skips more row groups by their statistics, and it checks each row group without parsing the file's footer
+  again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by
+  `file_row_number`, as does a `WHERE` on `file_row_number`. A Top-N on a 30M-row file took 0.8 s and now takes
+  0.08 s. `EXPLAIN ANALYZE` counts the row groups these skip.
+
 ## 0.1.3
 
 ### Changes that may need attention

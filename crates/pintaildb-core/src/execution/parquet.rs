@@ -198,6 +198,13 @@ impl ParquetScanData {
         at.checked_sub(first).and_then(|i| self.virtual_columns.get(i)).copied()
     }
 
+    /// Whether the output column at `at` is the row number of the rows in their file: `file_row_number` as an
+    /// option of `read_parquet`, or the virtual column.
+    pub fn is_file_row_number(&self, at: usize) -> bool {
+        (self.file_row_number && at == self.names.len())
+            || self.virtual_column_at(at) == Some(crate::execution::multi_file::VirtualColumn::FileRowNumber)
+    }
+
     /// Whether the output column at `at` has one value for each file, which [`Self::known_value`] gives.
     pub fn is_known_per_file(&self, at: usize) -> bool {
         self.known_column(at).is_some()
@@ -1769,26 +1776,30 @@ fn row_groups_to_scan(
     path: &str,
     only: Option<usize>,
 ) -> Option<Vec<usize>> {
-    let filter = filter?;
-    // the rows are numbered as they are read
-    let mut numbers = Vec::new();
-    if scan.file_row_number {
-        numbers.push(scan.names.len());
-    }
-    let first_virtual = scan.output_types().len() - scan.virtual_columns.len();
-    for (at, column) in scan.virtual_columns.iter().enumerate() {
-        if *column == crate::execution::multi_file::VirtualColumn::FileRowNumber {
-            numbers.push(first_virtual + at);
-        }
-    }
-    fn reads(expr: &crate::planner::expression::BoundExpr, columns: &[usize]) -> bool {
-        matches!(expr.kind, crate::planner::expression::BoundExprKind::Reference(at) if columns.contains(&at))
-            || expr.children().into_iter().any(|child| reads(child, columns))
-    }
-    // the row numbers are those of the rows read (`RowMap`), but a filter on them has no statistics to prune by
-    if reads(filter, &numbers) {
+    // the join filters whose build side is done (`DynamicFilter` of a join), which `prune` leaves out as they have no
+    // keys when the scan is planned: checked apart, by the bounds of the row group alone
+    let joins: Vec<&crate::planner::expression::BoundExpr> = scan
+        .filters
+        .iter()
+        .filter(|f| {
+            matches!(&f.kind, crate::planner::expression::BoundExprKind::JoinFilter { filter, .. } if filter.is_active())
+        })
+        .collect();
+    if filter.is_none() && joins.is_empty() {
         return None;
     }
+    // the rows of each row group are numbered from where it starts in the file (`RowMap` keeps those numbers when
+    // row groups are skipped), so a filter on the row numbers rules out the row groups outside the rows it keeps:
+    // the rows a semi join of a Top-N's late materialization fetches (`ParquetReader` with a `file_row_number` filter)
+    let starts: Vec<u64> = metadata
+        .row_groups()
+        .iter()
+        .scan(0u64, |start, group| {
+            let at = *start;
+            *start += group.num_rows().max(0) as u64;
+            Some(at)
+        })
+        .collect();
     let top = TopLeaves::of(metadata);
     let leaves: Vec<Option<usize>> = (0..scan.names.len())
         .map(|column| statistics_leaf(scan, metadata, &top, column, path))
@@ -1828,6 +1839,18 @@ fn row_groups_to_scan(
                     .clone()
             };
             let zone = |at: usize| -> Option<crate::catalog::ColumnZone> {
+                if scan.is_file_row_number(at) {
+                    let rows = group.num_rows().max(0) as u64;
+                    if rows == 0 {
+                        return None;
+                    }
+                    let first = starts[*index];
+                    return Some(crate::catalog::ColumnZone {
+                        min: Some(Value::bigint(first as i64)),
+                        max: Some(Value::bigint((first + rows - 1) as i64)),
+                        ..Default::default()
+                    });
+                }
                 if let Some((leaf, element)) = element_leaves.get(at).and_then(Option::as_ref) {
                     // `TransformColumnStatistics` of a LIST or MAP: unknown validity, the elements' statistics
                     let elements = group_zone(metadata, group, *leaf, element, scan.page_pruning.can_have_nan)?;
@@ -1861,6 +1884,15 @@ fn row_groups_to_scan(
                     unknown: false,
                     ..Default::default()
                 })
+            };
+            if joins
+                .iter()
+                .any(|join| crate::execution::zone_map::never_true(&zone, join))
+            {
+                return false;
+            }
+            let Some(filter) = filter else {
+                return true;
             };
             // a filter on one floating point column that may hold NaN: its bounds and NaN are ruled out apart
             let floats_ruled_out = page_index::column_filters(filter).into_iter().any(|(column, exprs)| {
@@ -3208,21 +3240,35 @@ fn join_filters_rule_out(
 }
 
 /// Whether the boundary a Top-N above has now rules out every row of row group `group`, by its statistics.
+/// `opened` is the file as it was opened, whose footer is used; without one the footer is read.
 fn top_n_rules_out(
     scan: &ParquetScanData,
     filter: Option<&crate::planner::expression::BoundExpr>,
     path: &str,
     group: usize,
+    opened: Option<&OpenedFile>,
 ) -> bool {
-    let Ok((metadata, _)) = read_metadata(path) else {
-        return false;
+    // the footer is parsed once for the file, not for each row group: a scan checks every row group
+    let read;
+    let metadata: &ParquetMetaData = match opened.and_then(|opened| opened.reader.as_ref()) {
+        Some(reader) => reader.metadata(),
+        None => match read_metadata(path) {
+            Ok((metadata, _)) => {
+                read = metadata;
+                &read
+            }
+            Err(_) => return false,
+        },
     };
+    if group >= metadata.num_row_groups() {
+        return false;
+    }
     let row_group = metadata.row_group(group);
-    let top = TopLeaves::of(&metadata);
+    let top = TopLeaves::of(metadata);
     let zone = |at: usize| -> Option<crate::catalog::ColumnZone> {
-        let leaf = statistics_leaf(scan, &metadata, &top, at, path)?;
+        let leaf = statistics_leaf(scan, metadata, &top, at, path)?;
         group_zone(
-            &metadata,
+            metadata,
             row_group,
             leaf,
             scan.types.get(at)?,
@@ -3250,6 +3296,8 @@ pub struct PhysicalParquetScan {
     pub logger: Option<Arc<crate::logging::LogTarget>>,
     /// the files the scan opened (`MultiFileGlobalState::files_opened`), by their index
     pub opened: Mutex<Vec<bool>>,
+    /// the row groups a Top-N's boundary ruled out as the scan came to them, which it did not read
+    pub top_n_skipped: std::sync::atomic::AtomicUsize,
 }
 
 impl PhysicalParquetScan {
@@ -4286,8 +4334,9 @@ impl PhysicalParquetScan {
         };
         if read_ahead.top_n
             && let Some(group) = group
-            && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group)
+            && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group, Some(&opened))
         {
+            self.top_n_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let info = [("file", path.to_string()), ("row_group_id", group.to_string())];
             crate::logging::log_physical_operator(logger, "ParquetReader", "SkipRowGroup", &info);
             return Ok(Produced::Job(batch, job, Vec::new()));
@@ -4343,8 +4392,9 @@ impl PhysicalParquetScan {
         let logger = read_ahead.logger.as_ref();
         if read_ahead.top_n
             && let Some(group) = job.group
-            && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group)
+            && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group, job.state.opened.as_ref())
         {
+            self.top_n_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             job.state.reader = None;
             job.state.memory = None;
             self.finish_row_group(&mut job.state, path, logger);
@@ -4478,7 +4528,13 @@ impl PhysicalOperator for PhysicalParquetScan {
             let (metadata, _) = read_metadata(path).ok()?;
             let groups = metadata.num_row_groups();
             total += groups;
-            if self.prune.is_none() {
+            // the join filters, which `prune` leaves out, rule row groups out too once their joins have keys
+            let joins = self
+                .scan
+                .filters
+                .iter()
+                .any(|f| matches!(f.kind, crate::planner::expression::BoundExprKind::JoinFilter { .. }));
+            if self.prune.is_none() && !joins {
                 scanned += groups;
                 continue;
             }
@@ -4491,6 +4547,8 @@ impl PhysicalOperator for PhysicalParquetScan {
                 Err(_) => groups,
             };
         }
+        // and those a Top-N's boundary ruled out as the scan came to them
+        let scanned = scanned.saturating_sub(self.top_n_skipped.load(std::sync::atomic::Ordering::Relaxed));
         (total > 0).then_some((scanned, total))
     }
     /// `ParquetScanFunction::ParquetScanParallelStateNext`: a row group of a file is a morsel, in the order of the
@@ -4588,7 +4646,16 @@ impl PhysicalOperator for PhysicalParquetScan {
                         state.file += 1;
                         continue;
                     };
-                    if top_n && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group) {
+                    if top_n
+                        && top_n_rules_out(
+                            &self.scan,
+                            self.filter.as_ref(),
+                            path,
+                            group,
+                            state.opened.as_ref().filter(|opened| opened.file == state.file),
+                        )
+                    {
+                        self.top_n_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let info = [("file", path.to_string()), ("row_group_id", group.to_string())];
                         crate::logging::log_physical_operator(logger.as_ref(), "ParquetReader", "SkipRowGroup", &info);
                         continue;

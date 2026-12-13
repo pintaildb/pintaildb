@@ -658,6 +658,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 prune,
                 logger: crate::logging::current_file_logger(),
                 opened: Default::default(),
+                top_n_skipped: Default::default(),
             })
         }
         LogicalOperatorKind::CopyToParquet { path, names, options } => Box::new(
