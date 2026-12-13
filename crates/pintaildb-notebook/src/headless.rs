@@ -143,6 +143,26 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
             return 1;
         }
     };
+    // a connection the notebook reads with that this machine lacks: say so before a cell fails on it
+    match crate::connections::missing(&app.kernel, &notebook.connections) {
+        Ok(missing) if !missing.is_empty() => {
+            eprintln!(
+                "pintaildb notebook: {path} reads with {} {}, which {} not set up here: add {} in the notebook's \
+                 Connections panel, or with CREATE PERSISTENT SECRET",
+                if missing.len() == 1 {
+                    "connection"
+                } else {
+                    "connections"
+                },
+                missing.join(", "),
+                if missing.len() == 1 { "is" } else { "are" },
+                if missing.len() == 1 { "it" } else { "them" },
+            );
+            return 1;
+        }
+        Ok(_) => {}
+        Err(_) => eprintln!("pintaildb notebook: the connections couldn't be listed; running anyway"),
+    }
     let started = Instant::now();
     let started_at = SystemTime::now();
     let run = run_cells(

@@ -368,6 +368,36 @@ Dropping the same file again uses the copy that is there; another file with the 
 `sales-2.csv`. A file in the folder is never overwritten. The largest file you can drop is 4 GiB. For larger files, or
 to read a file where it is, write its path in a cell.
 
+### Connections
+
+Files in cloud storage and behind web servers are read by their URL, as `SELECT * FROM 's3://sales/2026/*.parquet'`,
+`FROM 'az://lake/orders.csv'` or `FROM iceberg_scan('s3://lake/orders')`. The **Connections** section of the sidebar
+keeps the credentials they need:
+
+| Kind | URLs | Credentials |
+|---|---|---|
+| Amazon S3, and S3-compatible storage (MinIO, Ceph) | `s3://` | an access key (with a region, an endpoint, a session token), or the AWS credential chain (environment, `~/.aws`, SSO, instance role) |
+| Cloudflare R2 | `r2://` | an account ID and an access key |
+| Google Cloud Storage | `gs://`, `gcs://` | an HMAC key |
+| Azure Blob Storage | `az://`, `azure://`, `abfss://` | a connection string, the Azure credential chain (`az login`, managed identity, environment), or a service principal |
+| HTTP(S) | `https://`, `http://` | a bearer token |
+
+**Add** asks for a name, the kind and its credentials, and the URLs it is for (`s3://sales/`): a URL uses the
+connection whose URL is the longest start of it, and a connection with none is for every URL of its kind. **Check a
+URL**, in the same form, says which connection a URL would use and lists the first files there.
+
+A connection is a persistent secret of the database (`CREATE PERSISTENT SECRET`), kept in a file of its own under
+`~/.pintaildb/stored_secrets` (the `secret_directory` setting), readable by you alone. So it works for every notebook,
+for `--run` and scheduled runs, and in the shell and Python, and a secret made with SQL shows in the list too. Secret
+values are never sent back to the page: the list shows them as `redacted`. Removing a connection removes it for all of
+them.
+
+The notebook file keeps only the names of the connections it uses (the box by each one; a new connection is ticked for
+the open notebook): `"connections": ["sales_s3"]`. Opened on a machine that lacks one, the section shows it as **not set
+up here**, with **Set up** to add it under that name; `--run` stops before the first cell and says which ones are
+missing (exit code 1). A `CREATE SECRET` written in a SQL cell works too, but is saved in the notebook file with its
+credentials: use the Connections section for anything you will share or commit.
+
 ## Tables and completion
 
 **Tables**, the panel on the right, lists the tables and views with their columns. The table-grid button in the
@@ -637,6 +667,8 @@ A `.pnb` file is JSON:
 
 - `schedule`, when there is one, is when `pintaildb notebook schedule` runs the notebook: a cron line in UTC
   ([Scheduled runs](#scheduled-runs)).
+- `connections`, when there are some, are the names of the [connections](#connections) the notebook reads with;
+  their credentials are never in the file.
 - `database` is the database the notebook was saved with: a path relative to the notebook's folder, an absolute
   path, or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has
   another database open; a banner says so, and **Use this database** changes it to the open one.
@@ -758,6 +790,8 @@ red what failed. Every text colour has a contrast of at least 4.5:1 with its bac
 - Requests from other web sites are refused, including through DNS rebinding (the `Host` must be this machine).
 - Markdown is shown with HTML turned off, so HTML in a notebook someone sent you is shown as text and never runs.
 - An export is downloaded once, within two minutes, from a one-time link, and then deleted.
+- Credentials given in the Connections section go to the database, which keeps them readable by you alone; the
+  server never sends them back to the page, and leaves them out of its error messages.
 
 The notebook can read and write whatever the database and SQL can (`COPY`, `ATTACH`, files you query). Open only
 notebooks you trust, as you would run only SQL scripts you trust.

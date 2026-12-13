@@ -30,6 +30,10 @@
 - A notebook as a pipeline step: `--run --set-file inputs.json` takes the inputs from a JSON object, `--output DIR`
   writes each named cell's result as Parquet (or `--output-format csv|json`), and `--json` prints a summary of the
   run (each cell's status, rows and error, the files written) on stdout.
+- Connections: the sidebar's Connections section sets up S3 (and S3-compatible), R2, Google Cloud Storage, Azure and
+  HTTP credentials as the database's persistent secrets, readable by you alone, checks which one a URL uses, and
+  marks the ones the open notebook uses. The notebook file keeps only their names; `--run` stops early, naming any
+  the machine lacks.
 
 ## 0.1.3
 

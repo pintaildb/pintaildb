@@ -400,6 +400,8 @@ export interface NotebookFile {
   results?: boolean;
   /** when `pintaildb notebook schedule` runs it: a cron line, in UTC */
   schedule?: string;
+  /** the connections it reads with, by name: their credentials are kept by the engine, not in the file */
+  connections?: string[];
   cells: NotebookCell[];
 }
 
@@ -602,6 +604,80 @@ export async function getUntitled(): Promise<Untitled | null> {
 /** `sql` laid out: clauses on lines of their own, keywords in capitals; the tokens as they are. */
 export async function formatSql(sql: string): Promise<string> {
   return (await json<{ sql: string }>('/format', { method: 'POST', body: JSON.stringify({ sql }) })).sql;
+}
+
+// Connections: the engine's persistent secrets, for cloud storage and web files.
+
+export interface ConnectionOption {
+  key: string;
+  label: string;
+  secret: boolean;
+  boolean: boolean;
+  required: boolean;
+  hint: string;
+}
+
+export interface ConnectionKind {
+  type: string;
+  label: string;
+  prefixes: string[];
+  providers: { name: string; label: string; options: ConnectionOption[] }[];
+}
+
+export interface Connection {
+  name: string;
+  type: string;
+  provider: string;
+  persistent: boolean;
+  scope: string[];
+  /** its options, secrets as `redacted` */
+  details: [string, string][];
+}
+
+export interface Connections {
+  connections: Connection[];
+  /** where persistent ones are kept */
+  directory: string | null;
+  kinds: ConnectionKind[];
+}
+
+export interface NewConnection {
+  name: string;
+  type: string;
+  provider: string;
+  scope: string[];
+  options: Record<string, string>;
+}
+
+export interface ConnectionCheck {
+  type?: string;
+  /** the connection the URL would use; none when no scope matches */
+  connection?: string;
+  files?: string[];
+  more?: boolean;
+  error?: string;
+}
+
+export async function connections(): Promise<Connections> {
+  return json<Connections>('/connections');
+}
+
+export async function addConnection(connection: NewConnection): Promise<void> {
+  const response = await send('/connections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(connection),
+  });
+  if (!response.ok) throw await failure(response);
+}
+
+export async function removeConnection(name: string): Promise<void> {
+  const response = await send(`/connections/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  if (!response.ok) throw await failure(response);
+}
+
+export async function checkConnection(path: string): Promise<ConnectionCheck> {
+  return json<ConnectionCheck>('/connections/check', { method: 'POST', body: JSON.stringify({ path }) });
 }
 
 /** The data files a cell reads by name, which a drop on the page takes. */

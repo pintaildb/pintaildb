@@ -74,6 +74,7 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
                 database: None,
                 results: false,
                 schedule: None,
+                connections: Vec::new(),
                 cells: Vec::new(),
             });
         }
@@ -159,6 +160,19 @@ pub fn diff(old: &Notebook, new: &Notebook, names: &(String, String), color: boo
         body.line(
             Paint::Head,
             &format!("schedule: {} → {}", shown(&old.schedule), shown(&new.schedule)),
+        );
+    }
+    if old.connections != new.connections {
+        let list = |names: &[String]| {
+            if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            }
+        };
+        body.line(
+            Paint::Head,
+            &format!("connections: {} → {}", list(&old.connections), list(&new.connections)),
         );
     }
     if old.results != new.results {
@@ -505,6 +519,7 @@ mod tests {
             database: None,
             results: false,
             schedule: None,
+            connections: Vec::new(),
             cells,
         }
     }

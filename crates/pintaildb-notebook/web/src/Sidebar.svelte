@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import type { Listed } from './api.svelte';
   import { store } from './notebook';
+  import Connections from './Connections.svelte';
 
   import type { OutlineItem } from './notebook';
 
@@ -22,12 +23,17 @@
     outline: OutlineItem[];
     inView: string | null;
     onjump: (id: string) => void;
+    /** the connections the open notebook uses, by name; whether it can name some (it has a file) */
+    connections: string[];
+    canUse: boolean;
+    onconnections: (names: string[]) => void;
   }
-  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, outline, inView, onjump }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, outline, inView, onjump, connections, canUse, onconnections }: Props = $props();
+  let panel = $state<Connections>();
 
   const FOLDED = 'pintaildb-notebook-folded';
-  type Section = 'notebooks' | 'outline';
-  let folded = $state<Record<Section, boolean>>({ notebooks: false, outline: false, ...store.get(FOLDED, {}) });
+  type Section = 'notebooks' | 'outline' | 'connections';
+  let folded = $state<Record<Section, boolean>>({ notebooks: false, outline: false, connections: false, ...store.get(FOLDED, {}) });
   function fold(section: Section) {
     folded[section] = !folded[section];
     store.set(FOLDED, $state.snapshot(folded));
@@ -130,6 +136,20 @@
         </ul>
       </nav>
     {/if}
+  </section>
+
+  <section>
+    <div class="head">
+      <h2>
+        <button class="fold" type="button" onclick={() => fold('connections')} aria-expanded={!folded.connections} aria-controls="side-connections">{@render chevron(folded.connections)}Connections</button>
+      </h2>
+      <span class="tools">
+        <button class="small" type="button" onclick={() => panel?.add()} aria-label="Add a connection">Add</button>
+      </span>
+    </div>
+    <div hidden={folded.connections}>
+      <Connections bind:this={panel} used={connections} onused={onconnections} {canUse} />
+    </div>
   </section>
 </aside>
 
