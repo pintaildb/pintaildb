@@ -62,6 +62,26 @@ group never leave the decoder. The setting `parquet_aggregate_in_scan` (default 
   `AggregateFunction::add_totals` adds each row's totals into its group's state, as `combine_states` puts two
   threads' states together, with the same overflow checks. Such a chunk is never spilled with the rows.
 
+## Filters as the decoder reads (phase 570)
+
+A scan's filter conjuncts on one column each (`ScanFilters::columns`, by column) can run inside `NativeReader`, as
+the C++ reader's `PlainSelect` does, so that the rows they drop are never decoded in the other columns.
+
+- **Which** (`native_filters` in `parquet.rs`, as a file or row group is opened): the conjuncts of the first filter
+  columns, in their order, as long as each is a column of the file read as it is (no cast, no hive partition, no
+  `byte_lengths`). None when the scan reads row numbers (`file_row_number`, the virtual row number or row group
+  columns, which count the rows read) or adds up in the scan (`parquet_aggregate_in_scan`).
+- **The reader** (`NativeReader::read_filtered`): reads the first filter's column for every row and selects; each
+  next filter's column only for the rows kept so far (`ColumnReader::read_rows` with the rows to keep), and then the
+  other columns. Plain strings are still read and checked one by one, but only kept rows become strings; numbers are
+  read whole and sliced. A filter that fails (a cast, say) is left to the scan, which runs it again over the rows kept
+  and raises its error, as before.
+- **The scan** (`ScanFilters::apply` with `NativeFiltered`): runs the filters the reader did not, and counts the ones
+  it did for the prefetch statistics (`filters_used`, `eliminated`, `had_match`).
+
+Of a 10M-row file, `d > 0.9` with a string column read: 272 ms to 232 ms, where C++ takes 168 ms (snappy, and the
+filter's own compare, are most of the rest). A filter that keeps 90% of the rows is as fast as before.
+
 ## Later phases
 
 1. TIMESTAMP and TIME of every unit, FIXED_LEN_BYTE_ARRAY decimals and UUIDs, BLOB.

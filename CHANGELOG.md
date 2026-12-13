@@ -28,6 +28,10 @@
 - `GROUP BY` of a few hundred to a thousand integer keys is faster: `sum` adds rows straight into their
   groups where its per-chunk banks cost more than they save, and integer keys find their slot without a lookup
   per row. A group-by of 1000 keys over a 30M-row Parquet file went from 0.50 s to 0.44 s.
+- A `WHERE` over a Parquet file reads the other columns only for the rows it keeps. The native decoder runs the
+  filters on one column each as it reads, a column at a time, and reads the next filter's column and then the rest
+  for the rows still left. Strings of rows a filter drops are never built. On a 10M-row file, `max(s)` of the rows
+  with `d > 0.9` went from 272 ms to 232 ms, and `SELECT *` of 1% of the rows from 347 ms to 306 ms.
 
 ## 0.1.3
 
