@@ -13,7 +13,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::serialized_reader::SerializedPageReader;
 use pintaildb_common::STANDARD_VECTOR_SIZE;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{DictionaryHashes, SelectionVector, Vector};
+use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, Vector};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -686,6 +686,14 @@ impl ColumnReader {
 
     /// The next `count` rows of the column, as a vector of its type.
     fn read(&mut self, count: usize) -> Result<Vector> {
+        self.read_rows(count, None)
+    }
+
+    /// The next `count` rows of the column, of which only the rows `keep` (rising) come out, where given: the rows
+    /// that filters on other columns kept (`PlainSelect`). Strings are built only for those, though every value is
+    /// still read and checked; values of other types are read whole and then selected.
+    fn read_rows(&mut self, count: usize, keep: Option<&[u32]>) -> Result<Vector> {
+        let kept = keep.map(|keep| Kept::new(keep, count));
         // strings are made at the end, from `strings`, with their own validity
         let is_string = self.column.kind == Kind::String;
         // the vector of the batch before, written over where nothing else holds it any more (`VectorCache`)
@@ -761,19 +769,45 @@ impl ColumnReader {
             match (&mut page.values, kind) {
                 (Values::Plain { pos }, Kind::String) => {
                     let rows = strings.get_or_insert_with(|| StringRows::Bytes(ByteRows::default()));
-                    let rows = to_bytes(rows, self.dictionary.as_ref(), done);
+                    let rows = to_bytes(rows, self.dictionary.as_ref(), done, kept.as_ref());
                     let buffer = rows.buffer(&page.buf);
                     let mut level = self.levels.iter();
-                    for _ in 0..take {
-                        if !all_valid && level.next().is_some_and(|&l| l == 0) {
-                            rows.rows.push(None);
-                            continue;
+                    match kept.as_ref() {
+                        None => {
+                            for _ in 0..take {
+                                if !all_valid && level.next().is_some_and(|&l| l == 0) {
+                                    rows.rows.push(None);
+                                    continue;
+                                }
+                                let (string, next) = plain_string(&page.buf[..page.end], *pos)?;
+                                check_utf8(string)?;
+                                let start = *pos + 4;
+                                rows.rows.push(Some((buffer, start, start + string.len())));
+                                *pos = next;
+                            }
                         }
-                        let (string, next) = plain_string(&page.buf[..page.end], *pos)?;
-                        check_utf8(string)?;
-                        let start = *pos + 4;
-                        rows.rows.push(Some((buffer, start, start + string.len())));
-                        *pos = next;
+                        Some(kept) => {
+                            // every string read and checked, written over the slot after the last row kept: a row
+                            // that is kept moves past its slot, without a branch on whether it is
+                            let at = rows.rows.len();
+                            rows.rows.resize(at + take + 1, None);
+                            let mut out = at;
+                            for &keep in &kept.mask[done..done + take] {
+                                let row = match !all_valid && level.next().is_some_and(|&l| l == 0) {
+                                    true => None,
+                                    false => {
+                                        let (string, next) = plain_string(&page.buf[..page.end], *pos)?;
+                                        check_utf8(string)?;
+                                        let start = *pos + 4;
+                                        *pos = next;
+                                        Some((buffer, start, start + string.len()))
+                                    }
+                                };
+                                rows.rows[out] = row;
+                                out += usize::from(keep);
+                            }
+                            rows.rows.truncate(out);
+                        }
                     }
                 }
                 (Values::Plain { pos }, kind) => {
@@ -876,15 +910,20 @@ impl ColumnReader {
                             }
                         }
                         (Dictionary::Strings { child, .. }, Some(rows)) => {
-                            let rows = to_bytes(rows, Some(dictionary), done);
+                            let rows = to_bytes(rows, Some(dictionary), done, kept.as_ref());
                             let mut next = self.indices.iter();
                             for row in 0..take {
+                                let out = kept.as_ref().is_none_or(|kept| kept.take(done + row));
                                 if !all_valid && self.levels[row] == 0 {
-                                    rows.rows.push(None);
+                                    if out {
+                                        rows.rows.push(None);
+                                    }
                                     continue;
                                 }
                                 let index = *next.next().expect("a value per valid row") as usize;
-                                rows.push_dictionary(child, index);
+                                if out {
+                                    rows.push_dictionary(child, index);
+                                }
                             }
                         }
                         (Dictionary::Values(values, _), _) => {
@@ -897,23 +936,30 @@ impl ColumnReader {
             page.rows -= take;
             done += take;
         }
+        // the rows that come out
+        let out = keep.map_or(count, <[u32]>::len);
         match strings {
             Some(StringRows::Indices(indices)) => {
                 let Some(Dictionary::Strings { child, hashes }) = &self.dictionary else {
                     // a chunk of no rows, or every row NULL in plain pages
-                    let mut nulls = Vector::new(self.column.ty.clone(), count);
-                    for row in 0..count {
+                    let mut nulls = Vector::new(self.column.ty.clone(), out);
+                    for row in 0..out {
                         nulls.validity_mut().set_invalid(row);
                     }
                     return Ok(nulls);
                 };
+                let indices = match keep {
+                    Some(keep) => keep.iter().map(|&row| indices[row as usize]).collect(),
+                    None => indices,
+                };
                 let mut dictionary = child.clone();
-                dictionary.slice(&SelectionVector::from_vec(indices), count);
+                dictionary.slice(&SelectionVector::from_vec(indices), out);
                 dictionary.set_dictionary_hashes(Arc::clone(hashes));
                 Ok(dictionary)
             }
             Some(StringRows::Bytes(rows)) => {
-                let mut flat = Vector::new(self.column.ty.clone(), count);
+                debug_assert_eq!(rows.rows.len(), out, "a string for each row kept");
+                let mut flat = Vector::new(self.column.ty.clone(), out);
                 flat.set_strs(rows.rows.iter().map(|row| match row {
                     Some(row) => rows.bytes(*row),
                     None => &[][..],
@@ -929,15 +975,43 @@ impl ColumnReader {
             None => {
                 if let (Some(indices), Some(Dictionary::Values(values, _))) = (entries, &self.dictionary) {
                     // every row of the dictionary
+                    let indices = match keep {
+                        Some(keep) => keep.iter().map(|&row| indices[row as usize]).collect(),
+                        None => indices,
+                    };
                     let mut of_dictionary = values.clone();
-                    of_dictionary.slice(&SelectionVector::from_vec(indices), count);
+                    of_dictionary.slice(&SelectionVector::from_vec(indices), out);
                     self.spare = Some(vector);
                     return Ok(of_dictionary);
                 }
                 self.spare = Some(vector.clone());
+                if let Some(keep) = keep {
+                    vector.slice(&SelectionVector::from_vec(keep.to_vec()), out);
+                }
                 Ok(vector)
             }
         }
+    }
+}
+
+/// Which rows of a batch come out of it.
+struct Kept {
+    mask: Vec<bool>,
+}
+
+impl Kept {
+    /// Of `count` rows, those of `rows`.
+    fn new(rows: &[u32], count: usize) -> Self {
+        let mut mask = vec![false; count];
+        for &row in rows {
+            mask[row as usize] = true;
+        }
+        Self { mask }
+    }
+
+    /// Whether `row` comes out.
+    fn take(&self, row: usize) -> bool {
+        self.mask[row]
     }
 }
 
@@ -947,21 +1021,26 @@ fn past_dictionary(indices: &[u32], entries: usize) -> bool {
     !indices.is_empty() && indices.iter().fold(0u32, |most, &index| most.max(index)) as usize >= entries
 }
 
-/// The rows of a batch of strings as bytes, the `done` rows before turned from dictionary indices where they were.
-fn to_bytes<'a>(rows: &'a mut StringRows, dictionary: Option<&Dictionary>, done: usize) -> &'a mut ByteRows {
+/// The rows of a batch of strings as bytes, the `done` rows before turned from dictionary indices where they were:
+/// of those, the ones `kept` keeps, where only some come out.
+fn to_bytes<'a>(
+    rows: &'a mut StringRows,
+    dictionary: Option<&Dictionary>,
+    done: usize,
+    kept: Option<&Kept>,
+) -> &'a mut ByteRows {
     if let StringRows::Indices(indices) = rows {
         let mut bytes = ByteRows::default();
-        match dictionary {
-            Some(Dictionary::Strings { child, .. }) => {
-                for &index in &indices[..done] {
-                    if (index as usize) < child.capacity() - 1 {
-                        bytes.push_dictionary(child, index as usize);
-                    } else {
-                        bytes.rows.push(None);
-                    }
-                }
+        for (row, &index) in indices[..done].iter().enumerate() {
+            if !kept.is_none_or(|kept| kept.take(row)) {
+                continue;
             }
-            _ => bytes.rows.resize(done, None),
+            match dictionary {
+                Some(Dictionary::Strings { child, .. }) if (index as usize) < child.capacity() - 1 => {
+                    bytes.push_dictionary(child, index as usize);
+                }
+                _ => bytes.rows.push(None),
+            }
         }
         *rows = StringRows::Bytes(bytes);
     }
@@ -1158,8 +1237,38 @@ fn gather(
 /// The rows of a batch the native reader read: the vector of each column read, in the order of the read roots.
 #[derive(Debug)]
 pub(super) struct NativeBatch {
+    /// the rows read
     pub rows: usize,
+    /// of each column, the rows that come out: all of those read, or those the reader's filters kept
     pub columns: Vec<Vector>,
+    /// what the reader's filters did to the batch, where it has filters
+    pub filtered: Option<NativeFiltered>,
+}
+
+impl NativeBatch {
+    /// The rows that come out: those the reader's filters kept, or all those read.
+    pub(super) fn kept(&self) -> usize {
+        self.filtered.as_ref().map_or(self.rows, |filtered| filtered.kept)
+    }
+}
+
+/// The conjuncts of a scan's filter on one column, which the reader runs as it reads (`PlainSelect` of the filters
+/// of a `TableFilterSet`): the column of the reader, its conjuncts with the column as `Reference(0)`, and which of
+/// the scan's filter columns they are (`ScanFilters::columns`).
+#[derive(Debug, Clone)]
+pub(super) struct NativeFilter {
+    pub column: usize,
+    pub exprs: Vec<crate::planner::expression::BoundExpr>,
+    pub at: usize,
+}
+
+/// What the reader's filters did to a batch: the rows they kept, which of the scan's filter columns ran, in turn
+/// (the scan runs the others), and which left no row.
+#[derive(Debug, Clone)]
+pub(super) struct NativeFiltered {
+    pub kept: usize,
+    pub ran: Vec<usize>,
+    pub emptied_by: Option<usize>,
 }
 
 impl NativeColumn {
@@ -1469,6 +1578,8 @@ pub(super) struct NativeReader {
     totals: Option<Totals>,
     /// the row group being read has a batch whose groups make too many combinations: read as rows
     as_rows: bool,
+    /// the filters run as each batch is read, by which the other columns are read for the rows they keep only
+    filters: Vec<NativeFilter>,
 }
 
 impl std::fmt::Debug for NativeReader {
@@ -1502,7 +1613,93 @@ impl NativeReader {
             aggregate,
             totals: None,
             as_rows: false,
+            filters: Vec::new(),
         }
+    }
+
+    /// The reader with `filters` to run as it reads each batch: the other columns are read for the rows they keep.
+    /// Not with an aggregate, which reads every row.
+    pub(super) fn with_filters(mut self, filters: Vec<NativeFilter>) -> Self {
+        if self.aggregate.is_none() {
+            self.filters = filters;
+        }
+        self
+    }
+
+    /// The next `rows` rows: the columns of the filters first, a filter at a time over the rows the ones before kept,
+    /// then the other columns for the rows that are left (`ParquetReader::Scan` with `PlainSelect`).
+    fn read_filtered(&mut self, rows: usize) -> Result<NativeBatch> {
+        // of each column read so far, its rows: those kept when it was read, all of them while `None`
+        let mut read: Vec<Option<(Vector, Option<Vec<u32>>)>> = vec![None; self.readers.len()];
+        // the rows kept so far, all of them while `None`
+        let mut keep: Option<Vec<u32>> = None;
+        let mut ran = Vec::new();
+        let mut emptied_by = None;
+        for filter in &self.filters {
+            if keep.as_ref().is_some_and(Vec::is_empty) {
+                break;
+            }
+            // the column for the rows the filters before kept
+            let part = self.readers[filter.column].read_rows(rows, keep.as_deref())?;
+            let mut rows_of: Vec<u32> = match &keep {
+                Some(keep) => keep.clone(),
+                None => (0..rows as u32).collect(),
+            };
+            let mut chunk = DataChunk::from_columns(vec![part.clone()], rows_of.len());
+            let mut failed = false;
+            for expr in &filter.exprs {
+                // a filter that fails is left to the scan, which runs it again and says why
+                let Ok((sel, matched)) = crate::execution::expression_executor::select(expr, &chunk) else {
+                    failed = true;
+                    break;
+                };
+                if matched != chunk.len() {
+                    rows_of = (0..matched).map(|at| rows_of[sel.get(at)]).collect();
+                    chunk.slice(&sel, matched);
+                }
+                if matched == 0 {
+                    break;
+                }
+            }
+            read[filter.column] = Some((part, keep.clone()));
+            if failed {
+                break;
+            }
+            ran.push(filter.at);
+            if rows_of.is_empty() {
+                emptied_by = Some(filter.at);
+            }
+            keep = (rows_of.len() < rows).then_some(rows_of);
+        }
+        let kept = keep.as_ref().map_or(rows, Vec::len);
+        let columns = read
+            .into_iter()
+            .zip(&mut self.readers)
+            .map(|(read, reader)| match (read, &keep) {
+                (Some((part, _)), None) => Ok(part),
+                (Some((mut part, of)), Some(keep)) => {
+                    // the rows kept, by where they are among the rows the column was read for
+                    let at: Vec<u32> = match of {
+                        None => keep.clone(),
+                        Some(of) if of.len() == kept => return Ok(part),
+                        Some(of) => {
+                            let mut from = of.iter().enumerate();
+                            keep.iter()
+                                .map(|&row| from.find(|&(_, &read)| read == row).map_or(0, |(at, _)| at as u32))
+                                .collect()
+                        }
+                    };
+                    part.slice(&SelectionVector::from_vec(at), kept);
+                    Ok(part)
+                }
+                (None, keep) => reader.read_rows(rows, keep.as_deref()),
+            })
+            .collect::<Result<_>>()?;
+        Ok(NativeBatch {
+            rows,
+            columns,
+            filtered: Some(NativeFiltered { kept, ran, emptied_by }),
+        })
     }
 
     fn next_output(&mut self) -> Result<Option<NativeOutput>> {
@@ -1530,6 +1727,11 @@ impl NativeReader {
                 continue;
             }
             let rows = self.rows.min(self.batch_size);
+            if !self.filters.is_empty() {
+                let batch = self.read_filtered(rows)?;
+                self.rows -= rows;
+                return Ok(Some(NativeOutput::Rows(batch)));
+            }
             let columns: Vec<Vector> = self
                 .readers
                 .iter_mut()
@@ -1556,7 +1758,11 @@ impl NativeReader {
                     continue;
                 }
             }
-            return Ok(Some(NativeOutput::Rows(NativeBatch { rows, columns })));
+            return Ok(Some(NativeOutput::Rows(NativeBatch {
+                rows,
+                columns,
+                filtered: None,
+            })));
         }
     }
 }
