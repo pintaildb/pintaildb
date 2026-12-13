@@ -699,7 +699,7 @@ A `.pnb` file is JSON:
 - An input cell's `source` is its value, `name` the `$name` SQL reads it as, and `input` its kind (`type`: `text`,
   `number`, `date`, `boolean` or `choice`; for a choice, its `sql` and the type `of` its values). `input` may also
   give its `label` and `help` in the Inputs panel, a number's `min` and `max`, and `"panel": true` for an input shown
-  in the panel alone. A version before 0.1.3 ignores these and shows the input as a cell.
+  in the panel alone. PintailDB 0.1.3 and before ignore these and show the input as a cell.
 - A run cell (`"kind": "run"`) has the path of the notebook it runs, in the folder, as its `source`, and in `args` the
   values it gives that notebook's inputs, by name (`{"region": "south"}`, or `{"region": "$where"}` for this
   notebook's `$where`). `args` is left out when it gives none.

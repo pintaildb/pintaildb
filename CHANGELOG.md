@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Notebook
+
+- The Inputs panel: the panel on the right has an **Inputs** tab beside **Tables**, with every input of the notebook
+  as a card to set, and **+ New input** to make one with a label, a help line and, for a number, a range. An input
+  made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
+  back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
+  outside the input's range.
+
 ## 0.1.3
 
 ### Changes that may need attention
@@ -113,11 +123,6 @@ on it, Frames.
 
 ### Notebook
 
-- The Inputs panel: the panel on the right has an **Inputs** tab beside **Tables**, with every input of the notebook
-  as a card to set, and **+ New input** to make one with a label, a help line and, for a number, a range. An input
-  made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
-  back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
-  outside the input's range.
 - The **Tables** panel can drop a table or view: the bin at the right of its row asks first, then runs `DROP TABLE` or
   `DROP VIEW` on the notebook's connection. A drop the database refuses says why and keeps the table.
 - **Run this and the cells that read name**, in a named SQL cell's ⋯ menu and in Commands, runs the cell and every
