@@ -249,18 +249,32 @@ impl DirectIndex {
                     };
                     let max = <$t>::try_from(last).unwrap_or(<$t>::MAX);
                     let all_valid = format.validity.all_valid();
-                    for (row, slot) in slots.iter_mut().enumerate() {
-                        let index = format.sel.get(row);
-                        if !all_valid && !format.validity.is_valid(index) {
-                            continue;
+                    // the rows as they are, none NULL: a loop without a lookup for each row
+                    if all_valid && matches!(format.sel, SelectionVector::Identity) {
+                        let mut outside = false;
+                        for (slot, &value) in slots.iter_mut().zip(&data[..count]) {
+                            let inside = (min..=max).contains(&value);
+                            outside |= !inside;
+                            // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not; worked out
+                            // for every row, and thrown away for one outside
+                            let offset = ((value as i64).wrapping_sub(min as i64) as u32).wrapping_add(1) << shift;
+                            *slot = if inside { *slot | offset } else { NO_SLOT };
                         }
-                        let value = data[index];
-                        if (min..=max).contains(&value) {
-                            // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not
-                            *slot |= ((value as i64).wrapping_sub(min as i64) as u32 + 1) << shift;
-                        } else {
-                            *slot = NO_SLOT;
-                            out_of_range = true;
+                        out_of_range |= outside;
+                    } else {
+                        for (row, slot) in slots.iter_mut().enumerate() {
+                            let index = format.sel.get(row);
+                            if !all_valid && !format.validity.is_valid(index) {
+                                continue;
+                            }
+                            let value = data[index];
+                            if (min..=max).contains(&value) {
+                                // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not
+                                *slot |= ((value as i64).wrapping_sub(min as i64) as u32 + 1) << shift;
+                            } else {
+                                *slot = NO_SLOT;
+                                out_of_range = true;
+                            }
                         }
                     }
                 }};
