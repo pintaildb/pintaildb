@@ -566,7 +566,7 @@ SELECT json_serialize_sql('SELEC 1');
 ```
 
 ```text
-{"error":true,"error_type":"parser","error_message":"syntax error at or near \"SELEC\"","position":"0"}
+{"error":true,"error_type":"parser","error_message":"syntax error at or near \"SELEC\"\nDid you mean \"SELECT\"?","position":"0"}
 ```
 
 ## json_set

@@ -143,6 +143,9 @@ fn inflate(data: &[u8]) -> Vec<u8> {
     miniz_oxide::inflate::decompress_to_vec(data).expect("valid deflate")
 }
 
+// Megabytes compressed a byte at a time: Miri took hours over it, and CI stopped the job. The encoder has no unsafe
+// code, so Miri would check nothing of it here.
+#[cfg_attr(miri, ignore)]
 #[test]
 fn output_is_the_cpp_encoders() {
     for &(name, mode, level, len, hash, small) in CASES {
@@ -160,6 +163,9 @@ fn output_is_the_cpp_encoders() {
     }
 }
 
+// Megabytes compressed a byte at a time: Miri took hours over it, and CI stopped the job. The encoder has no unsafe
+// code, so Miri would check nothing of it here.
+#[cfg_attr(miri, ignore)]
 #[test]
 fn streamed_output_does_not_depend_on_the_pieces() {
     let data = text(700_000, 7);
