@@ -470,6 +470,7 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/profile", get(column_profile))
         .route("/explain", post(explain))
         .route("/refine", post(refine))
+        .route("/chart", post(chart))
         .route("/format", post(format_sql))
         .route("/export", post(export))
         .route("/untitled", get(read_untitled).put(keep_untitled))
@@ -1306,6 +1307,53 @@ async fn run_notebook(State(app): State<Arc<App>>, Json(request): Json<RunNotebo
     match ran {
         Ok(outcome) => Json(outcome).into_response(),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the kernel thread stopped"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChartRequest {
+    /// the SQL that made the result
+    sql: String,
+    #[serde(default)]
+    params: Vec<params::Param>,
+    /// the grid's filter and sort, which the chart is of
+    #[serde(flatten)]
+    refine: explore::Refine,
+    chart: explore::ChartBy,
+    /// the page's name for this run, to stop it by (`/api/cancel`)
+    run: Option<String>,
+}
+
+/// `POST /api/chart` with `{"sql", "params", "filter", "sort", "chart": {"x", "y", "by", "aggregate"}, "run"}`: a
+/// chart of every row of the cell's last statement, a query, worked out by the engine ([`explore::chart_sql`]), for a
+/// result with more rows than the page has read. Answers with all its rows as one Arrow stream; the result the page
+/// reads stays open.
+async fn chart(State(app): State<Arc<App>>, Json(request): Json<ChartRequest>) -> Response {
+    let worker = app.clone();
+    let ran = tokio::task::spawn_blocking(move || -> Result<Page, Failure> {
+        let sql = with_inputs(&worker.kernel, &request.sql, &request.params)?;
+        let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
+        if let Some(refused) = explore::refuse_chart(&statement) {
+            return Err(refused);
+        }
+        let source = explore::refined(&statement, &request.refine);
+        let charted = explore::chart_sql(&source, &request.chart)
+            .map_err(|message| Failure::Sql(pintaildb::Error::new(pintaildb::ErrorKind::InvalidInput, message)))?;
+        let mut page = worker
+            .kernel
+            .run_as(&charted, kernel::MAX_PAGE_ROWS, request.run.as_deref())?;
+        let id = page.id;
+        while !page.done {
+            let mut more = worker.kernel.page(id, kernel::MAX_PAGE_ROWS)?;
+            more.batches.splice(0..0, std::mem::take(&mut page.batches));
+            page = more;
+        }
+        Ok(page)
+    })
+    .await;
+    match ran {
+        Ok(Ok(page)) => arrow_response(&page),
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
     }
 }
 

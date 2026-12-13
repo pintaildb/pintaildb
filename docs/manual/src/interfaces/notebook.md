@@ -283,7 +283,7 @@ go, and the notebook keeps the last 64 results read.
 
 ### Charts
 
-The **Chart** tab draws the rows the cell has loaded:
+The **Chart** tab draws a chart of the cell's result:
 
 - **X**: the column across. Dates and times make a time axis; text makes categories.
 - **Y**: one or more number columns. To start, it picks the first number column that isn't a key (`id`, `..._id`).
@@ -295,10 +295,17 @@ The **Chart** tab draws the rows the cell has loaded:
 - **Stack**: for column, bar and area charts with two or more series: side by side, stacked, or 100% stacked (each x
   split into its shares of the total).
 
+When the page has all the result's rows, it draws the chart from them. When it doesn't (the result is larger than
+the rows loaded), the database works the chart out of every row: it runs the cell's last statement again, with its
+inputs and the table's filter and sort, grouped by x (and by the split column) with the aggregate picked, and the
+line under the chart says "Charted from all N rows of the result". The result you scroll stays as it is. With
+aggregate none (every row a point), the chart is of an even sample of 50,000 rows, in the result's order. A split
+chart has a series for each of the first 12 values of the split column that come, and the database gives at most
+100,000 values of x; the line under the chart says when it left some out. A notebook opened with saved results isn't
+run again to chart them: their chart is of the rows saved.
+
 A series shows at most 5,000 points, evenly sampled, and a category axis its first 200 values; the line under the
-chart says when. When the result isn't all loaded, sums and counts are of the rows loaded so far, and a note above
-the chart says so. **Load all rows** fetches the rest of the result first, up to 1,000,000 rows. For more, aggregate
-in SQL and chart that result.
+chart says when.
 
 The notebook file keeps the tab a cell has open (Chart or Plan) and the chart you set up, so the cell shows them again
 when it runs after you open the notebook. If the result no longer has the columns the chart was set up for, the cell

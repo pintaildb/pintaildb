@@ -1,7 +1,7 @@
 // A chart of a result's rows, worked out in the page from the rows the cell holds: the columns to plot, an
 // aggregate over the x values, and at most MAX_POINTS points a series (evenly sampled) for FacetViz to draw.
 
-import type { Table } from 'apache-arrow';
+import { RecordBatch, Schema, Table } from 'apache-arrow';
 import { columnOf, type Column } from './format';
 
 export type Aggregate = 'none' | 'sum' | 'avg' | 'count' | 'min' | 'max';
@@ -255,4 +255,58 @@ export function plot(table: Table, spec: ChartSpec): Plotted | { error: string }
   });
   if (sampled) notes.push(`at most ${MAX_POINTS.toLocaleString()} points a series, evenly sampled`);
   return { type, axis, series, notes };
+}
+
+/** The most groups the server gives a chart, and the rows of its sample of every row (explore.rs). */
+export const SERVER_GROUPS = 100_000;
+export const SERVER_SAMPLE = 50_000;
+
+/** What a chart worked out by the server was of. */
+export interface ServerPlotted extends Plotted {
+  /** the rows of the result charted */
+  rows: number;
+}
+
+/** The name a series of Y column `index` has under `aggregate`. */
+function measureName(aggregate: Aggregate, column: Column): string {
+  return aggregate === 'none' ? column.name : `${aggregate}(${column.name})`;
+}
+
+/** `spec` of a result, drawn from the rows the server worked out for it (`/api/chart`): x, the split column, then a
+ * column a Y, already aggregated, and the counts of what was charted. `columns` are the result's. */
+export function plotServer(rows: Table, spec: ChartSpec, columns: Column[]): ServerPlotted | { error: string } {
+  const fields = rows.schema.fields;
+  const place = (name: string) => fields.findIndex((f) => f.name === name);
+  const xi = place('x');
+  const bi = place('by');
+  const ys = fields.map((f, i) => (/^y\d+$/.test(f.name) ? i : -1)).filter((i) => i >= 0);
+  if (xi < 0 || !columns[spec.x]) return { error: 'There is no such column.' };
+  // the server's columns under the result's names, so the series and notes read as the page's own chart does
+  const named = fields.map((f, i) => {
+    if (i === xi) return f.clone({ name: columns[spec.x].name });
+    if (i === bi && spec.by != null && columns[spec.by]) return f.clone({ name: columns[spec.by].name });
+    const k = ys.indexOf(i);
+    if (k >= 0) return f.clone({ name: spec.aggregate === 'count' ? 'count' : measureName(spec.aggregate, columns[spec.y[k]]) });
+    return f;
+  });
+  const schema = new Schema(named, rows.schema.metadata);
+  const table = new Table(schema, rows.batches.map((b) => new RecordBatch(schema, b.data)));
+  // the kind auto picks is the page's, from the result's x and the aggregate asked for
+  const axis = axisOf(columns[spec.x]);
+  const type = spec.kind !== 'auto' ? spec.kind : axis === 'time' ? 'line' : axis === 'numeric' ? (spec.aggregate === 'none' ? 'scatter' : 'line') : 'column';
+  const p = plot(table, { ...spec, x: xi, y: ys, by: bi >= 0 ? bi : null, aggregate: 'none', kind: type });
+  if ('error' in p) return p;
+  // the counts are the same on every row: read off the first
+  const first = (name: string) => {
+    const column = place(name) >= 0 ? table.getChildAt(place(name)) : null;
+    return column && table.numRows ? Number(column.get(0)) : 0;
+  };
+  const charted = first('pintail_rows');
+  const groups = first('pintail_groups');
+  const lines = first('pintail_lines');
+  const notes = [...p.notes];
+  if (spec.by != null && columns[spec.by] && lines > MAX_LINES) notes.unshift(`the first ${MAX_LINES} of ${lines.toLocaleString()} values of ${columns[spec.by].name}`);
+  if (spec.aggregate === 'none' && groups > table.numRows) notes.unshift(`a sample of ${table.numRows.toLocaleString()} of ${groups.toLocaleString()} rows`);
+  if (spec.aggregate !== 'none' && groups > table.numRows) notes.unshift(`the first ${table.numRows.toLocaleString()} of ${groups.toLocaleString()} values of ${columns[spec.x].name}`);
+  return { ...p, notes, rows: spec.aggregate === 'none' ? groups : charted };
 }

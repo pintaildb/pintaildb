@@ -8,6 +8,10 @@
   rest of the open result first and keeps it, in memory up to 256 MB for all results, then in a file of its own.
   Before, it was closed, and scrolling past its loaded rows asked to run it again. A result whose rest takes over 5
   seconds or 1 GB to read keeps the rows it has, and says how many.
+- The chart of a result larger than the rows the page has loaded is worked out by the database, of every row: the
+  cell's last statement runs again grouped by the chart's x and split column, with the cell's inputs and the table's
+  filter. Before, sums and counts were of the rows loaded, and **Load all rows** went to 1,000,000 rows at most. A
+  chart of every row as a point is an even sample of 50,000 rows.
 
 ## 0.1.3
 

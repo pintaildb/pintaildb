@@ -79,8 +79,9 @@ and for two minutes.
 **Exploring never disturbs the kernel.** The schema tree and completion (`/api/schema`), a table's first rows, a
 column's profile and an input's list of choices are read on connections of their own (`explore.rs`), so they never
 close the result a cell has open; they see the database's tables but not the kernel's temporary ones. A cell's
-plan, an export (`COPY` to CSV, Parquet or JSON) and a filter or sort over more rows than the page holds run on the
-kernel, in the notebook's session, on the cell's last statement.
+plan, an export (`COPY` to CSV, Parquet or JSON), a filter or sort over more rows than the page holds, and a chart of
+a result the page hasn't all of (`/api/chart`: the statement grouped by the chart's x and split column in the engine,
+`chart_sql`) run on the kernel, in the notebook's session, on the cell's last statement.
 
 **Headless runs are the same runs.** `--run` (`headless.rs`) runs the cells in order as Run all does in the page:
 inputs set first (saved values, or `--set NAME=VALUE`), named cells' views made, run cells run in place. The first
@@ -113,7 +114,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/lib.rs` | The server: `main` parses the options (`Options`, `Startup`), `App` holds the database, kernel, notebook folder and token, `serve` and `router` answer the `/api` routes (`/run`, `/results/{id}`, `/notebooks`, `/schema`, `/explain`, `/format`, `/export`, ...) and check the bearer token and `Host`; `run_cell` runs one cell. |
 | `src/main.rs` | The `pintaildb-notebook` binary: calls `pintaildb_notebook::main`, the same as `pintaildb notebook`. |
 | `src/kernel.rs` | `Kernel`: one connection on a thread of its own that runs every cell, streams result rows in `Page`s (`run`, `page`), keeps the rest of a result when the next run needs the connection (`Kept`, in memory then in a file, within `Limits`), and closes or cancels results (`close`, `cancel`). |
-| `src/explore.rs` | What the page needs around a result: the catalog for the schema tree and completion (`schema`), a table's first rows (`peek`), a column's profile (`column_profile`), a cell's plan and its result written to a file to download. |
+| `src/explore.rs` | What the page needs around a result: the catalog for the schema tree and completion (`schema`), a table's first rows (`peek`), a column's profile (`column_profile`), a cell's plan, its result written to a file to download, and the query that works a chart out of every row of a result (`chart_sql`). |
 | `src/notebooks.rs` | Notebook files: `Notebook` and `Cell` (the `.pnb` JSON format), and `Folder`, which lists, reads, writes, renames and deletes them, refusing paths outside the folder and saves based on an older version. |
 | `src/chain.rs` | Run cells: `run` runs another notebook's SQL cells on the same connection with the inputs given (`inputs_given`), at most `MAX_DEPTH` deep, refusing cycles. |
 | `src/named.rs` | Named cells: `Script` runs the cell with its last query also kept as a temporary view of that name (`check_name` checks the name), and maps an error's place back to the cell. |
@@ -135,6 +136,7 @@ The Rust and web sources, their tests, and the build files.
 | `tests/notebooks.rs` | Notebook files through the API and the command line: list, read, save with versions, opening a notebook with the database it was saved with. |
 | `tests/chain.rs` | Run cells: one notebook running another's cells on its connection, with saved or given inputs and the views of named cells. |
 | `tests/explore.rs` | The schema, a cell's plan, and exports. |
+| `tests/chart.rs` | Charts worked out by the engine: aggregates of every row, the split column's first values, a sample of every row, the filter and inputs. |
 | `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown. |
 | `tests/serve.rs` | The server over real HTTP: the web app's files, the token on `/api`, and the `Host` check. |
 
@@ -164,7 +166,7 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/completion.ts` | SQL completion from the catalog: `completionNamespace`, `looseCompletions`, `ranked`, and `quoter` for names that need quotes. |
 | `web/src/notebook.ts` | The notebook in the page: `newCell`, `toFile`, and helpers for inputs and named cells (`paramsOf`, `usersOf`, `reads`). |
 | `web/src/format.ts` | Text of result cells read from the Arrow buffers (`columnOf`), with timestamps, decimals and large integers in full. |
-| `web/src/chart.ts` | A chart of a result's rows: `ChartSpec`, the aggregate over x and the sampled points FacetViz draws. |
+| `web/src/chart.ts` | A chart of a result's rows: `ChartSpec`, the aggregate over x and the sampled points FacetViz draws (`plot`), or the same from the rows the server worked out of every row (`plotServer`). |
 | `web/src/chartOptions.ts` | `chartOptions` and `chartSvg`: the FacetViz options of a result's chart, for the page and as an SVG. |
 | `web/src/profile.ts` | `profile`: a column's profile worked out from the rows the page holds. |
 | `web/src/report.ts` | `reportHtml` and `reportMarkdown`: the notebook as one offline HTML file or Markdown, from what the cells show. |
