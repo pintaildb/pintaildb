@@ -37,12 +37,15 @@ for rows, an Arrow IPC stream with the result id, row count, elapsed time and wh
 headers. The page decodes the stream with `apache-arrow` and reads values from the Arrow buffers, so timestamps,
 decimals and large integers keep their full value.
 
-**One kernel, one result open at a time.** `Kernel` owns one `Connection` on a thread of its own and runs every job
+**One kernel, and every result kept.** `Kernel` owns one `Connection` on a thread of its own and runs every job
 there. A run streams its rows through a channel of a few chunks (`Connection::query_stream`), so a result of millions
 of rows is never all in memory: `/api/run` answers with the first page (2,000 rows unless the page asks for another
 number), and the grid asks for the next pages as it scrolls. The connection stays in that query until its rows have
-been read or the result is closed, so running a cell closes the result before it; a later page request for the old
-one answers 410. Runs take turns in the order they came, and each can carry a name so Stop (`/api/cancel`) interrupts
+been read or the result is closed, so before a run takes the connection the kernel reads the rest of the open result
+and keeps it (`Kept`): in memory up to `Limits::memory` for all kept results together, then as an Arrow IPC stream in
+a file of its own, read back as the page asks. A result that takes longer than `Limits::time` or writes more than
+`Limits::disk` is cut there, and a page past its rows answers 410 with how many it kept; the page closes a result it
+no longer shows (`DELETE /api/results/{id}`), and past `Limits::results` the one read longest ago goes. Runs take turns in the order they came, and each can carry a name so Stop (`/api/cancel`) interrupts
 that run, or takes it out of the queue, and nothing else. The page keeps the same order on its side (`turns.ts`), so a
 waiting cell shows "Queued".
 
@@ -109,7 +112,7 @@ The Rust and web sources, their tests, and the build files.
 | `build.rs` | Embeds every file of `web/dist` (the output of `npm run build`) as the `ASSETS` table in `$OUT_DIR/assets.rs`; falls back to `src/fallback.html` when `web/dist` is missing, and warns when the web sources are newer than `web/dist`. |
 | `src/lib.rs` | The server: `main` parses the options (`Options`, `Startup`), `App` holds the database, kernel, notebook folder and token, `serve` and `router` answer the `/api` routes (`/run`, `/results/{id}`, `/notebooks`, `/schema`, `/explain`, `/format`, `/export`, ...) and check the bearer token and `Host`; `run_cell` runs one cell. |
 | `src/main.rs` | The `pintaildb-notebook` binary: calls `pintaildb_notebook::main`, the same as `pintaildb notebook`. |
-| `src/kernel.rs` | `Kernel`: one connection on a thread of its own that runs every cell, streams result rows in `Page`s (`run`, `page`), and closes or cancels results (`close`, `cancel`). |
+| `src/kernel.rs` | `Kernel`: one connection on a thread of its own that runs every cell, streams result rows in `Page`s (`run`, `page`), keeps the rest of a result when the next run needs the connection (`Kept`, in memory then in a file, within `Limits`), and closes or cancels results (`close`, `cancel`). |
 | `src/explore.rs` | What the page needs around a result: the catalog for the schema tree and completion (`schema`), a table's first rows (`peek`), a column's profile (`column_profile`), a cell's plan and its result written to a file to download. |
 | `src/notebooks.rs` | Notebook files: `Notebook` and `Cell` (the `.pnb` JSON format), and `Folder`, which lists, reads, writes, renames and deletes them, refusing paths outside the folder and saves based on an older version. |
 | `src/chain.rs` | Run cells: `run` runs another notebook's SQL cells on the same connection with the inputs given (`inputs_given`), at most `MAX_DEPTH` deep, refusing cycles. |
@@ -127,7 +130,7 @@ The Rust and web sources, their tests, and the build files.
 
 | File | What it does |
 |---|---|
-| `tests/run.rs` | Running SQL through the API: pages of rows as Arrow, errors with their place, one open result at a time, cancel. |
+| `tests/run.rs` | Running SQL through the API: pages of rows as Arrow, errors with their place, a result kept and read on after another run, cancel. |
 | `tests/large.rs` | Results too large to hold: paging to the end, cancel and close while rows stream. |
 | `tests/notebooks.rs` | Notebook files through the API and the command line: list, read, save with versions, opening a notebook with the database it was saved with. |
 | `tests/chain.rs` | Run cells: one notebook running another's cells on its connection, with saved or given inputs and the views of named cells. |

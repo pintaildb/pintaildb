@@ -273,8 +273,13 @@ and distinct values, the smallest and largest, the mean of numbers, and how the 
 bars for numbers with many values, else the most common values with their counts). It is of the rows loaded, or of
 those the filter keeps.
 
-Only one result is open at a time. Running another cell (or its plan, or an export) closes the one before. The rows
-it had loaded stay, and scrolling past them then asks you to run it again.
+Every cell's result can be scrolled to its end, also after other cells ran. The notebook has one connection, which
+is inside a query until its rows have all been read, so running another cell (or a plan, or an export) first reads
+the rest of the open result and keeps it: in memory up to 256 MB for all results together, then in a file of its
+own. That wait is at most 5 seconds, and a result keeps at most 1 GB in its file; past either, it keeps the rows it
+has, and scrolling past them says how many it kept and asks you to run it again for the rest. **Stop** on the cell
+that waits cuts the result it waits for, too. Running a cell again, clearing it or deleting it lets its last result
+go, and the notebook keeps the last 64 results read.
 
 ### Charts
 
@@ -560,7 +565,8 @@ notebooks you trust, as you would run only SQL scripts you trust.
 
 ## Limits
 
-- One result is open at a time (see [Results](#results)).
+- A result whose rest takes more than 5 seconds or 1 GB to read is cut when another cell runs (see
+  [Results](#results)).
 - The browser keeps the rows it has loaded: a few million rows of a few columns take a few hundred MB.
 - Charts are drawn from rows in the browser, at most 1,000,000 rows.
 - A notebook is for one person at a time. Two browser tabs on one notebook see each other's saves as a change on

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Notebook
+
+- Every cell's result can be scrolled to its end after other cells ran: running a cell, a plan or an export reads the
+  rest of the open result first and keeps it, in memory up to 256 MB for all results, then in a file of its own.
+  Before, it was closed, and scrolling past its loaded rows asked to run it again. A result whose rest takes over 5
+  seconds or 1 GB to read keeps the rows it has, and says how many.
+
 ## 0.1.3
 
 ### Changes that may need attention
