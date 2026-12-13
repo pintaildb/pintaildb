@@ -277,24 +277,30 @@ fn merge_zone(into: &mut ColumnZone, zone: &ColumnZone) {
 /// What `count` values of `vector` add to `zone`: their bounds by the keys they sort by, NULLs, and the lengths of
 /// strings.
 fn add_to_zone(zone: &mut ColumnZone, vector: &pintaildb_common::vector::Vector, count: usize) {
-    let Ok(keys) = group_keys(&[vector], count) else {
-        zone.unknown = true;
-        return;
-    };
     let validity = vector.to_unified(count);
-    let (mut smallest, mut largest): (Option<usize>, Option<usize>) = (None, None);
-    for (row, key) in keys.iter().enumerate() {
-        if !validity.is_valid(row) {
-            zone.has_null = true;
-            continue;
+    let (smallest, largest) = if let Some((smallest, largest, has_null)) = typed_extremes(vector, &validity, count) {
+        zone.has_null |= has_null;
+        (smallest, largest)
+    } else {
+        let Ok(keys) = group_keys(&[vector], count) else {
+            zone.unknown = true;
+            return;
+        };
+        let (mut smallest, mut largest): (Option<usize>, Option<usize>) = (None, None);
+        for (row, key) in keys.iter().enumerate() {
+            if !validity.is_valid(row) {
+                zone.has_null = true;
+                continue;
+            }
+            if smallest.is_none_or(|at| key < &keys[at]) {
+                smallest = Some(row);
+            }
+            if largest.is_none_or(|at| key > &keys[at]) {
+                largest = Some(row);
+            }
         }
-        if smallest.is_none_or(|at| key < &keys[at]) {
-            smallest = Some(row);
-        }
-        if largest.is_none_or(|at| key > &keys[at]) {
-            largest = Some(row);
-        }
-    }
+        (smallest, largest)
+    };
     let merge = |current: &mut Option<Value>, row: Option<usize>, keep: Ordering| {
         let Some(value) = row.map(|row| vector.get_value(row)) else {
             return;
@@ -314,16 +320,137 @@ fn add_to_zone(zone: &mut ColumnZone, vector: &pintaildb_common::vector::Vector,
     merge(&mut zone.max, largest, Ordering::Greater);
     // the lengths of strings (`StringStats` keeps the longest and whether there is unicode)
     if vector.logical_type().id() == LogicalTypeId::Varchar {
+        let (mut low, mut high, mut unicode) = (u64::MAX, 0u64, false);
         for row in (0..count).filter(|&row| validity.is_valid(row)) {
-            let Ok(text) = vector.get_value(row).try_to_string() else {
-                continue;
-            };
+            let text = validity.str_at(row);
             let length = text.len() as u64;
-            let (low, high) = zone.lengths.unwrap_or((length, length));
-            zone.lengths = Some((low.min(length), high.max(length)));
-            zone.has_unicode |= !text.is_ascii();
+            low = low.min(length);
+            high = high.max(length);
+            unicode |= !text.is_ascii();
         }
+        if low <= high {
+            let (old_low, old_high) = zone.lengths.unwrap_or((low, high));
+            zone.lengths = Some((old_low.min(low), old_high.max(high)));
+        }
+        zone.has_unicode |= unicode;
     }
+}
+
+/// The rows of the smallest and largest of `count` values of `vector` that are not NULL, and whether one is NULL,
+/// read as the values they are stored as, for types whose sort keys order as those do (numbers, dates and times,
+/// strings by their bytes; a float's NaN above every other value and its zeros equal): what [`add_to_zone`] finds
+/// by the sort keys of the values, without making them. `None` for other types.
+fn typed_extremes(
+    vector: &pintaildb_common::vector::Vector,
+    format: &pintaildb_common::vector::UnifiedFormat,
+    count: usize,
+) -> Option<(Option<usize>, Option<usize>, bool)> {
+    use LogicalTypeId::*;
+    use pintaildb_common::types::PhysicalType as P;
+    if !matches!(
+        vector.logical_type().id(),
+        TinyInt
+            | SmallInt
+            | Integer
+            | BigInt
+            | HugeInt
+            | UTinyInt
+            | USmallInt
+            | UInteger
+            | UBigInt
+            | UHugeInt
+            | Date
+            | Time
+            | TimeNs
+            | TimestampSec
+            | TimestampMs
+            | Timestamp
+            | TimestampNs
+            | TimestampTz
+            | TimestampTzNs
+            | Decimal
+            | Float
+            | Double
+            | Varchar
+    ) || vector.logical_type().collation().is_some()
+    {
+        return None;
+    }
+    fn by<T: pintaildb_common::types::NativeType>(
+        format: &pintaildb_common::vector::UnifiedFormat,
+        count: usize,
+        less: impl Fn(T, T) -> bool,
+    ) -> (Option<usize>, Option<usize>, bool) {
+        let data = format.data::<T>();
+        // a flat vector without NULLs: its values as they lie
+        if format.sel.is_identity() && format.validity.all_valid() && count > 0 && data.len() >= count {
+            let (mut smallest, mut largest) = (0, 0);
+            let (mut low, mut high) = (data[0], data[0]);
+            for (row, &value) in data[..count].iter().enumerate().skip(1) {
+                if less(value, low) {
+                    (smallest, low) = (row, value);
+                }
+                if less(high, value) {
+                    (largest, high) = (row, value);
+                }
+            }
+            return (Some(smallest), Some(largest), false);
+        }
+        let (mut smallest, mut largest, mut has_null) = (None::<(usize, T)>, None::<(usize, T)>, false);
+        for row in 0..count {
+            if !format.is_valid(row) {
+                has_null = true;
+                continue;
+            }
+            let value = data[format.sel.get(row)];
+            if smallest.is_none_or(|(_, at)| less(value, at)) {
+                smallest = Some((row, value));
+            }
+            if largest.is_none_or(|(_, at)| less(at, value)) {
+                largest = Some((row, value));
+            }
+        }
+        (smallest.map(|(row, _)| row), largest.map(|(row, _)| row), has_null)
+    }
+    // NaN above every number, as the sort keys put it (a NaN is the only value not equal to itself); -0 and 0
+    // compare equal
+    #[inline(always)]
+    #[allow(clippy::eq_op, reason = "x == x is false only for NaN")]
+    fn float_less<F: PartialOrd + Copy>(a: F, b: F) -> bool {
+        a == a && (b != b || a < b)
+    }
+    Some(match format.physical_type() {
+        P::Int8 => by::<i8>(format, count, |a, b| a < b),
+        P::Int16 => by::<i16>(format, count, |a, b| a < b),
+        P::Int32 => by::<i32>(format, count, |a, b| a < b),
+        P::Int64 => by::<i64>(format, count, |a, b| a < b),
+        P::Int128 => by::<i128>(format, count, |a, b| a < b),
+        P::UInt8 => by::<u8>(format, count, |a, b| a < b),
+        P::UInt16 => by::<u16>(format, count, |a, b| a < b),
+        P::UInt32 => by::<u32>(format, count, |a, b| a < b),
+        P::UInt64 => by::<u64>(format, count, |a, b| a < b),
+        P::UInt128 => by::<u128>(format, count, |a, b| a < b),
+        P::Float => by::<f32>(format, count, float_less::<f32>),
+        P::Double => by::<f64>(format, count, float_less::<f64>),
+        P::Varchar => {
+            let (mut smallest, mut largest, mut has_null) = (None::<(usize, &[u8])>, None::<(usize, &[u8])>, false);
+            for row in 0..count {
+                if !format.is_valid(row) {
+                    has_null = true;
+                    continue;
+                }
+                let value = format.str_at(row);
+                if smallest.is_none_or(|(_, at)| value < at) {
+                    smallest = Some((row, value));
+                }
+                if largest.is_none_or(|(_, at)| value > at) {
+                    largest = Some((row, value));
+                }
+            }
+            (smallest.map(|(row, _)| row), largest.map(|(row, _)| row), has_null)
+        }
+        _ => return None,
+    })
 }
 
 /// `ColumnSegment` statistics, which a scan checks per vector (`RowGroup::CheckZonemapSegments`): a zone per vector

@@ -730,7 +730,10 @@ pub(crate) fn compare_values(op: ComparisonOp, a: &Value, b: &Value) -> Option<b
     }
     // values of a type ordered as the integers it stores: compared as they are, rather than through an
     // expression to fold, which zone maps ask for each vector they check
-    if let Some(ordering) = numeric_order(a, b).or_else(|| byte_order(a, b)) {
+    if let Some(ordering) = numeric_order(a, b)
+        .or_else(|| byte_order(a, b))
+        .or_else(|| float_order(a, b))
+    {
         use std::cmp::Ordering::*;
         return Some(match op {
             ComparisonOp::Equal | ComparisonOp::NotDistinctFrom => ordering == Equal,
@@ -800,6 +803,24 @@ fn numeric_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 /// How `a` and `b`, of the same type, compare, for VARCHAR without a collation and BLOB, which order
 /// by their bytes and then by length (`string_t` comparison), when neither is NULL. `None` for any
 /// other.
+/// How two FLOATs or two DOUBLEs compare, as SQL orders them: NaN above every other value and equal to itself,
+/// -0 equal to 0. `None` for any other type.
+fn float_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    fn order(x: f64, y: f64) -> std::cmp::Ordering {
+        match (x.is_nan(), y.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        }
+    }
+    match (a.data(), b.data()) {
+        (ValueData::Float(x), ValueData::Float(y)) => Some(order(f64::from(*x), f64::from(*y))),
+        (ValueData::Double(x), ValueData::Double(y)) => Some(order(*x, *y)),
+        _ => None,
+    }
+}
+
 fn byte_order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     let ty = a.logical_type();
     if !matches!(ty.id(), LogicalTypeId::Varchar | LogicalTypeId::Blob) || ty.collation().is_some() {

@@ -347,6 +347,9 @@ struct TableScanState {
     field_group: Option<(usize, Vec<(usize, Vector)>)>,
     /// whether the chunks of the cursor are those of the file's row groups, in order
     group_aligned: bool,
+    /// the last row group a Top-N above was checked for, and whether it rules the group out: checked once per
+    /// group, at its first chunk, not at every chunk of it
+    top_n_group: Option<(usize, bool)>,
 }
 
 /// What a scan reads of a file. `column_ids` lists all columns for the filter and the projection to
@@ -440,18 +443,54 @@ impl PhysicalTableScan {
     /// Whether a Top-N above has a boundary that no row of row group `group` sorts before, by the group's zone
     /// maps: the group is not read (`DynamicFilterData::CheckStatistics`).
     fn top_n_skips(&self, group: usize, rows: usize) -> bool {
-        let conjuncts: Vec<&BoundExpr> = match self.filter.as_ref().map(|f| &f.kind) {
-            Some(BoundExprKind::Conjunction { and: true, children }) => children.iter().collect(),
-            Some(_) => self.filter.iter().collect(),
-            None => return false,
-        };
-        conjuncts.into_iter().any(|conjunct| {
+        self.filter_conjuncts().into_iter().any(|conjunct| {
             let BoundExprKind::TopNFilter { child, filter } = &conjunct.kind else {
                 return false;
             };
             filter.expression_on((**child).clone()).is_some_and(|passes| {
                 super::zone_map::group_never_true(&self.table, &self.column_ids, group, rows, &passes)
             })
+        })
+    }
+
+    /// The conjuncts of the scan's filter.
+    fn filter_conjuncts(&self) -> Vec<&BoundExpr> {
+        match self.filter.as_ref().map(|f| &f.kind) {
+            Some(BoundExprKind::Conjunction { and: true, children }) => children.iter().collect(),
+            Some(_) => self.filter.iter().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether a join filter that has its keys rules out row group `group` of a table in memory by the group's
+    /// zones (`DynamicFilter::CheckStatistics`): the semi join of a Top-N's late materialization, by row id.
+    fn join_filter_skips(&self, group: usize, rows: usize) -> bool {
+        self.filter_conjuncts().into_iter().any(|conjunct| {
+            matches!(&conjunct.kind, BoundExprKind::JoinFilter { filter, .. } if filter.is_active())
+                && super::zone_map::group_never_true(&self.table, &self.column_ids, group, rows, conjunct)
+        })
+    }
+
+    /// Whether a join filter on the row id that has its keys rules out the `count` rows from `first_row` of a
+    /// table in memory, whose ids `ids` gives: as C++ checks each vector of a row group by its row ids.
+    fn row_id_filter_skips(&self, ids: &RowIds, first_row: usize, count: usize) -> bool {
+        let Some(at) = self.column_ids.iter().position(|&c| c == COLUMN_IDENTIFIER_ROW_ID) else {
+            return false;
+        };
+        if count == 0 {
+            return false;
+        }
+        let zone = |index: usize| {
+            (index == at).then(|| crate::catalog::ColumnZone {
+                min: Some(Value::bigint(ids.id(first_row) as i64)),
+                max: Some(Value::bigint(ids.id(first_row + count - 1) as i64)),
+                ..Default::default()
+            })
+        };
+        self.filter_conjuncts().into_iter().any(|conjunct| {
+            matches!(&conjunct.kind, BoundExprKind::JoinFilter { filter, child, .. }
+                if filter.is_active() && matches!(child.kind, BoundExprKind::Reference(i) if i == at))
+                && super::zone_map::never_true(&zone, conjunct)
         })
     }
 
@@ -1746,6 +1785,7 @@ impl PhysicalOperator for PhysicalTableScan {
             fields,
             field_group: None,
             group_aligned,
+            top_n_group: None,
         })
     }
     fn dynamic_filters(&self) -> Option<String> {
@@ -1796,6 +1836,7 @@ impl PhysicalOperator for PhysicalTableScan {
             fields,
             field_group,
             group_aligned,
+            top_n_group,
         } = state.downcast_mut().expect("table scan state");
         if let Some(rows) = &self.index_rows {
             return self.next_index_chunk(rows, next_index_row);
@@ -1819,7 +1860,18 @@ impl PhysicalOperator for PhysicalTableScan {
             let index = *next;
             let first_row = index * STANDARD_VECTOR_SIZE;
             let group = index / self.table.chunks_per_row_group();
-            let wanted = groups.get(group).is_none_or(|g| *g) && !self.top_n_skips(group, self.table.row_count());
+            let wanted = groups.get(group).is_none_or(|g| *g) && {
+                let skips = match *top_n_group {
+                    Some((checked, skips)) if checked == group => skips,
+                    _ => {
+                        let rows = self.table.row_count();
+                        let skips = self.top_n_skips(group, rows) || self.join_filter_skips(group, rows);
+                        *top_n_group = Some((group, skips));
+                        skips
+                    }
+                };
+                !skips && !self.row_id_filter_skips(ids, first_row, STANDARD_VECTOR_SIZE.min(*remaining))
+            };
             *next += 1;
             // `RowGroup::Scan`: a SYSTEM sample skips whole vectors, or keeps rows of one at its rate
             let mut sample_selection = None;
