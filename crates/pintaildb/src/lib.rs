@@ -1016,9 +1016,10 @@ mod tests {
         assert_eq!(result.value(0, 0), Value::integer(2));
         let result = con.query("SELECT * FROM t WHERE i IN (SELECT i FROM t)").unwrap();
         assert_eq!(result.row_count(), 2);
-        // what is not ported yet is a "not implemented" error (loading extensions comes after v1)
+        // an extension that is neither built in nor installed is not found
         let err = con.query("LOAD spatial").unwrap_err();
-        assert_eq!(err.kind, ErrorKind::NotImplemented);
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     #[test]

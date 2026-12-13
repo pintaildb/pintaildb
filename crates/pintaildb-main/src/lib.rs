@@ -11251,10 +11251,10 @@ mod tests {
         let sql = "SELECT EXTRACT(microseconds FROM t) FROM ns";
         assert!(explain(&mut context, sql).contains("microsecond(t)"), "{sql}");
         assert_eq!(run(&mut context, sql), [["45123456"]]);
-        // NULL stays, and what has no function of its own stays date_part
+        // NULL stays, and a constant part binds the part's own function, epoch too
         assert_eq!(run(&mut context, "SELECT year(t) FROM d WHERE t IS NULL"), [["NULL"]]);
         let plan = explain(&mut context, "SELECT date_part('epoch', t) FROM d");
-        assert!(plan.contains("date_part"), "{plan}");
+        assert!(plan.contains("epoch(t)"), "{plan}");
         // a specifier nobody knows fails as it did
         let error = context.query("SELECT date_part('nonsense', t) FROM d").unwrap_err();
         assert!(error.to_string().contains("not recognized"), "{error}");
