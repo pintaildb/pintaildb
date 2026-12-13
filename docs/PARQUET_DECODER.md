@@ -82,6 +82,20 @@ the C++ reader's `PlainSelect` does, so that the rows they drop are never decode
 Of a 10M-row file, `d > 0.9` with a string column read: 272 ms to 232 ms, where C++ takes 168 ms (snappy, and the
 filter's own compare, are most of the rest). A filter that keeps 90% of the rows is as fast as before.
 
+## Snappy pages (phase 571)
+
+The crate's page reader decompresses each page with the `snap` crate, into a buffer it zeroes first. For a Snappy
+column chunk the native reader reads the pages itself (`SnappyPages` in `parquet_native.rs`): each header with
+`ThriftReader`, the data with `storage::snappy`, a port of the C++ baseline's snappy decoder (the table of tags, the
+deferred 64-byte copies of `DecompressBranchless`, pattern extension for short offsets), which writes into a vector's
+spare capacity. It is about 20% faster than `snap` and as fast as the C++ decoder: 149 ms for the 386 MB of pages
+of a 10M-row file, where `snap` takes 186 ms and the C++ decoder 153 ms.
+
+Anything it does not expect (a header it cannot parse, sizes past the chunk, an encoding the native decoder does
+not read, data that does not decompress) hands the chunk to the crate's page reader, skipped to that page, so that
+a damaged file reads, or fails, as it did before. Index pages are skipped and page statistics are not read, as the
+native decoder never used them. Other codecs still go through the crate.
+
 ## Later phases
 
 1. TIMESTAMP and TIME of every unit, FIXED_LEN_BYTE_ARRAY decimals and UUIDs, BLOB.

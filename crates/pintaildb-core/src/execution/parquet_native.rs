@@ -1,15 +1,17 @@
-//! PintailDB's own decoder of Parquet pages (`docs/PARQUET_DECODER.md`): the pages of a column chunk, as the crate's
-//! page reader gives them decompressed, decoded straight into vectors, as C++'s `ColumnReader`s do, rather than into
-//! Arrow arrays the scan then copies. It reads flat columns of numbers, booleans, dates, decimals and strings, of the
-//! PLAIN and dictionary encodings; a file with another column to read is read by the Arrow reader.
+//! PintailDB's own decoder of Parquet pages (`docs/PARQUET_DECODER.md`): the pages of a column chunk, decompressed
+//! by its own page reader for Snappy and by the crate's for other codecs, decoded straight into vectors, as C++'s
+//! `ColumnReader`s do, rather than into Arrow arrays the scan then copies. It reads flat columns of numbers, booleans,
+//! dates, decimals and strings, of the PLAIN and dictionary encodings; a file with another column to read is read by
+//! the Arrow reader.
 
 use super::prefetch::PrefetchFile;
 use crate::function::aggregates::{CODE_ENTRIES, count_codes, direct_sums};
 use bytes::Bytes;
-use parquet::basic::{Encoding, Type as Physical};
+use parquet::basic::{Compression, Encoding, Type as Physical};
 use parquet::column::page::{Page, PageReader};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::reader::ChunkReader;
 use parquet::file::serialized_reader::SerializedPageReader;
 use pintaildb_common::STANDARD_VECTOR_SIZE;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
@@ -528,9 +530,190 @@ impl ByteRows {
     }
 }
 
+/// The pages of a column chunk, decompressed: Snappy chunks by PintailDB's own reader of pages and decoder
+/// ([`SnappyPages`]), the others by the crate's page reader, as is a Snappy chunk from the first page the own reader
+/// finds anything unusual in.
+enum ChunkPages {
+    Crate(Box<SerializedPageReader<PrefetchFile>>),
+    Snappy(SnappyPages),
+}
+
+impl ChunkPages {
+    fn new(input: &PrefetchFile, metadata: &Arc<ParquetMetaData>, group: usize, leaf: usize) -> Result<Self> {
+        let chunk = metadata.row_group(group).column(leaf);
+        if chunk.compression() == Compression::SNAPPY {
+            let (offset, remaining) = chunk.byte_range();
+            return Ok(ChunkPages::Snappy(SnappyPages {
+                input: input.clone(),
+                metadata: Arc::clone(metadata),
+                group,
+                leaf,
+                offset,
+                remaining,
+                given: 0,
+            }));
+        }
+        Ok(ChunkPages::Crate(Box::new(Self::crate_reader(
+            input, metadata, group, leaf,
+        )?)))
+    }
+
+    fn crate_reader(
+        input: &PrefetchFile,
+        metadata: &ParquetMetaData,
+        group: usize,
+        leaf: usize,
+    ) -> Result<SerializedPageReader<PrefetchFile>> {
+        let chunk = metadata.row_group(group).column(leaf);
+        let rows = metadata.row_group(group).num_rows().max(0) as usize;
+        SerializedPageReader::new(Arc::new(input.clone()), chunk, rows, None)
+    }
+
+    fn get_next_page(&mut self) -> Result<Option<Page>> {
+        let own = match self {
+            ChunkPages::Crate(pages) => return pages.get_next_page(),
+            ChunkPages::Snappy(own) => own,
+        };
+        if let Some(page) = own.next() {
+            own.given += 1;
+            return Ok(page);
+        }
+        // the crate's reader, from the page this one stopped at: what it makes of it, error or page
+        let mut pages = Self::crate_reader(&own.input, &own.metadata, own.group, own.leaf)?;
+        for _ in 0..own.given {
+            pages.get_next_page()?;
+        }
+        let page = pages.get_next_page();
+        *self = ChunkPages::Crate(Box::new(pages));
+        page
+    }
+}
+
+/// The pages of a Snappy column chunk as the crate's page reader reads them (`SerializedPageReader`), each page
+/// header with [`ThriftReader`](super::ThriftReader) and its data with [`crate::storage::snappy`], which writes it
+/// without zeroing it first and decodes faster than the `snap` crate.
+struct SnappyPages {
+    input: PrefetchFile,
+    metadata: Arc<ParquetMetaData>,
+    group: usize,
+    leaf: usize,
+    /// where the next page header is, and the bytes of the chunk from there
+    offset: u64,
+    remaining: u64,
+    /// the pages given so far (not counting index pages), which the crate's reader skips to take over
+    given: usize,
+}
+
+impl SnappyPages {
+    /// The next page, or `None` at the end; the outer `None` where the crate's reader is to read it instead: a
+    /// header it does not know, sizes that do not add up, data that does not decompress.
+    fn next(&mut self) -> Option<Option<Page>> {
+        use super::ThriftValue;
+        loop {
+            if self.remaining == 0 {
+                return Some(None);
+            }
+            // the header, read with more of the chunk until it fits
+            let mut window = self.remaining.min(1024);
+            let (header, header_len) = loop {
+                let bytes = self.input.get_bytes(self.offset, window as usize).ok()?;
+                let mut reader = super::ThriftReader { bytes: &bytes, at: 0 };
+                match reader.structure() {
+                    Some(header) => break (header, reader.at as u64),
+                    None if window < self.remaining => window = self.remaining.min(window * 8),
+                    None => return None,
+                }
+            };
+            let int = |value: Option<&ThriftValue>| value.and_then(ThriftValue::int);
+            let kind = int(header.field(1))?;
+            let uncompressed = usize::try_from(int(header.field(2))?).ok()?;
+            let compressed = u64::try_from(int(header.field(3))?).ok()?;
+            if header_len.checked_add(compressed)? > self.remaining {
+                return None;
+            }
+            let data_at = self.offset + header_len;
+            self.offset = data_at + compressed;
+            self.remaining -= header_len + compressed;
+            // INDEX_PAGE
+            if kind == 1 {
+                continue;
+            }
+            let data = self.input.get_bytes(data_at, compressed as usize).ok()?;
+            let decompress = |levels: usize| -> Option<Bytes> {
+                let values = uncompressed.checked_sub(levels)?;
+                let mut out = Vec::with_capacity(uncompressed);
+                out.extend_from_slice(data.get(..levels)?);
+                if values > 0 {
+                    crate::storage::snappy::decompress_to_vec(&data[levels..], &mut out, values).ok()?;
+                }
+                Some(Bytes::from(out))
+            };
+            let encoding = |value: Option<&ThriftValue>| match int(value)? {
+                0 => Some(Encoding::PLAIN),
+                2 => Some(Encoding::PLAIN_DICTIONARY),
+                3 => Some(Encoding::RLE),
+                #[expect(deprecated)]
+                4 => Some(Encoding::BIT_PACKED),
+                8 => Some(Encoding::RLE_DICTIONARY),
+                _ => None,
+            };
+            let count = |value: Option<&ThriftValue>| u32::try_from(int(value)?).ok();
+            let page = match kind {
+                // DICTIONARY_PAGE
+                2 => {
+                    let header = header.field(7)?;
+                    Page::DictionaryPage {
+                        buf: decompress(0)?,
+                        num_values: count(header.field(1))?,
+                        encoding: encoding(header.field(2))?,
+                        is_sorted: matches!(header.field(3), Some(ThriftValue::Bool(true))),
+                    }
+                }
+                // DATA_PAGE
+                0 => {
+                    let header = header.field(5)?;
+                    Page::DataPage {
+                        buf: decompress(0)?,
+                        num_values: count(header.field(1))?,
+                        encoding: encoding(header.field(2))?,
+                        def_level_encoding: encoding(header.field(3))?,
+                        rep_level_encoding: encoding(header.field(4))?,
+                        statistics: None,
+                    }
+                }
+                // DATA_PAGE_V2: the levels first, never compressed
+                3 => {
+                    let header = header.field(8)?;
+                    let define = u32::try_from(int(header.field(5))?).ok()?;
+                    let repeat = u32::try_from(int(header.field(6))?).ok()?;
+                    let levels = define as usize + repeat as usize;
+                    let is_compressed = !matches!(header.field(7), Some(ThriftValue::Bool(false)));
+                    let buf = match is_compressed {
+                        true => decompress(levels)?,
+                        false => data,
+                    };
+                    Page::DataPageV2 {
+                        buf,
+                        num_values: count(header.field(1))?,
+                        encoding: encoding(header.field(4))?,
+                        num_nulls: count(header.field(2))?,
+                        num_rows: count(header.field(3))?,
+                        def_levels_byte_len: define,
+                        rep_levels_byte_len: repeat,
+                        is_compressed,
+                        statistics: None,
+                    }
+                }
+                _ => return None,
+            };
+            return Some(Some(page));
+        }
+    }
+}
+
 /// Reads one column chunk a batch at a time.
 struct ColumnReader {
-    pages: SerializedPageReader<PrefetchFile>,
+    pages: ChunkPages,
     column: NativeColumn,
     dictionary: Option<Dictionary>,
     page: Option<PageCursor>,
@@ -554,10 +737,8 @@ fn plain<const N: usize>(buf: &[u8], pos: usize, count: usize) -> Result<&[[u8; 
 }
 
 impl ColumnReader {
-    fn new(input: &PrefetchFile, metadata: &ParquetMetaData, group: usize, column: &NativeColumn) -> Result<Self> {
-        let chunk = metadata.row_group(group).column(column.leaf);
-        let rows = metadata.row_group(group).num_rows().max(0) as usize;
-        let pages = SerializedPageReader::new(Arc::new(input.clone()), chunk, rows, None)?;
+    fn new(input: &PrefetchFile, metadata: &Arc<ParquetMetaData>, group: usize, column: &NativeColumn) -> Result<Self> {
+        let pages = ChunkPages::new(input, metadata, group, column.leaf)?;
         Ok(Self {
             pages,
             column: column.clone(),
