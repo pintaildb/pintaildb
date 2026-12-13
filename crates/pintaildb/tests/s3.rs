@@ -802,8 +802,16 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
             .unwrap();
         assert_eq!(text(&mut connection, query), expected, "{mode}");
     }
+    // The blocks the query reads: those of the table's data. The file has one more, of metadata, that ATTACH reads.
+    let blocks = {
+        let database = Database::open(local.to_str().unwrap(), true).unwrap();
+        let count = text(
+            &mut database.connect().unwrap(),
+            "SELECT count(DISTINCT block_id) FROM pragma_storage_info('t') WHERE block_id >= 0",
+        );
+        count.trim().parse::<usize>().unwrap()
+    };
     let file = std::fs::read(&local).unwrap();
-    let blocks = file.len() / (256 * 1024);
     let server = TestServer::start();
     server.put("big.pintaildb", file);
     let database = Database::open(server.url("big.pintaildb"), true).unwrap();
@@ -843,6 +851,7 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
     let remote_only = measure("remote_only");
     let forced = measure("DEBUG_FORCE_ALWAYS");
     eprintln!("GETs (attach, scan): NEVER {never:?}, REMOTE_ONLY {remote_only:?}, DEBUG_FORCE_ALWAYS {forced:?}");
+    // At least one GET per block: more where two threads fetch the same block at once, as on 8 cores
     assert!(
         never.1 >= blocks,
         "NEVER reads each block alone: {never:?} for {blocks} blocks"
