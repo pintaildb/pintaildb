@@ -1,3 +1,5 @@
+<img src="docs/site/static/favicon.svg" alt="PintailDB logo" width="96">
+
 # PintailDB
 
 PintailDB is an analytical SQL database engine written in Rust. It runs in your process, like SQLite, but is

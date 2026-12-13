@@ -47,6 +47,11 @@
   time, runs once per file version (path, size and modification time) instead of at every open: the binder, the
   statistics and each scan open the file. A query that reads one row of a 30M-row file went from 7.9 ms to 4.8 ms.
 
+### Documentation
+
+- A new logo: the pintail now has a neck, an eye and a raised tail. It is the documentation site's icon and
+  heads the README.
+
 ## 0.1.3
 
 ### Changes that may need attention
