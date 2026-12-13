@@ -32,6 +32,10 @@
   filters on one column each as it reads, a column at a time, and reads the next filter's column and then the rest
   for the rows still left. Strings of rows a filter drops are never built. On a 10M-row file, `max(s)` of the rows
   with `d > 0.9` went from 272 ms to 232 ms, and `SELECT *` of 1% of the rows from 347 ms to 306 ms.
+- Snappy-compressed Parquet files are read faster by the native decoder, which now reads their pages itself and
+  decompresses them with PintailDB's own Snappy decoder, as fast as the C++ one, into buffers it does not zero
+  first. The `snap` crate took 186 ms for the pages of a 10M-row file and the new decoder takes 149 ms; a filter
+  over that file uses 29 ms less CPU time per query. Other codecs, and the Arrow reader, are as before.
 
 ## 0.1.3
 

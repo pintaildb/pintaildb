@@ -26,6 +26,7 @@ pub mod metadata;
 mod old_string_analyze;
 pub mod roaring;
 pub mod serialization;
+pub mod snappy;
 pub mod statistics;
 pub mod table_data;
 pub mod temporary_memory_manager;

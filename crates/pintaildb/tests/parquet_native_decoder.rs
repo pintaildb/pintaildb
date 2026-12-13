@@ -176,3 +176,49 @@ fn aggregate_in_scan_matches_rows() {
         std::fs::remove_file(&path).ok();
     }
 }
+
+/// A Snappy file with a byte changed here and there: PintailDB's own page reader and Snappy decoder give what the
+/// crate's give, the same rows or the same error, and never panic.
+#[test]
+fn damaged_snappy_pages_read_as_the_crate_reads_them() {
+    let directory = std::env::temp_dir().join(format!("pintail-native-snappy-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("t.parquet");
+    let file = path.to_str().unwrap();
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query(&format!(
+        "COPY (SELECT i AS id, 'item ' || (i * 7 % 5003) AS s, \
+         CASE WHEN i % 3 = 0 THEN NULL ELSE i * 1.5 END AS d FROM range(60000) r(i)) \
+         TO '{file}' (COMPRESSION snappy, ROW_GROUP_SIZE 20000)"
+    ))
+    .unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let damaged = directory.join("damaged.parquet");
+    let damaged_file = damaged.to_str().unwrap();
+    let sql = format!("SELECT count(*), sum(id), max(s), sum(d) FROM read_parquet('{damaged_file}')");
+    let read = |conn: &mut Connection, native: bool| {
+        conn.query(&format!("SET parquet_native_decoder = {native}")).unwrap();
+        match conn.query(&sql) {
+            Ok(result) => Ok((0..result.column_count())
+                .map(|column| result.value(column, 0).try_to_string().unwrap_or_default())
+                .collect::<Vec<_>>()),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    // the footer is left alone, so that the file opens
+    let footer = u32::from_le_bytes(good[good.len() - 8..good.len() - 4].try_into().unwrap()) as usize + 8;
+    let mut errors = 0;
+    for step in 1..60 {
+        let mut bytes = good.clone();
+        let at = 4 + (good.len() - footer - 4) * step / 60;
+        bytes[at] ^= 0x5a;
+        bytes[at + 1] = bytes[at + 1].wrapping_add(77);
+        std::fs::write(&damaged, &bytes).unwrap();
+        let native = read(&mut conn, true);
+        let arrow = read(&mut conn, false);
+        errors += usize::from(native.is_err());
+        assert_eq!(native, arrow, "bytes {at} and {} changed", at + 1);
+    }
+    assert!(errors > 0, "no change made an error");
+    std::fs::remove_dir_all(&directory).ok();
+}
