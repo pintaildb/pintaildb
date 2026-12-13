@@ -1,13 +1,12 @@
 # PintailDB
 
-PintailDB is an analytical SQL database engine written in Rust. It is a Rust port of
-[DuckDB](https://duckdb.org) ([source](https://github.com/duckdb/duckdb)), the in-process analytical database
-by DuckDB Labs and its contributors, and keeps DuckDB's SQL dialect, file format and C API; DuckDB's code is
-used under its MIT licence. PintailDB is not affiliated with or endorsed by DuckDB Labs or the DuckDB
-Foundation.
+PintailDB is an analytical SQL database engine written in Rust. It runs in your process, like SQLite, but is
+built for analytics: columnar storage, vectorized execution on all cores, and queries that spill to disk when
+they outgrow memory.
 
-It runs in your process, like SQLite, but is built for analytics: columnar storage, vectorized execution
-on all cores, and queries that spill to disk when they outgrow memory.
+PintailDB is a Rust port of [DuckDB](https://github.com/duckdb/duckdb) and keeps its SQL dialect, file format
+and C API. DuckDB's code is used under its MIT licence. PintailDB is an independent project, not affiliated
+with or endorsed by DuckDB Labs or the DuckDB Foundation.
 
 ## Features
 
