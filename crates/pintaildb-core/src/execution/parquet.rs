@@ -464,8 +464,11 @@ fn open_builder_on(input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatc
         ))
     });
     // C++ checks what the footer says before anything reads it, and the crate stops at other things first
-    if let Some(error) = footer_error(path) {
-        return Err(error);
+    if !footer_checked(path) {
+        if let Some(error) = footer_error(path) {
+            return Err(error);
+        }
+        mark_footer_checked(path);
     }
     let builder = without_small_dictionary_offsets(input, path, builder?)?;
     check_schema_depth(builder.parquet_schema().root_schema(), path)?;
@@ -5845,6 +5848,33 @@ fn all_files_opened(scan: &ParquetScanData) -> bool {
 type MetadataCache = HashMap<String, (u64, Option<i64>, Arc<ParquetMetaData>)>;
 static METADATA_CACHE: std::sync::LazyLock<Mutex<MetadataCache>> = std::sync::LazyLock::new(Default::default);
 
+/// By file, the size and modification time it had when [`footer_error`] found nothing wrong in its footer: that
+/// check reads the footer again, as a tree of values, which took longer than the crate's own parse of it, at every
+/// open of the file (the binder's, the statistics', each scan's). What it says depends only on the file's bytes.
+static FOOTERS_CHECKED: std::sync::LazyLock<Mutex<HashMap<String, (u64, i64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether [`footer_error`] found nothing wrong in the footer of the file at `path` as it is now.
+fn footer_checked(path: &str) -> bool {
+    let Some((len, Some(modified))) = file_version(path) else {
+        return false;
+    };
+    FOOTERS_CHECKED.lock().get(&cache_key(path)) == Some(&(len, modified))
+}
+
+/// Notes that [`footer_error`] found nothing wrong in the footer of the file at `path` as it is now, where its
+/// size and modification time are known.
+fn mark_footer_checked(path: &str) {
+    if let Some((len, Some(modified))) = file_version(path) {
+        let mut checked = FOOTERS_CHECKED.lock();
+        // a bound on what is kept: a scan of many files starts again
+        if checked.len() >= 4096 {
+            checked.clear();
+        }
+        checked.insert(cache_key(path), (len, modified));
+    }
+}
+
 /// The size and modification time of the file at `path`, which tell whether a kept footer is still its.
 fn file_version(path: &str) -> Option<(u64, Option<i64>)> {
     let stats = crate::execution::file_system::file_stats(path)?;
@@ -8432,5 +8462,36 @@ mod variant_stats {
             _ => zone.unknown = true,
         }
         Some(zone)
+    }
+}
+
+#[cfg(test)]
+mod footer_check_tests {
+    use super::{footer_checked, mark_footer_checked};
+
+    /// A footer found fine is not checked again while the file stays as it is, and is once it changes.
+    #[test]
+    fn a_checked_footer_is_kept_for_the_file_as_it_is() {
+        let directory = std::env::temp_dir().join(format!("pintail-footer-checked-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("t.parquet");
+        let file = path.to_str().unwrap();
+        std::fs::write(&path, b"PAR1 first PAR1").unwrap();
+        assert!(!footer_checked(file));
+        mark_footer_checked(file);
+        assert!(footer_checked(file));
+        // spelled another way, the same file
+        let other = format!("{}/./t.parquet", directory.to_str().unwrap());
+        assert!(footer_checked(&other));
+        // rewritten: another size
+        std::fs::write(&path, b"PAR1 the second PAR1").unwrap();
+        assert!(!footer_checked(file));
+        mark_footer_checked(file);
+        // rewritten at the same size, later
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, b"PAR1 the thirds PAR1").unwrap();
+        assert!(!footer_checked(file));
+        assert!(!footer_checked(directory.join("missing.parquet").to_str().unwrap()));
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

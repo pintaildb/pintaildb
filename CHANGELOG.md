@@ -40,6 +40,9 @@
   2048-row batches that hold the rows they want, not whole row groups: the native decoder checks each batch's row
   numbers against the filter and reads past the others, over whole pages where it can. The fetch of a Top-N of
   10 rows over a 30M-row file puts out 20,480 rows instead of 1.2M, and the query went from 91 ms to 74 ms.
+- Opening a Parquet file costs less. The check of its footer for what C++ refuses, which reads the footer a second
+  time, runs once per file version (path, size and modification time) instead of at every open: the binder, the
+  statistics and each scan open the file. A query that reads one row of a 30M-row file went from 7.9 ms to 4.8 ms.
 
 ## 0.1.3
 
