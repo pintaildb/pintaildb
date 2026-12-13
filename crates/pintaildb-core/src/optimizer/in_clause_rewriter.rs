@@ -70,7 +70,7 @@ fn visit_operator(op: &mut LogicalOperator, next_table_index: &mut usize, binds:
     let mut kept_in_scan = Vec::new();
     if matches!(op.kind, K::Filter { .. } | K::Projection { .. }) && op.expressions_mut().iter().any(|e| has_in(e)) {
         if let K::Filter { expressions } = &op.kind
-            && matches!(op.children[0].kind, K::Get { .. })
+            && is_scan(&op.children[0])
         {
             let scan = op.children[0].column_bindings();
             // `PushdownGet` leaves any other rewritable IN for this rewriter (pushdown_get.cpp:186)
@@ -87,14 +87,14 @@ fn visit_operator(op: &mut LogicalOperator, next_table_index: &mut usize, binds:
                 })
                 .cloned()
                 .collect();
-            if let K::Get { optional_filters, .. } = &mut op.children[0].kind {
+            if let Some(optional_filters) = scan_optional_filters(&mut op.children[0]) {
                 optional_filters.extend(optional);
             }
         }
         let child = std::mem::replace(&mut op.children[0], LogicalOperator::new(K::CrossProduct, Vec::new()));
         let scan = matches!(op.kind, K::Filter { .. })
             .then_some(&child)
-            .filter(|c| matches!(c.kind, K::Get { .. }));
+            .filter(|c| is_scan(c));
         // `PushdownGet` had put a dense list of integers into the scan as a range, and the list of
         // a column with an index into the scan for an index scan (an optional filter in C++, which
         // pintail does not have)
@@ -144,10 +144,10 @@ fn visit_operator(op: &mut LogicalOperator, next_table_index: &mut usize, binds:
                 .filter_map(|(kept, &plain)| (!plain).then_some(kept))
                 .collect();
             let mut node = &mut op.children[0];
-            while !matches!(node.kind, K::Get { .. }) && !node.children.is_empty() {
+            while !is_scan(node) && !node.children.is_empty() {
                 node = &mut node.children[0];
             }
-            if matches!(node.kind, K::Get { .. }) {
+            if is_scan(node) {
                 let scan = std::mem::replace(node, LogicalOperator::new(K::CrossProduct, Vec::new()));
                 *node = LogicalOperator::new(K::Filter { expressions: below }, vec![scan]);
             } else {
@@ -172,6 +172,20 @@ fn visit_operator(op: &mut LogicalOperator, next_table_index: &mut usize, binds:
     if let Some(keep) = hidden.filter(|_| !binds && matches!(op.kind, K::Filter { .. })) {
         let filter = std::mem::replace(op, LogicalOperator::new(K::CrossProduct, Vec::new()));
         *op = LogicalOperator::new(K::ColumnSelect { keep }, vec![filter]);
+    }
+}
+
+/// A scan that takes table filters (`PushdownGet`): of a table, or of Parquet files (`MultiFileFunction`).
+fn is_scan(op: &LogicalOperator) -> bool {
+    matches!(op.kind, K::Get { .. } | K::ParquetScan { .. })
+}
+
+/// The optional filters of a scan, which only skip row groups by their statistics.
+fn scan_optional_filters(op: &mut LogicalOperator) -> Option<&mut Vec<BoundExpr>> {
+    match &mut op.kind {
+        K::Get { optional_filters, .. } => Some(optional_filters),
+        K::ParquetScan { scan, .. } => Some(&mut Arc::make_mut(scan).optional_filters),
+        _ => None,
     }
 }
 
@@ -271,7 +285,7 @@ fn has_in(expr: &BoundExpr) -> bool {
 /// The INs that stay, as their ORs, simplified the way the rewriter would have.
 fn lower_remaining(op: &mut LogicalOperator, kept: &[bool]) {
     // the filters of a scan are its table filters, which the rewriter does not see
-    if matches!(op.kind, K::Get { .. }) {
+    if is_scan(op) {
         return;
     }
     let is_filter = matches!(op.kind, K::Filter { .. });
