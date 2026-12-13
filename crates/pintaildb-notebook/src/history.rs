@@ -92,8 +92,17 @@ pub fn record(history: &Path, record: &Record<'_>, keep: usize) -> Result<Record
     for (index, cell) in record.cells.iter().enumerate() {
         let number = index + 1;
         match cell {
-            ReportCell::Sql { name, shown, .. } => {
+            ReportCell::Sql { name, shown, check, .. } => {
                 let mut entry = json!({ "cell": number, "kind": "sql" });
+                if let Some(outcome) = check {
+                    entry["expect"] = json!({
+                        "status": if outcome.passed() { "pass" } else { "fail" },
+                        "text": outcome.text(),
+                    });
+                    if !outcome.passed() {
+                        entry["error"] = outcome.text().into();
+                    }
+                }
                 if let Some(name) = name {
                     entry["name"] = name.clone().into();
                 }

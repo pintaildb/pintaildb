@@ -142,6 +142,29 @@ without it. Changing an input, and **Run the cells that are out of date**, run t
 not run since the page opened fails with "does not exist". It then says which cell that is, with **Run it, then this
 cell**.
 
+### Expectations
+
+**+ expect** in a SQL cell's header says what its result should be, which turns a notebook into a set of data checks:
+
+- **rows** compared with a whole number: `rows = 0` for a query that finds the rows breaking a rule (orders with no
+  customer, negative amounts, duplicate keys), `rows ≥ 1` for a table that mustn't be empty;
+- **first value**, the first column of the first row, compared with a number or text: `value ≥ 1000` for a
+  `SELECT count(*)`, `value = ok` for a status. For a statement it is what the statement did (the rows it changed).
+
+The comparisons are `=`, `≠`, `<`, `≤`, `>` and `≥`. A value is compared as a number when it and the value expected
+both read as numbers (`1e9` too), else as the text the result shows (a date as `2026-12-13`); NULL and no rows never
+match.
+
+The server checks it each time the cell runs, and the line above the result says how it went: `✓ Expected rows = 0: 0
+rows.` or `✗ Expected rows = 0, but there are 3 rows.` A result that doesn't hold fails the cell, so **Run all** stops
+there, and so do `--run` (exit code 1) and a [scheduled run](#scheduled-runs), which calls its webhook. To count the rows
+of a result longer than its first page, the server reads it to its end as it keeps a result when another cell runs,
+within the same [limits](#limits): a result cut by them gives only a least number of rows, and an expectation that
+number can't settle fails, saying so. The rows stay there for the table to scroll through.
+
+The file keeps it on the cell: `"expect": { "of": "rows", "op": "=", "value": "0" }` (`of` is `rows` or `value`;
+`op` one of `=`, `!=`, `<`, `<=`, `>`, `>=`). Reports, from the page or `--run --report`, show the line too.
+
 ### Out of date results
 
 A result older than what it reads says so on its line: **Out of date**, with the reason and **Run again**. The rows
@@ -581,6 +604,7 @@ A `.pnb` file is JSON:
 - `view` is the tab and chart the cell shows: columns by their position in the result, `of` the column names they were
   picked for, and `hidden` the names of hidden columns. It is left out when the cell shows its table as at first.
 - `name` is the name later cells read the result by.
+- `expect` is what the cell expects of its result ([Expectations](#expectations)); left out when it expects nothing.
 - An input cell's `source` is its value, `name` the `$name` SQL reads it as, and `input` its kind (`type`: `text`,
   `number`, `date`, `boolean` or `choice`; for a choice, its `sql` and the type `of` its values).
 - A run cell (`"kind": "run"`) has the path of the notebook it runs, in the folder, as its `source`, and in `args` the

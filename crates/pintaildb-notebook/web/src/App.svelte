@@ -1561,6 +1561,11 @@
                 cell.name = n;
                 changed();
               }}
+              expect={cell.expect}
+              onexpect={(e) => {
+                cell.expect = e;
+                changed();
+              }}
               nameTaken={(n) => cells.some((c) => c.id !== cell.id && c.name?.toLowerCase() === n.toLowerCase())}
               readers={cell.name ? readersOf(cells, cell.id).length : 0}
               onrunreaders={() => runReaders(cell.id)}

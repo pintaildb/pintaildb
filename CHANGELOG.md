@@ -24,6 +24,9 @@
   `pintaildb notebook schedule DIR` runs the folder's notebooks when theirs say. Each run is recorded with
   `run.json`, an HTML report and a CSV snapshot of each result, compared with the run before (`--history`, also for
   `--run`), and `--webhook URL` is called when a run fails and when the next one succeeds.
+- Expectations: a SQL cell can expect something of its result (**+ expect**: rows `= 0`, `≥ 1`, or its first value
+  compared with a number or text). The server checks it on every run; a result that doesn't hold fails the cell, so
+  Run all, `--run` (exit code 1) and scheduled runs stop there. Notebooks become data tests for CI.
 
 ## 0.1.3
 

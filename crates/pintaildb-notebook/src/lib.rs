@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 mod chain;
 pub mod chart;
 pub mod diff;
+pub mod expect;
 pub mod explore;
 mod format;
 pub mod headless;
@@ -1149,6 +1150,34 @@ struct RunRequest {
     /// the notebook's inputs, set before the cell runs; its `$name`s read them ([`params`])
     #[serde(default)]
     params: Vec<params::Param>,
+    /// what the cell expects of its result ([`expect`]): checked here, the outcome in `x-expect` and `x-expect-text`
+    expect: Option<expect::Expect>,
+}
+
+/// Whether the result a run gave holds to `expect`. A result not read to its end is read on into a kept result
+/// ([`Kernel::keep_rest`]), to count its rows.
+pub(crate) fn expectation(app: &App, page: &Page, expect: &expect::Expect) -> expect::Outcome {
+    let given: u64 = page.batches.iter().map(|b| b.num_rows() as u64).sum();
+    let (rows, exact) = if page.done || expect.of != "rows" {
+        (given, page.done)
+    } else {
+        app.kernel.keep_rest(page.id).unwrap_or((given, false))
+    };
+    let first = expect::first_value(&page.batches);
+    expect.outcome(rows, exact, first.as_ref().map(|v| v.as_deref()))
+}
+
+/// `text` for a header: bytes other than printable ASCII, and `%`, as `%XX`, which the page decodes.
+fn header_text(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if (0x20..0x7f).contains(&byte) && byte != b'%' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// `POST /api/run` with `{"sql": ..., "rows": n}`: runs the SQL and answers with the first rows of the last
@@ -1160,6 +1189,9 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
     if let Some(name) = &request.view
         && let Err(message) = named::check_name(name)
     {
+        return error(StatusCode::BAD_REQUEST, &message);
+    }
+    if let Some(Err(message)) = request.expect.as_ref().map(expect::Expect::check) {
         return error(StatusCode::BAD_REQUEST, &message);
     }
     let setup = match params::setup(&request.params) {
@@ -1182,14 +1214,26 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
                 rows,
                 run: request.run.as_deref(),
             };
-            run_cell(&worker, &cell)
+            run_cell(&worker, &cell).map(|ran| {
+                let outcome = request.expect.as_ref().map(|e| expectation(&worker, &ran.page, e));
+                (ran, outcome)
+            })
         })
         .await
     };
     match ran {
-        Ok(Ok(ran)) => {
+        Ok(Ok((ran, outcome))) => {
             let mut response = arrow_response(&ran.page);
             let headers = response.headers_mut();
+            if let Some(outcome) = outcome {
+                headers.insert(
+                    "x-expect",
+                    HeaderValue::from_static(if outcome.passed() { "pass" } else { "fail" }),
+                );
+                if let Ok(text) = HeaderValue::from_str(&header_text(outcome.text())) {
+                    headers.insert("x-expect-text", text);
+                }
+            }
             headers.insert(
                 "x-query",
                 HeaderValue::from_static(if ran.query { "true" } else { "false" }),

@@ -293,6 +293,9 @@ fn changes(old: &Cell, new: &Cell) -> Vec<String> {
     if old.view != new.view {
         out.push(format!("view: {} → {}", json(&old.view), json(&new.view)));
     }
+    if old.expect != new.expect {
+        out.push(format!("expect: {} → {}", json(&old.expect), json(&new.expect)));
+    }
     if old.input != new.input {
         out.push(format!("input: {} → {}", json(&old.input), json(&new.input)));
     }

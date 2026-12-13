@@ -1,6 +1,6 @@
 // The notebook in the page: its cells, and small helpers around them.
 
-import type { CellKind, CellView, InputSpec, NotebookCell, NotebookFile, Param, SavedOutput } from './api.svelte';
+import type { CellKind, CellView, Expect, InputSpec, NotebookCell, NotebookFile, Param, SavedOutput } from './api.svelte';
 import type { Aggregate, ChartKind, Stack } from './chart';
 
 export function newId(): string {
@@ -27,7 +27,7 @@ export function toFile(
     database,
     ...(outputs ? { results: true } : {}),
     ...(schedule ? { schedule } : {}),
-    cells: cells.map(({ id, kind, source, collapsed, view, name, input, args }) => {
+    cells: cells.map(({ id, kind, source, collapsed, view, expect, name, input, args }) => {
       const kept = kind === 'sql' && outputs?.[id] ? { output: outputs[id]! } : {};
       // only what is folded, and nothing when nothing is
       const folded = { ...(collapsed?.source ? { source: true } : {}), ...(collapsed?.output ? { output: true } : {}) };
@@ -35,9 +35,28 @@ export function toFile(
       const named = (kind === 'sql' || kind === 'input') && name && cellName(name) === null ? { name } : {};
       const spec = kind === 'input' ? { input: cleanInput(input) } : {};
       const given = kind === 'run' && args && Object.keys(args).length ? { args: { ...args } } : {};
-      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named, ...spec, ...given, ...kept };
+      const expected = kind === 'sql' && expect ? { expect: { of: expect.of, op: expect.op, value: expect.value } } : {};
+      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...expected, ...named, ...spec, ...given, ...kept };
     }),
   };
+}
+
+/** An expectation in words, as the server says it: `rows = 0`, `the first value ≥ 1000`. */
+export function describeExpect(e: Expect): string {
+  const op = { '=': '=', '!=': '≠', '<': '<', '<=': '≤', '>': '>', '>=': '≥' }[e.op];
+  return e.of === 'rows' ? `rows ${op} ${e.value.trim()}` : `the first value ${op} ${e.value}`;
+}
+
+/** An expectation short, for the chip that shows it: `rows = 0`, `value ≥ 1000`. */
+export function shortExpect(e: Expect): string {
+  const op = { '=': '=', '!=': '≠', '<': '<', '<=': '≤', '>': '>', '>=': '≥' }[e.op];
+  return `${e.of === 'rows' ? 'rows' : 'value'} ${op} ${e.value.trim()}`;
+}
+
+/** What is wrong with an expectation; null when nothing. */
+export function expectError(e: Expect): string | null {
+  if (e.of === 'rows' && !/^\s*\d+\s*$/.test(e.value)) return 'Rows are compared with a whole number.';
+  return null;
 }
 
 const SCHEDULE_WORDS = ['@hourly', '@daily', '@midnight', '@weekly', '@monthly', '@yearly', '@annually'];

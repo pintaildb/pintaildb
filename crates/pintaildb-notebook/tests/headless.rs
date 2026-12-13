@@ -204,3 +204,51 @@ fn an_html_report_draws_the_charts_of_cells_showing_them() {
     // a cell showing its plan has no chart
     assert_eq!(html.matches("<figcaption>").count(), 4, "{html}");
 }
+
+/// A cell whose result doesn't hold to what it expects fails the run there; one that does says so in the report.
+#[test]
+fn an_expectation_not_met_stops_the_run() {
+    let dir = temp_dir();
+    let notebook = write(
+        &dir,
+        "checks.pnb",
+        json!([
+            { "kind": "sql", "source": "CREATE TABLE orders AS SELECT range AS id, range * 10 AS amount FROM range(5000)",
+              "expect": { "of": "value", "op": "=", "value": "5000" } },
+            { "kind": "sql", "source": "SELECT * FROM orders WHERE amount < 0", "expect": { "of": "rows", "op": "=", "value": "0" } },
+            { "kind": "sql", "source": "SELECT sum(amount) FROM orders", "expect": { "of": "value", "op": ">=", "value": "1e9" } },
+            { "kind": "sql", "source": "SELECT 'not run'" },
+        ]),
+    );
+    let report = dir.join("checks.html");
+    let code = run(&[
+        notebook.to_str().unwrap(),
+        "--run",
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1);
+    let html = std::fs::read_to_string(&report).unwrap();
+    // a statement's count is its first value
+    assert!(
+        html.contains("<p class=\"expect pass\">✓ Expected the first value = 5000: it is 5000.</p>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<p class=\"expect pass\">✓ Expected rows = 0: 0 rows.</p>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<p class=\"expect fail\">✗ Expected the first value ≥ 1e9, but it is 124975000.</p>"),
+        "{html}"
+    );
+    assert!(html.contains("Not run."), "{html}");
+
+    // a cell whose expectation can't be read fails as it runs
+    let notebook = write(
+        &dir,
+        "wrong.pnb",
+        json!([{ "kind": "sql", "source": "SELECT 1", "expect": { "of": "rows", "op": "=", "value": "x" } }]),
+    );
+    assert_eq!(run(&[notebook.to_str().unwrap(), "--run"]), 1);
+}

@@ -22,6 +22,8 @@ export type Shown =
       chartOpen: boolean;
       /** the columns hidden in the table, by name: left out of the report's table */
       hidden?: string[];
+      /** whether the result held to what the cell expects, when it expects something */
+      expect?: { pass: boolean; text: string } | null;
     }
   | { kind: 'error'; message: string }
   | { kind: 'stopped'; message: string };
@@ -87,6 +89,7 @@ export async function reportHtml(title: string, cells: ReportCell[], options: Re
         out.push(`${name}<pre class="sql"><code>${escape(c.source)}</code></pre>`);
       }
       const s = c.shown;
+      if (s.kind === 'rows' && s.expect) out.push(`<p class="expect ${s.expect.pass ? 'pass' : 'fail'}">${s.expect.pass ? '✓' : '✗'} ${escape(s.expect.text)}</p>`);
       if (s.kind === 'none') out.push('<p class="note">Not run.</p>');
       else if (s.kind === 'error') out.push(`<pre class="error">${escape(s.message)}</pre>`);
       else if (s.kind === 'stopped') out.push(`<p class="note">${escape(s.message)}</p>`);
@@ -144,6 +147,7 @@ export function reportMarkdown(title: string, cells: ReportCell[], options: Repo
         parts.push(`${c.name ? `*as ${c.name}*\n\n` : ''}${fence}sql\n${c.source}\n${fence}`);
       }
       const s = c.shown;
+      if (s.kind === 'rows' && s.expect) parts.push(s.expect.pass ? `✓ ${s.expect.text}` : `**✗ ${s.expect.text}**`);
       if (s.kind === 'none') parts.push('*Not run.*');
       else if (s.kind === 'error' || s.kind === 'stopped') parts.push(`> ${s.message.replace(/\n/g, '\n> ')}`);
       else if (s.summary) parts.push(`*${s.summary}*`);
@@ -184,6 +188,9 @@ section { margin: 18px 0; }
 .sql { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; white-space: pre-wrap; }
 .error { margin: 8px 0 0; color: var(--err); white-space: pre-wrap; background: #fdecea; border-radius: 8px; padding: 10px 12px; }
 .note { margin: 8px 0 4px; color: var(--mute); font-size: 13px; }
+.expect { margin: 8px 0 4px; font-size: 13px; font-weight: 600; }
+.expect.pass { color: #1f7a4d; }
+.expect.fail { color: var(--err); }
 .chart { margin: 10px 0; }
 .chart svg { max-width: 100%; height: auto; }
 .scroll { overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
