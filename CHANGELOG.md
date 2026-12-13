@@ -10,6 +10,12 @@
   back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
   outside the input's range.
 
+### Python
+
+- A SQL query that names a frame (`con.sql("SELECT * FROM fr")`) on the frame's own connection no longer hangs. The
+  frame is read as its query, as a relation is. On its own connection it is made SQL on another connection to the
+  database, so it doesn't see that connection's temporary tables or uncommitted changes.
+
 ### Performance
 
 - `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the

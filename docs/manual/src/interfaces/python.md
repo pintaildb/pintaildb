@@ -121,8 +121,9 @@ The table is for `fetchone`, `fetchmany`, `fetchall` and iteration. In a pandas 
 UHUGEINT columns are `float64`, with NaN for NULL, because NumPy has no 128-bit integer. This includes `sum()` of an
 integer column, which is HUGEINT. A `float64` holds integers exactly up to 2^53 (about 9 × 10^15) and rounds larger
 ones. For exact integers, cast in the query (`sum(amount)::BIGINT` gives `int64` if there are no NULLs), or use
-`fetchall()`. DECIMAL columns stay exact, as `object` columns of `decimal.Decimal`, and so do 128-bit integers inside
-a LIST or STRUCT.
+`fetchall()`. DECIMAL columns are `float64` too, which doesn't hold every decimal exactly: for exact decimals use
+`arrow()`, `pl()` or `fetchall()`. DATE columns are `datetime64[us]`. 128-bit integers and decimals inside a LIST or
+STRUCT stay exact, as `decimal.Decimal` values.
 
 `arrow()` and `pl()` give HUGEINT and UHUGEINT as a decimal with 38 digits and no fraction (`decimal128(38, 0)` and
 `Decimal(38, 0)`). A UHUGEINT of 2^127 or more doesn't fit in it and comes out negative; read those with `fetchall()`.
@@ -241,11 +242,12 @@ pintaildb.write_csv(frame, "frame.csv")                  # a DataFrame, on the d
 
 ### Relations in SQL
 
-A query can name a relation, as it names a dataframe: `con.sql("SELECT * FROM rel JOIN other USING (id)")`. The
-relation's query is used in its place, with the Python objects it read when it was made, so a name reused later
-(`rel = con.sql("SELECT ... FROM rel")`) still means what it meant then. The relation must belong to the same
-database: made on `con` or on one of its cursors. A relation of another database, or of a closed connection, raises
-`InvalidInputException`.
+A query can name a relation, as it names a dataframe: `con.sql("SELECT * FROM rel JOIN other USING (id)")`. A
+[frame](frames.md) can be named the same way. The relation's query is used in its place, with the Python objects it
+read when it was made, so a name reused later (`rel = con.sql("SELECT ... FROM rel")`) still means what it meant
+then. The relation must belong to the same database: made on `con` or on one of its cursors. A relation of another
+database, or of a closed connection, raises `InvalidInputException`. A frame named on its own connection is made SQL
+on another connection to the database, so it can't read that connection's temporary tables or uncommitted changes.
 
 ## Load data
 

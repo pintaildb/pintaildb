@@ -820,6 +820,30 @@ impl PyFrame {
         Ok((sql, objects))
     }
 
+    /// The frame's connection, its SQL and the objects that SQL reads, for a statement binding on the connection of
+    /// `scans` that names the frame. That connection is busy binding, so when it is the frame's own, the frame is made
+    /// SQL on a new connection to the same database: that sees the committed tables, not the busy connection's
+    /// temporary tables or uncommitted changes.
+    pub(crate) fn source_for(
+        &self,
+        py: Python<'_>,
+        scans: &std::sync::Arc<crate::arrow_io::ScanState>,
+    ) -> PyResult<(&Py<PyConnection>, String, crate::Objects)> {
+        let own = self.connection.get();
+        if !std::sync::Arc::ptr_eq(&own.scans, scans) {
+            let (sql, objects) = self.lower(py)?;
+            return Ok((&self.connection, sql, objects));
+        }
+        let sibling = own.cursor(py)?;
+        let frame = self.frame.clone();
+        let (outcome, captured) = sibling.engine(py, Some(&self.objects), move |c| frame.to_sql(c))?;
+        let sql = outcome.map_err(|e| engine_error(py, &e))?;
+        let mut objects: HashMap<String, Py<PyAny>> =
+            self.objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect();
+        objects.extend(captured);
+        Ok((&self.connection, sql, objects))
+    }
+
     fn to_relation(&self, py: Python<'_>) -> PyResult<PyRelation> {
         let (sql, objects) = self.lower(py)?;
         relation::bind(
