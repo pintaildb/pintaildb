@@ -1757,6 +1757,11 @@ impl ScanBatch {
         }
     }
 
+    /// Whether the native reader read past the batch by its row numbers: it has no rows.
+    fn read_past(&self) -> bool {
+        matches!(self, ScanBatch::Native(batch) if batch.read_past())
+    }
+
     /// What the native reader's filters did to the batch, where it ran some.
     fn native_filtered(&self) -> Option<&native::NativeFiltered> {
         match self {
@@ -2648,9 +2653,12 @@ fn open_file(
     );
     let all_groups = only.is_none() && groups.len() == metadata.num_row_groups();
     let pages_skipped = plan.groups.iter().any(|(_, ranges)| ranges.is_some());
-    // the rows read are numbered as they are in the file
+    // the filters on the file row numbers the native reader checks each batch against, where it reads
+    let row_skip = row_skip(scan, filter, &metadata);
+    // the rows read are numbered as they are in the file; a reader that reads past batches by their row numbers
+    // gives them as no rows, which the map numbers the rows after past
     state.row_map = None;
-    if !all_groups || pages_skipped {
+    if !all_groups || pages_skipped || row_skip.is_some() {
         let starts: Vec<u64> = metadata
             .row_groups()
             .iter()
@@ -2791,7 +2799,8 @@ fn open_file(
                 STANDARD_VECTOR_SIZE,
                 aggregate,
             )
-            .with_filters(native_filters),
+            .with_filters(native_filters)
+            .with_row_skip(row_skip),
         )),
         None => ScanReader::Arrow(guarded(path, || {
             builder.build().map_err(|e| read_error(path, "Could not read", e))
@@ -2803,6 +2812,61 @@ fn open_file(
     state.transforms = transforms;
     state.row = 0;
     Ok(bytes)
+}
+
+/// The conjuncts of `filter` (the scan's filters and optional filters) and the join filters of the scan whose build
+/// side is done that read only the file row number: those the native reader checks the row numbers of each batch
+/// against ([`native::RowSkip`]). `None` where there are none.
+fn row_skip(
+    scan: &ParquetScanData,
+    filter: Option<&crate::planner::expression::BoundExpr>,
+    metadata: &ParquetMetaData,
+) -> Option<native::RowSkip> {
+    use crate::planner::expression::{BoundExpr, BoundExprKind};
+    fn conjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
+        match &expr.kind {
+            BoundExprKind::Conjunction { and: true, children } => children.iter().for_each(|c| conjuncts(c, out)),
+            _ => out.push(expr),
+        }
+    }
+    let mut all = Vec::new();
+    if let Some(filter) = filter {
+        conjuncts(filter, &mut all);
+    }
+    all.extend(
+        scan.filters
+            .iter()
+            .filter(|f| matches!(&f.kind, BoundExprKind::JoinFilter { filter, .. } if filter.is_active())),
+    );
+    let exprs: Vec<BoundExpr> = all
+        .into_iter()
+        .filter(|expr| {
+            let mut referenced = Vec::new();
+            page_index::referenced(expr, &mut referenced);
+            !referenced.is_empty() && referenced.iter().all(|&at| scan.is_file_row_number(at))
+        })
+        .cloned()
+        .collect();
+    if exprs.is_empty() {
+        return None;
+    }
+    let numbered = (0..scan.output_types().len())
+        .filter(|&at| scan.is_file_row_number(at))
+        .collect();
+    let starts = metadata
+        .row_groups()
+        .iter()
+        .scan(0u64, |start, group| {
+            let at = *start;
+            *start += group.num_rows().max(0) as u64;
+            Some(at)
+        })
+        .collect();
+    Some(native::RowSkip {
+        exprs,
+        numbered,
+        starts,
+    })
 }
 
 /// The conjuncts of `filter` on one column each that the native reader runs as it reads (`PlainSelect`), the other
@@ -3390,6 +3454,10 @@ impl PhysicalParquetScan {
         if let ScanBatch::Totals(totals) = batch {
             return self.totals_chunk(totals).map(Some);
         }
+        if batch.read_past() {
+            Self::pass_rows(state, batch.num_rows());
+            return Ok(None);
+        }
         let mut chunk = self.batch_columns(state, batch, path)?;
         if let Some(filter) = &self.filter {
             if state.row_group.is_some() {
@@ -3437,6 +3505,14 @@ impl PhysicalParquetScan {
             chunk = DataChunk::from_columns(columns, chunk.len());
         }
         Ok(Some(chunk))
+    }
+
+    /// The `rows` of a batch the native reader read past by their row numbers: numbered, and not put out.
+    fn pass_rows(state: &mut ParquetScanState, rows: usize) {
+        if let Some(map) = state.row_map.as_mut() {
+            map.skip(rows);
+        }
+        state.row += rows as i64;
     }
 
     /// By virtual column of the scan, whether the columns it puts out, its filter or a pushed field reads it: the
@@ -3838,6 +3914,10 @@ impl PhysicalParquetScan {
             };
             let batch = batch.map_err(|e| read_error(path, "Could not read", e))?;
             if batch.num_rows() == 0 {
+                continue;
+            }
+            if batch.read_past() {
+                Self::pass_rows(&mut probe, batch.num_rows());
                 continue;
             }
             let mut chunk = self.batch_columns(&mut probe, &batch, path)?;

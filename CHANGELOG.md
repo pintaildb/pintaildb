@@ -36,6 +36,10 @@
   decompresses them with PintailDB's own Snappy decoder, as fast as the C++ one, into buffers it does not zero
   first. The `snap` crate took 186 ms for the pages of a 10M-row file and the new decoder takes 149 ms; a filter
   over that file uses 29 ms less CPU time per query. Other codecs, and the Arrow reader, are as before.
+- The second scan of a Top-N's late materialization, and a `WHERE` on `file_row_number`, put out only the
+  2048-row batches that hold the rows they want, not whole row groups: the native decoder checks each batch's row
+  numbers against the filter and reads past the others, over whole pages where it can. The fetch of a Top-N of
+  10 rows over a 30M-row file puts out 20,480 rows instead of 1.2M, and the query went from 91 ms to 74 ms.
 
 ## 0.1.3
 

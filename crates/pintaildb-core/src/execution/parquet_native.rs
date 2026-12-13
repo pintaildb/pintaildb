@@ -569,6 +569,37 @@ impl ChunkPages {
         SerializedPageReader::new(Arc::new(input.clone()), chunk, rows, None)
     }
 
+    /// Passes over the next pages while they are data pages of `rows` rows or fewer in all, read from their headers
+    /// alone (only by the own reader); the rows passed over. A dictionary page on the way is given to `dictionary`.
+    fn pass_pages(&mut self, rows: usize, dictionary: &mut dyn FnMut(Page) -> Result<()>) -> Result<usize> {
+        let mut passed = 0;
+        loop {
+            let ChunkPages::Snappy(own) = self else {
+                return Ok(passed);
+            };
+            match own.peek() {
+                Some(NextPage::Data { rows: page, size }) if page > 0 && passed + page <= rows => {
+                    own.offset += size;
+                    own.remaining -= size;
+                    own.given += 1;
+                    passed += page;
+                }
+                Some(NextPage::Dictionary) => match own.next() {
+                    Some(Some(page @ Page::DictionaryPage { .. })) => {
+                        own.given += 1;
+                        dictionary(page)?;
+                    }
+                    // the crate's reader reads it, as it comes
+                    _ => {
+                        self.fall_back()?;
+                        return Ok(passed);
+                    }
+                },
+                _ => return Ok(passed),
+            }
+        }
+    }
+
     fn get_next_page(&mut self) -> Result<Option<Page>> {
         let own = match self {
             ChunkPages::Crate(pages) => return pages.get_next_page(),
@@ -579,13 +610,21 @@ impl ChunkPages {
             return Ok(page);
         }
         // the crate's reader, from the page this one stopped at: what it makes of it, error or page
+        self.fall_back()?;
+        self.get_next_page()
+    }
+
+    /// The crate's page reader in place of the own one, past the pages the own one gave or passed over.
+    fn fall_back(&mut self) -> Result<()> {
+        let ChunkPages::Snappy(own) = self else {
+            return Ok(());
+        };
         let mut pages = Self::crate_reader(&own.input, &own.metadata, own.group, own.leaf)?;
         for _ in 0..own.given {
             pages.get_next_page()?;
         }
-        let page = pages.get_next_page();
         *self = ChunkPages::Crate(Box::new(pages));
-        page
+        Ok(())
     }
 }
 
@@ -607,23 +646,65 @@ struct SnappyPages {
 impl SnappyPages {
     /// The next page, or `None` at the end; the outer `None` where the crate's reader is to read it instead: a
     /// header it does not know, sizes that do not add up, data that does not decompress.
+    /// The header of the page at `offset` and its length, read with more of the chunk until it fits; `None` where it
+    /// does not parse.
+    fn header(&self) -> Option<(super::ThriftValue, u64)> {
+        let mut window = self.remaining.min(1024);
+        loop {
+            let bytes = self.input.get_bytes(self.offset, window as usize).ok()?;
+            let mut reader = super::ThriftReader { bytes: &bytes, at: 0 };
+            match reader.structure() {
+                Some(header) => return Some((header, reader.at as u64)),
+                None if window < self.remaining => window = self.remaining.min(window * 8),
+                None => return None,
+            }
+        }
+    }
+
+    /// What the next page is, read from its header alone; index pages are passed over. `None` where the header does
+    /// not parse, or its sizes do not fit the chunk (`next` falls back to the crate for those).
+    fn peek(&mut self) -> Option<NextPage> {
+        use super::ThriftValue;
+        loop {
+            if self.remaining == 0 {
+                return Some(NextPage::End);
+            }
+            let (header, header_len) = self.header()?;
+            let int = |value: Option<&ThriftValue>| value.and_then(ThriftValue::int);
+            let compressed = u64::try_from(int(header.field(3))?).ok()?;
+            let size = header_len.checked_add(compressed)?;
+            if size > self.remaining {
+                return None;
+            }
+            let rows = |value: Option<&ThriftValue>| usize::try_from(int(value)?).ok();
+            return Some(match int(header.field(1))? {
+                1 => {
+                    self.offset += size;
+                    self.remaining -= size;
+                    continue;
+                }
+                2 => NextPage::Dictionary,
+                // a flat column has a value or a NULL for each row: the values of a page are its rows
+                0 => NextPage::Data {
+                    rows: rows(header.field(5)?.field(1))?,
+                    size,
+                },
+                3 => NextPage::Data {
+                    rows: rows(header.field(8)?.field(3))?,
+                    size,
+                },
+                _ => NextPage::Other,
+            });
+        }
+    }
+
     fn next(&mut self) -> Option<Option<Page>> {
         use super::ThriftValue;
         loop {
             if self.remaining == 0 {
                 return Some(None);
             }
-            // the header, read with more of the chunk until it fits
-            let mut window = self.remaining.min(1024);
-            let (header, header_len) = loop {
-                let bytes = self.input.get_bytes(self.offset, window as usize).ok()?;
-                let mut reader = super::ThriftReader { bytes: &bytes, at: 0 };
-                match reader.structure() {
-                    Some(header) => break (header, reader.at as u64),
-                    None if window < self.remaining => window = self.remaining.min(window * 8),
-                    None => return None,
-                }
-            };
+            let (header, header_len) = self.header()?;
             let int = |value: Option<&ThriftValue>| value.and_then(ThriftValue::int);
             let kind = int(header.field(1))?;
             let uncompressed = usize::try_from(int(header.field(2))?).ok()?;
@@ -709,6 +790,18 @@ impl SnappyPages {
             return Some(Some(page));
         }
     }
+}
+
+/// The next page of a chunk, as its header says.
+enum NextPage {
+    End,
+    Dictionary,
+    /// a data page of `rows` rows, `size` bytes with its header
+    Data {
+        rows: usize,
+        size: u64,
+    },
+    Other,
 }
 
 /// Reads one column chunk a batch at a time.
@@ -863,6 +956,23 @@ impl ColumnReader {
             });
             return Ok(true);
         }
+    }
+
+    /// Reads past the next `count` rows: whole data pages from their headers alone where it is at the end of a
+    /// page, the rest decoded and dropped. An empty vector of the column's type.
+    fn skip(&mut self, count: usize) -> Result<Vector> {
+        let mut left = count;
+        if left > 0 && self.page.as_ref().is_none_or(|page| page.rows == 0) {
+            let mut dictionary = None;
+            left -= self.pages.pass_pages(left, &mut |page| {
+                dictionary = Some(page);
+                Ok(())
+            })?;
+            if let Some(Page::DictionaryPage { buf, num_values, .. }) = dictionary {
+                self.read_dictionary(&buf, num_values as usize)?;
+            }
+        }
+        self.read_rows(left, Some(&[]))
     }
 
     /// The next `count` rows of the column, as a vector of its type.
@@ -1431,6 +1541,13 @@ impl NativeBatch {
     pub(super) fn kept(&self) -> usize {
         self.filtered.as_ref().map_or(self.rows, |filtered| filtered.kept)
     }
+
+    /// Whether the reader read past the batch by its row numbers ([`RowSkip`]): no rows, and no filter ran.
+    pub(super) fn read_past(&self) -> bool {
+        self.filtered
+            .as_ref()
+            .is_some_and(|filtered| filtered.kept == 0 && filtered.ran.is_empty())
+    }
 }
 
 /// The conjuncts of a scan's filter on one column, which the reader runs as it reads (`PlainSelect` of the filters
@@ -1761,6 +1878,43 @@ pub(super) struct NativeReader {
     as_rows: bool,
     /// the filters run as each batch is read, by which the other columns are read for the rows they keep only
     filters: Vec<NativeFilter>,
+    /// the filters on the file row numbers, by which a batch none of whose rows they can keep is read past
+    row_skip: Option<RowSkip>,
+    /// the file row number of the first row of the row group being read, and its rows
+    group_first: u64,
+    group_rows: usize,
+}
+
+/// Filters on the file row numbers (the conjuncts of a scan's filters, and the join filters of a semi join of a
+/// Top-N's late materialization), checked against the row numbers of each batch as a whole, as C++'s
+/// `RowNumberColumnReader::Filter` checks a vector with `CheckRowIdFilter`: a batch none of whose rows can pass is
+/// read past and given as no rows.
+#[derive(Debug)]
+pub(super) struct RowSkip {
+    /// the conjuncts, which read only the columns of `numbered`
+    pub exprs: Vec<crate::planner::expression::BoundExpr>,
+    /// the columns of the scan that are the file row number
+    pub numbered: Vec<usize>,
+    /// the file row number each row group starts at
+    pub starts: Vec<u64>,
+}
+
+impl RowSkip {
+    /// Whether a row numbered `first..first + rows` may pass.
+    fn may_pass(&self, first: u64, rows: usize) -> bool {
+        let zone = |at: usize| {
+            self.numbered.contains(&at).then(|| crate::catalog::ColumnZone {
+                min: Some(pintaildb_common::value::Value::bigint(first as i64)),
+                max: Some(pintaildb_common::value::Value::bigint((first + rows as u64 - 1) as i64)),
+                ..Default::default()
+            })
+        };
+        rows == 0
+            || !self
+                .exprs
+                .iter()
+                .any(|expr| crate::execution::zone_map::never_true(&zone, expr))
+    }
 }
 
 impl std::fmt::Debug for NativeReader {
@@ -1795,7 +1949,19 @@ impl NativeReader {
             totals: None,
             as_rows: false,
             filters: Vec::new(),
+            row_skip: None,
+            group_first: 0,
+            group_rows: 0,
         }
+    }
+
+    /// The reader with filters on the file row numbers, by which it reads past batches they rule out. Not with an
+    /// aggregate, which reads every row.
+    pub(super) fn with_row_skip(mut self, skip: Option<RowSkip>) -> Self {
+        if self.aggregate.is_none() {
+            self.row_skip = skip;
+        }
+        self
     }
 
     /// The reader with `filters` to run as it reads each batch: the other columns are read for the rows they keep.
@@ -1894,6 +2060,8 @@ impl NativeReader {
                     return Ok(None);
                 };
                 self.rows = self.metadata.row_group(group).num_rows().max(0) as usize;
+                self.group_rows = self.rows;
+                self.group_first = self.row_skip.as_ref().map_or(0, |skip| skip.starts[group]);
                 self.as_rows = false;
                 self.readers = self
                     .columns
@@ -1908,6 +2076,26 @@ impl NativeReader {
                 continue;
             }
             let rows = self.rows.min(self.batch_size);
+            if let Some(skip) = &self.row_skip
+                && !skip.may_pass(self.group_first + (self.group_rows - self.rows) as u64, rows)
+            {
+                // every column read past: no rows of it
+                let columns = self
+                    .readers
+                    .iter_mut()
+                    .map(|reader| reader.skip(rows))
+                    .collect::<Result<_>>()?;
+                self.rows -= rows;
+                return Ok(Some(NativeOutput::Rows(NativeBatch {
+                    rows,
+                    columns,
+                    filtered: Some(NativeFiltered {
+                        kept: 0,
+                        ran: Vec::new(),
+                        emptied_by: None,
+                    }),
+                })));
+            }
             if !self.filters.is_empty() {
                 let batch = self.read_filtered(rows)?;
                 self.rows -= rows;
