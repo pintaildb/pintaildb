@@ -46,6 +46,13 @@
 - Opening a Parquet file costs less. The check of its footer for what C++ refuses, which reads the footer a second
   time, runs once per file version (path, size and modification time) instead of at every open: the binder, the
   statistics and each scan open the file. A query that reads one row of a 30M-row file went from 7.9 ms to 4.8 ms.
+- Tables in memory skip work they can't use sooner. The zone maps a query builds the first time it filters a
+  column (the bounds of its values per vector and per row group) take each bound from the values as they are
+  stored, instead of from a sort key, and for strings a `Value`, made for every row: on a fresh 30M-row table the
+  first `d > 0.5 AND s LIKE '%77%'` went from 12.7 s to 1.75 s. A Top-N checks its boundary against a row group
+  once, not at each of its vectors, and the fetch of its rows by row id skips the row groups and vectors that hold
+  none of them: the Top-N of 10 rows went from 24 ms to 13 ms. Bounds of FLOAT and DOUBLE compare without
+  evaluating an expression.
 
 ### Documentation
 
