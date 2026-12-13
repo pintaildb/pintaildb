@@ -105,6 +105,22 @@ pub struct Options {
     /// run that failed (that needs --history).
     #[arg(long, value_name = "URL", requires = "run")]
     pub webhook: Option<String>,
+    /// With --run: the inputs' values from FILE, a JSON object ({"region": "north", "year": 2026}); --set overrides
+    /// it.
+    #[arg(long, value_name = "FILE", requires = "run")]
+    pub set_file: Option<PathBuf>,
+    /// With --run: when every cell runs, write the result of each named cell to DIR as NAME.parquet (or .csv,
+    /// .jsonl with --output-format), all its rows.
+    #[arg(long, value_name = "DIR", requires = "run")]
+    pub output: Option<PathBuf>,
+    /// With --output: the files' format.
+    #[arg(long, value_name = "FORMAT", default_value = "parquet", requires = "output",
+          value_parser = ["parquet", "csv", "json"])]
+    pub output_format: String,
+    /// With --run: print a summary of the run as JSON on stdout (each cell's status, rows and error, the files
+    /// written), and the usual lines on stderr.
+    #[arg(long, requires = "run")]
+    pub json: bool,
 }
 
 /// What the command line asks to open.
@@ -391,6 +407,14 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
                     history: options.history.as_deref(),
                     keep: options.keep,
                     webhook: options.webhook.as_deref(),
+                    set_file: options.set_file.as_deref(),
+                    output: options.output.as_deref(),
+                    output_format: match options.output_format.as_str() {
+                        "csv" => explore::Format::Csv,
+                        "json" => explore::Format::Json,
+                        _ => explore::Format::Parquet,
+                    },
+                    json: options.json,
                 },
             ),
             (Err(error), _) => {

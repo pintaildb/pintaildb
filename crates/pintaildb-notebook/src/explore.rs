@@ -777,7 +777,7 @@ pub enum Format {
 }
 
 impl Format {
-    fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             Format::Csv => "csv",
             Format::Parquet => "parquet",
@@ -793,7 +793,7 @@ impl Format {
         }
     }
 
-    fn options(self) -> &'static str {
+    pub(crate) fn options(self) -> &'static str {
         match self {
             Format::Csv => "FORMAT csv, HEADER",
             Format::Parquet => "FORMAT parquet",
