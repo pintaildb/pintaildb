@@ -31,14 +31,17 @@ pub mod diff;
 pub mod explore;
 mod format;
 pub mod headless;
+pub mod history;
 pub mod kernel;
 mod location;
 mod named;
 pub mod notebooks;
 mod params;
+pub mod schedule;
 pub mod server;
 pub mod state;
 mod upload;
+pub mod webhook;
 
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
@@ -82,13 +85,25 @@ pub struct Options {
     /// With --run: write what the cells show to FILE, a report as Export makes: HTML (.html) or Markdown (.md).
     #[arg(long, value_name = "FILE", requires = "run")]
     pub report: Option<PathBuf>,
-    /// With --report: the most rows of each result in it, 1 to 1000.
-    #[arg(long, value_name = "N", default_value_t = 50, requires = "report",
+    /// With --report or --history: the most rows of each result in the report and the snapshot, 1 to 1000.
+    #[arg(long, value_name = "N", default_value_t = 50, requires = "run",
           value_parser = clap::value_parser!(u16).range(1..=headless::MAX_REPORT_ROWS as i64))]
     pub rows: u16,
-    /// With --report: leave each cell's SQL out of it.
-    #[arg(long, requires = "report")]
+    /// With --report or --history: leave each cell's SQL out of the report.
+    #[arg(long, requires = "run")]
     pub no_sql: bool,
+    /// With --run: record the run under DIR (its outcome, an HTML report, a snapshot of each result) and say which
+    /// results changed since the run before.
+    #[arg(long, value_name = "DIR", requires = "run")]
+    pub history: Option<PathBuf>,
+    /// With --history: the most runs of the notebook to keep.
+    #[arg(long, value_name = "N", default_value_t = history::DEFAULT_KEEP, requires = "history",
+          value_parser = clap::value_parser!(usize))]
+    pub keep: usize,
+    /// With --run: POST to URL (http:// or https://) when the run fails, and when it runs without errors after a
+    /// run that failed (that needs --history).
+    #[arg(long, value_name = "URL", requires = "run")]
+    pub webhook: Option<String>,
 }
 
 /// What the command line asks to open.
@@ -305,6 +320,11 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
         let program = format!("{} diff", args.first().map_or("pintaildb notebook", String::as_str));
         return diff::main(std::iter::once(program).chain(args.into_iter().skip(2)));
     }
+    // `pintaildb notebook schedule [DIR]`
+    if args.get(1).map(String::as_str) == Some("schedule") {
+        let program = format!("{} schedule", args.first().map_or("pintaildb notebook", String::as_str));
+        return schedule::main(std::iter::once(program).chain(args.into_iter().skip(2)));
+    }
     let options = match Options::try_parse_from(args) {
         Ok(options) => options,
         Err(error) => {
@@ -354,6 +374,10 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
                 .map_err(|e| e.to_string())
         });
     if options.run {
+        if let Some(Err(why)) = options.webhook.as_deref().map(webhook::check) {
+            eprintln!("pintaildb notebook: {why}");
+            return 1;
+        }
         return match (app, &startup.notebook) {
             (Ok(app), Some(path)) => headless::main(
                 &app,
@@ -363,6 +387,9 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
                     report: options.report.as_deref(),
                     rows: usize::from(options.rows),
                     code: !options.no_sql,
+                    history: options.history.as_deref(),
+                    keep: options.keep,
+                    webhook: options.webhook.as_deref(),
                 },
             ),
             (Err(error), _) => {

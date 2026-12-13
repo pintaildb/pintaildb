@@ -73,6 +73,7 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
                 format: notebooks::FORMAT.into(),
                 database: None,
                 results: false,
+                schedule: None,
                 cells: Vec::new(),
             });
         }
@@ -152,6 +153,12 @@ pub fn diff(old: &Notebook, new: &Notebook, names: &(String, String), color: boo
         body.line(
             Paint::Head,
             &format!("database: {} → {}", shown(&old.database), shown(&new.database)),
+        );
+    }
+    if old.schedule != new.schedule {
+        body.line(
+            Paint::Head,
+            &format!("schedule: {} → {}", shown(&old.schedule), shown(&new.schedule)),
         );
     }
     if old.results != new.results {
@@ -494,6 +501,7 @@ mod tests {
             format: notebooks::FORMAT.into(),
             database: None,
             results: false,
+            schedule: None,
             cells,
         }
     }

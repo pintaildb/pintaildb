@@ -21,7 +21,7 @@ use crate::chain;
 use crate::kernel::{Failure, MAX_PAGE_ROWS, Page};
 use crate::notebooks::{Cell, CellKind, Refusal};
 use crate::params::Param;
-use crate::{App, CellRun, chart, explore, named, params, run_cell};
+use crate::{App, CellRun, chart, explore, history, named, params, run_cell, webhook};
 
 /// The most rows of a result a report shows.
 pub const MAX_REPORT_ROWS: usize = 1000;
@@ -36,6 +36,12 @@ pub struct Settings<'a> {
     pub rows: usize,
     /// whether the report shows each cell's SQL
     pub code: bool,
+    /// the folder the run is recorded in ([`crate::history`])
+    pub history: Option<&'a Path>,
+    /// the most runs of the notebook the history keeps
+    pub keep: usize,
+    /// the URL called when the run fails, or runs without errors after a run that failed ([`crate::webhook`])
+    pub webhook: Option<&'a str>,
 }
 
 /// The kind of report a file name asks for.
@@ -97,6 +103,7 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
         }
     };
     let started = Instant::now();
+    let started_at = SystemTime::now();
     let run = run_cells(
         app,
         path,
@@ -104,7 +111,7 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
         &inputs.0,
         &inputs.1,
         settings,
-        format.is_some(),
+        format.is_some() || settings.history.is_some(),
     );
     let ms = started.elapsed().as_millis();
     let mut code = 0;
@@ -138,7 +145,94 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
             }
         }
     }
+    let failed = run.failed.map(|cell| (cell, failure_of(&run.cells, cell)));
+    let mut recorded = None;
+    if let Some(history) = settings.history {
+        let options = ReportOptions {
+            code: settings.code,
+            rows: settings.rows,
+        };
+        let record = history::Record {
+            path,
+            started: started_at,
+            ms,
+            cells: &run.cells,
+            failed: failed.clone(),
+            inputs: inputs.0.iter().map(|p| (p.name.clone(), p.value.clone())).collect(),
+            report: report_html(&title_of(path), &run.cells, &options, &made_now()),
+        };
+        match history::record(history, &record, settings.keep) {
+            Ok(done) => {
+                match (done.before_failed, done.changed.is_empty()) {
+                    (None, _) => {}
+                    (Some(_), true) => println!("No result changed since the last run."),
+                    (Some(_), false) => {
+                        let changes: Vec<String> = done
+                            .changed
+                            .iter()
+                            .map(|(cell, before, now)| match before {
+                                Some(before) if before != now => format!(
+                                    "cell {cell} ({} → {})",
+                                    group(*before as u128),
+                                    plural(*now as u128, "row")
+                                ),
+                                _ => format!("cell {cell}"),
+                            })
+                            .collect();
+                        println!("Changed since the last run: {}.", changes.join(", "));
+                    }
+                }
+                println!("Recorded the run in {}.", done.folder.display());
+                recorded = Some(done);
+            }
+            Err(why) => {
+                eprintln!("pintaildb notebook: --history: {why}");
+                code = 1;
+            }
+        }
+    }
+    if let Some(url) = settings.webhook {
+        let recovered = recorded.as_ref().is_some_and(|r| r.before_failed == Some(true)) && failed.is_none();
+        if failed.is_some() || recovered {
+            let mut body = serde_json::json!({
+                "notebook": path,
+                "started": history::iso(started_at),
+                "ms": ms as u64,
+            });
+            match &failed {
+                Some((cell, error)) => {
+                    body["text"] = format!("PintailDB notebook {path} failed at cell {cell}: {error}").into();
+                    body["status"] = "failed".into();
+                    body["cell"] = (*cell as u64).into();
+                    body["error"] = error.clone().into();
+                }
+                None => {
+                    body["text"] = format!("PintailDB notebook {path} ran without errors again").into();
+                    body["status"] = "recovered".into();
+                }
+            }
+            if let Some(done) = &recorded {
+                body["run"] = done.folder.display().to_string().into();
+            }
+            match webhook::post(url, &body) {
+                Ok(()) => println!("Called the webhook."),
+                Err(why) => eprintln!("pintaildb notebook: the webhook failed: {why}"),
+            }
+        }
+    }
     code
+}
+
+/// Why cell `number` (from 1) failed, as the report shows it.
+fn failure_of(cells: &[ReportCell], number: usize) -> String {
+    match cells.get(number - 1) {
+        Some(ReportCell::Sql {
+            shown: Shown::Error(message),
+            ..
+        }) => message.clone(),
+        Some(ReportCell::Run { error: Some(error), .. }) => error.clone(),
+        _ => "failed".into(),
+    }
 }
 
 /// The `--set NAME=VALUE`s, by name (a `$` before the name is left off).

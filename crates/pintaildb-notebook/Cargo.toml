@@ -31,6 +31,14 @@ arrow-ipc = "60"
 # Markdown cells as HTML, in a report made with --run
 markdown = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
+# the webhook a failed run calls (--webhook), over http:// or https://, as pintaildb-server fetches OIDC keys
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1.10", features = ["std"] }
+webpki-roots = "1"
 
 [lints]
 workspace = true
