@@ -1,4 +1,7 @@
-"""A relation named in SQL is read as its query, on a connection to its database."""
+"""A relation or frame named in SQL is read as its query, on a connection to its database."""
+
+import subprocess
+import sys
 
 import pytest
 
@@ -88,3 +91,48 @@ def test_objects_of_a_relation_are_seen_only_in_its_query(con):
     t = pa.table({"x": [10, 20]})  # noqa: F841
     # `t` here is this frame's; inside `base` it is the one `make` had
     assert con.sql("SELECT (SELECT sum(x) FROM t), (SELECT sum(x) FROM base)").fetchall() == [(30, 1)]
+
+
+def test_frame_of_the_same_connection():
+    # it read the frame through its Arrow stream, on the connection busy binding the query, and waited for itself
+    code = """
+import pintaildb
+con = pintaildb.connect()
+fr = con.frame(con.sql("SELECT 1 AS a, 2 AS b"))
+assert con.sql("SELECT a + b FROM fr").fetchall() == [(3,)], "sql"
+assert con.execute("SELECT b FROM fr").fetchall() == [(2,)], "execute"
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_frame_steps_and_tables(con):
+    from pintaildb import col
+
+    con.execute("CREATE TABLE orders AS SELECT range AS id, range % 3 AS region FROM range(10)")
+    per_region = con.frame("orders").group_by("region").agg(n=col("id").count())  # noqa: F841
+    assert con.sql("SELECT region, n FROM per_region ORDER BY region").fetchall() == [(0, 4), (1, 3), (2, 3)]
+
+
+def test_frame_reads_the_objects_it_was_made_with(con):
+    pa = pytest.importorskip("pyarrow")
+    from pintaildb import col
+
+    def make():
+        keys = pa.table({"k": [1, 2, 3]})
+        return con.frame(keys).filter(col("k") > 1)
+
+    big = make()  # noqa: F841
+    assert con.sql("SELECT sum(k) FROM big").fetchone() == (5,)
+
+
+def test_frame_of_a_cursor(con):
+    con.execute("CREATE TABLE t AS SELECT 7 AS i")
+    fr = con.cursor().frame("t")  # noqa: F841
+    assert con.execute("SELECT i FROM fr").fetchone() == (7,)
+
+
+def test_frame_of_another_database(con):
+    other = pintaildb.connect()
+    fr = other.frame(other.sql("SELECT 1 AS x"))  # noqa: F841
+    with pytest.raises(pintaildb.InvalidInputException, match="cannot be read on a connection to another database"):
+        con.execute("SELECT * FROM fr")

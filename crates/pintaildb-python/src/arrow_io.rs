@@ -15,8 +15,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::frame::PyFrame;
 use crate::relation::PyRelation;
-use crate::{ARROW_BATCH_ROWS, error, lock};
+use crate::{ARROW_BATCH_ROWS, PyConnection, error, lock};
 
 /// `batches`, of `schema`, joined into batches of `rows` rows (the last may have fewer). A result is kept in
 /// batches of a chunk each; Arrow consumers do better with fewer, larger ones.
@@ -225,7 +226,25 @@ impl ScanState {
         if let Ok(relation) = object.cast::<PyRelation>() {
             return self.relation(py, name, relation.get());
         }
+        if let Ok(frame) = object.cast::<PyFrame>() {
+            return self.frame(py, name, frame.get());
+        }
         Ok(crate::scan::replacement(name, object.unbind(), &self.issued))
+    }
+
+    /// A frame read by name: its query, as for a relation ([`Self::relation`]). Not through its Arrow stream, which
+    /// would run it on its connection, which may be the one binding now, and so wait for itself.
+    fn frame(self: &Arc<Self>, py: Python<'_>, name: &str, frame: &PyFrame) -> pintaildb::Result<Replacement> {
+        let (connection, sql, objects) = frame.source_for(py, self).map_err(|error| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "Python Object \"{name}\" of type \"Frame\" not suitable for replacement scan.\n{}",
+                    error.value(py)
+                ),
+            )
+        })?;
+        self.query(name, "Frame", connection.get(), sql, objects)
     }
 
     /// A relation read by name, as the C++ baseline reads one (`PythonRelationRef`): its query, bound in place of the
@@ -234,22 +253,33 @@ impl ScanState {
     /// connection to the relation's database: its names mean nothing in another one.
     fn relation(self: &Arc<Self>, py: Python<'_>, name: &str, relation: &PyRelation) -> pintaildb::Result<Replacement> {
         let (connection, sql, objects, has_values) = relation.source();
-        let connection = connection.get();
-        let unsuitable = |why: String| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                format!("Python Object \"{name}\" of type \"Relation\" not suitable for replacement scan.\n{why}"),
-            )
-        };
-        if connection.closed.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(unsuitable(
-                "The connection the relation was built on is closed, so it cannot be read.".to_string(),
-            ));
-        }
         if has_values {
             return Err(unsuitable(
-                "The relation was made with params=, and a query that names it can't take those values yet."
-                    .to_string(),
+                name,
+                "Relation",
+                "The relation was made with params=, and a query that names it can't take those values yet.",
+            ));
+        }
+        let objects = objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect();
+        self.query(name, "Relation", connection.get(), sql.to_string(), objects)
+    }
+
+    /// `sql`, the query of a relation or frame of `connection` named `name`, bound in place of the name, where the
+    /// names of `objects` stand for those objects.
+    fn query(
+        self: &Arc<Self>,
+        name: &str,
+        kind: &str,
+        connection: &PyConnection,
+        sql: String,
+        objects: HashMap<String, Py<PyAny>>,
+    ) -> pintaildb::Result<Replacement> {
+        let what = kind.to_lowercase();
+        if connection.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(unsuitable(
+                name,
+                kind,
+                &format!("The connection the {what} was built on is closed, so it cannot be read."),
             ));
         }
         let theirs = lock(&connection.database).clone();
@@ -265,19 +295,20 @@ impl ScanState {
                 Some(path) => format!("the database \"{}\"", path.display()),
                 None => "an in-memory database".to_string(),
             };
-            return Err(unsuitable(format!(
-                "The relation reads {subject} and cannot be read on a connection to another database."
-            )));
+            return Err(unsuitable(
+                name,
+                kind,
+                &format!("The {what} reads {subject} and cannot be read on a connection to another database."),
+            ));
         }
-        // the relation's objects are seen only inside its query: a name there may mean something else outside
-        let objects: HashMap<String, Py<PyAny>> = objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect();
+        // the objects are seen only inside its query: a name there may mean something else outside
         let state = self.clone();
         let scope: ReplacementScan = Arc::new(move |name: &str| {
             let object = objects.get(&name.to_lowercase())?;
             Some(Python::attach(|py| state.replace(py, name, object.bind(py).clone())))
         });
         Ok(Replacement::Query {
-            sql: sql.to_string(),
+            sql,
             scope: Some(scope),
         })
     }
@@ -308,6 +339,14 @@ impl ScanState {
         }
         None
     }
+}
+
+/// The error for a relation or frame (`kind`) named `name` that a query can't read, for the reason `why`.
+fn unsuitable(name: &str, kind: &str, why: &str) -> Error {
+    Error::new(
+        ErrorKind::InvalidInput,
+        format!("Python Object \"{name}\" of type \"{kind}\" not suitable for replacement scan.\n{why}"),
+    )
 }
 
 /// Whether `object` is something the scan reads: anything with an Arrow PyCapsule method (pyarrow tables, batches
