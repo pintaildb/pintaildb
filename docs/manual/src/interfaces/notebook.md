@@ -63,6 +63,10 @@ In a program, `pintaildb.notebook("sales.db")` or `con.notebook()` starts it in 
 | `--read-only` | open the database read-only |
 | `--run` | run the notebook's cells here, with no browser, and stop (see [Run a notebook from the command line](#run-a-notebook-from-the-command-line)) |
 | `--set NAME=VALUE` | with `--run`: the value of input `$NAME` |
+| `--set-file FILE` | with `--run`: the inputs' values from a JSON object; `--set` overrides it |
+| `--output DIR` | with `--run`: write each named cell's result to DIR, all its rows |
+| `--output-format F` | with `--output`: `parquet` (default), `csv` or `json` |
+| `--json` | with `--run`: print a summary of the run as JSON on stdout |
 | `--report FILE` | with `--run`: write a report to FILE |
 | `--rows N` | with `--report` or `--history`: the most rows of each result in the report and the snapshot |
 | `--no-sql` | with `--report` or `--history`: leave the SQL of each cell out of the report |
@@ -483,6 +487,45 @@ database works it out, with a line under it saying how many rows it charted. The
 browser, so it looks close to the chart in the page but not exactly the same. A Markdown report has no charts. The
 database is the one the notebook was saved with, or the one you give on the command
 line, as when you open the notebook in the browser.
+
+### A notebook as a step of a pipeline
+
+Three more options make a notebook something another program calls with inputs and reads the results of, as a
+function: a step of a pipeline (Airflow, make, a shell script) that takes its parameters from a file and leaves its
+results as files.
+
+| Option | What it does |
+|---|---|
+| `--set-file FILE` | the inputs' values from FILE, a JSON object: `{"region": "south", "year": 2026}`. A `$` before a name may be left in; numbers and booleans are taken as their text, `null` as no value. `--set` gives a value over the file's |
+| `--output DIR` | when every cell ran, write the result of each named cell to DIR as `NAME.parquet`: every row, with the columns' types. DIR is made when it isn't there; files of the same names are replaced |
+| `--output-format F` | the files' format: `parquet` (the default), `csv` (with a header) or `json` (JSON lines, `NAME.jsonl`) |
+| `--json` | print a summary of the run on stdout as JSON, the lines a cell on stderr |
+
+```bash
+echo '{"region": "south"}' > inputs.json
+pintaildb notebook sales.pnb --run --set-file inputs.json --output out --json > run.json
+```
+
+```json
+{
+  "notebook": "sales.pnb",
+  "status": "ok",
+  "started": "2026-12-13T09:00:00Z",
+  "ms": 31,
+  "inputs": { "region": "south" },
+  "cells": [
+    { "cell": 3, "kind": "sql", "status": "done", "summary": "Done · 3 rows changed" },
+    { "cell": 4, "kind": "sql", "name": "picked", "status": "rows", "rows": 1 },
+    { "cell": 5, "kind": "sql", "status": "rows", "rows": 1 }
+  ],
+  "outputs": [{ "name": "picked", "file": "out/picked.parquet", "format": "parquet", "rows": 1 }]
+}
+```
+
+A cell's `status` is `rows`, `done` (a statement), `failed` (with its `error`) or `not run`; a cell with an
+[expectation](#expectations) has `expect` (`status` `pass` or `fail`, and its `text`). A run that fails has `"status":
+"failed"`, `failed_at` (the cell's number) and `error`, and writes no outputs, so a step after it never reads half a
+run's files; the exit code is 1. `report` and `run` give the report written and the [history](#scheduled-runs) folder.
 
 ## Scheduled runs
 

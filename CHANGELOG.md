@@ -27,6 +27,9 @@
 - Expectations: a SQL cell can expect something of its result (**+ expect**: rows `= 0`, `≥ 1`, or its first value
   compared with a number or text). The server checks it on every run; a result that doesn't hold fails the cell, so
   Run all, `--run` (exit code 1) and scheduled runs stop there. Notebooks become data tests for CI.
+- A notebook as a pipeline step: `--run --set-file inputs.json` takes the inputs from a JSON object, `--output DIR`
+  writes each named cell's result as Parquet (or `--output-format csv|json`), and `--json` prints a summary of the
+  run (each cell's status, rows and error, the files written) on stdout.
 
 ## 0.1.3
 

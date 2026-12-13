@@ -26,6 +26,22 @@ use crate::{App, CellRun, chart, expect, explore, history, named, params, run_ce
 /// The most rows of a result a report shows.
 pub const MAX_REPORT_ROWS: usize = 1000;
 
+thread_local! {
+    /// Whether the lines a run prints go to stderr, as with `--json`, which gives stdout to its summary.
+    static TO_STDERR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A line of the run's progress: on stdout, or on stderr when stdout is the JSON summary's.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        if TO_STDERR.with(std::cell::Cell::get) {
+            eprintln!($($arg)*)
+        } else {
+            println!($($arg)*)
+        }
+    };
+}
+
 /// What the command line asks of a run.
 pub struct Settings<'a> {
     /// `NAME=VALUE`, the value of input `$NAME`
@@ -42,6 +58,30 @@ pub struct Settings<'a> {
     pub keep: usize,
     /// the URL called when the run fails, or runs without errors after a run that failed ([`crate::webhook`])
     pub webhook: Option<&'a str>,
+    /// a JSON object of the inputs' values, which `sets` override
+    pub set_file: Option<&'a Path>,
+    /// the folder each named cell's result is written to, as `name.parquet` (or `.csv`, `.jsonl`), when the run
+    /// succeeds
+    pub output: Option<&'a Path>,
+    pub output_format: explore::Format,
+    /// print a summary of the run as JSON on stdout, the lines a cell on stderr
+    pub json: bool,
+}
+
+/// Puts the run's lines on stderr while it lives, when stdout is the JSON summary's.
+struct Lines;
+
+impl Lines {
+    fn to_stderr(on: bool) -> Lines {
+        TO_STDERR.with(|c| c.set(on));
+        Lines
+    }
+}
+
+impl Drop for Lines {
+    fn drop(&mut self) {
+        TO_STDERR.with(|c| c.set(false));
+    }
 }
 
 /// The kind of report a file name asks for.
@@ -65,6 +105,7 @@ impl Format {
 
 /// Runs notebook `path` of the app's folder as `settings` say, printing a line a cell; returns the exit code.
 pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
+    let _lines = Lines::to_stderr(settings.json);
     let format = match settings.report {
         Some(file) => match Format::of(file) {
             Some(format) => Some(format),
@@ -85,7 +126,7 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
             return 1;
         }
     };
-    let args = match given(settings.sets) {
+    let args = match given(settings.sets, settings.set_file) {
         Ok(args) => args,
         Err(why) => {
             eprintln!("pintaildb notebook: {why}");
@@ -117,10 +158,10 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
     let mut code = 0;
     match &run.failed {
         Some(cell) => {
-            println!("Stopped at cell {cell} after {} ms.", group(ms));
+            say!("Stopped at cell {cell} after {} ms.", group(ms));
             code = 1;
         }
-        None => println!(
+        None => say!(
             "Ran {} {} in {} ms.",
             run.ran,
             if run.ran == 1 { "cell" } else { "cells" },
@@ -138,14 +179,26 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
             Format::Markdown => report_markdown(&title, &run.cells, &options),
         };
         match std::fs::write(file, text) {
-            Ok(()) => println!("Wrote {}.", file.display()),
+            Ok(()) => say!("Wrote {}.", file.display()),
             Err(e) => {
                 eprintln!("pintaildb notebook: cannot write {}: {e}", file.display());
                 code = 1;
             }
         }
     }
-    let failed = run.failed.map(|cell| (cell, failure_of(&run.cells, cell)));
+    let mut failed = run.failed.map(|cell| (cell, failure_of(&run.cells, cell)));
+    // the named cells' results, when every cell ran
+    let mut outputs = Vec::new();
+    if let (Some(folder), None) = (settings.output, &failed) {
+        match write_outputs(app, &run.cells, folder, settings.output_format) {
+            Ok(written) => outputs = written,
+            Err(why) => {
+                eprintln!("pintaildb notebook: {why}");
+                code = 1;
+                failed = Some((0, why));
+            }
+        }
+    }
     let mut recorded = None;
     if let Some(history) = settings.history {
         let options = ReportOptions {
@@ -165,7 +218,7 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
             Ok(done) => {
                 match (done.before_failed, done.changed.is_empty()) {
                     (None, _) => {}
-                    (Some(_), true) => println!("No result changed since the last run."),
+                    (Some(_), true) => say!("No result changed since the last run."),
                     (Some(_), false) => {
                         let changes: Vec<String> = done
                             .changed
@@ -179,10 +232,10 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
                                 _ => format!("cell {cell}"),
                             })
                             .collect();
-                        println!("Changed since the last run: {}.", changes.join(", "));
+                        say!("Changed since the last run: {}.", changes.join(", "));
                     }
                 }
-                println!("Recorded the run in {}.", done.folder.display());
+                say!("Recorded the run in {}.", done.folder.display());
                 recorded = Some(done);
             }
             Err(why) => {
@@ -200,6 +253,11 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
                 "ms": ms as u64,
             });
             match &failed {
+                Some((0, error)) => {
+                    body["text"] = format!("PintailDB notebook {path} failed: {error}").into();
+                    body["status"] = "failed".into();
+                    body["error"] = error.clone().into();
+                }
                 Some((cell, error)) => {
                     body["text"] = format!("PintailDB notebook {path} failed at cell {cell}: {error}").into();
                     body["status"] = "failed".into();
@@ -215,10 +273,39 @@ pub fn main(app: &App, path: &str, settings: &Settings<'_>) -> i32 {
                 body["run"] = done.folder.display().to_string().into();
             }
             match webhook::post(url, &body) {
-                Ok(()) => println!("Called the webhook."),
+                Ok(()) => say!("Called the webhook."),
                 Err(why) => eprintln!("pintaildb notebook: the webhook failed: {why}"),
             }
         }
+    }
+    if settings.json {
+        let mut summary = serde_json::json!({
+            "notebook": path,
+            "status": if code == 0 { "ok" } else { "failed" },
+            "started": history::iso(started_at),
+            "ms": ms as u64,
+            "inputs": inputs.0.iter().map(|p| (p.name.clone(), p.value.clone().map_or(serde_json::Value::Null, Into::into))).collect::<serde_json::Map<_, _>>(),
+            "cells": run.cells.iter().enumerate().filter_map(|(i, c)| history::cell_entry(i + 1, c)).collect::<Vec<_>>(),
+            "outputs": outputs.iter().map(|(name, file, rows)| serde_json::json!({
+                "name": name,
+                "file": file.display().to_string(),
+                "format": settings.output_format.extension(),
+                "rows": rows,
+            })).collect::<Vec<_>>(),
+        });
+        if let Some((cell, error)) = &failed {
+            if *cell > 0 {
+                summary["failed_at"] = (*cell as u64).into();
+            }
+            summary["error"] = error.clone().into();
+        }
+        if let (Some(file), Some(_)) = (settings.report, format) {
+            summary["report"] = file.display().to_string().into();
+        }
+        if let Some(done) = &recorded {
+            summary["run"] = done.folder.display().to_string().into();
+        }
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
     }
     code
 }
@@ -239,19 +326,102 @@ fn failure_of(cells: &[ReportCell], number: usize) -> String {
 }
 
 /// The `--set NAME=VALUE`s, by name (a `$` before the name is left off).
-fn given(sets: &[String]) -> Result<BTreeMap<String, String>, String> {
-    let mut args = BTreeMap::new();
+fn given(sets: &[String], file: Option<&Path>) -> Result<BTreeMap<String, String>, String> {
+    let mut args = match file {
+        Some(file) => from_file(file)?,
+        None => BTreeMap::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
     for set in sets {
         let Some((name, value)) = set.split_once('=') else {
             return Err(format!("--set {set}: write it as NAME=VALUE"));
         };
         let name = name.trim();
         let name = name.strip_prefix('$').unwrap_or(name);
-        if args.insert(name.to_string(), value.to_string()).is_some() {
+        if !seen.insert(name.to_string()) {
             return Err(format!("--set gives ${name} more than once"));
         }
+        // over the file's value
+        args.insert(name.to_string(), value.to_string());
     }
     Ok(args)
+}
+
+/// The inputs' values in a JSON file (`--set-file`): an object of names (a `$` before one is left off) and values,
+/// text, numbers and booleans as their text, `null` as no value (NULL, but for a text input, which is empty).
+fn from_file(file: &Path) -> Result<BTreeMap<String, String>, String> {
+    let shown = file.display();
+    let bytes = std::fs::read(file).map_err(|e| format!("--set-file {shown}: {e}"))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("--set-file {shown}: not JSON: {e}"))?;
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "--set-file {shown}: give an object of the inputs' values, as {{\"region\": \"north\"}}"
+        ));
+    };
+    let mut args = BTreeMap::new();
+    for (name, value) in object {
+        let name = name.strip_prefix('$').unwrap_or(name);
+        let text = match value {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Null => String::new(),
+            _ => {
+                return Err(format!(
+                    "--set-file {shown}: ${name} is a list or an object, not a value"
+                ));
+            }
+        };
+        args.insert(name.to_string(), text);
+    }
+    Ok(args)
+}
+
+/// Writes the result of each named cell that made its view, a query's, to `folder` as `name.<extension>`, by the
+/// engine (`COPY`), all of its rows with their types; says where and how many rows.
+fn write_outputs(
+    app: &App,
+    cells: &[ReportCell],
+    folder: &Path,
+    format: explore::Format,
+) -> Result<Vec<(String, std::path::PathBuf, u64)>, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("--output {}: {e}", folder.display()))?;
+    let mut written = Vec::new();
+    for cell in cells {
+        let ReportCell::Sql {
+            name: Some(name),
+            shown: Shown::Rows(_),
+            ..
+        } = cell
+        else {
+            continue;
+        };
+        if named::check_name(name).is_err() {
+            continue;
+        }
+        let file = folder.join(format!("{name}.{}", format.extension()));
+        let quoted = file.display().to_string().replace('\'', "''");
+        let sql = format!(
+            "COPY (SELECT * FROM \"{}\") TO '{quoted}' ({})",
+            name.replace('"', "\"\""),
+            format.options()
+        );
+        let batches = explore::run_to_end(&app.kernel, &sql).map_err(|failure| {
+            let why = match failure {
+                Failure::Sql(e) => e.message,
+                _ => "the kernel stopped".into(),
+            };
+            format!("--output: writing {name}: {why}")
+        })?;
+        let rows = expect::first_value(&batches)
+            .flatten()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        say!("Wrote {name}: {} to {}.", plural(rows as u128, "row"), file.display());
+        written.push((name.clone(), file, rows));
+    }
+    Ok(written)
 }
 
 fn refusal_text(path: &str, refusal: Refusal) -> String {
@@ -380,13 +550,13 @@ fn run_cells(
                     let keep = if report { settings.rows } else { 0 };
                     let (shown, check) = run_sql(app, number, cell, inputs, setup, keep);
                     if let Shown::Error(message) = &shown {
-                        println!("cell {number}: failed: {message}");
+                        say!("cell {number}: failed: {message}");
                         run.failed = Some(number);
                     }
                     match &check {
-                        Some(outcome) if outcome.passed() => println!("cell {number}: {}", outcome.text()),
+                        Some(outcome) if outcome.passed() => say!("cell {number}: {}", outcome.text()),
                         Some(outcome) => {
-                            println!("cell {number}: failed: {}", outcome.text());
+                            say!("cell {number}: failed: {}", outcome.text());
                             run.failed = Some(number);
                         }
                         None => {}
@@ -415,13 +585,13 @@ fn run_cells(
                                 _ => String::new(),
                             };
                             let message = format!("{at}{}", stopped.message);
-                            println!("cell {number}: {target} failed: {message}");
+                            say!("cell {number}: {target} failed: {message}");
                             error = Some(message);
                             run.failed = Some(number);
                         }
                         None => {
                             let cells = outcome.steps.iter().filter(|s| s.kind != "notebook").count();
-                            println!(
+                            say!(
                                 "cell {number}: ran {target}, {}, {} ms",
                                 plural(cells as u128, "cell"),
                                 group(ms)
@@ -492,7 +662,7 @@ fn run_sql_shown(
         if !page.done {
             app.kernel.close(page.id);
         }
-        println!("{number}{summary}, {} ms", group(page.elapsed.as_millis()));
+        say!("{number}{summary}, {} ms", group(page.elapsed.as_millis()));
         return (Shown::Summary(summary), check);
     }
     let hidden = hidden_columns(cell);
@@ -525,7 +695,7 @@ fn run_sql_shown(
         }
     }
     let rows_text = plural(total as u128, "row");
-    println!("{number}{rows_text}, {} ms", group(elapsed.as_millis()));
+    say!("{number}{rows_text}, {} ms", group(elapsed.as_millis()));
     let chart = chart_open(cell).then(|| chart_of(app, cell, inputs, &page));
     let check = expected.map(|e| e.outcome(total as u64, true, first.as_ref().map(|v| v.as_deref())));
     let shown = Shown::Rows(Rows {
@@ -1090,12 +1260,12 @@ mod tests {
 
     #[test]
     fn sets_by_name() {
-        let args = given(&["region=south".into(), "$n=3".into(), "s=a=b".into()]).unwrap();
+        let args = given(&["region=south".into(), "$n=3".into(), "s=a=b".into()], None).unwrap();
         assert_eq!(args["region"], "south");
         assert_eq!(args["n"], "3");
         assert_eq!(args["s"], "a=b");
-        assert!(given(&["region".into()]).is_err());
-        assert!(given(&["n=1".into(), "n=2".into()]).is_err());
+        assert!(given(&["region".into()], None).is_err());
+        assert!(given(&["n=1".into(), "n=2".into()], None).is_err());
     }
 
     #[test]

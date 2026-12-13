@@ -91,53 +91,21 @@ pub fn record(history: &Path, record: &Record<'_>, keep: usize) -> Result<Record
     let mut cells = Vec::new();
     for (index, cell) in record.cells.iter().enumerate() {
         let number = index + 1;
-        match cell {
-            ReportCell::Sql { name, shown, check, .. } => {
-                let mut entry = json!({ "cell": number, "kind": "sql" });
-                if let Some(outcome) = check {
-                    entry["expect"] = json!({
-                        "status": if outcome.passed() { "pass" } else { "fail" },
-                        "text": outcome.text(),
-                    });
-                    if !outcome.passed() {
-                        entry["error"] = outcome.text().into();
-                    }
-                }
-                if let Some(name) = name {
-                    entry["name"] = name.clone().into();
-                }
-                match shown {
-                    Shown::NotRun => entry["status"] = "not run".into(),
-                    Shown::Summary(summary) => {
-                        entry["status"] = "done".into();
-                        entry["summary"] = summary.clone().into();
-                    }
-                    Shown::Error(message) => {
-                        entry["status"] = "failed".into();
-                        entry["error"] = message.clone().into();
-                    }
-                    Shown::Rows(rows) => {
-                        let csv = csv_of(rows);
-                        let file = format!("cell-{number}.csv");
-                        write(&file, &csv)?;
-                        entry["status"] = "rows".into();
-                        entry["rows"] = (rows.total as u64).into();
-                        entry["snapshot"] = file.into();
-                        entry["digest"] = digest(&csv, rows.total).into();
-                    }
-                }
-                cells.push(entry);
-            }
-            ReportCell::Run { path, error } => {
-                let mut entry = json!({ "cell": number, "kind": "run", "notebook": path });
-                entry["status"] = if error.is_some() { "failed" } else { "done" }.into();
-                if let Some(error) = error {
-                    entry["error"] = error.clone().into();
-                }
-                cells.push(entry);
-            }
-            ReportCell::Markdown(_) | ReportCell::Input { .. } => {}
+        let Some(mut entry) = cell_entry(number, cell) else {
+            continue;
+        };
+        if let ReportCell::Sql {
+            shown: Shown::Rows(rows),
+            ..
+        } = cell
+        {
+            let csv = csv_of(rows);
+            let file = format!("cell-{number}.csv");
+            write(&file, &csv)?;
+            entry["snapshot"] = file.into();
+            entry["digest"] = digest(&csv, rows.total).into();
         }
+        cells.push(entry);
     }
 
     // what changed since the run before: a result whose snapshot or row count differs
@@ -193,6 +161,54 @@ pub fn record(history: &Path, record: &Record<'_>, keep: usize) -> Result<Record
         before_failed: previous.map(|p| p["status"] == "failed"),
         changed,
     })
+}
+
+/// A SQL or run cell's outcome as `run.json` and `--json` give it: its number, kind and name, `status` (`rows`,
+/// `done`, `failed`, `not run`), its rows, its statement's summary or its error, and what it expected; `None` for a
+/// Markdown or input cell.
+pub fn cell_entry(number: usize, cell: &ReportCell) -> Option<Value> {
+    match cell {
+        ReportCell::Sql { name, shown, check, .. } => {
+            let mut entry = json!({ "cell": number, "kind": "sql" });
+            if let Some(name) = name {
+                entry["name"] = name.clone().into();
+            }
+            match shown {
+                Shown::NotRun => entry["status"] = "not run".into(),
+                Shown::Summary(summary) => {
+                    entry["status"] = "done".into();
+                    entry["summary"] = summary.clone().into();
+                }
+                Shown::Error(message) => {
+                    entry["status"] = "failed".into();
+                    entry["error"] = message.clone().into();
+                }
+                Shown::Rows(rows) => {
+                    entry["status"] = "rows".into();
+                    entry["rows"] = (rows.total as u64).into();
+                }
+            }
+            if let Some(outcome) = check {
+                entry["expect"] = json!({
+                    "status": if outcome.passed() { "pass" } else { "fail" },
+                    "text": outcome.text(),
+                });
+                if !outcome.passed() {
+                    entry["error"] = outcome.text().into();
+                }
+            }
+            Some(entry)
+        }
+        ReportCell::Run { path, error } => {
+            let mut entry = json!({ "cell": number, "kind": "run", "notebook": path });
+            entry["status"] = if error.is_some() { "failed" } else { "done" }.into();
+            if let Some(error) = error {
+                entry["error"] = error.clone().into();
+            }
+            Some(entry)
+        }
+        ReportCell::Markdown(_) | ReportCell::Input { .. } => None,
+    }
 }
 
 /// The newest run's folder: the names are times, so the greatest.

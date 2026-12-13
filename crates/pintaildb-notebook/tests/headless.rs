@@ -252,3 +252,109 @@ fn an_expectation_not_met_stops_the_run() {
     );
     assert_eq!(run(&[notebook.to_str().unwrap(), "--run"]), 1);
 }
+
+#[test]
+fn inputs_from_a_file_results_to_a_folder_and_a_summary_as_json() {
+    let dir = temp_dir();
+    let notebook = write(
+        &dir,
+        "report.pnb",
+        json!([
+            { "kind": "input", "name": "region", "source": "north", "input": { "type": "text" } },
+            { "kind": "input", "name": "least", "source": "0", "input": { "type": "number" } },
+            { "kind": "sql", "name": "picked", "source": "SELECT * FROM (VALUES ('north', 120.5), ('south', 80.25), ('south', 99.0)) t(region, amount) WHERE region = $region AND amount >= $least" },
+            { "kind": "sql", "source": "SELECT count(*) AS n FROM picked", "expect": { "of": "value", "op": ">=", "value": "1" } },
+        ]),
+    );
+    let inputs = dir.join("inputs.json");
+    std::fs::write(&inputs, r#"{"region": "south", "$least": 90}"#).unwrap();
+    let out = dir.join("out");
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_pintaildb-notebook"))
+        .args([
+            notebook.to_str().unwrap(),
+            "--run",
+            "--set-file",
+            inputs.to_str().unwrap(),
+        ])
+        .args(["--output", out.to_str().unwrap(), "--output-format", "csv", "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{stderr}");
+    // the lines a cell go to stderr, stdout is the summary's alone
+    assert!(stderr.contains("Wrote picked: 1 row to"), "{stderr}");
+    let summary: Value = serde_json::from_slice(&ran.stdout).unwrap();
+    assert_eq!(summary["status"], "ok");
+    assert_eq!(summary["inputs"], json!({ "region": "south", "least": "90" }));
+    assert_eq!(
+        summary["cells"][0],
+        json!({ "cell": 3, "kind": "sql", "name": "picked", "status": "rows", "rows": 1 })
+    );
+    assert_eq!(summary["cells"][1]["expect"]["status"], "pass");
+    let file = out.join("picked.csv");
+    assert_eq!(
+        summary["outputs"],
+        json!([{ "name": "picked", "file": file.display().to_string(), "format": "csv", "rows": 1 }])
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "region,amount\nsouth,99.00\n");
+
+    // --set over the file; Parquet by default
+    let parquet = dir.join("parquet");
+    let code = run(&[
+        notebook.to_str().unwrap(),
+        "--run",
+        "--set-file",
+        inputs.to_str().unwrap(),
+        "--set",
+        "least=0",
+        "--output",
+        parquet.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(
+        std::fs::read(parquet.join("picked.parquet"))
+            .unwrap()
+            .starts_with(b"PAR1")
+    );
+
+    // a failed run writes nothing, and says why in its summary
+    let failing = dir.join("failing");
+    std::fs::write(&inputs, r#"{"region": "west"}"#).unwrap();
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_pintaildb-notebook"))
+        .args([
+            notebook.to_str().unwrap(),
+            "--run",
+            "--set-file",
+            inputs.to_str().unwrap(),
+        ])
+        .args(["--output", failing.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ran.status.code(), Some(1));
+    let summary: Value = serde_json::from_slice(&ran.stdout).unwrap();
+    assert_eq!(summary["status"], "failed");
+    assert_eq!(summary["failed_at"], 4);
+    assert_eq!(summary["error"], "Expected the first value ≥ 1, but it is 0.");
+    assert!(!failing.exists());
+
+    // what the file can't give
+    for (text, why) in [
+        ("[1]", "object"),
+        (r#"{"region": [1]}"#, "list"),
+        (r#"{"nope": 1}"#, "no input $nope"),
+    ] {
+        std::fs::write(&inputs, text).unwrap();
+        let ran = std::process::Command::new(env!("CARGO_BIN_EXE_pintaildb-notebook"))
+            .args([
+                notebook.to_str().unwrap(),
+                "--run",
+                "--set-file",
+                inputs.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ran.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(stderr.contains(why), "{text}: {stderr}");
+    }
+}
