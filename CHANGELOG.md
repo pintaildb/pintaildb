@@ -18,6 +18,10 @@
 
 ### Performance
 
+- `GROUP BY` keeps the states of `sum`, `avg` and `count` as plain sums and counts per group, and takes the group of
+  each row as it is, without first pairing rows with groups. The cast that narrows a key to a smaller integer type
+  also runs faster. `SELECT k, sum(v), avg(d), count(*) ... GROUP BY k` on a loaded table of 30M rows (1,000 groups)
+  went from 166 ms to 145 ms on 1 thread (DuckDB 2.0.1: 145 ms), and from 34 ms to 30 ms on 8 threads.
 - `CREATE TABLE ... AS` on several threads finds most of the new table's zone maps and distinct-value counts as each
   thread finishes its share of the rows, instead of reading the whole table again once the load is done. Loading
   30M rows from Parquet at 8 threads went from 343 ms to 318 ms (DuckDB 2.0.1: 338 ms), with 8% less CPU time.

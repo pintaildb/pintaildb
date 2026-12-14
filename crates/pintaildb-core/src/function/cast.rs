@@ -81,6 +81,18 @@ macro_rules! integer_cast_number {
                 macro_rules! cut {
                     ($r:ty) => {{
                         let out = &mut result.data_mut::<$r>()[..source.len()];
+                        // between types both signed or both unsigned, a value fits where it comes back the same: the
+                        // bits that differ are gathered, in a loop of nothing else
+                        #[allow(unused_comparisons)]
+                        if (<$t>::MIN == 0) == (<$r>::MIN == 0) {
+                            let mut differ: $t = 0;
+                            for (cut, &value) in out.iter_mut().zip(source) {
+                                let narrowed = value as $r;
+                                *cut = narrowed;
+                                differ |= (narrowed as $t) ^ value;
+                            }
+                            return Some(differ == 0);
+                        }
                         let mut fit = true;
                         for (cut, &value) in out.iter_mut().zip(source) {
                             *cut = value as $r;
