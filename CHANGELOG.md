@@ -18,6 +18,9 @@
 
 ### Performance
 
+- `CREATE TABLE ... AS` on several threads finds most of the new table's zone maps and distinct-value counts as each
+  thread finishes its share of the rows, instead of reading the whole table again once the load is done. Loading
+  30M rows from Parquet at 8 threads went from 343 ms to 318 ms (DuckDB 2.0.1: 338 ms), with 8% less CPU time.
 - On macOS the shell takes small memory blocks from mimalloc, which caches them per thread, instead of the system's
   malloc, whose shared free lists made the many small blocks of a query cost twice as much at 8 threads as at 1.
   TPC-H SF10 at 8 threads: Q1 from 209 ms to 156 ms (DuckDB 2.0.1: 194 ms), all 22 queries 5% faster. Freed pages
