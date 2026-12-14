@@ -18,6 +18,10 @@
 
 ### Performance
 
+- Queries over `DECIMAL` columns scale better across threads. Every thread used to update one shared reference
+  count each time it made, copied or freed a vector of a `DECIMAL` column, and the threads slowed each other down.
+  A plain `DECIMAL` type now holds its width and scale itself. TPC-H SF10 Q1 at 8 threads went from 213 ms to
+  192 ms (about 10% less CPU time), level with DuckDB 2.0.1. Single-thread times are unchanged.
 - The first query of a table made by `CREATE TABLE ... AS` no longer reads the whole table on one thread first.
   The zone maps and distinct-value counts its optimizer needs are gathered by all threads while the table is
   loaded. On a 30M-row table the first `count(*)` went from 0.62 s to 1 ms, a first `GROUP BY` from 0.38 s to
