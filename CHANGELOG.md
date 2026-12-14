@@ -24,6 +24,9 @@
   0.04 s and a first filter from 0.58 s to 0.12 s (8 threads). Distinct counts hash only the rows they sample, and
   the minimum and maximum of numbers are found with vectorized loops, which also makes the load itself faster with
   one thread (2.15 s to 1.7 s at 30M rows).
+- `ORDER BY ... LIMIT` on a table in memory skips each 2048-row vector that its boundary rules out, also when
+  threads scan the table, and a filter of a `FLOAT` or `DOUBLE` column against a constant no longer goes through
+  a vector of booleans. A Top-N of a 30M-row table took 21 ms and now takes 3 ms (8 threads).
 - `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the
   scan skips more row groups by their statistics, and it checks each row group without parsing the file's footer
   again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by

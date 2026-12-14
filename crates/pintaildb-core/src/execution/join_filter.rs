@@ -63,6 +63,12 @@ pub fn set_enabled(enabled: bool) {
 
 /// `DynamicFilterData` of a Top-N (`TopN::PushdownDynamicFilters`): the scans below drop the rows whose sort key
 /// sorts after the boundary of the rows the Top-N keeps, once it has one.
+/// A stamp that no state of a [`TopNFilter`] had before.
+fn next_stamp() -> u64 {
+    static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    STAMPS.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct TopNFilter {
     /// the type of the sort key
     pub ty: LogicalType,
@@ -79,6 +85,9 @@ pub struct TopNFilter {
     /// a join's bound of its build keys rather than a Top-N's (`CreateDynamicMinMaxFilters`), which the plan shows
     /// as one of the scan's `Dynamic Filters` once the join has it
     pub join_bound: bool,
+    /// a stamp of the state of the boundary and `ties_pass`, which no other state of this filter or any other has:
+    /// what is made of the filter holds while this stays
+    changes: std::sync::atomic::AtomicU64,
 }
 
 impl TopNFilter {
@@ -97,6 +106,7 @@ impl TopNFilter {
             boundary: parking_lot::RwLock::new(None),
             ties_pass: AtomicBool::new(false),
             join_bound: false,
+            changes: std::sync::atomic::AtomicU64::new(next_stamp()),
         }
     }
 
@@ -111,6 +121,13 @@ impl TopNFilter {
     /// The Top-N takes its rows from threads: to be told before it sets a boundary.
     pub fn pass_ties(&self) {
         self.ties_pass.store(true, Ordering::Relaxed);
+        self.changes.store(next_stamp(), Ordering::Release);
+    }
+
+    /// The stamp of the filter as it is: [`Self::expression_on`] gives the same while this stays, and no other
+    /// filter has had it.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
     }
 
     /// The boundary, once there is one.
@@ -121,7 +138,9 @@ impl TopNFilter {
     /// `DynamicFilterData::SetValue`. A NULL boundary is not one a comparison can use: the filter stays as it was.
     pub fn set(&self, value: Value) {
         if !value.is_null() {
-            *self.boundary.write() = Some(value);
+            let mut boundary = self.boundary.write();
+            *boundary = Some(value);
+            self.changes.store(next_stamp(), Ordering::Release);
         }
     }
 

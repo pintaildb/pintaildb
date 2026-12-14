@@ -347,9 +347,9 @@ struct TableScanState {
     field_group: Option<(usize, Vec<(usize, Vector)>)>,
     /// whether the chunks of the cursor are those of the file's row groups, in order
     group_aligned: bool,
-    /// the last row group a Top-N above was checked for, and whether it rules the group out: checked once per
-    /// group, at its first chunk, not at every chunk of it
-    top_n_group: Option<(usize, bool)>,
+    /// the last row group a Top-N above was checked for, whether it rules the group out, and what its rows must
+    /// pass by the boundary then, which its vectors are checked by: once per group, at its first chunk
+    top_n_group: Option<(usize, bool, Arc<Vec<BoundExpr>>)>,
 }
 
 /// What a scan reads of a file. `column_ids` lists all columns for the filter and the projection to
@@ -396,61 +396,115 @@ impl PhysicalTableScan {
     /// `RowGroup::CheckZonemapSegments`: whether no row of the vector of `count` rows from `first_row` can pass the
     /// filters of the scan, by the row ids it holds and the statistics of its columns' segments.
     fn vector_skips(&self, ids: &RowIds, first_row: usize, count: usize) -> bool {
-        let Some(prune) = &self.prune else {
-            return false;
-        };
-        if count == 0 {
+        if self.prune.is_none() || count == 0 {
             return false;
         }
-        let vector = first_row / STANDARD_VECTOR_SIZE;
-        let Some((prune, fields)) = self
-            .vector_prune
-            .get_or_init(|| struct_fields_of(prune, &self.column_ids))
-        else {
+        let Some((prune, _)) = self.vector_fields() else {
             return false;
         };
+        let zone = |index: usize| self.vector_zone(index, ids, first_row, count);
+        super::zone_map::never_true(&zone, prune)
+    }
+
+    /// The filter of the scan that its vectors are checked by, and the STRUCT fields it reads apart.
+    fn vector_fields(&self) -> Option<&(BoundExpr, Vec<(usize, crate::planner::logical::PushedExtract)>)> {
+        let prune = self.prune.as_ref()?;
+        self.vector_prune
+            .get_or_init(|| struct_fields_of(prune, &self.column_ids))
+            .as_ref()
+    }
+
+    /// The zone of the vector of `count` rows from `first_row` of the value at `index`: a column of the scan, or
+    /// past those a field of [`Self::vector_fields`]. `None` where nothing is known of it.
+    fn vector_zone(
+        &self,
+        index: usize,
+        ids: &RowIds,
+        first_row: usize,
+        count: usize,
+    ) -> Option<crate::catalog::ColumnZone> {
+        let vector = first_row / STANDARD_VECTOR_SIZE;
+        let fields: &[(usize, crate::planner::logical::PushedExtract)] =
+            self.vector_fields().map_or(&[], |(_, fields)| fields);
         let cache = self.vector_zones.get_or_init(|| {
             (0..self.column_ids.len() + fields.len())
                 .map(|_| std::sync::OnceLock::new())
                 .collect()
         });
-        let zone = |index: usize| -> Option<crate::catalog::ColumnZone> {
-            if let Some((column, extract)) = index.checked_sub(self.column_ids.len()).and_then(|at| fields.get(at)) {
-                let zones =
-                    cache[index].get_or_init(|| super::zone_map::vector_zones_of(&self.table, *column, Some(extract)));
-                return zones.get(vector).filter(|zone| !zone.unknown).cloned();
+        if let Some((column, extract)) = index.checked_sub(self.column_ids.len()).and_then(|at| fields.get(at)) {
+            let zones = cache
+                .get(index)?
+                .get_or_init(|| super::zone_map::vector_zones_of(&self.table, *column, Some(extract)));
+            return zones.get(vector).filter(|zone| !zone.unknown).cloned();
+        }
+        match *self.column_ids.get(index)? {
+            COLUMN_IDENTIFIER_ROW_ID => Some(crate::catalog::ColumnZone {
+                min: Some(pintaildb_common::value::Value::bigint(ids.id(first_row) as i64)),
+                max: Some(pintaildb_common::value::Value::bigint(
+                    ids.id(first_row + count - 1) as i64
+                )),
+                ..crate::catalog::ColumnZone::default()
+            }),
+            COLUMN_IDENTIFIER_ROW_NUMBER => None,
+            column => {
+                let extract = self.extracts.get(index).and_then(|e| e.as_deref());
+                let zones = cache
+                    .get(index)?
+                    .get_or_init(|| super::zone_map::vector_zones_of(&self.table, column, extract));
+                zones.get(vector).filter(|zone| !zone.unknown).cloned()
             }
-            match *self.column_ids.get(index)? {
-                COLUMN_IDENTIFIER_ROW_ID => Some(crate::catalog::ColumnZone {
-                    min: Some(pintaildb_common::value::Value::bigint(ids.id(first_row) as i64)),
-                    max: Some(pintaildb_common::value::Value::bigint(
-                        ids.id(first_row + count - 1) as i64
-                    )),
-                    ..crate::catalog::ColumnZone::default()
-                }),
-                COLUMN_IDENTIFIER_ROW_NUMBER => None,
-                column => {
-                    let extract = self.extracts.get(index).and_then(|e| e.as_deref());
-                    let zones =
-                        cache[index].get_or_init(|| super::zone_map::vector_zones_of(&self.table, column, extract));
-                    zones.get(vector).filter(|zone| !zone.unknown).cloned()
-                }
-            }
+        }
+    }
+
+    /// What the rows of a Top-N above must pass, by its boundary as it is now, one per Top-N that has one.
+    fn top_n_passes(&self) -> Arc<Vec<BoundExpr>> {
+        thread_local! {
+            /// the passes a thread made last, by the scan and the stamps of the filters they are of: as no two states
+            /// of filters have the same stamp, they hold while the scan's filters have those stamps
+            static LAST: std::cell::RefCell<(usize, Vec<u64>, Arc<Vec<BoundExpr>>)> = Default::default();
+        }
+        let conjuncts = self.filter_conjuncts();
+        let filters = || {
+            conjuncts.iter().filter_map(|conjunct| match &conjunct.kind {
+                BoundExprKind::TopNFilter { child, filter } => Some((child, filter)),
+                _ => None,
+            })
         };
-        super::zone_map::never_true(&zone, prune)
+        if filters().next().is_none() {
+            return Arc::default();
+        }
+        let scan = std::ptr::from_ref(self) as usize;
+        LAST.with_borrow_mut(|(of, stamps, passes)| {
+            if *of != scan || !stamps.iter().copied().eq(filters().map(|(_, filter)| filter.changes())) {
+                // the stamps first, so that a boundary that moves meanwhile makes them stale, not the passes
+                *of = scan;
+                *stamps = filters().map(|(_, filter)| filter.changes()).collect();
+                *passes = Arc::new(
+                    filters()
+                        .filter_map(|(child, filter)| filter.expression_on((**child).clone()))
+                        .collect(),
+                );
+            }
+            passes.clone()
+        })
+    }
+
+    /// Whether no row of the vector of `count` rows from `first_row` passes one of `passes`, by its zones: a Top-N
+    /// boundary rules out vectors of a row group whose other rows it keeps.
+    fn top_n_vector_skips(&self, passes: &[BoundExpr], ids: &RowIds, first_row: usize, count: usize) -> bool {
+        if passes.is_empty() || count == 0 {
+            return false;
+        }
+        let zone = |index: usize| self.vector_zone(index, ids, first_row, count);
+        passes.iter().any(|passes| super::zone_map::never_true(&zone, passes))
     }
 
     /// Whether a Top-N above has a boundary that no row of row group `group` sorts before, by the group's zone
     /// maps: the group is not read (`DynamicFilterData::CheckStatistics`).
-    fn top_n_skips(&self, group: usize, rows: usize) -> bool {
-        self.filter_conjuncts().into_iter().any(|conjunct| {
-            let BoundExprKind::TopNFilter { child, filter } = &conjunct.kind else {
-                return false;
-            };
-            filter.expression_on((**child).clone()).is_some_and(|passes| {
-                super::zone_map::group_never_true(&self.table, &self.column_ids, group, rows, &passes)
-            })
-        })
+    fn top_n_skips(&self, passes: &[BoundExpr], group: usize, rows: usize) -> bool {
+        passes
+            .iter()
+            .any(|passes| super::zone_map::group_never_true(&self.table, &self.column_ids, group, rows, passes))
     }
 
     /// The conjuncts of the scan's filter.
@@ -1010,7 +1064,7 @@ impl PhysicalTableScan {
             if first_row >= rows || (aligned && !groups.get(group).is_none_or(|g| *g)) {
                 continue;
             }
-            if aligned && self.top_n_skips(group, rows) {
+            if aligned && self.top_n_skips(&self.top_n_passes(), group, rows) {
                 continue;
             }
             let group_rows = source.group_rows(group).min(rows - first_row);
@@ -1713,12 +1767,16 @@ impl PhysicalOperator for PhysicalTableScan {
             return Ok(None);
         }
         let first_row = index * STANDARD_VECTOR_SIZE;
+        // every chunk but the last is full: whether one is read is known before the rows are taken
+        let rows = STANDARD_VECTOR_SIZE.min(state.rows.saturating_sub(first_row));
+        if self.vector_skips(&state.ids, first_row, rows)
+            || self.top_n_vector_skips(&self.top_n_passes(), &state.ids, first_row, rows)
+        {
+            return Ok(None);
+        }
         let storage = self.table.rows()?;
         let chunk = storage.chunk(index);
         let count = chunk.len().min(state.rows.saturating_sub(first_row));
-        if self.vector_skips(&state.ids, first_row, count) {
-            return Ok(None);
-        }
         let columns = self.scan_columns(chunk, &state.ids, first_row, None)?;
         let mut result = DataChunk::from_columns(columns, chunk.len());
         if count < chunk.len() {
@@ -1861,16 +1919,17 @@ impl PhysicalOperator for PhysicalTableScan {
             let first_row = index * STANDARD_VECTOR_SIZE;
             let group = index / self.table.chunks_per_row_group();
             let wanted = groups.get(group).is_none_or(|g| *g) && {
-                let skips = match *top_n_group {
-                    Some((checked, skips)) if checked == group => skips,
-                    _ => {
-                        let rows = self.table.row_count();
-                        let skips = self.top_n_skips(group, rows) || self.join_filter_skips(group, rows);
-                        *top_n_group = Some((group, skips));
-                        skips
-                    }
-                };
-                !skips && !self.row_id_filter_skips(ids, first_row, STANDARD_VECTOR_SIZE.min(*remaining))
+                if top_n_group.as_ref().is_none_or(|(checked, ..)| *checked != group) {
+                    let rows = self.table.row_count();
+                    let passes = self.top_n_passes();
+                    let skips = self.top_n_skips(&passes, group, rows) || self.join_filter_skips(group, rows);
+                    *top_n_group = Some((group, skips, passes));
+                }
+                let (_, skips, passes) = top_n_group.as_ref().expect("just set");
+                let count = STANDARD_VECTOR_SIZE.min(*remaining);
+                !skips
+                    && !self.row_id_filter_skips(ids, first_row, count)
+                    && !self.top_n_vector_skips(passes, ids, first_row, count)
             };
             *next += 1;
             // `RowGroup::Scan`: a SYSTEM sample skips whole vectors, or keeps rows of one at its rate
