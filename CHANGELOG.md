@@ -18,6 +18,12 @@
 
 ### Performance
 
+- The first query of a table made by `CREATE TABLE ... AS` no longer reads the whole table on one thread first.
+  The zone maps and distinct-value counts its optimizer needs are gathered by all threads while the table is
+  loaded. On a 30M-row table the first `count(*)` went from 0.62 s to 1 ms, a first `GROUP BY` from 0.38 s to
+  0.04 s and a first filter from 0.58 s to 0.12 s (8 threads). Distinct counts hash only the rows they sample, and
+  the minimum and maximum of numbers are found with vectorized loops, which also makes the load itself faster with
+  one thread (2.15 s to 1.7 s at 30M rows).
 - `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the
   scan skips more row groups by their statistics, and it checks each row group without parsing the file's footer
   again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by

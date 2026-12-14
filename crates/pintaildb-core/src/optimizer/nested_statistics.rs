@@ -270,15 +270,7 @@ fn flat_leaf_stats(vector: &Vector, rows: &[u32]) -> Option<Stats> {
 
 /// [`bounds_of`] all of `values`, by their index. There is one.
 fn slice_bounds<T: DuckOrd>(values: &[T]) -> (usize, usize) {
-    let (mut min, mut max) = ((0, values[0]), (0, values[0]));
-    for (index, value) in values.iter().enumerate().skip(1) {
-        if value.duck_cmp(&min.1) == Ordering::Less {
-            min = (index, *value);
-        } else if value.duck_cmp(&max.1) == Ordering::Greater {
-            max = (index, *value);
-        }
-    }
-    (min.0, max.0)
+    T::first_extremes(values)
 }
 
 /// The rows of the smallest and of the largest value, the first of those that are equal. There is a row.
