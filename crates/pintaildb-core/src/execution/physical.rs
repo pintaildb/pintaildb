@@ -7532,7 +7532,8 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
         let mut data = self.data.lock();
-        data.append(&self.typed_chunk(chunk));
+        // a full chunk is kept as it is, sharing its vectors, rather than copied
+        data.append_dense(&self.typed_chunk(chunk));
         self.write_full_row_groups(&mut data)?;
         let parallel = self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
         check_buffered_rows(data.types(), data.len() + parallel)
@@ -7569,7 +7570,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             let types = self.columns.iter().map(|column| column.ty.clone()).collect();
             (batch, ColumnDataCollection::new(types))
         });
-        rows.append(&self.typed_chunk(chunk));
+        rows.append_dense(&self.typed_chunk(chunk));
         let total = self
             .parallel_rows
             .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed)
