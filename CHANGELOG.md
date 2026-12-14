@@ -27,6 +27,9 @@
 - `ORDER BY ... LIMIT` on a table in memory skips each 2048-row vector that its boundary rules out, also when
   threads scan the table, and a filter of a `FLOAT` or `DOUBLE` column against a constant no longer goes through
   a vector of booleans. A Top-N of a 30M-row table took 21 ms and now takes 3 ms (8 threads).
+- `LIKE '%...%'` and `contains` read a constant pattern once per vector, not once per row, and search strings of
+  up to 32 bytes byte by byte rather than with a search set up for long texts. `s LIKE '%77%'` on a 30M-row table
+  took 100 ms and now takes 61 ms (8 threads).
 - `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the
   scan skips more row groups by their statistics, and it checks each row group without parsing the file's footer
   again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by

@@ -293,10 +293,26 @@ pub(super) fn string_predicate(args: &DataChunk, result: &mut Vector, f: impl Fn
 
 /// [`string_predicate`] of the first `count` rows of two vectors of strings, into `result` as a flat vector.
 fn predicate_rows(left: &Vector, right: &Vector, count: usize, result: &mut Vector, f: impl Fn(&[u8], &[u8]) -> bool) {
+    let constant = right.vector_type() == pintaildb_common::vector::VectorType::Constant;
     let (left, right) = (left.to_unified(count), right.to_unified(count));
     result.prepare_flat(count.max(1));
     let mut nulls = Vec::new();
     let out = &mut result.data_mut::<bool>()[..count];
+    // a constant second argument, as a pattern nearly always is: read once
+    if constant && count > 0 && right.is_valid(0) {
+        let pattern = right.str_at(0);
+        for (row, out) in out.iter_mut().enumerate() {
+            if left.is_valid(row) {
+                *out = f(left.str_at(row), pattern);
+            } else {
+                nulls.push(row);
+            }
+        }
+        for row in nulls {
+            result.set_null(row, true);
+        }
+        return;
+    }
     for (row, out) in out.iter_mut().enumerate() {
         if left.is_valid(row) && right.is_valid(row) {
             *out = f(left.str_at(row), right.str_at(row));
