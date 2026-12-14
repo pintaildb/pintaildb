@@ -46,6 +46,7 @@ jobs:
           npm run build
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 1
           name: notebook-web
           path: ${{ env.WEB_DIST }}
 
@@ -95,6 +96,7 @@ jobs:
           sccache: "true"
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 1
           name: wheel-${{ matrix.name }}
           path: ${{ env.PACKAGE }}/dist/*.whl
 
@@ -116,6 +118,7 @@ jobs:
         run: tar tzf "$PACKAGE"/dist/*.tar.gz | grep -q 'pintaildb-notebook/web/dist/index.html$'
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 1
           name: sdist
           path: ${{ env.PACKAGE }}/dist/*.tar.gz
 

@@ -47,6 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          retention-days: 3
           name: benchmarks-${{ strategy.job-index }}
           path: |
             timings.tsv

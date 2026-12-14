@@ -73,6 +73,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
+          retention-days: 3
           name: notebook-e2e-report
           path: |
             crates/pintaildb-notebook/web/playwright-report
@@ -134,5 +135,6 @@ jobs:
           python3 tools/doccheck.py --pintail target/release/pintaildb
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 3
           name: sqllogictest-status
           path: STATUS.md

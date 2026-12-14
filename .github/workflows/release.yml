@@ -107,6 +107,7 @@ jobs:
           echo "$result" | tr -d '\r' | grep -qx 42
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 1
           name: ${{ matrix.target }}
           path: |
             pintaildb-*.tar.xz
