@@ -33,6 +33,9 @@
 - `CREATE TABLE ... AS` keeps the full chunks of its query as they are, sharing their values, instead of copying
   them into the table. Loading a 30M-row Parquet file into memory took 2.8 s on one thread and now takes 2.0 s
   (8 threads: 0.50 s to 0.37 s), with the same peak memory.
+- `sum` and `avg` in a `GROUP BY` add the rows of a vector without NULLs in a loop that looks up neither where each
+  row is nor whether it is NULL: a `GROUP BY` of 1,000 groups over 30M rows went from 183 ms to 169 ms on one
+  thread (8 threads: 38 ms to 34 ms).
 - `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the
   scan skips more row groups by their statistics, and it checks each row group without parsing the file's footer
   again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by

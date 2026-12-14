@@ -3000,6 +3000,17 @@ fn add_proven<T: NativeType + Into<i64>>(
         }
         return;
     }
+    // the rows as they lie, none NULL: no lookup of each row's place or validity
+    if matches!(u.sel, SelectionVector::Identity) && validity.count_valid(count) == count {
+        for &(row, group) in rows {
+            let AggregateState::Integer { sum, count } = &mut states[group] else {
+                unreachable!("an integer state");
+            };
+            *sum += i128::from(data[row].into());
+            *count += 1;
+        }
+        return;
+    }
     for &(row, group) in rows {
         let index = u.sel.get(row);
         if !validity.is_valid(index) {
@@ -3742,6 +3753,16 @@ impl AggregateFunction {
             SumDouble | AvgDouble => {
                 let u = input.to_unified(count);
                 let data = u.data::<f64>();
+                // the rows as they lie, none NULL: no lookup of each row's place or validity
+                if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
+                    for &(row, group) in rows {
+                        if let AggregateState::Double { sum, count: seen } = &mut states[group] {
+                            *sum += data[row];
+                            *seen += 1;
+                        }
+                    }
+                    return Ok(());
+                }
                 for &(row, group) in rows {
                     let index = u.sel.get(row);
                     if u.validity.is_valid(index)
