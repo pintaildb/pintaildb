@@ -97,6 +97,7 @@
 
 - A new logo: the pintail now has a neck, an eye and a raised tail. It is the documentation site's icon and
   heads the README.
+- The quick start's example table and database file are now `birds` and `birds.db` (were `ducks`).
 
 ## 0.1.3
 
