@@ -648,7 +648,8 @@ pub fn select<A: NativeType>(
 ) -> (SelectionVector, usize) {
     let mut sel = vec![0u32; count];
     let mut n = 0;
-    if input.vector_type() == VectorType::Flat && input.validity().all_valid() {
+    // a flat vector without NULLs, with a mask or without
+    if input.vector_type() == VectorType::Flat && input.validity().count_valid(count) == count {
         // Branchless: always write the index, advance only on a match.
         for (i, &a) in input.data::<A>()[..count].iter().enumerate() {
             sel[n] = i as u32;

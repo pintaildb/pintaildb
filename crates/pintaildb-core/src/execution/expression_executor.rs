@@ -1513,7 +1513,7 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
     Ok(executor::select::<bool>(&result, input.len(), |b| b))
 }
 
-/// The rows for which a column of integers compares as asked with a constant, or is between two:
+/// The rows for which a column of integers or floats compares as asked with a constant, or is between two:
 /// what most filters of a scan are. The comparison is known outside the loop over the rows, and no
 /// vector of booleans is made. `None` for anything else.
 fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<(SelectionVector, usize)>> {
@@ -1595,8 +1595,47 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
             _ => return None,
         })
     }
+    /// `run` for floats, which order as `duck_cmp` does: NaN above every number, -0 and 0 equal. Plain comparisons
+    /// do that for a bound that is a number, but for a NaN that a lower bound keeps; a NaN bound is left to `None`.
+    #[allow(clippy::eq_op, reason = "x != x only for NaN")]
+    fn run_float<T: NativeType + PartialOrd>(
+        values: &Vector,
+        count: usize,
+        op: C,
+        low: &Vector,
+        high: Option<&(Vector, bool)>,
+    ) -> Option<(SelectionVector, usize)> {
+        let number = |v: &Vector| {
+            let unified = v.to_unified(1);
+            let at = unified.sel.get(0);
+            let value = unified.data::<T>()[at];
+            (unified.validity.is_valid(at) && value == value).then_some(value)
+        };
+        let low = number(low)?;
+        if let Some((high, upper_inclusive)) = high {
+            // a NaN is above the upper bound, which is a number
+            let high = number(high)?;
+            return Some(match (op == C::GreaterThanOrEqual, *upper_inclusive) {
+                (true, true) => executor::select::<T>(values, count, |a| a >= low && a <= high),
+                (true, false) => executor::select::<T>(values, count, |a| a >= low && a < high),
+                (false, true) => executor::select::<T>(values, count, |a| a > low && a <= high),
+                (false, false) => executor::select::<T>(values, count, |a| a > low && a < high),
+            });
+        }
+        Some(match op {
+            C::Equal => executor::select::<T>(values, count, |a| a == low),
+            C::NotEqual => executor::select::<T>(values, count, |a| a != low),
+            C::LessThan => executor::select::<T>(values, count, |a| a < low),
+            C::LessThanOrEqual => executor::select::<T>(values, count, |a| a <= low),
+            C::GreaterThan => executor::select::<T>(values, count, |a| a > low || a != a),
+            C::GreaterThanOrEqual => executor::select::<T>(values, count, |a| a >= low || a != a),
+            _ => return None,
+        })
+    }
     let high = high.as_ref();
     Ok(match values.physical_type() {
+        PhysicalType::Float => run_float::<f32>(values, count, op, &low, high),
+        PhysicalType::Double => run_float::<f64>(values, count, op, &low, high),
         PhysicalType::Int8 => run::<i8>(values, count, op, &low, high),
         PhysicalType::Int16 => run::<i16>(values, count, op, &low, high),
         PhysicalType::Int32 => run::<i32>(values, count, op, &low, high),
