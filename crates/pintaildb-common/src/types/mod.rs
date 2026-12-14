@@ -474,17 +474,72 @@ impl std::hash::Hash for StateInfo {
 /// The overload of a state whose aggregate is still to be bound again (read from a database file).
 pub const UNRESOLVED_OVERLOAD: u32 = u32::MAX;
 
-/// A SQL type. Cheap to clone: parameters live behind an `Arc`.
+/// A SQL type. Cheap to clone: parameters live behind an `Arc`, a plain DECIMAL's in the type itself.
 #[derive(Clone)]
 pub struct LogicalType {
     id: LogicalTypeId,
+    /// the width and scale of a DECIMAL with no other info, which `info` then leaves out ([`DECIMALS`])
+    decimal: Option<(u8, u8)>,
     info: Option<Arc<TypeInfo>>,
 }
 
+/// The scales a DECIMAL may have, 0 to [`decimal::MAX_WIDTH`].
+const DECIMAL_SCALES: usize = decimal::MAX_WIDTH as usize + 1;
+
+/// The info of every plain `DECIMAL(width, scale)`, at `width * DECIMAL_SCALES + scale`, for a type that holds its
+/// width and scale itself ([`LogicalType::decimal`]).
+///
+/// Every vector holds its type, and every thread of a query makes and drops the vectors of a column per chunk. A
+/// DECIMAL's info behind an `Arc` was counted up and down by all of them at once, on one cache line: on TPC-H SF10 Q1
+/// at 8 threads, cloning and dropping vectors went from about 1.5% of the samples at 1 thread to 7%, and the query
+/// took 217 ms. A plain DECIMAL clones without touching shared memory: 192 ms.
+static DECIMALS: std::sync::LazyLock<Box<[TypeInfo]>> = std::sync::LazyLock::new(|| {
+    (0..DECIMAL_SCALES * DECIMAL_SCALES)
+        .map(|i| TypeInfo {
+            params: Params::Decimal {
+                width: (i / DECIMAL_SCALES) as u8,
+                scale: (i % DECIMAL_SCALES) as u8,
+            },
+            alias: None,
+            state: None,
+            collation: None,
+        })
+        .collect()
+});
+
 impl LogicalType {
+    /// A type of `id` with `info`: a plain DECIMAL's width and scale are kept in the type ([`DECIMALS`]).
+    fn with_info(id: LogicalTypeId, info: Option<TypeInfo>) -> Self {
+        match info {
+            Some(TypeInfo {
+                params: Params::Decimal { width, scale },
+                alias: None,
+                state: None,
+                collation: None,
+            }) if width <= decimal::MAX_WIDTH && scale <= decimal::MAX_WIDTH => Self {
+                id,
+                decimal: Some((width, scale)),
+                info: None,
+            },
+            info => Self {
+                id,
+                decimal: None,
+                info: info.map(Arc::new),
+            },
+        }
+    }
+
+    /// The type's info, wherever it is kept.
+    fn type_info(&self) -> Option<&TypeInfo> {
+        match self.decimal {
+            Some((width, scale)) => Some(&DECIMALS[usize::from(width) * DECIMAL_SCALES + usize::from(scale)]),
+            None => self.info.as_deref(),
+        }
+    }
+
     /// The info that equality looks at: none if all there is is a collation.
     fn significant_info(&self) -> Option<&TypeInfo> {
-        self.info.as_deref().filter(|info| !info.is_plain())
+        self.type_info().filter(|info| !info.is_plain())
     }
 }
 
@@ -492,6 +547,9 @@ impl PartialEq for LogicalType {
     fn eq(&self, other: &Self) -> bool {
         if self.id != other.id {
             return false;
+        }
+        if let (Some(a), Some(b)) = (self.decimal, other.decimal) {
+            return a == b;
         }
         // clones of one type share their info, which then need not be compared field by field
         if let (Some(a), Some(b)) = (&self.info, &other.info)
@@ -526,7 +584,11 @@ impl From<LogicalTypeId> for LogicalType {
 
 impl LogicalType {
     pub const fn new(id: LogicalTypeId) -> Self {
-        Self { id, info: None }
+        Self {
+            id,
+            decimal: None,
+            info: None,
+        }
     }
 
     /// `LogicalType::VARCHAR_COLLATION`.
@@ -539,22 +601,19 @@ impl LogicalType {
         if self.id != LogicalTypeId::Varchar {
             return None;
         }
-        self.info.as_ref()?.collation.as_deref().filter(|c| !c.is_empty())
+        self.type_info()?.collation.as_deref().filter(|c| !c.is_empty())
     }
 
     /// This type with `collation` (or without any).
     pub fn with_collation(&self, collation: Option<&str>) -> Self {
-        let mut info = self.info.as_deref().cloned().unwrap_or(TypeInfo {
+        let mut info = self.type_info().cloned().unwrap_or(TypeInfo {
             params: Params::None,
             alias: None,
             state: None,
             collation: None,
         });
         info.collation = collation.map(Into::into);
-        Self {
-            id: self.id,
-            info: (!info.is_plain() || info.collation.is_some()).then(|| Arc::new(info)),
-        }
+        Self::with_info(self.id, (!info.is_plain() || info.collation.is_some()).then_some(info))
     }
 
     /// `LogicalType::EqualsIncludingCollation`, at the top level.
@@ -563,15 +622,15 @@ impl LogicalType {
     }
 
     fn with_params(id: LogicalTypeId, params: Params) -> Self {
-        Self {
+        Self::with_info(
             id,
-            info: Some(Arc::new(TypeInfo {
+            Some(TypeInfo {
                 params,
                 alias: None,
                 state: None,
                 collation: None,
-            })),
-        }
+            }),
+        )
     }
 
     pub const INVALID: Self = Self::new(LogicalTypeId::Invalid);
@@ -733,10 +792,10 @@ impl LogicalType {
         let mut info = (**info).clone();
         info.alias = None;
         info.state = None;
-        Self {
-            id: self.id,
-            info: (info.params != Params::None || info.collation.is_some()).then(|| Arc::new(info)),
-        }
+        Self::with_info(
+            self.id,
+            (info.params != Params::None || info.collation.is_some()).then_some(info),
+        )
     }
 
     pub fn array(child: LogicalType, size: u32) -> Self {
@@ -806,17 +865,14 @@ impl LogicalType {
     /// Returns this type with a user-facing alias (e.g. `CREATE TYPE`). The alias replaces the
     /// type name in `to_string`.
     pub fn with_alias(&self, alias: impl Into<String>) -> Self {
-        let mut info = self.info.as_deref().cloned().unwrap_or(TypeInfo {
+        let mut info = self.type_info().cloned().unwrap_or(TypeInfo {
             params: Params::None,
             alias: None,
             state: None,
             collation: None,
         });
         info.alias = Some(alias.into());
-        Self {
-            id: self.id,
-            info: Some(Arc::new(info)),
-        }
+        Self::with_info(self.id, Some(info))
     }
 
     /// The same parameters under another id (e.g. a STRUCT's children as a TUPLE).
@@ -830,11 +886,11 @@ impl LogicalType {
     }
 
     pub fn alias(&self) -> Option<&str> {
-        self.info.as_ref().and_then(|i| i.alias.as_deref())
+        self.type_info().and_then(|i| i.alias.as_deref())
     }
 
     fn params(&self) -> &Params {
-        self.info.as_ref().map_or(&Params::None, |i| &i.params)
+        self.type_info().map_or(&Params::None, |i| &i.params)
     }
 
     pub fn has_params(&self) -> bool {
@@ -1062,6 +1118,44 @@ impl fmt::Display for LogicalType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a type is two words: a plain DECIMAL's width and scale fit beside its id ([`DECIMALS`])
+    const _: () = assert!(std::mem::size_of::<LogicalType>() == 16);
+
+    #[test]
+    fn a_plain_decimal_holds_its_width_and_scale_itself() {
+        let hash = |ty: &LogicalType| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            ty.hash(&mut hasher);
+            hasher.finish()
+        };
+        for (width, scale) in [
+            (1, 0),
+            (15, 2),
+            (18, 18),
+            (38, 10),
+            (decimal::MAX_WIDTH, decimal::MAX_WIDTH),
+        ] {
+            let plain = LogicalType::decimal(width, scale);
+            assert_eq!(plain.decimal, Some((width, scale)));
+            assert!(plain.info.is_none());
+            assert_eq!(plain.decimal_properties(), Some((width, scale)));
+            assert_eq!(plain.to_string(), format!("DECIMAL({width},{scale})"));
+            assert_eq!(plain, plain.clone());
+            // with an alias its info is shared, and it is still the same DECIMAL underneath
+            let aliased = plain.with_alias("money");
+            assert!(aliased.decimal.is_none() && aliased.info.is_some());
+            assert_eq!(aliased.alias(), Some("money"));
+            assert_eq!(aliased.decimal_properties(), Some((width, scale)));
+            assert_ne!(aliased, plain);
+            let back = aliased.with_collation(None);
+            assert_eq!(back.decimal_properties(), Some((width, scale)));
+            assert_eq!(hash(&plain), hash(&LogicalType::decimal(width, scale)));
+        }
+        assert_ne!(LogicalType::decimal(15, 2), LogicalType::decimal(15, 3));
+        assert_ne!(LogicalType::decimal(15, 2), LogicalType::new(LogicalTypeId::Decimal));
+    }
 
     #[test]
     fn names_match_pintaildb() {
