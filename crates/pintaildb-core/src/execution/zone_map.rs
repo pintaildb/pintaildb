@@ -865,12 +865,81 @@ pub(crate) fn zones_of(table: &TableCatalogEntry, column: usize) -> Arc<Vec<Colu
     zones
 }
 
+/// Whether [`gather_appended_statistics`] finds the zones of a column of type `ty` (the others' are found when asked).
+fn gathers_zones(ty: &LogicalType) -> bool {
+    (nested_element_type(ty).is_none() && has_ordered_statistics(ty))
+        || matches!(
+            ty.id(),
+            LogicalTypeId::Interval | LogicalTypeId::Uuid | LogicalTypeId::Enum
+        )
+}
+
+/// The zones and distinct values of some vectors of a morsel of rows that a thread sank, found by that thread while
+/// the rows are fresh ([`morsel_statistics`]), for [`gather_appended_statistics`] to take rather than read the rows
+/// again: of each full chunk whose first row is a multiple of a vector into the morsel, which is a vector of the table
+/// where the morsel starts on one.
+#[derive(Debug)]
+pub(crate) struct MorselStatistics {
+    /// the first rows in the morsel of the chunks these are of
+    offsets: Vec<usize>,
+    /// per column, the zone of each of those chunks; none for a column whose zones aren't gathered
+    zones: Vec<Vec<ColumnZone>>,
+    /// per column, the distinct values of those chunks: `None` for a column without a count, or whose values could
+    /// not be hashed
+    distinct: Vec<Option<crate::optimizer::distinct_statistics::DistinctState>>,
+}
+
+/// The [`MorselStatistics`] of `rows`, a morsel that a thread sank.
+pub(crate) fn morsel_statistics(rows: &pintaildb_common::column_data::ColumnDataCollection) -> MorselStatistics {
+    use crate::optimizer::distinct_statistics::{DistinctState, type_is_supported};
+    let types = rows.types();
+    let zoned: Vec<bool> = types.iter().map(gathers_zones).collect();
+    let mut stats = MorselStatistics {
+        offsets: Vec::new(),
+        zones: vec![Vec::new(); types.len()],
+        distinct: types
+            .iter()
+            .map(|ty| type_is_supported(ty).then(DistinctState::default))
+            .collect(),
+    };
+    let mut at = 0;
+    for chunk in rows.chunks() {
+        if chunk.len() == STANDARD_VECTOR_SIZE && at % STANDARD_VECTOR_SIZE == 0 {
+            stats.offsets.push(at);
+            for (column, ty) in types.iter().enumerate() {
+                let vector = chunk.column(column);
+                if let Some(state) = &mut stats.distinct[column]
+                    && !state.update(ty, vector, chunk.len())
+                {
+                    stats.distinct[column] = None;
+                }
+                if zoned[column] {
+                    let mut zone = ColumnZone::default();
+                    add_to_zone(&mut zone, vector, chunk.len());
+                    stats.zones[column].push(zone);
+                }
+            }
+        }
+        at += chunk.len();
+    }
+    stats
+}
+
 /// What a first query of a table in memory whose rows were all just written would otherwise read every value for, on
 /// one thread: the zones of its columns per vector and per row group, as [`vector_zones_of`] and [`zones_of`] find
 /// them, and the distinct values of each, as `table_distinct_counts` counts them, worked out by `threads` threads at
 /// once while the rows are fresh. C++ keeps both in the statistics of its segments as it appends. Columns of nested
 /// or unordered values have their zones found when asked.
-pub(crate) fn gather_appended_statistics(table: &TableCatalogEntry, threads: usize) {
+///
+/// `known` are the statistics that threads found of the morsels they sank, each with the row of the table it starts
+/// at ([`MorselStatistics`]): the vectors they cover are not read again, which they would be after the load, on fewer
+/// threads (by row group), with the rows no longer in the cache. A load of 10M rows from Parquet at 8 threads spent
+/// about a quarter of its workers' time in that pass.
+pub(crate) fn gather_appended_statistics(
+    table: &TableCatalogEntry,
+    threads: usize,
+    known: &[(usize, MorselStatistics)],
+) {
     use crate::optimizer::distinct_statistics::{DistinctState, type_is_supported};
     if table.source().is_some() {
         return;
@@ -883,16 +952,7 @@ pub(crate) fn gather_appended_statistics(table: &TableCatalogEntry, threads: usi
         cached.version
     };
     let types = table.types();
-    let zoned: Vec<bool> = types
-        .iter()
-        .map(|ty| {
-            (nested_element_type(ty).is_none() && has_ordered_statistics(ty))
-                || matches!(
-                    ty.id(),
-                    LogicalTypeId::Interval | LogicalTypeId::Uuid | LogicalTypeId::Enum
-                )
-        })
-        .collect();
+    let zoned: Vec<bool> = types.iter().map(gathers_zones).collect();
     let counted: Vec<bool> = types.iter().map(type_is_supported).collect();
     let (rows, in_source) = table.rows_in_memory_from();
     if in_source != 0 || rows.len() != table.row_count() || rows.is_empty() {
@@ -902,6 +962,25 @@ pub(crate) fn gather_appended_statistics(table: &TableCatalogEntry, threads: usi
     // every chunk but the last full, so that chunk `i` is vector `i`
     if (0..chunks.saturating_sub(1)).any(|index| rows.chunk(index).len() != STANDARD_VECTOR_SIZE) {
         return;
+    }
+    // the morsels that start on a vector, and for each vector they cover, which morsel and which of its chunks
+    let known: Vec<(usize, &MorselStatistics)> = known
+        .iter()
+        .filter(|(start, stats)| {
+            start.is_multiple_of(STANDARD_VECTOR_SIZE)
+                && stats.zones.len() == types.len()
+                && stats
+                    .offsets
+                    .iter()
+                    .all(|offset| (start + offset + STANDARD_VECTOR_SIZE) <= rows.len())
+        })
+        .map(|(start, stats)| (*start, stats))
+        .collect();
+    let mut covered: Vec<Option<(usize, usize)>> = vec![None; chunks];
+    for (morsel, (start, stats)) in known.iter().enumerate() {
+        for (k, offset) in stats.offsets.iter().enumerate() {
+            covered[(start + offset) / STANDARD_VECTOR_SIZE] = Some((morsel, k));
+        }
     }
     let per_group = table.chunks_per_row_group();
     let groups = chunks.div_ceil(per_group);
@@ -916,19 +995,34 @@ pub(crate) fn gather_appended_statistics(table: &TableCatalogEntry, threads: usi
                 let mut distinct = counted[column].then(DistinctState::default);
                 for group in first..last {
                     let mut whole: Option<ColumnZone> = None;
-                    for index in group * per_group..((group + 1) * per_group).min(chunks) {
-                        let chunk = rows.chunk(index);
-                        let vector = chunk.column(column);
-                        if let Some(state) = &mut distinct
-                            && !state.update(&types[column], vector, chunk.len())
-                        {
-                            distinct = None;
-                        }
-                        if !zoned[column] {
-                            continue;
-                        }
-                        let mut zone = ColumnZone::default();
-                        add_to_zone(&mut zone, vector, chunk.len());
+                    let vectors_of_group = group * per_group..((group + 1) * per_group).min(chunks);
+                    for (index, &at) in covered
+                        .iter()
+                        .enumerate()
+                        .take(vectors_of_group.end)
+                        .skip(vectors_of_group.start)
+                    {
+                        let zone = if let Some((morsel, k)) = at {
+                            // counted with its morsel, whose distinct values are merged below
+                            if !zoned[column] {
+                                continue;
+                            }
+                            known[morsel].1.zones[column][k].clone()
+                        } else {
+                            let chunk = rows.chunk(index);
+                            let vector = chunk.column(column);
+                            if let Some(state) = &mut distinct
+                                && !state.update(&types[column], vector, chunk.len())
+                            {
+                                distinct = None;
+                            }
+                            if !zoned[column] {
+                                continue;
+                            }
+                            let mut zone = ColumnZone::default();
+                            add_to_zone(&mut zone, vector, chunk.len());
+                            zone
+                        };
                         match &mut whole {
                             Some(whole) => merge_zone(whole, &zone),
                             None => whole = Some(zone.clone()),
@@ -963,7 +1057,10 @@ pub(crate) fn gather_appended_statistics(table: &TableCatalogEntry, threads: usi
             cached.zones.insert(column, Arc::new(row_groups));
         }
         // a column whose values could not be hashed has no count, as `compute_distinct_counts` leaves it
-        let mut states = parts.iter().map(|part| part[column].2.as_ref());
+        let mut states = parts
+            .iter()
+            .map(|part| part[column].2.as_ref())
+            .chain(known.iter().map(|(_, stats)| stats.distinct[column].as_ref()));
         distinct.push(states.next().flatten().cloned().and_then(|mut state| {
             for other in states {
                 state.merge(other?);
@@ -2364,4 +2461,112 @@ pub fn groups_to_scan(
             !never_true(&zone, filter)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Catalog, ColumnDefinition, DEFAULT_CATALOG, OnCreateConflict};
+    use pintaildb_common::column_data::ColumnDataCollection;
+    use pintaildb_common::vector::DataChunk;
+
+    fn types() -> Vec<LogicalType> {
+        vec![
+            LogicalType::BIGINT,
+            LogicalType::DOUBLE,
+            LogicalType::VARCHAR,
+            LogicalType::decimal(15, 2),
+        ]
+    }
+
+    /// Rows `from..to`, the same values for the same rows wherever they are cut.
+    fn rows(from: usize, to: usize) -> ColumnDataCollection {
+        let types = types();
+        let mut rows = ColumnDataCollection::new(types.clone());
+        let mut at = from;
+        while at < to {
+            let n = (to - at).min(STANDARD_VECTOR_SIZE);
+            let mut chunk = DataChunk::new(&types);
+            chunk.set_len(n);
+            for i in 0..n {
+                let row = at + i;
+                let values = [
+                    if row.is_multiple_of(97) {
+                        Value::null(LogicalType::BIGINT)
+                    } else {
+                        Value::bigint(row as i64)
+                    },
+                    Value::double(((row * 7919) % 1000) as f64 / 1000.0),
+                    if row.is_multiple_of(50) {
+                        Value::null(LogicalType::VARCHAR)
+                    } else {
+                        Value::varchar(format!("item_{}", row % 300))
+                    },
+                    Value::decimal((row % 1000) as i128, 15, 2).unwrap(),
+                ];
+                for (column, value) in values.iter().enumerate() {
+                    chunk.columns_mut()[column].set_value(i, value).unwrap();
+                }
+            }
+            rows.append(&chunk);
+            at += n;
+        }
+        rows
+    }
+
+    /// A table in memory of `rows` rows whose statistics were gathered with `known`.
+    fn gathered(name: &str, total: usize, known: &[(usize, MorselStatistics)]) -> Arc<TableCatalogEntry> {
+        let catalog = Catalog::new(DEFAULT_CATALOG);
+        let schema = catalog.schema_for(None).unwrap();
+        let columns = ["i", "d", "s", "m"]
+            .iter()
+            .zip(types())
+            .map(|(name, ty)| ColumnDefinition::new(*name, ty))
+            .collect();
+        let table = schema
+            .create_table(name, columns, Vec::new(), Vec::new(), OnCreateConflict::Error)
+            .unwrap()
+            .unwrap();
+        {
+            let mut storage = table.append_storage().unwrap();
+            for chunk in rows(0, total).chunks() {
+                storage.append(chunk);
+            }
+        }
+        gather_appended_statistics(&table, 4, known);
+        table
+    }
+
+    #[test]
+    fn statistics_of_morsels_are_those_of_the_table() {
+        // morsels that start on a vector (0, 6144, 12288, 16384) and that don't (11240), some ending short
+        let sizes = [6144, 5096, 1048, 4096, 2500];
+        let total: usize = sizes.iter().sum();
+        let mut known = Vec::new();
+        let mut start = 0;
+        for size in sizes {
+            known.push((start, morsel_statistics(&rows(start, start + size))));
+            start += size;
+        }
+        assert_eq!(known[0].1.offsets, [0, 2048, 4096]);
+        let with = gathered("with", total, &known);
+        let without = gathered("without", total, &[]);
+        let (with, without) = (with.statistics.lock(), without.statistics.lock());
+        for column in 0..types().len() {
+            assert_eq!(
+                format!("{:?}", with.vector_zones.get(&(column, String::new()))),
+                format!("{:?}", without.vector_zones.get(&(column, String::new()))),
+                "vector zones of column {column}"
+            );
+            assert!(without.vector_zones.contains_key(&(column, String::new())));
+            assert_eq!(
+                format!("{:?}", with.zones.get(&column)),
+                format!("{:?}", without.zones.get(&column)),
+                "row group zones of column {column}"
+            );
+        }
+        let (with, without) = (with.distinct.as_ref().unwrap(), without.distinct.as_ref().unwrap());
+        assert_eq!(with.columns, without.columns);
+        assert!(with.columns.iter().all(Option::is_some));
+    }
 }

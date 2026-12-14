@@ -7325,7 +7325,7 @@ impl PhysicalOperator for PhysicalInsert {
             // into a table that was empty, as `CREATE TABLE AS`: the zones and distinct counts its first query would
             // gather; for rows added to others, that would scan the whole table again
             if first_new_row == 0 {
-                super::zone_map::gather_appended_statistics(&self.table, temporary::current().threads());
+                super::zone_map::gather_appended_statistics(&self.table, temporary::current().threads(), &[]);
             }
         }
         Ok(())
@@ -7391,12 +7391,20 @@ pub struct PhysicalCreateTableAs {
 #[derive(Debug, Default)]
 pub struct OrderedParts {
     /// each morsel of the pipelines that finished, and the rows sunk without threads before them, in order
-    parts: Vec<(ColumnDataCollection, Option<Vec<ColumnStatistics>>)>,
+    parts: Vec<SunkRows>,
     /// the morsels finished so far of the pipeline that runs
-    pending: BTreeMap<usize, (ColumnDataCollection, Option<Vec<ColumnStatistics>>)>,
+    pending: BTreeMap<usize, SunkRows>,
     /// threads of that pipeline that haven't combined their states yet
     active: usize,
 }
+
+/// Rows sunk into a table being made, with the statistics of their columns where those come from their values alone,
+/// and the zones and distinct values of their vectors that the thread that sank them found.
+type SunkRows = (
+    ColumnDataCollection,
+    Option<Vec<ColumnStatistics>>,
+    Option<super::zone_map::MorselStatistics>,
+);
 
 /// A thread's rows of the morsel it is on.
 type CreateTableLocal = Option<(usize, ColumnDataCollection)>;
@@ -7486,7 +7494,9 @@ impl PhysicalCreateTableAs {
         } else {
             None
         };
-        self.ordered.lock().pending.insert(batch, (rows, stats));
+        // the zones and distinct values that `finalize` gathers, of this morsel's vectors, while its rows are fresh
+        let vectors = super::zone_map::morsel_statistics(&rows);
+        self.ordered.lock().pending.insert(batch, (rows, stats, Some(vectors)));
     }
 
     /// `WriteNewRowGroup`: once `data` has `WRITE_BUFFER_ROW_GROUP_COUNT` full row groups and more, they go to blocks.
@@ -7560,7 +7570,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
                 let rows = std::mem::replace(&mut *data, ColumnDataCollection::new(types));
                 self.parallel_rows
                     .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
-                ordered.parts.push((rows, None));
+                ordered.parts.push((rows, None, None));
             }
         }
         ordered.active += 1;
@@ -7634,7 +7644,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
                 }
                 drop(storage);
                 crate::optimizer::statistics::note_appended_rows(&table, 0);
-                super::zone_map::gather_appended_statistics(&table, temporary::current().threads());
+                super::zone_map::gather_appended_statistics(&table, temporary::current().threads(), &[]);
                 return Ok(());
             }
             let stats = if self.typed_statistics() {
@@ -7646,7 +7656,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
                 };
                 parts
                     .iter()
-                    .map(|(rows, stats)| found(rows, stats))
+                    .map(|(rows, stats, _)| found(rows, stats))
                     .chain(std::iter::once(found(&data, &None)))
                     .flatten()
                     .reduce(crate::optimizer::statistics::merge_appended_statistics)
@@ -7655,11 +7665,18 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             };
             // the rows threads sank, morsel by morsel, then those sunk without threads after them: the chunks of a
             // morsel move into the table as they are, where the rows before them end on a full chunk
-            let rows = concat_in_order(
-                &table.types(),
-                parts.into_iter().map(|(rows, _)| rows).collect(),
-                temporary::current().threads(),
-            );
+            // each morsel's statistics of its vectors, with the row of the table it starts at
+            let mut start = 0;
+            let mut known = Vec::new();
+            let mut collections = Vec::with_capacity(parts.len());
+            for (rows, _, vectors) in parts {
+                if let Some(vectors) = vectors {
+                    known.push((start, vectors));
+                }
+                start += rows.len();
+                collections.push(rows);
+            }
+            let rows = concat_in_order(&table.types(), collections, temporary::current().threads());
             let mut storage = table.append_storage()?;
             storage.combine(rows);
             storage.append_collection(&data);
@@ -7667,7 +7684,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             if let Some(stats) = stats {
                 crate::optimizer::statistics::record_appended_statistics(&table, 0, stats, None);
             }
-            super::zone_map::gather_appended_statistics(&table, temporary::current().threads());
+            super::zone_map::gather_appended_statistics(&table, temporary::current().threads(), &known);
         }
         Ok(())
     }
