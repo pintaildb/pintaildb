@@ -469,10 +469,28 @@ fn chr(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
+/// The longest text [`contains`] searches byte by byte.
+const SHORT_TEXT: usize = 32;
+
+/// Whether `needle` is in `text`: at each place that has its first byte, whether the rest follows.
+fn contains_short(text: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let Some(last) = text.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    (0..=last).any(|at| text[at] == first && text[at + 1..].iter().zip(rest).all(|(a, b)| a == b))
+}
+
 pub(super) fn contains(args: &DataChunk, result: &mut Vector) -> Result<()> {
     // the needle is nearly always a constant: its search is set up once
     let finder: std::cell::RefCell<Option<memchr::memmem::Finder<'static>>> = std::cell::RefCell::new(None);
     let found = |text: &[u8], needle: &[u8]| {
+        // a short text is searched as it lies: setting up a search costs more than it saves
+        if text.len() <= SHORT_TEXT {
+            return contains_short(text, needle);
+        }
         let mut finder = finder.borrow_mut();
         if finder.as_ref().is_none_or(|finder| finder.needle() != needle) {
             *finder = Some(memchr::memmem::Finder::new(needle).into_owned());
