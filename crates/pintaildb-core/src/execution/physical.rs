@@ -7567,6 +7567,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
                 }
                 drop(storage);
                 crate::optimizer::statistics::note_appended_rows(&table, 0);
+                super::zone_map::gather_appended_statistics(&table, temporary::current().threads());
                 return Ok(());
             }
             let stats = if self.typed_statistics() {
@@ -7599,6 +7600,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             if let Some(stats) = stats {
                 crate::optimizer::statistics::record_appended_statistics(&table, 0, stats, None);
             }
+            super::zone_map::gather_appended_statistics(&table, temporary::current().threads());
         }
         Ok(())
     }

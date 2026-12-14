@@ -278,7 +278,18 @@ fn merge_zone(into: &mut ColumnZone, zone: &ColumnZone) {
 /// strings.
 fn add_to_zone(zone: &mut ColumnZone, vector: &pintaildb_common::vector::Vector, count: usize) {
     let validity = vector.to_unified(count);
-    let (smallest, largest) = if let Some((smallest, largest, has_null)) = typed_extremes(vector, &validity, count) {
+    // strings ordered by their bytes: bounds and lengths in one pass
+    let by_bytes = vector.logical_type().id() == LogicalTypeId::Varchar && vector.logical_type().collation().is_none();
+    let (smallest, largest) = if by_bytes {
+        let strings = string_extremes(&validity, count);
+        zone.has_null |= strings.has_null;
+        if let Some((low, high)) = strings.lengths {
+            let (old_low, old_high) = zone.lengths.unwrap_or((low, high));
+            zone.lengths = Some((old_low.min(low), old_high.max(high)));
+        }
+        zone.has_unicode |= strings.unicode;
+        (strings.smallest, strings.largest)
+    } else if let Some((smallest, largest, has_null)) = typed_extremes(vector, &validity, count) {
         zone.has_null |= has_null;
         (smallest, largest)
     } else {
@@ -319,7 +330,7 @@ fn add_to_zone(zone: &mut ColumnZone, vector: &pintaildb_common::vector::Vector,
     merge(&mut zone.min, smallest, Ordering::Less);
     merge(&mut zone.max, largest, Ordering::Greater);
     // the lengths of strings (`StringStats` keeps the longest and whether there is unicode)
-    if vector.logical_type().id() == LogicalTypeId::Varchar {
+    if vector.logical_type().id() == LogicalTypeId::Varchar && !by_bytes {
         let (mut low, mut high, mut unicode) = (u64::MAX, 0u64, false);
         for row in (0..count).filter(|&row| validity.is_valid(row)) {
             let text = validity.str_at(row);
@@ -334,6 +345,86 @@ fn add_to_zone(zone: &mut ColumnZone, vector: &pintaildb_common::vector::Vector,
         }
         zone.has_unicode |= unicode;
     }
+}
+
+/// What [`string_extremes`] finds of strings.
+struct StringExtremes {
+    smallest: Option<usize>,
+    largest: Option<usize>,
+    has_null: bool,
+    /// the fewest and most bytes of a value, if there is one
+    lengths: Option<(u64, u64)>,
+    unicode: bool,
+}
+
+/// Of `count` strings of `format`, ordered by their bytes: the rows of the first smallest and first largest that
+/// are not NULL, whether one is NULL, the fewest and most bytes of one and whether one is beyond ASCII. An inlined
+/// string compares with another by its bytes read as one number and then its length, without reading it.
+fn string_extremes(format: &pintaildb_common::vector::UnifiedFormat, count: usize) -> StringExtremes {
+    use pintaildb_common::types::StringT;
+    /// A string as it compares: an inlined one by its bytes (zero past its end) as a big-endian number, then by
+    /// its length, as a string that has the same bytes and more of them is longer; the others by their bytes.
+    #[derive(Clone, Copy)]
+    enum Key {
+        Inlined(u128, usize),
+        Long,
+    }
+    let data = format.data::<StringT>();
+    let key = |row: usize, string: &StringT| -> (Key, bool) {
+        match string.inlined_words() {
+            Some((head, tail)) => {
+                let number = (u128::from(head.swap_bytes()) << 32) | u128::from(tail.swap_bytes());
+                let ascii = (head & 0x8080_8080_8080_8080) == 0 && (tail & 0x8080_8080) == 0;
+                (Key::Inlined(number, string.len()), ascii)
+            }
+            None => (Key::Long, format.str_at(row).is_ascii()),
+        }
+    };
+    let bytes_of = |row: usize| format.str_at(row);
+    let less = |a: (usize, Key), b: (usize, Key)| match (a.1, b.1) {
+        (Key::Inlined(x, m), Key::Inlined(y, n)) => (x, m) < (y, n),
+        _ => bytes_of(a.0) < bytes_of(b.0),
+    };
+    let mut found = StringExtremes {
+        smallest: None,
+        largest: None,
+        has_null: false,
+        lengths: None,
+        unicode: false,
+    };
+    let (mut low_len, mut high_len) = (u64::MAX, 0u64);
+    // the smallest and the largest so far, each its row and key
+    let mut bounds: Option<((usize, Key), (usize, Key))> = None;
+    for row in 0..count {
+        if !format.is_valid(row) {
+            found.has_null = true;
+            continue;
+        }
+        let string = &data[format.sel.get(row)];
+        let length = string.len() as u64;
+        low_len = low_len.min(length);
+        high_len = high_len.max(length);
+        let (key, ascii) = key(row, string);
+        found.unicode |= !ascii;
+        let this = (row, key);
+        match &mut bounds {
+            None => bounds = Some((this, this)),
+            Some((low, high)) => {
+                // the smallest is never above the largest: a value below the one is not above the other
+                if less(this, *low) {
+                    *low = this;
+                } else if less(*high, this) {
+                    *high = this;
+                }
+            }
+        }
+    }
+    if let Some((low, high)) = bounds {
+        found.smallest = Some(low.0);
+        found.largest = Some(high.0);
+        found.lengths = Some((low_len, high_len));
+    }
+    found
 }
 
 /// The rows of the smallest and largest of `count` values of `vector` that are not NULL, and whether one is NULL,
@@ -376,24 +467,16 @@ fn typed_extremes(
     {
         return None;
     }
-    fn by<T: pintaildb_common::types::NativeType>(
+    fn by<T: pintaildb_common::types::NativeType + pintaildb_common::comparison::DuckOrd>(
         format: &pintaildb_common::vector::UnifiedFormat,
         count: usize,
         less: impl Fn(T, T) -> bool,
     ) -> (Option<usize>, Option<usize>, bool) {
         let data = format.data::<T>();
-        // a flat vector without NULLs: its values as they lie
-        if format.sel.is_identity() && format.validity.all_valid() && count > 0 && data.len() >= count {
-            let (mut smallest, mut largest) = (0, 0);
-            let (mut low, mut high) = (data[0], data[0]);
-            for (row, &value) in data[..count].iter().enumerate().skip(1) {
-                if less(value, low) {
-                    (smallest, low) = (row, value);
-                }
-                if less(high, value) {
-                    (largest, high) = (row, value);
-                }
-            }
+        // a flat vector without NULLs (with a mask or without): its values as they lie
+        if format.sel.is_identity() && count > 0 && data.len() >= count && format.validity.count_valid(count) == count {
+            // `less` orders as `duck_cmp` does
+            let (smallest, largest) = T::first_extremes(&data[..count]);
             return (Some(smallest), Some(largest), false);
         }
         let (mut smallest, mut largest, mut has_null) = (None::<(usize, T)>, None::<(usize, T)>, false);
@@ -440,11 +523,16 @@ fn typed_extremes(
                     continue;
                 }
                 let value = format.str_at(row);
-                if smallest.is_none_or(|(_, at)| value < at) {
-                    smallest = Some((row, value));
-                }
-                if largest.is_none_or(|(_, at)| value > at) {
-                    largest = Some((row, value));
+                match (smallest, largest) {
+                    (Some((_, low)), Some((_, high))) => {
+                        // the smallest is never above the largest: a value below the one is not above the other
+                        if value < low {
+                            smallest = Some((row, value));
+                        } else if value > high {
+                            largest = Some((row, value));
+                        }
+                    }
+                    _ => (smallest, largest) = (Some((row, value)), Some((row, value))),
                 }
             }
             (smallest.map(|(row, _)| row), largest.map(|(row, _)| row), has_null)
@@ -771,6 +859,118 @@ pub(crate) fn zones_of(table: &TableCatalogEntry, column: usize) -> Arc<Vec<Colu
         cached.zones.insert(column, zones.clone());
     }
     zones
+}
+
+/// What a first query of a table in memory whose rows were all just written would otherwise read every value for, on
+/// one thread: the zones of its columns per vector and per row group, as [`vector_zones_of`] and [`zones_of`] find
+/// them, and the distinct values of each, as `table_distinct_counts` counts them, worked out by `threads` threads at
+/// once while the rows are fresh. C++ keeps both in the statistics of its segments as it appends. Columns of nested
+/// or unordered values have their zones found when asked.
+pub(crate) fn gather_appended_statistics(table: &TableCatalogEntry, threads: usize) {
+    use crate::optimizer::distinct_statistics::{DistinctState, type_is_supported};
+    if table.source().is_some() {
+        return;
+    }
+    let version = {
+        let cached = table.statistics.lock();
+        if cached.unreported || !cached.analyzed.is_empty() {
+            return;
+        }
+        cached.version
+    };
+    let types = table.types();
+    let zoned: Vec<bool> = types
+        .iter()
+        .map(|ty| {
+            (nested_element_type(ty).is_none() && has_ordered_statistics(ty))
+                || matches!(
+                    ty.id(),
+                    LogicalTypeId::Interval | LogicalTypeId::Uuid | LogicalTypeId::Enum
+                )
+        })
+        .collect();
+    let counted: Vec<bool> = types.iter().map(type_is_supported).collect();
+    let (rows, in_source) = table.rows_in_memory_from();
+    if in_source != 0 || rows.len() != table.row_count() || rows.is_empty() {
+        return;
+    }
+    let chunks = rows.chunk_count();
+    // every chunk but the last full, so that chunk `i` is vector `i`
+    if (0..chunks.saturating_sub(1)).any(|index| rows.chunk(index).len() != STANDARD_VECTOR_SIZE) {
+        return;
+    }
+    let per_group = table.chunks_per_row_group();
+    let groups = chunks.div_ceil(per_group);
+    let threads = threads.clamp(1, groups);
+    // per thread, per column: the zones of its vectors and of its row groups, and its distinct values
+    let part = |thread: usize| {
+        let (first, last) = (groups * thread / threads, groups * (thread + 1) / threads);
+        (0..types.len())
+            .map(|column| {
+                let mut vectors = Vec::new();
+                let mut row_groups = Vec::with_capacity(last - first);
+                let mut distinct = counted[column].then(DistinctState::default);
+                for group in first..last {
+                    let mut whole: Option<ColumnZone> = None;
+                    for index in group * per_group..((group + 1) * per_group).min(chunks) {
+                        let chunk = rows.chunk(index);
+                        let vector = chunk.column(column);
+                        if let Some(state) = &mut distinct
+                            && !state.update(&types[column], vector, chunk.len())
+                        {
+                            distinct = None;
+                        }
+                        if !zoned[column] {
+                            continue;
+                        }
+                        let mut zone = ColumnZone::default();
+                        add_to_zone(&mut zone, vector, chunk.len());
+                        match &mut whole {
+                            Some(whole) => merge_zone(whole, &zone),
+                            None => whole = Some(zone.clone()),
+                        }
+                        vectors.push(zone);
+                    }
+                    row_groups.push(whole.unwrap_or_default());
+                }
+                (vectors, row_groups, distinct)
+            })
+            .collect::<Vec<_>>()
+    };
+    let parts = if threads == 1 {
+        vec![part(0)]
+    } else {
+        super::workers::scoped(threads, part)
+    };
+    drop(rows);
+    let mut distinct = Vec::with_capacity(types.len());
+    let mut cached = table.statistics.lock();
+    if cached.version != version || cached.unreported || !cached.analyzed.is_empty() {
+        return;
+    }
+    for column in 0..types.len() {
+        if zoned[column] {
+            let (mut vectors, mut row_groups) = (Vec::with_capacity(chunks), Vec::with_capacity(groups));
+            for part in &parts {
+                vectors.extend_from_slice(&part[column].0);
+                row_groups.extend_from_slice(&part[column].1);
+            }
+            cached.vector_zones.insert((column, String::new()), Arc::new(vectors));
+            cached.zones.insert(column, Arc::new(row_groups));
+        }
+        // a column whose values could not be hashed has no count, as `compute_distinct_counts` leaves it
+        let mut states = parts.iter().map(|part| part[column].2.as_ref());
+        distinct.push(states.next().flatten().cloned().and_then(|mut state| {
+            for other in states {
+                state.merge(other?);
+            }
+            Some(state.count())
+        }));
+    }
+    cached.distinct = Some(Arc::new(crate::catalog::TableDistinctCounts {
+        rows: table.row_count() as u64,
+        columns: distinct,
+    }));
 }
 
 /// The argument of a call of `name` that its result follows, in order or reversed, while the others are constant.

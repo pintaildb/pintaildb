@@ -13,6 +13,20 @@ pub trait DuckOrd: Copy {
     fn duck_eq(&self, other: &Self) -> bool {
         self.duck_cmp(other) == Ordering::Equal
     }
+
+    /// The positions of the first smallest and the first largest of `values`, which are not empty.
+    #[inline]
+    fn first_extremes(values: &[Self]) -> (usize, usize) {
+        let (mut min, mut max) = ((0, values[0]), (0, values[0]));
+        for (index, value) in values.iter().enumerate().skip(1) {
+            if value.duck_cmp(&min.1) == Ordering::Less {
+                min = (index, *value);
+            } else if value.duck_cmp(&max.1) == Ordering::Greater {
+                max = (index, *value);
+            }
+        }
+        (min.0, max.0)
+    }
 }
 
 macro_rules! ord_via_ord {
@@ -25,6 +39,17 @@ macro_rules! ord_via_ord {
             #[inline]
             fn duck_eq(&self, other: &Self) -> bool {
                 self == other
+            }
+            /// The bounds first, by selects the compiler can vectorize, then where each first is.
+            #[inline]
+            fn first_extremes(values: &[Self]) -> (usize, usize) {
+                let (mut min, mut max) = (values[0], values[0]);
+                for &value in &values[1..] {
+                    min = Ord::min(min, value);
+                    max = Ord::max(max, value);
+                }
+                let at = |bound: Self| values.iter().position(|v| v.cmp(&bound) == Ordering::Equal).unwrap_or(0);
+                (at(min), at(max))
             }
         }
     )*};
@@ -46,6 +71,37 @@ macro_rules! ord_float {
             #[inline]
             fn duck_eq(&self, other: &Self) -> bool {
                 self == other || (self.is_nan() && other.is_nan())
+            }
+            /// The bounds by plain comparisons in lanes the compiler can vectorize, which never pick a NaN, and
+            /// NaNs (above every number) looked for apart; -0 and 0 are equal, the first of either taken.
+            #[inline]
+            #[allow(clippy::eq_op, reason = "x != x only for NaN")]
+            fn first_extremes(values: &[Self]) -> (usize, usize) {
+                const LANES: usize = 8;
+                let (mut low, mut high) = ([<$t>::INFINITY; LANES], [<$t>::NEG_INFINITY; LANES]);
+                let mut nan = false;
+                let lanes = values.chunks_exact(LANES);
+                let rest = lanes.remainder();
+                for lane in lanes {
+                    for j in 0..LANES {
+                        let value = lane[j];
+                        nan |= value != value;
+                        low[j] = if value < low[j] { value } else { low[j] };
+                        high[j] = if value > high[j] { value } else { high[j] };
+                    }
+                }
+                let (mut least, mut most) = (<$t>::INFINITY, <$t>::NEG_INFINITY);
+                for &value in low.iter().chain(rest) {
+                    least = if value < least { value } else { least };
+                }
+                for &value in high.iter().chain(rest) {
+                    most = if value > most { value } else { most };
+                }
+                nan |= rest.iter().any(|&v| v != v);
+                let first_nan = if nan { values.iter().position(|&v| v != v) } else { None };
+                let smallest = values.iter().position(|&v| v == least).or(first_nan).unwrap_or(0);
+                let largest = first_nan.or_else(|| values.iter().position(|&v| v == most)).unwrap_or(0);
+                (smallest, largest)
             }
         }
     )*};

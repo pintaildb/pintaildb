@@ -15,7 +15,7 @@ use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::hash::hash_vector;
 use pintaildb_common::serializer::BinarySerializer;
 use pintaildb_common::types::{LogicalType, PhysicalType};
-use pintaildb_common::vector::Vector;
+use pintaildb_common::vector::{SelectionVector, Vector};
 use std::sync::OnceLock;
 
 /// `pcg32` (`setseq_xsh_rr_64_32`) with its default stream.
@@ -171,11 +171,15 @@ fn sample_size(integral: bool) -> usize {
     ((rate * STANDARD_VECTOR_SIZE as f64) as usize).max(1)
 }
 
-fn samples(integral: bool) -> &'static [usize] {
-    static INTEGRAL: OnceLock<Vec<usize>> = OnceLock::new();
-    static OTHER: OnceLock<Vec<usize>> = OnceLock::new();
+/// The rows of a full vector that [`DistinctState::update`] counts, as a selection.
+fn sample_vector(integral: bool) -> &'static SelectionVector {
+    static INTEGRAL: OnceLock<SelectionVector> = OnceLock::new();
+    static OTHER: OnceLock<SelectionVector> = OnceLock::new();
     let cell = if integral { &INTEGRAL } else { &OTHER };
-    cell.get_or_init(|| sample_selection(sample_size(integral)))
+    cell.get_or_init(|| {
+        let rows = sample_selection(sample_size(integral));
+        SelectionVector::from_vec(rows.into_iter().map(|row| row as u32).collect())
+    })
 }
 
 /// `DistinctStatistics::TypeIsSupported`.
@@ -260,25 +264,28 @@ impl DistinctState {
         }
         let integral = ty.is_integral();
         self.total_count += count as u64;
-        let Ok(hashes) = hash_vector(vector, count) else {
+        // a chunk that is no full vector has its first rows of the sample's size counted, a full one the rows of
+        // the sample: only those are hashed
+        let wanted = sample_size(integral).min(count);
+        let sampled;
+        let input = if count != STANDARD_VECTOR_SIZE || wanted == count {
+            vector
+        } else {
+            let mut slice = vector.clone();
+            slice.slice(sample_vector(integral), wanted);
+            sampled = slice;
+            &sampled
+        };
+        let Ok(hashes) = hash_vector(input, wanted) else {
             return false;
         };
-        let unified = vector.to_unified(count);
-        let hash_data = hashes.to_unified(count);
+        let unified = input.to_unified(wanted);
+        let hash_data = hashes.to_unified(wanted);
         let hash_values = hash_data.data::<u64>();
-        let log = &mut self.log;
-        let mut insert = |row: usize| {
+        for row in 0..wanted {
             if unified.is_valid(row) {
-                log.insert(hash_values[hash_data.sel.get(row)]);
+                self.log.insert(hash_values[hash_data.sel.get(row)]);
             }
-        };
-        // a chunk that is no full vector has its first rows of the sample's size counted, a full one the rows of
-        // the sample
-        let wanted = sample_size(integral).min(count);
-        if count != STANDARD_VECTOR_SIZE || wanted == count {
-            (0..wanted).for_each(&mut insert);
-        } else {
-            samples(integral).iter().take(wanted).copied().for_each(&mut insert);
         }
         self.sample_count += wanted as u64;
         true
