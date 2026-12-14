@@ -23,7 +23,7 @@ in memory is gone when you quit.
 To keep your data, give the shell a file name. The file is created if it does not exist:
 
 ```bash
-pintaildb ducks.db
+pintaildb birds.db
 ```
 
 You can also run one command and exit with `-c`, which is handy in scripts:
@@ -41,17 +41,17 @@ pintaildb -c "SELECT 42 AS answer"
 └────────┘
 ```
 
-The rest of this page assumes you opened `pintaildb ducks.db`.
+The rest of this page assumes you opened `pintaildb birds.db`.
 
 ## Create a table and insert rows
 
-<!-- doccheck: db ducks.db -->
+<!-- doccheck: db birds.db -->
 ```sql
-CREATE TABLE ducks (id INTEGER, name VARCHAR, weight DOUBLE);
-INSERT INTO ducks VALUES
+CREATE TABLE birds (id INTEGER, name VARCHAR, weight DOUBLE);
+INSERT INTO birds VALUES
     (1, 'Mallard', 1.1), (2, 'Pintail', 0.9), (3, 'Teal', 0.35),
     (4, 'Eider', 2.2);
-SELECT * FROM ducks;
+SELECT * FROM birds;
 ```
 
 ```text
@@ -73,7 +73,7 @@ Each result shows the column names and, under them, the column types.
 Filter and sort:
 
 ```sql
-SELECT name, weight FROM ducks WHERE weight > 0.5 ORDER BY weight DESC;
+SELECT name, weight FROM birds WHERE weight > 0.5 ORDER BY weight DESC;
 ```
 
 ```text
@@ -90,27 +90,27 @@ SELECT name, weight FROM ducks WHERE weight > 0.5 ORDER BY weight DESC;
 Aggregate:
 
 ```sql
-SELECT count(*) AS ducks, round(avg(weight), 2) AS avg_weight FROM ducks;
+SELECT count(*) AS birds, round(avg(weight), 2) AS avg_weight FROM birds;
 ```
 
 ```text
 ┌───────┬────────────┐
-│ ducks │ avg_weight │
+│ birds │ avg_weight │
 │ int64 │   double   │
 ├───────┼────────────┤
 │     4 │       1.14 │
 └───────┴────────────┘
 ```
 
-The table is stored in `ducks.db`. Quit, open the file again, and it is still there:
+The table is stored in `birds.db`. Quit, open the file again, and it is still there:
 
 ```bash,run
-pintaildb ducks.db -c "SELECT count(*) AS ducks FROM ducks;"
+pintaildb birds.db -c "SELECT count(*) AS birds FROM birds;"
 ```
 
 ```text
 ┌───────┐
-│ ducks │
+│ birds │
 │ int64 │
 ├───────┤
 │     4 │
@@ -207,9 +207,9 @@ To keep the data in the database, create a table from the file. Then you can joi
 ```sql
 CREATE TABLE sightings AS SELECT * FROM 'sightings.csv';
 
-SELECT s.species, sum(s.count) AS seen, d.weight
-FROM sightings s JOIN ducks d ON d.name = s.species
-GROUP BY s.species, d.weight
+SELECT s.species, sum(s.count) AS seen, b.weight
+FROM sightings s JOIN birds b ON b.name = s.species
+GROUP BY s.species, b.weight
 ORDER BY seen DESC;
 ```
 
