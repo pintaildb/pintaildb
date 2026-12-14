@@ -847,9 +847,13 @@ pub(crate) fn zones_of(table: &TableCatalogEntry, column: usize) -> Arc<Vec<Colu
         if cached.unreported {
             cached.forget();
         }
-        let known = cached.zones.get(&column).cloned().unwrap_or_default();
+        let mut known = cached.zones.get(&column).cloned().unwrap_or_default();
         if known.len() == groups {
             return known;
+        }
+        // more zones than groups: of groups of another size, none of them those of the rows now
+        if known.len() > groups {
+            known = Arc::default();
         }
         (cached.version, known)
     };
