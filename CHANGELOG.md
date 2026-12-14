@@ -36,6 +36,10 @@
 - `sum` and `avg` in a `GROUP BY` add the rows of a vector without NULLs in a loop that looks up neither where each
   row is nor whether it is NULL: a `GROUP BY` of 1,000 groups over 30M rows went from 183 ms to 169 ms on one
   thread (8 threads: 38 ms to 34 ms).
+- `INSERT INTO ... SELECT` from `read_parquet` and `COPY ... FROM` a Parquet file load on all threads, as a CSV load
+  does, appending the file's rows in order and keeping full chunks instead of copying them: 30M rows on 8 threads
+  went from 1.36 s to about 0.38 s. Into an empty table, they also gather the statistics that the first query
+  gathered before, as `CREATE TABLE AS` does: the first `GROUP BY` after the load went from 321 ms to 41 ms.
 - `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the
   scan skips more row groups by their statistics, and it checks each row group without parsing the file's footer
   again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by

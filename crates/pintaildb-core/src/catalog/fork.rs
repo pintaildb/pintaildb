@@ -303,7 +303,10 @@ impl TableCatalogEntry {
                 own.columns.clone_from(&theirs.columns);
                 own.covered = theirs.covered;
                 own.updated.clone_from(&theirs.updated);
-                own.zones.clone_from(&theirs.zones);
+                // zones are of row groups of a size: of another, they are of other rows
+                if table.row_group_size() == self.row_group_size() {
+                    own.zones.clone_from(&theirs.zones);
+                }
             }
         }
         let ids = self.row_ids(self.row_count());

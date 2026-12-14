@@ -7173,15 +7173,16 @@ type Waiting = (usize, std::collections::BTreeMap<usize, Vec<DataChunk>>);
 /// Morsels that wait for one before them, past which the thread with one more waits for its turn to append.
 const WAITING_BATCHES: usize = 8;
 
-/// Whether `op` streams the rows of a CSV scan.
-fn reads_csv(mut op: &dyn PhysicalOperator) -> bool {
+/// Whether `op` streams the rows of a CSV or Parquet scan: of morsels numbered from 0 in the files' order, which
+/// `PhysicalBatchInsert` appends in that order. (Not a table scan, which may be of the table inserted into.)
+fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
     while !op.is_source() {
         match op.children().first() {
             Some(child) if !op.is_sink() => op = child.as_ref(),
             _ => return false,
         }
     }
-    op.name() == "READ_CSV"
+    matches!(op.name(), "READ_CSV" | "READ_PARQUET")
 }
 
 impl PhysicalInsert {
@@ -7209,7 +7210,8 @@ impl PhysicalInsert {
         let mut storage = self.table.append_storage()?;
         let first_new_row = *self.first_new_row.lock().get_or_insert(storage.len());
         constraints::verify_append(&self.table, &storage, &row, first_new_row)?;
-        storage.append(&row);
+        // the chunk is the insert's own, written to by nobody after: kept as it is where it is mostly full
+        storage.append_dense(&row);
         drop(storage);
         // `LocalStorage::Append`: full row groups go to blocks, and out of memory
         if write_ahead {
@@ -7287,7 +7289,7 @@ impl PhysicalOperator for PhysicalInsert {
         self.append(chunk, true)
     }
     fn parallel_sink(&self) -> bool {
-        reads_csv(self.children[0].as_ref())
+        reads_file(self.children[0].as_ref())
     }
     fn local_sink_state(&self) -> LocalSinkState {
         Box::new(Vec::<DataChunk>::new())
@@ -7320,6 +7322,11 @@ impl PhysicalOperator for PhysicalInsert {
             *self.output.lock() = rows;
         } else if let Some(first_new_row) = *self.first_new_row.lock() {
             crate::optimizer::statistics::note_appended_rows(&self.table, first_new_row);
+            // into a table that was empty, as `CREATE TABLE AS`: the zones and distinct counts its first query would
+            // gather; for rows added to others, that would scan the whole table again
+            if first_new_row == 0 {
+                super::zone_map::gather_appended_statistics(&self.table, temporary::current().threads());
+            }
         }
         Ok(())
     }
