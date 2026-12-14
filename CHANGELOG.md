@@ -30,6 +30,9 @@
 - `LIKE '%...%'` and `contains` read a constant pattern once per vector, not once per row, and search strings of
   up to 32 bytes byte by byte rather than with a search set up for long texts. `s LIKE '%77%'` on a 30M-row table
   took 100 ms and now takes 61 ms (8 threads).
+- `CREATE TABLE ... AS` keeps the full chunks of its query as they are, sharing their values, instead of copying
+  them into the table. Loading a 30M-row Parquet file into memory took 2.8 s on one thread and now takes 2.0 s
+  (8 threads: 0.50 s to 0.37 s), with the same peak memory.
 - `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the
   scan skips more row groups by their statistics, and it checks each row group without parsing the file's footer
   again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by
