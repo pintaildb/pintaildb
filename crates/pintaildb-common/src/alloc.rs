@@ -1,5 +1,6 @@
-//! The allocator of the processes that run PintailDB (the shell declares it as its global allocator): the system's,
-//! except that on macOS a block of [`MAPPED_FROM`] bytes or more, or of a storage block's size
+//! The allocator of the processes that run PintailDB (the shell declares it as its global allocator). On macOS,
+//! blocks below the sizes mapped on their own come from mimalloc ([`configure`]), the rest as follows; elsewhere, the
+//! system's. On macOS a block of [`MAPPED_FROM`] bytes or more, or of a storage block's size
 //! ([`STORAGE_BLOCK_BYTES`]), is a mapping of its own, given back to the system when it is freed (a few megabytes of
 //! them are kept for the next blocks of their sizes).
 //!
@@ -9,7 +10,40 @@
 //! blocks it reads), so what it once used stays in its footprint: up to a third more than it holds at its peak.
 //! glibc maps such blocks on Linux by default, which is what this does on macOS.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+
+/// Where the blocks that are not mappings of their own come from. On macOS, mimalloc: its blocks are cached per
+/// thread, where macOS's malloc shares its free lists among threads. A query makes and frees many small blocks per
+/// chunk on every thread (vectors and their buffers, selections, chunks), and with the system's malloc their cost
+/// doubled from 1 to 8 threads: on TPC-H SF10 Q1 at 8 threads, malloc and free went from 4.5% of the samples at 1
+/// thread to 10%, and with mimalloc the query took 147 ms instead of 196 (25% less CPU time).
+#[cfg(all(target_os = "macos", not(miri)))]
+use mimalloc::MiMalloc as Small;
+#[cfg(not(all(target_os = "macos", not(miri))))]
+use std::alloc::System as Small;
+
+/// How long mimalloc keeps the pages a thread freed before giving them back, in milliseconds. Its own default, a
+/// second, kept a query's freed pages in its footprint: TPC-H SF10 Q9 under a 400 MB `memory_limit` peaked at about
+/// 600 MB (the system's malloc: 500), Q13 at 840 MB (730). With 5 ms, 534 and 753 MB, with nearly all of the speed;
+/// with 1 ms the footprint was about the same, but Q10, Q13 and Q16 lost most of what they gained.
+#[cfg(all(target_os = "macos", not(miri)))]
+const PURGE_DELAY_MS: std::ffi::c_long = 5;
+
+/// Sets the allocator up: called first thing in `main` by a process that declares [`PintailAllocator`] its global
+/// allocator. Without it the allocator works too, keeping freed pages longer.
+pub fn configure() {
+    #[cfg(all(target_os = "macos", not(miri)))]
+    {
+        // `mi_option_t` of mimalloc 3 (`include/mimalloc.h`), which the `mimalloc` crate builds by default
+        const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+        unsafe extern "C" {
+            fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+        }
+        // SAFETY: `mi_option_set` of the mimalloc that the `mimalloc` crate links, with an option of its
+        // `mi_option_t` and a value in range; it only stores the option, which mimalloc reads as it purges.
+        unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS) };
+    }
+}
 
 /// The bytes from which a block is a mapping of its own: below this, mappings would cost more in system calls than
 /// they give back (a scan allocates buffers of 256 KiB per column as it goes).
@@ -205,7 +239,7 @@ unsafe impl GlobalAlloc for PintailAllocator {
             return map::map(layout.size());
         }
         // SAFETY: the caller's layout, which is non-zero in size, as `GlobalAlloc::alloc` asks.
-        unsafe { System.alloc(layout) }
+        unsafe { Small.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -213,7 +247,7 @@ unsafe impl GlobalAlloc for PintailAllocator {
             return map::map_zeroed(layout.size());
         }
         // SAFETY: the caller's layout, as above.
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { Small.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
@@ -223,14 +257,14 @@ unsafe impl GlobalAlloc for PintailAllocator {
             return;
         }
         // SAFETY: a block of this layout came from the system allocator, with this layout.
-        unsafe { System.dealloc(p, layout) }
+        unsafe { Small.dealloc(p, layout) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let (old_mapped, new_mapped) = (mapped(layout.size(), layout.align()), mapped(new_size, layout.align()));
         if !old_mapped && !new_mapped {
             // SAFETY: the system allocator's block with its layout, and the caller's new size.
-            return unsafe { System.realloc(p, layout, new_size) };
+            return unsafe { Small.realloc(p, layout, new_size) };
         }
         // SAFETY: `new_size` is non-zero and does not overflow when rounded to the alignment, as
         // `GlobalAlloc::realloc` asks of the caller.
