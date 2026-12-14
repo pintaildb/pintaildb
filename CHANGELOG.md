@@ -18,6 +18,10 @@
 
 ### Performance
 
+- On macOS the shell takes small memory blocks from mimalloc, which caches them per thread, instead of the system's
+  malloc, whose shared free lists made the many small blocks of a query cost twice as much at 8 threads as at 1.
+  TPC-H SF10 at 8 threads: Q1 from 209 ms to 156 ms (DuckDB 2.0.1: 194 ms), all 22 queries 5% faster. Freed pages
+  are given back after 5 ms, which keeps peak memory within a few percent of before.
 - Queries over `DECIMAL` columns scale better across threads. Every thread used to update one shared reference
   count each time it made, copied or freed a vector of a `DECIMAL` column, and the threads slowed each other down.
   A plain `DECIMAL` type now holds its width and scale itself. TPC-H SF10 Q1 at 8 threads went from 213 ms to

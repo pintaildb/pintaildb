@@ -17,6 +17,7 @@ zstd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
+mimalloc = { version = "0.1.52", default-features = false }
 
 [dev-dependencies]
 miniz_oxide.workspace = true

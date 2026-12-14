@@ -12,7 +12,7 @@ mod table_metadata;
 
 use pintaildb::{Connection, Database, Error, QueryResult};
 
-/// Large blocks are mappings of their own, given back when freed ([`pintaildb_common::alloc`]).
+/// Small blocks are cached per thread, large ones mappings of their own ([`pintaildb_common::alloc`]).
 #[global_allocator]
 static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
 use pintaildb_parser::ast::Statement;
@@ -1470,6 +1470,7 @@ fn usage(program: &str) -> String {
 }
 
 fn main() {
+    pintaildb_common::alloc::configure();
     std::process::exit(run());
 }
 
