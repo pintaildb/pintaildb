@@ -459,12 +459,174 @@ pub enum AggregateState {
 
 /// The states of one aggregate in the groups of a hash aggregate, in the order of the groups: the counts of `count`
 /// and `count(*)` as numbers, as C++ keeps them (an `int64_t` per group in its rows), so that a group's count takes
-/// 8 bytes rather than an [`AggregateState`]'s 32; the states of the others as they are. What has no way of its own
-/// to work on counts takes them as states ([`Self::states_mut`]), and the list stays that way.
+/// 8 bytes rather than an [`AggregateState`]'s 32; the sums of `sum` and `avg` as sums, without the tag of a state
+/// that each row would check; the states of the others as they are. What has no way of its own to work on counts or
+/// sums takes them as states ([`Self::states_mut`]), and the list stays that way.
 #[derive(Debug, Clone)]
 pub enum StateList {
     Counts(Vec<i64>),
+    IntegerSums(Vec<IntegerSum>),
+    DoubleSums(Vec<DoubleSum>),
     States(Vec<AggregateState>),
+}
+
+/// The state of a `sum` or `avg` of integers or decimals in a [`StateList`]: an [`AggregateState::Integer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IntegerSum {
+    pub sum: i128,
+    pub count: u64,
+}
+
+/// The state of a `sum` or `avg` of doubles in a [`StateList`]: an [`AggregateState::Double`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DoubleSum {
+    pub sum: f64,
+    pub count: u64,
+}
+
+/// A state a [`StateList`] keeps as it is rather than as an [`AggregateState`]; its default is the initial state.
+trait ListedState: Copy + Default {
+    fn state(self) -> AggregateState;
+    /// `None` for a state of another kind.
+    fn of_state(state: &AggregateState) -> Option<Self>;
+    /// `combine_states` of two of them.
+    fn combine(&mut self, other: Self) -> Result<()>;
+}
+
+fn combine_overflow() -> Error {
+    Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine")
+}
+
+impl ListedState for i64 {
+    fn state(self) -> AggregateState {
+        AggregateState::Count(self)
+    }
+    fn of_state(state: &AggregateState) -> Option<Self> {
+        match state {
+            AggregateState::Count(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn combine(&mut self, other: Self) -> Result<()> {
+        *self = self.checked_add(other).ok_or_else(combine_overflow)?;
+        Ok(())
+    }
+}
+
+impl ListedState for IntegerSum {
+    fn state(self) -> AggregateState {
+        AggregateState::Integer {
+            sum: self.sum,
+            count: self.count,
+        }
+    }
+    fn of_state(state: &AggregateState) -> Option<Self> {
+        match state {
+            AggregateState::Integer { sum, count } => Some(Self {
+                sum: *sum,
+                count: *count,
+            }),
+            _ => None,
+        }
+    }
+    fn combine(&mut self, other: Self) -> Result<()> {
+        self.sum = self.sum.checked_add(other.sum).ok_or_else(combine_overflow)?;
+        self.count = self.count.checked_add(other.count).ok_or_else(combine_overflow)?;
+        Ok(())
+    }
+}
+
+impl ListedState for DoubleSum {
+    fn state(self) -> AggregateState {
+        AggregateState::Double {
+            sum: self.sum,
+            count: self.count,
+        }
+    }
+    fn of_state(state: &AggregateState) -> Option<Self> {
+        match state {
+            AggregateState::Double { sum, count } => Some(Self {
+                sum: *sum,
+                count: *count,
+            }),
+            _ => None,
+        }
+    }
+    fn combine(&mut self, other: Self) -> Result<()> {
+        self.sum += other.sum;
+        self.count = self.count.checked_add(other.count).ok_or_else(combine_overflow)?;
+        Ok(())
+    }
+}
+
+/// The same expression on the vector of whichever kind of list it is.
+macro_rules! each_list {
+    ($list:expr, $v:ident => $e:expr) => {
+        match $list {
+            StateList::Counts($v) => $e,
+            StateList::IntegerSums($v) => $e,
+            StateList::DoubleSums($v) => $e,
+            StateList::States($v) => $e,
+        }
+    };
+}
+
+/// A list of the same kind, of the vector the expression makes of the vector of this one.
+macro_rules! map_list {
+    ($list:expr, $v:ident => $e:expr) => {
+        match $list {
+            StateList::Counts($v) => StateList::Counts($e),
+            StateList::IntegerSums($v) => StateList::IntegerSums($e),
+            StateList::DoubleSums($v) => StateList::DoubleSums($e),
+            StateList::States($v) => StateList::States($e),
+        }
+    };
+}
+
+/// The items of `source` into `counts.len()` vectors, item `i` into vector `to(i)`.
+fn partition_vec<T>(source: Vec<T>, to: &impl Fn(usize) -> usize, counts: &[usize]) -> Vec<Vec<T>> {
+    let mut lists: Vec<Vec<T>> = counts.iter().map(|&count| Vec::with_capacity(count)).collect();
+    for (i, item) in source.into_iter().enumerate() {
+        lists[to(i)].push(item);
+    }
+    lists
+}
+
+/// [`StateList::absorb`] of states kept as they are.
+fn absorb_listed<T: ListedState>(
+    merged: &mut Vec<T>,
+    sourced: Vec<T>,
+    chunks: &[(usize, bool)],
+    targets: &[usize],
+    before: usize,
+    placed: &mut [bool],
+) -> Result<()> {
+    let mut sourced = sourced.into_iter();
+    let mut first = 0;
+    for &(count, whole) in chunks {
+        let targets = &targets[first..first + count];
+        first += count;
+        if whole {
+            placed[merged.len() - before..][..count].fill(true);
+            merged.extend(sourced.by_ref().take(count));
+            continue;
+        }
+        for (&target, source) in targets.iter().zip(sourced.by_ref()) {
+            if target >= merged.len() {
+                merged.resize(target, T::default());
+                placed[target - before] = true;
+                merged.push(source);
+                continue;
+            }
+            let slot = &mut merged[target];
+            if target >= before && !std::mem::replace(&mut placed[target - before], true) {
+                *slot = source;
+                continue;
+            }
+            slot.combine(source)?;
+        }
+    }
+    Ok(())
 }
 
 impl StateList {
@@ -474,25 +636,24 @@ impl StateList {
     }
 
     pub fn with_capacity(kind: AggregateKind, capacity: usize) -> Self {
+        use AggregateKind::*;
         match kind {
-            AggregateKind::CountStar | AggregateKind::Count => Self::Counts(Vec::with_capacity(capacity)),
+            CountStar | Count => Self::Counts(Vec::with_capacity(capacity)),
+            SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal => {
+                Self::IntegerSums(Vec::with_capacity(capacity))
+            }
+            SumDouble | AvgDouble => Self::DoubleSums(Vec::with_capacity(capacity)),
             _ => Self::States(Vec::with_capacity(capacity)),
         }
     }
 
     /// An empty list of the same kind, with room for `capacity` states.
     pub fn empty_like(&self, capacity: usize) -> Self {
-        match self {
-            Self::Counts(_) => Self::Counts(Vec::with_capacity(capacity)),
-            Self::States(_) => Self::States(Vec::with_capacity(capacity)),
-        }
+        map_list!(self, _list => Vec::with_capacity(capacity))
     }
 
     pub fn len(&self) -> usize {
-        match self {
-            Self::Counts(counts) => counts.len(),
-            Self::States(states) => states.len(),
-        }
+        each_list!(self, list => list.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -501,70 +662,68 @@ impl StateList {
 
     /// What a state of it takes.
     pub fn state_size(&self) -> usize {
-        match self {
-            Self::Counts(_) => std::mem::size_of::<i64>(),
-            Self::States(_) => std::mem::size_of::<AggregateState>(),
+        fn size<T>(_: &[T]) -> usize {
+            std::mem::size_of::<T>()
         }
+        each_list!(self, list => size(list))
     }
 
     pub fn reserve(&mut self, additional: usize) {
-        match self {
-            Self::Counts(counts) => counts.reserve(additional),
-            Self::States(states) => states.reserve(additional),
-        }
+        each_list!(self, list => list.reserve(additional))
     }
 
     pub fn reserve_exact(&mut self, additional: usize) {
-        match self {
-            Self::Counts(counts) => counts.reserve_exact(additional),
-            Self::States(states) => states.reserve_exact(additional),
-        }
+        each_list!(self, list => list.reserve_exact(additional))
     }
 
     pub fn clear(&mut self) {
-        match self {
-            Self::Counts(counts) => counts.clear(),
-            Self::States(states) => states.clear(),
-        }
+        each_list!(self, list => list.clear())
     }
 
     /// The states from `at` on, which leave this list.
     pub fn split_off(&mut self, at: usize) -> Self {
-        match self {
-            Self::Counts(counts) => Self::Counts(counts.split_off(at)),
-            Self::States(states) => Self::States(states.split_off(at)),
-        }
+        map_list!(self, list => list.split_off(at))
     }
 
     /// `len` states, those past the ones it has the initial state of `kind`.
     pub fn resize(&mut self, len: usize, kind: AggregateKind) {
         match self {
             Self::Counts(counts) => counts.resize(len, 0),
+            Self::IntegerSums(sums) => sums.resize(len, IntegerSum::default()),
+            Self::DoubleSums(sums) => sums.resize(len, DoubleSum::default()),
             Self::States(states) => states.resize(len, kind.initial_state()),
         }
     }
 
     pub fn push(&mut self, state: AggregateState) {
-        match (&mut *self, state) {
-            (Self::Counts(counts), AggregateState::Count(n)) => counts.push(n),
-            (_, state) => self.states_mut().push(state),
+        match &mut *self {
+            Self::Counts(counts) if let Some(n) = i64::of_state(&state) => counts.push(n),
+            Self::IntegerSums(sums) if let Some(sum) = IntegerSum::of_state(&state) => sums.push(sum),
+            Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => sums.push(sum),
+            _ => self.states_mut().push(state),
         }
     }
 
     pub fn pop(&mut self) -> Option<AggregateState> {
         match self {
-            Self::Counts(counts) => counts.pop().map(AggregateState::Count),
+            Self::Counts(counts) => counts.pop().map(ListedState::state),
+            Self::IntegerSums(sums) => sums.pop().map(ListedState::state),
+            Self::DoubleSums(sums) => sums.pop().map(ListedState::state),
             Self::States(states) => states.pop(),
         }
     }
 
     /// `state` combined into state `index`.
     pub fn combine_at(&mut self, index: usize, state: AggregateState, kind: AggregateKind) -> Result<()> {
-        if let (Self::Counts(counts), AggregateState::Count(n)) = (&mut *self, &state) {
-            counts[index] = counts[index]
-                .checked_add(*n)
-                .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine"))?;
-            return Ok(());
+        match &mut *self {
+            Self::Counts(counts) if let Some(n) = i64::of_state(&state) => return counts[index].combine(n),
+            Self::IntegerSums(sums) if let Some(sum) = IntegerSum::of_state(&state) => {
+                return sums[index].combine(sum);
+            }
+            Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => {
+                return sums[index].combine(sum);
+            }
+            _ => {}
         }
         let slot = &mut self.states_mut()[index];
         let current = std::mem::replace(slot, kind.initial_state());
@@ -575,26 +734,31 @@ impl StateList {
     /// The states, by value.
     pub fn into_states(self) -> Vec<AggregateState> {
         match self {
-            Self::Counts(counts) => counts.into_iter().map(AggregateState::Count).collect(),
+            Self::Counts(counts) => counts.into_iter().map(ListedState::state).collect(),
+            Self::IntegerSums(sums) => sums.into_iter().map(ListedState::state).collect(),
+            Self::DoubleSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::States(states) => states,
         }
     }
 
-    /// The states as [`AggregateState`]s, for what works on those: counts become states, and stay so.
+    /// The states as [`AggregateState`]s, for what works on those: counts and sums become states, and stay so.
     pub fn states_mut(&mut self) -> &mut Vec<AggregateState> {
-        if let Self::Counts(counts) = self {
-            *self = Self::States(std::mem::take(counts).into_iter().map(AggregateState::Count).collect());
+        if !matches!(self, Self::States(_)) {
+            let list = std::mem::replace(self, Self::States(Vec::new()));
+            *self = Self::States(list.into_states());
         }
         match self {
             Self::States(states) => states,
-            Self::Counts(_) => unreachable!("made states above"),
+            _ => unreachable!("made states above"),
         }
     }
 
     /// States `range` as [`AggregateState`]s, without changing the list.
     pub fn states_of(&self, range: std::ops::Range<usize>) -> std::borrow::Cow<'_, [AggregateState]> {
         match self {
-            Self::Counts(counts) => counts[range].iter().map(|&n| AggregateState::Count(n)).collect(),
+            Self::Counts(counts) => counts[range].iter().map(|&n| n.state()).collect(),
+            Self::IntegerSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
+            Self::DoubleSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::States(states) => std::borrow::Cow::Borrowed(&states[range]),
         }
     }
@@ -602,21 +766,22 @@ impl StateList {
     /// The states into `counts.len()` lists, state `i` into list `to(i)`, where `counts` says how many each gets.
     pub fn partition(self, to: impl Fn(usize) -> usize, counts: &[usize]) -> Vec<StateList> {
         match self {
-            Self::Counts(source) => {
-                let mut lists: Vec<Vec<i64>> = counts.iter().map(|&count| Vec::with_capacity(count)).collect();
-                for (i, n) in source.into_iter().enumerate() {
-                    lists[to(i)].push(n);
-                }
-                lists.into_iter().map(Self::Counts).collect()
-            }
-            Self::States(source) => {
-                let mut lists: Vec<Vec<AggregateState>> =
-                    counts.iter().map(|&count| Vec::with_capacity(count)).collect();
-                for (i, state) in source.into_iter().enumerate() {
-                    lists[to(i)].push(state);
-                }
-                lists.into_iter().map(Self::States).collect()
-            }
+            Self::Counts(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::Counts)
+                .collect(),
+            Self::IntegerSums(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::IntegerSums)
+                .collect(),
+            Self::DoubleSums(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::DoubleSums)
+                .collect(),
+            Self::States(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::States)
+                .collect(),
         }
     }
 
@@ -634,35 +799,18 @@ impl StateList {
         placed: &mut [bool],
         kind: AggregateKind,
     ) -> Result<()> {
-        let overflow = || Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine");
-        if let (Self::Counts(merged), Self::Counts(sourced)) = (&mut *self, &sourced) {
-            let mut sourced = sourced.iter().copied();
-            let mut first = 0;
-            for &(count, whole) in chunks {
-                let targets = &targets[first..first + count];
-                first += count;
-                if whole {
-                    placed[merged.len() - before..][..count].fill(true);
-                    merged.extend(sourced.by_ref().take(count));
-                    continue;
-                }
-                for (&target, source) in targets.iter().zip(sourced.by_ref()) {
-                    if target >= merged.len() {
-                        merged.resize(target, 0);
-                        placed[target - before] = true;
-                        merged.push(source);
-                        continue;
-                    }
-                    let slot = &mut merged[target];
-                    if target >= before && !std::mem::replace(&mut placed[target - before], true) {
-                        *slot = source;
-                        continue;
-                    }
-                    *slot = slot.checked_add(source).ok_or_else(overflow)?;
-                }
+        let sourced = match (&mut *self, sourced) {
+            (Self::Counts(merged), Self::Counts(sourced)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed);
             }
-            return Ok(());
-        }
+            (Self::IntegerSums(merged), Self::IntegerSums(sourced)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+            }
+            (Self::DoubleSums(merged), Self::DoubleSums(sourced)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+            }
+            (_, sourced) => sourced,
+        };
         let merged = self.states_mut();
         let mut sourced = sourced.into_states().into_iter();
         let mut first = 0;
@@ -2809,19 +2957,134 @@ fn selected_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, co
     }
 }
 
-fn add_integers<T: NativeType + Into<i128>>(
+/// Rows of a chunk with their groups: as (row, group) pairs, or ([`EachRow`]) the group of each row in turn.
+pub trait GroupedRows {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_;
+}
+
+impl GroupedRows for [(usize, usize)] {
+    fn len(&self) -> usize {
+        <[(usize, usize)]>::len(self)
+    }
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.iter().copied()
+    }
+}
+
+/// Every row of a chunk, in order, of the group its item says.
+pub struct EachRow<'a>(pub &'a [usize]);
+
+impl GroupedRows for EachRow<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.0.iter().copied().enumerate()
+    }
+}
+
+/// Where the integer sums of groups are: in [`AggregateState::Integer`]s, or as they are.
+trait IntegerSlots {
+    fn groups(&self) -> usize;
+    /// The sum and count of `group`; `None` for a state that is not of a sum.
+    fn slot(&mut self, group: usize) -> Option<(&mut i128, &mut u64)>;
+}
+
+impl IntegerSlots for [AggregateState] {
+    fn groups(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn slot(&mut self, group: usize) -> Option<(&mut i128, &mut u64)> {
+        match &mut self[group] {
+            AggregateState::Integer { sum, count } => Some((sum, count)),
+            _ => None,
+        }
+    }
+}
+
+impl IntegerSlots for [IntegerSum] {
+    fn groups(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn slot(&mut self, group: usize) -> Option<(&mut i128, &mut u64)> {
+        let state = &mut self[group];
+        Some((&mut state.sum, &mut state.count))
+    }
+}
+
+/// Where the double sums of groups are: in [`AggregateState::Double`]s, or as they are.
+trait DoubleSlots {
+    /// The sum and count of `group`; `None` for a state that is not of a sum.
+    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)>;
+}
+
+impl DoubleSlots for [AggregateState] {
+    #[inline]
+    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)> {
+        match &mut self[group] {
+            AggregateState::Double { sum, count } => Some((sum, count)),
+            _ => None,
+        }
+    }
+}
+
+impl DoubleSlots for [DoubleSum] {
+    #[inline]
+    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)> {
+        let state = &mut self[group];
+        Some((&mut state.sum, &mut state.count))
+    }
+}
+
+/// `SumOperation` of doubles: the values of `rows` into the sums of their groups.
+fn add_doubles<R: GroupedRows + ?Sized, S: DoubleSlots + ?Sized>(
     input: &Vector,
     count: usize,
-    rows: &[(usize, usize)],
-    states: &mut [AggregateState],
+    rows: &R,
+    states: &mut S,
+) {
+    let u = input.to_unified(count);
+    let data = u.data::<f64>();
+    // the rows as they lie, none NULL: no lookup of each row's place or validity
+    if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
+        for (row, group) in rows.pairs() {
+            if let Some((sum, seen)) = states.slot(group) {
+                *sum += data[row];
+                *seen += 1;
+            }
+        }
+        return;
+    }
+    for (row, group) in rows.pairs() {
+        let index = u.sel.get(row);
+        if u.validity.is_valid(index)
+            && let Some((sum, seen)) = states.slot(group)
+        {
+            *sum += data[index];
+            *seen += 1;
+        }
+    }
+}
+
+fn add_integers<T: NativeType + Into<i128>, R: GroupedRows + ?Sized, S: IntegerSlots + ?Sized>(
+    input: &Vector,
+    count: usize,
+    rows: &R,
+    states: &mut S,
 ) -> Result<()> {
     let u = input.to_unified(count);
     let data = u.data::<T>();
     // few groups: a sum and a count per group in a loop of its own, then into the states; where an addition
     // overflows, the rows go into the states one by one after all, for the error of the one that does
-    if states.len() <= LOCAL_SUM_GROUPS && rows.len() >= states.len() * 4 {
-        let mut sums = vec![0i128; states.len()];
-        let mut seen = vec![0u64; states.len()];
+    if states.groups() <= LOCAL_SUM_GROUPS && rows.len() >= states.groups() * 4 {
+        let mut sums = vec![0i128; states.groups()];
+        let mut seen = vec![0u64; states.groups()];
         let mut overflow = false;
         // a sum of values of 64 bits or fewer can't overflow 128 bits; one of 128-bit values can
         let narrow = std::mem::size_of::<T>() <= std::mem::size_of::<i64>();
@@ -2829,13 +3092,13 @@ fn add_integers<T: NativeType + Into<i128>>(
             // rows in turn go to one of `BANKS` sums and counts of their group, so that an addition doesn't wait for
             // the one of the row before, which is often of the same group
             const BANKS: usize = 4;
-            let groups = states.len();
+            let groups = states.groups();
             let mut bank_sums = vec![0i128; BANKS * groups];
             let mut bank_seen = vec![0u64; BANKS * groups];
             let validity = &u.validity;
             match (&u.sel, validity.all_valid()) {
                 (SelectionVector::Identity, true) => {
-                    for &(row, group) in rows {
+                    for (row, group) in rows.pairs() {
                         let slot = (row & (BANKS - 1)) * groups + group;
                         bank_sums[slot] += data[row].into();
                         bank_seen[slot] += 1;
@@ -2843,14 +3106,14 @@ fn add_integers<T: NativeType + Into<i128>>(
                 }
                 (sel, true) => match sel.indices() {
                     Some(indices) => {
-                        for &(row, group) in rows {
+                        for (row, group) in rows.pairs() {
                             let slot = (row & (BANKS - 1)) * groups + group;
                             bank_sums[slot] += data[indices[row] as usize].into();
                             bank_seen[slot] += 1;
                         }
                     }
                     None => {
-                        for &(row, group) in rows {
+                        for (row, group) in rows.pairs() {
                             let slot = (row & (BANKS - 1)) * groups + group;
                             bank_sums[slot] += data[sel.get(row)].into();
                             bank_seen[slot] += 1;
@@ -2858,7 +3121,7 @@ fn add_integers<T: NativeType + Into<i128>>(
                     }
                 },
                 (sel, false) => {
-                    for &(row, group) in rows {
+                    for (row, group) in rows.pairs() {
                         let index = sel.get(row);
                         if validity.is_valid(index) {
                             let slot = (row & (BANKS - 1)) * groups + group;
@@ -2875,7 +3138,7 @@ fn add_integers<T: NativeType + Into<i128>>(
                 }
             }
         } else {
-            for &(row, group) in rows {
+            for (row, group) in rows.pairs() {
                 let index = u.sel.get(row);
                 if !u.validity.is_valid(index) {
                     continue;
@@ -2891,13 +3154,13 @@ fn add_integers<T: NativeType + Into<i128>>(
                 seen[group] += 1;
             }
         }
-        let mut totals = Vec::with_capacity(states.len());
+        let mut totals = Vec::with_capacity(states.groups());
         if !overflow {
-            for (group, state) in states.iter().enumerate() {
-                let AggregateState::Integer { sum, .. } = state else {
+            for (group, &added) in sums.iter().enumerate() {
+                let Some((sum, _)) = states.slot(group) else {
                     unreachable!("an integer state");
                 };
-                match sum.checked_add(sums[group]) {
+                match sum.checked_add(added) {
                     Some(total) => totals.push(total),
                     None => {
                         overflow = true;
@@ -2907,8 +3170,8 @@ fn add_integers<T: NativeType + Into<i128>>(
             }
         }
         if !overflow {
-            for ((state, total), added) in states.iter_mut().zip(totals).zip(seen) {
-                let AggregateState::Integer { sum, count: rows_seen } = state else {
+            for (group, (total, added)) in totals.into_iter().zip(seen).enumerate() {
+                let Some((sum, rows_seen)) = states.slot(group) else {
                     unreachable!("an integer state");
                 };
                 *sum = total;
@@ -2918,12 +3181,12 @@ fn add_integers<T: NativeType + Into<i128>>(
         }
     }
     let (indices, all_valid) = (u.sel.indices(), u.validity.all_valid());
-    for &(row, group) in rows {
+    for (row, group) in rows.pairs() {
         let index = indices.map_or_else(|| u.sel.get(row), |indices| indices[row] as usize);
         if !all_valid && !u.validity.is_valid(index) {
             continue;
         }
-        let AggregateState::Integer { sum, count: seen } = &mut states[group] else {
+        let Some((sum, seen)) = states.slot(group) else {
             unreachable!("an integer state");
         };
         let value: i128 = data[index].into();
@@ -2940,16 +3203,16 @@ fn add_integers<T: NativeType + Into<i128>>(
 
 /// `IntegerSumOperation` of a `sum_no_overflow` that statistics proved fits in an `int64_t`: no sum of
 /// some of its values can leave it either, so the sums are of 64 bits and nothing is checked.
-fn add_proven<T: NativeType + Into<i64>>(
+fn add_proven<T: NativeType + Into<i64>, R: GroupedRows + ?Sized, S: IntegerSlots + ?Sized>(
     input: &Vector,
     count: usize,
-    rows: &[(usize, usize)],
-    states: &mut [AggregateState],
+    rows: &R,
+    states: &mut S,
 ) {
     let u = input.to_unified(count);
     let data = u.data::<T>();
     let validity = &u.validity;
-    let groups = states.len();
+    let groups = states.groups();
     // rows in turn go to one of `BANKS` sums of their group, so that an addition doesn't wait for the one of the row
     // before, which is often of the same group. The banks are cleared and added to the states for each chunk: of
     // more groups than a quarter of the rows, that costs more than the rows do (1000 groups: 64 KiB a chunk)
@@ -2964,24 +3227,24 @@ fn add_proven<T: NativeType + Into<i64>>(
         };
         match (&u.sel, validity.all_valid()) {
             (SelectionVector::Identity, true) => {
-                for &(row, group) in rows {
+                for (row, group) in rows.pairs() {
                     add(row, group, data[row]);
                 }
             }
             (sel, true) => match sel.indices() {
                 Some(indices) => {
-                    for &(row, group) in rows {
+                    for (row, group) in rows.pairs() {
                         add(row, group, data[indices[row] as usize]);
                     }
                 }
                 None => {
-                    for &(row, group) in rows {
+                    for (row, group) in rows.pairs() {
                         add(row, group, data[sel.get(row)]);
                     }
                 }
             },
             (sel, false) => {
-                for &(row, group) in rows {
+                for (row, group) in rows.pairs() {
                     let index = sel.get(row);
                     if validity.is_valid(index) {
                         add(row, group, data[index]);
@@ -2989,8 +3252,8 @@ fn add_proven<T: NativeType + Into<i64>>(
                 }
             }
         }
-        for (group, state) in states.iter_mut().enumerate() {
-            let AggregateState::Integer { sum, count } = state else {
+        for group in 0..groups {
+            let Some((sum, count)) = states.slot(group) else {
                 unreachable!("an integer state");
             };
             for bank in 0..BANKS {
@@ -3002,8 +3265,8 @@ fn add_proven<T: NativeType + Into<i64>>(
     }
     // the rows as they lie, none NULL: no lookup of each row's place or validity
     if matches!(u.sel, SelectionVector::Identity) && validity.count_valid(count) == count {
-        for &(row, group) in rows {
-            let AggregateState::Integer { sum, count } = &mut states[group] else {
+        for (row, group) in rows.pairs() {
+            let Some((sum, count)) = states.slot(group) else {
                 unreachable!("an integer state");
             };
             *sum += i128::from(data[row].into());
@@ -3011,12 +3274,12 @@ fn add_proven<T: NativeType + Into<i64>>(
         }
         return;
     }
-    for &(row, group) in rows {
+    for (row, group) in rows.pairs() {
         let index = u.sel.get(row);
         if !validity.is_valid(index) {
             continue;
         }
-        let AggregateState::Integer { sum, count } = &mut states[group] else {
+        let Some((sum, count)) = states.slot(group) else {
             unreachable!("an integer state");
         };
         *sum += i128::from(data[index].into());
@@ -3157,30 +3420,105 @@ impl AggregateFunction {
         rows: &[(usize, usize)],
         states: &mut StateList,
     ) -> Result<()> {
-        let StateList::Counts(counts) = states else {
-            return self.update(input, count, rows, states.states_mut());
-        };
-        match (self.kind, input) {
-            (AggregateKind::CountStar, _) => {
-                for &(_, group) in rows {
+        if self.update_listed(input, count, rows, states)? {
+            return Ok(());
+        }
+        self.update(input, count, rows, states.states_mut())
+    }
+
+    /// [`Self::update_list`] of every row of a chunk in turn, `groups[row]` the group of each, where the list keeps
+    /// its states as counts or sums; false, with nothing done, where it takes them as (row, group) pairs.
+    pub fn update_list_each(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        groups: &[usize],
+        states: &mut StateList,
+    ) -> Result<bool> {
+        self.update_listed(input, count, &EachRow(groups), states)
+    }
+
+    /// [`Self::update_list`] of a list that keeps counts or sums as they are: false for the others.
+    fn update_listed<R: GroupedRows + ?Sized>(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &R,
+        states: &mut StateList,
+    ) -> Result<bool> {
+        use AggregateKind::*;
+        match (states, self.kind, input) {
+            (StateList::Counts(counts), CountStar, _) => {
+                for (_, group) in rows.pairs() {
                     counts[group] += 1;
                 }
             }
-            (AggregateKind::Count, Some(input)) => {
+            (StateList::Counts(counts), Count, Some(input)) => {
                 let u = input.to_unified(count);
                 if u.validity.all_valid() {
-                    for &(_, group) in rows {
+                    for (_, group) in rows.pairs() {
                         counts[group] += 1;
                     }
                 } else {
-                    for &(row, group) in rows {
+                    for (row, group) in rows.pairs() {
                         if u.is_valid(row) {
                             counts[group] += 1;
                         }
                     }
                 }
             }
-            _ => return self.update(input, count, rows, states.states_mut()),
+            (StateList::IntegerSums(sums), _, Some(input)) if self.user.is_none() => {
+                self.update_sums(input, count, rows, sums.as_mut_slice())?;
+            }
+            (StateList::DoubleSums(sums), SumDouble | AvgDouble, Some(input)) if self.user.is_none() => {
+                add_doubles(input, count, rows, sums.as_mut_slice());
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The integer `sum`s and `avg`s of [`Self::update_keyed`], into sums wherever they are kept.
+    fn update_sums<R: GroupedRows + ?Sized, S: IntegerSlots + ?Sized>(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &R,
+        states: &mut S,
+    ) -> Result<()> {
+        use AggregateKind::*;
+        match self.kind {
+            // statistics proved that every sum fits in an `int64_t`
+            SumNoOverflow | SumDecimal if self.proven_no_overflow => match input.physical_type() {
+                PhysicalType::Int32 => add_proven::<i32, _, _>(input, count, rows, states),
+                _ => add_proven::<i64, _, _>(input, count, rows, states),
+            },
+            // the `int64_t` sum: an addition past it fails as the repeated combine of a constant does
+            SumNoOverflow => {
+                match input.physical_type() {
+                    PhysicalType::Int32 => add_integers::<i32, _, _>(input, count, rows, states)?,
+                    _ => add_integers::<i64, _, _>(input, count, rows, states)?,
+                }
+                for (_, group) in rows.pairs() {
+                    if let Some((sum, _)) = states.slot(group)
+                        && i64::try_from(*sum).is_err()
+                    {
+                        return Err(Error::new(
+                            ErrorKind::OutOfRange,
+                            "Overflow in repeated aggregate state combine",
+                        ));
+                    }
+                }
+            }
+            SumInteger | SumDecimal | AvgInteger | AvgDecimal => match input.physical_type() {
+                PhysicalType::Bool => add_integers::<bool, _, _>(input, count, rows, states)?,
+                PhysicalType::Int16 => add_integers::<i16, _, _>(input, count, rows, states)?,
+                PhysicalType::Int32 => add_integers::<i32, _, _>(input, count, rows, states)?,
+                PhysicalType::Int64 => add_integers::<i64, _, _>(input, count, rows, states)?,
+                PhysicalType::Int128 => add_integers::<i128, _, _>(input, count, rows, states)?,
+                other => unreachable!("integer aggregate over {other}"),
+            },
+            other => unreachable!("{other:?} is not an integer sum"),
         }
         Ok(())
     }
@@ -3217,13 +3555,23 @@ impl AggregateFunction {
                 .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Overflow in COUNT"))?;
             return Ok(());
         }
-        let slot = &mut states.states_mut()[group];
-        let current = std::mem::replace(slot, self.kind.initial_state());
-        *slot = combine_states(self.kind, current, partial)?;
+        let sum = match (&mut *states, IntegerSum::of_state(&partial)) {
+            (StateList::IntegerSums(sums), Some(partial)) => {
+                sums[group].combine(partial)?;
+                sums[group].sum
+            }
+            _ => {
+                let slot = &mut states.states_mut()[group];
+                let current = std::mem::replace(slot, self.kind.initial_state());
+                *slot = combine_states(self.kind, current, partial)?;
+                match slot {
+                    AggregateState::Integer { sum, .. } => *sum,
+                    _ => 0,
+                }
+            }
+        };
         // the `int64_t` sum, as `update` checks it
-        if let (SumNoOverflow, AggregateState::Integer { sum, .. }) = (self.kind, &*slot)
-            && i64::try_from(*sum).is_err()
-        {
+        if self.kind == SumNoOverflow && i64::try_from(sum).is_err() {
             return Err(Error::new(
                 ErrorKind::OutOfRange,
                 "Overflow in repeated aggregate state combine",
@@ -3240,8 +3588,16 @@ impl AggregateFunction {
         clustered: &ClusteredRows,
         states: &mut StateList,
     ) -> Result<bool> {
-        let StateList::Counts(counts) = states else {
-            return self.update_clustered(input, count, clustered, states.states_mut());
+        let counts = match states {
+            StateList::Counts(counts) => counts,
+            StateList::IntegerSums(sums) => {
+                return match input {
+                    Some(input) => self.update_clustered_sums(input, count, clustered, sums.as_mut_slice()),
+                    None => Ok(false),
+                };
+            }
+            StateList::DoubleSums(_) => return Ok(false),
+            StateList::States(states) => return self.update_clustered(input, count, clustered, states),
         };
         if self.kind != AggregateKind::CountStar
             || input.is_some()
@@ -3566,18 +3922,36 @@ impl AggregateFunction {
             }
             return Ok(true);
         };
-        if !matches!(
-            self.kind,
-            SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
-        ) {
+        if !states
+            .iter()
+            .all(|state| matches!(state, AggregateState::Integer { .. }))
+        {
+            return Ok(false);
+        }
+        self.update_clustered_sums(input, count, clustered, states)
+    }
+
+    /// The integer sums of [`Self::update_clustered`], into sums wherever they are kept, every one a sum.
+    fn update_clustered_sums<S: IntegerSlots + ?Sized>(
+        &self,
+        input: &Vector,
+        count: usize,
+        clustered: &ClusteredRows,
+        states: &mut S,
+    ) -> Result<bool> {
+        use AggregateKind::*;
+        if self.user.is_some()
+            || states.groups() != clustered.groups()
+            || clustered.rows_total() != count
+            || !matches!(
+                self.kind,
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+            )
+        {
             return Ok(false);
         }
         let u = input.to_unified(count);
-        if !u.validity.all_valid()
-            || !states
-                .iter()
-                .all(|state| matches!(state, AggregateState::Integer { .. }))
-        {
+        if !u.validity.all_valid() {
             return Ok(false);
         }
         let added = match input.physical_type() {
@@ -3586,9 +3960,9 @@ impl AggregateFunction {
             PhysicalType::Int64 => clustered.sums(u.data::<i64>(), &u.sel),
             _ => return Ok(false),
         };
-        let mut totals = Vec::with_capacity(states.len());
-        for (state, added) in states.iter().zip(added) {
-            let AggregateState::Integer { sum, .. } = state else {
+        let mut totals = Vec::with_capacity(states.groups());
+        for (group, added) in added.into_iter().enumerate() {
+            let Some((sum, _)) = states.slot(group) else {
                 return Ok(false);
             };
             let Some(total) = sum.checked_add(added) else {
@@ -3600,8 +3974,8 @@ impl AggregateFunction {
             }
             totals.push(total);
         }
-        for ((state, total), &rows) in states.iter_mut().zip(totals).zip(&clustered.counts) {
-            if let AggregateState::Integer { sum, count } = state {
+        for (group, (total, &rows)) in totals.into_iter().zip(&clustered.counts).enumerate() {
+            if let Some((sum, count)) = states.slot(group) {
                 *sum = total;
                 *count += u64::from(rows);
             }
@@ -3697,36 +4071,9 @@ impl AggregateFunction {
                     }
                 }
             }
-            // statistics proved that every sum fits in an `int64_t`
-            SumNoOverflow | SumDecimal if self.proven_no_overflow => match input.physical_type() {
-                PhysicalType::Int32 => add_proven::<i32>(input, count, rows, states),
-                _ => add_proven::<i64>(input, count, rows, states),
-            },
-            // the `int64_t` sum: an addition past it fails as the repeated combine of a constant does
-            SumNoOverflow => {
-                match input.physical_type() {
-                    PhysicalType::Int32 => add_integers::<i32>(input, count, rows, states)?,
-                    _ => add_integers::<i64>(input, count, rows, states)?,
-                }
-                for &(_, group) in rows {
-                    if let AggregateState::Integer { sum, .. } = &states[group]
-                        && i64::try_from(*sum).is_err()
-                    {
-                        return Err(Error::new(
-                            ErrorKind::OutOfRange,
-                            "Overflow in repeated aggregate state combine",
-                        ));
-                    }
-                }
+            SumNoOverflow | SumDecimal | SumInteger | AvgInteger | AvgDecimal => {
+                self.update_sums(input, count, rows, states)?;
             }
-            SumInteger | SumDecimal | AvgInteger | AvgDecimal => match input.physical_type() {
-                PhysicalType::Bool => add_integers::<bool>(input, count, rows, states)?,
-                PhysicalType::Int16 => add_integers::<i16>(input, count, rows, states)?,
-                PhysicalType::Int32 => add_integers::<i32>(input, count, rows, states)?,
-                PhysicalType::Int64 => add_integers::<i64>(input, count, rows, states)?,
-                PhysicalType::Int128 => add_integers::<i128>(input, count, rows, states)?,
-                other => unreachable!("integer aggregate over {other}"),
-            },
             List => {
                 for &(row, group) in rows {
                     let AggregateState::List(state) = &mut states[group] else {
@@ -3750,29 +4097,7 @@ impl AggregateFunction {
                     }));
                 }
             }
-            SumDouble | AvgDouble => {
-                let u = input.to_unified(count);
-                let data = u.data::<f64>();
-                // the rows as they lie, none NULL: no lookup of each row's place or validity
-                if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
-                    for &(row, group) in rows {
-                        if let AggregateState::Double { sum, count: seen } = &mut states[group] {
-                            *sum += data[row];
-                            *seen += 1;
-                        }
-                    }
-                    return Ok(());
-                }
-                for &(row, group) in rows {
-                    let index = u.sel.get(row);
-                    if u.validity.is_valid(index)
-                        && let AggregateState::Double { sum, count: seen } = &mut states[group]
-                    {
-                        *sum += data[index];
-                        *seen += 1;
-                    }
-                }
-            }
+            SumDouble | AvgDouble => add_doubles(input, count, rows, states),
             // of few groups, the strings of a chunk are compared as they are, and only the one that is a group's
             // new least or greatest gets its key
             Min | Max
@@ -4160,6 +4485,157 @@ mod tests {
         // what has no way of its own for counts takes them as states
         full.states_mut();
         assert!(matches!(full, StateList::States(_)));
+    }
+
+    /// Counts and sums kept as they are ([`StateList::update_list_each`]) end as the states of the same rows do, with
+    /// NULLs, few groups and many, sums proven to fit and not, and the error of a sum past `int64_t`; and they combine
+    /// as states do.
+    #[test]
+    fn listed_sums_are_those_of_states() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let cases = [
+            (AggregateKind::SumNoOverflow, LogicalType::BIGINT, true),
+            (AggregateKind::SumNoOverflow, LogicalType::BIGINT, false),
+            (AggregateKind::SumInteger, LogicalType::BIGINT, false),
+            (AggregateKind::AvgInteger, LogicalType::INTEGER, false),
+            (AggregateKind::SumDouble, LogicalType::DOUBLE, false),
+            (AggregateKind::AvgDouble, LogicalType::DOUBLE, false),
+            (AggregateKind::CountStar, LogicalType::BIGINT, false),
+            (AggregateKind::Count, LogicalType::DOUBLE, false),
+        ];
+        for (kind, argument, proven) in cases {
+            let function = AggregateFunction {
+                name: "listed".to_string(),
+                arguments: vec![argument.clone()],
+                return_type: LogicalType::DOUBLE,
+                kind,
+                export: None,
+                user: None,
+                proven_no_overflow: proven,
+            };
+            for groups in [1usize, 7, 1000, 3000] {
+                let mut listed = StateList::new(kind);
+                listed.resize(groups, kind);
+                let mut states = StateList::States(vec![kind.initial_state(); groups]);
+                for _ in 0..6 {
+                    let count = STANDARD_VECTOR_SIZE - (random() % 3) as usize * 700;
+                    let mut input = Vector::new(argument.clone(), count);
+                    for row in 0..count {
+                        let value = (random() % 2001) as i64 - 1000;
+                        match argument.physical_type() {
+                            PhysicalType::Int64 => input.data_mut::<i64>()[row] = value,
+                            PhysicalType::Int32 => input.data_mut::<i32>()[row] = value as i32,
+                            _ => input.data_mut::<f64>()[row] = value as f64 / 4.0,
+                        }
+                        if !proven && random() % 9 == 0 {
+                            input.set_null(row, true);
+                        }
+                    }
+                    let ids: Vec<usize> = (0..count).map(|_| (random() % groups as u64) as usize).collect();
+                    let input = (kind != AggregateKind::CountStar).then_some(&input);
+                    assert!(
+                        function.update_list_each(input, count, &ids, &mut listed).unwrap(),
+                        "{kind:?}"
+                    );
+                    let rows: Vec<(usize, usize)> = ids.iter().copied().enumerate().collect();
+                    function.update_list(input, count, &rows, &mut states).unwrap();
+                }
+                assert!(!matches!(listed, StateList::States(_)), "{kind:?} kept as states");
+                let (listed, states) = (listed.into_states(), states.into_states());
+                assert_eq!(
+                    format!("{listed:?}"),
+                    format!("{states:?}"),
+                    "{kind:?}, {groups} groups"
+                );
+            }
+        }
+        // a sum past `int64_t` fails as kept either way
+        let function = AggregateFunction {
+            name: "sum_no_overflow".to_string(),
+            arguments: vec![LogicalType::BIGINT],
+            return_type: LogicalType::BIGINT,
+            kind: AggregateKind::SumNoOverflow,
+            export: None,
+            user: None,
+            proven_no_overflow: false,
+        };
+        let mut input = Vector::new(LogicalType::BIGINT, 2);
+        input.data_mut::<i64>()[..2].copy_from_slice(&[i64::MAX, 1]);
+        let mut listed = StateList::new(AggregateKind::SumNoOverflow);
+        listed.resize(1, AggregateKind::SumNoOverflow);
+        assert!(
+            function
+                .update_list_each(Some(&input), 2, &[0, 0], &mut listed)
+                .is_err()
+        );
+        let mut states = StateList::States(vec![AggregateKind::SumNoOverflow.initial_state()]);
+        assert!(
+            function
+                .update_list(Some(&input), 2, &[(0, 0), (1, 0)], &mut states)
+                .is_err()
+        );
+        // sums combine, split and absorb as states do
+        let sums = |values: &[(i128, u64)]| {
+            let mut list = StateList::new(AggregateKind::SumInteger);
+            values
+                .iter()
+                .for_each(|&(sum, count)| list.push(AggregateState::Integer { sum, count }));
+            list
+        };
+        let mut merged = sums(&[(1, 1), (2, 2)]);
+        let mut as_states = StateList::States(merged.clone().into_states());
+        let (chunks, targets) = ([(3, false)], [3, 0, 5]);
+        let mut placed = vec![false; 4];
+        merged
+            .absorb(
+                sums(&[(4, 1), (5, 1), (6, 1)]),
+                &chunks,
+                &targets,
+                2,
+                &mut placed,
+                AggregateKind::SumInteger,
+            )
+            .unwrap();
+        let mut placed = vec![false; 4];
+        as_states
+            .absorb(
+                StateList::States(sums(&[(4, 1), (5, 1), (6, 1)]).into_states()),
+                &chunks,
+                &targets,
+                2,
+                &mut placed,
+                AggregateKind::SumInteger,
+            )
+            .unwrap();
+        assert!(matches!(merged, StateList::IntegerSums(_)));
+        assert_eq!(
+            format!("{:?}", merged.clone().into_states()),
+            format!("{:?}", as_states.into_states())
+        );
+        let parts = merged.partition(|i| i % 2, &[3, 3]);
+        assert!(matches!(parts[0], StateList::IntegerSums(_)));
+        assert_eq!(
+            format!("{:?}", parts[1].clone().into_states()),
+            format!(
+                "{:?}",
+                [(2, 2), (4, 1), (6, 1)].map(|(sum, count)| AggregateState::Integer { sum, count })
+            )
+        );
+        let mut full = sums(&[(i128::MAX, 1)]);
+        assert!(
+            full.combine_at(
+                0,
+                AggregateState::Integer { sum: 1, count: 1 },
+                AggregateKind::SumInteger
+            )
+            .is_err()
+        );
     }
 
     /// `min`/`max` of strings give their states the same key and value whether the rows are compared by their bytes

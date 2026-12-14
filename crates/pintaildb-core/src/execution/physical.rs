@@ -6452,6 +6452,15 @@ impl PhysicalAggregate {
                     {
                         continue;
                     }
+                    // counts and sums take the group of each row as it is, without pairs of rows and groups
+                    if aggregate.function.update_list_each(
+                        input.input.as_ref(),
+                        chunk.len(),
+                        found.ids(),
+                        &mut state.states[i],
+                    )? {
+                        continue;
+                    }
                     let rows = all_rows.get_or_insert_with(|| found.ids().iter().copied().enumerate().collect());
                     aggregate
                         .function
