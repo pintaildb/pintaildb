@@ -3060,16 +3060,16 @@ impl PhysicalOperator for PhysicalJoin {
             if let Some(filter) = &condition.filter {
                 match condition.right.kind {
                     BoundExprKind::Reference(column) => {
-                        filter.set(finished.data.column(column), finished.count, complete)
+                        filter.set(finished.data.column(column), finished.count, complete, threads)
                     }
                     // a key that is computed, of the build rows (`CAST(b AS INTEGER)`), which computing again
                     // must not change
                     _ if condition.right.is_volatile() => {
-                        filter.set(&Vector::constant(&Value::boolean(true)), 0, false)
+                        filter.set(&Vector::constant(&Value::boolean(true)), 0, false, 1)
                     }
                     _ => match crate::execution::expression_executor::execute(&condition.right, &finished.data) {
-                        Ok(keys) => filter.set(&keys, finished.count, complete),
-                        Err(_) => filter.set(&Vector::constant(&Value::boolean(true)), 0, false),
+                        Ok(keys) => filter.set(&keys, finished.count, complete, threads),
+                        Err(_) => filter.set(&Vector::constant(&Value::boolean(true)), 0, false, 1),
                     },
                 }
             }

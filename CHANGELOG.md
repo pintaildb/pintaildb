@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Server
+
+- Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
+  `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
+  on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
+  data volume. Before, an image built from the `Dockerfile` served only the page that says how to build the web app.
+
 ### Notebook
 
 - The Inputs panel: the panel on the right has an **Inputs** tab beside **Tables**, with every input of the notebook
@@ -24,6 +31,9 @@
   and `avg` over values that are never NULL come from those counts. `SELECT k, sum(v), avg(d), count(*) ... GROUP BY k`
   on a loaded table of 30M rows (1,000 groups) went from 148 ms to 98 ms on 1 thread (DuckDB 2.0.1: 146–150 ms), and
   from 26 ms to 17 ms on 8 threads (27 ms). The groups now come out in the order of their values.
+- A hash join whose build side has many integer keys (131,072 or more, without NULLs) finds their smallest and
+  largest and sets the bits of its join filter on all threads, where the main thread did that alone while the others
+  waited. On TPC-H SF1 at 8 threads Q9 takes 4% less time, Q18, Q21 and Q3 2-3%.
 - Threads scanning a table in memory take up to 16 vectors at a time rather than one, so a scan whose filter or
   Top-N skips most vectors no longer spends its time handing them out. `SELECT id, d FROM t ORDER BY d DESC LIMIT 10`
   on a loaded table of 30M rows went from 3.3 ms to 1.5 ms on 8 threads (DuckDB 2.0.1: 3.0 ms).
