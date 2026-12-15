@@ -5146,7 +5146,7 @@ impl PhysicalAggregate {
                 self.start_slots(ranges, state)?;
             }
             if let Some(slots) = &mut state.slots {
-                let ids = match slots_of_one(ranges, &vectors[set.groups[0]], count, slots.rows.len()) {
+                let ids = match slots_of_one(ranges, &vectors[set.groups[0]], count, &mut slots.rows) {
                     Some(ids) => ids,
                     None => {
                         let columns = set.groups.iter().map(|&g| vectors[g].clone()).collect();
@@ -5155,13 +5155,14 @@ impl PhysicalAggregate {
                         if found.iter().any(|&slot| slot as usize >= slots.rows.len()) {
                             return Err(Error::new(ErrorKind::Internal, "perfect hash group outside its slots"));
                         }
-                        found.into_iter().map(|slot| slot as usize).collect()
+                        let ids: Vec<usize> = found.into_iter().map(|slot| slot as usize).collect();
+                        let rows = slots.rows.as_mut_slice();
+                        for &id in &ids {
+                            rows[id] += 1;
+                        }
+                        ids
                     }
                 };
-                let rows = slots.rows.as_mut_slice();
-                for &id in &ids {
-                    rows[id] += 1;
-                }
                 return Ok(RowGroups::wide(ids));
             }
         }
@@ -5979,7 +5980,7 @@ impl PhysicalOperator for PhysicalAggregate {
 /// The slots of a perfect hash aggregate of one group column, `column`, of `slots` slots, when its rows lie as they are
 /// and none is NULL: the value's offset from the minimum plus one, in one loop that checks the range of all rows
 /// together. `None` otherwise, and when a value is out of its range, for the general way to find, or fail.
-fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, slots: usize) -> Option<Vec<usize>> {
+fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, rows: &mut [u64]) -> Option<Vec<usize>> {
     let [range] = ranges else {
         return None;
     };
@@ -5987,18 +5988,23 @@ fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, slot
     if !matches!(format.sel, SelectionVector::Identity) || format.validity.count_valid(count) != count {
         return None;
     }
-    // values `min` to `min + slots - 2` have slots 1 to `slots - 1`: the slot is the value less `min - 1`, and a value
-    // out of range has slot 0 or one past the last, which one pass after finds
+    // values `min` to `min + slots - 2` have slots 1 to `slots - 1`: the slot is the value less `min - 1`. In one pass
+    // each row's slot is worked out and counted; a value out of range, with slot 0 or one past the last, is counted
+    // nowhere, and its chunk's counts are taken back after
     let before = i64::try_from(range.min).ok()?.checked_sub(1)?;
-    let last = (slots - 1) as u64;
+    let last = (rows.len() - 1) as u64;
     let mut ids = Vec::with_capacity(count);
+    let mut outside = false;
     macro_rules! ids {
         ($t:ty) => {
-            ids.extend(
-                format.data::<$t>()[..count]
-                    .iter()
-                    .map(|&value| (value as i64).wrapping_sub(before) as u64 as usize),
-            )
+            ids.extend(format.data::<$t>()[..count].iter().map(|&value| {
+                let id = (value as i64).wrapping_sub(before) as u64;
+                match rows.get_mut(id as usize) {
+                    Some(row) if id != 0 => *row += 1,
+                    _ => outside = true,
+                }
+                id as usize
+            }))
         };
     }
     use pintaildb_common::types::PhysicalType;
@@ -6012,10 +6018,15 @@ fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, slot
         PhysicalType::UInt32 => ids!(u32),
         _ => return None,
     }
-    let furthest = ids
-        .iter()
-        .fold(0u64, |furthest, &id| furthest.max((id as u64).wrapping_sub(1)));
-    (furthest < last).then_some(ids)
+    if outside {
+        for &id in &ids {
+            if (id as u64).wrapping_sub(1) < last {
+                rows[id] -= 1;
+            }
+        }
+        return None;
+    }
+    Some(ids)
 }
 
 impl PhysicalAggregate {
@@ -8575,6 +8586,27 @@ fn replace_subtree(expr: &mut BoundExpr, subtree: &BoundExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One pass gives each row its slot and counts it; a chunk with a value outside the ranges has no slots, and
+    /// counts none of its rows.
+    #[test]
+    fn slots_of_one_counts_the_rows_of_a_chunk_in_range() {
+        let ranges = [PerfectHashGroup { min: -2, bits: 3 }];
+        let mut rows = vec![0u64; 8];
+        let values = [-2i16, 4, 0, 0, -1];
+        let column = Vector::from_fn::<i16>(LogicalType::SMALLINT, values.len(), |i| values[i]);
+        assert_eq!(
+            slots_of_one(&ranges, &column, values.len(), &mut rows),
+            Some(vec![1, 7, 3, 3, 2])
+        );
+        assert_eq!(rows, [0, 1, 1, 2, 0, 0, 0, 1]);
+        for outside in [-3i16, 5, i16::MIN, i16::MAX] {
+            let values = [0i16, outside, 4];
+            let column = Vector::from_fn::<i16>(LogicalType::SMALLINT, values.len(), |i| values[i]);
+            assert_eq!(slots_of_one(&ranges, &column, values.len(), &mut rows), None);
+            assert_eq!(rows, [0, 1, 1, 2, 0, 0, 0, 1], "{outside}");
+        }
+    }
 
     /// The combinations of a chunk as bytes give the first row of each and the group of each row that going through
     /// the rows one by one gives, for few combinations and for all 32.

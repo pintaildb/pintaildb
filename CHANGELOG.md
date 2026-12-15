@@ -25,6 +25,10 @@
 
 ### Performance
 
+- A perfect hash aggregate of one group column works out each row's slot, checks it and counts the row in one pass
+  over the chunk, where it took three. `SELECT k, sum(v), avg(d), count(*) FROM t GROUP BY k` over 1M rows in
+  memory on one thread took 3.58 ms before and 3.35 ms now (DuckDB 2.0.1: 5.7 ms); over 30M rows on 8 threads it
+  is at the memory's speed: 17.8 ms, where reading the three columns alone takes 16.4 ms (DuckDB: 33.4 ms).
 - A join filter over build keys with NULLs is set on all threads, as one over keys without NULLs was already, and a
   filter of few words is set in words of each thread's own, so threads don't wait on each other's lines. TPC-DS SF1 at
   8 threads: Q7 24 to 20 ms, Q27 24 to 22, Q14 122 to 120 (it was 186 with shared words).
