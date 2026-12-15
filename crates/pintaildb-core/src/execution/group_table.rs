@@ -247,9 +247,12 @@ pub(crate) fn perfect_hash_slots(ranges: &[PerfectHashGroup], groups: &DataChunk
 fn slots_in_range(ranges: &[PerfectHashGroup], groups: &DataChunk) -> (Vec<u32>, bool) {
     let count = groups.len();
     let mut slots = vec![0u32; count];
-    let mut shift = 0;
+    // the first column in the highest bits, so that slots are in the order of the groups' values
+    // (`PerfectAggregateHashTable::AddChunk`)
+    let mut shift: u32 = ranges.iter().map(|range| range.bits).sum();
     let mut out_of_range = false;
     for (column, range) in groups.columns().iter().zip(ranges) {
+        shift -= range.bits;
         let format = column.to_unified(count);
         // the values offsets 1 to `2^bits - 1` stand for, in the column's type: an offset is the difference
         // of two of them, which the type holds
@@ -303,7 +306,6 @@ fn slots_in_range(ranges: &[PerfectHashGroup], groups: &DataChunk) -> (Vec<u32>,
             PhysicalType::UInt64 => offsets!(u64),
             _ => return (vec![NO_SLOT; count], true),
         }
-        shift += range.bits;
     }
     (slots, !out_of_range)
 }
@@ -311,9 +313,10 @@ fn slots_in_range(ranges: &[PerfectHashGroup], groups: &DataChunk) -> (Vec<u32>,
 /// The values of the groups of `slots` ([`perfect_hash_slots`]), a column of type `types[i]` per range: the inverse
 /// of the slots (`PerfectAggregateHashTable::Scan`, `ReconstructGroupVector`).
 pub(crate) fn perfect_hash_values(ranges: &[PerfectHashGroup], types: &[LogicalType], slots: &[u32]) -> Vec<Vector> {
-    let mut shift = 0;
+    let mut shift: u32 = ranges.iter().map(|range| range.bits).sum();
     let mut columns = Vec::with_capacity(ranges.len());
     for (range, ty) in ranges.iter().zip(types) {
+        shift -= range.bits;
         let mut column = Vector::new(ty.clone(), slots.len());
         let mask = (1u32 << range.bits) - 1;
         macro_rules! values {
@@ -343,7 +346,6 @@ pub(crate) fn perfect_hash_values(ranges: &[PerfectHashGroup], types: &[LogicalT
                 validity.set_invalid(row);
             }
         }
-        shift += range.bits;
         columns.push(column);
     }
     columns
