@@ -18,6 +18,9 @@
 
 ### Performance
 
+- A hash join whose build side has many integer keys (131,072 or more, without NULLs) finds their smallest and
+  largest and sets the bits of its join filter on all threads, where the main thread did that alone while the others
+  waited. On TPC-H SF1 at 8 threads Q9 takes 4% less time, Q18, Q21 and Q3 2-3%.
 - Threads scanning a table in memory take up to 16 vectors at a time rather than one, so a scan whose filter or
   Top-N skips most vectors no longer spends its time handing them out. `SELECT id, d FROM t ORDER BY d DESC LIMIT 10`
   on a loaded table of 30M rows went from 3.3 ms to 1.5 ms on 8 threads (DuckDB 2.0.1: 3.0 ms).
