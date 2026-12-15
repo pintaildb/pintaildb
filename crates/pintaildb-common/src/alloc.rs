@@ -24,16 +24,21 @@ use std::alloc::System as Small;
 
 /// How long mimalloc keeps the pages a thread freed before giving them back, in milliseconds. Its own default, a
 /// second, kept a query's freed pages in its footprint: TPC-H SF10 Q9 under a 400 MB `memory_limit` peaked at about
-/// 600 MB (the system's malloc: 500), Q13 at 840 MB (730). With 5 ms, 534 and 753 MB, with nearly all of the speed;
-/// with 1 ms the footprint was about the same, but Q10, Q13 and Q16 lost most of what they gained.
+/// 600 MB (the system's malloc: 500), Q13 at 840 MB (730). With 5 ms, 534 and 753 MB; with 1 ms the footprint was
+/// about the same, but Q10, Q13 and Q16 lost most of what they gained. But 5 ms is shorter than a query of tens of
+/// milliseconds: a thread gave pages back between its chunks and took them again with `madvise` (on SF1 at 8
+/// threads, a quarter of Q18's samples). With 50 ms, SF1 at 8 threads took 10% fewer cycles on Q9, Q13 and Q18 and
+/// 3-4% on Q10 and Q21, while SF10 under 400 MB peaked as with 5 ms, within 4% (Q9 about 530 MB, Q13 330, Q18 430);
+/// 100 ms gained little more and took 3-8% more, a second (mimalloc's default) 12-20% more.
 #[cfg(all(target_os = "macos", not(miri)))]
-const PURGE_DELAY_MS: std::ffi::c_long = 5;
+const PURGE_DELAY_MS: std::ffi::c_long = 50;
 
 /// Sets the allocator up: called first thing in `main` by a process that declares [`PintailAllocator`] its global
-/// allocator. Without it the allocator works too, keeping freed pages longer.
+/// allocator. Without it the allocator works too, keeping freed pages longer. A `MIMALLOC_PURGE_DELAY` in the
+/// environment, which mimalloc reads itself, stays in place of [`PURGE_DELAY_MS`].
 pub fn configure() {
     #[cfg(all(target_os = "macos", not(miri)))]
-    {
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
         // `mi_option_t` of mimalloc 3 (`include/mimalloc.h`), which the `mimalloc` crate builds by default
         const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
         unsafe extern "C" {

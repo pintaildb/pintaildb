@@ -5133,19 +5133,25 @@ impl PhysicalAggregate {
         let Some(table) = state.table.as_mut().filter(|table| !table.is_empty()) else {
             return Ok(());
         };
-        let fresh = state.states.iter().map(|states| states.empty_like(0)).collect();
-        let mut states = std::mem::replace(&mut state.states, fresh);
         let groups = table.len();
+        // the table filled up, and fills up again as large: the lists of its next groups get room for as many from
+        // the start, so that they don't grow by doubling, each time on fresh memory and with a copy
+        let fresh = state.states.iter().map(|states| states.empty_like(groups)).collect();
+        let mut states = std::mem::replace(&mut state.states, fresh);
         match table.take_ordered() {
             Some(stretches) => {
-                // a run per stretch, from the last, whose states are the end of the lists
+                // a run per stretch, from the last, whose states are the end of the lists; the first stretch's are
+                // what is left of them, which it takes as they are
                 let first = state.runs.len();
                 for ((ids, range), values) in stretches.into_iter().rev() {
-                    state.runs.push(OrderedRun {
-                        range,
-                        values,
-                        states: states.iter_mut().map(|states| states.split_off(ids.start)).collect(),
-                    });
+                    let states = states
+                        .iter_mut()
+                        .map(|states| match ids.start {
+                            0 => std::mem::replace(states, states.empty_like(0)),
+                            start => states.split_off(start),
+                        })
+                        .collect();
+                    state.runs.push(OrderedRun { range, values, states });
                 }
                 state.runs[first..].reverse();
             }
