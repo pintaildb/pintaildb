@@ -29,6 +29,9 @@
   straight into the scan's vectors, instead of a whole segment at a time read back through a selection; aggregates
   over them take their fast path again. Bit-packed groups of a constant or of a constant step are written where they
   go. A grouped sum and average over 30 million rows of a file: 1 thread about 210 → 155 ms, 8 threads 41 → 28 ms.
+- `make_date(INTEGER)` and `epoch_ms(BIGINT)` work on the column's numbers, not one value at a time. ClickBench Q7
+  (`MIN(EventDate), MAX(EventDate)` over a view that wraps `EventDate` in `make_date`) on 16 threads: 397 to 89 ms;
+  Q43 (`toDateTime`, an `epoch_ms` macro): 117 to 91 ms.
 - A window whose partition and order keys have one length each, and differ in at most 16 bytes, sorts its rows as
   pairs of numbers, without comparing keys; a partition key that differs in at most 8 bytes no longer takes ranks of
   its own first. TPC-DS SF1 Q51 at 8 threads: 130 to 100 ms.
@@ -161,6 +164,9 @@
 
 ### Fixes
 
+- `LOAD` refuses an extension file whose signature slot holds an ed25519 key of small order, such as a slot with
+  the scheme byte set and nothing else. For about one file in four such a signature verified, and with
+  `allow_unsigned_extensions` on the file loaded as unsigned instead of being refused as corrupt.
 - A perfect hash aggregate gives its groups in the order of their values again, the first group column first and
   NULL before the other values, as the C++ baseline does. Since it kept its states by slot, the last group column
   ordered them, so a query with no `ORDER BY` could list its rows in another order: `GROUP BY k, x` gave the groups
