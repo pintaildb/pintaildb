@@ -81,6 +81,23 @@ pub(super) fn appended_stats(
         .reduce(|a, b| a.into_iter().zip(b).map(|(a, b)| union(a, b)).collect())
 }
 
+/// The statistics of each column (of `types`) of each chunk of `rows`, as [`appended_stats`] finds and merges them;
+/// `None` for an empty chunk.
+pub(super) fn chunk_stats(rows: &ColumnDataCollection, types: &[LogicalType]) -> Vec<Option<Vec<Stats>>> {
+    rows.chunks()
+        .map(|chunk| {
+            let all: Vec<u32> = (0..chunk.len() as u32).collect();
+            (!chunk.is_empty()).then(|| {
+                types
+                    .iter()
+                    .enumerate()
+                    .map(|(column, ty)| table_column_stats(chunk.column(column), ty, &all))
+                    .collect()
+            })
+        })
+        .collect()
+}
+
 /// [`vector_stats`] of a column of a table, whose strings have the total of their lengths.
 fn table_column_stats(vector: &Vector, ty: &LogicalType, rows: &[u32]) -> Stats {
     if rows.is_empty()

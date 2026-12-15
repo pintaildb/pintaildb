@@ -518,6 +518,12 @@ pub fn appended_statistics(rows: &ColumnDataCollection, types: &[LogicalType], t
     super::nested_statistics::appended_stats(rows, 0, types, threads)
 }
 
+/// The statistics of each chunk of `rows`, whose merge in order is [`appended_statistics`] on one thread, for what
+/// else needs those of a chunk (`zone_map::morsel_statistics`); `None` for an empty chunk.
+pub fn chunk_statistics(rows: &ColumnDataCollection) -> Vec<Option<Vec<ColumnStatistics>>> {
+    super::nested_statistics::chunk_stats(rows, rows.types())
+}
+
 /// The statistics of rows that follow those of `a`, after them; ties go to `a`.
 pub fn merge_appended_statistics(a: Vec<Stats>, b: Vec<Stats>) -> Vec<Stats> {
     a.into_iter().zip(b).map(|(a, b)| union(a, b)).collect()
