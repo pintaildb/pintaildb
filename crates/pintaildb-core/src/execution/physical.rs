@@ -463,9 +463,14 @@ impl PhysicalTableScan {
             /// of filters have the same stamp, they hold while the scan's filters have those stamps
             static LAST: std::cell::RefCell<(usize, Vec<u64>, Arc<Vec<BoundExpr>>)> = Default::default();
         }
-        let conjuncts = self.filter_conjuncts();
+        // the conjuncts of the filter, without a list of them made for each vector
+        let conjuncts = || match self.filter.as_ref().map(|f| &f.kind) {
+            Some(BoundExprKind::Conjunction { and: true, children }) => children.iter().chain(None),
+            Some(_) => [].iter().chain(self.filter.as_ref()),
+            None => [].iter().chain(None),
+        };
         let filters = || {
-            conjuncts.iter().filter_map(|conjunct| match &conjunct.kind {
+            conjuncts().filter_map(|conjunct| match &conjunct.kind {
                 BoundExprKind::TopNFilter { child, filter } => Some((child, filter)),
                 _ => None,
             })
@@ -496,7 +501,51 @@ impl PhysicalTableScan {
             return false;
         }
         let zone = |index: usize| self.vector_zone(index, ids, first_row, count);
-        passes.iter().any(|passes| super::zone_map::never_true(&zone, passes))
+        passes.iter().any(|passes| match self.column_bound(passes) {
+            // the vector's zone as it is cached, not a copy of it
+            Some((op, column, constant)) => {
+                let zone = self
+                    .column_zones(column)
+                    .and_then(|zones| zones.get(first_row / STANDARD_VECTOR_SIZE))
+                    .filter(|zone| !zone.unknown);
+                super::zone_map::zone_comparison_fails(op, zone, constant)
+            }
+            None => super::zone_map::never_true(&zone, passes),
+        })
+    }
+
+    /// Of `column op constant`, a comparison of a column the scan reads as it is stored (a Top-N's boundary, as
+    /// `TopNFilter::expression_on` makes it), the comparison, the position of the column and the constant.
+    fn column_bound<'a>(&self, expr: &'a BoundExpr) -> Option<(pintaildb_parser::ast::ComparisonOp, usize, &'a Value)> {
+        let BoundExprKind::Comparison { op, left, right } = &expr.kind else {
+            return None;
+        };
+        let (BoundExprKind::Reference(position), BoundExprKind::Constant(constant)) = (&left.kind, &right.kind) else {
+            return None;
+        };
+        let column = *self.column_ids.get(*position)?;
+        (column != COLUMN_IDENTIFIER_ROW_ID
+            && column != COLUMN_IDENTIFIER_ROW_NUMBER
+            && self.extracts.get(*position).is_none_or(Option::is_none))
+        .then_some((*op, *position, constant))
+    }
+
+    /// The zones of the vectors of the column at `position` of the scan, read as it is stored: those
+    /// [`Self::vector_zone`] gives one of.
+    fn column_zones(&self, position: usize) -> Option<&Arc<Vec<crate::catalog::ColumnZone>>> {
+        let fields: &[(usize, crate::planner::logical::PushedExtract)] =
+            self.vector_fields().map_or(&[], |(_, fields)| fields);
+        let cache = self.vector_zones.get_or_init(|| {
+            (0..self.column_ids.len() + fields.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect()
+        });
+        let column = *self.column_ids.get(position)?;
+        Some(
+            cache
+                .get(position)?
+                .get_or_init(|| super::zone_map::vector_zones_of(&self.table, column, None)),
+        )
     }
 
     /// Whether a Top-N above has a boundary that no row of row group `group` sorts before, by the group's zone
@@ -3684,7 +3733,10 @@ impl PhysicalOrder {
         }
         let orders = self.thread_orders();
         let mut columns = chunk.columns().to_vec();
-        columns.push(Vector::constant(&Value::bigint(batch as i64)));
+        // as many rows as the chunk: a constant would be made a vector of a full chunk to compare and to copy
+        columns.push(Vector::from_fn::<i64>(LogicalType::BIGINT, chunk.len(), |_| {
+            batch as i64
+        }));
         let mut rows = DataChunk::from_columns(columns, chunk.len());
         if self.threads.changes.load(Ordering::Acquire) != local.changes {
             let boundary = self.threads.boundary.lock();
@@ -3706,7 +3758,9 @@ impl PhysicalOrder {
         let held = local.data.len() as u64;
         let first_boundary = local.boundary.is_none() && held >= keep;
         if first_boundary || held > self.top_n_buffered_rows(keep) {
-            local.data = rows_of_collection(&sort_collection(&local.data, &orders)?, 0, keep);
+            // by the orders of the query alone: a thread takes its morsels in order and the sort keeps ties in the
+            // order they came, so the morsel decides nothing more here, and keys without it are shorter
+            local.data = rows_of_collection(&sort_collection(&local.data, &self.orders)?, 0, keep);
             if local.data.len() as u64 == keep {
                 self.lower_boundary(local, &orders)?;
             }
@@ -3842,8 +3896,9 @@ impl PhysicalOperator for PhysicalOrder {
         };
         let mut data = self.data.lock();
         self.take_top_n(&mut data, limit.saturating_add(offset))?;
-        // on the workers, the sort uses them all; a query on one thread sorts on its own thread
-        let sorted = if super::temporary::current().threads() > 1 {
+        // on the workers, the sort uses them all; a query on one thread sorts on its own thread, and so do the few
+        // rows of a Top-N, which waking the workers for took longer than sorting them
+        let sorted = if super::temporary::current().threads() > 1 && data.len() as u64 > TOP_N_PARALLEL_ROWS {
             super::workers::install(|| sort_collection(&data, &self.orders))?
         } else {
             sort_collection(&data, &self.orders)?
