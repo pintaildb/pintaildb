@@ -2402,6 +2402,10 @@ impl Group<'_> {
     }
 
     fn comparison_fails(&self, op: ComparisonOp, expr: &BoundExpr, constant: &Value) -> bool {
+        // a column: by its zone, as a scan asks of each vector
+        if let BoundExprKind::Reference(index) = expr.kind {
+            return zone_comparison_fails(op, self.zone(index).as_ref(), constant);
+        }
         let is = |op, a: &Value, b: &Value| compare_values(op, a, b) == Some(true);
         if matches!(
             op,
@@ -2426,6 +2430,64 @@ impl Group<'_> {
             (ComparisonOp::GreaterThan, Range::Bounds(_, max)) => is(ComparisonOp::LessThanOrEqual, &max, constant),
             (ComparisonOp::GreaterThanOrEqual, Range::Bounds(_, max)) => is(ComparisonOp::LessThan, &max, constant),
         }
+    }
+}
+
+/// Whether no value of a column whose zone is `zone` (`None`: nothing is known of it) is `op constant`: what
+/// [`never_true`] says of the comparison of the column with a constant, without cloning the zone, for a scan that asks
+/// it of each vector (a Top-N's boundary).
+pub(crate) fn zone_comparison_fails(op: ComparisonOp, zone: Option<&ColumnZone>, constant: &Value) -> bool {
+    let is = |op, a: &Value, b: &Value| compare_values(op, a, b) == Some(true);
+    let Some(zone) = zone else {
+        return !matches!(op, ComparisonOp::DistinctFrom | ComparisonOp::NotDistinctFrom) && constant.is_null();
+    };
+    // `below_cut_min`: the strings of the zone are longer than its minimum, which is cut to the bytes statistics keep,
+    // and equal to the constant: every one of them sorts after it
+    if matches!(
+        op,
+        ComparisonOp::Equal | ComparisonOp::LessThan | ComparisonOp::LessThanOrEqual
+    ) && let (
+        ColumnZone {
+            min: Some(min),
+            lengths: Some((fewest, _)),
+            elements: None,
+            ..
+        },
+        pintaildb_common::value::ValueData::Bytes(constant),
+    ) = (zone, constant.data())
+        && let pintaildb_common::value::ValueData::Bytes(min) = min.data()
+        && min.len() == STRING_STATISTICS_BYTES
+        && *fewest > min.len() as u64
+        && *min == *constant
+    {
+        return true;
+    }
+    let bounds = match zone {
+        // a nested column: only its elements have bounds
+        ColumnZone { elements: Some(_), .. } => None,
+        ColumnZone {
+            min: Some(min),
+            max: Some(max),
+            ..
+        } => Some(Some((min, max))),
+        // no value but NULLs
+        _ => Some(None),
+    };
+    match (op, bounds) {
+        (ComparisonOp::DistinctFrom | ComparisonOp::NotDistinctFrom, _) => false,
+        (_, _) if constant.is_null() => true,
+        (_, None) => false,
+        (_, Some(None)) => true,
+        (ComparisonOp::Equal, Some(Some((min, max)))) => {
+            is(ComparisonOp::GreaterThan, min, constant) || is(ComparisonOp::LessThan, max, constant)
+        }
+        (ComparisonOp::NotEqual, Some(Some((min, max)))) => {
+            is(ComparisonOp::Equal, min, constant) && is(ComparisonOp::Equal, max, constant)
+        }
+        (ComparisonOp::LessThan, Some(Some((min, _)))) => is(ComparisonOp::GreaterThanOrEqual, min, constant),
+        (ComparisonOp::LessThanOrEqual, Some(Some((min, _)))) => is(ComparisonOp::GreaterThan, min, constant),
+        (ComparisonOp::GreaterThan, Some(Some((_, max)))) => is(ComparisonOp::LessThanOrEqual, max, constant),
+        (ComparisonOp::GreaterThanOrEqual, Some(Some((_, max)))) => is(ComparisonOp::LessThan, max, constant),
     }
 }
 

@@ -25,6 +25,12 @@
 
 ### Performance
 
+- A Top-N over a table in memory on several threads takes less work per thread. A scan checks the Top-N's boundary
+  against each vector's cached zone directly, without copying the zone. Each thread sorts the rows it holds by the
+  query's own keys, which on one thread already keep ties in morsel order, so the keys fit one word. And the number
+  of the morsel a row came from is a vector of the chunk's rows rather than a constant made into a full vector.
+  `SELECT id, d FROM t ORDER BY d DESC LIMIT 10` over 30M rows on 8 threads took 6.7 ms of CPU and 1.49 ms per
+  query before, 5.3 ms and 1.34 ms now (DuckDB 2.0.1: 13.9 ms and 3.3 ms).
 - `LIKE '%...%'` and `contains` with a constant of up to 12 bytes compare each short string with every byte of it at
   once, in one 16-byte register on ARM (NEON), rather than as 128-bit arithmetic. The loaded-table filter
   `d > 0.5 AND s LIKE '%77%'` over 30M rows went from 131 ms to 91 ms on 1 thread (DuckDB 2.0.1: 333 ms) and from
