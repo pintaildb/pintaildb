@@ -843,10 +843,10 @@ impl PhysicalTableScan {
     fn parallel_file_source(&self, source: Arc<dyn TableSource>) -> Option<(SharedSourceState, usize)> {
         let group_rows = self.table.row_group_size();
         let groups = source.group_count();
-        if groups < MIN_PARALLEL_ROW_GROUPS {
+        let rows = self.table.row_count();
+        if groups == 0 || rows < MIN_PARALLEL_ROWS {
             return None;
         }
-        let rows = self.table.row_count();
         // the zone maps are per group of the table, which are those of the file only when they line up
         let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(&*source, group_rows);
         let wanted = if aligned {
@@ -863,14 +863,12 @@ impl PhysicalTableScan {
             cursor: TableCursor::new(source.clone(), read.clone(), types.clone(), group_rows),
             columns,
         };
-        // a file of fewer groups than twice the threads: each group in parts, about four morsels for each thread, at
-        // most one for each of its vectors
+        // a file of fewer groups than twice the threads: each group in parts, about four morsels for each thread, with
+        // at least `MIN_PART_VECTORS` vectors in each, as a thread that takes less than that waits more than it works
         let threads = super::temporary::current().threads().max(1);
+        let vectors = group_rows.min(rows).div_ceil(STANDARD_VECTOR_SIZE);
         let parts = if groups < 2 * threads {
-            (4 * threads)
-                .div_ceil(groups)
-                .min(group_rows.div_ceil(STANDARD_VECTOR_SIZE))
-                .max(1)
+            (4 * threads).div_ceil(groups).min(vectors / MIN_PART_VECTORS).max(1)
         } else {
             1
         };
@@ -1738,9 +1736,13 @@ const MORSEL_VECTORS: usize = 16;
 /// the others' share.
 const MORSELS_PER_THREAD: usize = 16;
 
-/// Fewer row groups than this aren't worth threads, and stay as they are: in order, and with
-/// floating point sums that come out the same each time.
-const MIN_PARALLEL_ROW_GROUPS: usize = 2;
+/// Tables of fewer rows than this aren't worth threads, and stay as they are: in order, and with floating point sums
+/// that come out the same each time. A table of one row group but more rows goes in parts, so that the joins and
+/// aggregates above its scan don't run on one thread.
+const MIN_PARALLEL_ROWS: usize = 32 * STANDARD_VECTOR_SIZE;
+
+/// The fewest vectors in a part of a row group that threads share.
+const MIN_PART_VECTORS: usize = 4;
 
 impl PhysicalTableScan {
     /// Vector `index` of a table in memory that threads scan, or `None` where the scan skips it.
@@ -1789,7 +1791,7 @@ impl PhysicalOperator for PhysicalTableScan {
         }
         let rows = self.table.row_count();
         let chunks = rows.div_ceil(STANDARD_VECTOR_SIZE);
-        if chunks < MIN_PARALLEL_ROW_GROUPS * super::zone_map::CHUNKS_PER_ROW_GROUP {
+        if rows < MIN_PARALLEL_ROWS {
             return None;
         }
         let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), rows);
