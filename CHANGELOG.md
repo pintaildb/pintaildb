@@ -18,6 +18,10 @@
 
 ### Performance
 
+- `contains`, and the `LIKE '%...%'` it stands for, with a constant needle of up to 12 bytes searches each string of
+  12 bytes or fewer where it is stored, comparing every place in it with the needle at once, and searches longer
+  strings after. `SELECT count(*), sum(v) ... WHERE d > 0.5 AND s LIKE '%77%'` on a loaded table of 30M rows went
+  from 331 ms to 132 ms on 1 thread (DuckDB 2.0.1: 339 ms), and from 61 ms to 33 ms on 8 threads (68 ms).
 - `GROUP BY` keeps the states of `sum`, `avg` and `count` as plain sums and counts per group, and takes the group of
   each row as it is, without first pairing rows with groups. The cast that narrows a key to a smaller integer type
   also runs faster. `SELECT k, sum(v), avg(d), count(*) ... GROUP BY k` on a loaded table of 30M rows (1,000 groups)
