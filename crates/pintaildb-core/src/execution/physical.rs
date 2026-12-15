@@ -7780,13 +7780,19 @@ impl PhysicalCreateTableAs {
         if rows.is_empty() {
             return;
         }
-        let stats = if self.typed_statistics() {
-            crate::optimizer::statistics::appended_statistics(&rows, rows.types(), 1)
-        } else {
-            None
-        };
+        // the statistics of each chunk, once: merged they are the morsel's, and of a whole vector they are its zone
+        let chunks = self
+            .typed_statistics()
+            .then(|| crate::optimizer::statistics::chunk_statistics(&rows));
+        let stats = chunks.as_ref().and_then(|chunks| {
+            chunks
+                .iter()
+                .flatten()
+                .cloned()
+                .reduce(crate::optimizer::statistics::merge_appended_statistics)
+        });
         // the zones and distinct values that `finalize` gathers, of this morsel's vectors, while its rows are fresh
-        let vectors = super::zone_map::morsel_statistics(&rows);
+        let vectors = super::zone_map::morsel_statistics(&rows, chunks.as_deref());
         self.ordered.lock().pending.insert(batch, (rows, stats, Some(vectors)));
     }
 

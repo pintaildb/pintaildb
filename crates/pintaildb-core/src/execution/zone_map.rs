@@ -274,6 +274,68 @@ fn merge_zone(into: &mut ColumnZone, zone: &ColumnZone) {
     };
 }
 
+/// The zone of all the rows of `vector` from their statistics, `stats`, where that is what [`add_to_zone`] finds: of
+/// strings ordered by their bytes, by which both order them, and of numbers that both find with `first_extremes`,
+/// the bounds of a flat vector without NULLs. `None` for others.
+fn zone_of_stats(
+    vector: &pintaildb_common::vector::Vector,
+    stats: &crate::catalog::ColumnStatistics,
+) -> Option<ColumnZone> {
+    use LogicalTypeId::*;
+    let ty = vector.logical_type();
+    if ty.collation().is_some() {
+        return None;
+    }
+    if ty.id() == Varchar {
+        let strings = stats.strings.as_ref();
+        return Some(ColumnZone {
+            min: stats.min.clone(),
+            max: stats.max.clone(),
+            has_null: stats.can_be_null,
+            unknown: false,
+            lengths: strings
+                .filter(|_| stats.can_be_valid)
+                .and_then(|strings| Some((strings.min_length?, strings.max_length?))),
+            has_unicode: strings.is_some_and(|strings| strings.has_unicode),
+            elements: None,
+        });
+    }
+    let numeric = matches!(
+        ty.id(),
+        TinyInt
+            | SmallInt
+            | Integer
+            | BigInt
+            | HugeInt
+            | UTinyInt
+            | USmallInt
+            | UInteger
+            | UBigInt
+            | UHugeInt
+            | Date
+            | Time
+            | TimeNs
+            | TimestampSec
+            | TimestampMs
+            | Timestamp
+            | TimestampNs
+            | TimestampTz
+            | TimestampTzNs
+            | Decimal
+            | Float
+            | Double
+    );
+    let flat = vector.vector_type() == pintaildb_common::vector::VectorType::Flat && vector.validity().all_valid();
+    if !numeric || !flat || stats.can_be_null || stats.min.is_none() || stats.max.is_none() {
+        return None;
+    }
+    Some(ColumnZone {
+        min: stats.min.clone(),
+        max: stats.max.clone(),
+        ..ColumnZone::default()
+    })
+}
+
 /// What `count` values of `vector` add to `zone`: their bounds by the keys they sort by, NULLs, and the lengths of
 /// strings.
 fn add_to_zone(zone: &mut ColumnZone, vector: &pintaildb_common::vector::Vector, count: usize) {
@@ -889,8 +951,12 @@ pub(crate) struct MorselStatistics {
     distinct: Vec<Option<crate::optimizer::distinct_statistics::DistinctState>>,
 }
 
-/// The [`MorselStatistics`] of `rows`, a morsel that a thread sank.
-pub(crate) fn morsel_statistics(rows: &pintaildb_common::column_data::ColumnDataCollection) -> MorselStatistics {
+/// The [`MorselStatistics`] of `rows`, a morsel that a thread sank. `chunks` are the statistics of each of its chunks
+/// (`statistics::chunk_statistics`), if it has them: where they are what [`add_to_zone`] would find, they are the zone.
+pub(crate) fn morsel_statistics(
+    rows: &pintaildb_common::column_data::ColumnDataCollection,
+    chunks: Option<&[Option<Vec<crate::catalog::ColumnStatistics>>]>,
+) -> MorselStatistics {
     use crate::optimizer::distinct_statistics::{DistinctState, type_is_supported};
     let types = rows.types();
     let zoned: Vec<bool> = types.iter().map(gathers_zones).collect();
@@ -903,7 +969,8 @@ pub(crate) fn morsel_statistics(rows: &pintaildb_common::column_data::ColumnData
             .collect(),
     };
     let mut at = 0;
-    for chunk in rows.chunks() {
+    for (index, chunk) in rows.chunks().enumerate() {
+        let known = chunks.and_then(|chunks| chunks.get(index)).and_then(Option::as_ref);
         if chunk.len() == STANDARD_VECTOR_SIZE && at % STANDARD_VECTOR_SIZE == 0 {
             stats.offsets.push(at);
             for (column, ty) in types.iter().enumerate() {
@@ -914,8 +981,14 @@ pub(crate) fn morsel_statistics(rows: &pintaildb_common::column_data::ColumnData
                     stats.distinct[column] = None;
                 }
                 if zoned[column] {
-                    let mut zone = ColumnZone::default();
-                    add_to_zone(&mut zone, vector, chunk.len());
+                    let zone = match known.and_then(|known| zone_of_stats(vector, &known[column])) {
+                        Some(zone) => zone,
+                        None => {
+                            let mut zone = ColumnZone::default();
+                            add_to_zone(&mut zone, vector, chunk.len());
+                            zone
+                        }
+                    };
                     stats.zones[column].push(zone);
                 }
             }
@@ -2545,7 +2618,9 @@ mod tests {
         let mut known = Vec::new();
         let mut start = 0;
         for size in sizes {
-            known.push((start, morsel_statistics(&rows(start, start + size))));
+            let rows = rows(start, start + size);
+            let chunks = crate::optimizer::statistics::chunk_statistics(&rows);
+            known.push((start, morsel_statistics(&rows, Some(&chunks))));
             start += size;
         }
         assert_eq!(known[0].1.offsets, [0, 2048, 4096]);
@@ -2568,5 +2643,87 @@ mod tests {
         let (with, without) = (with.distinct.as_ref().unwrap(), without.distinct.as_ref().unwrap());
         assert_eq!(with.columns, without.columns);
         assert!(with.columns.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn zones_of_statistics_are_those_of_values() {
+        let types = vec![
+            LogicalType::BIGINT,
+            LogicalType::DOUBLE,
+            LogicalType::FLOAT,
+            LogicalType::VARCHAR,
+            LogicalType::VARCHAR,
+            LogicalType::DATE,
+            LogicalType::decimal(15, 2),
+            LogicalType::TINYINT,
+            LogicalType::BIGINT,
+        ];
+        let value = |chunk: usize, row: usize, column: usize| -> Value {
+            let mixed = (row * 7919 + chunk * 31) % 2003;
+            match column {
+                0 => Value::bigint(mixed as i64 - 1000),
+                // NaN, -0 and 0 in some chunks
+                1 => match (chunk, row % 500) {
+                    (1, 7) => Value::double(f64::NAN),
+                    (2, 3) => Value::double(-0.0),
+                    (2, 9) => Value::double(0.0),
+                    _ => Value::double(mixed as f64 / 3.0 - 300.0),
+                },
+                2 => match (chunk, row % 400) {
+                    (2, 1) => Value::float(-0.0),
+                    (2, 2) => Value::float(0.0),
+                    (3, 5) => Value::float(f32::NAN),
+                    _ => Value::float(mixed as f32 / 7.0),
+                },
+                // short, long and unicode strings, some NULL
+                3 => match row % 13 {
+                    0 if chunk != 0 => Value::null(LogicalType::VARCHAR),
+                    1 => Value::varchar(format!("a fairly long string of row {mixed} past twelve bytes")),
+                    2 => Value::varchar(format!("é{mixed}")),
+                    _ => Value::varchar(format!("s{mixed}")),
+                },
+                4 if chunk == 3 => Value::null(LogicalType::VARCHAR),
+                4 => Value::varchar(format!("{:x}", mixed * 977)),
+                5 => Value::date(pintaildb_common::types::Date((mixed as i32) * 3 - 2000)),
+                6 => Value::decimal(mixed as i128 * 37 - 9000, 15, 2).unwrap(),
+                7 => Value::tinyint((mixed % 250) as i8),
+                // NULLs in a chunk of numbers
+                _ if chunk == 1 && row == 100 => Value::null(LogicalType::BIGINT),
+                _ => Value::bigint(mixed as i64),
+            }
+        };
+        let mut rows = ColumnDataCollection::new(types.clone());
+        for chunk in 0..4 {
+            let mut data = DataChunk::new(&types);
+            data.set_len(STANDARD_VECTOR_SIZE);
+            for row in 0..STANDARD_VECTOR_SIZE {
+                for column in 0..types.len() {
+                    data.columns_mut()[column]
+                        .set_value(row, &value(chunk, row, column))
+                        .unwrap();
+                }
+            }
+            rows.append(&data);
+        }
+        let chunks = crate::optimizer::statistics::chunk_statistics(&rows);
+        let mut derived = 0;
+        for (index, chunk) in rows.chunks().enumerate() {
+            let known = chunks[index].as_ref().unwrap();
+            for (column, stats) in known.iter().enumerate() {
+                let vector = chunk.column(column);
+                let mut zone = ColumnZone::default();
+                add_to_zone(&mut zone, vector, chunk.len());
+                if let Some(from_stats) = zone_of_stats(vector, stats) {
+                    derived += 1;
+                    assert_eq!(
+                        format!("{from_stats:?}"),
+                        format!("{zone:?}"),
+                        "chunk {index} column {column}"
+                    );
+                }
+            }
+        }
+        // every column of every chunk but the one with a NULL among its numbers
+        assert_eq!(derived, 4 * types.len() - 1);
     }
 }

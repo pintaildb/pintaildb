@@ -25,6 +25,10 @@
 
 ### Performance
 
+- `CREATE TABLE ... AS` on several threads finds the minimum and maximum of each chunk once: the statistics of the
+  table and the zones of its vectors came from two passes over the same rows, and now the zone of a vector of numbers
+  or strings is made from the statistics of its chunk. Loading 30M rows from Parquet into a table in memory went
+  from 317 ms to 286 ms on 8 threads (DuckDB 2.0.1: 344 ms), and 10M rows from 108 ms to 98 ms (120 ms).
 - `sum` and `avg` of a `DOUBLE` without `GROUP BY` add a whole vector at a time, in the order of its rows as before,
   rather than one row at a time through the grouped path. `SELECT sum(v), sum(d) FROM t` on a loaded table of 30M
   rows went from 163 ms to 55 ms on 1 thread (DuckDB 2.0.1: 46 ms), and from 42 ms to 16 ms on 8 threads (15 ms).
