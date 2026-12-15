@@ -18,6 +18,9 @@
 
 ### Performance
 
+- Threads scanning a table in memory take up to 16 vectors at a time rather than one, so a scan whose filter or
+  Top-N skips most vectors no longer spends its time handing them out. `SELECT id, d FROM t ORDER BY d DESC LIMIT 10`
+  on a loaded table of 30M rows went from 3.3 ms to 1.5 ms on 8 threads (DuckDB 2.0.1: 3.0 ms).
 - On macOS, a thread keeps the memory it freed for 50 ms rather than 5 before giving it back to the system, so that a
   query no longer gives memory back and asks for it again between chunks, and a `GROUP BY` of many groups gives each
   thread's next groups their room at once. On TPC-H SF1 at 8 threads, Q9, Q13 and Q18 take about 10% fewer CPU
