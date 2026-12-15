@@ -731,6 +731,61 @@ impl StateList {
         Ok(())
     }
 
+    /// The states of `other`, of the same groups in the same places, combined into these where `which` says: the
+    /// states of two threads of a perfect hash aggregate (`PerfectAggregateHashTable::Combine`).
+    pub fn combine_each(&mut self, other: StateList, kind: AggregateKind, which: &[bool]) -> Result<()> {
+        fn listed<T: ListedState>(into: &mut [T], from: Vec<T>, which: &[bool]) -> Result<()> {
+            for ((into, from), &which) in into.iter_mut().zip(from).zip(which) {
+                if which {
+                    into.combine(from)?;
+                }
+            }
+            Ok(())
+        }
+        match (&mut *self, other) {
+            (Self::Counts(into), Self::Counts(from)) => listed(into, from, which),
+            (Self::IntegerSums(into), Self::IntegerSums(from)) => listed(into, from, which),
+            (Self::DoubleSums(into), Self::DoubleSums(from)) => listed(into, from, which),
+            (_, other) => {
+                let into = self.states_mut();
+                for ((slot, from), &which) in into.iter_mut().zip(other.into_states()).zip(which) {
+                    if which {
+                        let current = std::mem::replace(slot, kind.initial_state());
+                        *slot = combine_states(kind, current, from)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// What [`AggregateFunction::add_uncounted`] left out: `rows[g]` more rows for the count of state `g`.
+    pub fn add_counts(&mut self, rows: &[u64]) -> Result<()> {
+        let overflow = || Error::new(ErrorKind::OutOfRange, "Overflow in COUNT");
+        match self {
+            Self::Counts(counts) => {
+                for (count, &rows) in counts.iter_mut().zip(rows) {
+                    *count = i64::try_from(rows)
+                        .ok()
+                        .and_then(|rows| count.checked_add(rows))
+                        .ok_or_else(overflow)?;
+                }
+            }
+            Self::IntegerSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
+            Self::DoubleSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
+            Self::States(_) => return Err(Error::new(ErrorKind::Internal, "uncounted rows of a state")),
+        }
+        Ok(())
+    }
+
+    /// Only the states where `keep` is true, in their order.
+    pub fn retain_mask(&mut self, keep: &[bool]) {
+        each_list!(self, list => {
+            let mut keep = keep.iter();
+            list.retain(|_| keep.next().copied().unwrap_or(false));
+        })
+    }
+
     /// The states, by value.
     pub fn into_states(self) -> Vec<AggregateState> {
         match self {
@@ -3436,6 +3491,65 @@ impl AggregateFunction {
         states: &mut StateList,
     ) -> Result<bool> {
         self.update_listed(input, count, &EachRow(groups), states)
+    }
+
+    /// For the states by slot of a perfect hash aggregate, whose rows per group it keeps apart: adds the values of
+    /// `input` to the sums of groups `groups` (a row each) without counting them, as every value is valid, so that
+    /// each count lags by the rows its group had since ([`StateList::add_counts`]). False, with nothing done, for
+    /// other aggregates and inputs, which are counted as they go.
+    pub fn add_uncounted(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        groups: &[usize],
+        states: &mut StateList,
+    ) -> Result<bool> {
+        use AggregateKind::*;
+        if self.user.is_some() || groups.len() != count {
+            return Ok(false);
+        }
+        if let (StateList::Counts(_), CountStar) = (&*states, self.kind) {
+            return Ok(true);
+        }
+        let Some(input) = input else {
+            return Ok(false);
+        };
+        let u = input.to_unified(count);
+        if !matches!(u.sel, SelectionVector::Identity) || u.validity.count_valid(count) != count {
+            return Ok(false);
+        }
+        match (states, self.kind) {
+            (StateList::Counts(_), Count) => {}
+            // a sum of values of 64 bits or fewer in 128 bits doesn't overflow; an unproven `int64_t` sum checks
+            (StateList::IntegerSums(sums), SumInteger | SumDecimal | AvgInteger | AvgDecimal)
+            | (StateList::IntegerSums(sums), SumNoOverflow)
+                if self.kind != SumNoOverflow || self.proven_no_overflow =>
+            {
+                let sums = sums.as_mut_slice();
+                macro_rules! add {
+                    ($t:ty) => {{
+                        for (&group, &value) in groups.iter().zip(&u.data::<$t>()[..count]) {
+                            sums[group].sum += i128::from(value);
+                        }
+                    }};
+                }
+                match input.physical_type() {
+                    PhysicalType::Int8 => add!(i8),
+                    PhysicalType::Int16 => add!(i16),
+                    PhysicalType::Int32 => add!(i32),
+                    PhysicalType::Int64 => add!(i64),
+                    _ => return Ok(false),
+                }
+            }
+            (StateList::DoubleSums(sums), SumDouble | AvgDouble) => {
+                let sums = sums.as_mut_slice();
+                for (&group, &value) in groups.iter().zip(&u.data::<f64>()[..count]) {
+                    sums[group].sum += value;
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// [`Self::update_list`] of a list that keeps counts or sums as they are: false for the others.

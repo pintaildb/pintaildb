@@ -4496,6 +4496,44 @@ struct AggregateSinkState {
     /// their entries, `u32::MAX` for one not seen yet ([`PhysicalAggregate::find_dictionary_groups`]): the chunks of a
     /// row group share its dictionaries, whose groups are then found once, not for every chunk
     dictionary_groups: Option<(Vec<u64>, Vec<u32>)>,
+    /// for a perfect hash aggregate of few slots ([`PhysicalAggregate::slot_ranges`]): its states are by slot, one
+    /// for every value the ranges allow; `group_values` and the other ways of finding groups stay empty until the
+    /// aggregate finishes
+    slots: Option<SlotState>,
+}
+
+/// The rows by slot of a perfect hash aggregate whose states are by slot.
+#[derive(Debug)]
+struct SlotState {
+    /// by slot, the rows that had it (`group_is_set` of `PerfectAggregateHashTable`, as a count)
+    rows: Vec<u64>,
+    /// per aggregate whose values went in without being counted ([`AggregateFunction::add_uncounted`]): `rows` when
+    /// that began, so that its counts lack `rows` less these
+    behind: Vec<Option<Vec<u64>>>,
+}
+
+impl SlotState {
+    /// What aggregate `i` didn't count into `states`, but for the rows `current`, which it is about to count.
+    fn settle(&mut self, i: usize, current: &[usize], states: &mut StateList) -> Result<()> {
+        let Some(mut lag) = self.behind[i].take() else {
+            return Ok(());
+        };
+        for (lag, &rows) in lag.iter_mut().zip(&self.rows) {
+            *lag = rows - *lag;
+        }
+        for &id in current {
+            lag[id] -= 1;
+        }
+        states.add_counts(&lag)
+    }
+
+    /// [`Self::settle`] of every aggregate, whose counts are then as they should be.
+    fn settle_all(&mut self, states: &mut [StateList]) -> Result<()> {
+        for (i, states) in states.iter_mut().enumerate() {
+            self.settle(i, &[], states)?;
+        }
+        Ok(())
+    }
 }
 
 impl AggregateSinkState {
@@ -4528,7 +4566,18 @@ impl AggregateSinkState {
             part_groups: 0,
             flushes: 0,
             dictionary_groups: None,
+            slots: None,
         }
+    }
+
+    /// Whether it has no group yet, in any of the ways it finds them.
+    fn is_fresh(&self) -> bool {
+        self.group_count == 0
+            && self.table.is_none()
+            && self.group_ids.is_empty()
+            && self.ordered_keys.is_empty()
+            && self.parts.is_empty()
+            && self.runs.is_empty()
     }
 
     /// How many groups it has, in its table or by key and in its parts.
@@ -5034,6 +5083,30 @@ impl PhysicalAggregate {
     ) -> Result<RowGroups> {
         if set.groups.is_empty() {
             return Ok(RowGroups::ungrouped(count));
+        }
+        if let Some(ranges) = self.slot_ranges() {
+            if state.slots.is_none() && state.is_fresh() {
+                self.start_slots(ranges, state)?;
+            }
+            if let Some(slots) = &mut state.slots {
+                let ids = match slots_of_one(ranges, &vectors[set.groups[0]], count, slots.rows.len()) {
+                    Some(ids) => ids,
+                    None => {
+                        let columns = set.groups.iter().map(|&g| vectors[g].clone()).collect();
+                        let chunk = DataChunk::from_columns(columns, count);
+                        let found = crate::execution::group_table::perfect_hash_slots(ranges, &chunk)?;
+                        if found.iter().any(|&slot| slot as usize >= slots.rows.len()) {
+                            return Err(Error::new(ErrorKind::Internal, "perfect hash group outside its slots"));
+                        }
+                        found.into_iter().map(|slot| slot as usize).collect()
+                    }
+                };
+                let rows = slots.rows.as_mut_slice();
+                for &id in &ids {
+                    rows[id] += 1;
+                }
+                return Ok(RowGroups::wide(ids));
+            }
         }
         // a state that has no group yet finds them in a table, when nothing needs their keys while rows come in
         if state.table.is_none()
@@ -5680,6 +5753,15 @@ impl PhysicalOperator for PhysicalAggregate {
         let mut local = *local
             .downcast::<Vec<AggregateSinkState>>()
             .expect("aggregate local state");
+        // of an aggregate by slots, a thread that sank no rows has nothing to give
+        if local.len() == 1 && local[0].slots.is_none() && local[0].is_fresh() && self.slot_ranges().is_some() {
+            return Ok(());
+        }
+        if local.len() == 1 && local[0].slots.is_some() {
+            let local = local.pop().expect("one state");
+            let mut states = self.state.lock();
+            return self.combine_slots(&mut states[0], local);
+        }
         // a state that never spilled waits for the others, to be put together by partition
         if self.partitioned_merge() && local.len() == 1 && !local[0].full {
             // its groups go to their partitions here, on its thread; its table gets no more of them, so its rows,
@@ -5706,6 +5788,9 @@ impl PhysicalOperator for PhysicalAggregate {
             for (state, local) in states.iter_mut().zip(morsel) {
                 self.merge_groups(state, local)?;
             }
+        }
+        for state in states.iter_mut() {
+            self.finish_slots(state)?;
         }
         let mut locals = std::mem::take(&mut *self.locals.lock());
         if !locals.is_empty() {
@@ -5834,7 +5919,141 @@ impl PhysicalOperator for PhysicalAggregate {
     }
 }
 
+/// The slots of a perfect hash aggregate of one group column, `column`, of `slots` slots, when its rows lie as they are
+/// and none is NULL: the value's offset from the minimum plus one, in one loop that checks the range of all rows
+/// together. `None` otherwise, and when a value is out of its range, for the general way to find, or fail.
+fn slots_of_one(ranges: &[PerfectHashGroup], column: &Vector, count: usize, slots: usize) -> Option<Vec<usize>> {
+    let [range] = ranges else {
+        return None;
+    };
+    let format = column.to_unified(count);
+    if !matches!(format.sel, SelectionVector::Identity) || format.validity.count_valid(count) != count {
+        return None;
+    }
+    // values `min` to `min + slots - 2` have slots 1 to `slots - 1`: the slot is the value less `min - 1`, and a value
+    // out of range has slot 0 or one past the last, which one pass after finds
+    let before = i64::try_from(range.min).ok()?.checked_sub(1)?;
+    let last = (slots - 1) as u64;
+    let mut ids = Vec::with_capacity(count);
+    macro_rules! ids {
+        ($t:ty) => {
+            ids.extend(
+                format.data::<$t>()[..count]
+                    .iter()
+                    .map(|&value| (value as i64).wrapping_sub(before) as u64 as usize),
+            )
+        };
+    }
+    use pintaildb_common::types::PhysicalType;
+    match column.logical_type().physical_type() {
+        PhysicalType::Int8 => ids!(i8),
+        PhysicalType::Int16 => ids!(i16),
+        PhysicalType::Int32 => ids!(i32),
+        PhysicalType::Int64 => ids!(i64),
+        PhysicalType::UInt8 => ids!(u8),
+        PhysicalType::UInt16 => ids!(u16),
+        PhysicalType::UInt32 => ids!(u32),
+        _ => return None,
+    }
+    let furthest = ids
+        .iter()
+        .fold(0u64, |furthest, &id| furthest.max((id as u64).wrapping_sub(1)));
+    (furthest < last).then_some(ids)
+}
+
 impl PhysicalAggregate {
+    /// The ranges of a perfect hash aggregate whose states sit by slot, as C++'s `PerfectAggregateHashTable` keeps
+    /// them: a row's slot is its group, found without a table. Only for ranges of few slots, as each thread has a
+    /// state for every one, and aggregates that keep no rows of their own (DISTINCT, ORDER BY, `list`).
+    fn slot_ranges(&self) -> Option<&[PerfectHashGroup]> {
+        // 2^16 slots: about 2 MB a thread of the largest listed states for 32 aggregates
+        const SLOT_BITS: u32 = 16;
+        let ranges = self.perfect_hash.as_deref()?;
+        let bits: u32 = ranges.iter().map(|range| range.bits).sum();
+        let integers = self.groups.iter().all(|group| {
+            use pintaildb_common::types::PhysicalType::*;
+            matches!(
+                group.return_type.physical_type(),
+                Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
+            )
+        });
+        let fits = self.grouping_sets.len() == 1
+            && !ranges.is_empty()
+            && self.grouping_sets[0].groups.len() == ranges.len()
+            && bits <= SLOT_BITS
+            && integers
+            && self.bytes_per_row() == 0
+            && self.aggregates.iter().all(|a| !a.distinct && a.order_by.is_empty());
+        fits.then_some(ranges)
+    }
+
+    /// Gives `state` its states by slot, each the initial state, and takes what they hold from the memory limit at
+    /// once: they don't grow.
+    fn start_slots(&self, ranges: &[PerfectHashGroup], state: &mut AggregateSinkState) -> Result<()> {
+        let bits: u32 = ranges.iter().map(|range| range.bits).sum();
+        let slots = 1usize << bits;
+        for (states, aggregate) in state.states.iter_mut().zip(&self.aggregates) {
+            states.resize(slots, aggregate.function.kind);
+        }
+        state.slots = Some(SlotState {
+            rows: vec![0; slots],
+            behind: vec![None; self.aggregates.len()],
+        });
+        state.bytes += slots * self.state_bytes_per_group();
+        self.charge_states(state, false)
+    }
+
+    /// The states by slot of a thread, `local`, put together with those of `state` (`PerfectHashAggregate::Combine`).
+    fn combine_slots(&self, state: &mut AggregateSinkState, local: AggregateSinkState) -> Result<()> {
+        let Some(slots) = &mut state.slots else {
+            if !state.is_fresh() {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "slots of a perfect hash aggregate join groups",
+                ));
+            }
+            let reserved = state.reserved;
+            *state = local;
+            state.reserved += reserved;
+            return Ok(());
+        };
+        let mut local_slots = local.slots.expect("a state by slots");
+        let mut local_states = local.states;
+        local_slots.settle_all(&mut local_states)?;
+        slots.settle_all(&mut state.states)?;
+        let seen: Vec<bool> = local_slots.rows.iter().map(|&rows| rows > 0).collect();
+        for ((states, aggregate), local) in state.states.iter_mut().zip(&self.aggregates).zip(local_states) {
+            states.combine_each(local, aggregate.function.kind, &seen)?;
+        }
+        for (rows, local) in slots.rows.iter_mut().zip(local_slots.rows) {
+            *rows += local;
+        }
+        state.bytes += local.bytes;
+        state.reserved += local.reserved;
+        Ok(())
+    }
+
+    /// The states by slot of `state` as groups like any other's, the groups of the slots a row had, in the order
+    /// of the slots (`PerfectAggregateHashTable::Scan`).
+    fn finish_slots(&self, state: &mut AggregateSinkState) -> Result<()> {
+        let (Some(mut slots), Some(ranges)) = (state.slots.take(), self.perfect_hash.as_deref()) else {
+            return Ok(());
+        };
+        slots.settle_all(&mut state.states)?;
+        let seen: Vec<bool> = slots.rows.iter().map(|&rows| rows > 0).collect();
+        let slots: Vec<u32> = (0..seen.len() as u32).filter(|&slot| seen[slot as usize]).collect();
+        for states in &mut state.states {
+            states.retain_mask(&seen);
+        }
+        let types = state.group_values.types().to_vec();
+        for part in slots.chunks(STANDARD_VECTOR_SIZE) {
+            let columns = crate::execution::group_table::perfect_hash_values(ranges, &types, part);
+            state.group_values.append(&DataChunk::from_columns(columns, part.len()));
+        }
+        state.group_count = slots.len();
+        Ok(())
+    }
+
     /// Whether the states of the morsels of a parallel input are put together in the order of the morsels: an
     /// aggregate without groups that adds DOUBLEs, whose sum depends on the order it adds them in. Threads take
     /// morsels as they come, so in the order threads finish its sum would change from run to run (when a table's
@@ -6438,6 +6657,11 @@ impl PhysicalAggregate {
             let found = self.find_groups(set, vectors, chunk.len(), state)?;
             if let Some(totals) = &totals {
                 let ids = found.ids();
+                if let Some(slots) = &mut state.slots {
+                    for (i, states) in state.states.iter_mut().enumerate() {
+                        slots.settle(i, ids, states)?;
+                    }
+                }
                 for (i, aggregate) in self.aggregates.iter().enumerate() {
                     let column = totals.of_aggregate.get(i).copied().flatten();
                     for (row, &group) in ids.iter().enumerate() {
@@ -6455,7 +6679,30 @@ impl PhysicalAggregate {
             let mut clustered: Option<Option<ClusteredRows>> = None;
             let ungrouped = set.groups.is_empty();
             for (i, (aggregate, input)) in self.aggregates.iter().zip(inputs).enumerate() {
-                if input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none() {
+                let plain = input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none();
+                if let Some(slots) = &mut state.slots {
+                    // the rows of each slot are counted already: a sum of valid values needs only the values
+                    let ids = found.ids();
+                    if plain
+                        && aggregate.function.add_uncounted(
+                            input.input.as_ref(),
+                            chunk.len(),
+                            ids,
+                            &mut state.states[i],
+                        )?
+                    {
+                        if slots.behind[i].is_none() {
+                            let mut before = slots.rows.clone();
+                            for &id in ids {
+                                before[id] -= 1;
+                            }
+                            slots.behind[i] = Some(before);
+                        }
+                        continue;
+                    }
+                    slots.settle(i, ids, &mut state.states[i])?;
+                }
+                if plain {
                     // an aggregate without groups takes the whole vector into its one state, where it can
                     if ungrouped
                         && aggregate.function.update_all(

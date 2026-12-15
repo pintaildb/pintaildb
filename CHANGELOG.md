@@ -25,6 +25,12 @@
 
 ### Performance
 
+- A `GROUP BY` of integer groups of few values (up to 65,536 combinations, as statistics give them) keeps the states
+  of each thread in an array by the value, as the C++ baseline's perfect hash aggregate does, rather than in a table
+  of groups it looks each row up in. The rows of each group are counted once, and `count(*)` and the counts of `sum`
+  and `avg` over values that are never NULL come from those counts. `SELECT k, sum(v), avg(d), count(*) ... GROUP BY k`
+  on a loaded table of 30M rows (1,000 groups) went from 148 ms to 98 ms on 1 thread (DuckDB 2.0.1: 146–150 ms), and
+  from 26 ms to 17 ms on 8 threads (27 ms). The groups now come out in the order of their values.
 - A hash join whose build side has many integer keys (131,072 or more, without NULLs) finds their smallest and
   largest and sets the bits of its join filter on all threads, where the main thread did that alone while the others
   waited. On TPC-H SF1 at 8 threads Q9 takes 4% less time, Q18, Q21 and Q3 2-3%.
