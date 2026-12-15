@@ -613,6 +613,13 @@ fn order_keys(
     Ok((all, common))
 }
 
+/// The length of every key of `keys`, where they all have one.
+fn fixed_length(keys: &SortKeys) -> Option<usize> {
+    let mut lengths = keys.iter().map(<[u8]>::len);
+    let first = lengths.next().unwrap_or(0);
+    lengths.all(|len| len == first).then_some(first)
+}
+
 /// The rows of a window in order, with their partitions and groups of peers.
 #[derive(Debug)]
 struct Sorted {
@@ -653,7 +660,7 @@ impl Sorted {
         // Most comparisons are decided by 16 bytes: the two keys after each other, or where a partition's key would
         // take most of them, its place among the partitions and the key of the order. What all keys start with is left out:
         // of a 128-bit sum, that is most of its bytes.
-        let ranks = if partition_keys.iter().any(|key| key.len() > 8) {
+        let ranks = if partition_keys.iter().any(|key| key.len() - partition_common > 8) {
             Some(key_ranks(&partition_keys, threads)?)
         } else {
             None
@@ -696,7 +703,28 @@ impl Sorted {
                 .cmp(b_prefix)
                 .then_with(|| compare_partitions(*a, *b).then_with(|| keys[*a].cmp(&keys[*b])))
         };
-        let rows: Vec<usize> = if threads > 1 {
+        // keys of one length each, whose bytes after the common ones all fit the prefix: the prefix orders the rows
+        // alone, with their row as a sort that keeps order would, and the pairs sort as numbers
+        let exact = ranks.is_none()
+            && fixed_length(&partition_keys)
+                .zip(fixed_length(&keys))
+                .is_some_and(|(partition, order)| {
+                    partition.saturating_sub(partition_common) + order.saturating_sub(common) <= 16
+                });
+        let rows: Vec<usize> = if exact {
+            if threads > 1 {
+                workers::install(|| {
+                    let mut entries: Vec<(u128, usize)> =
+                        (0..count).into_par_iter().map(|row| (prefix(row), row)).collect();
+                    entries.par_sort_unstable();
+                    entries.into_par_iter().map(|(_, row)| row).collect()
+                })
+            } else {
+                let mut entries: Vec<(u128, usize)> = (0..count).map(|row| (prefix(row), row)).collect();
+                entries.sort_unstable();
+                entries.into_iter().map(|(_, row)| row).collect()
+            }
+        } else if threads > 1 {
             workers::install(|| {
                 let mut entries: Vec<(u128, usize)> =
                     (0..count).into_par_iter().map(|row| (prefix(row), row)).collect();

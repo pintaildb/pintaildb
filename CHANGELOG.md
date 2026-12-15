@@ -25,6 +25,9 @@
 
 ### Performance
 
+- A window whose partition and order keys have one length each, and differ in at most 16 bytes, sorts its rows as
+  pairs of numbers, without comparing keys; a partition key that differs in at most 8 bytes no longer takes ranks of
+  its own first. TPC-DS SF1 Q51 at 8 threads: 130 to 100 ms.
 - A perfect hash aggregate of one group column works out each row's slot, checks it and counts the row in one pass
   over the chunk, where it took three. `SELECT k, sum(v), avg(d), count(*) FROM t GROUP BY k` over 1M rows in
   memory on one thread took 3.58 ms before and 3.35 ms now (DuckDB 2.0.1: 5.7 ms); over 30M rows on 8 threads it
