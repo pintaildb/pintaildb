@@ -18,6 +18,11 @@
 
 ### Performance
 
+- On macOS, a thread keeps the memory it freed for 50 ms rather than 5 before giving it back to the system, so that a
+  query no longer gives memory back and asks for it again between chunks, and a `GROUP BY` of many groups gives each
+  thread's next groups their room at once. On TPC-H SF1 at 8 threads, Q9, Q13 and Q18 take about 10% fewer CPU
+  cycles and Q10 and Q21 3–4%; SF10 under a 400 MB `memory_limit` peaks as before, within 4%. Setting
+  `MIMALLOC_PURGE_DELAY` (milliseconds) in the environment now overrides the 50 ms.
 - `contains`, and the `LIKE '%...%'` it stands for, with a constant needle of up to 12 bytes searches each string of
   12 bytes or fewer where it is stored, comparing every place in it with the needle at once, and searches longer
   strings after. `SELECT count(*), sum(v) ... WHERE d > 0.5 AND s LIKE '%77%'` on a loaded table of 30M rows went
