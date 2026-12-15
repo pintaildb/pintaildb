@@ -25,12 +25,15 @@
 
 ### Performance
 
+- A table of one row group but at least 65,536 rows is scanned on all threads, in parts of at least four vectors, so
+  the joins and aggregates above its scan no longer run on one thread. Before, a table needed two row groups (on
+  disk) or 245,760 rows (in memory). On TPC-DS SF1 at 8 threads, where `customer` is one row group: Q4 91 to 77 ms,
+  Q38 42 to 36, Q87 40 to 36, Q31 38 to 35, Q11 53 to 50. Smaller tables stay on one thread, in order.
 - The shell parses each line once. It parsed a line with the default parser settings to split it into statements,
   and the engine then parsed each statement again with the session's; now the shell parses with the session's
   settings and runs the statements as parsed. A statement that changes a parser setting (`SET integer_division =
   true; SELECT 7 / 2`) has the rest of its line parsed again. A short query such as `SELECT 1` took 0.141 ms in the
   shell before and 0.075 ms now.
-
 - A Top-N over a table in memory on several threads takes less work per thread. A scan checks the Top-N's boundary
   against each vector's cached zone directly, without copying the zone. Each thread sorts the rows it holds by the
   query's own keys, which on one thread already keep ties in morsel order, so the keys fit one word. And the number
