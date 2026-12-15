@@ -25,6 +25,9 @@
 
 ### Performance
 
+- `make_date(INTEGER)` and `epoch_ms(BIGINT)` work on the column's numbers, not one value at a time. ClickBench Q7
+  (`MIN(EventDate), MAX(EventDate)` over a view that wraps `EventDate` in `make_date`) on 16 threads: 397 to 89 ms;
+  Q43 (`toDateTime`, an `epoch_ms` macro): 117 to 91 ms.
 - A window whose partition and order keys have one length each, and differ in at most 16 bytes, sorts its rows as
   pairs of numbers, without comparing keys; a partition key that differs in at most 8 bytes no longer takes ranks of
   its own first. TPC-DS SF1 Q51 at 8 threads: 130 to 100 ms.
