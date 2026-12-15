@@ -25,6 +25,10 @@
 
 ### Performance
 
+- Scans of database files decode ALP-compressed DOUBLE and FLOAT columns one vector of 1,024 values at a time,
+  straight into the scan's vectors, instead of a whole segment at a time read back through a selection; aggregates
+  over them take their fast path again. Bit-packed groups of a constant or of a constant step are written where they
+  go. A grouped sum and average over 30 million rows of a file: 1 thread about 210 → 155 ms, 8 threads 41 → 28 ms.
 - `make_date(INTEGER)` and `epoch_ms(BIGINT)` work on the column's numbers, not one value at a time. ClickBench Q7
   (`MIN(EventDate), MAX(EventDate)` over a view that wraps `EventDate` in `make_date`) on 16 threads: 397 to 89 ms;
   Q43 (`toDateTime`, an `epoch_ms` macro): 117 to 91 ms.

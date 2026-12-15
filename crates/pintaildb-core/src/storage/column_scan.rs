@@ -11,8 +11,9 @@
 
 use super::buffer_manager::BufferManager;
 use super::compression::{
-    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_RLE, COMPRESSION_UNCOMPRESSED, DictFsstSegment,
-    RleSegment, StringRows, scan_bitpacking_rows, select_bitpacking_rows,
+    ALP_VECTOR_SIZE, AlpFloat, COMPRESSION_ALP, COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_RLE,
+    COMPRESSION_UNCOMPRESSED, DictFsstSegment, RleSegment, StringRows, alp_vector_ranges, decode_alp_vector,
+    scan_bitpacking_rows, select_bitpacking_rows,
 };
 use super::table_data::{
     PersistentColumn, check_rows, dictionary_column, fixed_width, numbers_as_in_file, scan_table_column,
@@ -60,8 +61,99 @@ enum Data {
         /// the strings of the current segment's dictionary, once a vector read most of a vector's rows
         entries: Option<Vector>,
     },
+    /// floats of ALP segments, decoded an ALP vector at a time
+    Alp {
+        width: usize,
+        at: SegmentAt,
+        current: Option<AlpSegment>,
+    },
     /// the column decoded at once, the first time it is read
     Whole(Option<Vector>),
+}
+
+/// An ALP segment being read (`AlpScanState`): where its vectors are, and the last one decoded that a read used only
+/// part of.
+struct AlpSegment {
+    block: Arc<Vec<u8>>,
+    offset: usize,
+    /// each vector's rows and bytes in the segment
+    vectors: Vec<(usize, Range<usize>)>,
+    /// the vector the scratch holds
+    decoded: Option<usize>,
+    doubles: Vec<f64>,
+    floats: Vec<f32>,
+    /// the integers of the vector being decoded
+    encoded: Vec<u64>,
+}
+
+/// The scratch of an [`AlpSegment`] for floats of a type.
+trait AlpScratch: AlpFloat {
+    fn scratch(segment: &mut AlpSegment) -> &mut Vec<Self>;
+}
+
+impl AlpScratch for f64 {
+    fn scratch(segment: &mut AlpSegment) -> &mut Vec<Self> {
+        &mut segment.doubles
+    }
+}
+
+impl AlpScratch for f32 {
+    fn scratch(segment: &mut AlpSegment) -> &mut Vec<Self> {
+        &mut segment.floats
+    }
+}
+
+impl AlpSegment {
+    fn open(buffer: &BufferManager, pointer: &super::table_data::DataPointer) -> Result<Self> {
+        let block = segment(buffer, pointer)?;
+        let vectors = alp_vector_ranges(&block[pointer.offset..], pointer.tuple_count)?;
+        Ok(Self {
+            block,
+            offset: pointer.offset,
+            vectors,
+            decoded: None,
+            doubles: Vec::new(),
+            floats: Vec::new(),
+            encoded: vec![0; ALP_VECTOR_SIZE],
+        })
+    }
+
+    /// The values of the segment's rows `rows` into `out`: a vector they cover whole is decoded where it goes, one
+    /// they cover in part into the scratch, which keeps it for the next read.
+    fn fill<F: AlpScratch>(&mut self, rows: Range<usize>, out: &mut [F]) -> Result<()> {
+        let mut row = rows.start;
+        let mut filled = 0;
+        while row < rows.end {
+            let index = row / ALP_VECTOR_SIZE;
+            let (vector_rows, bytes) = self
+                .vectors
+                .get(index)
+                .cloned()
+                .ok_or_else(|| corrupt("a row past the vectors of an ALP segment"))?;
+            let first = index * ALP_VECTOR_SIZE;
+            let n = rows.end.min(first + vector_rows) - row;
+            let block = Arc::clone(&self.block);
+            let vector = &block[self.offset..][bytes];
+            let target = &mut out[filled..filled + n];
+            if row == first && n == vector_rows {
+                decode_alp_vector(vector, vector_rows, target, &mut self.encoded)?;
+            } else {
+                if self.decoded != Some(index) {
+                    let mut encoded = std::mem::take(&mut self.encoded);
+                    let scratch = F::scratch(self);
+                    scratch.resize(vector_rows, F::default());
+                    let decoded = decode_alp_vector(vector, vector_rows, scratch, &mut encoded);
+                    self.encoded = encoded;
+                    decoded?;
+                    self.decoded = Some(index);
+                }
+                target.copy_from_slice(&F::scratch(self)[row - first..row - first + n]);
+            }
+            row += n;
+            filled += n;
+        }
+        Ok(())
+    }
 }
 
 /// The segment a reader is in, and the row of the group it starts at.
@@ -153,7 +245,13 @@ impl ColumnReader {
                 })
         });
         let dictionary = simple && physical == PhysicalType::Varchar && dictionary_column(&column);
-        if fixed.is_none() && !dictionary {
+        let alp = fixed_width(physical).filter(|_| {
+            simple
+                && matches!(physical, PhysicalType::Float | PhysicalType::Double)
+                && !column.pointers.is_empty()
+                && column.pointers.iter().all(|p| p.compression == COMPRESSION_ALP)
+        });
+        if fixed.is_none() && !dictionary && alp.is_none() {
             return Ok(Self {
                 buffer,
                 column,
@@ -177,15 +275,20 @@ impl ColumnReader {
         } else {
             Some(scan_validity_column(&buffer, validity_column, rows)?)
         };
-        let data = match fixed {
-            Some(width) => Data::Fixed {
+        let data = match (fixed, alp) {
+            (Some(width), _) => Data::Fixed {
                 width,
                 at: SegmentAt::default(),
                 current: None,
                 scratch: Vec::new(),
                 decoded: 0..0,
             },
-            None => Data::Dictionary {
+            (None, Some(width)) => Data::Alp {
+                width,
+                at: SegmentAt::default(),
+                current: None,
+            },
+            (None, None) => Data::Dictionary {
                 at: SegmentAt::default(),
                 current: None,
                 entries: None,
@@ -308,6 +411,29 @@ impl ColumnReader {
                     let mut vector = vector;
                     vector.set_constant();
                     return Ok(vector);
+                }
+                vector
+            }
+            Data::Alp { width, at, current } => {
+                let width = *width;
+                let mut vector = self.cache.take(&self.ty, count.max(STANDARD_VECTOR_SIZE));
+                let mut filled = 0;
+                while filled < count {
+                    let row = first + filled;
+                    if at.seek(&self.column, row)? {
+                        *current = None;
+                    }
+                    let n = (count - filled).min(at.left(&self.column, row));
+                    let local = row - at.start;
+                    let segment_now = match current {
+                        Some(segment_now) => segment_now,
+                        None => current.insert(AlpSegment::open(&self.buffer, &self.column.pointers[at.segment])?),
+                    };
+                    match width {
+                        8 => segment_now.fill(local..local + n, &mut vector.data_mut::<f64>()[filled..filled + n])?,
+                        _ => segment_now.fill(local..local + n, &mut vector.data_mut::<f32>()[filled..filled + n])?,
+                    }
+                    filled += n;
                 }
                 vector
             }
