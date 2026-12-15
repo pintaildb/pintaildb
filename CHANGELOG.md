@@ -157,6 +157,9 @@
 
 ### Fixes
 
+- `LOAD` refuses an extension file whose signature slot holds an ed25519 key of small order, such as a slot with
+  the scheme byte set and nothing else. For about one file in four such a signature verified, and with
+  `allow_unsigned_extensions` on the file loaded as unsigned instead of being refused as corrupt.
 - A perfect hash aggregate gives its groups in the order of their values again, the first group column first and
   NULL before the other values, as the C++ baseline does. Since it kept its states by slot, the last group column
   ordered them, so a query with no `ORDER BY` could list its rows in another order: `GROUP BY k, x` gave the groups
