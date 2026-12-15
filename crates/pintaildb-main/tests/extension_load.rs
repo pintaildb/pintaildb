@@ -6,23 +6,53 @@ use pintaildb_main::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The demo's library, which cargo builds next to this test as a dependency of it.
-fn demo_library() -> &'static Path {
-    static LIBRARY: OnceLock<PathBuf> = OnceLock::new();
-    LIBRARY.get_or_init(|| {
+/// The demo's library, which cargo builds next to this test as a dependency of it; none while a build has removed it.
+fn demo_library() -> Option<PathBuf> {
+    let deps = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let (prefix, suffix) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    let wanted = format!("{prefix}pintaildb_ext_demo");
+    std::fs::read_dir(&deps)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(&wanted) && name.ends_with(suffix)
+        })
+        .max_by_key(|path| path.metadata().and_then(|m| m.modified()).ok())
+}
+
+/// The bytes of the demo's library, read once for all the tests of this process. The file has no hash in its name,
+/// so every build of the demo writes it, those of other checkouts that share the target directory too: it is read
+/// only once it has not changed for a while, and is the same before and after the read, so that a build linking it
+/// meanwhile is not read half written.
+fn demo_bytes() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let state = |path: &Path| {
+            let metadata = path.metadata().ok()?;
+            Some((metadata.len(), metadata.modified().ok()?))
+        };
+        for _ in 0..300 {
+            if let Some(path) = demo_library()
+                && let Some(before) = state(&path)
+                && before
+                    .1
+                    .elapsed()
+                    .is_ok_and(|age| age >= std::time::Duration::from_secs(2))
+                && let Ok(bytes) = std::fs::read(&path)
+                && state(&path) == Some(before)
+                && bytes.len() as u64 == before.0
+            {
+                return bytes;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         let deps = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-        let (prefix, suffix) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
-        let wanted = format!("{prefix}pintaildb_ext_demo");
-        std::fs::read_dir(&deps)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| {
-                let name = path.file_name().unwrap().to_string_lossy();
-                name.starts_with(&wanted) && name.ends_with(suffix)
-            })
-            .max_by_key(|path| path.metadata().and_then(|m| m.modified()).ok())
-            .unwrap_or_else(|| panic!("no {wanted}*{suffix} in {}", deps.display()))
+        panic!(
+            "the demo's library in {} was missing or changing for a minute",
+            deps.display()
+        )
     })
 }
 
@@ -37,7 +67,7 @@ fn scratch(test: &str) -> PathBuf {
 /// The demo's library with `footer` after it.
 fn extension_file(dir: &Path, file: &str, footer: Option<Footer>) -> PathBuf {
     let path = dir.join(file);
-    let mut bytes = std::fs::read(demo_library()).unwrap();
+    let mut bytes = demo_bytes().to_vec();
     if let Some(footer) = footer {
         bytes.extend_from_slice(&footer.encode().unwrap());
     }
