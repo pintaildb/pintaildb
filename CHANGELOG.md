@@ -25,6 +25,9 @@
 
 ### Performance
 
+- A window whose partition and order keys have one length each, and differ in at most 16 bytes, sorts its rows as
+  pairs of numbers, without comparing keys; a partition key that differs in at most 8 bytes no longer takes ranks of
+  its own first. TPC-DS SF1 Q51 at 8 threads: 130 to 100 ms.
 - A join filter over build keys with NULLs is set on all threads, as one over keys without NULLs was already, and a
   filter of few words is set in words of each thread's own, so threads don't wait on each other's lines. TPC-DS SF1 at
   8 threads: Q7 24 to 20 ms, Q27 24 to 22, Q14 122 to 120 (it was 186 with shared words).
