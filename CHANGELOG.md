@@ -25,6 +25,10 @@
 
 ### Performance
 
+- Scans of database files decode ALP-compressed DOUBLE and FLOAT columns one vector of 1,024 values at a time,
+  straight into the scan's vectors, instead of a whole segment at a time read back through a selection; aggregates
+  over them take their fast path again. Bit-packed groups of a constant or of a constant step are written where they
+  go. A grouped sum and average over 30 million rows of a file: 1 thread about 210 → 155 ms, 8 threads 41 → 28 ms.
 - A window whose partition and order keys have one length each, and differ in at most 16 bytes, sorts its rows as
   pairs of numbers, without comparing keys; a partition key that differs in at most 8 bytes no longer takes ranks of
   its own first. TPC-DS SF1 Q51 at 8 threads: 130 to 100 ms.

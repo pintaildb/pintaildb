@@ -10,6 +10,7 @@ use super::statistics::BaseStatistics;
 use pintaildb_common::serializer::StorageVersion;
 use pintaildb_common::types::PhysicalType;
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::ops::Range;
 
 /// `CompressionType`.
 pub const COMPRESSION_UNCOMPRESSED: u8 = 1;
@@ -1419,20 +1420,37 @@ fn scan_bitpacking_groups(
         Ok(u128::from_le_bytes(value))
     };
 
+    macro_rules! push {
+        ($value:expr) => {
+            out.push(&($value & mask).to_le_bytes()[..width])
+        };
+    }
     for index in groups {
         let (mode, data, rows) = segment_groups.group(index)?;
-        let mut push = |value: u128| out.push(&(value & mask).to_le_bytes()[..width]);
         match mode {
             CONSTANT => {
                 let value = number(data, 0)?;
+                if width <= 8
+                    && let Some(target) = out.room(rows * width)
+                {
+                    fill_sequence(target, width, value as u64, 0);
+                    continue;
+                }
                 for _ in 0..rows {
-                    push(value);
+                    push!(value);
                 }
             }
             CONSTANT_DELTA => {
                 let (frame, delta) = (number(data, 0)?, number(data, width)?);
+                // of values of 8 bytes or fewer, the low 64 bits of the sum are all that is kept
+                if width <= 8
+                    && let Some(target) = out.room(rows * width)
+                {
+                    fill_sequence(target, width, frame as u64, delta as u64);
+                    continue;
+                }
                 for row in 0..rows {
-                    push(delta.wrapping_mul(row as u128).wrapping_add(frame));
+                    push!(delta.wrapping_mul(row as u128).wrapping_add(frame));
                 }
             }
             FOR | DELTA_FOR => {
@@ -1468,9 +1486,9 @@ fn scan_bitpacking_groups(
                     let value = value.wrapping_add(frame);
                     if mode == DELTA_FOR {
                         carry = value.wrapping_add(carry);
-                        push(carry);
+                        push!(carry);
                     } else {
-                        push(value);
+                        push!(value);
                     }
                 }
             }
@@ -1478,6 +1496,26 @@ fn scan_bitpacking_groups(
         }
     }
     Ok(())
+}
+
+/// `target`, values of `width` bytes (1, 2, 4 or 8), filled with `first`, `first + delta`, `first + 2 * delta`, ...
+/// cut to the width: a constant for a `delta` of 0.
+fn fill_sequence(target: &mut [u8], width: usize, first: u64, delta: u64) {
+    macro_rules! fill {
+        ($t:ty) => {{
+            const SIZE: usize = std::mem::size_of::<$t>();
+            let (values, _) = target.as_chunks_mut::<SIZE>();
+            for (row, value) in values.iter_mut().enumerate() {
+                *value = (delta.wrapping_mul(row as u64).wrapping_add(first) as $t).to_le_bytes();
+            }
+        }};
+    }
+    match width {
+        1 => fill!(u8),
+        2 => fill!(u16),
+        4 => fill!(u32),
+        _ => fill!(u64),
+    }
 }
 
 /// The strings a segment scan gives, in one buffer: their bytes one after another, and where each ends.
@@ -2090,7 +2128,7 @@ pub fn segment_info(compression: u8, segment: &[u8], count: usize) -> Result<Opt
 /// `AlpConstants::ALP_VECTOR_SIZE`.
 /// The fixed part of an ALPRD segment.
 const ALPRD_HEADER: usize = 7;
-const ALP_VECTOR_SIZE: usize = 1024;
+pub(crate) const ALP_VECTOR_SIZE: usize = 1024;
 /// `AlpConstants::MAX_BIT_WIDTH`: the encoded values are 64 bits wide.
 const ALP_MAX_BIT_WIDTH: usize = 64;
 
@@ -2240,64 +2278,154 @@ pub const ALP_FRAC_F32: [f32; 11] = [
 /// `AlpScanState`: floats written as decimals. Each vector of 1024 has an exponent and a factor,
 /// and packed integers with a frame of reference; what doesn't round trip is an exception.
 pub fn scan_alp(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
+    fn scan<F: AlpFloat>(segment: &[u8], count: usize, out: &mut Vec<u8>) -> Result<()> {
+        let mut values = [F::default(); ALP_VECTOR_SIZE];
+        let mut encoded = vec![0; ALP_VECTOR_SIZE];
+        for vector in alp_vectors(segment, count, 4, "ALP")? {
+            let (rows, vector) = vector?;
+            decode_alp_vector(vector, rows, &mut values[..rows], &mut encoded)?;
+            for value in &values[..rows] {
+                value.write_le(out);
+            }
+        }
+        Ok(())
+    }
+    if width == 8 {
+        scan::<f64>(segment, count, out)
+    } else {
+        scan::<f32>(segment, count, out)
+    }
+}
+
+/// Of an ALP segment of `count` values, each vector's rows and where its bytes are in the segment, in order: what
+/// [`decode_alp_vector`] decodes one at a time.
+pub(crate) fn alp_vector_ranges(segment: &[u8], count: usize) -> Result<Vec<(usize, Range<usize>)>> {
+    let base = segment.as_ptr() as usize;
+    alp_vectors(segment, count, 4, "ALP")?
+        .map(|vector| {
+            let (rows, bytes) = vector?;
+            let start = bytes.as_ptr() as usize - base;
+            Ok((rows, start..start + bytes.len()))
+        })
+        .collect()
+}
+
+/// The floats an ALP segment holds: DOUBLE and FLOAT.
+pub(crate) trait AlpFloat: Copy + Default {
+    const WIDTH: usize;
+    /// `AlpTypedConstants::MAX_EXPONENT`
+    const MAX_EXPONENT: u8;
+    /// `AlpDecompression::DecompressValue`: the order of the operations is part of the format, as they round
+    fn decode(encoded: i64, factor: i64, exponent: usize) -> Self;
+    fn from_le(bytes: &[u8]) -> Self;
+    fn write_le(self, out: &mut Vec<u8>);
+}
+
+impl AlpFloat for f64 {
+    const WIDTH: usize = 8;
+    const MAX_EXPONENT: u8 = 18;
+    fn decode(encoded: i64, factor: i64, exponent: usize) -> Self {
+        encoded as f64 * factor as f64 * ALP_FRAC_F64[exponent]
+    }
+    fn from_le(bytes: &[u8]) -> Self {
+        f64::from_le_bytes(bytes.try_into().expect("8 bytes"))
+    }
+    fn write_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl AlpFloat for f32 {
+    const WIDTH: usize = 4;
+    const MAX_EXPONENT: u8 = 10;
+    fn decode(encoded: i64, factor: i64, exponent: usize) -> Self {
+        encoded as f32 * factor as f32 * ALP_FRAC_F32[exponent]
+    }
+    fn from_le(bytes: &[u8]) -> Self {
+        f32::from_le_bytes(bytes.try_into().expect("4 bytes"))
+    }
+    fn write_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+/// One vector of an ALP segment (`AlpScanState::LoadVector`, `AlpDecompression::Decompress`): its values into `out`,
+/// which has room for exactly its rows. The integers are unpacked first, into `encoded` (of [`ALP_VECTOR_SIZE`]), and
+/// then turned into floats in a loop of nothing else.
+pub(crate) fn decode_alp_vector<F: AlpFloat>(
+    mut vector: &[u8],
+    rows: usize,
+    out: &mut [F],
+    encoded: &mut [u64],
+) -> Result<()> {
     const UNCOMPRESSED_MODE: u8 = 255;
     const CODEC: &str = "ALP";
     const VECTOR: &str = "ALP vector";
-    let max_exponent = if width == 8 { 18 } else { 10 };
-    for vector in alp_vectors(segment, count, 4, CODEC)? {
-        let (rows, mut vector) = vector?;
-        let exponent = advance(&mut vector, 1, VECTOR)?[0];
-        if exponent == UNCOMPRESSED_MODE {
-            out.extend_from_slice(advance(&mut vector, rows * width, VECTOR)?);
-            continue;
+    if out.len() != rows || rows > ALP_VECTOR_SIZE || encoded.len() < rows {
+        return Err(alp_corrupt(CODEC, &format!("vector of {rows} rows")));
+    }
+    let width = F::WIDTH;
+    let exponent = advance(&mut vector, 1, VECTOR)?[0];
+    if exponent == UNCOMPRESSED_MODE {
+        let values = advance(&mut vector, rows * width, VECTOR)?;
+        for (value, bytes) in out.iter_mut().zip(values.chunks_exact(width)) {
+            *value = F::from_le(bytes);
         }
-        if exponent > max_exponent {
-            return Err(alp_corrupt(
-                CODEC,
-                &format!("exponent {exponent} exceeds the maximum {max_exponent}"),
-            ));
-        }
-        let factor = advance(&mut vector, 1, VECTOR)?[0];
-        let exceptions = u16::from_le_bytes(advance(&mut vector, 2, VECTOR)?.try_into().expect("2 bytes"));
-        if usize::from(exceptions) > rows {
-            return Err(alp_corrupt(
-                CODEC,
-                &format!("exception count {exceptions} exceeds vector size {rows}"),
-            ));
-        }
-        if factor > exponent {
-            return Err(alp_corrupt(
-                CODEC,
-                &format!("factor {factor} exceeds exponent {exponent}"),
-            ));
-        }
-        let frame = u64::from_le_bytes(advance(&mut vector, 8, VECTOR)?.try_into().expect("8 bytes"));
-        let bit_width = usize::from(advance(&mut vector, 1, VECTOR)?[0]);
-        if bit_width > ALP_MAX_BIT_WIDTH {
-            return Err(alp_corrupt(
-                CODEC,
-                &format!("bit width {bit_width} exceeds {ALP_MAX_BIT_WIDTH}"),
-            ));
-        }
-        let packed = advance(&mut vector, packed_size(rows, bit_width), VECTOR)?;
-        let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), width, rows, CODEC)?;
+        return Ok(());
+    }
+    if exponent > F::MAX_EXPONENT {
+        return Err(alp_corrupt(
+            CODEC,
+            &format!("exponent {exponent} exceeds the maximum {}", F::MAX_EXPONENT),
+        ));
+    }
+    let factor = advance(&mut vector, 1, VECTOR)?[0];
+    let exceptions = u16::from_le_bytes(advance(&mut vector, 2, VECTOR)?.try_into().expect("2 bytes"));
+    if usize::from(exceptions) > rows {
+        return Err(alp_corrupt(
+            CODEC,
+            &format!("exception count {exceptions} exceeds vector size {rows}"),
+        ));
+    }
+    if factor > exponent {
+        return Err(alp_corrupt(
+            CODEC,
+            &format!("factor {factor} exceeds exponent {exponent}"),
+        ));
+    }
+    let frame = u64::from_le_bytes(advance(&mut vector, 8, VECTOR)?.try_into().expect("8 bytes"));
+    let bit_width = usize::from(advance(&mut vector, 1, VECTOR)?[0]);
+    if bit_width > ALP_MAX_BIT_WIDTH {
+        return Err(alp_corrupt(
+            CODEC,
+            &format!("bit width {bit_width} exceeds {ALP_MAX_BIT_WIDTH}"),
+        ));
+    }
+    let packed = advance(&mut vector, packed_size(rows, bit_width), VECTOR)?;
+    let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), width, rows, CODEC)?;
 
-        let start = out.len();
-        let factor = 10i64.wrapping_pow(u32::from(factor));
-        for encoded in unpack(packed, rows, bit_width, "an ALP vector")? {
-            let encoded = (encoded as u64).wrapping_add(frame) as i64;
-            // the order of the operations is part of the format, as they round
-            if width == 8 {
-                let value = encoded as f64 * factor as f64 * ALP_FRAC_F64[usize::from(exponent)];
-                out.extend_from_slice(&value.to_le_bytes());
-            } else {
-                let value = encoded as f32 * factor as f32 * ALP_FRAC_F32[usize::from(exponent)];
-                out.extend_from_slice(&value.to_le_bytes());
-            }
+    if bit_width <= 57 {
+        let mut unpacked = 0;
+        unpack_groups(packed, rows, bit_width, |group| {
+            let take = group.len().min(rows - unpacked);
+            encoded[unpacked..unpacked + take].copy_from_slice(&group[..take]);
+            unpacked += take;
+        });
+    } else {
+        for (slot, value) in encoded
+            .iter_mut()
+            .zip(unpack(packed, rows, bit_width, "an ALP vector")?)
+        {
+            *slot = value as u64;
         }
-        for (value, position) in values.chunks_exact(width).zip(positions) {
-            out[start + position * width..start + (position + 1) * width].copy_from_slice(value);
-        }
+    }
+    let factor = 10i64.wrapping_pow(u32::from(factor));
+    let exponent = usize::from(exponent);
+    for (value, &encoded) in out.iter_mut().zip(&encoded[..rows]) {
+        *value = F::decode(encoded.wrapping_add(frame) as i64, factor, exponent);
+    }
+    for (value, position) in values.chunks_exact(width).zip(positions) {
+        out[position] = F::from_le(value);
     }
     Ok(())
 }
@@ -3054,6 +3182,29 @@ impl DictFsstSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sequence of each width is the 128-bit `frame + delta * row` cut to the width, wrapping, as the scan of a
+    /// CONSTANT_DELTA group pushes it value by value; a delta of 0 is a constant.
+    #[test]
+    fn filled_sequences_are_the_values_cut_to_their_width() {
+        for width in [1usize, 2, 4, 8] {
+            for (first, delta) in [
+                (0u128, 0u128),
+                (5, 3),
+                (u128::MAX - 2, 1),
+                (100, u128::MAX),
+                (7, 1 << 40),
+            ] {
+                let rows = 300;
+                let mut filled = vec![0u8; rows * width];
+                fill_sequence(&mut filled, width, first as u64, delta as u64);
+                let expected: Vec<u8> = (0..rows)
+                    .flat_map(|row| delta.wrapping_mul(row as u128).wrapping_add(first).to_le_bytes()[..width].to_vec())
+                    .collect();
+                assert_eq!(filled, expected, "width {width}, {first} + {delta} * row");
+            }
+        }
+    }
 
     #[test]
     fn rows_of_runs_read_in_pieces_are_those_of_the_segment() {
