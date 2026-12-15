@@ -415,6 +415,77 @@ impl StringHeap {
     }
 }
 
+/// A needle of `N` bytes (1 to 12, none of them 0) that inlined strings are searched for at once, each string's
+/// 16 bytes compared with every byte of the needle together ([`InlinedNeedle::find`]): what `contains` and
+/// `LIKE '%...%'` ask of the strings of a vector.
+#[derive(Debug, Clone, Copy)]
+pub struct InlinedNeedle<const N: usize> {
+    bytes: [u8; N],
+}
+
+impl<const N: usize> InlinedNeedle<N> {
+    /// `None` for a needle of no byte, of more than an inlined string holds, or with a 0, which the padding of an
+    /// inlined string would match.
+    pub fn new(bytes: [u8; N]) -> Option<Self> {
+        (N > 0 && N <= StringT::INLINE_LENGTH && !bytes.contains(&0)).then_some(Self { bytes })
+    }
+
+    /// Whether `string` holds the needle; `None` for a string that is not inlined, whose bytes are elsewhere.
+    #[inline(always)]
+    pub fn find(&self, string: &StringT) -> Option<bool> {
+        if !string.is_inlined() {
+            return None;
+        }
+        Some(self.find_inlined(string))
+    }
+
+    /// The bytes of an inlined string, past its length, compared at once with each byte of the needle: a place
+    /// where the needle starts has its first byte there, its second at the next, and so on. The padding past the
+    /// string is 0, which no byte of the needle is, and what lies past the 16 bytes is taken as 0 too.
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[inline(always)]
+    fn find_inlined(&self, string: &StringT) -> bool {
+        use std::arch::aarch64::*;
+        const TEXT: [u8; 16] = [0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255];
+        // SAFETY: `StringT` is `repr(C)` of 16 bytes without padding (a `u32`, 4 bytes and an 8-byte union), all of
+        // them initialized, which one 16-byte load reads; NEON is part of every aarch64 target. The other calls work
+        // on registers only.
+        unsafe {
+            let text = vld1q_u8((string as *const StringT).cast::<u8>());
+            let zero = vdupq_n_u8(0);
+            let at = |k: usize| vceqq_u8(text, vdupq_n_u8(self.bytes[k]));
+            // the comparison with byte `k` of the needle, moved down `k` places, so that place `p` says whether the
+            // string has byte `k` at `p + k`
+            macro_rules! shifted {
+                ($($k:literal)*) => {{
+                    let mut found = vandq_u8(at(0), vld1q_u8(TEXT.as_ptr()));
+                    $(if N > $k { found = vandq_u8(found, vextq_u8::<$k>(at($k), zero)); })*
+                    found
+                }};
+            }
+            let found = shifted!(1 2 3 4 5 6 7 8 9 10 11);
+            vmaxvq_u8(found) != 0
+        }
+    }
+
+    /// [`Self::find_inlined`] as bit operations on the string's 16 bytes as one number, where NEON isn't.
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    #[inline(always)]
+    fn find_inlined(&self, string: &StringT) -> bool {
+        const LOW: u128 = u128::from_le_bytes([0x7f; 16]);
+        let (low, high) = string.inlined_words().expect("an inlined string");
+        let word = u128::from(low) | (u128::from(high) << 64);
+        let mut found = !0u128;
+        for (k, &byte) in self.bytes.iter().enumerate() {
+            let differ = word ^ (u128::from(byte) * u128::from_le_bytes([1; 16]));
+            // the top bit of each byte that is 0, and of no other
+            let equal = !(((differ & LOW) + LOW) | differ | LOW);
+            found &= equal >> (8 * k);
+        }
+        found != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +600,56 @@ mod tests {
         }
         assert!(heap.only_adopted().is_none());
         assert_eq!(bytes, b"bytes the heap takes as they are");
+    }
+
+    #[test]
+    fn inlined_needles_are_found_where_the_bytes_are() {
+        fn check<const N: usize>(texts: &[Vec<u8>], needles: &[Vec<u8>]) {
+            for needle in needles.iter().filter(|needle| needle.len() == N) {
+                let bytes: [u8; N] = needle.as_slice().try_into().unwrap();
+                let Some(finder) = InlinedNeedle::new(bytes) else {
+                    assert!(N == 0 || N > 12 || needle.contains(&0));
+                    continue;
+                };
+                for text in texts {
+                    let string = StringT::inlined(text);
+                    let expected = text.windows(N).any(|window| window == needle.as_slice());
+                    assert_eq!(finder.find(&string), Some(expected), "{text:?} {needle:?}");
+                }
+            }
+        }
+        let mut texts: Vec<Vec<u8>> = vec![Vec::new()];
+        for len in 1..=12u8 {
+            texts.push((0..len).map(|i| b'0' + (i * 7 + len) % 10).collect());
+            texts.push((0..len).map(|i| if i + 1 == len { 12 } else { b'7' }).collect());
+            texts.push((0..len).map(|i| [b'7', len, 0x80, b'a'][(i % 4) as usize]).collect());
+        }
+        let mut needles: Vec<Vec<u8>> = Vec::new();
+        for text in &texts {
+            for from in 0..text.len() {
+                for to in from + 1..=text.len() {
+                    needles.push(text[from..to].to_vec());
+                }
+            }
+        }
+        needles.extend([
+            vec![b'7', b'7'],
+            vec![5],
+            vec![12],
+            vec![0],
+            vec![b'x', 0],
+            vec![0x80, b'a', b'7'],
+        ]);
+        check::<1>(&texts, &needles);
+        check::<2>(&texts, &needles);
+        check::<3>(&texts, &needles);
+        check::<4>(&texts, &needles);
+        check::<7>(&texts, &needles);
+        check::<12>(&texts, &needles);
+        // a string past what is inlined is not searched here
+        let long = b"0123456789abcdef";
+        // SAFETY: `long` lives as long as `string`, which only says it is not inlined
+        let string = unsafe { StringT::from_raw_parts(long.as_ptr(), long.len()) };
+        assert_eq!(InlinedNeedle::new([b'1']).unwrap().find(&string), None);
     }
 }

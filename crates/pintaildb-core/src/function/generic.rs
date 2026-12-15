@@ -571,33 +571,42 @@ fn search_words<const N: usize>(
     // the bytes past an inlined text are 0: a needle without one can't be found among them, so where it is found
     // is in the text, of whatever length. Of a needle of `N` bytes, the rows that are all valid go through a loop
     // of nothing but the inlined texts, and the longer ones are searched after
-    if N > 0 && !needle.contains(&0) && texts.validity.all_valid() {
-        let mut fixed = [0u128; N];
-        fixed.copy_from_slice(&probes);
-        let mut long = Vec::new();
-        let mut search = |row: usize, index: usize, out: &mut bool| {
-            *out = match strings[index].inlined_words() {
-                Some((low, high)) => in_word(u128::from(low) | (u128::from(high) << 64), fixed, WORD),
+    let fixed = <[u8; N]>::try_from(needle)
+        .ok()
+        .and_then(pintaildb_common::types::InlinedNeedle::new);
+    if let Some(fixed) = fixed
+        && texts.validity.all_valid()
+    {
+        // no call in the loop, which would leave the needle's registers to be saved around it: a row of a longer
+        // string is only noted, and searched after
+        let mut long = false;
+        let mut search = |index: usize, out: &mut bool| {
+            *out = match fixed.find(&strings[index]) {
+                Some(found) => found,
                 None => {
-                    long.push(row);
+                    long = true;
                     false
                 }
             };
         };
         match texts.sel.indices() {
             Some(indices) => {
-                for (row, (out, &index)) in out.iter_mut().zip(indices).enumerate() {
-                    search(row, index as usize, out);
+                for (out, &index) in out.iter_mut().zip(indices) {
+                    search(index as usize, out);
                 }
             }
             None => {
                 for (row, out) in out.iter_mut().enumerate() {
-                    search(row, texts.sel.get(row), out);
+                    search(texts.sel.get(row), out);
                 }
             }
         }
-        for row in long {
-            out[row] = finder.find(texts.str_at(row)).is_some();
+        if long {
+            for (row, out) in out.iter_mut().enumerate() {
+                if !strings[texts.sel.get(row)].is_inlined() {
+                    *out = finder.find(texts.str_at(row)).is_some();
+                }
+            }
         }
         return nulls;
     }

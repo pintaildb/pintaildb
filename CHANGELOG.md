@@ -25,6 +25,10 @@
 
 ### Performance
 
+- `LIKE '%...%'` and `contains` with a constant of up to 12 bytes compare each short string with every byte of it at
+  once, in one 16-byte register on ARM (NEON), rather than as 128-bit arithmetic. The loaded-table filter
+  `d > 0.5 AND s LIKE '%77%'` over 30M rows went from 131 ms to 91 ms on 1 thread (DuckDB 2.0.1: 333 ms) and from
+  27 ms to 21 ms on 8 threads (59 ms).
 - `CREATE TABLE ... AS` on several threads finds the minimum and maximum of each chunk once: the statistics of the
   table and the zones of its vectors came from two passes over the same rows, and now the zone of a vector of numbers
   or strings is made from the statistics of its chunk. Loading 30M rows from Parquet into a table in memory went
