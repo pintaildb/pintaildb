@@ -33,8 +33,16 @@ The binary has four commands:
 
 ### Docker
 
-The repository's [`Dockerfile`](https://github.com/pintaildb/pintaildb/blob/main/Dockerfile) builds an image.
-Build it from the repository root:
+Each release is on Docker Hub as `pintaildb/pintaildb-server`, for `linux/amd64` and `linux/arm64`, with the
+notebook's web app in it:
+
+```bash
+docker pull pintaildb/pintaildb-server
+```
+
+The commands below call the image `pintaildb-server`; with the one from Docker Hub, write `pintaildb/pintaildb-server`
+instead. Or build it yourself with the repository's
+[`Dockerfile`](https://github.com/pintaildb/pintaildb/blob/main/Dockerfile), from the repository root:
 
 ```bash
 docker build -t pintaildb-server .
@@ -48,7 +56,7 @@ certificate and key, and a volume for the databases:
 echo 'the password' | docker run --rm -i pintaildb-server hash-password alice --database sales
 
 docker run -d --name pintaildb \
-  -p 5432:5432 -p 127.0.0.1:9187:9187 \
+  -p 5432:5432 -p 8766:8766 -p 127.0.0.1:9187:9187 \
   -v "$PWD/pintaildb-server.toml:/etc/pintaildb/pintaildb-server.toml:ro" \
   -v "$PWD/tls:/etc/pintaildb/tls:ro" \
   -v pintaildb-data:/var/lib/pintaildb \
@@ -59,8 +67,9 @@ What the image does:
 
 - It runs as user `pintaildb` (uid 10001), which owns `/var/lib/pintaildb`. A host folder mounted there must be
   writable by that uid.
-- It exposes 5432 (Postgres), 9187 (HTTP) and 31337 (Flight SQL). Flight SQL is off until you uncomment `[flight]`
-  in the configuration.
+- It exposes 5432 (Postgres), 9187 (HTTP), 8766 (the [notebook](#the-notebook)) and 31337 (Flight SQL). The
+  configuration turns the notebook on, with its notebooks in `/var/lib/pintaildb/notebooks`; Flight SQL is off until
+  you uncomment `[flight]`.
 - Its `HEALTHCHECK` runs `pintaildb-server healthcheck`, which needs an `[http]` section in the configuration.
 - `docker stop` sends SIGTERM. The server stops taking clients, gives open sessions `shutdown_grace_ms` (5 s by
   default) to end, interrupts what is left, checkpoints every database and exits. Docker kills after 10 s, so keep

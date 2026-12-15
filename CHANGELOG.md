@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Server
+
+- Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
+  `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
+  on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
+  data volume. Before, an image built from the `Dockerfile` served only the page that says how to build the web app.
+
 ### Notebook
 
 - The Inputs panel: the panel on the right has an **Inputs** tab beside **Tables**, with every input of the notebook
