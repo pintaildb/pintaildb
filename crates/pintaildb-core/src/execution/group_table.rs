@@ -216,84 +216,137 @@ impl DirectIndex {
     /// The slot of each row of `groups`, or [`NO_SLOT`]: per column `bits` bits of the value's offset from the
     /// minimum plus one, where 0 is NULL. An error for a value out of its range.
     fn slots(&self, groups: &DataChunk) -> Result<Vec<u32>> {
-        let (slots, in_range) = self.slots_in_range(groups);
-        if !in_range {
-            let bits: u32 = self.ranges.iter().map(|range| range.bits).sum();
-            return Err(pintaildb_common::Error::new(
-                pintaildb_common::ErrorKind::DataCorruption,
-                format!(
-                    "Perfect hash aggregate: aggregate group exceeded total groups {}.",
-                    1u64 << bits
-                ),
-            ));
-        }
-        Ok(slots)
+        perfect_hash_slots(&self.ranges, groups)
     }
 
     /// [`Self::slots`], and whether every value was in its range.
     fn slots_in_range(&self, groups: &DataChunk) -> (Vec<u32>, bool) {
-        let count = groups.len();
-        let mut slots = vec![0u32; count];
-        let mut shift = 0;
-        let mut out_of_range = false;
-        for (column, range) in groups.columns().iter().zip(&self.ranges) {
-            let format = column.to_unified(count);
-            // the values offsets 1 to `2^bits - 1` stand for, in the column's type: an offset is the difference
-            // of two of them, which the type holds
-            let last = range.min + (1i128 << range.bits) - 2;
-            macro_rules! offsets {
-                ($t:ty) => {{
-                    let data = format.data::<$t>();
-                    let Ok(min) = <$t>::try_from(range.min) else {
-                        return (vec![NO_SLOT; count], true);
-                    };
-                    let max = <$t>::try_from(last).unwrap_or(<$t>::MAX);
-                    let all_valid = format.validity.all_valid();
-                    // the rows as they are, none NULL: a loop without a lookup for each row
-                    if all_valid && matches!(format.sel, SelectionVector::Identity) {
-                        let mut outside = false;
-                        for (slot, &value) in slots.iter_mut().zip(&data[..count]) {
-                            let inside = (min..=max).contains(&value);
-                            outside |= !inside;
-                            // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not; worked out
-                            // for every row, and thrown away for one outside
-                            let offset = ((value as i64).wrapping_sub(min as i64) as u32).wrapping_add(1) << shift;
-                            *slot = if inside { *slot | offset } else { NO_SLOT };
+        slots_in_range(&self.ranges, groups)
+    }
+}
+
+/// The slot of each row of `groups` by the ranges of a perfect hash aggregate: per column `bits` bits of the value's
+/// offset from the minimum plus one, where 0 is NULL. An error for a value out of its range, which statistics said
+/// none is (`PerfectAggregateHashTable::AddChunk`).
+pub(crate) fn perfect_hash_slots(ranges: &[PerfectHashGroup], groups: &DataChunk) -> Result<Vec<u32>> {
+    let (slots, in_range) = slots_in_range(ranges, groups);
+    if !in_range {
+        let bits: u32 = ranges.iter().map(|range| range.bits).sum();
+        return Err(pintaildb_common::Error::new(
+            pintaildb_common::ErrorKind::DataCorruption,
+            format!(
+                "Perfect hash aggregate: aggregate group exceeded total groups {}.",
+                1u64 << bits
+            ),
+        ));
+    }
+    Ok(slots)
+}
+
+/// [`perfect_hash_slots`], and whether every value was in its range.
+fn slots_in_range(ranges: &[PerfectHashGroup], groups: &DataChunk) -> (Vec<u32>, bool) {
+    let count = groups.len();
+    let mut slots = vec![0u32; count];
+    let mut shift = 0;
+    let mut out_of_range = false;
+    for (column, range) in groups.columns().iter().zip(ranges) {
+        let format = column.to_unified(count);
+        // the values offsets 1 to `2^bits - 1` stand for, in the column's type: an offset is the difference
+        // of two of them, which the type holds
+        let last = range.min + (1i128 << range.bits) - 2;
+        macro_rules! offsets {
+            ($t:ty) => {{
+                let data = format.data::<$t>();
+                let Ok(min) = <$t>::try_from(range.min) else {
+                    return (vec![NO_SLOT; count], true);
+                };
+                let max = <$t>::try_from(last).unwrap_or(<$t>::MAX);
+                let all_valid = format.validity.all_valid();
+                // the rows as they are, none NULL: a loop without a lookup for each row
+                if all_valid && matches!(format.sel, SelectionVector::Identity) {
+                    let mut outside = false;
+                    for (slot, &value) in slots.iter_mut().zip(&data[..count]) {
+                        let inside = (min..=max).contains(&value);
+                        outside |= !inside;
+                        // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not; worked out
+                        // for every row, and thrown away for one outside
+                        let offset = ((value as i64).wrapping_sub(min as i64) as u32).wrapping_add(1) << shift;
+                        *slot = if inside { *slot | offset } else { NO_SLOT };
+                    }
+                    out_of_range |= outside;
+                } else {
+                    for (row, slot) in slots.iter_mut().enumerate() {
+                        let index = format.sel.get(row);
+                        if !all_valid && !format.validity.is_valid(index) {
+                            continue;
                         }
-                        out_of_range |= outside;
-                    } else {
-                        for (row, slot) in slots.iter_mut().enumerate() {
-                            let index = format.sel.get(row);
-                            if !all_valid && !format.validity.is_valid(index) {
-                                continue;
-                            }
-                            let value = data[index];
-                            if (min..=max).contains(&value) {
-                                // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not
-                                *slot |= ((value as i64).wrapping_sub(min as i64) as u32 + 1) << shift;
-                            } else {
-                                *slot = NO_SLOT;
-                                out_of_range = true;
-                            }
+                        let value = data[index];
+                        if (min..=max).contains(&value) {
+                            // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not
+                            *slot |= ((value as i64).wrapping_sub(min as i64) as u32 + 1) << shift;
+                        } else {
+                            *slot = NO_SLOT;
+                            out_of_range = true;
                         }
                     }
-                }};
-            }
-            match column.physical_type() {
-                PhysicalType::Int8 => offsets!(i8),
-                PhysicalType::Int16 => offsets!(i16),
-                PhysicalType::Int32 => offsets!(i32),
-                PhysicalType::Int64 => offsets!(i64),
-                PhysicalType::UInt8 => offsets!(u8),
-                PhysicalType::UInt16 => offsets!(u16),
-                PhysicalType::UInt32 => offsets!(u32),
-                PhysicalType::UInt64 => offsets!(u64),
-                _ => return (vec![NO_SLOT; count], true),
-            }
-            shift += range.bits;
+                }
+            }};
         }
-        (slots, !out_of_range)
+        match column.physical_type() {
+            PhysicalType::Int8 => offsets!(i8),
+            PhysicalType::Int16 => offsets!(i16),
+            PhysicalType::Int32 => offsets!(i32),
+            PhysicalType::Int64 => offsets!(i64),
+            PhysicalType::UInt8 => offsets!(u8),
+            PhysicalType::UInt16 => offsets!(u16),
+            PhysicalType::UInt32 => offsets!(u32),
+            PhysicalType::UInt64 => offsets!(u64),
+            _ => return (vec![NO_SLOT; count], true),
+        }
+        shift += range.bits;
     }
+    (slots, !out_of_range)
+}
+
+/// The values of the groups of `slots` ([`perfect_hash_slots`]), a column of type `types[i]` per range: the inverse
+/// of the slots (`PerfectAggregateHashTable::Scan`, `ReconstructGroupVector`).
+pub(crate) fn perfect_hash_values(ranges: &[PerfectHashGroup], types: &[LogicalType], slots: &[u32]) -> Vec<Vector> {
+    let mut shift = 0;
+    let mut columns = Vec::with_capacity(ranges.len());
+    for (range, ty) in ranges.iter().zip(types) {
+        let mut column = Vector::new(ty.clone(), slots.len());
+        let mask = (1u32 << range.bits) - 1;
+        macro_rules! values {
+            ($t:ty) => {{
+                let data = column.data_mut::<$t>();
+                for (value, &slot) in data.iter_mut().zip(slots) {
+                    let offset = (slot >> shift) & mask;
+                    // in range by how the slot was made; 0, NULL, gives the minimum and is masked out below
+                    *value = (range.min + i128::from(offset.max(1)) - 1) as $t;
+                }
+            }};
+        }
+        match ty.physical_type() {
+            PhysicalType::Int8 => values!(i8),
+            PhysicalType::Int16 => values!(i16),
+            PhysicalType::Int32 => values!(i32),
+            PhysicalType::Int64 => values!(i64),
+            PhysicalType::UInt8 => values!(u8),
+            PhysicalType::UInt16 => values!(u16),
+            PhysicalType::UInt32 => values!(u32),
+            PhysicalType::UInt64 => values!(u64),
+            other => unreachable!("perfect hash group of {other}"),
+        }
+        let validity = column.validity_mut();
+        for (row, &slot) in slots.iter().enumerate() {
+            if (slot >> shift) & mask == 0 {
+                validity.set_invalid(row);
+            }
+        }
+        shift += range.bits;
+        columns.push(column);
+    }
+    columns
 }
 
 /// The buffers of a lookup, by row of the chunk or of the rows still looked for.

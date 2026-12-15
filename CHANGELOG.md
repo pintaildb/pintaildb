@@ -18,6 +18,12 @@
 
 ### Performance
 
+- A `GROUP BY` of integer groups of few values (up to 65,536 combinations, as statistics give them) keeps the states
+  of each thread in an array by the value, as the C++ baseline's perfect hash aggregate does, rather than in a table
+  of groups it looks each row up in. The rows of each group are counted once, and `count(*)` and the counts of `sum`
+  and `avg` over values that are never NULL come from those counts. `SELECT k, sum(v), avg(d), count(*) ... GROUP BY k`
+  on a loaded table of 30M rows (1,000 groups) went from 148 ms to 98 ms on 1 thread (DuckDB 2.0.1: 146–150 ms), and
+  from 26 ms to 17 ms on 8 threads (27 ms). The groups now come out in the order of their values.
 - Threads scanning a table in memory take up to 16 vectors at a time rather than one, so a scan whose filter or
   Top-N skips most vectors no longer spends its time handing them out. `SELECT id, d FROM t ORDER BY d DESC LIMIT 10`
   on a loaded table of 30M rows went from 3.3 ms to 1.5 ms on 8 threads (DuckDB 2.0.1: 3.0 ms).
