@@ -473,6 +473,157 @@ fn chr(args: &DataChunk, result: &mut Vector) -> Result<()> {
 const SHORT_TEXT: usize = 32;
 
 /// Whether `needle` is in `text`: at each place that has its first byte, whether the rest follows.
+/// Texts up to this long are searched in one 128-bit word.
+const WORD: usize = 16;
+
+/// Each byte of a word.
+const ONES: u128 = u128::from_le_bytes([0x01; WORD]);
+
+/// A byte of a needle in every byte of a word.
+fn probe(byte: u8) -> u128 {
+    u128::from(byte) * ONES
+}
+
+/// Whether the needle whose bytes are `probes` ([`probe`]) is in the text that is `word` (zero past its bytes) at one
+/// of its first `starts` places: each byte of the needle compared with all of the word's at once, and the places
+/// where every byte of the needle is (byte `k` of it `k` bytes on) are where it is.
+#[inline]
+fn in_word(word: u128, probes: impl IntoIterator<Item = u128>, starts: usize) -> bool {
+    const LOW: u128 = u128::from_le_bytes([0x7f; WORD]);
+    let mut found = !0u128;
+    for (k, probe) in probes.into_iter().enumerate() {
+        let differ = word ^ probe;
+        // the top bit of each byte that is 0, and of no other: the low 7 bits added to 0x7f carry into it unless
+        // they are 0, and the byte's own top bit stands for itself
+        let equal = !(((differ & LOW) + LOW) | differ | LOW);
+        found &= equal >> (8 * k);
+    }
+    let places = if starts >= WORD {
+        !0
+    } else {
+        (1u128 << (8 * starts)) - 1
+    };
+    found & places != 0
+}
+
+/// Whether `needle` (not empty, no longer than `text`) is in `text` (at most [`WORD`] bytes) at one of its first
+/// `starts` places.
+fn contains_in_word(text: &[u8], needle: &[u8], starts: usize) -> bool {
+    let mut bytes = [0u8; WORD];
+    bytes[..text.len()].copy_from_slice(text);
+    in_word(
+        u128::from_le_bytes(bytes),
+        needle.iter().map(|&byte| probe(byte)),
+        starts,
+    )
+}
+
+/// `contains` of strings and a constant needle of 1 to 12 bytes: a text that is inlined is searched in the words it
+/// lies in ([`in_word`]), a longer one with a search set up once. False, with nothing done, for other arguments.
+fn contains_constant(args: &DataChunk, result: &mut Vector) -> bool {
+    use pintaildb_common::types::PhysicalType;
+    use pintaildb_common::types::StringT;
+    use pintaildb_common::vector::VectorType;
+    if args.column_count() != 2 {
+        return false;
+    }
+    let (texts, needles) = (args.column(0), args.column(1));
+    if texts.physical_type() != PhysicalType::Varchar
+        || needles.physical_type() != PhysicalType::Varchar
+        || needles.vector_type() != VectorType::Constant
+    {
+        return false;
+    }
+    let count = args.len();
+    let needle = match needles.str_at(0) {
+        Some(needle) if (1..=StringT::INLINE_LENGTH).contains(&needle.len()) => needle.to_vec(),
+        _ => return false,
+    };
+    let finder = memchr::memmem::Finder::new(&needle);
+    let texts = texts.to_unified(count);
+    result.prepare_flat(count.max(1));
+    let out = &mut result.data_mut::<bool>()[..count];
+    let nulls = match needle.len() {
+        1 => search_words::<1>(&texts, &needle, &finder, out),
+        2 => search_words::<2>(&texts, &needle, &finder, out),
+        3 => search_words::<3>(&texts, &needle, &finder, out),
+        4 => search_words::<4>(&texts, &needle, &finder, out),
+        _ => search_words::<0>(&texts, &needle, &finder, out),
+    };
+    for row in nulls {
+        result.set_null(row, true);
+    }
+    true
+}
+
+/// [`contains_constant`] of the rows of `texts` into `out`, a needle of `N` bytes (0: of its own length) searched in
+/// the words of inlined texts with its probes unrolled, a longer text with `finder`; the NULL rows.
+fn search_words<const N: usize>(
+    texts: &UnifiedFormat,
+    needle: &[u8],
+    finder: &memchr::memmem::Finder,
+    out: &mut [bool],
+) -> Vec<usize> {
+    use pintaildb_common::types::StringT;
+    let probes: Vec<u128> = needle.iter().map(|&byte| probe(byte)).collect();
+    let strings = texts.data::<StringT>();
+    let mut nulls = Vec::new();
+    // the bytes past an inlined text are 0: a needle without one can't be found among them, so where it is found
+    // is in the text, of whatever length. Of a needle of `N` bytes, the rows that are all valid go through a loop
+    // of nothing but the inlined texts, and the longer ones are searched after
+    if N > 0 && !needle.contains(&0) && texts.validity.all_valid() {
+        let mut fixed = [0u128; N];
+        fixed.copy_from_slice(&probes);
+        let mut long = Vec::new();
+        let mut search = |row: usize, index: usize, out: &mut bool| {
+            *out = match strings[index].inlined_words() {
+                Some((low, high)) => in_word(u128::from(low) | (u128::from(high) << 64), fixed, WORD),
+                None => {
+                    long.push(row);
+                    false
+                }
+            };
+        };
+        match texts.sel.indices() {
+            Some(indices) => {
+                for (row, (out, &index)) in out.iter_mut().zip(indices).enumerate() {
+                    search(row, index as usize, out);
+                }
+            }
+            None => {
+                for (row, out) in out.iter_mut().enumerate() {
+                    search(row, texts.sel.get(row), out);
+                }
+            }
+        }
+        for row in long {
+            out[row] = finder.find(texts.str_at(row)).is_some();
+        }
+        return nulls;
+    }
+    for (row, out) in out.iter_mut().enumerate() {
+        let index = texts.sel.get(row);
+        if !texts.validity.is_valid(index) {
+            nulls.push(row);
+            continue;
+        }
+        let text = &strings[index];
+        *out = match text.inlined_words() {
+            Some((low, high)) => {
+                let starts = text.len().wrapping_sub(needle.len()).wrapping_add(1);
+                text.len() >= needle.len()
+                    && in_word(
+                        u128::from(low) | (u128::from(high) << 64),
+                        probes.iter().copied(),
+                        starts,
+                    )
+            }
+            None => finder.find(texts.str_at(row)).is_some(),
+        };
+    }
+    nulls
+}
+
 fn contains_short(text: &[u8], needle: &[u8]) -> bool {
     let Some((&first, rest)) = needle.split_first() else {
         return true;
@@ -480,10 +631,16 @@ fn contains_short(text: &[u8], needle: &[u8]) -> bool {
     let Some(last) = text.len().checked_sub(needle.len()) else {
         return false;
     };
+    if text.len() <= WORD {
+        return contains_in_word(text, needle, last + 1);
+    }
     (0..=last).any(|at| text[at] == first && text[at + 1..].iter().zip(rest).all(|(a, b)| a == b))
 }
 
 pub(super) fn contains(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if contains_constant(args, result) {
+        return Ok(());
+    }
     // the needle is nearly always a constant: its search is set up once
     let finder: std::cell::RefCell<Option<memchr::memmem::Finder<'static>>> = std::cell::RefCell::new(None);
     let found = |text: &[u8], needle: &[u8]| {
@@ -1924,6 +2081,83 @@ mod like_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `contains` of a constant needle, searched in the words of inlined texts, is a search of their bytes: texts
+    /// inlined and not, NULLs, needles of 1 to 12 bytes.
+    #[test]
+    fn constant_contains_is_that_of_bytes() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet = b"77a7\xe9b";
+        for round in 0..400 {
+            let count = 1 + (random() % 300) as usize;
+            let texts: Vec<Option<Vec<u8>>> = (0..count)
+                .map(|_| {
+                    (random() % 10 != 0).then(|| {
+                        let len = (random() % 26) as usize;
+                        (0..len)
+                            .map(|_| alphabet[(random() % alphabet.len() as u64) as usize])
+                            .collect()
+                    })
+                })
+                .collect();
+            let needle_len = 1 + round % 12;
+            let needle: Vec<u8> = (0..needle_len)
+                .map(|_| alphabet[(random() % alphabet.len() as u64) as usize])
+                .collect();
+            let mut column = Vector::new(LogicalType::VARCHAR, count);
+            for (row, text) in texts.iter().enumerate() {
+                match text {
+                    Some(text) => column.set_str(row, text),
+                    None => column.set_null(row, true),
+                }
+            }
+            let needle_value = Value::varchar(String::from_utf8_lossy(&needle).into_owned());
+            let needle_bytes = needle_value.try_to_string().unwrap().into_bytes();
+            let args = DataChunk::from_columns(vec![column, Vector::constant(&needle_value)], count);
+            let mut result = Vector::new(LogicalType::BOOLEAN, count);
+            assert!(super::contains_constant(&args, &mut result) == (needle_bytes.len() <= 12));
+            if needle_bytes.len() > 12 {
+                continue;
+            }
+            for (row, text) in texts.iter().enumerate() {
+                let expected = text.as_ref().map(|text| {
+                    text.windows(needle_bytes.len())
+                        .any(|window| window == needle_bytes.as_slice())
+                });
+                let value = result.get_value(row);
+                let got = (!value.is_null()).then(|| value == Value::boolean(true));
+                assert_eq!(got, expected, "{text:?} {needle_bytes:?}");
+            }
+        }
+    }
+
+    /// A short text is searched in a word as it is byte by byte: needles of 1 to 6 bytes, at every place, of bytes
+    /// with the top bit set or not, in texts of every length to past a word.
+    #[test]
+    fn short_contains_is_that_of_bytes() {
+        let mut seed = 0x853c_49e6_748f_ea9b_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet = [b'7', b'a', 0x00, 0x7f, 0x80, 0xff, 0xf7, 0x37];
+        for _ in 0..200_000 {
+            let len = (random() % 21) as usize;
+            let text: Vec<u8> = (0..len).map(|_| alphabet[(random() % 8) as usize]).collect();
+            let needle_len = 1 + (random() % 6) as usize;
+            let needle: Vec<u8> = (0..needle_len).map(|_| alphabet[(random() % 8) as usize]).collect();
+            let expected = text.windows(needle.len()).any(|window| window == needle.as_slice());
+            assert_eq!(super::contains_short(&text, &needle), expected, "{text:?} {needle:?}");
+        }
+    }
 
     /// `LIKE` of a constant pattern, which searches the texts together, gives what matching each text gives.
     #[test]
