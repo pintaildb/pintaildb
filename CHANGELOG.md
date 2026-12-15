@@ -25,6 +25,9 @@
 
 ### Performance
 
+- `sum` and `avg` of a `DOUBLE` without `GROUP BY` add a whole vector at a time, in the order of its rows as before,
+  rather than one row at a time through the grouped path. `SELECT sum(v), sum(d) FROM t` on a loaded table of 30M
+  rows went from 163 ms to 55 ms on 1 thread (DuckDB 2.0.1: 46 ms), and from 42 ms to 16 ms on 8 threads (15 ms).
 - A `GROUP BY` of integer groups of few values (up to 65,536 combinations, as statistics give them) keeps the states
   of each thread in an array by the value, as the C++ baseline's perfect hash aggregate does, rather than in a table
   of groups it looks each row up in. The rows of each group are counted once, and `count(*)` and the counts of `sum`

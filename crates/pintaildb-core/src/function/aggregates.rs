@@ -3876,6 +3876,28 @@ impl AggregateFunction {
                     _ => Ok(false),
                 }
             }
+            // added one row after the other into the sum, in the order of the rows, as row by row: the same DOUBLE
+            (SumDouble | AvgDouble, Some(input), AggregateState::Double { sum, count: seen })
+                if input.physical_type() == PhysicalType::Double =>
+            {
+                let u = input.to_unified(count);
+                let data = u.data::<f64>();
+                if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
+                    for &value in &data[..count] {
+                        *sum += value;
+                    }
+                    *seen += count as u64;
+                    return Ok(true);
+                }
+                for row in 0..count {
+                    let index = u.sel.get(row);
+                    if u.validity.is_valid(index) {
+                        *sum += data[index];
+                        *seen += 1;
+                    }
+                }
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
