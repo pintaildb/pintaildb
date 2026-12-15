@@ -354,6 +354,29 @@ impl Connection {
         self.context.query_ends(sql, keep)
     }
 
+    /// Parses `sql` as [`Self::query`] would before running it: each statement with its text, from where it starts to
+    /// where the next one does. Run them with [`Self::query_parsed`], which parses nothing again. A parse error is
+    /// what [`Self::query`] gives for it, and aborts an open transaction as that does.
+    pub fn parse_with_text(&mut self, sql: &str) -> Result<Vec<(ast::Statement, String)>> {
+        self.context.parse_with_text(sql)
+    }
+
+    /// The settings this session parses SQL with (`integer_division`, `preserve_identifier_case`, ...). Statements
+    /// parsed before one of them changed may parse differently now.
+    pub fn parser_settings(&self) -> pintaildb_parser::ParserOptions {
+        self.context.parser_settings()
+    }
+
+    /// Runs a statement [`Self::parse_with_text`] gave, with its text, as [`Self::query`] runs that text.
+    pub fn query_parsed(&mut self, statement: ast::Statement, text: &str) -> Result<QueryResult> {
+        self.context.query_parsed(statement, text)
+    }
+
+    /// [`Self::query_parsed`] as [`Self::query_ends`] runs: of a SELECT, only the first and last `keep` rows.
+    pub fn query_parsed_ends(&mut self, statement: ast::Statement, text: &str, keep: usize) -> Result<QueryResult> {
+        self.context.query_parsed_ends(statement, text, keep)
+    }
+
     /// Runs `f` in the session of this connection: with ICU loaded, TIMESTAMPTZ values turn into text in its time
     /// zone.
     pub fn in_session<T>(&self, f: impl FnOnce() -> T) -> T {

@@ -93,6 +93,20 @@ pub fn parse_ast_with(sql: &str, options: &ParserOptions) -> Result<Vec<ast::Sta
 /// [`parse_ast_with`], with the text of each statement (`SQLStatement::query`): from where it
 /// starts to where the next one does, or to the end of the SQL for the last one.
 pub fn parse_ast_with_text(sql: &str, options: &ParserOptions) -> Result<Vec<(ast::Statement, String)>> {
+    parse_statements_with_text(sql, options, false)
+}
+
+/// [`parse_ast_with_text`], with the locations in each statement counted from where its own text starts, as parsing
+/// that text alone would give them. Errors give where they are in `sql`.
+pub fn parse_ast_with_own_text(sql: &str, options: &ParserOptions) -> Result<Vec<(ast::Statement, String)>> {
+    parse_statements_with_text(sql, options, true)
+}
+
+fn parse_statements_with_text(
+    sql: &str,
+    options: &ParserOptions,
+    own_locations: bool,
+) -> Result<Vec<(ast::Statement, String)>> {
     let sql = sql.to_string();
     let options = options.clone();
     pool::run(move || {
@@ -108,7 +122,12 @@ pub fn parse_ast_with_text(sql: &str, options: &ParserOptions) -> Result<Vec<(as
             .enumerate()
             .map(|(i, tree)| {
                 let end = starts.get(i + 1).copied().unwrap_or(text.len());
-                let statement = transformer.top_level_statement(tree)?;
+                let base = if own_locations { starts[i] } else { 0 };
+                transformer.location_base = base;
+                let statement = transformer.top_level_statement(tree).map_err(|mut error| {
+                    error.position = error.position.map(|position| position + base);
+                    error
+                })?;
                 Ok((statement, text[starts[i]..end].to_string()))
             })
             .collect()
