@@ -25,6 +25,11 @@
 
 ### Performance
 
+- A perfect hash aggregate of one group column works out each row's slot, checks it and counts the row in one pass
+  over the chunk, where it took three. `SELECT k, sum(v), avg(d), count(*) FROM t GROUP BY k` over 1M rows in
+  memory on one thread took 3.58 ms before and 3.35 ms now (DuckDB 2.0.1: about 7 ms); over 30M rows on 8 threads it
+  is at the memory's speed: 17.8 ms, where reading the three columns alone takes 16.4 ms (DuckDB: 33.4 ms).
+
 - The shell parses each line once. It parsed a line with the default parser settings to split it into statements,
   and the engine then parsed each statement again with the session's; now the shell parses with the session's
   settings and runs the statements as parsed. A statement that changes a parser setting (`SET integer_division =
