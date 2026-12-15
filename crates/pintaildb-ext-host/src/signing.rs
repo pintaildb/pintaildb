@@ -141,12 +141,51 @@ pub fn verify(file: &[u8]) -> std::result::Result<Signature, String> {
             footer.scheme()
         ));
     };
+    // ring checks a signature against a key of small order without complaint, and for about one file in four an
+    // all-zero signature verifies with such a key; no key that signs has small order
+    if has_small_order(&key) {
+        return Err(
+            "its signature is not valid: its key is a point of small order, which no signing key is".to_string(),
+        );
+    }
     UnparsedPublicKey::new(&ED25519, key)
         .verify(&message(file), &signature)
         .map_err(|_| {
             "its signature does not match its contents: the file was changed after it was signed".to_string()
         })?;
     Ok(Signature::Valid(key))
+}
+
+/// The encodings of the points of small order of edwards25519, with the sign bit of x clear: the y coordinates 0,
+/// 1, the two of order 8 and p - 1, and the non-canonical p and p + 1 (`ge25519_has_small_order` of libsodium).
+const SMALL_ORDER: [[u8; 32]; 7] = {
+    let mut points = [[0u8; 32]; 7];
+    points[1][0] = 1;
+    points[2] = [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf,
+        0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
+    ];
+    points[3] = [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20,
+        0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
+    ];
+    // p - 1, p and p + 1, with p = 2^255 - 19
+    let mut i = 4;
+    while i < 7 {
+        let mut point = [0xffu8; 32];
+        point[0] = 0xec + (i - 4) as u8;
+        point[31] = 0x7f;
+        points[i] = point;
+        i += 1;
+    }
+    points
+};
+
+/// Whether the public key `key` is a point of small order (whatever the sign bit of its x).
+fn has_small_order(key: &PublicKey) -> bool {
+    let mut y = *key;
+    y[31] &= 0x7f;
+    SMALL_ORDER.contains(&y)
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -241,6 +280,47 @@ mod tests {
         let at = file.len() - FOOTER_SIZE + SIGNATURE_OFFSET;
         file[at] = 9;
         assert!(verify(&file).unwrap_err().contains("scheme 9"));
+    }
+
+    /// The file `extension` with the ed25519 `key` and `signature` in its slot.
+    fn with_slot(key: &PublicKey, signature: &[u8; 64], library: u32) -> Vec<u8> {
+        let mut file = format!("the bytes of library {library}").into_bytes();
+        let mut footer = Footer::new("demo", "0.1.0");
+        footer.set_ed25519(key, signature);
+        file.extend_from_slice(&footer.encode().unwrap());
+        file
+    }
+
+    /// A slot of scheme ed25519 and nothing else, a corrupt signature, is refused for every file: its key, all zero,
+    /// has small order, and ring would take its signature for about one file in four.
+    #[test]
+    fn small_order_keys() {
+        for library in 0..64 {
+            let file = with_slot(&[0; 32], &[0; 64], library);
+            assert!(verify(&file).unwrap_err().contains("small order"), "library {library}");
+        }
+        // each point of the list, with either sign, has small order and is taken by ring: with the identity as R and
+        // S zero, a signature verifies when the hash times the key is the identity, which then happens for some file
+        let mut identity = [0u8; 64];
+        identity[0] = 1;
+        for point in SMALL_ORDER {
+            for key in [point, {
+                let mut negated = point;
+                negated[31] |= 0x80;
+                negated
+            }] {
+                assert!(has_small_order(&key));
+                let verified = (0..64).any(|library| {
+                    UnparsedPublicKey::new(&ED25519, key)
+                        .verify(&message(&with_slot(&key, &identity, library)), &identity)
+                        .is_ok()
+                });
+                assert!(verified, "{}", key_to_text(&key));
+            }
+        }
+        // a real key does not have small order
+        let key = SigningKey::from_pem(&generate_key().unwrap()).unwrap().public_key();
+        assert!(!has_small_order(&key));
     }
 
     #[test]
