@@ -27,6 +27,13 @@ listen = "0.0.0.0:9187"
 # [flight]
 # listen = "0.0.0.0:31337"
 
+# The notebook in the browser: users log in with their [[users]] name and password, over the TLS above. The notebooks
+# are one folder every user shares, in the volume; each user's own files go to /var/lib/pintaildb/notebook. Publish
+# the port with `-p 8766:8766`; remove the section to turn the notebook off.
+[notebook]
+listen = "0.0.0.0:8766"
+dir = "/var/lib/pintaildb/notebooks"
+
 # Backups of each changed database every interval_minutes, to /var/backups/pintaildb/<name>/<name>-<UTC time>.db; mount
 # a volume there (another disk than the data's, ideally). Uncomment to take them.
 # [backup]

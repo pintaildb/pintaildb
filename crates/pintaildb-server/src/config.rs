@@ -817,6 +817,11 @@ mod tests {
             assert!(config.check().unwrap_err().contains("is not hex"));
             assert!(config.tls.is_some() && config.http.is_some());
         }
+        // the image serves the notebook, its notebooks in the data volume
+        let docker: Config = toml::from_str(include_str!("../docker/pintaildb-server.toml")).unwrap();
+        let notebook = docker.notebook.expect("the image's configuration has [notebook]");
+        assert_eq!(notebook.listen.port(), 8766);
+        assert!(notebook.dir.starts_with(docker.data_dir.unwrap()));
     }
 
     #[test]

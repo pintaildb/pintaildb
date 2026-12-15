@@ -8,3 +8,7 @@ sqllogictest-results
 .idea
 .vscode
 Dockerfile
+# the notebook's web app: the image builds it in a stage of its own
+crates/pintaildb-notebook/web/node_modules
+crates/pintaildb-notebook/web/dist
+crates/pintaildb-notebook/web/test-results

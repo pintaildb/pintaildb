@@ -1,6 +1,14 @@
 # pintaildb-server in Docker
 
-Build the image from the repository root:
+Each release is on Docker Hub as `pintaildb/pintaildb-server`, for `linux/amd64` and `linux/arm64`:
+
+```bash
+docker pull pintaildb/pintaildb-server
+```
+
+The commands below call the image `pintaildb-server`; with the one from Docker Hub, write
+`pintaildb/pintaildb-server` (or `pintaildb/pintaildb-server:<version>`) instead. To build it yourself, from the
+repository root:
 
 ```bash
 docker build -t pintaildb-server .
@@ -17,7 +25,7 @@ Run it with your configuration, your TLS certificate and key, and a volume for t
 
 ```bash
 docker run -d --name pintaildb \
-  -p 5432:5432 -p 127.0.0.1:9187:9187 \
+  -p 5432:5432 -p 8766:8766 -p 127.0.0.1:9187:9187 \
   -v "$PWD/pintaildb-server.toml:/etc/pintaildb/pintaildb-server.toml:ro" \
   -v "$PWD/tls:/etc/pintaildb/tls:ro" \
   -v pintaildb-data:/var/lib/pintaildb \
@@ -33,10 +41,14 @@ Then connect with any Postgres client:
 psql "host=localhost port=5432 user=alice dbname=sales sslmode=require"
 ```
 
+or open the notebook at `https://localhost:8766` and log in with the same name and password.
+
 What the image does:
 
 - It runs as user `pintaildb` (uid 10001), which owns `/var/lib/pintaildb`. A host directory mounted there must be
   writable by that uid.
+- The notebook (`[notebook]`, port 8766) keeps the shared notebooks in `/var/lib/pintaildb/notebooks` and each
+  user's own files in `/var/lib/pintaildb/notebook`, both in the data volume.
 - `HEALTHCHECK` runs `pintaildb-server healthcheck`, which asks `/readyz` of the `[http]` listener; the
   configuration needs an `[http]` section for it.
 - `docker stop` sends SIGTERM: the server stops taking clients, gives open sessions `shutdown_grace_ms` (5 s by
