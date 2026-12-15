@@ -144,6 +144,11 @@
 
 ### Fixes
 
+- A perfect hash aggregate gives its groups in the order of their values again, the first group column first and
+  NULL before the other values, as the C++ baseline does. Since it kept its states by slot, the last group column
+  ordered them, so a query with no `ORDER BY` could list its rows in another order: `GROUP BY k, x` gave the groups
+  by `x`, and a correlated subquery could put the NULL row first.
+
 - A scan of a table in memory could miss rows after a transaction that deleted rows and committed, when a query
   before the transaction had filtered the table and a write followed the commit (an `INSERT`, say). The commit
   rewrites the rows without saying which moved, and the next write said only what it did itself, so the bounds of
