@@ -3819,6 +3819,49 @@ impl ClientContext {
         pintaildb_parser::parse_ast_with(sql, &self.parser_options())
     }
 
+    /// The settings this session parses SQL with: the result changes when one of them is set.
+    pub fn parser_settings(&self) -> ParserOptions {
+        self.parser_options()
+    }
+
+    /// Parses `sql` as [`Self::query`] would before running it: each statement with its text, from where it starts to
+    /// where the next one does, and the locations in it counted from where that text starts, as parsing the text alone
+    /// gives them. The parse is timed for the profile of the statements run next with
+    /// [`Self::query_parsed`], and a parse error aborts an open transaction, as it does when [`Self::query`] parses.
+    pub fn parse_with_text(&mut self, sql: &str) -> Result<Vec<(Statement, String)>> {
+        let parse_start = std::time::Instant::now();
+        let parsed = pintaildb_parser::parse_ast_with_own_text(sql, &self.parser_options());
+        self.parse_span = Some((parse_start, std::time::Instant::now()));
+        parsed.map_err(|error| {
+            if let Some(transaction) = &mut self.transaction {
+                transaction.apply_invalidation_policy(error.kind);
+            }
+            self.process_error(&error, sql)
+        })
+    }
+
+    /// Runs a statement that [`Self::parse_with_text`] gave, with its `text`, as [`Self::query`] runs `text`; nothing
+    /// parses it again.
+    pub fn query_parsed(&mut self, statement: Statement, text: &str) -> Result<MaterializedQueryResult> {
+        let _temp = SessionTemp::enter(&self.temp);
+        self.run_statements(vec![(statement, text.to_string())], text)
+            .map_err(|error| self.process_error(&error, text))
+    }
+
+    /// [`Self::query_parsed`] with what [`Self::query_ends`] asks for: of a SELECT, the first and last `keep` rows.
+    pub fn query_parsed_ends(
+        &mut self,
+        statement: Statement,
+        text: &str,
+        keep: usize,
+    ) -> Result<MaterializedQueryResult> {
+        self.result_request = Some(ResultRequest::Ends(keep));
+        let result = self.query_parsed(statement, text);
+        self.result_request = None;
+        self.result_target = None;
+        result
+    }
+
     /// Parses one select-list expression ([`pintaildb_parser::parse_expression`]) with this session's parser
     /// settings.
     pub fn parse_expression(&self, text: &str) -> Result<Expr> {

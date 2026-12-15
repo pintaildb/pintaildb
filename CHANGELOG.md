@@ -25,6 +25,12 @@
 
 ### Performance
 
+- The shell parses each line once. It parsed a line with the default parser settings to split it into statements,
+  and the engine then parsed each statement again with the session's; now the shell parses with the session's
+  settings and runs the statements as parsed. A statement that changes a parser setting (`SET integer_division =
+  true; SELECT 7 / 2`) has the rest of its line parsed again. A short query such as `SELECT 1` took 0.141 ms in the
+  shell before and 0.075 ms now.
+
 - A Top-N over a table in memory on several threads takes less work per thread. A scan checks the Top-N's boundary
   against each vector's cached zone directly, without copying the zone. Each thread sorts the rows it holds by the
   query's own keys, which on one thread already keep ties in morsel order, so the keys fit one word. And the number

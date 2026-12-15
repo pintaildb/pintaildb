@@ -204,6 +204,8 @@ pub struct Transformer<'g> {
     pub token_offsets: Vec<usize>,
     /// The byte offset each token ends at, for how far the `query_location` of nodes reaches.
     pub token_ends: Vec<usize>,
+    /// Subtracted from the token offsets in locations: where the text locations are counted from starts.
+    pub location_base: usize,
     window_clauses: Vec<HashMap<String, WindowExpr>>,
     in_window_definition: bool,
     param_count: u64,
@@ -232,6 +234,7 @@ impl<'g> Transformer<'g> {
             grammar,
             token_offsets: Vec::new(),
             token_ends: Vec::new(),
+            location_base: 0,
             window_clauses: Vec::new(),
             in_window_definition: false,
             param_count: 0,
@@ -336,7 +339,10 @@ impl<'g> Transformer<'g> {
             return QueryLocation::default();
         };
         let end = Self::last_token(node).and_then(|token| self.token_ends.get(token).copied());
-        QueryLocation(Some(start), end.map_or(0, |end| end.saturating_sub(start)))
+        QueryLocation(
+            Some(start.saturating_sub(self.location_base)),
+            end.map_or(0, |end| end.saturating_sub(start)),
+        )
     }
 
     /// The index of the last token under `node`.
