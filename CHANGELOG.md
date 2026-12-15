@@ -18,6 +18,9 @@
 
 ### Performance
 
+- Threads scanning a table in memory take up to 16 vectors at a time rather than one, so a scan whose filter or
+  Top-N skips most vectors no longer spends its time handing them out. `SELECT id, d FROM t ORDER BY d DESC LIMIT 10`
+  on a loaded table of 30M rows went from 3.3 ms to 1.5 ms on 8 threads (DuckDB 2.0.1: 3.0 ms).
 - `contains`, and the `LIKE '%...%'` it stands for, with a constant needle of up to 12 bytes searches each string of
   12 bytes or fewer where it is stored, comparing every place in it with the needle at once, and searches longer
   strings after. `SELECT count(*), sum(v) ... WHERE d > 0.5 AND s LIKE '%77%'` on a loaded table of 30M rows went

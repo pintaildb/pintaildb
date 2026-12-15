@@ -1676,11 +1676,52 @@ struct ParallelTableScan {
     ids: Arc<RowIds>,
     rows: usize,
     groups: Vec<bool>,
+    /// how many vectors a morsel has, in order: morsel `i` the ones from `i * vectors` on
+    vectors: usize,
 }
+
+/// A morsel of a table in memory has up to this many vectors: claiming one costs the threads an atomic they all
+/// change, and the pipeline's work for a batch, which for a vector that a filter or a Top-N skips is most of what it
+/// costs (C++ claims a row group of 60 at a time).
+const MORSEL_VECTORS: usize = 16;
+
+/// A thread has at least this many morsels of a table in memory, so that those that finish first take some from
+/// the others' share.
+const MORSELS_PER_THREAD: usize = 16;
 
 /// Fewer row groups than this aren't worth threads, and stay as they are: in order, and with
 /// floating point sums that come out the same each time.
 const MIN_PARALLEL_ROW_GROUPS: usize = 2;
+
+impl PhysicalTableScan {
+    /// Vector `index` of a table in memory that threads scan, or `None` where the scan skips it.
+    fn table_vector(&self, state: &ParallelTableScan, index: usize) -> Result<Option<DataChunk>> {
+        if !state
+            .groups
+            .get(index / self.table.chunks_per_row_group())
+            .is_none_or(|g| *g)
+        {
+            return Ok(None);
+        }
+        let first_row = index * STANDARD_VECTOR_SIZE;
+        // every chunk but the last is full: whether one is read is known before the rows are taken
+        let rows = STANDARD_VECTOR_SIZE.min(state.rows.saturating_sub(first_row));
+        if self.vector_skips(&state.ids, first_row, rows)
+            || self.top_n_vector_skips(&self.top_n_passes(), &state.ids, first_row, rows)
+        {
+            return Ok(None);
+        }
+        let storage = self.table.rows()?;
+        let chunk = storage.chunk(index);
+        let count = chunk.len().min(state.rows.saturating_sub(first_row));
+        let columns = self.scan_columns(chunk, &state.ids, first_row, None)?;
+        let mut result = DataChunk::from_columns(columns, chunk.len());
+        if count < chunk.len() {
+            result.slice(&SelectionVector::from_vec((0..count as u32).collect()), count);
+        }
+        self.finish_chunk(result)
+    }
+}
 
 impl PhysicalOperator for PhysicalTableScan {
     fn name(&self) -> &'static str {
@@ -1704,7 +1745,18 @@ impl PhysicalOperator for PhysicalTableScan {
         }
         let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), rows);
         let ids = self.table.row_ids(rows);
-        Some((Box::new(ParallelTableScan { ids, rows, groups }), chunks))
+        let threads = super::temporary::current().threads().max(1);
+        let vectors = (chunks / (threads * MORSELS_PER_THREAD)).clamp(1, MORSEL_VECTORS);
+        let morsels = chunks.div_ceil(vectors);
+        Some((
+            Box::new(ParallelTableScan {
+                ids,
+                rows,
+                groups,
+                vectors,
+            }),
+            morsels,
+        ))
     }
     fn parallel_chunks(
         &self,
@@ -1713,10 +1765,14 @@ impl PhysicalOperator for PhysicalTableScan {
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
         let Some(state) = state.downcast_ref::<ParallelFileScan>() else {
-            return match self.parallel_chunk(state, index)? {
-                Some(chunk) => emit(chunk),
-                None => Ok(()),
-            };
+            let table: &ParallelTableScan = state.downcast_ref().expect("parallel scan state");
+            let chunks = table.rows.div_ceil(STANDARD_VECTOR_SIZE);
+            for vector in index * table.vectors..((index + 1) * table.vectors).min(chunks) {
+                if let Some(chunk) = self.table_vector(table, vector)? {
+                    emit(chunk)?;
+                }
+            }
+            return Ok(());
         };
         if state.parts == 1 {
             return self.scan_file_group(state, index, emit);
@@ -1756,33 +1812,6 @@ impl PhysicalOperator for PhysicalTableScan {
             *state.shared[group].chunks.lock() = GroupChunks::Done;
         }
         result
-    }
-    fn parallel_chunk(&self, state: &SharedSourceState, index: usize) -> Result<Option<DataChunk>> {
-        let state: &ParallelTableScan = state.downcast_ref().expect("parallel scan state");
-        if !state
-            .groups
-            .get(index / self.table.chunks_per_row_group())
-            .is_none_or(|g| *g)
-        {
-            return Ok(None);
-        }
-        let first_row = index * STANDARD_VECTOR_SIZE;
-        // every chunk but the last is full: whether one is read is known before the rows are taken
-        let rows = STANDARD_VECTOR_SIZE.min(state.rows.saturating_sub(first_row));
-        if self.vector_skips(&state.ids, first_row, rows)
-            || self.top_n_vector_skips(&self.top_n_passes(), &state.ids, first_row, rows)
-        {
-            return Ok(None);
-        }
-        let storage = self.table.rows()?;
-        let chunk = storage.chunk(index);
-        let count = chunk.len().min(state.rows.saturating_sub(first_row));
-        let columns = self.scan_columns(chunk, &state.ids, first_row, None)?;
-        let mut result = DataChunk::from_columns(columns, chunk.len());
-        if count < chunk.len() {
-            result.slice(&SelectionVector::from_vec((0..count as u32).collect()), count);
-        }
-        self.finish_chunk(result)
     }
     fn types(&self) -> &[LogicalType] {
         &self.types
