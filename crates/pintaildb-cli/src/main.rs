@@ -16,6 +16,7 @@ use pintaildb::{Connection, Database, Error, QueryResult};
 #[global_allocator]
 static GLOBAL: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
 use pintaildb_parser::ast::Statement;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
@@ -536,25 +537,38 @@ impl Shell {
     /// [`Self::execute_sql`], with whether the shell exits after it (`exits`): nothing reads the result of the last
     /// statement again then.
     fn execute_sql_then(&mut self, sql: &str, exits: bool) -> bool {
-        let statements = match pintaildb_parser::parse_ast_with_text(sql, &Default::default()) {
-            Ok(statements) => statements,
+        // parsed once, as the engine parses: the statements run as parsed here
+        let mut settings = self.conn().parser_settings();
+        let mut statements: VecDeque<(Statement, String)> = match self.conn().parse_with_text(sql) {
+            Ok(statements) => statements.into(),
             Err(error) => {
-                // the engine parses it again, so that the error aborts a transaction that is open
-                let error = self.conn().query(sql).err().unwrap_or(error);
                 let message = format_error(&error, sql);
                 self.print_error(&message);
                 return false;
             }
         };
-        let last = statements.len().saturating_sub(1);
-        for (index, (statement, text)) in statements.into_iter().enumerate() {
-            let text = text.trim_start().to_string();
+        while let Some((statement, text)) = statements.pop_front() {
+            let text = text.trim_start();
             if self.echo {
-                let shown = if text.is_empty() { sql.to_string() } else { text.clone() };
+                let shown = if text.is_empty() { sql } else { text };
                 self.print(&format!("{shown}\n"));
             }
-            if !self.execute_statement(&statement, &text, exits && index == last) {
+            if !self.execute_statement(statement, text, exits && statements.is_empty()) {
                 return false;
+            }
+            // a statement that changed how SQL parses (`SET integer_division = true; SELECT 1 / 2`) has the rest
+            // parsed again, as the engine would parse each statement when it runs
+            if !statements.is_empty() && self.conn().parser_settings() != settings {
+                settings = self.conn().parser_settings();
+                let rest: String = statements.iter().map(|(_, text)| text.as_str()).collect();
+                statements = match self.conn().parse_with_text(&rest) {
+                    Ok(statements) => statements.into(),
+                    Err(error) => {
+                        let message = format_error(&error, &rest);
+                        self.print_error(&message);
+                        return false;
+                    }
+                };
             }
         }
         true
@@ -576,7 +590,7 @@ impl Shell {
 
     /// `ShellState::ExecuteStatement`. With `exits`, it is the last one the shell runs, and only the rows it shows are
     /// kept: C++ keeps them all, for `.last` and `_`, which can't follow.
-    fn execute_statement(&mut self, statement: &Statement, text: &str, exits: bool) -> bool {
+    fn execute_statement(&mut self, statement: Statement, text: &str, exits: bool) -> bool {
         if !matches!(statement, Statement::Prepare { .. }) && has_anonymous_parameters(text) {
             self.print_error(
                 "Prepared statement parameters cannot be used directly\nTo use prepared statement parameters, use \
@@ -584,11 +598,13 @@ impl Shell {
             );
             return false;
         }
-        let ends = if exits { self.shown_ends(statement) } else { None };
+        let ends = if exits { self.shown_ends(&statement) } else { None };
+        // the shell reads the statement again to draw its result
         let result = match ends {
-            Some(keep) => self.conn().query_ends(text, keep),
-            None => self.conn().query(text),
+            Some(keep) => self.conn().query_parsed_ends(statement.clone(), text, keep),
+            None => self.conn().query_parsed(statement.clone(), text),
         };
+        let statement = &statement;
         let result = match result {
             Ok(result) => result,
             Err(error) => {
