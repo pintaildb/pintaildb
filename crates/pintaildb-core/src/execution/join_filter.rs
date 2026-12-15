@@ -541,7 +541,14 @@ impl Keys {
     /// The filter of `count` rows of `vector`, of a type that is [`supported`]: a bit per value between the smallest
     /// and the largest, which no row passes that is not a key, where that takes little room or `prefix_range` asks
     /// for it, and a Bloom filter otherwise.
+    #[cfg(test)]
     fn new(vector: &Vector, count: usize, prefix_range: bool) -> Self {
+        Self::build(vector, count, prefix_range, None)
+    }
+
+    /// [`Self::new`], of keys that `parallel` has the smallest and largest of already and whose bits it sets on its
+    /// threads, a part of the keys on each.
+    fn build(vector: &Vector, count: usize, prefix_range: bool, parallel: Option<ParallelKeys<'_>>) -> Self {
         let mut keys = Self {
             min: i64::MAX,
             max: i64::MIN,
@@ -551,10 +558,15 @@ impl Keys {
             exact: None,
         };
         let (mut min, mut max) = (i64::MAX, i64::MIN);
-        keys.has_null = for_each_key(vector, count, |value| {
-            min = min.min(value);
-            max = max.max(value);
-        });
+        match &parallel {
+            Some(parallel) => (min, max) = (parallel.extremes.min, parallel.extremes.max),
+            None => {
+                keys.has_null = for_each_key(vector, count, |value| {
+                    min = min.min(value);
+                    max = max.max(value);
+                });
+            }
+        }
         (keys.min, keys.max) = (min, max);
         let blocks = (count * BITS_PER_KEY / 64).max(1).next_power_of_two();
         let small = ((blocks * 64 * EXACT_BLOOM_RATIO) as u128).max(CACHED_EXACT_BITS);
@@ -566,20 +578,38 @@ impl Keys {
         let span = i128::from(max) - i128::from(min) + 1;
         if min <= max && span as u128 <= limit {
             // and one past them, for the values that are not between them
-            let mut bits = vec![0u64; (span as u64 / 64 + 1) as usize];
-            for_each_key(vector, count, |value| {
+            let words = (span as u64 / 64 + 1) as usize;
+            let bit = |value: i64| {
                 let at = (value - min) as u64;
-                bits[(at / 64) as usize] |= 1 << (at % 64);
+                ((at / 64) as usize, 1u64 << (at % 64))
+            };
+            if let Some(bits) = parallel.and_then(|parallel| parallel.fill(words, bit)) {
+                keys.exact = Some(bits);
+                return keys;
+            }
+            let mut bits = vec![0u64; words];
+            for_each_key(vector, count, |value| {
+                let (word, set) = bit(value);
+                bits[word] |= set;
             });
             keys.exact = Some(bits);
             return keys;
         }
-        keys.blocks = vec![0; blocks];
         keys.shift = 64 - blocks.trailing_zeros();
-        for_each_key(vector, count, |value| {
+        let shift = keys.shift;
+        let bit = |value: i64| {
             let h = hash(value);
-            let block = keys.block(h);
-            keys.blocks[block] |= block_bits(h);
+            let block = if shift >= 64 { 0 } else { (h >> shift) as usize };
+            (block, block_bits(h))
+        };
+        if let Some(filled) = parallel.and_then(|parallel| parallel.fill(blocks, bit)) {
+            keys.blocks = filled;
+            return keys;
+        }
+        keys.blocks = vec![0; blocks];
+        for_each_key(vector, count, |value| {
+            let (block, set) = bit(value);
+            keys.blocks[block] |= set;
         });
         keys
     }
@@ -826,6 +856,131 @@ fn for_each_value(vector: &Vector, count: usize, mut f: impl FnMut(usize, Option
     }
 }
 
+/// From how many keys a filter goes over them on several threads, a part of this many on each at a time.
+const PARALLEL_KEYS: usize = 1 << 16;
+
+/// The keys of a vector of a [`supported`] type that is flat and has no NULLs, as they are stored.
+#[derive(Clone, Copy)]
+enum FlatKeys<'a> {
+    Big(&'a [i64]),
+    Small(&'a [i32]),
+}
+
+impl<'a> FlatKeys<'a> {
+    /// The first `count` keys of `unified`, of type `ty`, where they are flat and none is NULL.
+    fn of(unified: &'a UnifiedFormat, ty: &LogicalType, count: usize) -> Option<Self> {
+        if !supported(ty) || !matches!(unified.sel, SelectionVector::Identity) || !unified.validity.all_valid() {
+            return None;
+        }
+        Some(match ty.id() {
+            LogicalTypeId::BigInt => Self::Big(unified.data::<i64>().get(..count)?),
+            _ => Self::Small(unified.data::<i32>().get(..count)?),
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Big(keys) => keys.len(),
+            Self::Small(keys) => keys.len(),
+        }
+    }
+
+    /// `f` of each key of part `part`, with its row.
+    fn each(&self, part: usize, mut f: impl FnMut(usize, i64)) {
+        let first = part * PARALLEL_KEYS;
+        let end = (first + PARALLEL_KEYS).min(self.len());
+        match self {
+            Self::Big(keys) => keys[first..end]
+                .iter()
+                .enumerate()
+                .for_each(|(i, &key)| f(first + i, key)),
+            Self::Small(keys) => keys[first..end]
+                .iter()
+                .enumerate()
+                .for_each(|(i, &key)| f(first + i, i64::from(key))),
+        }
+    }
+
+    fn parts(&self) -> usize {
+        self.len().div_ceil(PARALLEL_KEYS)
+    }
+}
+
+/// The smallest and largest key, and the first row of each, as [`extreme_rows`] finds them.
+#[derive(Clone, Copy)]
+struct Extremes {
+    min: i64,
+    low: usize,
+    max: i64,
+    high: usize,
+}
+
+/// The keys of a filter that it goes over on several threads: their [`Extremes`], found so already.
+#[derive(Clone, Copy)]
+struct ParallelKeys<'a> {
+    keys: FlatKeys<'a>,
+    threads: usize,
+    extremes: Extremes,
+}
+
+impl<'a> ParallelKeys<'a> {
+    /// Where there are enough keys, and more than one thread: each part's extremes on a thread, then those of the
+    /// parts in their order, so that a tie keeps the first row as one pass does.
+    fn new(keys: FlatKeys<'a>, threads: usize) -> Option<Self> {
+        if threads < 2 || keys.len() < 2 * PARALLEL_KEYS {
+            return None;
+        }
+        let parts = super::workers::parts(threads, keys.parts(), |part| {
+            let mut ends: Option<Extremes> = None;
+            keys.each(part, |row, key| {
+                let ends = ends.get_or_insert(Extremes {
+                    min: key,
+                    low: row,
+                    max: key,
+                    high: row,
+                });
+                if key < ends.min {
+                    (ends.min, ends.low) = (key, row);
+                }
+                if key > ends.max {
+                    (ends.max, ends.high) = (key, row);
+                }
+            });
+            Ok(ends)
+        })
+        .ok()?;
+        let extremes = parts.into_iter().flatten().reduce(|mut ends, part| {
+            if part.min < ends.min {
+                (ends.min, ends.low) = (part.min, part.low);
+            }
+            if part.max > ends.max {
+                (ends.max, ends.high) = (part.max, part.high);
+            }
+            ends
+        })?;
+        Some(Self {
+            keys,
+            threads,
+            extremes,
+        })
+    }
+
+    /// `words` words with the bit `bit` gives each key set (its word, and the bit in it), each part's keys on a
+    /// thread: as one pass sets them, which order doesn't change.
+    fn fill(self, words: usize, bit: impl Fn(i64) -> (usize, u64) + Sync) -> Option<Vec<u64>> {
+        let shared: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+        super::workers::parts(self.threads, self.keys.parts(), |part| {
+            self.keys.each(part, |_, key| {
+                let (word, set) = bit(key);
+                shared[word].fetch_or(set, Ordering::Relaxed);
+            });
+            Ok(())
+        })
+        .ok()?;
+        Some(shared.into_iter().map(AtomicU64::into_inner).collect())
+    }
+}
+
 impl JoinFilter {
     pub fn new(null_safe: bool, ty: LogicalType, shape: JoinShape) -> Self {
         Self {
@@ -847,16 +1002,23 @@ impl JoinFilter {
 
     /// Takes the keys of the whole build side, `count` rows of `keys`; `complete` is false when some
     /// of the build side is not there (it went to a file), and then the filter lets everything pass.
-    pub fn set(&self, keys: &Vector, count: usize, complete: bool) {
+    /// Keys of a supported type, flat and without NULLs, many of them, it goes over on `threads` threads.
+    pub fn set(&self, keys: &Vector, count: usize, complete: bool, threads: usize) {
         let typed = supported(keys.logical_type());
         let usable = complete && count <= MAX_KEYS && typed;
-        let published = complete.then(|| self.finalize_filters(keys, count)).flatten();
+        let unified = (usable && threads > 1 && count >= 2 * PARALLEL_KEYS).then(|| keys.to_unified(count));
+        let parallel = unified
+            .as_ref()
+            .and_then(|unified| FlatKeys::of(unified, keys.logical_type(), count))
+            .and_then(|flat| ParallelKeys::new(flat, threads));
+        let extremes = parallel.map(|parallel| (parallel.extremes.low, parallel.extremes.high));
+        let published = complete.then(|| self.finalize_filters(keys, count, extremes)).flatten();
         let runtime = match &published {
             Some(Published::In(values)) => self.runtime_filter(values.first(), values.last(), count),
             Some(Published::Range(min, max)) => self.runtime_filter(Some(min), Some(max), count),
             _ => None,
         };
-        let value = usable.then(|| Keys::new(keys, count, runtime == Some(RuntimeFilter::PrefixRange)));
+        let value = usable.then(|| Keys::build(keys, count, runtime == Some(RuntimeFilter::PrefixRange), parallel));
         // of strings, the prefix-range filter has a bit per prefix of the keys
         let prefixes = (runtime == Some(RuntimeFilter::PrefixRange)
             && complete
@@ -890,13 +1052,17 @@ impl JoinFilter {
 
     /// `FinalizeFilters`: one key, an IN list of a few, or their range. NULL keys match no row
     /// with `=`; with `IS NOT DISTINCT FROM` the NULL rows of the scan stay anyway.
-    fn finalize_filters(&self, keys: &Vector, count: usize) -> Option<Published> {
+    /// `extremes`: the rows of the smallest and largest key, where they were found already.
+    fn finalize_filters(&self, keys: &Vector, count: usize, extremes: Option<(usize, usize)>) -> Option<Published> {
         if count > MAX_KEYS {
             return None;
         }
         if count > self.in_threshold {
             // `FinalizeMinMax`: too many keys for an IN list, so only the smallest and largest
-            let (low, high) = extreme_rows(keys, count)?;
+            let (low, high) = match extremes {
+                Some(rows) => rows,
+                None => extreme_rows(keys, count)?,
+            };
             let mut ends = keys.clone();
             ends.slice(&SelectionVector::from_vec(vec![low as u32, high as u32]), 2);
             let mut ends = keys_of(&ends, 2).into_iter();
@@ -1840,6 +2006,47 @@ mod tests {
             assert!(passed || !keys.contains(value));
             assert!(!exact || passed == keys.contains(value));
         }
+    }
+
+    /// On several threads, the extremes and the bits of a filter are those of one pass: of a bit per value, of a
+    /// Bloom filter, with ties at the extremes, of BIGINT and INTEGER keys.
+    #[test]
+    fn keys_on_threads_are_those_of_one_pass() {
+        let n = 5 * PARALLEL_KEYS + 123;
+        let dense: Vec<i64> = (0..n as i64).map(|i| (i * 7919) % n as i64 + 1000).collect();
+        let spread: Vec<i64> = (0..n as i64)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64) >> 8)
+            .collect();
+        let mut ties = vec![5i64; n];
+        for (row, value) in [(3, 1), (n - 10, 1), (PARALLEL_KEYS + 2, 9), (n - 1, 9)] {
+            ties[row] = value;
+        }
+        let mut integers = Vector::new(LogicalType::INTEGER, n);
+        for (slot, &value) in integers.data_mut::<i32>().iter_mut().zip(&ties) {
+            *slot = value as i32;
+        }
+        for vector in [bigints(&dense), bigints(&spread), bigints(&ties), integers] {
+            let unified = vector.to_unified(n);
+            let flat = FlatKeys::of(&unified, vector.logical_type(), n).expect("flat and without NULLs");
+            let parallel = ParallelKeys::new(flat, 4).expect("enough keys");
+            let extremes = parallel.extremes;
+            assert_eq!(Some((extremes.low, extremes.high)), extreme_rows(&vector, n));
+            for prefix_range in [false, true] {
+                let one = Keys::new(&vector, n, prefix_range);
+                let many = Keys::build(&vector, n, prefix_range, Some(parallel));
+                assert_eq!(
+                    (one.min, one.max, one.shift, one.has_null),
+                    (many.min, many.max, many.shift, many.has_null)
+                );
+                assert_eq!(one.exact, many.exact);
+                assert_eq!(one.blocks, many.blocks);
+            }
+        }
+        // the spread keys take a Bloom filter, the others a bit per value
+        let unified = bigints(&spread).to_unified(n);
+        let spread_keys = ParallelKeys::new(FlatKeys::of(&unified, &LogicalType::BIGINT, n).expect("flat"), 4);
+        let bloom = Keys::build(&bigints(&spread), n, false, spread_keys);
+        assert!(bloom.exact.is_none() && !bloom.blocks.is_empty());
     }
 
     /// Rows tested 64 at a time are those tested alone, of a flat vector and of rows of one, with NULLs and without.
