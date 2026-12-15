@@ -18,7 +18,7 @@ use pintaildb_common::types::{
 };
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, Vector};
-use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_common::{Error, ErrorKind, Result, executor};
 
 fn out_of_range(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::OutOfRange, message)
@@ -696,18 +696,19 @@ fn epoch_ns_of_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 /// `MakeDateFromEpoch`: the days since 1970-01-01, as they are.
+/// `make_date(INTEGER)`: the days since the epoch are the DATE's own value.
 fn make_date_from_epoch(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        Ok(date_value(row[0].as_i128().expect("an INTEGER") as i32))
-    })
+    executor::unary::<i32, i32>(args.column(0), result, args.len(), |days| days);
+    Ok(())
 }
 
+/// `EpochMillisOperator::Inverse`: milliseconds since the epoch, as a timestamp in microseconds.
 fn epoch_ms_to_timestamp(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let millis = row[0].as_i128().expect("a BIGINT");
-        let micros =
-            i64::try_from(millis * 1000).map_err(|_| conversion("Could not convert Timestamp(MS) to Timestamp(US)"))?;
-        Ok(Value::timestamp(Timestamp(micros)))
+    executor::unary_fallible::<i64, i64>(args.column(0), result, args.len(), |millis| {
+        millis
+            .checked_mul(1000)
+            .map(Some)
+            .ok_or_else(|| conversion("Could not convert Timestamp(MS) to Timestamp(US)"))
     })
 }
 
