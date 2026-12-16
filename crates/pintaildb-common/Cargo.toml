@@ -13,6 +13,7 @@ bytes.workspace = true
 hashbrown.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true
+lz4_flex.workspace = true
 zstd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
