@@ -47,6 +47,11 @@
 
 ### Performance
 
+- The merge of a GROUP BY of many groups gathers the values of new groups from the rows of the threads' tables
+  straight into its output, rather than into chunks first and then into the output; finds the groups that other
+  threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
+  group the next state as it is, without a record of which groups have one. ClickBench Q18 (24 million groups,
+  16 threads): the merge takes about a tenth less, the query about 8% less CPU (phase 667).
 - The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
   thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
   `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).
