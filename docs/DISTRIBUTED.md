@@ -327,7 +327,7 @@ storage at hundreds of workers. Worker-to-worker shuffle doesn't need it.
   and a 100 Gbit link about 10, taken from the morsel pool; up to half of Spark's CPU went to decompressing
   and deserializing (Ousterhout). So each stream samples its compression ratio and throughput and
   compresses only when the link is the bottleneck and the ratio is good; never for local IPC. No paper has
-  tested such a policy, so its thresholds are measured in phase 2. ZSTD as an option for slow links.
+  tested such a policy, so its thresholds are measured in phase 2 (built in phase 652). ZSTD as an option for slow links.
 - Flight `FlightData` bodies are opaque, so Flight works as framing and transport around our bytes.
   `pintaildb-server` already depends on `arrow-flight`, `tonic` and `arrow-ipc` with lz4/zstd. Published
   Flight throughput is over 2–3 GB/s per stream (one paper reports about 6 GB/s, *unverified*), so 100 Gbit
@@ -364,9 +364,8 @@ In `crates/pintaildb-core/src/execution/exchange/`:
 - Frames and the chunk codec (phase 642, §14): a transport that asks for encoding gets frames of encoded chunks,
   counted against the byte cap at their exact size.
 
-Not built yet: the replay window (frames are acknowledged as soon as they are read), the per-stream choice of
-LZ4 (§5.4; today it is a setting of the transport), and the distributed planner of §4, which will place exchanges
-itself.
+Not built yet: the replay window (frames are acknowledged as soon as they are read) and the distributed planner of
+§4, which will place exchanges itself. The per-stream choice of LZ4 (§5.4) is phase 652.
 
 ## 6. Storage and catalog
 
@@ -865,6 +864,26 @@ to files, so a correlated subquery under memory pressure returned half its rows 
 forced spill without room for files could only fail. Five files joined the forced-exchange differences (a HUGEINT
 overflow now found when states combine, with the combine's message; page-index byte counts that depend on the plan).
 
+**Phase 652: LZ4 chosen per stream.** A transport says how its streams store frames with `StreamCompression`:
+`None` (within a machine), `Lz4`, or `Adaptive { link_bytes_per_second }`. In adaptive mode each stream, one
+producer thread's frames for one partition (`CompressionChoice` in `exchange/compression.rs`), keeps a running ratio
+and LZ4 speed and chooses LZ4 when `min(speed, link × ratio)` beats the link by 10%. It measures by compressing up to
+64 KiB of a frame before it chooses (the first frame, then after every 32 plain frames); a compressed frame measures
+itself. The frame header records what was chosen, so a frame still decodes on its own. Forced mode simulates a link
+with `PINTAILDB_FORCE_EXCHANGE_LINK=G` (Gbit/s); `PINTAILDB_FORCE_EXCHANGE_LZ4=1` still compresses every frame.
+
+The `chunk_codec` example adds a stream that chooses, on the same 2 million rows (laptop, one thread, data GB/s):
+
+| | 1 Gbit | 10 Gbit | 25 Gbit | 100 Gbit |
+|---|---|---|---|---|
+| codec | 0.12 | 1.25 | 2.97 | 2.97 |
+| codec + LZ4 | 0.31 | 0.78 | 0.78 | 0.78 |
+| codec, chosen | 0.31 | 1.25 | 2.82 | 2.84 |
+| frames as LZ4 | 163/163 | 0/163 | 0/163 | 0/163 |
+
+It takes the better of the two at every speed; on fast links the samples cost about 5% of encoding. Measuring whole
+frames instead cost 8% and sent five of the 163 frames compressed.
+
 **What was not checked.**
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
@@ -882,9 +901,8 @@ overflow now found when states combine, with the combine's message; page-index b
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
 4. Finish phase 2 (the streaming gather is phase 636, the slow-consumer test phase 639, range partitioning
-   phase 641, the chunk codec and frames phase 642, two-phase aggregates and forced spill phase 651): LZ4 chosen per
-   stream from its measured ratio and link speed; a lower memory limit in forced mode; CI jobs for
-   `--force-spill`.
+   phase 641, the chunk codec and frames phase 642, two-phase aggregates and forced spill phase 651, LZ4 chosen
+   per stream phase 652): a lower memory limit in forced mode; CI jobs for `--force-spill`.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 
