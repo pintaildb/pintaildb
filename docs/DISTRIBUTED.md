@@ -742,14 +742,13 @@ Optimization, fault tolerance, scheduling:
 
 ## 14. Where the work stopped, and how to resume
 
-Paused on 2026-12-09: making single-node queries faster comes first. Resumed on 2026-12-16 with a merge of main.
+Paused on 2026-12-09: making single-node queries faster comes first. Resumed on 2026-12-16, and merged into main
+the same day.
 
-**Where it is.** Branch `phase-409-forced-exchange` holds all of it: this document, phase 406 (exchanges and
-pausable pipelines) and phase 409 (forced exchanges, the runner's `--force-exchange`, the CI job). It is not
-merged into main, and is kept apart until the user decides. It contains main up to ebc2b02f (2026-12-16).
-`docs/distributed-design` and `phase-406-pausable-pipelines` hold nothing that isn't on it. §5.5 lists the code;
-its paths are now under `crates/pintaildb-core` and `crates/pintaildb`, and the variable is
-`PINTAILDB_FORCE_EXCHANGE`.
+**Where it is.** On main since 2026-12-16 (merge 6045b202): this document, phase 406 (exchanges and pausable
+pipelines) and phase 409 (forced exchanges, the runner's `--force-exchange`, the CI job). Branch
+`phase-409-forced-exchange` holds the same. §5.5 lists the code, under `crates/pintaildb-core` and
+`crates/pintaildb`; the variable is `PINTAILDB_FORCE_EXCHANGE`.
 
 **The merge of 2026-12-16.**
 
@@ -781,6 +780,8 @@ its paths are now under `crates/pintaildb-core` and `crates/pintaildb`, and the 
 
 **What was not checked.**
 
+- `range_timestamp.test` fails in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
+  whole TIMESTAMP span takes 4.7 GB on main too, and is killed for memory when other files run beside it.
 - The CI job `sqllogictest-forced-exchange` has never run: CI runs only for `v*` tags, pull requests and manual
   runs.
 
@@ -792,7 +793,7 @@ its paths are now under `crates/pintaildb-core` and `crates/pintaildb`, and the 
 2. Run clippy, the tests `exchange` (`pintaildb-core`) and `forced_exchange` (`pintaildb`), the normal corpus, and the
    forced corpus:
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
-3. Compare single-mode TPC-H timings with main, then land the branch.
+3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
 4. Finish phase 2, in this order: a `PhysicalFragmentGather` that streams its rows from a gather exchange
    instead of keeping them all; the slow-consumer test; range partitioning; the chunk codec with exact sizes and
    256 KB–1 MB frames, and its benchmark against Arrow IPC; two-phase aggregates and forced spill in forced mode.
