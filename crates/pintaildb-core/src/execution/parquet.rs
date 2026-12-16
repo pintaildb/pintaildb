@@ -4932,6 +4932,11 @@ impl PhysicalOperator for PhysicalParquetScan {
         };
         Some((Box::new(shared), count))
     }
+    /// A morsel is a row group, unless files are read ahead: then each morsel claims the next job.
+    fn morsel_unit(&self, state: &super::physical::SharedSourceState) -> Option<usize> {
+        let shared: &ParallelParquetScan = state.downcast_ref().expect("parallel parquet scan state");
+        shared.read_ahead.is_none().then_some(1)
+    }
     fn parallel_chunks(
         &self,
         state: &super::physical::SharedSourceState,

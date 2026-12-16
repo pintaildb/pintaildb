@@ -1,5 +1,6 @@
-//! Forced exchanges (`PINTAILDB_FORCE_EXCHANGE`): a hash aggregate that runs in two phases (partial copies over a
-//! round-robin split of its input, final copies over a hash exchange of their states on the groups) or, when it can't,
+//! Forced exchanges (`PINTAILDB_FORCE_EXCHANGE`): scans split into their row groups or morsels, one share for each
+//! partition; a hash aggregate that runs in two phases (partial copies over a split of its input, final copies over
+//! a hash exchange of their states on the groups) or, when it can't,
 //! as one copy for each partition of its groups, in fragments over the in-memory transport, gives the rows it gives
 //! without them, at 1, 3 and 4 partitions; with the table in memory and read from a file by several threads, with
 //! small exchange buffers that pause the producer, when the producer fails, and with forced spilling.
@@ -72,6 +73,19 @@ const QUERIES: &[(&str, bool)] = &[
     ),
     // no rows
     ("SELECT brand, count(*) FROM t WHERE id < 0 GROUP BY brand", false),
+    // a scan with nothing but a filter or a projection above it is read whole; one of a range is split below an
+    // aggregate; a Top-N's filter keeps its scan whole
+    ("SELECT id, brand, size + supplier FROM t WHERE id % 997 = 3", false),
+    (
+        "SELECT i % 10 AS m, count(*), sum(i) FROM range(123457) r(i) GROUP BY m ORDER BY m",
+        true,
+    ),
+    ("SELECT id, supplier FROM t ORDER BY supplier DESC, id LIMIT 7", true),
+    // an input that can't be split goes through a round-robin exchange
+    (
+        "SELECT x % 3, count(*) FROM (VALUES (1), (2), (3), (4), (5), (6), (7)) v(x) GROUP BY ALL",
+        false,
+    ),
     // two phases: no groups, groups that are expressions, FILTER, sketches; and no rows without groups
     (
         "SELECT count(*), sum(id), avg(size), min(brand), max(supplier), bit_or(size) FROM t",
@@ -160,9 +174,21 @@ fn forced_exchanges_give_the_same_rows() {
     let plan = plan.concat().join("\n");
     assert!(plan.contains("Fragment Gather"), "the plan has the fragments:\n{plan}");
     assert!(
-        plan.contains("Round robin") && plan.contains("Hash: #0"),
-        "partial aggregates over a round-robin split, final ones over a hash exchange of the groups:\n{plan}"
+        plan.contains("Split: 1 of 3") && !plan.contains("Round robin") && plan.contains("Hash: #0"),
+        "partial aggregates over a split scan, final ones over a hash exchange of the groups:\n{plan}"
     );
+    // a plan that writes splits no scan, as each copy of a scan would see the rows when it starts
+    with_forced_partitions(Some(3), || {
+        connection
+            .query("CREATE TABLE u AS SELECT * FROM t WHERE id < 100000")
+            .unwrap();
+        connection.query("INSERT INTO u SELECT * FROM u").unwrap();
+        assert_eq!(
+            rows(&mut connection, "SELECT count(*), count(DISTINCT id) FROM u"),
+            vec![vec!["200000".to_string(), "100000".to_string()]]
+        );
+    });
+    connection.query("DROP TABLE u").unwrap();
     let plan = with_forced_partitions(Some(3), || {
         rows(
             &mut connection,

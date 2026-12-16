@@ -1559,7 +1559,7 @@ impl Exporter<'_> {
                 return Err("MATCH_RECOGNIZE has no SQL export".into());
             }
             // where the rows run changes nothing of what they are
-            Op::Exchange { .. } => return self.export(&op.children[0]),
+            Op::Exchange { .. } | Op::ScanSplit { .. } => return self.export(&op.children[0]),
             Op::CsvScan { scan, table_index } => self.csv_scan(scan, *table_index)?,
             Op::JsonScan { .. } => {
                 return Err("The file scan has no SQL export".into());

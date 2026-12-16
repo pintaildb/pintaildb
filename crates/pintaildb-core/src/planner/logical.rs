@@ -407,6 +407,10 @@ pub enum LogicalOperatorKind {
         partitions: usize,
         source: Option<ExchangeSource>,
     },
+    /// The share of its child's rows, a scan's, that partition `partition` of `partitions` reads: the distributed
+    /// planner (`optimizer/distribute.rs`) splits a scan into its units (row groups, morsels), and each copy of the
+    /// region above it reads every `partitions`-th of them. Its rows and columns are its child's.
+    ScanSplit { partition: usize, partitions: usize },
     /// `LogicalComparisonJoin` and `LogicalAnyJoin`: the pairs of rows of its two children with
     /// equal `conditions` for which `predicate`, which sees both sides, holds.
     Join {
@@ -771,6 +775,7 @@ impl LogicalOperator {
                 .collect(),
             LogicalOperatorKind::Filter { .. }
             | LogicalOperatorKind::Exchange { .. }
+            | LogicalOperatorKind::ScanSplit { .. }
             | LogicalOperatorKind::Order { .. }
             | LogicalOperatorKind::TopN { .. }
             | LogicalOperatorKind::Limit { .. }
@@ -940,6 +945,7 @@ impl LogicalOperator {
             }
             LogicalOperatorKind::Filter { .. }
             | LogicalOperatorKind::Exchange { .. }
+            | LogicalOperatorKind::ScanSplit { .. }
             | LogicalOperatorKind::Order { .. }
             | LogicalOperatorKind::TopN { .. }
             | LogicalOperatorKind::Limit { .. }

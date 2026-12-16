@@ -103,6 +103,13 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         None
     }
+    /// Whether morsel `index` of [`Self::parallel_source`] is always the same rows, whichever thread reads it when:
+    /// then a copy of the source can read some of the morsels and leave the rest to other copies (a scan split by
+    /// the distributed planner, `execution/exchange/plan.rs`). `Some(n)` says so, for runs of `n` morsels that go
+    /// together (the parts of a row group, which share what they read); `None` where morsels are handed out in turn.
+    fn morsel_unit(&self, _state: &SharedSourceState) -> Option<usize> {
+        None
+    }
     /// Morsel `index` of [`Self::parallel_source`]; `None` if it has no rows left.
     fn parallel_chunk(&self, _state: &SharedSourceState, _index: usize) -> Result<Option<DataChunk>> {
         unreachable!("{} is not a parallel source", self.name())
@@ -1827,6 +1834,9 @@ impl PhysicalOperator for PhysicalTableScan {
             }),
             morsels,
         ))
+    }
+    fn morsel_unit(&self, state: &SharedSourceState) -> Option<usize> {
+        Some(state.downcast_ref::<ParallelFileScan>().map_or(1, |state| state.parts))
     }
     fn parallel_chunks(
         &self,

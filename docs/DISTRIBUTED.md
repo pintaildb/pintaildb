@@ -171,8 +171,19 @@ gathers its inputs. Enforcers are skipped where the input is split right already
 groups, or a join of an aggregate on its groups, adds no exchange. The logical `Exchange` operator carries the
 partitioning; physical planning (`execution/exchange/plan.rs`) makes each gather the root of a set of fragments,
 copies the region below it once per partition, and binds the split exchanges at its frontier as placeholder
-`ExchangeSource`s (§4.4). Only forced-exchange mode turns the pass on so far; scan splits, broadcast joins, the cost
-model and the other rows of the table come next.
+`ExchangeSource`s (§4.4). Phase 671 splits scans of tables, Parquet files and ranges (`ScanSplit`): the region above
+the scan runs once for each partition, and each copy (`PhysicalScanSplit`) reads every N-th unit of the scan, a run of
+morsels that are the same rows whoever reads them (a row group, or the parts of one). Where the scan runs on one
+thread or hands its morsels out in turn (Parquet with read-ahead), the first copy reads it whole and the others
+nothing. So an aggregate or a join over a scan needs no round-robin exchange below it. An aggregate whose result
+depends on the order of rows (`first`, `last`) reads scans whole before its shuffle, as a shuffle of several
+producers interleaves them. Where only filters and projections
+sit between split scans and a gather, the scans are read whole instead: the fragments would only add work, and change
+the order of rows that a seeded sample or a window without an order depends on. Not split: a scan with a Top-N's or a
+join's filter, whose chunks depend on what runs beside it, and any scan of a plan that writes, as each copy sees the
+table as it is when that copy starts. Only forced-exchange mode turns the pass on so far; broadcast joins, the cost
+model and the other rows of the table come next. Splits are fixed per copy for now: lazy enumeration and handing
+splits out as workers ask (§7.1) need the coordinator.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -597,7 +608,8 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   the rows of a query without a top-level ORDER BY in any order. `tools/sqllogictest/forced_exchange_differences.txt`
   lists the files that differ for a reason that isn't a bug (an overflow that depends on row order, a row lost
   to pruning by design). The corpus has no regressions at N = 1, 3 and 4, and CI runs it at N = 3 and in
-  mode 3 (the matrix job `sqllogictest-forced`, phase 659). Mode 2 needs the planner of phase 3.
+  mode 3 (the matrix job `sqllogictest-forced`, phase 659). Mode 2 needs the planner of phase 3; since phase 671 the forced modes split scans as mode 2 will (§4, "Built so
+  far"), so a round-robin exchange is left only over inputs that can't be split.
 - **Random strategy forcing:** broadcast vs partitioned join chosen at random gives identical results.
 - **Differential runner** in CI: MD5 of sorted results, single vs distributed, over the corpus and TPC-H.
   SQLancer-style oracles (TLP, NoREC, differential query plans) later.
@@ -937,8 +949,8 @@ parts, but a full pool did it without them too. Such a build now spills when the
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 6. Phase 3 started with phase 669: the distribution property and enforcers (§4, "Built so far"), with forced mode
-   moved onto the pass. Next slices: scan splits (mode 2 of §9), broadcast joins with a cap and random strategy
-   forcing, top-N and LIMIT at the gather, `EXPLAIN` of the logical exchanges, then the cost model.
+   moved onto the pass. Phase 671 split scans. Next slices: broadcast joins with a cap and random strategy forcing,
+   top-N and LIMIT at the gather, `EXPLAIN` of the logical exchanges, then the cost model.
 
 **Learned on the way.**
 
