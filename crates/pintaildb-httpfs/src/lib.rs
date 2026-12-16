@@ -8,7 +8,9 @@
 //!
 //! [`HttpFileSystem`] reads `http://` and `https://` files. A file is opened with a HEAD request
 //! for its size, ETag and last-modified time (a ranged GET of its first bytes where HEAD is refused), and read with
-//! range requests; a server that answers a range with the whole file has it kept, and served from memory after.
+//! range requests. A server that answers a range with another length (the whole file, with a 200) has the file kept in
+//! the query's downloads, which its other handles read too, with C++'s warning (`auto_fallback_to_full_download`);
+//! an S3 handle does not fall back, as in C++, and that is an error.
 //!
 //! What an open learns goes into the opener's metadata cache (the query's, or the database's with
 //! `enable_http_metadata_cache`), and an open that finds it there sends no HEAD.
@@ -656,8 +658,9 @@ pub(crate) fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
         .is_some_and(|value| value == "true")
 }
 
-/// How a handle gets its file (`TryInitializeRead`, `InitializeFileInfo`): the whole of it up front with
-/// `force_download`, else its metadata, and the whole of it after where it is smaller than `force_download_threshold`
+/// How a handle gets its file (`TryInitializeRead`, `InitializeFileInfo`): the download another handle of the query
+/// made of it, with no request (`TryLoadFileInfoWithoutRequest`); the whole of it up front with `force_download`, else
+/// its metadata, and the whole of it after where it is smaller than `force_download_threshold`
 /// or the server gave no size. `head` asks the server (or the metadata cache) of the file, `None` where it is not
 /// there; `get` downloads it, through the query's download cache, which the handles of a file share, `None` where it
 /// is not there and the caller asked for that (`ReturnNullIfNotExists`).
@@ -667,6 +670,9 @@ fn open_file_info(
     head: impl FnOnce() -> Result<Option<FileInfo>>,
     get: impl FnOnce() -> Result<Option<FileInfo>>,
 ) -> Result<Option<(FileInfo, ReadCheck)>> {
+    if let Some(download) = opener.download_cache().and_then(|cache| cache.find(url)) {
+        return Ok(Some((FileInfo::from_download(&download), ReadCheck::default())));
+    }
     if opener_flag(opener, "force_download") {
         let info = full_download(url, opener, get)?;
         return Ok(info.map(|info| (info, ReadCheck::default())));
@@ -898,6 +904,113 @@ impl ReadCheck {
     }
 }
 
+/// `RangeRequestNotSupportedException::MESSAGE`.
+const RANGE_NOT_SUPPORTED: &str = "Content-Length from server mismatches requested range, server may not support range \
+                                   requests. You can try to resolve this by enabling `SET force_download=true`";
+
+/// `HTTPRangeRequestContext::ValidateContentLength`: whether a server answered a range of `len` bytes with another
+/// length, as one that ignores ranges does, sending the whole file with a 200. Without `Content-Length`, the length of
+/// what came.
+fn ignored_range(response: &Response, len: usize) -> bool {
+    let sent = response
+        .header("content-length")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(response.body.len() as u64);
+    sent != len as u64
+}
+
+/// What a handle reads its file from once it is whole: its own copy, or the download another handle of the query
+/// made of it (`HTTPFileState::TryGetCachedFileHandle`, which `ReadAt` asks before each range request).
+#[derive(Debug)]
+struct WholeFile {
+    mine: Mutex<Option<Bytes>>,
+    /// the query's downloads (`HTTPState`)
+    downloads: Option<std::sync::Arc<pintaildb_common::file_system::DownloadCache>>,
+    /// `HTTPReadConfig::auto_fallback_to_full_download`: the setting, for a handle that may fall back (S3's may not)
+    fallback: bool,
+}
+
+impl WholeFile {
+    /// A handle's, with the file it already has whole (a download at open).
+    fn new(body: Option<Bytes>, opener: &dyn FileOpener, may_fall_back: bool) -> Self {
+        let fallback = may_fall_back
+            && !opener
+                .setting("auto_fallback_to_full_download")
+                .is_some_and(|value| matches!(value.data(), pintaildb_common::value::ValueData::Bool(false)));
+        Self {
+            mine: Mutex::new(body),
+            downloads: opener.download_cache(),
+            fallback,
+        }
+    }
+
+    /// The whole file, if this handle or another of the query has it.
+    fn get(&self, url: &str) -> Option<Bytes> {
+        let mut mine = self.mine.lock();
+        if mine.is_none() {
+            *mine = Some(self.downloads.as_ref()?.find(url)?.body.clone());
+        }
+        mine.clone()
+    }
+
+    /// `HTTPFileSystem::ReadAtWithFallback` after a range request the server answered with another length (`response`):
+    /// C++'s error where the handle may not fall back; else its warning, and the whole file, kept in the query's
+    /// downloads for every handle of it (`FullDownload`). A 200 is the whole file already; another answer is
+    /// downloaded by `download`. A whole file of another size than the HEAD's (`head_size`) is C++'s error.
+    fn fall_back(
+        &self,
+        url: &str,
+        response: Response,
+        head_size: u64,
+        logger: &client::Logger,
+        download: impl FnOnce() -> Result<Option<FileInfo>>,
+    ) -> Result<Bytes> {
+        if !self.fallback {
+            return Err(Error::new(ErrorKind::Http, RANGE_NOT_SUPPORTED));
+        }
+        logger.warn(&format!(
+            "Falling back to full file download for file '{url}': the server does not support HTTP range requests. \
+             Performance and memory usage are potentially degraded."
+        ))?;
+        let fetch = || -> std::result::Result<Download, Option<Error>> {
+            let mut info = if response.status == 200 {
+                let now = now_micros();
+                FileInfo::from_response(&response, true, now, now)
+            } else {
+                download().map_err(Some)?.ok_or(None)?
+            };
+            let body = info.body.take().unwrap_or_default();
+            Ok(Download {
+                metadata: CachedMetadata {
+                    size: body.len() as u64,
+                    ..info.cache_entry()
+                },
+                body,
+            })
+        };
+        let download = match &self.downloads {
+            Some(cache) => cache.get_or_download(url, fetch),
+            None => fetch().map(std::sync::Arc::new),
+        }
+        .map_err(|error| error.unwrap_or_else(|| Error::new(ErrorKind::Http, RANGE_NOT_SUPPORTED)))?;
+        let downloaded = download.body.len() as u64;
+        if downloaded != head_size {
+            if let Some(cache) = &self.downloads {
+                cache.erase(url);
+            }
+            return Err(Error::new(
+                ErrorKind::Http,
+                format!(
+                    "The size reported by HEAD for '{url}' was {head_size} bytes, but the full GET downloaded \
+                     {downloaded} bytes. You can try to resolve this by enabling `SET force_download=true`"
+                ),
+            ));
+        }
+        *self.mine.lock() = Some(download.body.clone());
+        Ok(download.body.clone())
+    }
+}
+
 /// `HTTPFileHandle`: an open `http(s)://` file.
 #[derive(Debug)]
 struct HttpFile {
@@ -906,7 +1019,7 @@ struct HttpFile {
     params: HttpParams,
     check: ReadCheck,
     /// the whole file, once a server sent it all (`CachedFileHandle` of a full download)
-    whole: Mutex<Option<Bytes>>,
+    whole: WholeFile,
 }
 
 impl HttpFile {
@@ -931,8 +1044,8 @@ impl FileHandle for HttpFile {
         let len = buf
             .len()
             .min(usize::try_from(self.info.size - offset).unwrap_or(usize::MAX));
-        if let Some(whole) = &*self.whole.lock() {
-            return Ok(Self::copy(whole, &mut buf[..len], offset));
+        if let Some(whole) = self.whole.get(&self.url) {
+            return Ok(Self::copy(&whole, &mut buf[..len], offset));
         }
         let end = offset.checked_add(len as u64 - 1).ok_or_else(|| {
             Error::new(
@@ -947,13 +1060,15 @@ impl FileHandle for HttpFile {
             .map_err(|e| request_error(e, Method::Get, &self.url))?;
         self.check.check(&self.url, &response)?;
         match response.status {
-            206 | 202 => Ok(Self::copy(&response.body, &mut buf[..len], 0)),
-            // the server ignored the range: what it sent is the whole file (`FullDownload`)
-            200 => {
-                let read = Self::copy(&response.body, &mut buf[..len], offset);
-                *self.whole.lock() = Some(response.body);
-                Ok(read)
+            200 | 206 | 202 if ignored_range(&response, len) => {
+                let whole = self
+                    .whole
+                    .fall_back(&self.url, response, self.info.size, &self.params.logger, || {
+                        download_file(&self.url, &self.params, false)
+                    })?;
+                Ok(Self::copy(&whole, &mut buf[..len], offset))
             }
+            200 | 206 | 202 => Ok(Self::copy(&response.body, &mut buf[..len], 0)),
             _ => Err(status_error(&response, Method::Get, &self.url)),
         }
     }
@@ -1033,7 +1148,7 @@ impl FileSystem for HttpFileSystem {
             check,
             info,
             params,
-            whole: Mutex::new(whole),
+            whole: WholeFile::new(whole, opener, true),
         }))
     }
 

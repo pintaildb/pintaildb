@@ -33,6 +33,12 @@
   from incorrect region …` when S3 redirects a read or a glob's listing, and `S3 throttled listing requests for glob
   "…" - reducing concurrent list requests from N to M` when a glob lists fewer directories at once. With
   `warnings_as_errors` they are errors.
+- An `http(s)://` server that answers a range request with the whole file has the file downloaded once for the
+  query: every handle of it in the query reads that copy, and a handle opened after sends no HEAD, where before each
+  handle asked again. The log says `Falling back to full file download for file '…'`. With
+  `auto_fallback_to_full_download = false` it is C++'s error (`Content-Length from server mismatches requested
+  range …`), and so it is for S3 files, which C++ never reads that way; a whole file of another size than its HEAD
+  said is C++'s error too.
 
 ### Performance
 

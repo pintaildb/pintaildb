@@ -583,8 +583,8 @@ struct S3File {
     check: ReadCheck,
     /// what reads send and check of the object's version
     version: version::VersionRead,
-    /// the whole object, once S3 sent it all
-    whole: Mutex<Option<Bytes>>,
+    /// the whole object, once S3 sent it all, or another handle of the query downloaded it
+    whole: crate::WholeFile,
 }
 
 fn copy(data: &[u8], buf: &mut [u8], offset: u64) -> usize {
@@ -607,8 +607,8 @@ impl FileHandle for S3File {
         let len = buf
             .len()
             .min(usize::try_from(self.info.size - offset).unwrap_or(usize::MAX));
-        if let Some(whole) = &*self.whole.lock() {
-            return Ok(copy(whole, &mut buf[..len], offset));
+        if let Some(whole) = self.whole.get(&self.url) {
+            return Ok(copy(&whole, &mut buf[..len], offset));
         }
         let end = offset + len as u64 - 1;
         let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
@@ -624,12 +624,16 @@ impl FileHandle for S3File {
         }
         self.check.check(&self.url, &response)?;
         match response.status {
-            206 | 202 => Ok(copy(&response.body, &mut buf[..len], 0)),
-            200 => {
-                let read = copy(&response.body, &mut buf[..len], offset);
-                *self.whole.lock() = Some(response.body);
-                Ok(read)
+            // an S3 handle does not fall back to a whole download (`auto_fallback_to_full_file_download`): C++'s error
+            200 | 206 | 202 if crate::ignored_range(&response, len) => {
+                let whole =
+                    self.whole
+                        .fall_back(&self.url, response, self.info.size, &self.requester.http.logger, || {
+                            self.requester.download(&self.url, false, &self.version)
+                        })?;
+                Ok(copy(&whole, &mut buf[..len], offset))
             }
+            200 | 206 | 202 => Ok(copy(&response.body, &mut buf[..len], 0)),
             _ => Err(status_error(
                 &self.requester.params(),
                 &response,
@@ -910,7 +914,7 @@ impl FileSystem for S3FileSystem {
             check,
             version,
             info,
-            whole: Mutex::new(whole),
+            whole: crate::WholeFile::new(whole, opener, false),
         }))
     }
 
