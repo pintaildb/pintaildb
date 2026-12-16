@@ -5,7 +5,7 @@ mod collection;
 mod layout;
 mod matcher;
 
-pub use collection::{RowPtr, TupleDataCollection};
+pub use collection::{PartitionedRows, RowPtr, TupleDataCollection};
 pub use layout::{RowValidity, TupleDataLayout, align8};
 pub use matcher::RowMatcher;
 

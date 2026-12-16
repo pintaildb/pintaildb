@@ -20,12 +20,15 @@
 //! don't block: they stop at the end of their morsel and hand their state back, and the pipeline starts them again
 //! once the exchange can take rows (`Pipeline::run_parallel`).
 
+pub mod compression;
 pub mod forced;
 mod memory;
 mod operators;
+pub mod plan;
 #[cfg(test)]
 mod tests;
 
+pub use compression::{CompressionChoice, StreamCompression};
 pub use memory::InMemoryTransport;
 pub use operators::{PhysicalExchangeSink, PhysicalExchangeSource};
 
@@ -153,12 +156,12 @@ impl From<DataChunk> for Frame {
     }
 }
 
-/// How a transport wants its frames: encoded, of about `target_bytes` each (256 KB–1 MB, §5.1), stored with
-/// `compression`.
+/// How a transport wants its frames: encoded, of about `target_bytes` each (256 KB–1 MB, §5.1), compressed as
+/// `compression` says, which each stream may decide for itself ([`StreamCompression::Adaptive`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameEncoding {
     pub target_bytes: usize,
-    pub compression: Compression,
+    pub compression: StreamCompression,
 }
 
 /// The smallest frame size of §5.1.

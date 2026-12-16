@@ -84,6 +84,12 @@ struct Args {
     #[arg(long)]
     force_spill: bool,
 
+    /// Run pintail with `memory_limit` defaulting to SIZE, such as 32MiB (`PINTAILDB_FORCE_MEMORY_LIMIT`), so that
+    /// operators spill for want of room in the pool; a test's own `SET memory_limit` still applies. Checks results as
+    /// --force-exchange does; needs --isolate.
+    #[arg(long, value_name = "SIZE")]
+    force_memory_limit: Option<String>,
+
     /// Run each file in a child process, so an engine crash or hang fails only that file.
     #[arg(long)]
     isolate: bool,
@@ -103,6 +109,13 @@ struct Args {
     /// Internal: run exactly this file (index, path) and print its report for the parent.
     #[arg(long, hide = true, num_args = 2, value_names = ["INDEX", "FILE"])]
     worker: Option<Vec<String>>,
+}
+
+impl Args {
+    /// Whether a forced test mode is on: results that show the plan aren't checked, rows may come in any order.
+    fn forced(&self) -> bool {
+        self.force_exchange.is_some() || self.force_spill || self.force_memory_limit.is_some()
+    }
 }
 
 fn engine(kind: EngineKind) -> Result<(Box<dyn Engine>, String), String> {
@@ -200,7 +213,7 @@ fn main() -> ExitCode {
             scratch: scratch.clone(),
             continue_on_failure: args.continue_on_failure,
             vector_size: 2048,
-            any_order: args.force_exchange.is_some() || args.force_spill,
+            any_order: args.forced(),
         };
         let index = worker[0].parse().unwrap_or(0);
         let engine = match with_diff(&args, engine, diff_out, &worker[1]) {
@@ -236,11 +249,11 @@ fn main() -> ExitCode {
         scratch: std::env::temp_dir().join(format!("pintail-sqllogictest-{}", std::process::id())),
         continue_on_failure: args.continue_on_failure,
         vector_size: 2048,
-        any_order: args.force_exchange.is_some() || args.force_spill,
+        any_order: args.forced(),
     };
-    if (args.force_exchange.is_some() || args.force_spill) && !args.isolate {
+    if args.forced() && !args.isolate {
         // the engine reads the setting once per process, from its environment
-        eprintln!("error: --force-exchange and --force-spill need --isolate");
+        eprintln!("error: --force-exchange, --force-spill and --force-memory-limit need --isolate");
         return ExitCode::from(2);
     }
     let jobs = args
@@ -323,12 +336,13 @@ fn main() -> ExitCode {
             }
         };
         let mut regressions = report::regressions(&known, &reports);
-        if args.force_exchange.is_some() || args.force_spill {
-            // what differs with forced exchanges or spilling for a reason that isn't a bug
+        if args.forced() {
+            // what differs with forced exchanges, spilling or memory limits for a reason that isn't a bug
             let mut differences = String::new();
             for (forced, name) in [
                 (args.force_exchange.is_some(), "forced_exchange_differences.txt"),
                 (args.force_spill, "forced_spill_differences.txt"),
+                (args.force_memory_limit.is_some(), "forced_memory_limit_differences.txt"),
             ] {
                 if forced {
                     differences.push_str(&std::fs::read_to_string(path.with_file_name(name)).unwrap_or_default());
@@ -473,6 +487,12 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
     }
     if args.force_spill {
         command.arg("--force-spill").env("PINTAILDB_FORCE_SPILL", "1");
+    }
+    if let Some(size) = &args.force_memory_limit {
+        command
+            .arg("--force-memory-limit")
+            .arg(size)
+            .env("PINTAILDB_FORCE_MEMORY_LIMIT", size);
     }
     if let Some(kind) = args.diff_against {
         command

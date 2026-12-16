@@ -367,6 +367,15 @@ const LOCAL_BUILD_CHUNKS: usize = 64;
 /// How many partitions the keys of the build side go into.
 const PARTITIONS: usize = 64;
 
+/// How many times a spilled partition whose build rows don't fit in the pool is split again, each time into
+/// [`PARTITIONS`] parts by the next bits of its keys' hash (C++ repartitions with more radix bits). Past that the join
+/// fails with the out-of-memory error: the rows of one key don't fit.
+const MAX_SPLITS: u32 = 4;
+
+/// With forced spilling (`debug_force_external`), a spilled partition whose build rows pass this is split as if the
+/// pool had no room for it, so that splitting runs in tests (below [`MAX_SPLITS`]).
+const FORCED_SPLIT_BYTES: usize = 256 << 10;
+
 /// How many build rows a morsel of the rows nothing matched looks at.
 const UNMATCHED_MORSEL_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
 
@@ -381,6 +390,8 @@ const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 enum JoinKey {
     Word(u64),
     Pair(u64, u64),
+    /// a [`KeyKind::Packed`] key of more than 128 bits
+    Quad([u64; 4]),
     Row(RowKey),
 }
 
@@ -392,6 +403,7 @@ enum JoinKey {
 enum KeyList {
     Words(Vec<u64>),
     Pairs(Vec<(u64, u64)>),
+    Quads(Vec<[u64; 4]>),
     Keys(Vec<JoinKey>),
 }
 
@@ -406,6 +418,7 @@ impl KeyList {
         match self {
             Self::Words(words) => words.len(),
             Self::Pairs(pairs) => pairs.len(),
+            Self::Quads(quads) => quads.len(),
             Self::Keys(keys) => keys.len(),
         }
     }
@@ -418,6 +431,7 @@ impl KeyList {
         match self {
             Self::Words(words) => words.reserve(additional),
             Self::Pairs(pairs) => pairs.reserve(additional),
+            Self::Quads(quads) => quads.reserve(additional),
             Self::Keys(keys) => keys.reserve(additional),
         }
     }
@@ -434,6 +448,7 @@ impl KeyList {
         match self {
             Self::Words(words) => shrink!(words),
             Self::Pairs(pairs) => shrink!(pairs),
+            Self::Quads(quads) => shrink!(quads),
             Self::Keys(keys) => shrink!(keys),
         }
     }
@@ -442,6 +457,7 @@ impl KeyList {
         match (&mut *self, key) {
             (Self::Words(words), JoinKey::Word(word)) => words.push(word),
             (Self::Pairs(pairs), JoinKey::Pair(first, second)) => pairs.push((first, second)),
+            (Self::Quads(quads), JoinKey::Quad(words)) => quads.push(words),
             (Self::Keys(keys), key) => keys.push(key),
             (list, key) => {
                 *list = list.take_as(&key);
@@ -455,12 +471,14 @@ impl KeyList {
         let room = match self {
             Self::Words(words) => words.capacity(),
             Self::Pairs(pairs) => pairs.capacity(),
+            Self::Quads(quads) => quads.capacity(),
             Self::Keys(keys) => keys.capacity(),
         };
         if self.is_empty() {
             return match key {
                 JoinKey::Word(_) => Self::Words(Vec::with_capacity(room)),
                 JoinKey::Pair(..) => Self::Pairs(Vec::with_capacity(room)),
+                JoinKey::Quad(_) => Self::Quads(Vec::with_capacity(room)),
                 JoinKey::Row(_) => Self::Keys(Vec::with_capacity(room)),
             };
         }
@@ -475,6 +493,7 @@ impl KeyList {
         match (self, key) {
             (Self::Words(words), JoinKey::Word(word)) => words[index] == *word,
             (Self::Pairs(pairs), JoinKey::Pair(first, second)) => pairs[index] == (*first, *second),
+            (Self::Quads(quads), JoinKey::Quad(words)) => quads[index] == *words,
             (Self::Keys(keys), key) => keys[index] == *key,
             _ => false,
         }
@@ -494,6 +513,7 @@ impl KeyList {
         match self {
             Self::Words(words) => super::prefetch(&words[index]),
             Self::Pairs(pairs) => super::prefetch(&pairs[index]),
+            Self::Quads(quads) => super::prefetch(&quads[index]),
             Self::Keys(keys) => super::prefetch(&keys[index]),
         }
     }
@@ -507,6 +527,7 @@ impl IntoIterator for KeyList {
         match self {
             Self::Words(words) => KeyListIter::Words(words.into_iter()),
             Self::Pairs(pairs) => KeyListIter::Pairs(pairs.into_iter()),
+            Self::Quads(quads) => KeyListIter::Quads(quads.into_iter()),
             Self::Keys(keys) => KeyListIter::Keys(keys.into_iter()),
         }
     }
@@ -516,6 +537,7 @@ impl IntoIterator for KeyList {
 enum KeyListIter {
     Words(std::vec::IntoIter<u64>),
     Pairs(std::vec::IntoIter<(u64, u64)>),
+    Quads(std::vec::IntoIter<[u64; 4]>),
     Keys(std::vec::IntoIter<JoinKey>),
 }
 
@@ -527,6 +549,7 @@ impl Iterator for KeyListIter {
         match self {
             Self::Words(words) => words.next().map(JoinKey::Word),
             Self::Pairs(pairs) => pairs.next().map(|(first, second)| JoinKey::Pair(first, second)),
+            Self::Quads(quads) => quads.next().map(JoinKey::Quad),
             Self::Keys(keys) => keys.next(),
         }
     }
@@ -535,6 +558,7 @@ impl Iterator for KeyListIter {
         match self {
             Self::Words(words) => words.size_hint(),
             Self::Pairs(pairs) => pairs.size_hint(),
+            Self::Quads(quads) => quads.size_hint(),
             Self::Keys(keys) => keys.size_hint(),
         }
     }
@@ -580,6 +604,11 @@ enum KeyKind {
     Word,
     /// [`JoinKey::Pair`]s: two equalities that would each be [`KeyKind::Word`]
     Pair,
+    /// [`JoinKey::Pair`]s, or past 128 bits [`JoinKey::Quad`]s, of the values of the conditions packed into their bits
+    /// ([`packed_keys_of`]): equalities on integers of the same type on both sides, as for [`KeyKind::Word`], null-safe
+    /// ones too, whose bits (each type's width, and one for whether a null-safe one is NULL) are at most 256, where
+    /// [`KeyKind::Word`] and [`KeyKind::Pair`] are not
+    Packed,
     /// [`JoinKey::Row`]s of the bytes of the strings: one equality, not null-safe, of VARCHARs on both sides
     String,
     /// [`JoinKey::Row`]s of [`create_row_keys`]
@@ -593,11 +622,22 @@ fn key_kind(conditions: &[JoinCondition]) -> KeyKind {
     {
         return KeyKind::Pair;
     }
+    let packed = |conditions: &[JoinCondition]| {
+        conditions.iter().all(packed_condition)
+            && conditions.iter().map(packed_bits).sum::<u32>() <= 256
+            && !conditions.is_empty()
+    };
     let [condition] = conditions else {
-        return KeyKind::Row;
+        return if packed(conditions) {
+            KeyKind::Packed
+        } else {
+            KeyKind::Row
+        };
     };
     let ty = &condition.left.return_type;
-    if condition.null_safe() || *ty != condition.right.return_type {
+    if condition.null_safe() && packed(conditions) {
+        KeyKind::Packed
+    } else if condition.null_safe() || *ty != condition.right.return_type {
         KeyKind::Row
     } else if word_condition(condition) {
         KeyKind::Word
@@ -615,6 +655,88 @@ fn word_condition(condition: &JoinCondition) -> bool {
         && *ty == condition.right.return_type
         && ty.id() != LogicalTypeId::TimeTz
         && word_type(ty.physical_type())
+}
+
+/// An equality, null-safe or not, whose keys can be packed ([`KeyKind::Packed`]): of one integer type on both sides.
+fn packed_condition(condition: &JoinCondition) -> bool {
+    let ty = &condition.left.return_type;
+    *ty == condition.right.return_type && ty.id() != LogicalTypeId::TimeTz && word_type(ty.physical_type())
+}
+
+/// The bits of a [`packed_condition`] in a packed key: its type's, and one for NULL if it is null-safe.
+fn packed_bits(condition: &JoinCondition) -> u32 {
+    let value = match condition.left.return_type.physical_type() {
+        PhysicalType::Bool => 1,
+        PhysicalType::Int8 | PhysicalType::UInt8 => 8,
+        PhysicalType::Int16 | PhysicalType::UInt16 => 16,
+        PhysicalType::Int32 | PhysicalType::UInt32 => 32,
+        _ => 64,
+    };
+    value + u32::from(condition.null_safe())
+}
+
+/// The [`KeyKind::Packed`] key of each row of `vectors`, the values of `conditions`: each value in its bits after
+/// those of the conditions before it, then for a null-safe condition a bit that is set for NULL (whose value is 0);
+/// `None` where the value of a condition that is not null-safe is NULL. Two rows have equal keys exactly where each
+/// condition holds of their values, as no two values of a type have the same bits.
+fn packed_keys_of(vectors: &[Vector], conditions: &[JoinCondition], count: usize) -> Vec<Option<JoinKey>> {
+    let mut keys = vec![[0u64; 4]; count];
+    let mut valid = vec![true; count];
+    // `value`, of `bits` bits, at bit `at` of `words`, from the lowest bit of the first word
+    fn put(words: &mut [u64; 4], at: u32, value: u64, bits: u32) {
+        let (word, shift) = ((at / 64) as usize, at % 64);
+        words[word] |= value << shift;
+        if shift + bits > 64 {
+            words[word + 1] |= value >> (64 - shift);
+        }
+    }
+    let mut at = 0;
+    for (vector, condition) in vectors.iter().zip(conditions) {
+        let null_safe = condition.null_safe();
+        let bits = packed_bits(condition) - u32::from(null_safe);
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let format = vector.to_unified(count);
+        macro_rules! pack {
+            ($t:ty) => {{
+                let data = format.data::<$t>();
+                for (row, (key, valid)) in keys.iter_mut().zip(valid.iter_mut()).enumerate() {
+                    let index = format.sel.get(row);
+                    let present = format.validity.is_valid(index);
+                    if present {
+                        put(key, at, data[index] as u64 & mask, bits);
+                    } else if null_safe {
+                        put(key, at + bits, 1, 1);
+                    } else {
+                        *valid = false;
+                    }
+                }
+            }};
+        }
+        match vector.physical_type() {
+            PhysicalType::Bool => pack!(bool),
+            PhysicalType::Int8 => pack!(i8),
+            PhysicalType::Int16 => pack!(i16),
+            PhysicalType::Int32 => pack!(i32),
+            PhysicalType::Int64 => pack!(i64),
+            PhysicalType::UInt8 => pack!(u8),
+            PhysicalType::UInt16 => pack!(u16),
+            PhysicalType::UInt32 => pack!(u32),
+            PhysicalType::UInt64 => pack!(u64),
+            other => unreachable!("{other} keys are not packed"),
+        }
+        at += bits + u32::from(null_safe);
+    }
+    let wide = at > 128;
+    keys.into_iter()
+        .zip(valid)
+        .map(|(key, valid)| {
+            valid.then_some(if wide {
+                JoinKey::Quad(key)
+            } else {
+                JoinKey::Pair(key[1], key[0])
+            })
+        })
+        .collect()
 }
 
 fn word_type(physical: PhysicalType) -> bool {
@@ -889,11 +1011,18 @@ fn partition_of_hash(hash: u64) -> usize {
     (hash >> 32) as usize % PARTITIONS
 }
 
+/// The part of `hash` in a partition split for the `splits`th time: the bits above those that chose the partition
+/// and the earlier parts.
+fn split_of_hash(hash: u64, splits: u32) -> usize {
+    (hash >> (32 + PARTITIONS.trailing_zeros() * splits)) as usize % PARTITIONS
+}
+
 /// The hash of a key, which picks both its partition and its slot in the partition's table.
 fn key_hash(key: &JoinKey) -> u64 {
     match key {
         JoinKey::Word(word) => hash_word(*word),
         JoinKey::Pair(first, second) => hash_word(hash_word(*first) ^ *second),
+        JoinKey::Quad([a, b, c, d]) => hash_word(hash_word(hash_word(hash_word(*a) ^ *b) ^ *c) ^ *d),
         JoinKey::Row(key) => {
             let mut hasher = KeyHasher::default();
             key.hash(&mut hasher);
@@ -1597,9 +1726,24 @@ struct JoinSource {
     next: usize,
     /// whether the build rows in memory are done
     memory_done: bool,
-    /// the spilled partitions still to join: their build rows and probe rows
-    pending: Option<Vec<(SpillFile, Option<SpillFile>)>>,
+    /// the spilled partitions still to join
+    pending: Option<Vec<PendingPartition>>,
     active: Option<ActivePartition>,
+}
+
+/// A spilled partition still to join: its build rows and probe rows, and how many times it was split
+/// ([`MAX_SPLITS`]). A part of a split partition may have probe rows and no build rows.
+struct PendingPartition {
+    build: Option<SpillFile>,
+    probe: Option<SpillFile>,
+    splits: u32,
+}
+
+/// What [`PhysicalHashJoin::load_partition`] made of a partition's build rows: them in memory, or, when the pool had
+/// no room for them all, the chunks it read and the rest of the file, to split the partition.
+enum LoadedPartition {
+    Whole(Box<FinishedBuild>, Held),
+    TooLarge(Vec<DataChunk>, super::temporary::SpillReader),
 }
 
 /// A spilled partition being joined.
@@ -1903,7 +2047,9 @@ impl PhysicalJoin {
 
     /// The build rows in memory grew by `bytes`: they are taken from the limit, or partitions go to their files
     /// when the join can spill and has enough rows for it to pay; otherwise the build holds them past its part of
-    /// the limit, or fails with the out-of-memory error when the pool has no room for them.
+    /// the limit. When the pool has no room for them either, a join that can spill spills however few rows it has
+    /// (the pool may be full of other data, or the build split among the partitions of an exchange); one that can't
+    /// fails with the out-of-memory error.
     fn charge(&self, build: &mut JoinBuild, bytes: usize) -> Result<()> {
         match &self.spill {
             Some(_) if bytes == 0 => {}
@@ -1912,9 +2058,11 @@ impl PhysicalJoin {
                     build.reserved += bytes;
                 } else if build.count >= MIN_SPILL_ROWS {
                     self.spill_partitions(build, spill)?;
-                } else {
-                    self.memory.hold(bytes)?;
+                } else if self.memory.hold(bytes).is_ok() {
                     build.reserved += bytes;
+                } else {
+                    // the pool's out-of-memory error: the rows, this chunk's among them, go to files instead
+                    self.spill_partitions(build, spill)?;
                 }
             }
             None => {
@@ -2096,20 +2244,89 @@ impl PhysicalJoin {
         }
     }
 
-    /// The build side of a spilled partition, from its file.
-    fn load_partition(&self, file: SpillFile) -> Result<(FinishedBuild, Held)> {
-        let mut build = JoinBuild::new(self.children[1].types());
+    /// Reads a spilled partition's build rows into memory and builds its table: [`LoadedPartition::Whole`]; or, when
+    /// the pool has no room for them and the partition may be split again, gives back what it read
+    /// ([`LoadedPartition::TooLarge`]). No build file is a partition with probe rows only, whose table is empty.
+    fn load_partition(&self, file: Option<SpillFile>, splits: u32) -> Result<LoadedPartition> {
         let mut memory = current().held(MemoryTag::HashTable);
-        let mut reader = file.into_reader()?;
-        while let Some(chunk) = reader.next_chunk()? {
-            memory.grow(estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY)?;
+        let may_split = splits < MAX_SPLITS && !self.conditions.is_empty();
+        let forced = may_split && current().forces_spill();
+        let mut chunks = Vec::new();
+        if let Some(file) = file {
+            let mut reader = file.into_reader()?;
+            while let Some(chunk) = reader.next_chunk()? {
+                let grown = memory.grow(estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY);
+                chunks.push(chunk);
+                let too_large = match grown {
+                    Err(error) if !may_split => return Err(error),
+                    Err(_) => true,
+                    Ok(()) => forced && memory.bytes() > FORCED_SPLIT_BYTES,
+                };
+                if too_large {
+                    // what it read goes to files again, and its memory back to the pool meanwhile
+                    drop(memory);
+                    return Ok(LoadedPartition::TooLarge(chunks, reader));
+                }
+            }
+        }
+        let mut build = JoinBuild::new(self.children[1].types());
+        for chunk in chunks {
             let keys = self.build_keys(&chunk, false)?;
             Self::append_rows(&mut build, &chunk, keys);
         }
         let main = self.finished();
         let mut finished = Self::finish_build(&mut build, 1, main.total_count, main.has_null_key);
         finished.spilled = vec![false; PARTITIONS];
-        Ok((finished, memory))
+        Ok(LoadedPartition::Whole(Box::new(finished), memory))
+    }
+
+    /// Splits a partition whose build rows don't fit in the pool into [`PARTITIONS`] parts by the next bits of its
+    /// keys' hash, both its build rows (`loaded`, then the rest of the file) and its probe rows, so that each part
+    /// joins on its own: rows of different parts have different keys. Rows that can match nothing (a NULL key) go
+    /// to the first part, where they are emitted as they would have been.
+    fn split_partition(
+        &self,
+        loaded: Vec<DataChunk>,
+        mut rest: super::temporary::SpillReader,
+        probe: Option<SpillFile>,
+        splits: u32,
+    ) -> Result<Vec<PendingPartition>> {
+        let split = |chunk: &DataChunk, keys: Vec<Option<JoinKey>>, files: &PartitionedSpill| -> Result<()> {
+            let mut parts: Vec<Vec<u32>> = vec![Vec::new(); PARTITIONS];
+            for (row, key) in keys.iter().enumerate() {
+                let part = key.as_ref().map_or(0, |key| split_of_hash(key_hash(key), splits + 1));
+                parts[part].push(row as u32);
+            }
+            for (part, rows) in parts.into_iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
+                files.write(part, &Self::rows_of(chunk, rows))?;
+            }
+            Ok(())
+        };
+        let builds = PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable);
+        for chunk in loaded {
+            split(&chunk, self.keys(&chunk, |c| &c.right)?, &builds)?;
+        }
+        while let Some(chunk) = rest.next_chunk()? {
+            split(&chunk, self.keys(&chunk, |c| &c.right)?, &builds)?;
+        }
+        let probes = PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable);
+        if let Some(probe) = probe {
+            let mut reader = probe.into_reader()?;
+            while let Some(chunk) = reader.next_chunk()? {
+                split(&chunk, self.keys(&chunk, |c| &c.left)?, &probes)?;
+            }
+        }
+        Ok(builds
+            .take()?
+            .into_iter()
+            .zip(probes.take()?)
+            .filter(|(build, probe)| build.is_some() || probe.is_some())
+            .map(|(build, probe)| PendingPartition {
+                build,
+                probe,
+                splits: splits + 1,
+            })
+            .collect())
     }
 
     /// The next build rows of `build` to emit after the probe from row `next` on: those nothing
@@ -2162,7 +2379,11 @@ impl PhysicalJoin {
                         let mut pending = Vec::new();
                         for (partition, build) in builds.into_iter().enumerate() {
                             if let Some(build) = build {
-                                pending.push((build, probes[partition].take()));
+                                pending.push(PendingPartition {
+                                    build: Some(build),
+                                    probe: probes[partition].take(),
+                                    splits: 0,
+                                });
                             }
                         }
                         // popped from the back, so the first partition goes first
@@ -2170,13 +2391,22 @@ impl PhysicalJoin {
                         source.pending.insert(pending)
                     }
                 };
-                let Some((build, probe)) = pending.pop() else {
+                let Some(PendingPartition { build, probe, splits }) = pending.pop() else {
                     return Ok(None);
                 };
                 if probe.is_none() && !self.emits_build_rows() {
                     continue;
                 }
-                let (build, memory) = self.load_partition(build)?;
+                let (build, memory) = match self.load_partition(build, splits)? {
+                    LoadedPartition::Whole(build, memory) => (*build, memory),
+                    LoadedPartition::TooLarge(loaded, rest) => {
+                        let mut parts = self.split_partition(loaded, rest, probe, splits)?;
+                        // popped from the back: the first part goes first
+                        parts.reverse();
+                        pending.extend(parts);
+                        continue;
+                    }
+                };
                 source.active = Some(ActivePartition {
                     build,
                     _memory: memory,
@@ -2224,6 +2454,7 @@ impl PhysicalJoin {
         match key_kind(&self.conditions) {
             KeyKind::Word => return Ok(word_keys_of(&vectors[0], chunk.len())),
             KeyKind::Pair => return Ok(pair_keys_of(&vectors[0], &vectors[1], chunk.len())),
+            KeyKind::Packed => return Ok(packed_keys_of(&vectors, &self.conditions, chunk.len())),
             KeyKind::String => return Ok(string_keys_of(&vectors[0], chunk.len())),
             KeyKind::Row => {}
         }
@@ -2478,17 +2709,27 @@ impl PhysicalJoin {
                 }
                 None => None,
             };
+            // only the joins that give build rows by whether they matched ([`Self::emits_build_rows`]) read their flags:
+            // the others don't write a byte at a random place of the build for each pair
+            let mark_build = self.emits_build_rows();
             match &matches {
                 Some((sel, matched)) => {
                     for i in 0..*matched {
                         probe.found[left[sel.get(i)] as usize] = true;
-                        build.set_matched(right[sel.get(i)]);
+                        if mark_build {
+                            build.set_matched(right[sel.get(i)]);
+                        }
                     }
                 }
-                None => {
+                None if mark_build => {
                     for (left, right) in left.iter().zip(&right) {
                         probe.found[*left as usize] = true;
                         build.set_matched(*right);
+                    }
+                }
+                None => {
+                    for left in &left {
+                        probe.found[*left as usize] = true;
                     }
                 }
             }

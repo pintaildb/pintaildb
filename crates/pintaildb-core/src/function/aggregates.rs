@@ -451,6 +451,10 @@ pub enum AggregateState {
     Rows(Vec<Value>),
     /// the state of the variances and standard deviations, from their first rows on ([`Self::Rows`] until then)
     Deviation(super::holistic_states::Dev),
+    /// of an `arg_min` or `arg_max` ([`AggregateKind::keeps_best_row`]), from its first row on ([`Self::Rows`] until
+    /// then): the one row of its rows that decides its result, as [`Self::Rows`] holds it, and the sort key of the
+    /// row's second argument (`None` for a row of `arg_min_nulls_last` without one, kept until a row has one)
+    Best(Box<(Option<Vec<u8>>, Value)>),
     /// the values of a median of integers, from its first value on ([`Self::Rows`] until then)
     Integers(Vec<i64>),
     /// the state of a [`Holistic`] aggregate as C++ keeps it, read from an `AGGREGATE_STATE`
@@ -1231,6 +1235,12 @@ impl AggregateKind {
         )
     }
 
+    /// Whether the result is that of one of the rows, which the state keeps, rather than all of them
+    /// ([`AggregateState::Best`]): `arg_min`, `arg_max` and their variants that take NULLs.
+    pub fn keeps_best_row(self) -> bool {
+        arg_extreme_of(self).is_some()
+    }
+
     /// `StateInitialize`.
     pub fn initial_state(self) -> AggregateState {
         use AggregateKind::*;
@@ -1357,6 +1367,12 @@ fn state_to_value_of(
             _ => return Err(state_failure()),
         },
         S::Deviation(dev) => dev.value(),
+        S::Best(best) => match kind {
+            AggregateKind::Holistic(holistic) => {
+                super::holistic_states::from_rows(holistic, std::slice::from_ref(&best.1), layout)?
+            }
+            _ => return Err(state_failure()),
+        },
         S::Exported(value) => Value::clone(value),
         S::Integers(_) | S::User(_) => return Err(state_failure()),
     };
@@ -1892,6 +1908,8 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         AggregateState::List(Some(values)) => (7, values_list(values)?, Value::sql_null()),
         AggregateState::List(None) => (8, Value::sql_null(), Value::sql_null()),
         AggregateState::Rows(rows) => (9, values_list(rows)?, Value::sql_null()),
+        // read back as the rows it stands for
+        AggregateState::Best(best) => (9, values_list(std::slice::from_ref(&best.1))?, Value::sql_null()),
         AggregateState::Deviation(_)
         | AggregateState::Integers(_)
         | AggregateState::Exported(_)
@@ -2010,6 +2028,20 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
         (S::Deviation(mut a), S::Deviation(b)) => {
             a.combine(&b)?;
             S::Deviation(a)
+        }
+        // the one with the better key; of equal ones the left, as C++ combines `ArgMinMaxState`s
+        (S::Best(a), S::Best(b)) => {
+            let greatest = arg_extreme_of(kind).is_some_and(|(greatest, _)| greatest);
+            S::Best(if beats(b.0.as_deref(), a.0.as_deref(), greatest) {
+                b
+            } else {
+                a
+            })
+        }
+        (S::Best(a), S::Rows(b)) if !b.is_empty() => S::Rows(std::iter::once(a.1).chain(b).collect()),
+        (S::Rows(mut a), S::Best(b)) if !a.is_empty() => {
+            a.push(b.1);
+            S::Rows(a)
         }
         (S::Integers(mut a), S::Integers(b)) => {
             a.extend(b);
@@ -2343,6 +2375,9 @@ pub fn combine_state_values(left: &Value, right: &Value, ty: &LogicalType) -> Re
         let as_layout = |state: AggregateState| match state {
             AggregateState::Exported(value) => Ok(*value),
             AggregateState::Rows(rows) => super::holistic_states::from_rows(holistic, &rows, &layout),
+            AggregateState::Best(best) => {
+                super::holistic_states::from_rows(holistic, std::slice::from_ref(&best.1), &layout)
+            }
             _ => Err(state_failure()),
         };
         let combined = super::holistic_states::combine(
@@ -3729,6 +3764,50 @@ pub(crate) fn ordered_as_stored(ty: &LogicalType) -> bool {
 }
 
 /// The sort key both `min`/`max` and DISTINCT compare values by.
+/// Of `arg_min`, `arg_max` and their variants: whether the greatest key wins, and which rows count, as
+/// `holistic::arg_extreme` and `arg_extreme_nulls` pick theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgRows {
+    /// rows with both arguments
+    Both,
+    /// rows with a key
+    Keyed,
+    /// rows with a key, or the first row where none has one
+    KeyedElseFirst,
+}
+
+fn arg_extreme_of(kind: AggregateKind) -> Option<(bool, ArgRows)> {
+    use super::holistic::Holistic::*;
+    let AggregateKind::Holistic(holistic) = kind else {
+        return None;
+    };
+    Some(match holistic {
+        ArgMin => (false, ArgRows::Both),
+        ArgMax => (true, ArgRows::Both),
+        ArgMinNull => (false, ArgRows::Keyed),
+        ArgMaxNull => (true, ArgRows::Keyed),
+        ArgMinNullsLast => (false, ArgRows::KeyedElseFirst),
+        ArgMaxNullsLast => (true, ArgRows::KeyedElseFirst),
+        _ => return None,
+    })
+}
+
+/// Whether a row with the key `key` takes the place of the one with `have` in the state of an `arg_min` or `arg_max`
+/// that wants the greatest key or the least: a key beats none, and of equal keys the one there stays.
+fn beats(key: Option<&[u8]>, have: Option<&[u8]>, greatest: bool) -> bool {
+    match (key, have) {
+        (Some(key), Some(have)) => {
+            if greatest {
+                key > have
+            } else {
+                key < have
+            }
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 pub fn value_keys(input: &Vector, count: usize) -> Result<Vec<Vec<u8>>> {
     let instants = timetz_instants(input, count)?;
     create_sort_keys(
@@ -4738,6 +4817,7 @@ impl AggregateFunction {
             Holistic(super::holistic::Holistic::Median)
                 if self.export.is_none() && keep_integers(input, count, rows, states) => {}
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
+            Holistic(_) if self.update_best_rows(input, count, rows, states)? => {}
             Holistic(_) => {
                 for &(row, group) in rows {
                     let AggregateState::Rows(state) = &mut states[group] else {
@@ -4953,6 +5033,61 @@ impl AggregateFunction {
         Ok(true)
     }
 
+    /// [`Self::update`] of an `arg_min` or `arg_max`: each group keeps the row that decides its result
+    /// ([`AggregateState::Best`]), found by the sort keys of the second arguments, made for the chunk at once; a row
+    /// is copied out of the chunk only when it wins. False, with `states` untouched, for the other aggregates.
+    fn update_best_rows(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<bool> {
+        let Some((greatest, which)) = arg_extreme_of(self.kind) else {
+            return Ok(false);
+        };
+        if input.logical_type().id() != LogicalTypeId::Struct {
+            return Ok(false);
+        }
+        let mut input = input.clone();
+        input.flatten(count);
+        let [arg, by] = input.struct_children() else {
+            return Ok(false);
+        };
+        let keys = value_key_buffer(by, count)?;
+        let (arg, by) = (arg.to_unified(count), by.to_unified(count));
+        for &(row, group) in rows {
+            let keyed = by.validity.is_valid(by.sel.get(row));
+            let counts = match which {
+                ArgRows::Both => keyed && arg.validity.is_valid(arg.sel.get(row)),
+                ArgRows::Keyed => keyed,
+                ArgRows::KeyedElseFirst => true,
+            };
+            if !counts {
+                continue;
+            }
+            let key = keyed.then(|| &keys[row]);
+            let state = &mut states[group];
+            match state {
+                AggregateState::Rows(kept) if kept.is_empty() => {
+                    *state = AggregateState::Best(Box::new((key.map(<[u8]>::to_vec), input.get_value(row))));
+                }
+                AggregateState::Best(best) => {
+                    if beats(key, best.0.as_deref(), greatest) {
+                        let have = best.0.get_or_insert_with(Vec::new);
+                        have.clear();
+                        have.extend_from_slice(key.expect("a key beats"));
+                        best.1 = input.get_value(row);
+                    }
+                }
+                // (a state read back keeps its rows; they come first)
+                AggregateState::Rows(kept) => kept.push(input.get_value(row)),
+                _ => unreachable!("the state of an arg_min or arg_max"),
+            }
+        }
+        Ok(true)
+    }
+
     /// [`finalize`](Self::finalize) of each of `states`, stored in `column` from its first row on. An exported
     /// state's layout is worked out once for all of them, rather than once for each state.
     pub fn finalize_into(
@@ -5021,6 +5156,7 @@ impl AggregateFunction {
         let null = || Value::null(return_type.clone());
         Ok(match (self.kind, state) {
             (Holistic(kind), AggregateState::Rows(rows)) => finish(kind, rows, return_type)?,
+            (Holistic(kind), AggregateState::Best(best)) => finish(kind, std::slice::from_ref(&best.1), return_type)?,
             // what `add_states` added up
             (Holistic(super::holistic::Holistic::CombineAggr), state) => {
                 write_state(state_function(return_type)?.kind, state, return_type)?

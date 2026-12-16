@@ -166,3 +166,80 @@ fn row_numbers_follow_the_row_groups_read() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn functions_of_constant_columns_run_once_per_chunk() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    let files = Files::write(&mut conn, "functions", 20_001);
+    let scan = format!(
+        "read_parquet('{}/**/*.parquet', filename = true, hive_partitioning = false)",
+        files.0.display()
+    );
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads = {threads}")).unwrap();
+        // the name of each file, for all its rows
+        let sql = format!(
+            "SELECT parse_filename(filename) = parse_filename(filename, false, 'system'), \
+             parse_dirname(filename) = parse_dirname(filename), count(*) FROM {scan} GROUP BY ALL ORDER BY ALL"
+        );
+        assert_eq!(rows(&mut conn, &sql), [["true", "true", "20001"]]);
+        let sql = format!("SELECT parse_filename(filename, true), count(*) FROM {scan} GROUP BY 1 ORDER BY 1");
+        assert_eq!(
+            rows(&mut conn, &format!("SELECT count(DISTINCT filename) FROM {scan}")),
+            [["2"]]
+        );
+        let names = rows(&mut conn, &sql);
+        // both partitions' files have the same name
+        assert_eq!(names.len(), 1);
+        assert!(
+            names
+                .iter()
+                .all(|row| !row[0].contains('/') && !row[0].ends_with(".parquet"))
+        );
+        assert_eq!(
+            names.iter().map(|row| row[1].parse::<usize>().unwrap()).sum::<usize>(),
+            20_001
+        );
+        // the result of a function of constants is a constant
+        let sql = format!("SELECT DISTINCT vector_type(parse_filename(filename)) FROM {scan}");
+        assert_eq!(rows(&mut conn, &sql), [["CONSTANT_VECTOR"]]);
+        // a function of a constant and a column still runs on every row
+        let sql = format!("SELECT count(DISTINCT concat(parse_filename(filename), i)) FROM {scan}");
+        assert_eq!(rows(&mut conn, &sql), [["20001"]]);
+        // a volatile function of a constant does too
+        let sql = format!("SELECT count(DISTINCT gen_random_uuid()::VARCHAR || filename) > 20000 FROM {scan}");
+        assert_eq!(rows(&mut conn, &sql), [["true"]]);
+    }
+}
+
+#[test]
+fn a_group_by_of_constant_keys_takes_each_chunk_whole() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    let files = Files::write(&mut conn, "group_by", 20_001);
+    let scan = format!(
+        "read_parquet('{}/**/*.parquet', filename = true, hive_partitioning = false)",
+        files.0.display()
+    );
+    // the rows of a file are those of one `i % 2`: 0, 2, .., 20000 in one, 1, 3, .., 19999 in the other
+    let expected = [
+        ["10000", "100000000", "1", "19999", "10000.0", "10000", "10000"],
+        ["10001", "100010000", "0", "20000", "10000.0", "10001", "10001"],
+    ];
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads = {threads}")).unwrap();
+        for key in ["filename", "parse_filename(parse_dirpath(filename))"] {
+            let sql = format!(
+                "SELECT count(*), sum(i), min(i), max(i), avg(i), count(DISTINCT s), count(s) FILTER (WHERE i >= 0) \
+                 FROM {scan} GROUP BY {key} ORDER BY 1"
+            );
+            assert_eq!(rows(&mut conn, &sql), expected, "{key}, {threads} threads");
+        }
+        // a constant key beside a column: the rows still go to the groups of their column
+        let sql = format!("SELECT count(*), sum(c) FROM (SELECT count(*) AS c FROM {scan} GROUP BY filename, i % 3)");
+        assert_eq!(rows(&mut conn, &sql), [["6", "20001"]]);
+        // a NULL key is a group as any other
+        let sql = "SELECT k, count(*), sum(i) FROM (SELECT CAST(NULL AS INTEGER) AS k, i FROM range(5000) t(i)) \
+                   GROUP BY k";
+        assert_eq!(rows(&mut conn, sql), [["NULL", "5000", "12497500"]]);
+    }
+}

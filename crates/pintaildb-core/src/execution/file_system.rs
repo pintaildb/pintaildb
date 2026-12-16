@@ -338,6 +338,17 @@ pub fn try_glob(pattern: &str) -> Result<Vec<String>> {
     Ok(local_glob(pattern))
 }
 
+/// [`try_glob`] as the files are found (`GlobMultiFileList`): a remote file system's listing a page at a time, the
+/// local files at once.
+pub fn try_glob_files(pattern: &str) -> Result<Box<dyn pintaildb_common::file_system::GlobFiles>> {
+    if pintaildb_common::file_system::is_remote(pattern) {
+        return file_system().glob_files(pattern, &*opener());
+    }
+    Ok(Box::new(pintaildb_common::file_system::FoundFiles(Some(local_glob(
+        pattern,
+    )))))
+}
+
 fn local_glob(pattern: &str) -> Vec<String> {
     let expanded = expand_path(pattern);
     let pattern = expanded.as_str();
