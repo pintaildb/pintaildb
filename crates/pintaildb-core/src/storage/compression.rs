@@ -2129,6 +2129,9 @@ pub fn segment_info(compression: u8, segment: &[u8], count: usize) -> Result<Opt
 /// The fixed part of an ALPRD segment.
 const ALPRD_HEADER: usize = 7;
 pub(crate) const ALP_VECTOR_SIZE: usize = 1024;
+
+/// The bytes [`decode_alp_vector`] unpacks a vector's integers into.
+pub(crate) const ALP_VECTOR_BYTES: usize = ALP_VECTOR_SIZE * 8;
 /// `AlpConstants::MAX_BIT_WIDTH`: the encoded values are 64 bits wide.
 const ALP_MAX_BIT_WIDTH: usize = 64;
 
@@ -2280,7 +2283,7 @@ pub const ALP_FRAC_F32: [f32; 11] = [
 pub fn scan_alp(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
     fn scan<F: AlpFloat>(segment: &[u8], count: usize, out: &mut Vec<u8>) -> Result<()> {
         let mut values = [F::default(); ALP_VECTOR_SIZE];
-        let mut encoded = vec![0; ALP_VECTOR_SIZE];
+        let mut encoded = vec![0; ALP_VECTOR_BYTES];
         for vector in alp_vectors(segment, count, 4, "ALP")? {
             let (rows, vector) = vector?;
             decode_alp_vector(vector, rows, &mut values[..rows], &mut encoded)?;
@@ -2350,18 +2353,30 @@ impl AlpFloat for f32 {
 }
 
 /// One vector of an ALP segment (`AlpScanState::LoadVector`, `AlpDecompression::Decompress`): its values into `out`,
-/// which has room for exactly its rows. The integers are unpacked first, into `encoded` (of [`ALP_VECTOR_SIZE`]), and
-/// then turned into floats in a loop of nothing else.
+/// which has room for exactly its rows. The integers are unpacked first, frame added, into `encoded` (8 bytes each,
+/// [`ALP_VECTOR_BYTES`] in all), and then turned into floats in a loop of nothing else.
 pub(crate) fn decode_alp_vector<F: AlpFloat>(
+    vector: &[u8],
+    rows: usize,
+    out: &mut [F],
+    encoded: &mut [u8],
+) -> Result<()> {
+    decode_alp_vector_runs(vector, rows, out, encoded, true)
+}
+
+/// [`decode_alp_vector`], with the runs of 32 unpacked in one pass only where `runs` (all of them one by one where
+/// not, as on machines without NEON).
+fn decode_alp_vector_runs<F: AlpFloat>(
     mut vector: &[u8],
     rows: usize,
     out: &mut [F],
-    encoded: &mut [u64],
+    encoded: &mut [u8],
+    runs: bool,
 ) -> Result<()> {
     const UNCOMPRESSED_MODE: u8 = 255;
     const CODEC: &str = "ALP";
     const VECTOR: &str = "ALP vector";
-    if out.len() != rows || rows > ALP_VECTOR_SIZE || encoded.len() < rows {
+    if out.len() != rows || rows > ALP_VECTOR_SIZE || encoded.len() < rows * 8 {
         return Err(alp_corrupt(CODEC, &format!("vector of {rows} rows")));
     }
     let width = F::WIDTH;
@@ -2401,28 +2416,39 @@ pub(crate) fn decode_alp_vector<F: AlpFloat>(
             &format!("bit width {bit_width} exceeds {ALP_MAX_BIT_WIDTH}"),
         ));
     }
+    // the packed integers and what follows them in the vector: the runs of 32 with room to read past them are
+    // unpacked with the frame added in one pass, where they go
+    let after = vector;
     let packed = advance(&mut vector, packed_size(rows, bit_width), VECTOR)?;
     let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), width, rows, CODEC)?;
 
+    let encoded = &mut encoded[..rows * 8];
+    let direct = if runs {
+        direct_runs(after, rows, bit_width, 8) * ALGORITHM_GROUP_SIZE
+    } else {
+        0
+    };
+    if direct > 0 {
+        unpack_runs(after, bit_width, frame, None, 8, &mut encoded[..direct * 8]);
+    }
+    let (rest, rest_rows) = (&packed[direct * bit_width / 8..], rows - direct);
+    let mut slots = encoded[direct * 8..].as_chunks_mut::<8>().0.iter_mut();
     if bit_width <= 57 {
-        let mut unpacked = 0;
-        unpack_groups(packed, rows, bit_width, |group| {
-            let take = group.len().min(rows - unpacked);
-            encoded[unpacked..unpacked + take].copy_from_slice(&group[..take]);
-            unpacked += take;
+        unpack_groups(rest, rest_rows, bit_width, |group| {
+            // the group first: a `zip` takes from its first iterator before it finds its second at an end
+            for (&value, slot) in group.iter().zip(slots.by_ref()) {
+                *slot = value.wrapping_add(frame).to_le_bytes();
+            }
         });
     } else {
-        for (slot, value) in encoded
-            .iter_mut()
-            .zip(unpack(packed, rows, bit_width, "an ALP vector")?)
-        {
-            *slot = value as u64;
+        for (slot, value) in slots.zip(unpack(rest, rest_rows, bit_width, "an ALP vector")?) {
+            *slot = (value as u64).wrapping_add(frame).to_le_bytes();
         }
     }
     let factor = 10i64.wrapping_pow(u32::from(factor));
     let exponent = usize::from(exponent);
-    for (value, &encoded) in out.iter_mut().zip(&encoded[..rows]) {
-        *value = F::decode(encoded.wrapping_add(frame) as i64, factor, exponent);
+    for (value, encoded) in out.iter_mut().zip(encoded.as_chunks::<8>().0) {
+        *value = F::decode(u64::from_le_bytes(*encoded) as i64, factor, exponent);
     }
     for (value, position) in values.chunks_exact(width).zip(positions) {
         out[position] = F::from_le(value);
@@ -3182,6 +3208,52 @@ impl DictFsstSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ALP segments the writer makes scan back to the same floats, bit for bit: vectors whose runs of 32 are unpacked
+    /// where they go and those whose rest goes value by value, at bit widths around the 25 of the fast unpacking,
+    /// with exceptions, a last vector in part, and FLOATs.
+    #[test]
+    fn alp_segments_scan_back_to_their_floats() {
+        let mut cases: Vec<Vec<f64>> = Vec::new();
+        for digits in [1u32, 4, 6, 7, 8, 9, 12] {
+            let modulus = 10f64.powi(digits as i32);
+            for rows in [1usize, 31, 33, 1000, 1024, 1056, 3000] {
+                cases.push(
+                    (0..rows)
+                        .map(|i| match i % 97 {
+                            13 => f64::NAN,
+                            41 => 1e300,
+                            _ => ((i as f64 * 7919.0) % modulus) / 100.0,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        for values in cases {
+            let data: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+            let mut scanned = Vec::new();
+            let mut one_by_one = Vec::new();
+            for (segment, count) in crate::storage::encode::encode_alp(&data, 8, 262_144, true) {
+                scan_alp(&segment, count, 8, &mut scanned).unwrap();
+                // and every vector without the runs that NEON unpacks at once, as other machines decode them
+                let mut doubles = [0f64; ALP_VECTOR_SIZE];
+                let mut encoded = vec![0; ALP_VECTOR_BYTES];
+                for vector in alp_vectors(&segment, count, 4, "ALP").unwrap() {
+                    let (rows, vector) = vector.unwrap();
+                    decode_alp_vector_runs(vector, rows, &mut doubles[..rows], &mut encoded, false).unwrap();
+                    one_by_one.extend(doubles[..rows].iter().flat_map(|value| value.to_le_bytes()));
+                }
+            }
+            assert_eq!(scanned, data, "{} doubles", values.len());
+            assert_eq!(one_by_one, data, "{} doubles one by one", values.len());
+            let floats: Vec<u8> = values.iter().flat_map(|&value| (value as f32).to_le_bytes()).collect();
+            let mut scanned = Vec::new();
+            for (segment, count) in crate::storage::encode::encode_alp(&floats, 4, 262_144, true) {
+                scan_alp(&segment, count, 4, &mut scanned).unwrap();
+            }
+            assert_eq!(scanned, floats, "{} floats", values.len());
+        }
+    }
 
     /// A sequence of each width is the 128-bit `frame + delta * row` cut to the width, wrapping, as the scan of a
     /// CONSTANT_DELTA group pushes it value by value; a delta of 0 is a constant.
