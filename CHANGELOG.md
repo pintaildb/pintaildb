@@ -39,6 +39,11 @@
   `auto_fallback_to_full_download = false` it is C++'s error (`Content-Length from server mismatches requested
   range …`), and so it is for S3 files, which C++ never reads that way; a whole file of another size than its HEAD
   said is C++'s error too.
+- `glob(...)` finds its files as the query runs, a page of an S3 listing at a time, as C++ does: `SELECT * FROM
+  glob('s3://bucket/**') LIMIT 10` lists only the first page of a large bucket, where it listed the whole bucket at
+  bind. `read_parquet` and the other readers still list a glob whole. EXPLAIN shows `glob(...)`, and a table function
+  a client registered, as a box named after the function with a `Function:` line, as C++ does, where it was
+  `Table Scan`.
 
 ### Performance
 

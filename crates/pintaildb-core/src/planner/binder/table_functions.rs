@@ -413,19 +413,29 @@ impl Binder<'_> {
                 if value.is_null() {
                     return Err(Error::new(ErrorKind::Parser, "glob cannot take NULL list as parameter"));
                 }
-                // a list of patterns: the files of each, in turn; a file given as a STRUCT is taken as it is
+                // a list of patterns: the files of each, in turn; a file given as a STRUCT is taken as it is. The
+                // files are found as the scan runs (`GlobMultiFileList`).
                 let patterns = super::copy::file_list(&value, "glob")?;
-                let mut files = Vec::new();
-                for (pattern, literal) in &patterns {
+                for (pattern, _) in &patterns {
                     self.check_file_access(pattern)?;
-                    let found = if *literal {
-                        vec![pattern.clone()]
-                    } else {
-                        crate::execution::file_system::try_glob(pattern)?
-                    };
-                    files.extend(found.iter().map(|file| format!("'{}'", file.replace('\'', "''"))));
                 }
-                format!("SELECT unnest([{}]::VARCHAR[]) AS file", files.join(", "))
+                let scan = crate::function::udf::UserTableScan {
+                    name: "GLOB".to_string(),
+                    scan: crate::execution::glob_scan::scan(patterns),
+                    // no `cardinality` function: `LogicalGet::EstimateCardinality` takes one row
+                    cardinality: Some((1, false)),
+                    projection_pushdown: false,
+                    projection: None,
+                };
+                return self
+                    .bind_scan(
+                        table_ref,
+                        &name,
+                        vec!["file".to_string()],
+                        vec![LogicalType::VARCHAR],
+                        scan,
+                    )
+                    .map(Some);
             }
             // `ExecuteSqlTableFunction::Bind`: the statement of the document, run as a subquery
             "json_execute_serialized_sql" => {
@@ -453,6 +463,44 @@ impl Binder<'_> {
         };
         let select = parse_select(&sql, "Expected a single SELECT statement")?;
         self.bind_rewritten(&select, table_ref, &name).map(Some)
+    }
+
+    /// `LogicalGet` of a built-in table function that `scan` runs, as a table called `name` (or the alias).
+    fn bind_scan(
+        &mut self,
+        table_ref: &TableRef,
+        name: &str,
+        names: Vec<String>,
+        types: Vec<LogicalType>,
+        scan: crate::function::udf::UserTableScan,
+    ) -> Result<LogicalOperator> {
+        let alias = if table_ref.alias.is_empty() {
+            name.to_string()
+        } else {
+            table_ref.alias.clone()
+        };
+        let names = Self::alias_columns(table_ref, &alias, names)?;
+        let table_index = self.generate_table_index();
+        self.bind_context.add_binding(super::Binding {
+            name_index: Default::default(),
+            alias,
+            schema: None,
+            catalog: None,
+            table_index,
+            names,
+            types: types.clone(),
+            row_id: None,
+            virtual_columns: Vec::new(),
+            generated: Vec::new(),
+        });
+        Ok(LogicalOperator::new(
+            LogicalOperatorKind::UserTableScan {
+                table_index,
+                types,
+                scan,
+            },
+            vec![],
+        ))
     }
 
     /// `ColumnDataRef`: rows the client holds, read as a table called `name` (or the alias).
