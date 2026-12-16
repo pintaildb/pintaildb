@@ -1651,6 +1651,105 @@ fn a_glob_lists_only_the_pages_a_query_needs() {
     assert_eq!(b.lists.load(Ordering::SeqCst), 0);
 }
 
+/// `read_parquet` of a glob binds on its first file and reads the rest as the scan comes to them
+/// (`GlobMultiFileList`): a query that stops early lists only the pages it needs, beyond the 500 files the
+/// cardinality estimate counts (`GetFileCount(500)`), and opens only the files it reads.
+#[test]
+fn read_parquet_lists_and_opens_only_the_files_a_query_needs() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    let dir = std::env::temp_dir().join(format!("pintail-lazy-parquet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("t.parquet");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i FROM range(10)) TO '{}'",
+            local.display()
+        ))
+        .unwrap();
+    let data = std::fs::read(&local).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    for file in 0..1200 {
+        server.put(&format!("bucket/flat/f{file:04}.parquet"), data.clone());
+    }
+    for file in 0..300 {
+        server.put(&format!("bucket/hive/k={}/f{file:04}.parquet", file % 3), data.clone());
+    }
+    let b = &server.behaviour;
+    b.list_page_size.store(100, Ordering::SeqCst);
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET s3_allow_recursive_globbing = false",
+            server.port
+        ))
+        .unwrap();
+    let mut run = |query: &str| {
+        b.lists.store(0, Ordering::SeqCst);
+        b.targets.lock().unwrap().clear();
+        let result = connection.query(query).unwrap();
+        let rows: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        let opened: std::collections::BTreeSet<String> = b
+            .targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|target| !target.contains("list-type=2"))
+            .map(|target| target.split('?').next().unwrap().to_string())
+            .collect();
+        (rows, b.lists.load(Ordering::SeqCst), opened.len())
+    };
+    let flat = "read_parquet('s3://bucket/flat/*.parquet')";
+    // the whole glob is listed and every file read
+    let (rows, lists, opened) = run(&format!("SELECT count(*)::VARCHAR FROM {flat}"));
+    assert_eq!((rows, lists, opened), (vec!["12000".to_string()], 12, 1200));
+    // the first rows: the first page, and no more files than it found (the read-ahead opens those it may ahead of
+    // the scan, of the files found: `FETCH_IF_AVAILABLE`)
+    let (rows, lists, opened) = run(&format!("SELECT i::VARCHAR FROM {flat} LIMIT 3"));
+    assert_eq!(
+        (rows, lists),
+        (vec!["0".to_string(), "1".to_string(), "2".to_string()], 1)
+    );
+    assert!(opened <= 100, "{opened} files opened");
+    // hive partitions are detected from every file, as C++ does when the first has them
+    let (rows, lists, _) = run("SELECT k::VARCHAR FROM read_parquet('s3://bucket/hive/*/*.parquet') LIMIT 1");
+    assert_eq!((rows, lists), (vec!["0".to_string()], 3));
+    // and union_by_name reads the schema of every file
+    let (rows, lists, _) = run(&format!(
+        "SELECT i::VARCHAR FROM read_parquet('s3://bucket/flat/*.parquet', union_by_name = true) LIMIT 1"
+    ));
+    assert_eq!((rows, lists), (vec!["0".to_string()], 12));
+    // a pattern that finds nothing is the bind's error; a later one, the scan's
+    let message = connection
+        .query("SELECT * FROM read_parquet('s3://bucket/none/*.parquet')")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("No files found that match the pattern \"s3://bucket/none/*.parquet\""),
+        "{message}"
+    );
+    let message = connection
+        .query(&format!(
+            "SELECT count(*) FROM read_parquet(['s3://bucket/flat/f000*.parquet', 's3://bucket/none/*.parquet'])"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("No files found that match the pattern \"s3://bucket/none/*.parquet\""),
+        "{message}"
+    );
+}
+
 #[test]
 fn globs_list_by_directory_when_directories_are_dense() {
     let server = TestServer::start();

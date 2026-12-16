@@ -44,6 +44,10 @@
   bind. `read_parquet` and the other readers still list a glob whole. EXPLAIN shows `glob(...)`, and a table function
   a client registered, as a box named after the function with a `Function:` line, as C++ does, where it was
   `Table Scan`.
+- `read_parquet` of a glob binds on its first file and finds the rest as the scan comes to them, as C++ does:
+  `SELECT * FROM read_parquet('s3://bucket/**/*.parquet') LIMIT 10` lists the first page of the bucket, where it
+  listed the whole bucket before the first row. A hive-partitioned glob,
+  `union_by_name`, and a scan on several threads still list every file.
 
 ### Performance
 

@@ -745,7 +745,12 @@ fn push_into(
 
 /// The files of a multi-file scan, with the columns that have one value for each of them.
 pub(crate) trait FileList {
-    fn paths(&self) -> Vec<String>;
+    /// Every file, or none where they could not all be listed (the scan reports why).
+    fn paths(&self) -> Option<Vec<String>>;
+    /// The first file, which tells which columns a file gives one value for.
+    fn first_path(&self) -> Option<String> {
+        self.paths()?.into_iter().next()
+    }
     /// The value of output column `at` in the file at `path`, if it is the same for all its rows.
     fn known_value(&self, at: usize, path: &str) -> Option<Value>;
     /// Keeps the files `keep` says, as filters `file_filters` left them of `total`.
@@ -756,8 +761,11 @@ pub(crate) trait FileList {
 }
 
 impl FileList for crate::execution::parquet::ParquetScanData {
-    fn paths(&self) -> Vec<String> {
-        self.files.clone()
+    fn paths(&self) -> Option<Vec<String>> {
+        self.files.all().ok()
+    }
+    fn first_path(&self) -> Option<String> {
+        self.files.first().ok().flatten()
     }
     fn known_value(&self, at: usize, path: &str) -> Option<Value> {
         crate::execution::parquet::ParquetScanData::known_value(self, at, path)
@@ -767,16 +775,19 @@ impl FileList for crate::execution::parquet::ParquetScanData {
         if keep.first() == Some(&false) && !self.union_by_name && self.files_for_stats == 0 {
             self.initial_reader_pruned = true;
         }
+        // the files kept are a list of their own, which the memo of the statistics tells from the one before
         let mut keep = keep.iter();
-        self.files.retain(|_| keep.next().copied().unwrap_or(true));
+        let mut files = self.files.known();
+        files.retain(|_| keep.next().copied().unwrap_or(true));
+        self.files = crate::execution::multi_file::FileList::new(files);
         self.file_filters.push_str(file_filters);
         self.total_files = Some(total);
     }
 }
 
 impl FileList for crate::execution::csv::CsvScanData {
-    fn paths(&self) -> Vec<String> {
-        self.files.iter().map(|file| file.path.clone()).collect()
+    fn paths(&self) -> Option<Vec<String>> {
+        Some(self.files.iter().map(|file| file.path.clone()).collect())
     }
     fn known_value(&self, at: usize, path: &str) -> Option<Value> {
         crate::execution::json_scan::known_value(
@@ -804,8 +815,8 @@ impl FileList for crate::execution::csv::CsvScanData {
 }
 
 impl FileList for crate::execution::json_scan::JsonScanData {
-    fn paths(&self) -> Vec<String> {
-        self.files.clone()
+    fn paths(&self) -> Option<Vec<String>> {
+        Some(self.files.clone())
     }
     fn known_value(&self, at: usize, path: &str) -> Option<Value> {
         crate::execution::json_scan::JsonScanData::known_value(self, at, path)
@@ -851,10 +862,12 @@ fn prune_files_by_zones(
             (!subquery).then_some((conjunct, positioned))
         })
         .collect();
-    if filters.is_empty() {
+    if filters.is_empty() || scan.file_zones.is_empty() {
         return;
     }
-    let paths = scan.files.clone();
+    let Ok(paths) = scan.files.all() else {
+        return;
+    };
     let mut keep = vec![true; paths.len()];
     let mut applied = vec![false; filters.len()];
     for (path, keep) in paths.iter().zip(keep.iter_mut()) {
@@ -892,18 +905,24 @@ fn prune_files_by_zones(
 /// are worked out for each file, those of the files they are false for are left out, and the filters that could
 /// be worked out for every file are no longer needed.
 fn prune_files(scan: &mut impl FileList, bindings: &[ColumnBinding], conjuncts: &mut Vec<BoundExpr>) {
-    let paths = scan.paths();
-    let Some(first) = paths.first() else {
+    if conjuncts.is_empty() {
+        return;
+    }
+    let Some(first) = scan.first_path() else {
         return;
     };
     let known: Vec<ColumnBinding> = bindings
         .iter()
         .copied()
-        .filter(|b| scan.known_value(b.column_index, first).is_some())
+        .filter(|b| scan.known_value(b.column_index, &first).is_some())
         .collect();
-    if known.is_empty() || conjuncts.is_empty() {
+    if known.is_empty() {
         return;
     }
+    // only now every file: a filter may leave some out
+    let Some(paths) = scan.paths() else {
+        return;
+    };
     let mut keep = vec![true; paths.len()];
     let mut file_filters = String::new();
     let mut pruned = Vec::new();
