@@ -15,7 +15,9 @@ use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchR
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::Type;
-use pintaildb_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time, TimeTz, Timestamp};
+use pintaildb_common::types::{
+    Date, Interval, LogicalType, LogicalTypeId, PhysicalType, StringT, Time, TimeTz, Timestamp,
+};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -49,7 +51,8 @@ pub type FileZones = Arc<std::collections::HashMap<String, Vec<(usize, crate::ca
 /// What `read_parquet` found and was told.
 #[derive(Debug, Clone)]
 pub struct ParquetScanData {
-    pub files: Vec<String>,
+    /// the files, found as they are asked for: see [`crate::execution::multi_file::FileList`]
+    pub files: crate::execution::multi_file::FileList,
     /// the footers of the files, each parsed once for the query: see [`Footers`]
     pub footers: Footers,
     /// the statistics of the columns from those footers, each worked out once for the query: see
@@ -2594,7 +2597,7 @@ fn open_file(
                 "Failed to read file \"{path}\": schema mismatch in glob: column \"{name}\" was read from the \
                  original file \"{}\", but could not be found in file \"{path}\".\nCandidate names: {}\nIf you are \
                  trying to read files with different schemas, try setting union_by_name=True",
-                scan.files[0],
+                scan.files.path(0),
                 names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "),
             )));
         }
@@ -3137,6 +3140,33 @@ fn dictionary_slot(
     &mut dictionaries[index]
 }
 
+/// The lengths in bytes of the strings of `vector`, as BIGINT: what a pushed-down `strlen` or `octet_length` of the
+/// column reads.
+fn byte_lengths(vector: &Vector, count: usize) -> Result<Vector> {
+    let mut lengths = Vector::new(LogicalType::BIGINT, count);
+    if vector.physical_type() != PhysicalType::Varchar {
+        for row in 0..count {
+            let length = match vector.get_value(row).data() {
+                ValueData::Bytes(bytes) => Value::bigint(bytes.len() as i64),
+                _ => Value::null(LogicalType::BIGINT),
+            };
+            lengths.set_value(row, &length)?;
+        }
+        return Ok(lengths);
+    }
+    let unified = vector.to_unified(count);
+    let strings = unified.data::<StringT>();
+    for (row, slot) in lengths.data_mut::<i64>()[..count].iter_mut().enumerate() {
+        *slot = strings[unified.sel.get(row)].len() as i64;
+    }
+    for row in 0..count {
+        if !unified.is_valid(row) {
+            lengths.validity_mut().set_invalid(row);
+        }
+    }
+    Ok(lengths)
+}
+
 /// The chunk of a batch: the scan's own columns, then its file row numbers, file name and hive partitions. With
 /// `compact`, only the own columns `needed` are there, and [`compact_position`] says where a column is.
 fn batch_chunk(
@@ -3263,15 +3293,7 @@ fn batch_chunk(
         };
         let mut vector = vector;
         if scan.byte_lengths.contains(&index) {
-            let mut lengths = Vector::new(LogicalType::BIGINT, count);
-            for row in 0..count {
-                let length = match vector.get_value(row).data() {
-                    ValueData::Bytes(bytes) => Value::bigint(bytes.len() as i64),
-                    _ => Value::null(LogicalType::BIGINT),
-                };
-                lengths.set_value(row, &length)?;
-            }
-            columns.push(lengths);
+            columns.push(byte_lengths(&vector, count)?);
             continue;
         }
         if shredded {
@@ -3843,7 +3865,7 @@ impl PhysicalParquetScan {
                 if !self.start_job(read_ahead, &mut job)? {
                     return Ok(());
                 }
-                let path = &self.scan.files[job.state.file];
+                let path = &self.scan.files.path(job.state.file);
                 loop {
                     let Some(reader) = job.state.reader.as_mut() else {
                         return Ok(());
@@ -3863,7 +3885,7 @@ impl PhysicalParquetScan {
             return result;
         }
         let (file, group) = shared.morsels[index];
-        let path = &self.scan.files[file];
+        let path = &self.scan.files.path(file);
         if join_filters_rule_out(&self.scan, self.filter.as_ref(), path)? {
             return Ok(());
         }
@@ -4473,7 +4495,6 @@ impl PhysicalParquetScan {
     /// async threads, and the front one waited for here, in the order of the claims.
     #[allow(clippy::type_complexity)]
     fn claim(&self, read_ahead: &ReadAheadScan) -> Result<Option<(usize, usize, Option<usize>, Option<OpenedFile>)>> {
-        let count = self.scan.files.len();
         let mut cursor = read_ahead.cursor.lock();
         match &mut *cursor {
             Cursor::Morsels { morsels, next } => {
@@ -4484,7 +4505,7 @@ impl PhysicalParquetScan {
                 *next += 1;
                 // the files before are no longer claimed: the jobs that have them keep them open
                 read_ahead.files.states.lock().retain(|&at, _| at >= file);
-                self.schedule_file_opens(read_ahead, file, count)?;
+                self.schedule_file_opens(read_ahead, file)?;
                 let opened = self.wait_for_open(read_ahead, file)?.map(|(opened, _)| opened);
                 Ok(Some((batch, file, group, opened)))
             }
@@ -4493,11 +4514,12 @@ impl PhysicalParquetScan {
                 pending,
                 next_batch,
             } => loop {
-                if *file >= count {
+                // `GetFile`: the next file, listed if it takes that
+                if self.scan.files.get(*file)?.is_none() {
                     return Ok(None);
                 }
                 if pending.is_none() {
-                    self.schedule_file_opens(read_ahead, *file, count)?;
+                    self.schedule_file_opens(read_ahead, *file)?;
                     let Some((_, groups)) = self.wait_for_open(read_ahead, *file)? else {
                         read_ahead.files.states.lock().remove(file);
                         *file += 1;
@@ -4526,22 +4548,23 @@ impl PhysicalParquetScan {
     }
 
     /// `ScheduleFileOpens`: the files from `from` on not opened yet are opened on the async threads, the first of
-    /// them always, so the scan gets on, and then as many as the read-ahead keeps open ahead of it.
-    fn schedule_file_opens(&self, read_ahead: &ReadAheadScan, from: usize, count: usize) -> Result<()> {
+    /// them always, so the scan gets on, and then as many as the read-ahead keeps open ahead of it, of those found
+    /// already (`FETCH_IF_AVAILABLE`: it lists no more for them).
+    fn schedule_file_opens(&self, read_ahead: &ReadAheadScan, from: usize) -> Result<()> {
         let mut states = read_ahead.files.states.lock();
         let mut at = from;
         let mut ahead = 0;
         let mut progress = false;
         while !progress || read_ahead.read_ahead.can_schedule_open(ahead) {
-            if at >= count {
+            let Some(path) = self.scan.files.found(at) else {
                 return Ok(());
-            }
+            };
             let file = at;
             at += 1;
             match states.get(&file) {
                 None => {
                     // `TrySkipFileFromFilters`
-                    if join_filters_rule_out(&self.scan, self.filter.as_ref(), &self.scan.files[file])? {
+                    if join_filters_rule_out(&self.scan, self.filter.as_ref(), &path)? {
                         states.insert(file, FileOpen::Skipped);
                         continue;
                     }
@@ -4574,7 +4597,7 @@ impl PhysicalParquetScan {
         let delay = u64::try_from(crate::execution::file_system::local_delay().as_millis()).unwrap_or(u64::MAX);
         let file_system = crate::execution::file_system::current_file_system();
         let work = move || {
-            let path = &scan.files[file];
+            let path = &scan.files.path(file);
             let run = || -> Result<(OpenedFile, usize)> {
                 let (metadata, _) = scan.footers.metadata(path)?;
                 let (mut opened, _) = open_reader(&scan, file, path)?;
@@ -4656,7 +4679,7 @@ impl PhysicalParquetScan {
         let Some((batch, file, group, opened)) = self.claim(read_ahead)? else {
             return Ok(Produced::Done);
         };
-        let path = &self.scan.files[file];
+        let path = &self.scan.files.path(file);
         let logger = read_ahead.logger.as_ref();
         let mut job = ScanJob {
             state: ParquetScanState {
@@ -4728,7 +4751,7 @@ impl PhysicalParquetScan {
         if job.state.reader.is_none() {
             return Ok(false);
         }
-        let path = &self.scan.files[job.state.file];
+        let path = &self.scan.files.path(job.state.file);
         let logger = read_ahead.logger.as_ref();
         if read_ahead.top_n
             && let Some(group) = job.group
@@ -4750,7 +4773,7 @@ impl PhysicalParquetScan {
 
     /// `FinishRowGroup` of a job, and what its row group told prefetching kept for the jobs after.
     fn finish_job(&self, read_ahead: &ReadAheadScan, mut job: ScanJob) {
-        let path = &self.scan.files[job.state.file];
+        let path = &self.scan.files.path(job.state.file);
         job.state.reader = None;
         job.state.memory = None;
         self.finish_row_group(&mut job.state, path, read_ahead.logger.as_ref());
@@ -4799,7 +4822,7 @@ impl PhysicalParquetScan {
                 state.job = Some(Box::new(job));
             }
             let job = state.job.as_mut().expect("just set");
-            let path = &self.scan.files[job.state.file];
+            let path = &self.scan.files.path(job.state.file);
             let next = match job.state.reader.as_mut() {
                 Some(reader) => guarded(path, || Ok(reader.next()))?,
                 None => None,
@@ -4864,7 +4887,8 @@ impl PhysicalOperator for PhysicalParquetScan {
     }
     fn row_groups_scanned(&self) -> Option<(usize, usize)> {
         let (mut scanned, mut total) = (0, 0);
-        for path in &self.scan.files {
+        // the files found: those the scan came to, or every one
+        for path in &self.scan.files.known() {
             let (metadata, _) = self.scan.footers.metadata(path).ok()?;
             let groups = metadata.num_row_groups();
             total += groups;
@@ -4900,7 +4924,9 @@ impl PhysicalOperator for PhysicalParquetScan {
             return None;
         }
         let mut morsels = Vec::new();
-        for (file, path) in self.scan.files.iter().enumerate() {
+        // the files at once: every one is listed (an error is the scan's, read in order)
+        let files = self.scan.files.all().ok()?;
+        for (file, path) in files.iter().enumerate() {
             // a file that can't be read gives its error where the files are read in order
             let (metadata, _) = self.scan.footers.metadata(path).ok()?;
             match metadata.num_row_groups() {
@@ -4926,6 +4952,11 @@ impl PhysicalOperator for PhysicalParquetScan {
             read_ahead,
         };
         Some((Box::new(shared), count))
+    }
+    /// A morsel is a row group, unless files are read ahead: then each morsel claims the next job.
+    fn morsel_unit(&self, state: &super::physical::SharedSourceState) -> Option<usize> {
+        let shared: &ParallelParquetScan = state.downcast_ref().expect("parallel parquet scan state");
+        shared.read_ahead.is_none().then_some(1)
     }
     fn parallel_chunks(
         &self,
@@ -4955,9 +4986,10 @@ impl PhysicalOperator for PhysicalParquetScan {
             return self.get_data_read_ahead(state, &read_ahead);
         }
         loop {
-            let Some(path) = self.scan.files.get(state.file) else {
+            let Some(path) = self.scan.files.get(state.file)? else {
                 return Ok(None);
             };
+            let path = &path;
             if state.reader.is_none() {
                 if state.pending_groups.is_none() && join_filters_rule_out(&self.scan, self.filter.as_ref(), path)? {
                     state.file += 1;
@@ -5858,7 +5890,7 @@ pub struct StatisticsMemo(Arc<Mutex<MemoizedStatistics>>);
 
 #[derive(Default)]
 struct MemoizedStatistics {
-    files: Vec<String>,
+    files: Option<crate::execution::multi_file::FileList>,
     files_for_stats: usize,
     columns: HashMap<usize, Option<crate::catalog::ColumnStatistics>>,
     /// what comes after the files' columns (`file_row_number`), once worked out
@@ -5983,12 +6015,17 @@ pub type PartitionStatistics = (u64, Vec<Option<crate::catalog::ColumnZone>>, bo
 /// of the file, and whether all the columns' bounds are exact (`ParquetPartitionRowGroup::MinMaxIsExact`).
 pub fn partition_statistics(scan: &ParquetScanData) -> Option<Vec<PartitionStatistics>> {
     // one file, or several whose footers the metadata cache keeps
-    let cached = scan.metadata_cache && scan.files.iter().all(|file| cached_metadata(file).is_some());
-    if scan.files.len() != 1 && !cached {
+    let single = matches!(scan.files.count(2), Ok((1, true)));
+    if !single && !scan.metadata_cache {
+        return None;
+    }
+    let files = scan.files.all().ok()?;
+    let cached = scan.metadata_cache && files.iter().all(|file| cached_metadata(file).is_some());
+    if !single && !cached {
         return None;
     }
     let mut groups = Vec::new();
-    for file in &scan.files {
+    for file in &files {
         groups.extend(file_partition_statistics(scan, file)?);
     }
     Some(groups)
@@ -6033,10 +6070,14 @@ fn file_partition_statistics(scan: &ParquetScanData, file: &str) -> Option<Vec<P
 /// file it opened (`ReadSingleParquetFileCardinality`; the footer's total is not what the scan
 /// reads), which is the one file, or all of them with `union_by_name`.
 pub fn scan_max_cardinality(scan: &ParquetScanData) -> Option<u64> {
-    if scan.files.is_empty() || !all_files_opened(scan) {
+    if !all_files_opened(scan) {
         return None;
     }
-    scan.files.iter().try_fold(0u64, |total, file| {
+    let files = scan.files.all().ok()?;
+    if files.is_empty() {
+        return None;
+    }
+    files.iter().try_fold(0u64, |total, file| {
         let (metadata, _) = scan.footers.metadata(file).ok()?;
         metadata.row_groups().iter().try_fold(total, |total, group| {
             total.checked_add(u64::try_from(group.num_rows()).ok()?)
@@ -6052,32 +6093,38 @@ pub fn scan_cardinality(scan: &ParquetScanData) -> Option<u64> {
     if let Some(rows) = scan.explicit_cardinality.filter(|rows| *rows > 0) {
         return Some(rows);
     }
-    let Some(first) = scan.files.first() else {
+    let Some(first) = scan.files.first().ok()? else {
         return Some(0);
     };
-    let (metadata, _) = scan.footers.metadata(first).ok()?;
+    let (metadata, _) = scan.footers.metadata(&first).ok()?;
     let rows = metadata.file_metadata().num_rows().max(0) as u64;
-    if scan.files.len() == 1 {
+    if matches!(scan.files.count(2), Ok((1, true))) {
         return Some(rows);
     }
     // the files opened at bind: their footers' totals
     if all_files_opened(scan) {
         let mut total = 0u64;
-        for file in &scan.files {
+        for file in &scan.files.all().ok()? {
             let (metadata, _) = scan.footers.metadata(file).ok()?;
             total = total.checked_add(metadata.file_metadata().num_rows().max(0) as u64)?;
         }
         return Some(total);
     }
-    Some(rows.max(1000) * scan.files.len() as u64)
+    // `GetFileCount(500)`: past 500 files not all listed, probably twice as many
+    let (found, all) = scan.files.count(500).ok()?;
+    let files = if all { found } else { found * 2 };
+    Some(rows.max(1000) * files as u64)
 }
 
 /// Whether the bind opened every file of the scan (`union_readers` of them all): one file, `union_by_name`, or no
 /// more than `maximum_files_for_stats`. Only then do their statistics and row counts describe the scan.
 fn all_files_opened(scan: &ParquetScanData) -> bool {
-    scan.files.len() <= 1
-        || scan.union_by_name
-        || (scan.files_for_stats > 0 && scan.files.len() <= scan.files_for_stats)
+    if scan.union_by_name {
+        return true;
+    }
+    // the files are counted as far as it takes to tell, not listed whole
+    let opened = scan.files_for_stats.max(1);
+    matches!(scan.files.count(opened + 1), Ok((found, true)) if found <= opened)
 }
 
 /// `ParquetFileMetadataCache` in the `ObjectCache`: the footers of the files read with `parquet_metadata_cache`, by
@@ -6172,9 +6219,10 @@ fn file_scan_statistics(
     // the columns wanted that the memo does not have for these files, where something is to be worked out
     let missing: Option<Vec<bool>> = {
         let mut memo = scan.statistics.0.lock();
-        if memo.files != scan.files || memo.files_for_stats != scan.files_for_stats {
+        let same = memo.files.as_ref().is_some_and(|files| files.same(&scan.files));
+        if !same || memo.files_for_stats != scan.files_for_stats {
             *memo = MemoizedStatistics {
-                files: scan.files.clone(),
+                files: Some(scan.files.clone()),
                 files_for_stats: scan.files_for_stats,
                 ..Default::default()
             };
@@ -6188,7 +6236,7 @@ fn file_scan_statistics(
         let mut computed = compute_file_scan_statistics(scan, &missing);
         let after = computed.split_off(columns.min(computed.len()));
         let mut memo = scan.statistics.0.lock();
-        if memo.files == scan.files {
+        if memo.files.as_ref().is_some_and(|files| files.same(&scan.files)) {
             for (column, statistics) in computed.into_iter().enumerate().filter(|(column, _)| missing[*column]) {
                 memo.columns.insert(column, statistics);
             }
@@ -6216,14 +6264,17 @@ fn compute_file_scan_statistics(
     let mut result: Vec<Option<crate::catalog::ColumnStatistics>> = Vec::new();
     let mut first = true;
     let mut most_rows: i64 = 0;
-    for path in &scan.files {
+    let Ok(files) = scan.files.all() else {
+        return unknown;
+    };
+    for path in &files {
         let Ok((metadata, _)) = scan.footers.metadata(path) else {
             return unknown;
         };
         // an empty file of several has no statistics, and no values the merged bounds must cover
         let rows: i64 = metadata.row_groups().iter().map(|group| group.num_rows()).sum();
         most_rows = most_rows.max(rows);
-        if scan.files.len() > 1 && rows == 0 {
+        if files.len() > 1 && rows == 0 {
             continue;
         }
         let mut file_stats = Vec::with_capacity(scan.names.len());
@@ -8235,10 +8286,10 @@ fn footer_length(path: &str) -> Option<u64> {
 /// scan's (only) file at `column` can be read as the byte lengths of its values. Its values are stored without
 /// `DELTA_LENGTH_BYTE_ARRAY` in every row group.
 pub fn reads_byte_length(scan: &ParquetScanData, column: usize) -> bool {
-    let (Some(path), Some(name)) = (scan.files.first(), scan.names.get(column)) else {
+    let (Some(path), Some(name)) = (scan.files.first().ok().flatten(), scan.names.get(column)) else {
         return false;
     };
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = File::open(&path) else {
         return false;
     };
     let Ok(metadata) = ParquetMetaDataReader::new().parse_and_finish(&file) else {

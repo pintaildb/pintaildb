@@ -83,7 +83,7 @@ fn can_push(scan: &ParquetScanData, column: usize, expr: &BoundExpr) -> bool {
         _ => return false,
     };
     // not with a schema of its own, files unified by name, or more than one file
-    if scan.schema.is_some() || scan.union_by_name || scan.files.len() != 1 || !scan.table_columns.is_empty() {
+    if scan.schema.is_some() || scan.union_by_name || scan.files.single().is_none() || !scan.table_columns.is_empty() {
         return false;
     }
     // only a column read from the file as it is (not a hive partition)
@@ -94,7 +94,7 @@ fn can_push(scan: &ParquetScanData, column: usize, expr: &BoundExpr) -> bool {
         return false;
     }
     // a declared column the file does not have as declared is not read as it is
-    if !crate::execution::parquet::bound_column_matches(scan, &scan.files[0], column) {
+    if !crate::execution::parquet::bound_column_matches(scan, &scan.files.path(0), column) {
         return false;
     }
     // a filter pushed into the scan needs the column itself
