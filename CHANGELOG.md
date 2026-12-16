@@ -51,6 +51,11 @@
 
 ### Performance
 
+- Strings read from Parquet are checked for UTF-8 a page at a time, many bytes at once, rather than one string at a
+  time; `length`, `strlen` and `octet_length` read the strings as they lie, rather than as a value for each row; and
+  a `strlen` the scan reads in place of the strings no longer makes a value for each row. On ClickBench's
+  `SearchPhrase` (100 million rows, 16 threads), CPU per query: `sum(length(...))` 6.3 → 3.0 s, `sum(strlen(...))`
+  7.5 → 2.0 s, and `count(*) WHERE SearchPhrase = 'zzz'` 2.4 → 2.0 s, as the C++ baseline takes (phase 677).
 - The parts of a TIMESTAMP (`year`, `month`, `hour`, `dayofweek`, `date_part('…', ts)`, `extract`, …) and
   `date_trunc('…', ts)` with a constant part are worked out on the column's numbers, the part's name read once per
   chunk, rather than a value at a time. A GROUP BY of `date_trunc('month', ts)` over 189 M rows went from 3.1 s to

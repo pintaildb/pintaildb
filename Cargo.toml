@@ -50,6 +50,7 @@ flate2 = "1.1"
 # the deflate of the gzip files the C++ baseline writes (its miniz, ported)
 miniz_oxide = "0.9.1"
 snap = "1.1"
+simdutf8 = "0.1"
 brotli = "9.1"
 lz4_flex = "0.14"
 zstd = "0.14"

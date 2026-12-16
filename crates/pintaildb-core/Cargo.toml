@@ -16,6 +16,7 @@ pintaildb-tpcds.workspace = true
 flate2.workspace = true
 miniz_oxide.workspace = true
 snap.workspace = true
+simdutf8.workspace = true
 brotli.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
