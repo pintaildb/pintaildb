@@ -32,6 +32,15 @@
   the same pass, and a parallel scan of a database file lets go of each chunk before reading the next, so its column
   readers fill the same buffers again instead of zeroing new ones for every chunk. A grouped sum and average over 30
   million rows of a file: 1 thread 144 → 118 ms; 8 threads 153 → 136 ms of CPU, 34 → 27 ms.
+- A hash aggregate of many groups stays in memory where it used to spill. `sum` and `avg` of a BOOLEAN, SMALLINT or
+  DECIMAL of a SMALLINT keep their sums in 64 bits, as C++ does: 16 bytes a group rather than 32. And the groups'
+  counts and sums are charged to the memory limit for what their lists take, where each was estimated at twice its
+  size and 32 bytes more. ClickBench Q33 (`GROUP BY WatchID, ClientIP` with `count(*)`, `sum(IsRefresh)` and
+  `avg(ResolutionWidth)`, 100M groups) on 16 threads: 11.9 to 4.3 s, with no spill, at 8.9 GB.
+- A Top-N over a Parquet scan (`ORDER BY ... LIMIT`) reads the row groups on all threads; it read them on one. Each
+  row group still checks the Top-N's boundary as it starts, and is skipped when its statistics rule it out.
+  ClickBench on 16 threads: Q26 (`ORDER BY SearchPhrase LIMIT 10`) 1.83 to 0.26 s, Q24 (`SELECT * ... ORDER BY
+  EventTime LIMIT 10`) 1.61 to 0.73 s, Q25 and Q27 0.41 to 0.13 s.
 - Scans of database files decode ALP-compressed DOUBLE and FLOAT columns one vector of 1,024 values at a time,
   straight into the scan's vectors, instead of a whole segment at a time read back through a selection; aggregates
   over them take their fast path again. Bit-packed groups of a constant or of a constant step are written where they

@@ -466,14 +466,18 @@ pub enum AggregateState {
 pub enum StateList {
     Counts(Vec<i64>),
     IntegerSums(Vec<IntegerSum>),
+    /// the sums of a `sum` or `avg` of BOOLEANs, SMALLINTs and DECIMALs of a SMALLINT, in 64 bits as C++ keeps them
+    /// (`SumState<int64_t>`, `AvgState<int64_t>`, see [`narrow_sum`]): 16 bytes a group rather than 32
+    NarrowSums(Vec<IntegerSum<i64>>),
     DoubleSums(Vec<DoubleSum>),
     States(Vec<AggregateState>),
 }
 
-/// The state of a `sum` or `avg` of integers or decimals in a [`StateList`]: an [`AggregateState::Integer`].
+/// The state of a `sum` or `avg` of integers or decimals in a [`StateList`]: an [`AggregateState::Integer`], whose sum
+/// is kept in 128 bits, or in 64 for the arguments [`narrow_sum`] names.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct IntegerSum {
-    pub sum: i128,
+pub struct IntegerSum<S = i128> {
+    pub sum: S,
     pub count: u64,
 }
 
@@ -544,6 +548,30 @@ impl ListedState for IntegerSum {
     }
 }
 
+impl ListedState for IntegerSum<i64> {
+    fn state(self) -> AggregateState {
+        AggregateState::Integer {
+            sum: i128::from(self.sum),
+            count: self.count,
+        }
+    }
+    /// `None` for a sum past 64 bits too: the list then keeps its states as they are.
+    fn of_state(state: &AggregateState) -> Option<Self> {
+        match state {
+            AggregateState::Integer { sum, count } => Some(Self {
+                sum: i64::try_from(*sum).ok()?,
+                count: *count,
+            }),
+            _ => None,
+        }
+    }
+    fn combine(&mut self, other: Self) -> Result<()> {
+        self.sum = self.sum.checked_add(other.sum).ok_or_else(combine_overflow)?;
+        self.count = self.count.checked_add(other.count).ok_or_else(combine_overflow)?;
+        Ok(())
+    }
+}
+
 impl ListedState for DoubleSum {
     fn state(self) -> AggregateState {
         AggregateState::Double {
@@ -573,6 +601,7 @@ macro_rules! each_list {
         match $list {
             StateList::Counts($v) => $e,
             StateList::IntegerSums($v) => $e,
+            StateList::NarrowSums($v) => $e,
             StateList::DoubleSums($v) => $e,
             StateList::States($v) => $e,
         }
@@ -585,6 +614,7 @@ macro_rules! map_list {
         match $list {
             StateList::Counts($v) => StateList::Counts($e),
             StateList::IntegerSums($v) => StateList::IntegerSums($e),
+            StateList::NarrowSums($v) => StateList::NarrowSums($e),
             StateList::DoubleSums($v) => StateList::DoubleSums($e),
             StateList::States($v) => StateList::States($e),
         }
@@ -655,6 +685,19 @@ impl StateList {
         }
     }
 
+    /// An empty list for the states of `function`, with room for `capacity` states: as [`Self::with_capacity`] of its
+    /// kind, with the sums of the arguments [`narrow_sum`] names in 64 bits.
+    pub fn for_function(function: &AggregateFunction, capacity: usize) -> Self {
+        use AggregateKind::*;
+        if function.user.is_none()
+            && matches!(function.kind, SumInteger | SumDecimal | AvgInteger | AvgDecimal)
+            && narrow_sum(function.arguments.first())
+        {
+            return Self::NarrowSums(Vec::with_capacity(capacity));
+        }
+        Self::with_capacity(function.kind, capacity)
+    }
+
     /// An empty list of the same kind, with room for `capacity` states.
     pub fn empty_like(&self, capacity: usize) -> Self {
         map_list!(self, _list => Vec::with_capacity(capacity))
@@ -666,6 +709,21 @@ impl StateList {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The bytes its states take, room to grow included, for a list that keeps counts or sums as they are: nothing
+    /// of theirs is elsewhere. `None` for a list of [`AggregateState`]s, which may keep values apart.
+    pub fn listed_bytes(&self) -> Option<usize> {
+        fn bytes<T>(list: &Vec<T>) -> usize {
+            list.capacity() * std::mem::size_of::<T>()
+        }
+        match self {
+            Self::Counts(list) => Some(bytes(list)),
+            Self::IntegerSums(list) => Some(bytes(list)),
+            Self::NarrowSums(list) => Some(bytes(list)),
+            Self::DoubleSums(list) => Some(bytes(list)),
+            Self::States(_) => None,
+        }
     }
 
     /// What a state of it takes.
@@ -698,6 +756,7 @@ impl StateList {
         match self {
             Self::Counts(counts) => counts.resize(len, 0),
             Self::IntegerSums(sums) => sums.resize(len, IntegerSum::default()),
+            Self::NarrowSums(sums) => sums.resize(len, IntegerSum::default()),
             Self::DoubleSums(sums) => sums.resize(len, DoubleSum::default()),
             Self::States(states) => states.resize(len, kind.initial_state()),
         }
@@ -707,6 +766,7 @@ impl StateList {
         match &mut *self {
             Self::Counts(counts) if let Some(n) = i64::of_state(&state) => counts.push(n),
             Self::IntegerSums(sums) if let Some(sum) = IntegerSum::of_state(&state) => sums.push(sum),
+            Self::NarrowSums(sums) if let Some(sum) = IntegerSum::<i64>::of_state(&state) => sums.push(sum),
             Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => sums.push(sum),
             _ => self.states_mut().push(state),
         }
@@ -716,6 +776,7 @@ impl StateList {
         match self {
             Self::Counts(counts) => counts.pop().map(ListedState::state),
             Self::IntegerSums(sums) => sums.pop().map(ListedState::state),
+            Self::NarrowSums(sums) => sums.pop().map(ListedState::state),
             Self::DoubleSums(sums) => sums.pop().map(ListedState::state),
             Self::States(states) => states.pop(),
         }
@@ -726,6 +787,9 @@ impl StateList {
         match &mut *self {
             Self::Counts(counts) if let Some(n) = i64::of_state(&state) => return counts[index].combine(n),
             Self::IntegerSums(sums) if let Some(sum) = IntegerSum::of_state(&state) => {
+                return sums[index].combine(sum);
+            }
+            Self::NarrowSums(sums) if let Some(sum) = IntegerSum::<i64>::of_state(&state) => {
                 return sums[index].combine(sum);
             }
             Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => {
@@ -753,6 +817,7 @@ impl StateList {
         match (&mut *self, other) {
             (Self::Counts(into), Self::Counts(from)) => listed(into, from, which),
             (Self::IntegerSums(into), Self::IntegerSums(from)) => listed(into, from, which),
+            (Self::NarrowSums(into), Self::NarrowSums(from)) => listed(into, from, which),
             (Self::DoubleSums(into), Self::DoubleSums(from)) => listed(into, from, which),
             (_, other) => {
                 let into = self.states_mut();
@@ -780,6 +845,7 @@ impl StateList {
                 }
             }
             Self::IntegerSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
+            Self::NarrowSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
             Self::DoubleSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
             Self::States(_) => return Err(Error::new(ErrorKind::Internal, "uncounted rows of a state")),
         }
@@ -799,6 +865,7 @@ impl StateList {
         match self {
             Self::Counts(counts) => counts.into_iter().map(ListedState::state).collect(),
             Self::IntegerSums(sums) => sums.into_iter().map(ListedState::state).collect(),
+            Self::NarrowSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::DoubleSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::States(states) => states,
         }
@@ -821,6 +888,7 @@ impl StateList {
         match self {
             Self::Counts(counts) => counts[range].iter().map(|&n| n.state()).collect(),
             Self::IntegerSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
+            Self::NarrowSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::DoubleSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::States(states) => std::borrow::Cow::Borrowed(&states[range]),
         }
@@ -836,6 +904,10 @@ impl StateList {
             Self::IntegerSums(source) => partition_vec(source, &to, counts)
                 .into_iter()
                 .map(Self::IntegerSums)
+                .collect(),
+            Self::NarrowSums(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::NarrowSums)
                 .collect(),
             Self::DoubleSums(source) => partition_vec(source, &to, counts)
                 .into_iter()
@@ -867,6 +939,9 @@ impl StateList {
                 return absorb_listed(merged, sourced, chunks, targets, before, placed);
             }
             (Self::IntegerSums(merged), Self::IntegerSums(sourced)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+            }
+            (Self::NarrowSums(merged), Self::NarrowSums(sourced)) => {
                 return absorb_listed(merged, sourced, chunks, targets, before, placed);
             }
             (Self::DoubleSums(merged), Self::DoubleSums(sourced)) => {
@@ -3050,14 +3125,55 @@ impl GroupedRows for EachRow<'_> {
     }
 }
 
+/// The sum of an integer `sum` or `avg` as a state keeps it: in 128 bits, or in 64 ([`StateList::NarrowSums`]).
+trait SumValue: Copy + fmt::Display {
+    /// `self + value`; `None` past what the sum keeps.
+    fn checked_add_wide(self, value: i128) -> Option<Self>;
+    /// `self + value` of a sum that statistics proved stays in an `int64_t`.
+    fn add_proven(&mut self, value: i64);
+    fn wide(self) -> i128;
+}
+
+impl SumValue for i128 {
+    #[inline]
+    fn checked_add_wide(self, value: i128) -> Option<Self> {
+        self.checked_add(value)
+    }
+    #[inline]
+    fn add_proven(&mut self, value: i64) {
+        *self += i128::from(value);
+    }
+    #[inline]
+    fn wide(self) -> i128 {
+        self
+    }
+}
+
+impl SumValue for i64 {
+    #[inline]
+    fn checked_add_wide(self, value: i128) -> Option<Self> {
+        i64::try_from(value).ok().and_then(|value| self.checked_add(value))
+    }
+    #[inline]
+    fn add_proven(&mut self, value: i64) {
+        *self = self.wrapping_add(value);
+    }
+    #[inline]
+    fn wide(self) -> i128 {
+        i128::from(self)
+    }
+}
+
 /// Where the integer sums of groups are: in [`AggregateState::Integer`]s, or as they are.
 trait IntegerSlots {
+    type Sum: SumValue;
     fn groups(&self) -> usize;
     /// The sum and count of `group`; `None` for a state that is not of a sum.
-    fn slot(&mut self, group: usize) -> Option<(&mut i128, &mut u64)>;
+    fn slot(&mut self, group: usize) -> Option<(&mut Self::Sum, &mut u64)>;
 }
 
 impl IntegerSlots for [AggregateState] {
+    type Sum = i128;
     fn groups(&self) -> usize {
         self.len()
     }
@@ -3070,12 +3186,13 @@ impl IntegerSlots for [AggregateState] {
     }
 }
 
-impl IntegerSlots for [IntegerSum] {
+impl<S: SumValue> IntegerSlots for [IntegerSum<S>] {
+    type Sum = S;
     fn groups(&self) -> usize {
         self.len()
     }
     #[inline]
-    fn slot(&mut self, group: usize) -> Option<(&mut i128, &mut u64)> {
+    fn slot(&mut self, group: usize) -> Option<(&mut S, &mut u64)> {
         let state = &mut self[group];
         Some((&mut state.sum, &mut state.count))
     }
@@ -3223,7 +3340,7 @@ fn add_integers<T: NativeType + Into<i128>, R: GroupedRows + ?Sized, S: IntegerS
                 let Some((sum, _)) = states.slot(group) else {
                     unreachable!("an integer state");
                 };
-                match sum.checked_add(added) {
+                match sum.checked_add_wide(added) {
                     Some(total) => totals.push(total),
                     None => {
                         overflow = true;
@@ -3253,7 +3370,7 @@ fn add_integers<T: NativeType + Into<i128>, R: GroupedRows + ?Sized, S: IntegerS
             unreachable!("an integer state");
         };
         let value: i128 = data[index].into();
-        *sum = sum.checked_add(value).ok_or_else(|| {
+        *sum = sum.checked_add_wide(value).ok_or_else(|| {
             Error::new(
                 ErrorKind::OutOfRange,
                 format!("Overflow in HUGEINT addition: {sum} + {value}"),
@@ -3320,7 +3437,7 @@ fn add_proven<T: NativeType + Into<i64>, R: GroupedRows + ?Sized, S: IntegerSlot
                 unreachable!("an integer state");
             };
             for bank in 0..BANKS {
-                *sum += i128::from(sums[bank * groups + group]);
+                sum.add_proven(sums[bank * groups + group]);
                 *count += seen[bank * groups + group];
             }
         }
@@ -3332,7 +3449,7 @@ fn add_proven<T: NativeType + Into<i64>, R: GroupedRows + ?Sized, S: IntegerSlot
             let Some((sum, count)) = states.slot(group) else {
                 unreachable!("an integer state");
             };
-            *sum += i128::from(data[row].into());
+            sum.add_proven(data[row].into());
             *count += 1;
         }
         return;
@@ -3345,7 +3462,7 @@ fn add_proven<T: NativeType + Into<i64>, R: GroupedRows + ?Sized, S: IntegerSlot
         let Some((sum, count)) = states.slot(group) else {
             unreachable!("an integer state");
         };
-        *sum += i128::from(data[index].into());
+        sum.add_proven(data[index].into());
         *count += 1;
     }
 }
@@ -3549,6 +3666,15 @@ impl AggregateFunction {
                     _ => return Ok(false),
                 }
             }
+            // 64-bit sums of SMALLINTs: no addition of a chunk's rows can leave them
+            (StateList::NarrowSums(sums), SumInteger | SumDecimal | AvgInteger | AvgDecimal)
+                if input.physical_type() == PhysicalType::Int16 =>
+            {
+                let sums = sums.as_mut_slice();
+                for (&group, &value) in groups.iter().zip(&u.data::<i16>()[..count]) {
+                    sums[group].sum += i64::from(value);
+                }
+            }
             (StateList::DoubleSums(sums), SumDouble | AvgDouble) => {
                 let sums = sums.as_mut_slice();
                 for (&group, &value) in groups.iter().zip(&u.data::<f64>()[..count]) {
@@ -3635,6 +3761,9 @@ impl AggregateFunction {
             (StateList::IntegerSums(sums), _, Some(input)) if self.user.is_none() => {
                 self.update_sums(input, count, rows, sums.as_mut_slice())?;
             }
+            (StateList::NarrowSums(sums), _, Some(input)) if self.user.is_none() => {
+                self.update_sums(input, count, rows, sums.as_mut_slice())?;
+            }
             (StateList::DoubleSums(sums), SumDouble | AvgDouble, Some(input)) if self.user.is_none() => {
                 add_doubles(input, count, rows, sums.as_mut_slice());
             }
@@ -3666,7 +3795,7 @@ impl AggregateFunction {
                 }
                 for (_, group) in rows.pairs() {
                     if let Some((sum, _)) = states.slot(group)
-                        && i64::try_from(*sum).is_err()
+                        && i64::try_from(sum.wide()).is_err()
                     {
                         return Err(Error::new(
                             ErrorKind::OutOfRange,
@@ -3725,6 +3854,10 @@ impl AggregateFunction {
                 sums[group].combine(partial)?;
                 sums[group].sum
             }
+            (StateList::NarrowSums(sums), _) if let Some(partial) = IntegerSum::<i64>::of_state(&partial) => {
+                sums[group].combine(partial)?;
+                i128::from(sums[group].sum)
+            }
             _ => {
                 let slot = &mut states.states_mut()[group];
                 let current = std::mem::replace(slot, self.kind.initial_state());
@@ -3756,6 +3889,12 @@ impl AggregateFunction {
         let counts = match states {
             StateList::Counts(counts) => counts,
             StateList::IntegerSums(sums) => {
+                return match input {
+                    Some(input) => self.update_clustered_sums(input, count, clustered, sums.as_mut_slice()),
+                    None => Ok(false),
+                };
+            }
+            StateList::NarrowSums(sums) => {
                 return match input {
                     Some(input) => self.update_clustered_sums(input, count, clustered, sums.as_mut_slice()),
                     None => Ok(false),
@@ -4152,11 +4291,11 @@ impl AggregateFunction {
             let Some((sum, _)) = states.slot(group) else {
                 return Ok(false);
             };
-            let Some(total) = sum.checked_add(added) else {
+            let Some(total) = sum.checked_add_wide(added) else {
                 return Ok(false);
             };
             // the `int64_t` sum: the rows in turn give the error of the one past it
-            if self.kind == SumNoOverflow && i64::try_from(total).is_err() {
+            if self.kind == SumNoOverflow && i64::try_from(total.wide()).is_err() {
                 return Ok(false);
             }
             totals.push(total);
