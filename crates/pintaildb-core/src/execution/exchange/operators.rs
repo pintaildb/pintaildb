@@ -13,6 +13,7 @@ use pintaildb_common::vector::codec::{FrameWriter, decode_frame};
 use pintaildb_common::vector::{DataChunk, SelectionVector};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Writes the rows of its child into an exchange, split into partitions by [`Partitioning`]. It is one producer of
 /// the exchange: it tells the transport it is done when it finalizes.
@@ -27,6 +28,8 @@ pub struct PhysicalExchangeSink {
     pub partitions: usize,
     /// the frames a serial pipeline is filling
     serial: Mutex<Option<Output>>,
+    /// how many rows a round-robin exchange has dealt out, so that the next chunk starts where the last stopped
+    dealt: AtomicUsize,
 }
 
 /// What a thread of a parallel exchange sink keeps: whether the transport asked it to pause, and its frames.
@@ -59,6 +62,7 @@ impl PhysicalExchangeSink {
             partitioning,
             partitions,
             serial: Mutex::new(None),
+            dealt: AtomicUsize::new(0),
         }
     }
 
@@ -67,7 +71,7 @@ impl PhysicalExchangeSink {
         let writers = match (encoding, &self.partitioning) {
             (None, _) => 0,
             (Some(_), Partitioning::Broadcast | Partitioning::Gather) => 1,
-            (Some(_), Partitioning::Hash(_) | Partitioning::Range(_)) => self.partitions,
+            (Some(_), Partitioning::Hash(_) | Partitioning::Range(_) | Partitioning::RoundRobin) => self.partitions,
         };
         Output {
             encoding,
@@ -132,7 +136,7 @@ impl PhysicalExchangeSink {
                     writable &= self.send(out, partition, chunk.clone())?;
                 }
             }
-            Partitioning::Hash(_) | Partitioning::Range(_) => {
+            Partitioning::Hash(_) | Partitioning::Range(_) | Partitioning::RoundRobin => {
                 for (partition, rows) in self.split(chunk)?.into_iter().enumerate() {
                     if rows.is_empty() {
                         continue;
@@ -165,6 +169,13 @@ impl PhysicalExchangeSink {
             Partitioning::Range(ranges) => {
                 for (row, partition) in ranges.partitions(chunk, count)?.into_iter().enumerate() {
                     rows[partition].push(row as u32);
+                }
+                return Ok(rows);
+            }
+            Partitioning::RoundRobin => {
+                let first = self.dealt.fetch_add(count, Ordering::Relaxed);
+                for row in 0..count {
+                    rows[(first + row) % self.partitions].push(row as u32);
                 }
                 return Ok(rows);
             }
@@ -209,6 +220,7 @@ impl PhysicalOperator for PhysicalExchangeSink {
             }
             Partitioning::Broadcast => "Broadcast".to_string(),
             Partitioning::Gather => "Gather".to_string(),
+            Partitioning::RoundRobin => "Round robin".to_string(),
             Partitioning::Range(ranges) => {
                 let keys: Vec<String> = ranges
                     .keys

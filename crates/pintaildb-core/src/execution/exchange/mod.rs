@@ -56,6 +56,9 @@ pub enum Partitioning {
     Gather,
     /// by the order of some columns: each partition gets a range of sort keys, the next partition the range after
     Range(RangeBounds),
+    /// row after row to the next partition, whatever the rows hold: an even split, as the scan splits of a
+    /// distributed query give the first step of a two-phase aggregate
+    RoundRobin,
 }
 
 /// The ranges of a [`Partitioning::Range`]: a row whose sort key (`pintaildb_common::sort_key`, under `keys`) is below

@@ -833,7 +833,11 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 ))
             }
             None => {
-                let forced = exchange::forced::forced_partitions().zip(exchange::forced::aggregate_keys(
+                let forced_partitions = exchange::forced::forced_partitions();
+                let two_phase = forced_partitions.and_then(|_| {
+                    exchange::forced::two_phase(&groups, &aggregates, &grouping_sets, &grouping_functions)
+                });
+                let forced = forced_partitions.zip(exchange::forced::aggregate_keys(
                     &groups,
                     &grouping_sets,
                     &grouping_functions,
@@ -851,14 +855,62 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                     aggregate.partitioned = partitioned;
                     Box::new(aggregate)
                 };
-                match forced {
-                    // the test mode of forced exchanges: one aggregate for each partition of its groups
-                    Some((partitions, keys)) => {
-                        exchange::forced::partitioned(children.remove(0), keys, partitions, |child| {
-                            aggregate(vec![child])
-                        })
+                match (forced_partitions, two_phase, forced) {
+                    // the test mode of forced exchanges: partial aggregates over a round-robin split of the input,
+                    // then one final aggregate for each partition of the groups, or one for all when there are none
+                    (Some(partitions), Some(steps), _) => {
+                        let partial = exchange::forced::partitioned(
+                            children.remove(0),
+                            exchange::Partitioning::RoundRobin,
+                            partitions,
+                            |child| {
+                                let mut partial = PhysicalAggregate::new(
+                                    steps.partial_types.clone(),
+                                    groups.clone(),
+                                    steps.partial.clone(),
+                                    &grouping_sets,
+                                    &[],
+                                    vec![child],
+                                );
+                                partial.perfect_hash = perfect_hash.clone();
+                                Box::new(partial)
+                            },
+                        );
+                        let combine = |child| -> Box<dyn PhysicalOperator> {
+                            let combined = PhysicalAggregate::new(
+                                steps.partial_types.clone(),
+                                steps.final_groups.clone(),
+                                steps.combine.clone(),
+                                &[],
+                                &[],
+                                vec![child],
+                            );
+                            Box::new(PhysicalProjection {
+                                types: types.clone(),
+                                expressions: steps.finalize.clone(),
+                                children: vec![Box::new(combined)],
+                            })
+                        };
+                        if groups.is_empty() {
+                            combine(partial)
+                        } else {
+                            let keys = (0..groups.len()).collect();
+                            exchange::forced::partitioned(
+                                partial,
+                                exchange::Partitioning::Hash(keys),
+                                partitions,
+                                combine,
+                            )
+                        }
                     }
-                    None => aggregate(children),
+                    // one aggregate for each partition of its groups
+                    (_, None, Some((partitions, keys))) => exchange::forced::partitioned(
+                        children.remove(0),
+                        exchange::Partitioning::Hash(keys),
+                        partitions,
+                        |child| aggregate(vec![child]),
+                    ),
+                    _ => aggregate(children),
                 }
             }
         },
@@ -1093,7 +1145,10 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 let right_child = children.pop().expect("a join has two children");
                 let left_child = children.pop().expect("a join has two children");
                 exchange::forced::partitioned_inputs(
-                    vec![(left_child, left), (right_child, right)],
+                    vec![
+                        (left_child, exchange::Partitioning::Hash(left)),
+                        (right_child, exchange::Partitioning::Hash(right)),
+                    ],
                     partitions,
                     |sides| {
                         let mut join = join::PhysicalJoin::for_algorithm(
