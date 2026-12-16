@@ -536,6 +536,8 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
             Some((_, cte_index)) => entry("CTE Index", cte_index.to_string()),
             None => Vec::new(),
         },
+        // `PhysicalTableScan::ParamsToString` of a table function without `to_string`
+        K::UserTableScan { scan, .. } if physical => entry("Function", scan.name.to_uppercase()),
         // `PhysicalTableScan::ParamsToString` of `read_csv`
         K::CsvScan { scan, .. } => {
             let mut info = entry("Function", scan.function_name.to_uppercase());
@@ -1175,6 +1177,7 @@ pub(super) fn physical_tree(
             function: Some(function),
             ..
         }) => function.to_uppercase(),
+        Some(K::UserTableScan { scan, .. }) if !ran => scan.name.to_uppercase(),
         Some(K::WorkingTable { working, .. }) => match recursive_scan(working) {
             Some((name, _)) => name.to_string(),
             None => op.name().to_string(),

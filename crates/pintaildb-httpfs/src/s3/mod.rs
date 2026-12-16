@@ -42,7 +42,7 @@ use auth::AuthParams;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use pintaildb_common::file_system::metadata_cache::now_micros;
-use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
+use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, FoundFiles, GlobFiles, OpenFlags};
 use pintaildb_common::{Error, ErrorKind, Result};
 use url::ParsedUrl;
 
@@ -791,10 +791,12 @@ pub struct S3FileSystem {
 /// last-modified time), and the handle puts it in the cache; here it goes in at once, for an object with all three.
 /// `region` is the region S3 redirected the listing to (`AppendMatchingFiles`' `s3_region`), which opening the object
 /// starts in.
-fn remember_listed(opener: &dyn FileOpener, path: &str, object: &xml::ListedObject, region: Option<String>) {
-    let Some(cache) = opener.metadata_cache() else {
-        return;
-    };
+fn remember_listed(
+    cache: &pintaildb_common::file_system::MetadataCache,
+    path: &str,
+    object: &xml::ListedObject,
+    region: Option<String>,
+) {
     let (Ok(size), Some(last_modified)) = (object.size.parse::<u64>(), xml::parse_iso8601(&object.last_modified))
     else {
         return;
@@ -813,6 +815,48 @@ fn remember_listed(opener: &dyn FileOpener, path: &str, object: &xml::ListedObje
             region,
         },
     );
+}
+
+impl S3FileSystem {
+    /// The S3 glob of `pattern`, or its files when there is nothing to list (in compatibility mode, or with no
+    /// wildcard).
+    fn lazy_glob(
+        &self,
+        pattern: &str,
+        opener: &dyn FileOpener,
+    ) -> Result<std::result::Result<glob::Glob, Vec<String>>> {
+        let requester = Requester::new(pattern, opener)?;
+        let params = requester.params();
+        // in compatibility mode a glob character is part of the key
+        if params.compatibility_mode {
+            return Ok(Err(vec![pattern.to_string()]));
+        }
+        let parsed = ParsedUrl::parse(pattern, &params)?;
+        // the wildcards are those before the URL parameters
+        let display = url::display_url(pattern, &params);
+        let Some(first_wildcard) = display.find(['*', '[', '\\']) else {
+            return Ok(Err(vec![pattern.to_string()]));
+        };
+        if let Some(version) = &parsed.object_version {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                format!(
+                    "The {} parameter cannot be used with glob patterns",
+                    version::parameter_name(version)
+                ),
+            ));
+        }
+        let display = display.to_string();
+        let shared_path = &display[..first_wildcard];
+        Ok(Ok(glob::Glob::new(
+            requester,
+            opener,
+            &parsed,
+            &display,
+            shared_path,
+            &parsed.key,
+        )))
+    }
 }
 
 impl FileSystem for S3FileSystem {
@@ -920,29 +964,18 @@ impl FileSystem for S3FileSystem {
 
     /// `S3GlobResult`: the objects whose keys match `pattern`, in key order.
     fn glob(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Vec<String>> {
-        let requester = Requester::new(pattern, opener)?;
-        let params = requester.params();
-        // in compatibility mode a glob character is part of the key
-        if params.compatibility_mode {
-            return Ok(vec![pattern.to_string()]);
+        match self.lazy_glob(pattern, opener)? {
+            Ok(glob) => glob.expand(),
+            Err(files) => Ok(files),
         }
-        let parsed = ParsedUrl::parse(pattern, &params)?;
-        // the wildcards are those before the URL parameters
-        let display = url::display_url(pattern, &params);
-        let Some(first_wildcard) = display.find(['*', '[', '\\']) else {
-            return Ok(vec![pattern.to_string()]);
-        };
-        if let Some(version) = &parsed.object_version {
-            return Err(Error::new(
-                ErrorKind::NotImplemented,
-                format!(
-                    "The {} parameter cannot be used with glob patterns",
-                    version::parameter_name(version)
-                ),
-            ));
-        }
-        let shared_path = &display[..first_wildcard];
-        glob::Glob::new(&requester, opener, &parsed, display, shared_path, &parsed.key).expand()
+    }
+
+    /// `S3FileSystem::GlobFilesExtended`: the listing a page at a time.
+    fn glob_files(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Box<dyn GlobFiles>> {
+        Ok(match self.lazy_glob(pattern, opener)? {
+            Ok(glob) => Box::new(glob),
+            Err(files) => Box::new(FoundFiles(Some(files))),
+        })
     }
 
     /// `HTTPFileSystem::FileExists`: whether S3 has the object.

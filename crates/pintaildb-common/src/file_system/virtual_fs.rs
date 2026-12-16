@@ -121,6 +121,10 @@ impl FileSystem for VirtualFileSystem {
         self.find(pattern)?.glob(pattern, opener)
     }
 
+    fn glob_files(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Box<dyn super::GlobFiles>> {
+        self.find(pattern)?.glob_files(pattern, opener)
+    }
+
     fn file_exists(&self, path: &str, opener: &dyn FileOpener) -> Result<bool> {
         self.find(path)?.file_exists(path, opener)
     }
