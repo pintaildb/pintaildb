@@ -25,6 +25,10 @@
 
 ### Performance
 
+- ALP columns of doubles are decoded in one pass on ARM: each run of 32 integers is unpacked, its frame added and
+  turned into doubles in registers, never written out as integers first. Integer casts to a narrower type check
+  that the values fit with half the work. A grouped sum and average over 30 million rows of a file: about 4%
+  faster at 8 threads (16.7 to 16.0 ms) and at 1 (102 to 98 ms).
 - A `GROUP BY` that spilled to disk aggregates its spilled partitions on all threads, each partition on one thread,
   instead of one after another on one. While threads spill, a thread writes out the rows it gathered without holding
   up the others adding to that partition, and spill files close between writes when the open ones pass a quarter of

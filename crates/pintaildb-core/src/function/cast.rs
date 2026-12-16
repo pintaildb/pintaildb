@@ -81,17 +81,25 @@ macro_rules! integer_cast_number {
                 macro_rules! cut {
                     ($r:ty) => {{
                         let out = &mut result.data_mut::<$r>()[..source.len()];
-                        // between types both signed or both unsigned, a value fits where it comes back the same: the
-                        // bits that differ are gathered, in a loop of nothing else
+                        // between types both signed or both unsigned, every value fits one as wide or wider; one
+                        // narrower takes those that the least value of it, taken away, leaves below 2 to the power of
+                        // its bits (a value past it, or below the least, leaves one at or above that, or negative).
+                        // These are gathered with an or, in a loop of nothing else.
                         #[allow(unused_comparisons)]
                         if (<$t>::MIN == 0) == (<$r>::MIN == 0) {
-                            let mut differ: $t = 0;
-                            for (cut, &value) in out.iter_mut().zip(source) {
-                                let narrowed = value as $r;
-                                *cut = narrowed;
-                                differ |= (narrowed as $t) ^ value;
+                            if std::mem::size_of::<$r>() >= std::mem::size_of::<$t>() {
+                                for (cut, &value) in out.iter_mut().zip(source) {
+                                    *cut = value as $r;
+                                }
+                                return Some(true);
                             }
-                            return Some(differ == 0);
+                            let bias = (<$r>::MIN as $t).wrapping_neg();
+                            let mut above: $t = 0;
+                            for (cut, &value) in out.iter_mut().zip(source) {
+                                *cut = value as $r;
+                                above |= value.wrapping_add(bias);
+                            }
+                            return Some(above.checked_shr(<$r>::BITS) == Some(0));
                         }
                         let mut fit = true;
                         for (cut, &value) in out.iter_mut().zip(source) {
@@ -1748,7 +1756,7 @@ mod tests {
             LogicalType::UINTEGER,
             LogicalType::UBIGINT,
         ];
-        let edges: [i128; 16] = [
+        let edges: [i128; 24] = [
             0,
             1,
             -1,
@@ -1761,9 +1769,17 @@ mod tests {
             255,
             256,
             65_535,
+            65_536,
+            32_767,
+            32_768,
+            -32_768,
+            -32_769,
             i32::MAX as i128,
             i32::MAX as i128 + 1,
+            i32::MIN as i128,
+            i32::MIN as i128 - 1,
             i64::MAX as i128,
+            i64::MIN as i128,
             u64::MAX as i128,
         ];
         let one = |value: &Value, target: &LogicalType| {
