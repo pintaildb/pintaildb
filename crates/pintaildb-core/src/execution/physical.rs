@@ -4606,7 +4606,7 @@ impl AggregateSinkState {
             states: aggregates
                 .iter()
                 .map(|a| match group_count {
-                    0 => StateList::new(a.function.kind),
+                    0 => StateList::for_function(&a.function, 0),
                     _ => StateList::States(vec![a.function.kind.initial_state(); group_count]),
                 })
                 .collect(),
@@ -4782,23 +4782,19 @@ impl PhysicalAggregate {
 
     /// Of [`Self::bytes_per_group`], what the states of a group take, which a group in a table has as well.
     fn state_bytes_per_group(&self) -> usize {
-        // a state that holds a value has it behind a pointer, with its sort key for a minimum
-        let apart: usize = self
-            .aggregates
-            .iter()
-            .map(|a| match a.function.kind.initial_state() {
-                AggregateState::Extreme(_) | AggregateState::Value(_) => {
-                    2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
-                }
-                _ => 0,
-            })
-            .sum();
-        let states: usize = self
-            .aggregates
-            .iter()
-            .map(|a| 2 * StateList::new(a.function.kind).state_size() + 32)
-            .sum();
-        states + apart
+        self.aggregates.iter().map(|a| self.state_bytes_of(a)).sum()
+    }
+
+    /// Of [`Self::state_bytes_per_group`], what the state of `aggregate` takes: its list has room to grow, and a state
+    /// that holds a value has it behind a pointer, with its sort key for a minimum.
+    fn state_bytes_of(&self, aggregate: &BoundAggregate) -> usize {
+        let apart = match aggregate.function.kind.initial_state() {
+            AggregateState::Extreme(_) | AggregateState::Value(_) => {
+                2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
+            }
+            _ => 0,
+        };
+        2 * StateList::for_function(&aggregate.function, 0).state_size() + 32 + apart
     }
 
     /// Roughly what the states hold for each input row, besides the groups: rows that an
@@ -5373,9 +5369,24 @@ impl PhysicalAggregate {
         }
         let new_count = new_rows.len();
         if let Some(table) = &state.table {
-            // a table holds the values of its groups itself: what it grew by, and the states
+            // a table holds the values of its groups itself: what it grew by, and the states. Lists of counts and
+            // sums say what they take; for the others, an estimate per group
             let size = table.size_in_bytes();
-            state.bytes += size.saturating_sub(state.table_bytes) + new_count * self.state_bytes_per_group();
+            let listed_before: usize = state.states.iter().filter_map(StateList::listed_bytes).sum();
+            for (states, aggregate) in state.states.iter_mut().zip(&self.aggregates) {
+                states.resize(state.group_count, aggregate.function.kind);
+            }
+            let listed_after: usize = state.states.iter().filter_map(StateList::listed_bytes).sum();
+            let unlisted: usize = self
+                .aggregates
+                .iter()
+                .zip(&state.states)
+                .filter(|(_, states)| states.listed_bytes().is_none())
+                .map(|(aggregate, _)| self.state_bytes_of(aggregate))
+                .sum();
+            state.bytes += size.saturating_sub(state.table_bytes)
+                + listed_after.saturating_sub(listed_before)
+                + new_count * unlisted;
             state.table_bytes = size;
             if self.spill.is_none() {
                 check_buffered_rows(state.group_values.types(), table.len())?;
