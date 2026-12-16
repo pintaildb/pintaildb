@@ -25,6 +25,10 @@
 
 ### Performance
 
+- A grouped `min` or `max` of integers, DECIMALs, dates, times or timestamps keeps each group's value as a number
+  that orders as the values do, compared once a row, rather than a sort key of bytes and a value behind a pointer:
+  a grouped `max` over 3 million rows at 1 thread 52 to 20 ms with 10,000 groups and 37 to 12 ms with 100 (2.0.1:
+  22 and 10 ms); TPC-DS Q23 390 to 340 ms at 1 thread and 114 to 102 ms at 8 (phase 650).
 - A materialized CTE that puts its threads' rows together keeps their long strings where they are, rather than
   copying their bytes again: TPC-DS Q67 at 8 threads 150 to 140 ms (7% fewer cycles), Q70 16% fewer cycles
   (phase 647).
