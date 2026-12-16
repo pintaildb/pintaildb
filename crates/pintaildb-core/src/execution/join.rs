@@ -1628,7 +1628,7 @@ struct PendingPartition {
 /// What [`PhysicalHashJoin::load_partition`] made of a partition's build rows: them in memory, or, when the pool had
 /// no room for them all, the chunks it read and the rest of the file, to split the partition.
 enum LoadedPartition {
-    Whole(FinishedBuild, Held),
+    Whole(Box<FinishedBuild>, Held),
     TooLarge(Vec<DataChunk>, super::temporary::SpillReader),
 }
 
@@ -2163,7 +2163,7 @@ impl PhysicalJoin {
         let main = self.finished();
         let mut finished = Self::finish_build(&mut build, 1, main.total_count, main.has_null_key);
         finished.spilled = vec![false; PARTITIONS];
-        Ok(LoadedPartition::Whole(finished, memory))
+        Ok(LoadedPartition::Whole(Box::new(finished), memory))
     }
 
     /// Splits a partition whose build rows don't fit in the pool into [`PARTITIONS`] parts by the next bits of its
@@ -2284,7 +2284,7 @@ impl PhysicalJoin {
                     continue;
                 }
                 let (build, memory) = match self.load_partition(build, splits)? {
-                    LoadedPartition::Whole(build, memory) => (build, memory),
+                    LoadedPartition::Whole(build, memory) => (*build, memory),
                     LoadedPartition::TooLarge(loaded, rest) => {
                         let mut parts = self.split_partition(loaded, rest, probe, splits)?;
                         // popped from the back: the first part goes first
