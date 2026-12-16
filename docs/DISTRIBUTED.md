@@ -161,6 +161,19 @@ data already has, so an enforcer is skipped when the input is already partitione
 | Recursive CTE | one node in version 1 |
 | LIMIT | pushed into fragments, applied again at the gather; splits in min/max order where an ORDER BY allows |
 
+Built so far (phase 669): the pass `optimizer/distribute.rs`, run on the plan `create_plan` gets (column bindings
+resolved, so exchange keys are positions). The property is `Single` or `Split`, the latter with the columns the rows
+are split by, and whether a hash of exactly those columns placed them (a cast between integer types keeps equal values
+together but hashes them differently, so a join can't take such a side as it is). Filters, projections and column
+selections run where their input is; an aggregate runs in two phases where its aggregates allow, else on a shuffle by
+its group columns, else in one place; a hash join with equality keys shuffles both sides on them; everything else
+gathers its inputs. Enforcers are skipped where the input is split right already: an aggregate over a join on its
+groups, or a join of an aggregate on its groups, adds no exchange. The logical `Exchange` operator carries the
+partitioning; physical planning (`execution/exchange/plan.rs`) makes each gather the root of a set of fragments,
+copies the region below it once per partition, and binds the split exchanges at its frontier as placeholder
+`ExchangeSource`s (§4.4). Only forced-exchange mode turns the pass on so far; scan splits, broadcast joins, the cost
+model and the other rows of the table come next.
+
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
 Bytes never read beat every network optimization. Snowflake's min/max metadata skips 99.4% of
@@ -900,12 +913,12 @@ parts, but a full pool did it without them too. Such a build now spills when the
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
   whole TIMESTAMP span took 4.7 GB. Phase 635 on main fixed that (32 MB).
-- Mode 3 at 16 MiB sometimes runs out of memory in two join files (`external_join_runtime_filter.test`,
-  `right_match_scan.test`, in about one run in three): a join loads each spilled partition back whole
-  (`load_partition`, caught for `right_match_scan`; the other is likely the same), and the joins of three fragments
-  can do it at once in one pool. The C++ baseline has the same
-  limit for one partition too large for memory; with fragments it comes sooner. Both files are in
-  `forced_memory_limit_differences.txt` until partitions load only when there is room, or split further.
+- Mode 3 at 16 MiB sometimes ran out of memory in two join files (`external_join_runtime_filter.test`,
+  `right_match_scan.test`, about one run in three): a join read each spilled partition back whole (`load_partition`),
+  and the joins of three fragments could do it at once in one pool. Phase 663 splits a partition that doesn't fit
+  into 64 parts by the next six bits of its keys' hash, build and probe rows alike, up to four times, as C++
+  repartitions with more radix bits; forced spill splits every partition past 256 KiB, so the corpus runs it. Both
+  files pass again (0 of 30 runs each, on the laptop).
 - The CI job `sqllogictest-forced` (forced exchanges, and mode 3) has never run: CI runs only for `v*` tags, pull
   requests and manual runs. Mode 3 was checked with its flags (`-j 2 --timeout 60`) on the Ubuntu box.
 
@@ -923,6 +936,9 @@ parts, but a full pool did it without them too. Such a build now spills when the
    per stream phase 652, the forced memory limit phase 657, the CI job for mode 3 phase 659). Done on 2026-12-16.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
+6. Phase 3 started with phase 669: the distribution property and enforcers (§4, "Built so far"), with forced mode
+   moved onto the pass. Next slices: scan splits (mode 2 of §9), broadcast joins with a cap and random strategy
+   forcing, top-N and LIMIT at the gather, `EXPLAIN` of the logical exchanges, then the cost model.
 
 **Learned on the way.**
 

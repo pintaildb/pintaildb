@@ -23,6 +23,28 @@
   frame is read as its query, as a relation is. On its own connection it is made SQL on another connection to the
   database, so it doesn't see that connection's temporary tables or uncommitted changes.
 
+### Object storage
+
+- The files an S3 glob finds are read in the region S3 redirected the glob's listing to, as C++ reads them, rather
+  than each one sent to the configured region first: a glob of files in another region than `s3_region` costs one
+  redirected request, not one more for each file. A file read alone and redirected keeps its region in the database's
+  metadata cache (`enable_http_metadata_cache`), so a later query starts there.
+- C++'s warnings go to the log (`enable_logging`): `Read S3 file "…" from incorrect region …` and `Ran S3 glob "…"
+  from incorrect region …` when S3 redirects a read or a glob's listing, and `S3 throttled listing requests for glob
+  "…" - reducing concurrent list requests from N to M` when a glob lists fewer directories at once. With
+  `warnings_as_errors` they are errors.
+- An `http(s)://` server that answers a range request with the whole file has the file downloaded once for the
+  query: every handle of it in the query reads that copy, and a handle opened after sends no HEAD, where before each
+  handle asked again. The log says `Falling back to full file download for file '…'`. With
+  `auto_fallback_to_full_download = false` it is C++'s error (`Content-Length from server mismatches requested
+  range …`), and so it is for S3 files, which C++ never reads that way; a whole file of another size than its HEAD
+  said is C++'s error too.
+- `glob(...)` finds its files as the query runs, a page of an S3 listing at a time, as C++ does: `SELECT * FROM
+  glob('s3://bucket/**') LIMIT 10` lists only the first page of a large bucket, where it listed the whole bucket at
+  bind. `read_parquet` and the other readers still list a glob whole. EXPLAIN shows `glob(...)`, and a table function
+  a client registered, as a box named after the function with a `Function:` line, as C++ does, where it was
+  `Table Scan`.
+
 ### Performance
 
 - The merge of a GROUP BY of many groups gathers the values of new groups from the rows of the threads' tables
@@ -30,6 +52,17 @@
   threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
   group the next state as it is, without a record of which groups have one. ClickBench Q18 (24 million groups,
   16 threads): the merge takes about a tenth less, the query about 8% less CPU (phase 667).
+- The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
+  thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
+  `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).
+- A hash join on several integer columns, or on one with `IS NOT DISTINCT FROM`, packs each row's values (and a bit
+  for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
+  in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
+  (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8 (phase 653).
+- A GROUP BY whose keys are constant in a chunk, such as `filename`, a function of it or a hive partition column,
+  finds the group once per chunk, and its counts, sums, minimums and maximums take the whole chunk at once rather
+  than row by row. A count of each of 9 Parquet files' 189 M rows by `parse_filename(filename)` went from 0.7 s to
+  0.1 s.
 - A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
   a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
   a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
@@ -259,12 +292,25 @@
   none of them: the Top-N of 10 rows went from 24 ms to 13 ms. Bounds of FLOAT and DOUBLE compare without
   evaluating an expression.
 
+- `arg_min`, `arg_max` (`min_by`, `max_by`) and their `_null` and `_nulls_last` forms keep one row of each group,
+  the one that decides the result, rather than every row until the end, and run on threads with GROUP BY; packing
+  the arguments of an aggregate of several (and `struct_pack`, `{...}`, `row(...)`) no longer copies each row. The
+  ORDER BY of `first`, `last` and `any_value` is rewritten to them, so those got faster too. TPC-H SF1, 8 threads:
+  `arg_min` over lineitem in 4 groups 1.55 s and 1.3 GB to 30 ms and 66 MB; `arg_max` of a string 4.5 s and 2.6 GB
+  to 80 ms and 180 MB; with no GROUP BY 3.0 s and 2.5 GB to 190 ms and 65 MB; `first(x ORDER BY y)` 2.8 s and 1.7 GB
+  to 110 ms and 68 MB; over 100,000 groups 1.5 s to 330 ms. Of rows that tie for the least or greatest value, a
+  grouped one may now give any, as 2.0.1 does (phase 662).
+
 ### Fixes
 
 - Spill files of a process that was killed (by the system when it ran out of memory, say) stayed in the temporary
   directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
   deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running
   processes are kept. Not on Windows yet (phase 661).
+- A hash join that spilled to disk read each spilled partition back whole, and failed with an out-of-memory error
+  when the pool had no room for one, as when several joins of a query read theirs at once. A partition that doesn't
+  fit is now split into parts by more bits of its keys' hash, its probe rows too, and each part joins on its own
+  (up to four times; a key that many rows share can still be too large) (phase 663).
 - A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
   no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
   spills its rows to the temporary directory instead (phase 657).

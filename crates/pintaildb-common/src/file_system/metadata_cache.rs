@@ -27,6 +27,8 @@ pub struct CachedMetadata {
     pub valid_until: Option<i64>,
     /// `object_version`: the version the store said it served, where the file system keeps one
     pub object_version: Option<ObjectVersion>,
+    /// `properties["s3_region"]`: the region S3 redirected requests of the file to, which opening it again starts in
+    pub region: Option<String>,
 }
 
 impl CachedMetadata {
@@ -120,6 +122,7 @@ mod tests {
             etag: "\"e\"".to_string(),
             valid_until,
             object_version: None,
+            region: None,
         }
     }
 

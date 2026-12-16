@@ -19,6 +19,7 @@ pub mod exchange;
 pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
+pub mod glob_scan;
 pub mod group_table;
 pub mod gzip_writer;
 pub mod interrupt;
@@ -175,8 +176,10 @@ fn order_plan(
 /// `PhysicalPlanGenerator::CreatePlan`.
 pub fn create_plan(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     // with forced exchanges each copy of a join would set the filter from its own partition: they go without
-    if exchange::forced::forced_partitions().is_none() {
-        join_filter::push_join_filters(&mut op);
+    match exchange::forced::forced_partitions() {
+        None => join_filter::push_join_filters(&mut op),
+        // the test mode of forced exchanges: the distributed planner's pass splits all it can
+        Some(partitions) => op = crate::optimizer::distribute::distribute(op, partitions),
     }
     create_physical(op)
 }
@@ -572,6 +575,9 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     if matches!(op.kind, LogicalOperatorKind::ColumnSelect { .. }) {
         return create_column_select(op);
     }
+    if matches!(op.kind, LogicalOperatorKind::Exchange { .. }) {
+        return exchange::plan::create_exchange(op, create_physical);
+    }
     // `CreatePlan(LogicalMaterializedCTE &)`: what decides how the CTE hands out its rows
     let cte_fanout = matches!(op.kind, LogicalOperatorKind::MaterializedCte { .. }).then(|| {
         (
@@ -833,85 +839,11 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 ))
             }
             None => {
-                let forced_partitions = exchange::forced::forced_partitions();
-                let two_phase = forced_partitions.and_then(|_| {
-                    exchange::forced::two_phase(&groups, &aggregates, &grouping_sets, &grouping_functions)
-                });
-                let forced = forced_partitions.zip(exchange::forced::aggregate_keys(
-                    &groups,
-                    &grouping_sets,
-                    &grouping_functions,
-                ));
-                let aggregate = |children| -> Box<dyn PhysicalOperator> {
-                    let mut aggregate = PhysicalAggregate::new(
-                        types.clone(),
-                        groups.clone(),
-                        aggregates.clone(),
-                        &grouping_sets,
-                        &grouping_functions,
-                        children,
-                    );
-                    aggregate.perfect_hash = perfect_hash.clone();
-                    aggregate.partitioned = partitioned;
-                    Box::new(aggregate)
-                };
-                match (forced_partitions, two_phase, forced) {
-                    // the test mode of forced exchanges: partial aggregates over a round-robin split of the input,
-                    // then one final aggregate for each partition of the groups, or one for all when there are none
-                    (Some(partitions), Some(steps), _) => {
-                        let partial = exchange::forced::partitioned(
-                            children.remove(0),
-                            exchange::Partitioning::RoundRobin,
-                            partitions,
-                            |child| {
-                                let mut partial = PhysicalAggregate::new(
-                                    steps.partial_types.clone(),
-                                    groups.clone(),
-                                    steps.partial.clone(),
-                                    &grouping_sets,
-                                    &[],
-                                    vec![child],
-                                );
-                                partial.perfect_hash = perfect_hash.clone();
-                                Box::new(partial)
-                            },
-                        );
-                        let combine = |child| -> Box<dyn PhysicalOperator> {
-                            let combined = PhysicalAggregate::new(
-                                steps.partial_types.clone(),
-                                steps.final_groups.clone(),
-                                steps.combine.clone(),
-                                &[],
-                                &[],
-                                vec![child],
-                            );
-                            Box::new(PhysicalProjection {
-                                types: types.clone(),
-                                expressions: steps.finalize.clone(),
-                                children: vec![Box::new(combined)],
-                            })
-                        };
-                        if groups.is_empty() {
-                            combine(partial)
-                        } else {
-                            let keys = (0..groups.len()).collect();
-                            exchange::forced::partitioned(
-                                partial,
-                                exchange::Partitioning::Hash(keys),
-                                partitions,
-                                combine,
-                            )
-                        }
-                    }
-                    // one aggregate for each partition of its groups
-                    (_, None, Some((partitions, keys))) => exchange::forced::partitioned(
-                        children.remove(0),
-                        exchange::Partitioning::Hash(keys),
-                        partitions,
-                        |child| aggregate(vec![child]),
-                    ),
-                    _ => aggregate(children),
-                }
+                let mut aggregate =
+                    PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
+                aggregate.perfect_hash = perfect_hash;
+                aggregate.partitioned = partitioned;
+                Box::new(aggregate)
             }
         },
         LogicalOperatorKind::Window { windows, .. } => window::plan(types, windows, children),
@@ -1113,6 +1045,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             children,
         }),
         LogicalOperatorKind::ColumnSelect { .. } => unreachable!("create_column_select"),
+        LogicalOperatorKind::Exchange { .. } => unreachable!("create_exchange"),
         // `CreatePlan(LogicalProjection)`: a projection of the child's columns in their order is omitted
         LogicalOperatorKind::Projection { expressions, .. }
             if children[0].types().len() == expressions.len()
@@ -1136,41 +1069,12 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             predicate,
             algorithm,
             error_on_multiple_rows,
-        } => match exchange::forced::forced_partitions()
-            .filter(|_| algorithm == crate::planner::logical::JoinAlgorithm::Hash)
-            .zip(exchange::forced::join_keys(join_type, &conditions))
-        {
-            // the test mode of forced exchanges: one join for each partition of the keys of both sides
-            Some((partitions, (left, right))) => {
-                let right_child = children.pop().expect("a join has two children");
-                let left_child = children.pop().expect("a join has two children");
-                exchange::forced::partitioned_inputs(
-                    vec![
-                        (left_child, exchange::Partitioning::Hash(left)),
-                        (right_child, exchange::Partitioning::Hash(right)),
-                    ],
-                    partitions,
-                    |sides| {
-                        let mut join = join::PhysicalJoin::for_algorithm(
-                            types.clone(),
-                            join_type,
-                            conditions.clone(),
-                            predicate.clone(),
-                            algorithm,
-                            sides,
-                        );
-                        join.error_on_multiple_rows = error_on_multiple_rows;
-                        Box::new(join)
-                    },
-                )
-            }
-            None => {
-                let mut join =
-                    join::PhysicalJoin::for_algorithm(types, join_type, conditions, predicate, algorithm, children);
-                join.error_on_multiple_rows = error_on_multiple_rows;
-                Box::new(join)
-            }
-        },
+        } => {
+            let mut join =
+                join::PhysicalJoin::for_algorithm(types, join_type, conditions, predicate, algorithm, children);
+            join.error_on_multiple_rows = error_on_multiple_rows;
+            Box::new(join)
+        }
         LogicalOperatorKind::AsOfJoin {
             join_type,
             conditions,
@@ -1815,6 +1719,7 @@ fn row_order(op: &LogicalOperator) -> RowOrder {
         LogicalOperatorKind::Order { .. } | LogicalOperatorKind::TopN { .. } => return RowOrder::Fixed,
         LogicalOperatorKind::Aggregate { groups, .. } if !groups.is_empty() => return RowOrder::None,
         LogicalOperatorKind::Distinct { .. }
+        | LogicalOperatorKind::Exchange { .. }
         | LogicalOperatorKind::Join { .. }
         | LogicalOperatorKind::DelimJoin { .. }
         | LogicalOperatorKind::AsOfJoin { .. }

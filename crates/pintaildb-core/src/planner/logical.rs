@@ -54,6 +54,42 @@ pub struct LimitFailure {
     pub offset: Option<pintaildb_parser::ast::Expr>,
 }
 
+/// How a [`LogicalOperatorKind::Exchange`] places its rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExchangePartitioning {
+    /// by the hash of these columns of its child (positions: exchanges are placed after the column bindings are
+    /// resolved): rows with equal keys go to one partition
+    Hash(Vec<usize>),
+    /// in turn, whatever they hold
+    RoundRobin,
+    /// all into one, for what needs them together
+    Gather,
+}
+
+/// A placeholder exchange (Ballista's `UnresolvedShuffleExec`, `docs/DISTRIBUTED.md` §4.4): where a fragment reads
+/// one partition of an exchange that other fragments write, bound to the exchange when the fragments are made.
+#[derive(Clone)]
+pub struct ExchangeSource {
+    /// which exchange of the fragments, and which of its partitions
+    pub exchange: u32,
+    pub partition: usize,
+    /// the columns of the rows, as the exchange's child had them
+    pub types: Vec<LogicalType>,
+    pub bindings: Vec<ColumnBinding>,
+    /// where the exchange is, which only execution reads: in one process, the transport of the fragments
+    pub location: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for ExchangeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeSource")
+            .field("exchange", &self.exchange)
+            .field("partition", &self.partition)
+            .field("types", &self.types)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum LogicalOperatorKind {
     /// `LogicalGet` of a table: scans `column_ids` (indexes into the table's columns).
@@ -362,6 +398,15 @@ pub enum LogicalOperatorKind {
     },
     /// `LogicalCrossProduct`: every pair of rows of its two children.
     CrossProduct,
+    /// An exchange the distributed planner placed (`docs/DISTRIBUTED.md` §4, `optimizer/distribute.rs`): its child's
+    /// rows, split into `partitions` by `partitioning`, or gathered into one. Its rows and columns are its child's. The
+    /// operators between a split and the gather above it run once for each partition (`execution/exchange/plan.rs`).
+    /// With a `source`, it is a placeholder for one partition of the exchange, which has no child.
+    Exchange {
+        partitioning: ExchangePartitioning,
+        partitions: usize,
+        source: Option<ExchangeSource>,
+    },
     /// `LogicalComparisonJoin` and `LogicalAnyJoin`: the pairs of rows of its two children with
     /// equal `conditions` for which `predicate`, which sees both sides, holds.
     Join {
@@ -660,6 +705,9 @@ impl LogicalOperator {
     /// `LogicalOperator::types` after `ResolveOperatorTypes`.
     pub fn types(&self) -> Vec<LogicalType> {
         match &self.kind {
+            LogicalOperatorKind::Exchange {
+                source: Some(source), ..
+            } => source.types.clone(),
             LogicalOperatorKind::Get {
                 table,
                 column_ids,
@@ -722,6 +770,7 @@ impl LogicalOperator {
                 .chain(grouping_functions.iter().map(|_| LogicalType::BIGINT))
                 .collect(),
             LogicalOperatorKind::Filter { .. }
+            | LogicalOperatorKind::Exchange { .. }
             | LogicalOperatorKind::Order { .. }
             | LogicalOperatorKind::TopN { .. }
             | LogicalOperatorKind::Limit { .. }
@@ -830,6 +879,9 @@ impl LogicalOperator {
             (0..count).map(|i| ColumnBinding::new(table_index, i)).collect()
         };
         match &self.kind {
+            LogicalOperatorKind::Exchange {
+                source: Some(source), ..
+            } => source.bindings.clone(),
             LogicalOperatorKind::Get {
                 table_index,
                 column_ids,
@@ -887,6 +939,7 @@ impl LogicalOperator {
                 bindings
             }
             LogicalOperatorKind::Filter { .. }
+            | LogicalOperatorKind::Exchange { .. }
             | LogicalOperatorKind::Order { .. }
             | LogicalOperatorKind::TopN { .. }
             | LogicalOperatorKind::Limit { .. }

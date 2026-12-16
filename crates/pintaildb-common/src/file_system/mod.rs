@@ -117,6 +117,11 @@ pub trait HttpLogger: Send + Sync {
     fn redact(&self) -> bool;
     /// `WriteLog(HTTPLogType::NAME, HTTPLogType::LEVEL, message)`; failing to log does not fail the request.
     fn log(&self, message: &str);
+    /// `PINTAILDB_LOG_WARNING(params.logger, message)`: a warning in the statement's log, an error where
+    /// `warnings_as_errors` makes it one.
+    fn warn(&self, _message: &str) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// What a database's remote file systems did: bytes and requests over HTTP(S) and S3, counted as they end.
@@ -163,6 +168,22 @@ pub struct SecretValues {
 /// Refreshes the best secrets of `types` for `path` that can be (a `credential_chain` secret with `refresh_info`) and
 /// gives the best secret for the path then, of the first of `types` that has one; `None` if none was refreshed.
 pub type SecretRefresher = std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result<Option<SecretValues>> + Send + Sync>;
+
+/// The files of a glob as they are found ([`FileSystem::glob_files`]): `LazyMultiFileList::ExpandNextPath`.
+pub trait GlobFiles: Send {
+    /// The next files found, in order; `None` once there are no more. A batch may be empty while more may come.
+    fn next_files(&mut self) -> Result<Option<Vec<String>>>;
+}
+
+/// [`GlobFiles`] of files found all at once.
+#[derive(Debug, Default)]
+pub struct FoundFiles(pub Option<Vec<String>>);
+
+impl GlobFiles for FoundFiles {
+    fn next_files(&mut self) -> Result<Option<Vec<String>>> {
+        Ok(self.0.take())
+    }
+}
 
 /// An opener with no client: every setting at its default.
 #[derive(Debug, Clone, Copy, Default)]
@@ -222,6 +243,13 @@ pub trait FileSystem: Send + Sync {
     /// `Glob`, of one pattern: the files it names, sorted. `*`, `?` and `[...]` match within one segment of the
     /// path and `**` any number of directories.
     fn glob(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Vec<String>>;
+
+    /// `GlobFilesExtended`: [`FileSystem::glob`] as the files are found, a batch at a time (`LazyMultiFileList`), for
+    /// a caller that may not need them all. A file system that lists a page at a time (S3) asks for the next page
+    /// only when the caller wants more; by default the batch is all of [`FileSystem::glob`].
+    fn glob_files(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Box<dyn GlobFiles>> {
+        Ok(Box::new(FoundFiles(Some(self.glob(pattern, opener)?))))
+    }
 
     /// `FileExists`: whether `path` is a file (a directory is not).
     fn file_exists(&self, path: &str, opener: &dyn FileOpener) -> Result<bool>;

@@ -74,11 +74,29 @@ fn list_value(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
+/// `StructPackFunction`: the arguments, flat, as the fields of the STRUCT, which share their data; no row is copied.
 fn struct_pack(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let ty = result.logical_type().clone();
-    row_wise(args, result, |row| {
-        Value::new(ty.clone(), ValueData::Struct(row.to_vec()))
-    })
+    let count = args.len();
+    let mut packed = Vector::new(result.logical_type().clone(), count.max(1));
+    let fields = packed.struct_children_mut();
+    let same = fields.len() == args.column_count()
+        && fields
+            .iter()
+            .zip(args.columns())
+            .all(|(field, arg)| field.logical_type() == arg.logical_type());
+    if !same {
+        let ty = result.logical_type().clone();
+        return row_wise(args, result, |row| {
+            Value::new(ty.clone(), ValueData::Struct(row.to_vec()))
+        });
+    }
+    for (field, arg) in fields.iter_mut().zip(args.columns()) {
+        let mut arg = arg.clone();
+        arg.flatten(count);
+        *field = arg;
+    }
+    *result = packed;
+    Ok(())
 }
 
 /// `MapFunction`: the keys and values of a row pairwise, as its entries.

@@ -159,6 +159,19 @@ pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(tasks: Vec<F>) -> Vec<T>
         .collect()
 }
 
+/// Runs each of `tasks` on up to as many threads as the query has (`threads`), which take them one after another, and
+/// gives what they returned, in their order, or the error of the first that failed. Where [`run_all`] runs every task
+/// at once, this one keeps to the query's threads: an aggregate merge has a task for each run or partition (49 for TPC-H
+/// Q18 at SF1), which took every thread of the machine at once, 16 at `SET threads=2`.
+pub(crate) fn each<T: Send, F: FnOnce() -> Result<T> + Send>(tasks: Vec<F>) -> Result<Vec<T>> {
+    let threads = super::temporary::current().threads();
+    let tasks: Vec<Mutex<Option<F>>> = tasks.into_iter().map(|task| Mutex::new(Some(task))).collect();
+    parts(threads, tasks.len(), |index| {
+        let task = tasks[index].lock().take().expect("each task runs once");
+        task()
+    })
+}
+
 /// Runs `task` on `count` threads at once, each with its index, and gives what they returned, in that order.
 pub(crate) fn scoped<T: Send>(count: usize, task: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let task = &task;

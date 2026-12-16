@@ -24,6 +24,7 @@ pub mod compression;
 pub mod forced;
 mod memory;
 mod operators;
+pub mod plan;
 #[cfg(test)]
 mod tests;
 

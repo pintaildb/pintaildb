@@ -1087,6 +1087,12 @@ const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
 const OWN_ROWS_FRACTION: usize = 8;
 
 /// The positions in `column_ids` that an expression reads.
+/// Whether an aggregate of this kind keeps a value of each of its rows, for what its states take: not those that keep
+/// numbers or one value, nor `arg_min` and `arg_max`, which keep one row of a group.
+fn keeps_rows(kind: crate::function::aggregates::AggregateKind) -> bool {
+    !kind.is_order_independent() && !kind.keeps_best_row()
+}
+
 fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
     let mut positions = Vec::new();
     expr.clone().walk_mut(&mut |e| {
@@ -5152,6 +5158,10 @@ impl PhysicalAggregate {
             AggregateState::Extreme(_) | AggregateState::Value(_) => {
                 2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
             }
+            // a row and a key, behind a pointer ([`AggregateState::Best`])
+            _ if aggregate.function.kind.keeps_best_row() => {
+                2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
+            }
             _ => 0,
         };
         2 * list.state_size() + 32 + apart
@@ -5162,7 +5172,7 @@ impl PhysicalAggregate {
     fn bytes_per_row(&self) -> usize {
         self.aggregates
             .iter()
-            .filter(|a| a.distinct || !a.order_by.is_empty() || !a.function.kind.is_order_independent())
+            .filter(|a| a.distinct || !a.order_by.is_empty() || keeps_rows(a.function.kind))
             .count()
             * (std::mem::size_of::<Value>() + 16)
     }
@@ -5172,8 +5182,7 @@ impl PhysicalAggregate {
     fn bytes_of(&self, inputs: &[AggregateInput], rows: usize) -> usize {
         let mut bytes = rows * self.bytes_per_row();
         for (aggregate, input) in self.aggregates.iter().zip(inputs) {
-            let keeps =
-                aggregate.distinct || !aggregate.order_by.is_empty() || !aggregate.function.kind.is_order_independent();
+            let keeps = aggregate.distinct || !aggregate.order_by.is_empty() || keeps_rows(aggregate.function.kind);
             let Some(vector) = input.input.as_ref().filter(|_| keeps) else {
                 continue;
             };
@@ -5685,6 +5694,29 @@ impl PhysicalAggregate {
                 return Ok(RowGroups::wide(ids));
             }
         }
+        // keys that are constant in the chunk (the `filename` of a file scan, a function of it, a hive partition):
+        // one group for all its rows, found from one row, which the aggregates take whole
+        if count > 1
+            && set
+                .groups
+                .iter()
+                .all(|&g| vectors[g].vector_type() == pintaildb_common::vector::VectorType::Constant)
+        {
+            let one = self.find_groups_hashed(set, vectors, 1, state)?;
+            return Ok(RowGroups::same(one.ids()[0], count));
+        }
+        self.find_groups_hashed(set, vectors, count, state)
+    }
+
+    /// [`Self::find_groups`] once the perfect hash slots are ruled out: the groups in a table, of dictionaries, or of
+    /// row keys.
+    fn find_groups_hashed(
+        &self,
+        set: &GroupingSet,
+        vectors: &[Vector],
+        count: usize,
+        state: &mut AggregateSinkState,
+    ) -> Result<RowGroups> {
         // a state that has no group yet finds them in a table, when nothing needs their keys while rows come in
         if state.table.is_none()
             && state.group_count == 0
@@ -6476,6 +6508,10 @@ impl PhysicalOperator for PhysicalAggregate {
                     // `combine_aggr` keeps its states and combines them at the end, which threads can each keep
                     // a part of: the states it is planned for combine in any order (`CanCombineAggregateState`)
                     && (a.function.kind.is_order_independent()
+                        // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
+                        // as C++'s threads combine `ArgMinMaxState`s. Without groups they see their rows in order, as
+                        // C++'s ungrouped aggregate does an aggregate that depends on it (`SinkOrderDependent`)
+                        || (a.function.kind.keeps_best_row() && !self.groups.is_empty())
                         || a.function.kind
                             == crate::function::aggregates::AggregateKind::Holistic(
                                 crate::function::holistic::Holistic::CombineAggr,
@@ -7158,14 +7194,12 @@ impl PhysicalAggregate {
             return self.merge_parts(locals);
         }
         // split each thread's state, on threads
-        let split: Vec<Vec<AggregateSinkState>> = super::workers::run_all(
+        let split: Vec<Vec<AggregateSinkState>> = super::workers::each(
             locals
                 .into_iter()
                 .map(|local| move || self.split_state(local, partitions))
                 .collect(),
-        )
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        )?;
         // partition p of every thread, together
         let mut by_partition: Vec<Vec<AggregateSinkState>> = (0..partitions).map(|_| Vec::new()).collect();
         for parts in split {
@@ -7176,7 +7210,7 @@ impl PhysicalAggregate {
             }
         }
         let set = &self.grouping_sets[0];
-        let outputs: Vec<Vec<DataChunk>> = super::workers::run_all(
+        let outputs: Vec<Vec<DataChunk>> = super::workers::each(
             by_partition
                 .into_iter()
                 .filter(|parts| !parts.is_empty())
@@ -7196,9 +7230,7 @@ impl PhysicalAggregate {
                     }
                 })
                 .collect(),
-        )
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        )?;
         Ok(outputs.into_iter().flatten().collect())
     }
 
@@ -7426,7 +7458,7 @@ impl PhysicalAggregate {
             }
             // runs that overlap, or groups in partitions besides: the runs into partitions too, on threads
             let types = &types;
-            let pieces = super::workers::run_all(
+            let pieces = super::workers::each(
                 runs.into_iter()
                     .map(|run| {
                         move || -> Result<Vec<Vec<PartData>>> {
@@ -7438,8 +7470,8 @@ impl PhysicalAggregate {
                     })
                     .collect(),
             );
-            for parts in pieces {
-                for (p, parts) in parts?.into_iter().enumerate() {
+            for parts in pieces? {
+                for (p, parts) in parts.into_iter().enumerate() {
                     by_partition[p].extend(parts);
                 }
             }
@@ -7489,9 +7521,9 @@ impl PhysicalAggregate {
             self.set_output_of(set, &merged, values.into_iter(), &mut output)?;
             Ok(output)
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(partitions);
+        // as many threads as the query has (`threads`), not one per core: with every core, the merge took 16 threads
+        // on an 8-core machine with two threads a core, at `SET threads=8` (or 2)
+        let threads = super::temporary::current().threads().clamp(1, partitions.max(1));
         super::workers::scoped(threads, |_| -> Result<()> {
             loop {
                 let p = next.fetch_add(1, Ordering::Relaxed);
@@ -7537,7 +7569,7 @@ impl PhysicalAggregate {
             }
         }
         let set = &self.grouping_sets[0];
-        let outputs = super::workers::run_all(
+        let outputs = super::workers::each(
             runs.into_iter()
                 .map(|run| {
                     move || -> Result<Vec<DataChunk>> {
@@ -7550,11 +7582,7 @@ impl PhysicalAggregate {
                 })
                 .collect(),
         );
-        let mut output = Vec::new();
-        for chunks in outputs {
-            output.extend(chunks?);
-        }
-        Ok(output)
+        Ok(outputs?.into_iter().flatten().collect())
     }
 
     /// The groups of `state` in `partitions` states, by the hash of their key.
@@ -7792,6 +7820,18 @@ impl PhysicalAggregate {
                     {
                         continue;
                     }
+                    // all the rows in one group: taken whole into a state of their own, then into the group's
+                    if let Some(group) = found.same {
+                        let kind = aggregate.function.kind;
+                        let mut taken = kind.initial_state();
+                        if aggregate
+                            .function
+                            .update_all(input.input.as_ref(), chunk.len(), &mut taken)?
+                        {
+                            state.states[i].combine_at(group, taken, kind)?;
+                            continue;
+                        }
+                    }
                     let groups = state.states[i].len();
                     let clustered = clustered
                         .get_or_insert_with(|| match (&found.codes, &found.narrow) {
@@ -7972,6 +8012,7 @@ fn known_dictionary_groups(
                 wide: std::cell::OnceCell::new(),
                 rows: count,
                 codes: Some(((*sel).clone(), groups_of, entry_rows)),
+                same: None,
             });
         }
     }
@@ -8025,6 +8066,8 @@ struct RowGroups {
         Vec<u32>,
         [u32; crate::function::aggregates::CODE_ENTRIES],
     )>,
+    /// of a chunk whose group keys are constant: the one group of all its rows
+    same: Option<usize>,
 }
 
 impl RowGroups {
@@ -8034,6 +8077,7 @@ impl RowGroups {
             rows: ids.len(),
             wide: std::cell::OnceCell::from(ids),
             codes: None,
+            same: None,
         }
     }
 
@@ -8043,6 +8087,7 @@ impl RowGroups {
             narrow: Some(Arc::new(ids)),
             wide: std::cell::OnceCell::new(),
             codes: None,
+            same: None,
         }
     }
 
@@ -8052,6 +8097,15 @@ impl RowGroups {
             wide: std::cell::OnceCell::new(),
             rows,
             codes: None,
+            same: None,
+        }
+    }
+
+    /// All `rows` rows in `group`.
+    fn same(group: usize, rows: usize) -> Self {
+        Self {
+            same: Some(group),
+            ..Self::ungrouped(rows)
         }
     }
 
@@ -8062,7 +8116,7 @@ impl RowGroups {
                 (None, Some((codes, groups_of, _))) => {
                     (0..self.rows).map(|row| groups_of[codes.get(row)] as usize).collect()
                 }
-                (None, None) => vec![0; self.rows],
+                (None, None) => vec![self.same.unwrap_or(0); self.rows],
             })
     }
 }

@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -457,7 +457,7 @@ longer sends a HEAD each time.
     a query over HTTP and over S3. It checks for no HEAD, one GET of exactly the file's bytes, a new GET for the next
     query, the 404, and the threshold on either side of the file's size.
 - Left: a read answered with 200 instead of a range keeps the file for its own handle only; C++ puts it in the
-  query's downloads (`force_full_download`).
+  query's downloads (`force_full_download`) (done in phase 668).
 
 **Done, phase 370:** server certificate checks, as C++'s curl client makes them.
 - `enable_curl_server_cert_verification` (BOOLEAN, default true, added to the extension's settings) turns the check
@@ -764,7 +764,78 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
     failing the glob.
 - Left: C++'s warning when S3 throttles the window down, and its region warning of a glob (no log of the context
   here, only the HTTP log); C++ gives the files a glob found the region S3 redirected it to (`s3_region`), which
-  opening each one learns again here; C++ expands a glob lazily, a page at a time, where this lists it whole.
+  opening each one learns again here (all three done in phase 665); C++ expands a glob lazily, a page at a time, where
+  this lists it whole (done for `glob(...)` in phase 670; the readers still list it whole).
+
+**Done, phase 670:** `glob(...)` finds its files as it runs, a page of S3's listing at a time, as C++'s
+`GlobMultiFileList` (a `LazyMultiFileList`) does.
+- `FileSystem::glob_files` gives a `GlobFiles` whose `next_files` is `ExpandNextPath`: S3's glob lists one more page
+  (under the shared path, or of the last directory) and gives the objects it puts first that match; every other file
+  system gives all of `glob` at once. `glob` is still the whole list, for the callers that need it.
+- `glob(...)` binds to a scan (`execution/glob_scan.rs`) that opens each pattern's glob when it reaches it. As
+  `GlobFunction`, the first file of a chunk is fetched however many pages that takes and the rest only from what was
+  found, so `SELECT * FROM glob('s3://…') LIMIT 3` lists one page, and a later pattern is not listed at all while an
+  earlier one gives enough. EXPLAIN lists nothing. A failed listing is the query's error when the scan reaches it,
+  where it was the bind's.
+- EXPLAIN shows the scan as C++ does, a box named after the function with `Function: GLOB` and `~1 row` (no cardinality
+  function); a table function a client registered is named after its function too, where it was `Table Scan`.
+- Left: `read_parquet`, `read_csv`, `read_json` and the other readers still list a glob whole when they bind. C++'s
+  `MultiFileReader` binds on the first file and takes the rest as the scan asks; here the scan's file list, statistics,
+  cardinality and file pruning all take the files as a list known at bind.
+- Tests: `a_glob_lists_only_the_pages_a_query_needs` in `crates/pintaildb/tests/s3.rs`: 500 keys, 100 a page; the
+  whole glob lists five pages, `LIMIT 3` one, `LIMIT 2 OFFSET 150` two, a pattern whose first match is on the last
+  page five, two patterns with `LIMIT 1` one, and EXPLAIN none.
+
+**Done, phase 668:** a server that ignores ranges is downloaded once for the query, as C++'s `ReadAtWithFallback`
+does.
+- A range read whose answer has another length than asked for (`Content-Length`, else what came) means the server
+  does not do ranges (`ValidateContentLength`). With `auto_fallback_to_full_download` (on by default) the handle
+  warns (`Falling back to full file download for file '…': the server does not support HTTP range requests.
+  Performance and memory usage are potentially degraded.`) and puts the whole file in the query's downloads
+  (`FullDownload` into `HTTPState`). A 200 is the whole file, so it is kept as it came; C++ sends a second GET there.
+  Another answer (a 206 of the wrong length) is downloaded with a GET.
+- A whole file of another size than the handle's HEAD said is C++'s error (`The size reported by HEAD for '…' was N
+  bytes, but the full GET downloaded M bytes. …`), and the download is dropped.
+- Without the fallback it is C++'s `RangeRequestNotSupportedException` (`Content-Length from server mismatches
+  requested range, …`). S3 handles never fall back (`auto_fallback_to_full_file_download = false` in
+  `S3FileHandle`), so an S3 server that ignores ranges is that error; before, the object was kept as for HTTP.
+- Each read asks the query's downloads first (`TryGetCachedFileHandle`), so the other handles of the file read the
+  copy, and an open that finds the file there sends no request (`TryLoadFileInfoWithoutRequest`), for HTTP and S3.
+- `WholeFile` in `pintaildb-httpfs/src/lib.rs` is the handle's copy and the query's downloads, for both handles.
+- Tests: `a_server_that_ignores_ranges_is_downloaded_once_a_query` in `crates/pintaildb/tests/s3.rs` reads a
+  Parquet file twice in a query from a server that ignores ranges: one HEAD and one GET, one warning, again for the
+  next query; the error without the fallback; the size error against a stale metadata cache; S3's error, and S3 with
+  `force_download`. `a_server_that_ignores_ranges_sends_the_file_once` still covers a handle with no query.
+
+**Done, phase 665:** the region S3 redirects a glob to is passed to the files it finds, and C++'s region and throttle
+warnings are logged.
+- A requester keeps whether S3 redirected it (`region_redirected`). The objects a redirected glob lists go into the
+  metadata cache with that region (`AppendMatchingFiles`' `s3_region`), and an S3 file opened or checked (`stats`)
+  starts in the region its cache entry has (`InitializeFromCacheEntry`), so the files a glob found send no request to
+  the wrong region. A HEAD or download after a redirect puts its region in the cache entry too (`GetCacheEntry`), so
+  the database's cache (`enable_http_metadata_cache`) keeps it across queries.
+- C++ hands the region to the handle with the file it found (`ExtendedOpenFileInfo`); here it goes through the cache,
+  as the listing's size and ETag do, so it needs a metadata cache (every query has one) and an object the listing gave
+  a size, ETag and last-modified time.
+- A refreshed secret keeps the redirected region for the rest of the requester's requests (`preserve_region`), not
+  only for the request that was redirected.
+- `HttpLogger::warn` writes a warning to the statement's log (`PINTAILDB_LOG_WARNING`), an error with
+  `warnings_as_errors`. Warnings, as C++'s:
+  - `Read S3 file "…" from incorrect region "…" - retrying with updated region "…".` and the advice to set the region,
+    for a file's HEAD and GETs (`RunHandle`);
+  - `Ran S3 glob "…" ...` for a glob's listings (`ListFilesExtended`); writes, deletes and bulk deletes say nothing;
+  - `S3 throttled listing requests for glob "…" - reducing concurrent list requests from N to M` when the window
+    shrinks (`AdaptListWindow`). The pattern is shown without URL parameters, so a key given in the URL is not logged.
+  - A region another thread already corrected is not warned of again (`SetSessionRegion`).
+- Tests:
+  - `globs_and_reads_pass_on_the_region_s3_names` in `crates/pintaildb/tests/s3.rs`: the test server counts requests
+    signed for the wrong region; a glob's listing is redirected once and its files none, a file read alone once, a
+    file the database's cache knows none, the warnings' text, nothing said with the right region, and a warning as an
+    error.
+  - `globs_list_by_directory_when_directories_are_dense` checks the throttle warning.
+  - By hand against `s3://firebolt-core-us-east-1/test_data/tpch/parquet/` with `s3_region = 'eu-west-1'`: one 301
+    on the glob's listing and none on the files it found, one on a file's HEAD read alone; the warnings word for word
+    those of the C++ 2.0.1 CLI.
 
 **Done, phase 444:** refresh of the `config` secrets, which hold a key (`S3SecretBuilder::SetRefresh` and
 `SetRefreshInfo` of `create_secret_functions.cpp`).
