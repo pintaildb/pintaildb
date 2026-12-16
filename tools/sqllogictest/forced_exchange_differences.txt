@@ -13,3 +13,12 @@ test/optimizer/topn/complex_top_n.test
 # row_number() OVER () with no ORDER BY numbers the rows of a join in the order they come; the partitions of a forced
 # join come in a different order from run to run (expects 0→1, 4→2, 30→3, got 0→3, 4→1, 30→2)
 test/sql/sql_export/slices_and_limits.test
+# a HUGEINT sum that overflows: with a two-phase aggregate the overflow comes when the states of the partial
+# aggregates are combined, with C++'s message for that ("Overflow in aggregate state combine"), not while adding rows
+test/sql/aggregate/aggregates/sum_avg_overflow_fallible.test
+test/sql/sql_export/composition_results.test
+# count the bytes of the page index a scan read, which depends on the plan: an aggregate in two phases reads its
+# scan through a round-robin exchange
+test/sql/copy/parquet/page_index/page_index_cache.test
+test/sql/copy/parquet/page_index/page_index_cache_disabled.test
+test/sql/copy/parquet/page_index/page_index_prefetch.test

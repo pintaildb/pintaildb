@@ -62,19 +62,24 @@ const QUERIES: &[(&str, bool)] = &[
     ),
     // no rows
     ("SELECT brand, count(*) FROM t WHERE id < 0 GROUP BY brand", false),
-    // two phases: no groups, groups that are expressions, holistic aggregates, FILTER; and no rows without groups
+    // two phases: no groups, groups that are expressions, FILTER, sketches; and no rows without groups
     (
-        "SELECT count(*), sum(id), avg(size), min(brand), max(supplier), median(id) FROM t",
+        "SELECT count(*), sum(id), avg(size), min(brand), max(supplier), bit_or(size) FROM t",
         true,
     ),
     (
-        "SELECT size % 7 AS m, stddev_samp(supplier)::DECIMAL(18, 6), quantile_disc(id, 0.25), \
-           sum(id) FILTER (WHERE size > 10), bool_and(brand IS NOT NULL) FROM t GROUP BY m",
+        "SELECT size % 7 AS m, approx_count_distinct(supplier), sum(id) FILTER (WHERE size > 10), \
+           bool_and(brand IS NOT NULL) FROM t GROUP BY m",
         false,
     ),
     ("SELECT count(*), sum(id), max(brand) FROM t WHERE id < 0", true),
-    // DISTINCT: one phase
+    // one phase: DISTINCT, and aggregates whose result depends on the order of rows or that keep every row
     ("SELECT size, count(DISTINCT brand) FROM t GROUP BY size", false),
+    (
+        "SELECT size, quantile_disc(id, 0.25), median(supplier), stddev_samp(supplier)::DECIMAL(18, 6) FROM t \
+           GROUP BY size",
+        false,
+    ),
     // joins of every kind the mode partitions, with keys that are NULL and keys that match nothing
     (
         "SELECT a.id, b.id FROM t a JOIN t b ON a.supplier = b.id WHERE a.id % 97 = 0",

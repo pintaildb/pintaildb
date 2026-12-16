@@ -110,8 +110,49 @@ pub struct TwoPhase {
     pub finalize: Vec<BoundExpr>,
 }
 
+/// Whether `aggregate` gives the same result whatever order its rows come in, split over several states: of the
+/// aggregates C++ marks `NOT_ORDER_DEPENDENT` (as `optimizer/remove_redundant_order.rs` lists them) those whose state
+/// is small, `approx_count_distinct` (its sketches merge exactly) and a `sum` or `avg` of integers or decimals, over
+/// arguments and a filter that give the same in any order, of types without an alias (a JSON `min` keeps its state as
+/// VARCHAR). Sums and averages of floating point values differ in their last digits, `first`, `string_agg`, `list` and
+/// the sampling quantiles in what they give, and the exact quantiles keep every row; those run in one phase.
+fn order_independent(aggregate: &BoundAggregate) -> bool {
+    let volatile = aggregate
+        .children
+        .iter()
+        .chain(&aggregate.filter)
+        .any(BoundExpr::is_volatile);
+    let aliased =
+        aggregate.return_type.alias().is_some() || aggregate.children.iter().any(|c| c.return_type.alias().is_some());
+    if volatile || aliased {
+        return false;
+    }
+    let floating = aggregate.children.first().is_some_and(|c| {
+        matches!(
+            c.return_type.id(),
+            pintaildb_common::types::LogicalTypeId::Float | pintaildb_common::types::LogicalTypeId::Double
+        )
+    });
+    match aggregate.function.name.as_str() {
+        "count"
+        | "count_star"
+        | "min"
+        | "max"
+        | "bool_and"
+        | "bool_or"
+        | "bit_and"
+        | "bit_or"
+        | "bit_xor"
+        | "approx_count_distinct" => true,
+        // not `sum_no_overflow`, which fails when one state adds past BIGINT, as split states don't
+        "sum" | "avg" | "mean" => !floating,
+        _ => false,
+    }
+}
+
 /// How a hash aggregate runs in two phases, when it has one grouping set and no `GROUPING()`, and each of its
-/// aggregates has no DISTINCT and no ORDER BY, exports a state, and gives back its result from the state.
+/// aggregates gives the same result in any order ([`order_independent`]), has no DISTINCT and no ORDER BY, is not
+/// itself a state (`EXPORT_STATE`, `combine_aggr`), exports a state, and gives back its result from the state.
 pub fn two_phase(
     groups: &[BoundExpr],
     aggregates: &[BoundAggregate],
@@ -140,7 +181,12 @@ pub fn two_phase(
         finalize: final_groups,
     };
     for (i, aggregate) in aggregates.iter().enumerate() {
-        if aggregate.distinct || !aggregate.order_by.is_empty() {
+        if aggregate.distinct
+            || !aggregate.order_by.is_empty()
+            || aggregate.function.export.is_some()
+            || aggregate.return_type.is_aggregate_state()
+            || !order_independent(aggregate)
+        {
             return None;
         }
         let arguments: Vec<LogicalType> = aggregate.children.iter().map(|c| c.return_type.clone()).collect();
