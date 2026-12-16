@@ -59,8 +59,9 @@ impl Concat {
         self.pieces.len()
     }
 
-    /// Chunk `index`: a chunk of a part that it is all of, shared, and else its rows copied as [`ColumnDataCollection::append`]
-    /// copies them.
+    /// Chunk `index`: a chunk of a part that it is all of, shared, and else its rows copied, with long strings left
+    /// where they are: the chunk keeps the string buffers of the parts' chunks alive ([`StringCopy::Reference`]), which
+    /// hold them anyway until the parts go, so copying their bytes again would only take more memory for a while.
     pub fn build(&self, index: usize) -> DataChunk {
         let pieces = &self.pieces[index];
         if let [(part, chunk, 0, rows)] = pieces[..] {
@@ -74,7 +75,7 @@ impl Concat {
         for &(part, chunk, first, rows) in pieces {
             let source = &self.parts[part].chunks[chunk];
             for (column, source) in target.columns_mut().iter_mut().zip(source.columns()) {
-                column.copy_range_from(source, first, rows, offset, StringCopy::Deep);
+                column.copy_range_from(source, first, rows, offset, StringCopy::Reference);
             }
             offset += rows;
         }
