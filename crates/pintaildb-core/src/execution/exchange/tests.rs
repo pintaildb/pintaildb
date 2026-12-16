@@ -385,6 +385,26 @@ fn a_failing_consumer_stops_the_producer() {
 }
 
 #[test]
+fn a_panicking_fragment_stops_the_others() {
+    let transport = InMemoryTransport::new();
+    transport.open(ID, spec(1, 1, DEFAULT_BYTE_CAP)).unwrap();
+    let consumer = || -> Result<()> {
+        // waits for a frame from the producer, which never comes
+        while !transport.wait_readable(ID, 0, 0, Duration::from_millis(10)) {}
+        match transport.fetch(ID, 0, 0) {
+            Err(error) => Err(error),
+            Ok(_) => panic!("the producer sent nothing"),
+        }
+    };
+    let fragments: Vec<Fragment<'_>> = vec![Box::new(|| panic!("the producer broke")), Box::new(consumer)];
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_fragments(&transport, &[ID], fragments)
+    }))
+    .expect_err("the panic goes on");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"the producer broke"));
+}
+
+#[test]
 fn a_failing_producer_stops_the_consumers() {
     #[derive(Debug)]
     struct Broken(Vec<LogicalType>);

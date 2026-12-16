@@ -287,13 +287,20 @@ pub fn run_fragments(
             .map(|fragment| {
                 let context = context.clone();
                 scope.spawn(move || {
-                    let result = context.enter(fragment);
-                    if let Err(error) = &result {
+                    // a panic fails the exchanges too, or the other fragments would wait for it forever; it goes
+                    // on at the join below
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context.enter(fragment)));
+                    let message = match &result {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some(error.to_string()),
+                        Err(_) => Some("a query fragment panicked".to_string()),
+                    };
+                    if let Some(message) = message {
                         for &id in exchanges {
-                            transport.fail(id, &error.to_string());
+                            transport.fail(id, &message);
                         }
                     }
-                    result
+                    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                 })
             })
             .collect();

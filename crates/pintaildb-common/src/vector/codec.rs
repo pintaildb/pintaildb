@@ -726,7 +726,10 @@ mod tests {
 
         let mut sequence = DataChunk::from_columns(vec![Vector::sequence(LogicalType::BIGINT, 10, -3).unwrap()], 20);
         sequence.set_len(20);
-        check(&[sequence]);
+        // rowids after a filter: a dictionary over a sequence, with more values than rows
+        let mut filtered_sequence = sequence.clone();
+        filtered_sequence.slice(&SelectionVector::from_vec(vec![19, 2, 7]), 3);
+        check(&[sequence, filtered_sequence]);
 
         let mut writer = FrameWriter::new(Compression::None);
         writer.append(&sliced).unwrap();
