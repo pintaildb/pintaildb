@@ -57,6 +57,9 @@ pub struct GroupTotals {
     pub valid: Vec<Vec<u64>>,
     /// by aggregate: the column it reads, of `sums` and `valid` (none for `count(*)`)
     pub of_aggregate: Vec<Option<usize>>,
+    /// set by the aggregate when it has no room for more groups: totals can't spill, so the scan gives the rows of
+    /// the row groups it starts from then on, which can
+    pub rows_only: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl GroupTotals {

@@ -50,6 +50,9 @@ pub struct QueryMemory {
     pool: Arc<BufferPool>,
     /// what this query holds of the pool, by tag, given back when it is done
     held: [AtomicUsize; MEMORY_TAG_COUNT],
+    /// of `held`, what operators that spill hold within their parts of the limit ([`OperatorMemory::try_grow`]):
+    /// what C++ could evict of their blocks to make room for a reader's buffers ([`Held::set`])
+    spillable: AtomicUsize,
     /// `temp_directory`; `None` when it is empty, and nothing can be spilled
     directory: Option<PathBuf>,
     /// whether this query made the directory
@@ -70,6 +73,7 @@ impl QueryMemory {
         Arc::new(Self {
             pool,
             held: std::array::from_fn(|_| AtomicUsize::new(0)),
+            spillable: AtomicUsize::new(0),
             directory,
             made_directory: Mutex::new(false),
             max_temp_size,
@@ -281,7 +285,14 @@ impl Held {
             self.memory.release(self.tag, self.bytes - bytes);
         } else {
             let more = bytes - self.bytes;
-            self.memory.pool.reserve(self.tag, more, what)?;
+            if !self.memory.pool.try_reserve(self.tag, more) {
+                // C++ evicts blocks of operators that spill for them: here those operators hold their memory, but
+                // the pool, now past the limit by these bytes, refuses them more, and they spill what comes
+                if self.memory.spillable.load(Ordering::Relaxed) < more {
+                    return Err(self.memory.pool.out_of_memory(&what()));
+                }
+                self.memory.pool.account(self.tag, more);
+            }
             self.memory.held[self.tag.index()].fetch_add(more, Ordering::Relaxed);
         }
         self.bytes = bytes;
@@ -377,6 +388,8 @@ struct OperatorMemoryInner {
     state: Option<TemporaryMemoryState>,
     /// what it holds in memory now
     held: usize,
+    /// of `held`, what it took within its part of the limit, which it could have spilled
+    spillable: usize,
     /// what it was given in all, also what went to files since: what it would hold if nothing spilled
     seen: usize,
 }
@@ -417,6 +430,8 @@ impl OperatorMemory {
             }
             if wanted <= state.reservation() && memory.try_reserve(self.tag, take) {
                 inner.held = wanted;
+                inner.spillable += take;
+                memory.spillable.fetch_add(take, Ordering::Relaxed);
                 return Some(take);
             }
             if ahead == 0 {
@@ -448,14 +463,22 @@ impl OperatorMemory {
         let mut inner = self.inner.lock();
         let released = bytes.min(inner.held);
         inner.held -= released;
-        current().release(self.tag, released);
+        let memory = current();
+        let spillable = released.min(inner.spillable);
+        inner.spillable -= spillable;
+        memory.spillable.fetch_sub(spillable, Ordering::Relaxed);
+        memory.release(self.tag, released);
     }
 
     /// The operator is done: what it holds goes back, and its part of the limit goes to the others.
     pub fn finish(&self) {
         let mut inner = self.inner.lock();
         let held = std::mem::take(&mut inner.held);
-        current().release(self.tag, held);
+        let memory = current();
+        memory
+            .spillable
+            .fetch_sub(std::mem::take(&mut inner.spillable), Ordering::Relaxed);
+        memory.release(self.tag, held);
         inner.state = None;
         inner.seen = 0;
     }
