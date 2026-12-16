@@ -12,6 +12,7 @@ repository = "https://github.com/pintaildb/pintaildb"
 [workspace.dependencies]
 libm = "0.2"
 libc = "0.2"
+rustix = { version = "1.1", features = ["process"] }
 libloading = "0.9"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 sha1 = "0.10"

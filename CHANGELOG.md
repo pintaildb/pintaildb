@@ -252,6 +252,10 @@
 
 ### Fixes
 
+- Spill files of a process that was killed (by the system when it ran out of memory, say) stayed in the temporary
+  directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
+  deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running
+  processes are kept. Not on Windows yet (phase 661).
 - A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
   no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
   spills its rows to the temporary directory instead (phase 657).
