@@ -204,6 +204,10 @@
 
 ### Fixes
 
+- A `range` or `generate_series` of timestamps or dates too long for a list fails before it builds any of it.
+  Planning folds such a range when its bounds are constants, so `EXPLAIN FROM range(<earliest timestamp>, <latest
+  timestamp>, INTERVAL '1 hour')` built 100 million values (1.4 s, 4.7 GB of memory) only to drop them for the error;
+  it now takes no time and no memory.
 - `LOAD` refuses an extension file whose signature slot holds an ed25519 key of small order, such as a slot with
   the scheme byte set and nothing else. For about one file in four such a signature verified, and with
   `allow_unsigned_extensions` on the file loaded as unsigned instead of being refused as corrupt.
