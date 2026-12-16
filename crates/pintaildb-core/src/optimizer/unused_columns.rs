@@ -65,8 +65,8 @@ pub fn remove_unused_columns_with(
 /// `projection_ids` of Parquet scans: each emits only the columns of it that an expression of the plan reads, where
 /// it emitted them all, those nothing reads as NULLs, which every operator above carried and dropped with each
 /// chunk. Its own filters read all of its columns still. Nothing is changed in a plan with subqueries or lateral
-/// joins, whose plans of their own may read the scans' columns, nor for a scan of which nothing is read (a count
-/// needs a column for the rows).
+/// joins, whose plans of their own may read the scans' columns. A scan of which nothing is read (a count) emits one
+/// column, for its rows.
 pub fn narrow_parquet_outputs(plan: &mut LogicalOperator) {
     fn has_parquet_scan(op: &LogicalOperator) -> bool {
         matches!(op.kind, K::ParquetScan { .. }) || op.children.iter().any(has_parquet_scan)
@@ -90,10 +90,19 @@ pub fn narrow_parquet_outputs(plan: &mut LogicalOperator) {
             && scan.output.is_none()
         {
             let columns = scan.output_types().len();
-            let read: Vec<usize> = (0..columns)
+            let mut read: Vec<usize> = (0..columns)
                 .filter(|&column| used.contains(&ColumnBinding::new(*table_index, column)))
                 .collect();
-            if !read.is_empty() && read.len() < columns {
+            if read.is_empty() {
+                // a scan of which nothing is read (a count) still needs a column for its rows: one its reader reads
+                // anyway, rather than every column of the file as NULLs
+                let reads = |column: usize| match scan.read.as_ref().or(scan.projected.as_ref()) {
+                    Some(read) => read.get(column).copied().unwrap_or(false),
+                    None => true,
+                };
+                read.push((0..scan.types.len()).find(|&column| reads(column)).unwrap_or(0));
+            }
+            if read.len() < columns {
                 std::sync::Arc::make_mut(scan).output = Some(read);
             }
         }

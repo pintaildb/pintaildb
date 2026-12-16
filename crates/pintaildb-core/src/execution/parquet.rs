@@ -1518,6 +1518,8 @@ pub struct ParquetScanState {
     virtual_needed: Option<Vec<bool>>,
     /// which of the scan's own columns the filter, the pushed fields or the output read ([`PhysicalParquetScan::own_needed`])
     own_needed: Option<Vec<bool>>,
+    /// the scan's filter as it reads a chunk [`batch_chunk`] made compact, where it is
+    chunk_filter: Option<crate::planner::expression::BoundExpr>,
     /// by column of the scan, the dictionary its last batch was read with
     dictionaries: Vec<Option<super::parquet_typed::ScannedDictionary>>,
     /// by column of the scan, the constant it is in every chunk of the file, once made: a column of the file
@@ -1587,7 +1589,9 @@ struct ScanFilters {
 }
 
 impl ScanFilters {
-    fn new(filter: &crate::planner::expression::BoundExpr) -> Self {
+    /// The filters of `filter`, by the scan's columns; with `chunk`, the own columns a compact chunk has
+    /// ([`batch_chunk`]), the expressions read the columns where that chunk has them.
+    fn new(filter: &crate::planner::expression::BoundExpr, chunk: Option<&[bool]>) -> Self {
         use crate::planner::expression::{BoundExpr, BoundExprKind};
         fn conjuncts(expr: &BoundExpr, out: &mut Vec<BoundExpr>) {
             match &expr.kind {
@@ -1615,6 +1619,12 @@ impl ScanFilters {
         }
         // `TableFilterSet`: by column
         columns.sort_by_key(|(column, _)| *column);
+        if let Some(needed) = chunk {
+            // the positions of a compact chunk keep the order of the columns: the filters stay in theirs
+            for expr in columns.iter_mut().flat_map(|(_, exprs)| exprs).chain(&mut rest) {
+                to_compact(expr, needed);
+            }
+        }
         Self { columns, rest }
     }
 
@@ -2905,7 +2915,7 @@ fn native_filters(
         }
     }
     let mut out = Vec::new();
-    for (at, (column, exprs)) in ScanFilters::new(filter).columns.into_iter().enumerate() {
+    for (at, (column, exprs)) in ScanFilters::new(filter, None).columns.into_iter().enumerate() {
         let read_as_is = column < scan.types.len()
             && !scan.hive_overrides.iter().any(|(of, _)| *of == column)
             && !scan.byte_lengths.contains(&column)
@@ -3107,12 +3117,15 @@ fn dictionary_slot(
     &mut dictionaries[index]
 }
 
+/// The chunk of a batch: the scan's own columns, then its file row numbers, file name and hive partitions. With
+/// `compact`, only the own columns `needed` are there, and [`compact_position`] says where a column is.
 fn batch_chunk(
     scan: &ParquetScanData,
     state: &mut ParquetScanState,
     batch: &ScanBatch,
     path: &str,
     needed: &[bool],
+    compact: bool,
 ) -> Result<DataChunk> {
     // the rows that come out, of those read: fewer where the native reader ran filters
     let count = match batch {
@@ -3124,7 +3137,11 @@ fn batch_chunk(
         // a column nothing reads holds its place with a vector of nothing on the heap: of a scan of a few of a wide
         // file's columns, a constant for each of the others was cloned and dropped with every chunk
         if !needed.get(index).copied().unwrap_or(true) {
-            columns.push(Vector::sequence(LogicalType::BIGINT, 0, 0)?);
+            // of a scan of a few of a wide file's columns, even a vector of nothing for each of the others was a
+            // third of the scan: where nothing finds a column by its place, it is left out
+            if !compact {
+                columns.push(Vector::sequence(LogicalType::BIGINT, 0, 0)?);
+            }
             continue;
         }
         // a hive partition that is a column of the file as well: the path gives its values (below)
@@ -3279,10 +3296,37 @@ fn batch_chunk(
     }
     // the hive partitions that are columns of the files as well take their place
     for (column, key) in &scan.hive_overrides {
+        if compact && !needed.get(*column).copied().unwrap_or(true) {
+            continue;
+        }
         let value = super::csv::hive_value(path, key, &scan.types[*column])?;
-        columns[*column] = constant_column(&scan.types[*column], &value)?;
+        let at = if compact {
+            compact_position(needed, *column)
+        } else {
+            *column
+        };
+        columns[at] = constant_column(&scan.types[*column], &value)?;
     }
     Ok(DataChunk::from_columns(columns, count))
+}
+
+/// Where column `at` of the scan's columns ([`ParquetScanData::output_types`]) is in a chunk [`batch_chunk`] made
+/// compact: an own column after the `needed` ones before it, any other after all the `needed` ones.
+fn compact_position(needed: &[bool], at: usize) -> usize {
+    match needed.get(at) {
+        Some(_) => needed[..at].iter().filter(|&&read| read).count(),
+        None => at - needed.len() + needed.iter().filter(|&&read| read).count(),
+    }
+}
+
+/// `expr`, a filter of the scan, reading the columns where a compact chunk has them.
+fn to_compact(expr: &mut crate::planner::expression::BoundExpr, needed: &[bool]) {
+    if let crate::planner::expression::BoundExprKind::Reference(at) = &mut expr.kind {
+        *at = compact_position(needed, *at);
+    }
+    for child in expr.children_mut() {
+        to_compact(child, needed);
+    }
 }
 
 // Ported from cpp-baseline/extension/parquet/parquet_geometry.cpp (GeometryColumnReader) @ rust-port-baseline
@@ -3478,7 +3522,7 @@ impl PhysicalParquetScan {
         if let Some(filter) = &self.filter {
             if state.row_group.is_some() {
                 // a row group read with prefetching: the filters run a column at a time, for what they tell it
-                let filters = Arc::clone(state.filters.get_or_insert_with(|| Arc::new(ScanFilters::new(filter))));
+                let filters = self.scan_filters(state, filter);
                 if filters.apply(
                     &mut chunk,
                     state.row_group.as_mut(),
@@ -3490,11 +3534,19 @@ impl PhysicalParquetScan {
                 }
             } else if let Some(native) = batch.native_filtered() {
                 // the reader ran some of the filters: the rest a column at a time
-                let filters = Arc::clone(state.filters.get_or_insert_with(|| Arc::new(ScanFilters::new(filter))));
+                let filters = self.scan_filters(state, filter);
                 if filters.apply(&mut chunk, None, &mut state.prefetch.eliminated, Some(native))? == 0 {
                     return Ok(None);
                 }
             } else {
+                let filter = match self.compact_needed(state) {
+                    Some(needed) => &*state.chunk_filter.get_or_insert_with(|| {
+                        let mut compact = filter.clone();
+                        to_compact(&mut compact, &needed);
+                        compact
+                    }),
+                    None => filter,
+                };
                 let (sel, matched) = crate::execution::expression_executor::select(filter, &chunk)?;
                 if matched == 0 {
                     return Ok(None);
@@ -3517,10 +3569,47 @@ impl PhysicalParquetScan {
             chunk = DataChunk::from_columns(columns, chunk.len());
         }
         if let Some(output) = &self.scan.output {
-            let columns = output.iter().map(|&at| chunk.column(at).clone()).collect();
+            let columns = match state.own_needed.as_deref() {
+                Some(needed) if self.compact_chunks() => output
+                    .iter()
+                    .map(|&at| chunk.column(compact_position(needed, at)).clone())
+                    .collect(),
+                _ => output.iter().map(|&at| chunk.column(at).clone()).collect(),
+            };
             chunk = DataChunk::from_columns(columns, chunk.len());
         }
         Ok(Some(chunk))
+    }
+
+    /// Whether [`batch_chunk`] leaves out the own columns nothing reads: where the output and the filters find the
+    /// columns where they are ([`compact_position`]), and no pushed field reads them.
+    fn compact_chunks(&self) -> bool {
+        self.scan.extracts.is_empty() && self.scan.output.is_some()
+    }
+
+    /// The own columns a compact chunk of the scan has, where its chunks are compact.
+    fn compact_needed(&self, state: &mut ParquetScanState) -> Option<Vec<bool>> {
+        if !self.compact_chunks() {
+            return None;
+        }
+        Some(state.own_needed.get_or_insert_with(|| self.own_needed()).clone())
+    }
+
+    /// The filters of the scan as they run on its chunks, made once for `state`.
+    fn scan_filters(
+        &self,
+        state: &mut ParquetScanState,
+        filter: &crate::planner::expression::BoundExpr,
+    ) -> Arc<ScanFilters> {
+        if let Some(filters) = &state.filters {
+            return Arc::clone(filters);
+        }
+        let needed = self.compact_needed(state);
+        Arc::clone(
+            state
+                .filters
+                .insert(Arc::new(ScanFilters::new(filter, needed.as_deref()))),
+        )
     }
 
     /// The `rows` of a batch the native reader read past by their row numbers: numbered, and not put out.
@@ -3682,8 +3771,9 @@ impl PhysicalParquetScan {
             Some(needed) => needed,
             None => self.own_needed(),
         };
+        let compact = self.compact_chunks();
         let chunk = with_utf8_validation(self.scan.utf8_validation, || {
-            batch_chunk(&self.scan, state, batch, path, &needed)
+            batch_chunk(&self.scan, state, batch, path, &needed, compact)
         });
         state.own_needed = Some(needed);
         let chunk = chunk?;
@@ -3857,7 +3947,7 @@ impl PhysicalParquetScan {
         let filters = self
             .filter
             .as_ref()
-            .map(|filter| Arc::clone(state.filters.get_or_insert_with(|| Arc::new(ScanFilters::new(filter)))))
+            .map(|filter| self.scan_filters(state, filter))
             .filter(|filters| !filters.columns.is_empty());
         let mut read = RowGroupRead {
             group: info.group,
