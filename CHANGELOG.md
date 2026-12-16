@@ -25,6 +25,9 @@
 
 ### Performance
 
+- The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
+  thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
+  `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).
 - A grouped `min` or `max` of integers, DECIMALs, dates, times or timestamps keeps each group's value as a number
   that orders as the values do, compared once a row, rather than a sort key of bytes and a value behind a pointer:
   a grouped `max` over 3 million rows at 1 thread 52 to 20 ms with 10,000 groups and 37 to 12 ms with 100 (2.0.1:

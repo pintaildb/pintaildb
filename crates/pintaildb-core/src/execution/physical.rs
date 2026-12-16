@@ -6782,14 +6782,12 @@ impl PhysicalAggregate {
             return self.merge_parts(locals);
         }
         // split each thread's state, on threads
-        let split: Vec<Vec<AggregateSinkState>> = super::workers::run_all(
+        let split: Vec<Vec<AggregateSinkState>> = super::workers::each(
             locals
                 .into_iter()
                 .map(|local| move || self.split_state(local, partitions))
                 .collect(),
-        )
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        )?;
         // partition p of every thread, together
         let mut by_partition: Vec<Vec<AggregateSinkState>> = (0..partitions).map(|_| Vec::new()).collect();
         for parts in split {
@@ -6800,7 +6798,7 @@ impl PhysicalAggregate {
             }
         }
         let set = &self.grouping_sets[0];
-        let outputs: Vec<Vec<DataChunk>> = super::workers::run_all(
+        let outputs: Vec<Vec<DataChunk>> = super::workers::each(
             by_partition
                 .into_iter()
                 .filter(|parts| !parts.is_empty())
@@ -6820,9 +6818,7 @@ impl PhysicalAggregate {
                     }
                 })
                 .collect(),
-        )
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        )?;
         Ok(outputs.into_iter().flatten().collect())
     }
 
@@ -7026,7 +7022,7 @@ impl PhysicalAggregate {
             }
             // runs that overlap, or groups in partitions besides: the runs into partitions too, on threads
             let types = &types;
-            let pieces = super::workers::run_all(
+            let pieces = super::workers::each(
                 runs.into_iter()
                     .map(|run| {
                         move || -> Result<Vec<Vec<PartData>>> {
@@ -7038,8 +7034,8 @@ impl PhysicalAggregate {
                     })
                     .collect(),
             );
-            for parts in pieces {
-                for (p, parts) in parts?.into_iter().enumerate() {
+            for parts in pieces? {
+                for (p, parts) in parts.into_iter().enumerate() {
                     by_partition[p].extend(parts);
                 }
             }
@@ -7082,9 +7078,9 @@ impl PhysicalAggregate {
             self.set_output_of(set, &merged, values.into_iter(), &mut output)?;
             Ok(output)
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(partitions);
+        // as many threads as the query has (`threads`), not one per core: with every core, the merge took 16 threads
+        // on an 8-core machine with two threads a core, at `SET threads=8` (or 2)
+        let threads = super::temporary::current().threads().clamp(1, partitions.max(1));
         super::workers::scoped(threads, |_| -> Result<()> {
             loop {
                 let p = next.fetch_add(1, Ordering::Relaxed);
@@ -7130,7 +7126,7 @@ impl PhysicalAggregate {
             }
         }
         let set = &self.grouping_sets[0];
-        let outputs = super::workers::run_all(
+        let outputs = super::workers::each(
             runs.into_iter()
                 .map(|run| {
                     move || -> Result<Vec<DataChunk>> {
@@ -7143,11 +7139,7 @@ impl PhysicalAggregate {
                 })
                 .collect(),
         );
-        let mut output = Vec::new();
-        for chunks in outputs {
-            output.extend(chunks?);
-        }
-        Ok(output)
+        Ok(outputs?.into_iter().flatten().collect())
     }
 
     /// The groups of `state` in `partitions` states, by the hash of their key.
