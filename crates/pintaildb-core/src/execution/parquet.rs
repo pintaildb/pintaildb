@@ -3743,6 +3743,16 @@ impl PhysicalParquetScan {
         if join_filters_rule_out(&self.scan, self.filter.as_ref(), path)? {
             return Ok(());
         }
+        // the boundary of a Top-N above, as the rows of the morsels before tightened it, rules the row group out
+        if let Some(group) = group
+            && top_n_filters(self.filter.as_ref()).any(|(_, top_n)| top_n.boundary().is_some())
+            && top_n_rules_out(&self.scan, self.filter.as_ref(), path, group, None)
+        {
+            self.top_n_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let info = [("file", path.to_string()), ("row_group_id", group.to_string())];
+            crate::logging::log_physical_operator(shared.logger.as_ref(), "ParquetReader", "SkipRowGroup", &info);
+            return Ok(());
+        }
         // a reader of the one row group, as a Top-N filter has them: the rows it gives are numbered as they are in
         // the file
         let mut state = ParquetScanState {
@@ -4760,10 +4770,9 @@ impl PhysicalOperator for PhysicalParquetScan {
     /// `ParquetScanFunction::ParquetScanParallelStateNext`: a row group of a file is a morsel, in the order of the
     /// files and of the row groups in them, which is the order of the rows.
     fn parallel_source(&self) -> Option<(super::physical::SharedSourceState, usize)> {
-        // a Top-N filter rules row groups out as the rows before them tighten it, in their order
-        if top_n_filters(self.filter.as_ref()).next().is_some()
-            || !self.filter.as_ref().is_none_or(super::physical::parallel_expression)
-        {
+        // a Top-N filter doesn't keep the scan on one thread: the Top-N takes rows from threads (and lets ties of its
+        // boundary through to them), and each morsel checks the boundary as it is when the morsel starts
+        if !self.filter.as_ref().is_none_or(super::physical::parallel_expression) {
             return None;
         }
         let mut morsels = Vec::new();
