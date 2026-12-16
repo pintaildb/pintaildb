@@ -25,6 +25,10 @@
 
 ### Performance
 
+- A hash join on several integer columns, or on one with `IS NOT DISTINCT FROM`, packs each row's values (and a bit
+  for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
+  in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
+  (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8 (phase 653).
 - A grouped `min` or `max` of integers, DECIMALs, dates, times or timestamps keeps each group's value as a number
   that orders as the values do, compared once a row, rather than a sort key of bytes and a value behind a pointer:
   a grouped `max` over 3 million rows at 1 thread 52 to 20 ms with 10,000 groups and 37 to 12 ms with 100 (2.0.1:
