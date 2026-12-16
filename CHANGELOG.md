@@ -51,6 +51,11 @@
 
 ### Performance
 
+- Strings read from Parquet are checked for UTF-8 a page at a time, many bytes at once, rather than one string at a
+  time; `length`, `strlen` and `octet_length` read the strings as they lie, rather than as a value for each row; and
+  a `strlen` the scan reads in place of the strings no longer makes a value for each row. On ClickBench's
+  `SearchPhrase` (100 million rows, 16 threads), CPU per query: `sum(length(...))` 6.3 → 3.0 s, `sum(strlen(...))`
+  7.5 → 2.0 s, and `count(*) WHERE SearchPhrase = 'zzz'` 2.4 → 2.0 s, as the C++ baseline takes (phase 677).
 - The merge of a GROUP BY of many groups gathers the values of new groups from the rows of the threads' tables
   straight into its output, rather than into chunks first and then into the output; finds the groups that other
   threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
