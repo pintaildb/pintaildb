@@ -47,6 +47,11 @@
 
 ### Performance
 
+- On Linux, the shell sets glibc's malloc to grow and trim each thread's heap 32 MiB at a time, and to map blocks of
+  their own from 32 MiB. With glibc's defaults, a query gave the free tops of its threads' heaps back to the system
+  and the next one faulted their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run,
+  now 5,100, and 8% less time; ClickBench Q14 and Q18 12-14% less; peak memory 2-10% more. A `GLIBC_TUNABLES` in the
+  environment stays in place of these settings (phase 672).
 - The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
   thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
   `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).
