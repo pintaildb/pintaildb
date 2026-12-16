@@ -20,6 +20,9 @@ zstd.workspace = true
 libc.workspace = true
 mimalloc = { version = "0.1.52", default-features = false }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 miniz_oxide.workspace = true
 proptest.workspace = true

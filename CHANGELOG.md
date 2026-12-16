@@ -51,6 +51,12 @@
 
 ### Performance
 
+- On Linux, the shell sets glibc's malloc to grow and trim each thread's heap 32 MiB at a time, and to map blocks of
+  their own from 32 MiB. With glibc's defaults, a query gave the free tops of its threads' heaps back to the system
+  and the next one faulted their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run,
+  now 1,600 (DuckDB 2.0.1: 1,700), and 23.2 to 20.1 ms (2.0.1: 19.0), with 21% less CPU; ClickBench Q14 10% less
+  time and Q18 20% less. Peak memory is 2-10% more, and TPC-H SF10 under a 400 MB `memory_limit` up to a fifth more
+  (Q18 510 to 610 MB). A `GLIBC_TUNABLES` in the environment stays in place of these settings (phase 672).
 - Strings read from Parquet are checked for UTF-8 a page at a time, many bytes at once, rather than one string at a
   time; `length`, `strlen` and `octet_length` read the strings as they lie, rather than as a value for each row; and
   a `strlen` the scan reads in place of the strings no longer makes a value for each row. On ClickBench's

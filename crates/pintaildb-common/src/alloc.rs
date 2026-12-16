@@ -2,7 +2,8 @@
 //! blocks below the sizes mapped on their own come from mimalloc ([`configure`]), the rest as follows; elsewhere, the
 //! system's. On macOS a block of [`MAPPED_FROM`] bytes or more, or of a storage block's size
 //! ([`STORAGE_BLOCK_BYTES`]), is a mapping of its own, given back to the system when it is freed (a few megabytes of
-//! them are kept for the next blocks of their sizes).
+//! them are kept for the next blocks of their sizes). On Linux with glibc, [`configure`] sets how malloc maps and
+//! trims (`GLIBC_MMAP_THRESHOLD`).
 //!
 //! macOS's malloc keeps blocks of up to about a megabyte in its "small" regions, and a freed one stays in its region,
 //! dirty, until its neighbours are freed too. A query frees many short-lived buffers of a few hundred kilobytes (a
@@ -48,7 +49,34 @@ pub fn configure() {
         // `mi_option_t` and a value in range; it only stores the option, which mimalloc reads as it purges.
         unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS) };
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    if std::env::var_os("GLIBC_TUNABLES").is_none() {
+        // SAFETY: `mallopt` of the glibc this process links, with two of its parameters and values in range; it only
+        // sets how malloc maps blocks and grows and trims its heaps from then on.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, GLIBC_MMAP_THRESHOLD);
+            libc::mallopt(libc::M_TOP_PAD, GLIBC_TOP_PAD);
+        }
+    }
 }
+
+/// From how many bytes glibc's malloc maps a block of its own, which it unmaps when the block is freed, on Linux.
+/// glibc starts at 128 KiB and raises it to the largest mapped block freed so far, up to 32 MiB; but it gives the free
+/// top of each thread's heap back to the system as the heap shrinks, and grows it again a little at a time, and the
+/// next query's blocks fault their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run
+/// (DuckDB 2.0.1: 1,700). Setting any of these parameters turns glibc's own raising off, so this sets the threshold to
+/// the most glibc raises it to, and [`GLIBC_TOP_PAD`]. Q18 then takes about 1,600 faults and 13% less time, ClickBench
+/// Q14 and Q18 10-20% less, for 2-10% more peak memory (up to a fifth more under a tight `memory_limit`). With a
+/// fixed threshold of 1 MiB instead (phase 654), every block above it was mapped anew each time and ClickBench Q29
+/// went from 5.7 to 7.5 s. A `GLIBC_TUNABLES` in the environment stays in place of both.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+const GLIBC_MMAP_THRESHOLD: std::ffi::c_int = 32 << 20;
+
+/// How many bytes glibc's malloc adds when it grows a heap, and keeps free at its top when it trims it, on Linux; see
+/// [`GLIBC_MMAP_THRESHOLD`]. Its default, 128 KiB, grew and trimmed each thread's heap hundreds of times per query; 4
+/// and 8 MiB left as many faults as before, 16 MiB 8,600, 32 MiB 5,300 (64 MiB: 5,500).
+#[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+const GLIBC_TOP_PAD: std::ffi::c_int = 32 << 20;
 
 /// The bytes from which a block is a mapping of its own: below this, mappings would cost more in system calls than
 /// they give back (a scan allocates buffers of 256 KiB per column as it goes).
