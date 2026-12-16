@@ -888,9 +888,13 @@ frames instead cost 8% and sent five of the 163 frames compressed.
 **Phase 657: a forced memory limit.** Forced spill caps what each operator that can spill holds, but leaves the
 pool its full size, so nothing ran short of room in the pool itself. `PINTAILDB_FORCE_MEMORY_LIMIT=SIZE` now sets the
 default of `memory_limit` (a test's own `SET memory_limit` still wins), and `sqllogictest --force-memory-limit SIZE`
-runs the corpus with it (`forced_memory_limit_differences.txt`). At 32 MiB two files failed and at 16 MiB six, each
-with an out-of-memory error that the C++ baseline also gives at that limit, or a cache count that depends on the
-cache, which lives in the pool, keeping its blocks. It found no bug; mode 3 uses 16 MiB.
+runs the corpus with it (`forced_memory_limit_differences.txt`). On its own, at 32 MiB two files failed and at
+16 MiB six, each with an out-of-memory error that the C++ baseline also gives at that limit, or a cache count that
+depends on the cache, which lives in the pool, keeping its blocks; mode 3 uses 16 MiB. With forced exchanges and
+spill as well it found a bug: a hash join build of fewer than 32,768 rows (`MIN_SPILL_ROWS`) never spilled, so when
+the pool had no room for it, the join failed with an out-of-memory error. Exchanges split builds into such small
+parts, but a full pool did it without them too. Such a build now spills when the pool refuses it
+(`join_spill_full_pool.rs`). All three modes together, and the plain corpus, have no regressions.
 
 **What was not checked.**
 
