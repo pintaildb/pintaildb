@@ -1003,9 +1003,27 @@ pub fn physical_memory() -> Option<u64> {
     None
 }
 
-/// `DBConfig::SetDefaultMaxMemory`: 80% of the machine's memory, or no limit when that is unknown.
+/// `DBConfig::SetDefaultMaxMemory`: 80% of the machine's memory, or no limit when that is unknown; or what
+/// [`FORCE_MEMORY_LIMIT_VARIABLE`] says.
 pub fn default_memory_limit() -> usize {
-    physical_memory().map_or(usize::MAX, |memory| (memory / 10 * 8) as usize)
+    forced_memory_limit().unwrap_or_else(|| physical_memory().map_or(usize::MAX, |memory| (memory / 10 * 8) as usize))
+}
+
+/// The environment variable of the forced-memory-limit test mode (`docs/DISTRIBUTED.md` §9): with
+/// `PINTAILDB_FORCE_MEMORY_LIMIT=32MiB`, `memory_limit` defaults to 32 MiB, so that the corpus runs with what spills
+/// short of room in the pool, not only short of its own part (`PINTAILDB_FORCE_SPILL`). A test's own `SET memory_limit`
+/// still applies.
+pub const FORCE_MEMORY_LIMIT_VARIABLE: &str = "PINTAILDB_FORCE_MEMORY_LIMIT";
+
+/// What [`FORCE_MEMORY_LIMIT_VARIABLE`] says, if it says a size.
+pub fn forced_memory_limit() -> Option<usize> {
+    static FROM_ENVIRONMENT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FROM_ENVIRONMENT.get_or_init(|| {
+        let text = std::env::var(FORCE_MEMORY_LIMIT_VARIABLE).ok()?;
+        pintaildb_common::string_util::parse_formatted_bytes(text.trim())
+            .ok()
+            .map(|bytes| bytes as usize)
+    })
 }
 
 /// What `max_temp_directory_size` says by default. pintail puts no limit on it then.
