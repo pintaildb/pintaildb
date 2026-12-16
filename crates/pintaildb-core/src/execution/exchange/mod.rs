@@ -33,6 +33,7 @@ use super::interrupt;
 use pintaildb_common::Result;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::DataChunk;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// One exchange of one query.
@@ -139,6 +140,41 @@ fn fixed_width(ty: &LogicalType) -> usize {
 /// A fragment of a plan to run with [`run_fragments`]: it runs to the end and reports how it went.
 pub type Fragment<'a> = Box<dyn FnOnce() -> Result<()> + Send + 'a>;
 
+/// What a query's thread carries that a fragment on a thread of its own needs as well: its memory, interrupt, file
+/// system, ICU zone and profiler.
+#[derive(Clone)]
+pub(crate) struct FragmentContext {
+    memory: Arc<super::temporary::QueryMemory>,
+    interrupt: interrupt::InterruptState,
+    file_system: Option<super::file_system::StatementFiles>,
+    zone: Option<Arc<pintaildb_common::timezone::Zone>>,
+    profiler: Option<Arc<super::profiler::OperatorProfiler>>,
+}
+
+impl FragmentContext {
+    /// The context of the calling thread.
+    pub(crate) fn capture() -> Self {
+        Self {
+            memory: super::temporary::current(),
+            interrupt: interrupt::state(),
+            file_system: super::file_system::current_file_system(),
+            zone: crate::function::icu::current(),
+            profiler: super::profiler::current(),
+        }
+    }
+
+    /// Runs `f` on this thread with the context.
+    pub(crate) fn enter<T>(self, f: impl FnOnce() -> T) -> T {
+        super::file_system::with_file_system(self.file_system, || {
+            crate::function::icu::with_zone(self.zone, || {
+                interrupt::with_state(self.interrupt, || {
+                    super::temporary::with_memory(self.memory, || super::profiler::with_profiler(self.profiler, f))
+                })
+            })
+        })
+    }
+}
+
 /// Runs `fragments` at once, each on a thread of its own, as a query's fragments in one process. When one fails,
 /// the exchanges in `exchanges` fail too, so that the others stop instead of waiting for rows that won't come. The
 /// first error is the result.
@@ -147,32 +183,14 @@ pub fn run_fragments(
     exchanges: &[ExchangeId],
     fragments: Vec<Fragment<'_>>,
 ) -> Result<()> {
-    let memory = super::temporary::current();
-    let interrupt = interrupt::state();
-    let file_system = super::file_system::current_file_system();
-    let zone = crate::function::icu::current();
-    let profiler = super::profiler::current();
+    let context = FragmentContext::capture();
     let results: Vec<Result<()>> = std::thread::scope(|scope| {
         let handles: Vec<_> = fragments
             .into_iter()
             .map(|fragment| {
-                let (memory, interrupt, file_system, zone, profiler) = (
-                    memory.clone(),
-                    interrupt.clone(),
-                    file_system.clone(),
-                    zone.clone(),
-                    profiler.clone(),
-                );
+                let context = context.clone();
                 scope.spawn(move || {
-                    let result = super::file_system::with_file_system(file_system, || {
-                        crate::function::icu::with_zone(zone, || {
-                            interrupt::with_state(interrupt, || {
-                                super::temporary::with_memory(memory, || {
-                                    super::profiler::with_profiler(profiler, fragment)
-                                })
-                            })
-                        })
-                    });
+                    let result = context.enter(fragment);
                     if let Err(error) = &result {
                         for &id in exchanges {
                             transport.fail(id, &error.to_string());
