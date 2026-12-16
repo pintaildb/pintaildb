@@ -25,6 +25,11 @@
 
 ### Performance
 
+- The merge of a GROUP BY of many groups gathers the values of new groups from the rows of the threads' tables
+  straight into its output, rather than into chunks first and then into the output; finds the groups that other
+  threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
+  group the next state as it is, without a record of which groups have one. ClickBench Q18 (24 million groups,
+  16 threads): the merge takes about a tenth less, the query about 8% less CPU (phase 667).
 - A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
   a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
   a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
