@@ -144,8 +144,13 @@ done
 
 quoted="$(printf '%q ' "$@")"
 say "running on $host in $base/$name: $*"
-# a login shell, so that rustup's ~/.cargo/env and the PATH of the build machine are set
-ssh "${ssh_options[@]}" "$host" "bash -lc $(printf %q "cd $base/$(printf %q "$name") && $quoted")"
+# A login shell, so that rustup's ~/.cargo/env and the PATH of the build machine are set. When the build machine compiles
+# through sccache (rustc-wrapper in its ~/.cargo/config.toml), a crate is cached only when built without incremental
+# compilation, and the copy's own path is taken out of the cache key, so that a new worktree takes the crates other
+# copies compiled from the cache: a cold build of pintaildb-core there took 3 s instead of 2 minutes.
+copy="$base/$(printf %q "$name")"
+ssh "${ssh_options[@]}" "$host" \
+    "bash -lc $(printf %q "cd $copy && export CARGO_INCREMENTAL=0 SCCACHE_BASEDIRS=$copy && $quoted")"
 status=$?
 
 for path in "${fetches[@]+"${fetches[@]}"}"; do
