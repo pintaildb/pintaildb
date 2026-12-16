@@ -15,7 +15,9 @@ use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchR
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::Type;
-use pintaildb_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time, TimeTz, Timestamp};
+use pintaildb_common::types::{
+    Date, Interval, LogicalType, LogicalTypeId, PhysicalType, StringT, Time, TimeTz, Timestamp,
+};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -3137,6 +3139,33 @@ fn dictionary_slot(
     &mut dictionaries[index]
 }
 
+/// The lengths in bytes of the strings of `vector`, as BIGINT: what a pushed-down `strlen` or `octet_length` of the
+/// column reads.
+fn byte_lengths(vector: &Vector, count: usize) -> Result<Vector> {
+    let mut lengths = Vector::new(LogicalType::BIGINT, count);
+    if vector.physical_type() != PhysicalType::Varchar {
+        for row in 0..count {
+            let length = match vector.get_value(row).data() {
+                ValueData::Bytes(bytes) => Value::bigint(bytes.len() as i64),
+                _ => Value::null(LogicalType::BIGINT),
+            };
+            lengths.set_value(row, &length)?;
+        }
+        return Ok(lengths);
+    }
+    let unified = vector.to_unified(count);
+    let strings = unified.data::<StringT>();
+    for (row, slot) in lengths.data_mut::<i64>()[..count].iter_mut().enumerate() {
+        *slot = strings[unified.sel.get(row)].len() as i64;
+    }
+    for row in 0..count {
+        if !unified.is_valid(row) {
+            lengths.validity_mut().set_invalid(row);
+        }
+    }
+    Ok(lengths)
+}
+
 /// The chunk of a batch: the scan's own columns, then its file row numbers, file name and hive partitions. With
 /// `compact`, only the own columns `needed` are there, and [`compact_position`] says where a column is.
 fn batch_chunk(
@@ -3263,15 +3292,7 @@ fn batch_chunk(
         };
         let mut vector = vector;
         if scan.byte_lengths.contains(&index) {
-            let mut lengths = Vector::new(LogicalType::BIGINT, count);
-            for row in 0..count {
-                let length = match vector.get_value(row).data() {
-                    ValueData::Bytes(bytes) => Value::bigint(bytes.len() as i64),
-                    _ => Value::null(LogicalType::BIGINT),
-                };
-                lengths.set_value(row, &length)?;
-            }
-            columns.push(lengths);
+            columns.push(byte_lengths(&vector, count)?);
             continue;
         }
         if shredded {

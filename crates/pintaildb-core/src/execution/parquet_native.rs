@@ -854,11 +854,11 @@ impl ColumnReader {
                 let mut pos = 0;
                 for _ in 0..count {
                     let (string, next) = plain_string(buf, pos)?;
-                    check_utf8(string)?;
                     bytes.extend_from_slice(string);
                     ends.push(bytes.len());
                     pos = next;
                 }
+                check_joined_utf8(&bytes, &ends)?;
                 let mut child = Vector::new(ty.clone(), count + 1);
                 if count > 0 {
                     child.set_strs_shared(Box::new(bytes), &ends);
@@ -1065,17 +1065,18 @@ impl ColumnReader {
                     let mut level = self.levels.iter();
                     match kept.as_ref() {
                         None => {
+                            let first = *pos;
                             for _ in 0..take {
                                 if !all_valid && level.next().is_some_and(|&l| l == 0) {
                                     rows.rows.push(None);
                                     continue;
                                 }
                                 let (string, next) = plain_string(&page.buf[..page.end], *pos)?;
-                                check_utf8(string)?;
                                 let start = *pos + 4;
                                 rows.rows.push(Some((buffer, start, start + string.len())));
                                 *pos = next;
                             }
+                            check_plain_utf8(&page.buf[..page.end], first, *pos)?;
                         }
                         Some(kept) => {
                             // every string read and checked, written over the slot after the last row kept: a row
@@ -1083,12 +1084,12 @@ impl ColumnReader {
                             let at = rows.rows.len();
                             rows.rows.resize(at + take + 1, None);
                             let mut out = at;
+                            let first = *pos;
                             for &keep in &kept.mask[done..done + take] {
                                 let row = match !all_valid && level.next().is_some_and(|&l| l == 0) {
                                     true => None,
                                     false => {
                                         let (string, next) = plain_string(&page.buf[..page.end], *pos)?;
-                                        check_utf8(string)?;
                                         let start = *pos + 4;
                                         *pos = next;
                                         Some((buffer, start, start + string.len()))
@@ -1098,6 +1099,7 @@ impl ColumnReader {
                                 out += usize::from(keep);
                             }
                             rows.rows.truncate(out);
+                            check_plain_utf8(&page.buf[..page.end], first, *pos)?;
                         }
                     }
                 }
@@ -1354,12 +1356,51 @@ fn plain_string(buf: &[u8], pos: usize) -> Result<(&[u8], usize)> {
 }
 
 /// The crate's error for a string that is not UTF-8, which the scan reports as C++ does.
+fn not_utf8() -> ParquetError {
+    ParquetError::General("encountered non UTF-8 data".into())
+}
+
+/// Whether `bytes` are UTF-8, checked many at once where the machine can.
+fn valid_utf8(bytes: &[u8]) -> bool {
+    simdutf8::basic::from_utf8(bytes).is_ok()
+}
+
+/// Whether `byte` is one of the bytes after the first of a character of more than one in UTF-8.
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
+}
+
+/// [`not_utf8`] for a string that is not UTF-8.
 fn check_utf8(string: &[u8]) -> Result<()> {
-    if string.is_ascii() || std::str::from_utf8(string).is_ok() {
+    if valid_utf8(string) { Ok(()) } else { Err(not_utf8()) }
+}
+
+/// [`check_utf8`] of strings end to end in `bytes`, each ending at its end of `ends`: they are UTF-8 together, and
+/// none ends within a character, exactly when each is.
+fn check_joined_utf8(bytes: &[u8], ends: &[usize]) -> Result<()> {
+    if valid_utf8(bytes) && !ends.iter().any(|&end| end < bytes.len() && is_continuation(bytes[end])) {
         Ok(())
     } else {
-        Err(ParquetError::General("encountered non UTF-8 data".into()))
+        Err(not_utf8())
     }
+}
+
+/// [`check_utf8`] of the PLAIN strings of `buf[from..to]`, each after its length. They are checked as one: where
+/// every byte of their lengths is ASCII, as it is for any length whose four bytes are below 128 (all the lengths
+/// below 128 among them), the lengths part the strings at characters' edges, so the whole is UTF-8 exactly when each
+/// string is. Where it is not, the strings are checked one at a time, to tell a length from a string that is not
+/// UTF-8.
+fn check_plain_utf8(buf: &[u8], from: usize, to: usize) -> Result<()> {
+    if valid_utf8(&buf[from..to]) {
+        return Ok(());
+    }
+    let mut pos = from;
+    while pos < to {
+        let (string, next) = plain_string(buf, pos)?;
+        check_utf8(string)?;
+        pos = next;
+    }
+    Ok(())
 }
 
 /// The bytes a PLAIN value of `kind` takes.
@@ -2156,6 +2197,45 @@ mod tests {
     use super::*;
 
     /// Runs of one value and bit-packed runs, of several widths, read back in pieces of any size.
+    #[test]
+    fn strings_are_checked_for_utf8_as_one_as_each_would_be() {
+        let plain = |strings: &[&[u8]]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            for string in strings {
+                buf.extend_from_slice(&(string.len() as u32).to_le_bytes());
+                buf.extend_from_slice(string);
+            }
+            buf
+        };
+        let cyrillic = "погода в москве".as_bytes();
+        let long = "длинная строка ".repeat(10);
+        assert!(long.len() >= 128);
+        let ok = |strings: &[&[u8]]| {
+            let buf = plain(strings);
+            check_plain_utf8(&buf, 0, buf.len()).is_ok()
+        };
+        assert!(ok(&[b"", b"abc", cyrillic, b""]));
+        // a length whose bytes are not all ASCII: checked a string at a time
+        assert!(ok(&[cyrillic, long.as_bytes(), b"x"]));
+        assert!(!ok(&[b"abc", b"\xFF", cyrillic]));
+        assert!(!ok(&[long.as_bytes(), b"ab\xC3"]));
+        // the two halves of a character in strings side by side: neither is UTF-8
+        assert!(!ok(&[b"a\xD0", b"\xB0b"]));
+        let joined = |strings: &[&[u8]]| {
+            let mut bytes = Vec::new();
+            let mut ends = Vec::new();
+            for string in strings {
+                bytes.extend_from_slice(string);
+                ends.push(bytes.len());
+            }
+            check_joined_utf8(&bytes, &ends).is_ok()
+        };
+        assert!(joined(&[cyrillic, b"", b"abc", cyrillic]));
+        assert!(!joined(&[b"a\xD0", b"\xB0b"]));
+        assert!(!joined(&[b"abc", b"\xFF"]));
+        assert!(joined(&[]));
+    }
+
     #[test]
     fn hybrid_runs_read_back() {
         for width in [1u32, 2, 3, 5, 8, 13, 17, 32] {
