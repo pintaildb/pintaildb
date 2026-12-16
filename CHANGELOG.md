@@ -25,6 +25,8 @@
 
 ### Performance
 
+- A materialized CTE of at least 65,536 rows that its threads sank puts their morsels together on all threads, where
+  one thread copied them after each other. TPC-DS SF1 at 8 threads: Q67 187 to 144 ms, Q70 41 to 33, Q14 124 to 109.
 - A query that joins Parquet scans works out the statistics of their columns once, and only of the columns it
   reads: join ordering, the estimates of the join filters and of compressed materialization each worked them out
   again, for every column of the files. A self-join of ClickBench's `hits.parquet` takes 83 → 23 ms, and a join of

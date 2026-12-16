@@ -20,6 +20,7 @@
 # Settings, from the environment or from ~/.config/pintaildb/remote (lines of NAME=value):
 #   PINTAILDB_REMOTE      the build machine, as ssh takes it (user@host or a Host of ~/.ssh/config); empty: run here
 #   PINTAILDB_REMOTE_JOBS how many compile jobs cargo runs at once there (default 10)
+#   PINTAILDB_REMOTE_PRUNE 0 keeps old copies of test programs there (see below); default 1 deletes them
 #   PINTAILDB_REMOTE_DIR  the folder there that holds the copies, as an absolute path, such as
 #                         /mnt/data/Projects/pintaildb-builds. It has no default, so that nothing lands in the home
 #                         folder there by mistake; it is made if its parent folder exists. When it is not set, or its
@@ -32,7 +33,7 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}/pintaildb/remote"
 if [ -f "$config" ]; then
     while IFS='=' read -r name value; do
         case "$name" in
-            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS)
+            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS | PINTAILDB_REMOTE_PRUNE)
                 # the environment wins over the file
                 [ -z "${!name+set}" ] && export "$name=$value" ;;
         esac
@@ -157,7 +158,16 @@ copy="$base/$(printf %q "$name")"
 jobs="${PINTAILDB_REMOTE_JOBS:-10}"
 env_vars="CARGO_INCREMENTAL=0 SCCACHE_BASEDIRS=$copy CARGO_BUILD_JOBS=$jobs"
 env_vars+=" CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=unpacked"
-ssh "${ssh_options[@]}" "$host" "bash -lc $(printf %q "cd $copy && export $env_vars && $quoted")"
+# Each time cargo rebuilds a test or example program it writes it under a new name (name-<hash>) and keeps the old one,
+# so a copy's target/ grew to 143 GB, 98 GB of it old copies that nothing runs. After the command, every such program
+# but the newest of its name is deleted. A program still running keeps its file until it ends, so this is safe while
+# another command runs in the same copy.
+prune='find target/*/deps target/*/examples -maxdepth 1 -type f -regextype posix-extended'
+prune+=" -regex '.*/[A-Za-z0-9_]+-[0-9a-f]{16}' -printf '%T@ %p\n' 2>/dev/null | sort -rn"
+prune+=" | awk '{ n = \$2; sub(/-[0-9a-f]+\$/, \"\", n); if (seen[n]++) print \$2 }' | xargs -r rm -f --"
+[ "${PINTAILDB_REMOTE_PRUNE:-1}" = 0 ] && prune=true
+ssh "${ssh_options[@]}" "$host" \
+    "bash -lc $(printf %q "cd $copy || exit 1; export $env_vars; $quoted; status=\$?; $prune; exit \$status")"
 status=$?
 
 for path in "${fetches[@]+"${fetches[@]}"}"; do
