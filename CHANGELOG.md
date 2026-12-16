@@ -29,6 +29,9 @@
   write into the buffer they gave last once nothing holds it, rather than a new zeroed one each chunk. A perfect
   hash aggregate keeps its slot numbers from chunk to chunk instead of zeroing them. A grouped sum and average over
   30 million rows of a file, 8 threads: about 4% faster (16.1 to 15.4 ms).
+- A materialized CTE that puts its threads' rows together keeps their long strings where they are, rather than
+  copying their bytes again: TPC-DS Q67 at 8 threads 150 to 140 ms (7% fewer cycles), Q70 16% fewer cycles
+  (phase 647).
 - A join filter of many keys over a wide range of values is set by each thread in words of its own, joined after,
   rather than by atomic writes into shared words, where there are at most 2 words a key for all threads; sparser
   filters still share their words but skip the write for a bit already set. TPC-DS Q14 at 8 threads: 120 to 110 ms,
