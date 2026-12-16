@@ -1374,8 +1374,10 @@ pub fn propagate_statistics(
     if !has_unique_tables(plan, &mut HashSet::new()) {
         return None;
     }
+    let parquet_columns = super::unused_columns::read_parquet_columns(plan);
     let mut propagator = StatisticsPropagator {
         perfect_ht_threshold,
+        parquet_columns,
         side_effects: side_effects || super::cte_inlining::has_side_effects(plan),
         ..Default::default()
     };
@@ -1391,8 +1393,10 @@ pub fn simplify_filters(plan: &mut LogicalOperator, side_effects: bool) -> bool 
     if !has_unique_tables(plan, &mut HashSet::new()) {
         return false;
     }
+    let parquet_columns = super::unused_columns::read_parquet_columns(plan);
     let mut propagator = StatisticsPropagator {
         filter_simplification: true,
+        parquet_columns,
         side_effects: side_effects || super::cte_inlining::has_side_effects(plan),
         ..Default::default()
     };
@@ -1468,6 +1472,9 @@ impl StatisticsMap {
 
 #[derive(Default)]
 struct StatisticsPropagator {
+    /// the columns of Parquet scans the plan reads ([`super::unused_columns::read_parquet_columns`]): only theirs
+    /// are worked out of the files' footers; `None`: all of them
+    parquet_columns: Option<HashSet<ColumnBinding>>,
     /// `perfect_ht_threshold`: the most bits the groups of a perfect hash aggregate take
     perfect_ht_threshold: u64,
     /// what is known by now
@@ -3726,7 +3733,15 @@ impl StatisticsPropagator {
                 self.table_filters(op);
             }
             K::ParquetScan { table_index, scan } => {
-                for (column, stats) in crate::execution::parquet::scan_statistics(scan).into_iter().enumerate() {
+                // of a wide file, the statistics of every column of every row group were most of the time of a
+                // query of a few columns
+                let wanted: Option<Vec<bool>> = self.parquet_columns.as_ref().map(|read| {
+                    (0..scan.names.len())
+                        .map(|column| read.contains(&ColumnBinding::new(*table_index, column)))
+                        .collect()
+                });
+                let statistics = crate::execution::parquet::scan_statistics_of(scan, wanted.as_deref());
+                for (column, stats) in statistics.into_iter().enumerate() {
                     if let Some(stats) = stats {
                         self.stats.insert(ColumnBinding::new(*table_index, column), stats);
                     }
