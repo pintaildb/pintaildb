@@ -788,6 +788,13 @@ corpus: no regressions beyond `max_execution_time.test` and one file that joined
 `complex_top_n.test` sums DOUBLEs whose last digit depends on the order of the interleaved rows. Single-mode TPC-H
 was not timed again: nothing outside forced mode runs the changed code.
 
+**Phase 639: the slow-consumer test** of the phase 2 gate (`a_slow_consumer_bounds_memory_and_leaves_the_workers_free`
+in `exchange/tests.rs`). A producer runs on as many threads as there are workers into a gather exchange capped at
+16 KB, and its consumer reads nothing until a probe has run one task on every worker at once (each task waits for all
+the others), then reads slowly. It passes only if no paused producer holds a worker, and if the exchange never held
+more than its cap and one morsel for each producer thread (`InMemoryTransport::peak_bytes`). Made to fail on purpose,
+it does: a producer that waits on its worker for room fails the probe, and one that never pauses held 1.6 MB.
+
 **What was not checked.**
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
@@ -804,7 +811,7 @@ was not timed again: nothing outside forced mode runs the changed code.
    forced corpus:
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
-4. Finish phase 2, in this order (the streaming gather is done, phase 636): the slow-consumer test; range
+4. Finish phase 2, in this order (the streaming gather is phase 636, the slow-consumer test phase 639): range
    partitioning; the chunk codec with exact sizes and 256 KB–1 MB frames, and its benchmark against Arrow IPC; two-phase aggregates and forced spill in forced mode.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
