@@ -234,6 +234,13 @@
 
 ### Fixes
 
+- A correlated subquery whose join spilled to disk lost the rows of the partitions it spilled: under a tight
+  `memory_limit`, `SELECT a.i, (SELECT b.x FROM b WHERE b.x = a.i) FROM a` could return half of `a`'s rows. The join
+  inside a DELIM join now gives them after its input, as other joins do (phase 651).
+- `SET debug_force_external = true` makes the operators that can spill (hash joins, aggregates, sorts, results) keep
+  at most 64 KiB in memory and spill the rest, as its description says; before, it was accepted and did nothing. It
+  doesn't force anything when there is no temporary directory or `max_temp_directory_size` is 0 (phase 651).
+
 - A query that runs past `max_execution_time` fails even when the time runs out while its threads' rows are put
   together into the result, after the last chunk: a `SELECT DISTINCT` of 50 million rows could return them at 57 ms
   with a limit of 50 ms (phase 648).
