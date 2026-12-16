@@ -4,6 +4,7 @@
 mod buffer;
 mod cache;
 mod chunk;
+pub mod codec;
 mod copy;
 mod gather;
 mod selection;
