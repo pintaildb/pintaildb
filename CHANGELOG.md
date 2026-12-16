@@ -29,6 +29,12 @@
   for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
   in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
   (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8 (phase 653).
+- A GROUP BY of many groups on several threads keeps the rows of each thread's groups in the partition of their
+  hash from the second time its table fills, where they stay until the merge reads them, rather than copying every
+  group out of the table each time it fills; memory accounting no longer sums every block of a growing table with
+  each chunk; and a Top-N over many rows compares an integer first key as numbers against its boundary, making a
+  sort key only for ties. ClickBench Q18 (24 million groups, 16 threads): about 6% faster, the Top-N after it about
+  three times faster (phase 649).
 - A grouped `min` or `max` of integers, DECIMALs, dates, times or timestamps keeps each group's value as a number
   that orders as the values do, compared once a row, rather than a sort key of bytes and a value behind a pointer:
   a grouped `max` over 3 million rows at 1 thread 52 to 20 ms with 10,000 groups and 37 to 12 ms with 100 (2.0.1:
@@ -246,6 +252,9 @@
 
 ### Fixes
 
+- A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
+  no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
+  spills its rows to the temporary directory instead (phase 657).
 - A correlated subquery whose join spilled to disk lost the rows of the partitions it spilled: under a tight
   `memory_limit`, `SELECT a.i, (SELECT b.x FROM b WHERE b.x = a.i) FROM a` could return half of `a`'s rows. The join
   inside a DELIM join now gives them after its input, as other joins do (phase 651).

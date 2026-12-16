@@ -10,6 +10,8 @@
 use pintaildb::arrow::datatypes::SchemaRef;
 use pintaildb::{DataChunk, Database, LogicalType, Result, chunk_batch};
 use pintaildb_common::vector::codec::{Compression, FrameWriter, decode_frame};
+use pintaildb_core::execution::exchange::compression::{SAMPLE_BYTES, gigabits};
+use pintaildb_core::execution::exchange::{CompressionChoice, StreamCompression};
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -201,5 +203,72 @@ fn main() -> Result<()> {
         }
         println!();
     }
+
+    // a stream that chooses for itself, frame by frame, from what it measures (`StreamCompression::Adaptive`)
+    print!("{:<17}", "codec, chosen");
+    let mut chosen = Vec::new();
+    for gbit in links {
+        let encode_time = best(|| {
+            black_box(encode_choosing(&chunks, gigabits(gbit)));
+        });
+        let (frames, lz4_frames) = encode_choosing(&chunks, gigabits(gbit));
+        let decode_time = best(|| {
+            for frame in &frames {
+                black_box(decode_frame(frame, &types).expect("decodes"));
+            }
+        });
+        let wire: usize = frames.iter().map(Vec::len).sum();
+        let link = gbit * 1e9 / 8.0 * (data / wire as f64);
+        let rate = (data / encode_time.as_secs_f64())
+            .min(data / decode_time.as_secs_f64())
+            .min(link);
+        print!(" {:>9.2}", rate / 1e9);
+        chosen.push(format!("{lz4_frames}/{}", frames.len()));
+    }
+    println!();
+    print!("{:<17}", "  frames as LZ4");
+    for c in chosen {
+        print!(" {c:>9}");
+    }
+    println!();
     Ok(())
+}
+
+/// [`encode`], with each frame compressed or not as a stream over a link of `link` bytes per second chooses; also how
+/// many went compressed.
+fn encode_choosing(chunks: &[DataChunk], link: u64) -> (Vec<Vec<u8>>, usize) {
+    let mut choice = CompressionChoice::new(StreamCompression::Adaptive {
+        link_bytes_per_second: link,
+    });
+    let mut writer = FrameWriter::new(Compression::None);
+    let mut frames = Vec::new();
+    let mut lz4 = 0;
+    // as the exchange sink does (`operators.rs`)
+    let mut send = |writer: &mut FrameWriter, frames: &mut Vec<Vec<u8>>| {
+        if choice.needs_sample() {
+            let (plain, stored, elapsed) = writer.measure_lz4(SAMPLE_BYTES);
+            choice.measure(plain, stored, elapsed);
+        }
+        let compression = choice.next();
+        let plain = writer.len();
+        writer.set_compression(compression);
+        let started = Instant::now();
+        let frame = writer.finish().expect("encodes");
+        if compression == Compression::Lz4 {
+            choice.measure(plain, frame.bytes.len(), started.elapsed());
+        }
+        choice.sent(compression);
+        lz4 += usize::from(compression == Compression::Lz4);
+        frames.push(frame.bytes);
+    };
+    for chunk in chunks {
+        writer.append(chunk).expect("encodes");
+        if writer.len() >= FRAME_BYTES {
+            send(&mut writer, &mut frames);
+        }
+    }
+    if !writer.is_empty() {
+        send(&mut writer, &mut frames);
+    }
+    (frames, lz4)
 }

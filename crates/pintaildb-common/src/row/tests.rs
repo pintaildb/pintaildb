@@ -457,3 +457,76 @@ fn matches_with_and_without_nulls() {
         }
     }
 }
+
+/// Rows appended to partitions come back from each partition in the order they came, with NULLs and long strings,
+/// across blocks; the rows given back for them are those, and a matcher finds each row equal to its own values.
+#[test]
+fn partitioned_rows_keep_each_partition_in_order() {
+    let types = [LogicalType::BIGINT, LogicalType::VARCHAR];
+    let layout = TupleDataLayout::new(types.to_vec(), Vec::new(), RowValidity::CanHaveNull);
+    assert!(
+        PartitionedRows::new(
+            &TupleDataLayout::new(vec![struct_type()], Vec::new(), RowValidity::CanHaveNull),
+            4
+        )
+        .unwrap()
+        .is_none()
+    );
+    let mut partitioned = PartitionedRows::new(&layout, 4)
+        .unwrap()
+        .expect("a layout without nested columns");
+    let mut expected: Vec<Vec<(Value, Value)>> = vec![Vec::new(); 4];
+    let mut appended = Vec::new();
+    for round in 0..3i64 {
+        let count = if cfg!(miri) { 200 } else { 3000 };
+        let mut chunk = DataChunk::with_capacity(&types, count);
+        let mut partition_of = Vec::with_capacity(count);
+        for row in 0..count {
+            let n = round * 10_000 + row as i64;
+            let number = if n % 7 == 0 {
+                Value::null(LogicalType::BIGINT)
+            } else {
+                Value::bigint(n)
+            };
+            let text = match n % 5 {
+                0 => Value::null(LogicalType::VARCHAR),
+                1 => Value::varchar(format!("a string long enough for the heap, number {n}")),
+                _ => Value::varchar(format!("s{n}")),
+            };
+            chunk.column_mut(0).set_value(row, &number).unwrap();
+            chunk.column_mut(1).set_value(row, &text).unwrap();
+            let partition = (n.wrapping_mul(0x9E37_79B9) as u64 >> 7) as u32 % 4;
+            partition_of.push(partition);
+            expected[partition as usize].push((number, text));
+        }
+        chunk.set_len(count);
+        let rows = partitioned.append(&chunk, &partition_of);
+        assert_eq!(rows.len(), count);
+        let matcher = RowMatcher::new(&layout, vec![ComparisonType::NotDistinctFrom; 2]).unwrap();
+        let mut sel: Vec<u32> = (0..count as u32).collect();
+        let mut missed = Vec::new();
+        // SAFETY: the rows are rows of the partitions, alive while `partitioned` is
+        unsafe { matcher.match_rows(partitioned.any_partition(), &chunk, &rows, &mut sel, Some(&mut missed)) };
+        assert!(missed.is_empty() && sel.len() == count);
+        appended.push(chunk);
+    }
+    assert!(partitioned.size_in_bytes() > 0);
+    let counts: Vec<usize> = (0..4).map(|p| partitioned.len_of(p)).collect();
+    // the chunks appended can go: the partitions have their own strings
+    drop(appended);
+    for (partition, part) in partitioned.into_partitions().into_iter().enumerate() {
+        assert_eq!(part.len(), counts[partition]);
+        let want = &expected[partition];
+        let mut at = 0;
+        while at < part.len() {
+            let to = (at + 1000).min(part.len());
+            let chunk = part.gather_range(at..to);
+            for row in 0..chunk.len() {
+                let (number, text) = &want[at + row];
+                assert_eq!(&chunk.column(0).get_value(row), number);
+                assert_eq!(&chunk.column(1).get_value(row), text);
+            }
+            at = to;
+        }
+    }
+}

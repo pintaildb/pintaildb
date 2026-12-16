@@ -475,3 +475,55 @@ fn keys_in_one_buffer_are_the_keys_of_the_rows() {
     let empty = SortKeys::empty(3);
     assert_eq!((empty.len(), empty.common_prefix(), &empty[2]), (3, 0, &[][..]));
 }
+
+/// The rows [`rows_sorting_before`] keeps are those whose whole key sorts before the bound, whether the first column
+/// is compared as numbers (integers of each width and sign, either order, with NULLs and ties) or not.
+#[test]
+fn rows_sorting_before_compares_a_first_integer_as_its_key() {
+    let values = |ty: LogicalType, of: &dyn Fn(i64) -> Value| -> Vector {
+        let all: Vec<Value> = (-6i64..6)
+            .flat_map(|v| [of(v), of(v)])
+            .chain([Value::null(ty.clone())])
+            .collect();
+        let mut vector = Vector::new(ty, all.len());
+        for (i, value) in all.iter().enumerate() {
+            vector.set_value(i, value).unwrap();
+        }
+        vector
+    };
+    let columns = [
+        values(LogicalType::TINYINT, &|v| Value::tinyint(v as i8)),
+        values(LogicalType::SMALLINT, &|v| Value::smallint(v as i16)),
+        values(LogicalType::INTEGER, &|v| Value::integer(v as i32)),
+        values(LogicalType::BIGINT, &|v| Value::bigint(v * 1_000_000_007)),
+        values(LogicalType::UTINYINT, &|v| Value::utinyint((v + 6) as u8)),
+        values(LogicalType::UINTEGER, &|v| Value::uinteger((v + 6) as u32)),
+        values(LogicalType::UBIGINT, &|v| {
+            Value::ubigint((v + 6) as u64 * 3_000_000_000)
+        }),
+        values(LogicalType::VARCHAR, &|v| Value::varchar(format!("s{v}"))),
+    ];
+    let count = 25;
+    // a second column that differs on rows whose first values are the same
+    let second = Vector::from_fn::<i32>(LogicalType::INTEGER, count, |r| (r % 2) as i32);
+    for first in &columns {
+        for modifiers in [
+            "ASC NULLS LAST",
+            "ASC NULLS FIRST",
+            "DESC NULLS LAST",
+            "DESC NULLS FIRST",
+        ] {
+            let modifiers = OrderModifiers::parse(modifiers).unwrap();
+            let both = [
+                (first, modifiers),
+                (&second, OrderModifiers::parse("ASC NULLS LAST").unwrap()),
+            ];
+            let keys = create_sort_keys(&both, count).unwrap();
+            for bound in &keys {
+                let kept = rows_sorting_before(&both, count, bound).unwrap();
+                let expected: Vec<u32> = (0..count as u32).filter(|&r| keys[r as usize] < *bound).collect();
+                assert_eq!(kept, expected, "{} {modifiers:?}", first.logical_type());
+            }
+        }
+    }
+}
