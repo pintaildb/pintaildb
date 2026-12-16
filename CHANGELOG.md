@@ -25,6 +25,11 @@
 
 ### Performance
 
+- A hash aggregate of many groups stays in memory where it used to spill. `sum` and `avg` of a BOOLEAN, SMALLINT or
+  DECIMAL of a SMALLINT keep their sums in 64 bits, as C++ does: 16 bytes a group rather than 32. And the groups'
+  counts and sums are charged to the memory limit for what their lists take, where each was estimated at twice its
+  size and 32 bytes more. ClickBench Q33 (`GROUP BY WatchID, ClientIP` with `count(*)`, `sum(IsRefresh)` and
+  `avg(ResolutionWidth)`, 100M groups) on 16 threads: 11.9 to 4.3 s, with no spill, at 8.9 GB.
 - A Top-N over a Parquet scan (`ORDER BY ... LIMIT`) reads the row groups on all threads; it read them on one. Each
   row group still checks the Top-N's boundary as it starts, and is skipped when its statistics rule it out.
   ClickBench on 16 threads: Q26 (`ORDER BY SearchPhrase LIMIT 10`) 1.83 to 0.26 s, Q24 (`SELECT * ... ORDER BY
