@@ -463,6 +463,11 @@ fn date_part_call(args: &DataChunk, result: &mut Vector) -> Result<()> {
             args.len(),
         );
     }
+    if let Some(part) = constant_part(&args.columns()[0])?
+        && parts_of_timestamps(&args.columns()[1], args.len(), part, result)?
+    {
+        return Ok(());
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
         // an infinity has no parts, whatever the specifier says
@@ -527,6 +532,138 @@ fn date_parts_of_dates(args: &DataChunk, result: &mut Vector, part: DatePart) ->
     Ok(true)
 }
 
+/// Whether `ty` is a timestamp in microseconds that [`moment`] takes as it is: TIMESTAMP, and TIMESTAMPTZ when ICU
+/// does not handle it (the callers ask [`icu_zone`] first).
+fn plain_timestamp(ty: &LogicalType) -> bool {
+    matches!(ty.id(), LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz)
+}
+
+/// [`part_value`] of a whole vector of timestamps into BIGINT or DOUBLE, typed: `date_part_of` of each row's days and
+/// time, NULL for NULL and infinite rows. `false` (nothing written) for other types and the time zone parts.
+fn parts_of_timestamps(input: &Vector, count: usize, part: DatePart, result: &mut Vector) -> Result<bool> {
+    if !plain_timestamp(input.logical_type())
+        || matches!(
+            part,
+            DatePart::Timezone | DatePart::TimezoneHour | DatePart::TimezoneMinute
+        )
+    {
+        return Ok(false);
+    }
+    let double = match result.logical_type().id() {
+        LogicalTypeId::Double => true,
+        LogicalTypeId::BigInt => false,
+        _ => return Ok(false),
+    };
+    let constant = input.vector_type() == pintaildb_common::vector::VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    let data = input.to_unified(rows);
+    let micros = data.data::<i64>();
+    // the parts of the time of day alone need no date
+    let time_only = matches!(
+        part,
+        DatePart::Hour | DatePart::Minute | DatePart::Second | DatePart::Milliseconds | DatePart::Microseconds
+    );
+    let part_at = |micros: i64| -> Result<Part> {
+        let (days, time) = (
+            micros.div_euclid(MICROS_PER_DAY) as i32,
+            micros.rem_euclid(MICROS_PER_DAY),
+        );
+        if time_only {
+            time_part_of(part, time)
+        } else {
+            date_part_of(part, days, time)
+        }
+    };
+    result.prepare_flat(rows.max(1));
+    let mut nulls = Vec::new();
+    if double {
+        let out = result.data_mut::<f64>();
+        for (row, out) in out.iter_mut().enumerate().take(rows) {
+            let index = data.sel.get(row);
+            let value = micros[index];
+            if !data.validity.is_valid(index) || !Timestamp(value).is_finite() {
+                nulls.push(row);
+                continue;
+            }
+            *out = match part_at(value)? {
+                Part::Integer(v) => v as f64,
+                Part::Double(v) => v,
+            };
+        }
+    } else {
+        let out = result.data_mut::<i64>();
+        for (row, out) in out.iter_mut().enumerate().take(rows) {
+            let index = data.sel.get(row);
+            let value = micros[index];
+            if !data.validity.is_valid(index) || !Timestamp(value).is_finite() {
+                nulls.push(row);
+                continue;
+            }
+            *out = match part_at(value)? {
+                Part::Integer(v) => v,
+                Part::Double(v) => v as i64,
+            };
+        }
+    }
+    for row in nulls {
+        result.set_null(row, true);
+    }
+    if constant {
+        result.set_constant();
+    }
+    Ok(true)
+}
+
+/// The part named by a constant, non-NULL first argument, parsed once for the chunk; `None` otherwise, and for a name
+/// that is no part, which the rows report as they did (only rows that are not NULL fail).
+fn constant_part(parts: &Vector) -> Result<Option<DatePart>> {
+    if parts.vector_type() != pintaildb_common::vector::VectorType::Constant {
+        return Ok(None);
+    }
+    let name = parts.get_value(0);
+    if name.is_null() {
+        return Ok(None);
+    }
+    Ok(DatePart::parse(&name.try_to_string()?))
+}
+
+/// `date_trunc` of a whole vector of timestamps by a part parsed once, typed: [`truncate`] of each row, an infinite
+/// row as it is. `false` (nothing written) for other types.
+fn truncate_timestamps(part: DatePart, input: &Vector, count: usize, result: &mut Vector) -> Result<bool> {
+    if !plain_timestamp(input.logical_type()) || !plain_timestamp(result.logical_type()) {
+        return Ok(false);
+    }
+    let constant = input.vector_type() == pintaildb_common::vector::VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    let data = input.to_unified(rows);
+    let micros = data.data::<i64>();
+    result.prepare_flat(rows.max(1));
+    let mut nulls = Vec::new();
+    let out = result.data_mut::<i64>();
+    for (row, out) in out.iter_mut().enumerate().take(rows) {
+        let index = data.sel.get(row);
+        if !data.validity.is_valid(index) {
+            nulls.push(row);
+            continue;
+        }
+        let value = micros[index];
+        *out = if Timestamp(value).is_finite() {
+            truncate(part, value)?
+        } else if value > 0 {
+            Timestamp::INFINITY.0
+        } else {
+            Timestamp::NINFINITY.0
+        };
+    }
+    for row in nulls {
+        result.set_null(row, true);
+    }
+    if constant {
+        result.set_constant();
+    }
+    Ok(true)
+}
+
 macro_rules! part_function {
     ($name:ident, $part:ident) => {
         fn $name(args: &DataChunk, result: &mut Vector) -> Result<()> {
@@ -539,7 +676,9 @@ macro_rules! part_function {
                     args.len(),
                 );
             }
-            if date_parts_of_dates(args, result, DatePart::$part)? {
+            if date_parts_of_dates(args, result, DatePart::$part)?
+                || parts_of_timestamps(&args.columns()[0], args.len(), DatePart::$part, result)?
+            {
                 return Ok(());
             }
             let ty = result.logical_type().clone();
@@ -868,6 +1007,11 @@ fn date_trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
             return super::icu::functions::date_trunc(&zone, &args.columns()[0], &micros, result, args.len());
         }
         return super::icu::functions::date_trunc(&zone, &args.columns()[0], &args.columns()[1], result, args.len());
+    }
+    if let Some(part) = constant_part(&args.columns()[0])?
+        && truncate_timestamps(part, &args.columns()[1], args.len(), result)?
+    {
+        return Ok(());
     }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
