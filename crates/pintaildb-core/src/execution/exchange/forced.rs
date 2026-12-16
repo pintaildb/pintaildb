@@ -6,8 +6,8 @@
 //! distributed planner (phase 3) places exchanges itself.
 
 use super::{
-    ExchangeId, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport, Partitioning,
-    PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
+    Compression, ExchangeId, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, FrameEncoding,
+    InMemoryTransport, Partitioning, PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
 };
 use crate::execution::execute_plan_with;
 use crate::execution::physical::{PhysicalOperator, SourceState};
@@ -29,6 +29,18 @@ pub const FORCE_EXCHANGE_VARIABLE: &str = "PINTAILDB_FORCE_EXCHANGE";
 /// not so small that pausing dominates: at 64 KiB a join of 100 million rows (pg_lateral.test) took 20 times as long
 /// as without exchanges, as the producer's workers paused and resumed every few morsels.
 pub const FORCED_BYTE_CAP: usize = 1 << 20;
+
+/// The frames of forced exchanges: encoded, as between machines, so that the corpus exercises the chunk codec on the
+/// vectors of real plans. Smaller than the 256 KB of a real transport, so that the corpus's small tables still fill
+/// several frames. `PINTAILDB_FORCE_EXCHANGE_LZ4=1` compresses them too.
+fn forced_encoding() -> FrameEncoding {
+    static LZ4: OnceLock<bool> = OnceLock::new();
+    let lz4 = *LZ4.get_or_init(|| std::env::var("PINTAILDB_FORCE_EXCHANGE_LZ4").is_ok_and(|v| v == "1"));
+    FrameEncoding {
+        target_bytes: 64 << 10,
+        compression: if lz4 { Compression::Lz4 } else { Compression::None },
+    }
+}
 
 thread_local! {
     /// what a test sets in place of the environment variable
@@ -127,7 +139,7 @@ pub fn partitioned_inputs(
     partitions: usize,
     operator: impl Fn(Vec<Box<dyn PhysicalOperator>>) -> Box<dyn PhysicalOperator>,
 ) -> Box<dyn PhysicalOperator> {
-    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::encoded(forced_encoding()));
     let ids: Vec<ExchangeId> = (0..inputs.len() as u32)
         .map(|exchange| ExchangeId { query: 0, exchange })
         .collect();

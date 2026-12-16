@@ -1,8 +1,7 @@
 //! [`InMemoryTransport`]: the exchanges of fragments that run in this process.
 
-use super::{ExchangeId, ExchangeSpec, ExchangeTransport, Fetch, PartitionStatistics, chunk_bytes};
+use super::{ExchangeId, ExchangeSpec, ExchangeTransport, Fetch, Frame, FrameEncoding, PartitionStatistics};
 use parking_lot::{Condvar, Mutex};
-use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -20,6 +19,8 @@ pub(super) fn is_echo(error: &Error) -> bool {
 #[derive(Debug, Default)]
 pub struct InMemoryTransport {
     exchanges: Mutex<HashMap<ExchangeId, Arc<Exchange>>>,
+    /// whether producers encode their frames, as for a transport between machines
+    encoding: Option<FrameEncoding>,
 }
 
 #[derive(Debug)]
@@ -44,7 +45,7 @@ struct State {
 #[derive(Debug, Default)]
 struct Partition {
     /// frames not yet acknowledged, with their bytes; the first has sequence number `first`
-    frames: VecDeque<(DataChunk, usize)>,
+    frames: VecDeque<(Frame, usize)>,
     first: u64,
     statistics: PartitionStatistics,
 }
@@ -81,6 +82,15 @@ impl State {
 impl InMemoryTransport {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// One whose producers encode their frames, which its consumers decode: the path of a transport between machines,
+    /// in one process.
+    pub fn encoded(encoding: FrameEncoding) -> Self {
+        Self {
+            encoding: Some(encoding),
+            ..Self::default()
+        }
     }
 
     /// The most bytes exchange `id` has held at once: its cap, and what producers sent past it before they paused.
@@ -127,7 +137,11 @@ impl ExchangeTransport for InMemoryTransport {
         Ok(())
     }
 
-    fn push(&self, id: ExchangeId, partition: usize, chunk: DataChunk) -> Result<bool> {
+    fn encoding(&self) -> Option<FrameEncoding> {
+        self.encoding
+    }
+
+    fn push(&self, id: ExchangeId, partition: usize, frame: Frame) -> Result<bool> {
         let exchange = self.exchange(id)?;
         let mut state = exchange.state.lock();
         state.check()?;
@@ -137,13 +151,13 @@ impl ExchangeTransport for InMemoryTransport {
                 format!("exchange {id:?} has no producers left"),
             ));
         }
-        let bytes = chunk_bytes(&chunk);
-        let rows = chunk.len() as u64;
+        let bytes = frame.bytes();
+        let rows = frame.rows();
         let target = state.partition(partition)?;
         target.statistics.frames += 1;
         target.statistics.rows += rows;
         target.statistics.bytes += bytes as u64;
-        target.frames.push_back((chunk, bytes));
+        target.frames.push_back((frame, bytes));
         state.held += bytes;
         state.peak = state.peak.max(state.held);
         let writable = state.writable();
@@ -178,7 +192,7 @@ impl ExchangeTransport for InMemoryTransport {
             ));
         }
         Ok(match source.frames.get((sequence - source.first) as usize) {
-            Some((chunk, _)) => Fetch::Frame(chunk.clone()),
+            Some((frame, _)) => Fetch::Frame(frame.clone()),
             None if done && sequence >= source.next() => Fetch::Finished,
             None => Fetch::NotReady,
         })

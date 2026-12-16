@@ -23,6 +23,14 @@ fn chunk(values: impl IntoIterator<Item = i64>) -> DataChunk {
     chunk
 }
 
+/// The chunk of a frame of chunks as they are.
+fn frame_chunk(frame: Frame) -> DataChunk {
+    match frame {
+        Frame::Chunk(chunk) => chunk,
+        Frame::Encoded(_) => panic!("an encoded frame"),
+    }
+}
+
 fn values(chunk: &DataChunk) -> Vec<i64> {
     (0..chunk.len())
         .map(|row| match chunk.get_value(0, row).data() {
@@ -45,22 +53,22 @@ fn frames_are_read_by_sequence_and_freed_when_acknowledged() {
     let transport = InMemoryTransport::new();
     transport.open(ID, spec(2, 1, DEFAULT_BYTE_CAP)).unwrap();
     assert!(matches!(transport.fetch(ID, 0, 0).unwrap(), Fetch::NotReady));
-    assert!(transport.push(ID, 0, chunk([1, 2])).unwrap());
-    assert!(transport.push(ID, 0, chunk([3])).unwrap());
-    assert!(transport.push(ID, 1, chunk([4])).unwrap());
+    assert!(transport.push(ID, 0, chunk([1, 2]).into()).unwrap());
+    assert!(transport.push(ID, 0, chunk([3]).into()).unwrap());
+    assert!(transport.push(ID, 1, chunk([4]).into()).unwrap());
     // a frame can be read again until it is acknowledged
     for _ in 0..2 {
         let Fetch::Frame(frame) = transport.fetch(ID, 0, 0).unwrap() else {
             panic!("frame 0")
         };
-        assert_eq!(values(&frame), [1, 2]);
+        assert_eq!(values(&frame_chunk(frame)), [1, 2]);
     }
     transport.acknowledge(ID, 0, 0).unwrap();
     assert!(transport.fetch(ID, 0, 0).is_err(), "frame 0 is gone");
     let Fetch::Frame(frame) = transport.fetch(ID, 0, 1).unwrap() else {
         panic!("frame 1")
     };
-    assert_eq!(values(&frame), [3]);
+    assert_eq!(values(&frame_chunk(frame)), [3]);
     // the producers aren't done: what comes after the last frame is not there yet
     assert!(matches!(transport.fetch(ID, 0, 2).unwrap(), Fetch::NotReady));
     transport.producer_done(ID).unwrap();
@@ -91,8 +99,11 @@ fn frames_are_read_by_sequence_and_freed_when_acknowledged() {
 fn producers_pause_past_the_cap_until_frames_are_acknowledged() {
     let transport = InMemoryTransport::new();
     transport.open(ID, spec(1, 1, 16)).unwrap();
-    assert!(transport.push(ID, 0, chunk([1])).unwrap());
-    assert!(!transport.push(ID, 0, chunk([2])).unwrap(), "16 bytes held: pause");
+    assert!(transport.push(ID, 0, chunk([1]).into()).unwrap());
+    assert!(
+        !transport.push(ID, 0, chunk([2]).into()).unwrap(),
+        "16 bytes held: pause"
+    );
     assert!(!transport.wait_writable(ID, Duration::from_millis(1)));
     let Fetch::Frame(_) = transport.fetch(ID, 0, 0).unwrap() else {
         panic!("frame 0")
@@ -105,14 +116,14 @@ fn producers_pause_past_the_cap_until_frames_are_acknowledged() {
 fn a_failure_wakes_both_sides_and_keeps_its_first_message() {
     let transport = InMemoryTransport::new();
     transport.open(ID, spec(1, 1, 8)).unwrap();
-    transport.push(ID, 0, chunk([1])).unwrap();
+    transport.push(ID, 0, chunk([1]).into()).unwrap();
     transport.fail(ID, "disk full");
     transport.fail(ID, "Exchange failed: disk full");
     assert!(transport.wait_writable(ID, Duration::from_secs(10)));
     assert!(transport.wait_readable(ID, 0, 5, Duration::from_secs(10)));
     let error = transport.fetch(ID, 0, 0).unwrap_err();
     assert_eq!(error.message, "Exchange failed: disk full");
-    assert!(transport.push(ID, 0, chunk([2])).is_err());
+    assert!(transport.push(ID, 0, chunk([2]).into()).is_err());
 }
 
 #[test]
@@ -221,7 +232,29 @@ fn run_exchange(
     threads: usize,
     consumer_fails_after: Option<usize>,
 ) -> pintaildb_common::Result<Vec<Vec<i64>>> {
-    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+    let transport = Arc::new(InMemoryTransport::new());
+    run_exchange_over(
+        transport,
+        source,
+        partitioning,
+        partitions,
+        byte_cap,
+        threads,
+        consumer_fails_after,
+    )
+}
+
+/// [`run_exchange`] over `transport`.
+fn run_exchange_over(
+    transport: Arc<InMemoryTransport>,
+    source: Box<dyn PhysicalOperator>,
+    partitioning: Partitioning,
+    partitions: usize,
+    byte_cap: usize,
+    threads: usize,
+    consumer_fails_after: Option<usize>,
+) -> pintaildb_common::Result<Vec<Vec<i64>>> {
+    let transport: Arc<dyn ExchangeTransport> = transport;
     transport.open(ID, spec(partitions, 1, byte_cap))?;
     let sink = PhysicalExchangeSink::new(source, Arc::clone(&transport), ID, partitioning, partitions);
     let consumers: Vec<Collect> = (0..partitions)
@@ -571,4 +604,114 @@ fn a_range_exchange_puts_its_partitions_in_key_order() {
         read.extend(partition);
     }
     assert_eq!(read, (0..40_000).collect::<Vec<_>>());
+}
+
+/// A transport whose producers encode frames of about `target_bytes`.
+fn encoded(target_bytes: usize, compression: Compression) -> Arc<InMemoryTransport> {
+    Arc::new(InMemoryTransport::encoded(FrameEncoding {
+        target_bytes,
+        compression,
+    }))
+}
+
+#[test]
+fn encoded_frames_carry_every_partitioning() {
+    for compression in [Compression::None, Compression::Lz4] {
+        for threads in [1, 4] {
+            let source = || -> Box<dyn PhysicalOperator> {
+                Box::new(Morsels {
+                    types: vec![LogicalType::BIGINT],
+                    chunks: Arc::new(input(20_000, 250)),
+                })
+            };
+            let hash = run_exchange_over(
+                encoded(3_000, compression),
+                source(),
+                Partitioning::Hash(vec![0]),
+                3,
+                8_000,
+                threads,
+                None,
+            )
+            .unwrap();
+            check_hash_partitions(&hash, 20_000);
+            let ranges = RangeBounds::from_sample(vec![(0, ASC)], &keys_of((0..20_000).step_by(50), ASC), 3);
+            let range = run_exchange_over(
+                encoded(3_000, compression),
+                source(),
+                Partitioning::Range(ranges),
+                3,
+                8_000,
+                threads,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                range.into_iter().flat_map(sorted).collect::<Vec<_>>(),
+                (0..20_000).collect::<Vec<_>>()
+            );
+            let all = (0..20_000).collect::<Vec<_>>();
+            let broadcast = run_exchange_over(
+                encoded(3_000, compression),
+                source(),
+                Partitioning::Broadcast,
+                3,
+                8_000,
+                threads,
+                None,
+            )
+            .unwrap();
+            assert!(broadcast.into_iter().all(|p| sorted(p) == all));
+            let gather = run_exchange_over(
+                encoded(3_000, compression),
+                source(),
+                Partitioning::Gather,
+                1,
+                8_000,
+                threads,
+                None,
+            )
+            .unwrap();
+            assert_eq!(sorted(gather.into_iter().next().unwrap()), all);
+        }
+    }
+}
+
+#[test]
+fn encoded_frames_pack_chunks_and_count_their_exact_bytes() {
+    let transport = encoded(4_000, Compression::None);
+    let dyn_transport: Arc<dyn ExchangeTransport> = transport.clone();
+    transport.open(ID, spec(1, 1, DEFAULT_BYTE_CAP)).unwrap();
+    let source = PhysicalChunkScan {
+        types: vec![LogicalType::BIGINT],
+        chunks: Arc::new(input(10_000, 100)),
+    };
+    let sink = PhysicalExchangeSink::new(
+        Box::new(source),
+        Arc::clone(&dyn_transport),
+        ID,
+        Partitioning::Gather,
+        1,
+    );
+    execute_plan_with(&sink, 1).unwrap();
+    let statistics = transport.statistics(ID).unwrap()[0];
+    assert_eq!(statistics.rows, 10_000);
+    // 100 chunks of 800 bytes, about five to a frame
+    assert!((18..=25).contains(&statistics.frames), "{} frames", statistics.frames);
+    let mut read = 0;
+    let mut bytes = 0;
+    for sequence in 0..statistics.frames {
+        let Fetch::Frame(Frame::Encoded(frame)) = transport.fetch(ID, 0, sequence).unwrap() else {
+            panic!("an encoded frame")
+        };
+        bytes += frame.bytes.len() as u64;
+        read += pintaildb_common::vector::codec::decode_frame(&frame.bytes, &[LogicalType::BIGINT])
+            .unwrap()
+            .iter()
+            .map(DataChunk::len)
+            .sum::<usize>();
+    }
+    assert_eq!(read, 10_000);
+    assert_eq!(bytes, statistics.bytes, "the cap counts the frames' own bytes");
+    transport.close(ID);
 }

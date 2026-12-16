@@ -34,6 +34,7 @@ use pintaildb_common::Result;
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::DataChunk;
+pub use pintaildb_common::vector::codec::{Compression, EncodedFrame};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,11 +119,53 @@ pub struct ExchangeSpec {
 pub const DEFAULT_BYTE_CAP: usize = 32 << 20;
 pub const DEFAULT_BROADCAST_BYTE_CAP: usize = 200 << 20;
 
+/// What travels through an exchange: a chunk as it is, between fragments of one process, or chunks encoded by the
+/// chunk codec (`pintaildb_common::vector::codec`), as they go between processes and machines.
+#[derive(Debug, Clone)]
+pub enum Frame {
+    Chunk(DataChunk),
+    Encoded(Arc<EncodedFrame>),
+}
+
+impl Frame {
+    /// The bytes the frame counts for against the exchange's cap: exact for an encoded frame.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Frame::Chunk(chunk) => chunk_bytes(chunk),
+            Frame::Encoded(frame) => frame.bytes.len(),
+        }
+    }
+
+    pub fn rows(&self) -> u64 {
+        match self {
+            Frame::Chunk(chunk) => chunk.len() as u64,
+            Frame::Encoded(frame) => frame.rows,
+        }
+    }
+}
+
+impl From<DataChunk> for Frame {
+    fn from(chunk: DataChunk) -> Self {
+        Frame::Chunk(chunk)
+    }
+}
+
+/// How a transport wants its frames: encoded, of about `target_bytes` each (256 KB–1 MB, §5.1), stored with
+/// `compression`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameEncoding {
+    pub target_bytes: usize,
+    pub compression: Compression,
+}
+
+/// The smallest frame size of §5.1.
+pub const FRAME_TARGET_BYTES: usize = 256 << 10;
+
 /// What a read of a partition finds.
 #[derive(Debug)]
 pub enum Fetch {
     /// the frame with the sequence number asked for
-    Frame(DataChunk),
+    Frame(Frame),
     /// not there yet; the producers aren't all done
     NotReady,
     /// every producer is done and the frames before this sequence number were all the partition had
@@ -141,9 +184,13 @@ pub struct PartitionStatistics {
 pub trait ExchangeTransport: Send + Sync + std::fmt::Debug {
     /// Opens exchange `id`; producers and consumers may use it from then on.
     fn open(&self, id: ExchangeId, spec: ExchangeSpec) -> Result<()>;
-    /// Adds `chunk` to the end of `partition`. `Ok(false)` asks the producer to pause until
-    /// [`Self::wait_writable`] says it can go on; the chunk is taken either way.
-    fn push(&self, id: ExchangeId, partition: usize, chunk: DataChunk) -> Result<bool>;
+    /// Adds `frame` to the end of `partition`. `Ok(false)` asks the producer to pause until
+    /// [`Self::wait_writable`] says it can go on; the frame is taken either way.
+    fn push(&self, id: ExchangeId, partition: usize, frame: Frame) -> Result<bool>;
+    /// Whether producers send encoded frames, and how; `None` for chunks as they are.
+    fn encoding(&self) -> Option<FrameEncoding> {
+        None
+    }
     /// One of the producers wrote all it had.
     fn producer_done(&self, id: ExchangeId) -> Result<()>;
     /// Frame `sequence` of `partition`, which must not be acknowledged yet.
