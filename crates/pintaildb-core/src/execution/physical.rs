@@ -2971,6 +2971,37 @@ impl CteFanout {
     }
 }
 
+/// Hashes that are already mixed, as a key of their own.
+#[derive(Default)]
+struct HashOfHash(u64);
+
+impl std::hash::Hasher for HashOfHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = bytes.iter().fold(self.0, |h, &b| h.rotate_left(8) ^ u64::from(b));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+/// The hashes that more than one group of some parts has.
+type SharedHashes = std::collections::HashSet<u64, std::hash::BuildHasherDefault<HashOfHash>>;
+
+/// [`SharedHashes`] of the `total` groups of `parts`.
+fn shared_hashes(parts: &[PartData], total: usize) -> SharedHashes {
+    let mut seen: std::collections::HashMap<u64, bool, std::hash::BuildHasherDefault<HashOfHash>> =
+        std::collections::HashMap::with_capacity_and_hasher(total, Default::default());
+    for &hash in parts.iter().flat_map(|part| &part.hashes) {
+        seen.entry(hash).and_modify(|again| *again = true).or_insert(false);
+    }
+    seen.into_iter()
+        .filter_map(|(hash, again)| again.then_some(hash))
+        .collect()
+}
+
 /// From how many rows the morsels a CTE's threads sank are put together on threads.
 const PARALLEL_CTE_ROWS: usize = 1 << 16;
 
@@ -6563,6 +6594,81 @@ impl PhysicalAggregate {
         Ok(())
     }
 
+    /// [`Self::absorb_values`] of `part` for [`Self::merge_parts`], where only groups whose hash is in `shared` go
+    /// into `table`, whose groups have the ids `ids_of_table`; the others are new groups, as no other group can be
+    /// the same. Ids are given in the order of the rows, and `values` gets the values of the new groups in it.
+    fn absorb_apart(
+        &self,
+        into: &mut AggregateSinkState,
+        table: &mut GroupTable,
+        ids_of_table: &mut Vec<usize>,
+        shared: &SharedHashes,
+        part: PartData,
+        values: &mut Vec<DataChunk>,
+    ) -> Result<()> {
+        let before = into.group_count;
+        let mut next = before;
+        let mut targets = Vec::with_capacity(part.hashes.len());
+        let mut chunks: Vec<(usize, bool)> = Vec::with_capacity(part.values.len());
+        let mut offset = 0;
+        for chunk in &part.values {
+            let hashes = &part.hashes[offset..offset + chunk.len()];
+            offset += chunk.len();
+            let in_table: Vec<u32> = (0..chunk.len() as u32)
+                .filter(|&row| shared.contains(&hashes[row as usize]))
+                .collect();
+            let mut found = Vec::new();
+            if !in_table.is_empty() {
+                let mut rows = chunk.clone();
+                rows.slice(&SelectionVector::from_vec(in_table.clone()), in_table.len());
+                let row_hashes: Vec<u64> = in_table.iter().map(|&row| hashes[row as usize]).collect();
+                found = table.find_or_create(&rows, &row_hashes)?.0;
+            }
+            let mut found = found.into_iter().zip(in_table.iter().copied()).peekable();
+            let mut new_rows = Vec::new();
+            for row in 0..chunk.len() as u32 {
+                let target = match found.next_if(|&(_, at)| at == row) {
+                    Some((entry, _)) => {
+                        if entry >= ids_of_table.len() {
+                            ids_of_table.resize(entry + 1, usize::MAX);
+                        }
+                        if ids_of_table[entry] == usize::MAX {
+                            ids_of_table[entry] = next;
+                            next += 1;
+                            new_rows.push(row);
+                        }
+                        ids_of_table[entry]
+                    }
+                    None => {
+                        next += 1;
+                        new_rows.push(row);
+                        next - 1
+                    }
+                };
+                targets.push(target);
+            }
+            let whole = new_rows.len() == chunk.len();
+            if whole {
+                values.push(chunk.clone());
+            } else if !new_rows.is_empty() {
+                let count = new_rows.len();
+                let mut made = chunk.clone();
+                made.slice(&SelectionVector::from_vec(new_rows), count);
+                values.push(made);
+            }
+            chunks.push((chunk.len(), whole));
+        }
+        into.group_count = next;
+        let mut placed = vec![false; next - before];
+        for (i, (aggregate, sourced)) in self.aggregates.iter().zip(part.states).enumerate() {
+            let merged = &mut into.states[i];
+            merged.reserve(next - merged.len());
+            placed.fill(false);
+            merged.absorb(sourced, &chunks, &targets, before, &mut placed, aggregate.function.kind)?;
+        }
+        Ok(())
+    }
+
     /// The output of the groups of one state that are each in its partitions once, partition by partition, in the
     /// order they are there: the order a table they went into would give them in.
     fn output_parts(&self, local: AggregateSinkState) -> Result<Vec<DataChunk>> {
@@ -6642,18 +6748,21 @@ impl PhysicalAggregate {
         let next = AtomicUsize::new(0);
         let merge = |parts: Vec<PartData>| -> Result<Vec<DataChunk>> {
             let mut merged = AggregateSinkState::new(types.clone(), &self.aggregates);
-            // room for every group the parts have, as if none were the same, so that the table grows once
-            // (`GetCapacityForCount(partition.data->Count())`)
             let total: usize = parts.iter().map(|part| part.hashes.len()).sum();
+            // most groups are in one thread's part only: a group whose hash no other group of the parts has is one
+            // of its own, which needs no table to be found in again
+            let shared = shared_hashes(&parts, total);
+            // room for every group that may be another's, as if none were the same, so that the table grows once
+            // (`GetCapacityForCount(partition.data->Count())`)
             let mut table = GroupTable::new(types.clone())?;
-            table.reserve(total)?;
-            merged.table = Some(table);
+            table.reserve(shared.len())?;
             merged.states.iter_mut().for_each(|states| states.reserve(total));
             // the values of the groups in the order of their ids, as the parts had them: the table has them for
             // comparing, and reading them back out of its rows would copy each a second time
             let mut values = Vec::new();
+            let mut ids_of_table = Vec::new();
             for part in parts {
-                self.absorb_values(&mut merged, &part.values, &part.hashes, part.states, Some(&mut values))?;
+                self.absorb_apart(&mut merged, &mut table, &mut ids_of_table, &shared, part, &mut values)?;
             }
             let mut output = Vec::new();
             self.set_output_of(set, &merged, values.into_iter(), &mut output)?;
