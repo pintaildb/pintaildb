@@ -130,3 +130,67 @@ fn merged_groups_match_windows_and_one_thread() {
     drop(database);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// Groups enough for each thread's table to fill several times, whose rows then go to their partitions as they are
+/// made and stay there until the merge: each group once, with the states of all its rows, whichever threads and fills
+/// of the tables they were in (every key is on two rows far apart), also when the memory limit makes threads spill.
+#[test]
+fn groups_of_tables_that_fill_again_are_merged_from_their_partitions() {
+    const KEYS: i64 = 400_000;
+    let directory = std::env::temp_dir().join(format!("pintail-aggregate-refill-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("aggregate_refill.db");
+    let _ = std::fs::remove_file(&path);
+    {
+        let database = Database::open(&path, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!(
+                "CREATE TABLE t AS SELECT i, i % {KEYS} AS k, \
+                 CASE WHEN i % {KEYS} % 13 = 0 THEN NULL \
+                      WHEN i % {KEYS} % 3 = 0 THEN 'a string long enough to be kept apart, number ' || (i % {KEYS}) \
+                      ELSE 's' || (i % {KEYS}) END AS s \
+                 FROM range({}) r(i)",
+                2 * KEYS
+            ))
+            .unwrap();
+        connection.query("CHECKPOINT").unwrap();
+    }
+    let database = Database::open(&path, true).unwrap();
+    let mut connection = database.connect().unwrap();
+    let text = |k: i64| match (k % 13, k % 3) {
+        (0, _) => "NULL".to_string(),
+        (_, 0) => format!("a string long enough to be kept apart, number {k}"),
+        _ => format!("s{k}"),
+    };
+    for (threads, limit) in [(2, None), (4, None), (4, Some("30MB"))] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        if let Some(limit) = limit {
+            connection.query(&format!("SET memory_limit = '{limit}'")).unwrap();
+        }
+        let got = rows(&mut connection, "SELECT k, s, count(*), sum(i) FROM t GROUP BY k, s");
+        assert_eq!(got.len(), KEYS as usize, "{threads} threads, limit {limit:?}");
+        let mut seen = vec![false; KEYS as usize];
+        for row in got {
+            let k: i64 = row[0].parse().unwrap();
+            assert!(!std::mem::replace(&mut seen[k as usize], true), "group {k} twice");
+            assert_eq!(
+                row[1],
+                text(k),
+                "{threads} threads, limit {limit:?}: the text of group {k}"
+            );
+            assert_eq!(
+                row[2], "2",
+                "{threads} threads, limit {limit:?}: the count of group {k}"
+            );
+            assert_eq!(
+                row[3],
+                (2 * k + KEYS).to_string(),
+                "{threads} threads, limit {limit:?}: the sum of group {k}"
+            );
+        }
+    }
+    drop(connection);
+    drop(database);
+    let _ = std::fs::remove_dir_all(&directory);
+}

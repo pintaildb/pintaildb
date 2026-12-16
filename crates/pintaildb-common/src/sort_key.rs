@@ -185,6 +185,50 @@ impl KeyColumn {
         }
     }
 
+    /// For a column of integers of at most 64 bits, whose key is a valid byte and the value's bytes: how many bytes
+    /// the value takes.
+    fn integer_width(&self) -> Option<usize> {
+        if !matches!(self.kind, Kind::Value) || self.is_timetz {
+            return None;
+        }
+        use PhysicalType::*;
+        Some(match self.physical {
+            Int8 | UInt8 => 1,
+            Int16 | UInt16 => 2,
+            Int32 | UInt32 => 4,
+            Int64 | UInt64 => 8,
+            _ => return None,
+        })
+    }
+
+    /// For a column of [`Self::integer_width`] `width`: the bytes [`Self::encode`] writes after the valid byte of row
+    /// `r`, as a number, which orders as they do; `None` for a NULL.
+    fn integer_key(&self, r: usize, width: usize, flip: bool) -> Option<u64> {
+        let idx = self.format.sel.get(r);
+        if !self.format.validity.is_valid(idx) {
+            return None;
+        }
+        use PhysicalType::*;
+        let sign = 1u64 << (width * 8 - 1);
+        let bits = match self.physical {
+            Int8 => self.format.data::<i8>()[idx] as u8 as u64 ^ sign,
+            Int16 => self.format.data::<i16>()[idx] as u16 as u64 ^ sign,
+            Int32 => self.format.data::<i32>()[idx] as u32 as u64 ^ sign,
+            Int64 => self.format.data::<i64>()[idx] as u64 ^ sign,
+            UInt8 => u64::from(self.format.data::<u8>()[idx]),
+            UInt16 => u64::from(self.format.data::<u16>()[idx]),
+            UInt32 => u64::from(self.format.data::<u32>()[idx]),
+            UInt64 => self.format.data::<u64>()[idx],
+            _ => unreachable!("an integer of `integer_width`"),
+        };
+        let mask = if width == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (width * 8)) - 1
+        };
+        Some(if flip { !bits & mask } else { bits })
+    }
+
     /// Appends the key of row `r` to `out`.
     fn encode(&self, r: usize, flip: bool, out: &mut Vec<u8>) {
         let idx = self.format.sel.get(r);
@@ -768,12 +812,38 @@ pub fn rows_sorting_before(columns: &[(&Vector, OrderModifiers)], count: usize, 
         .collect::<Result<Vec<_>>>()?;
     let mut key = Vec::new();
     let mut rows = Vec::new();
-    for row in 0..count {
+    let mut before = |row: usize| {
         key.clear();
         for (column, flip) in &prepared {
             column.encode(row, *flip, &mut key);
         }
-        if key.as_slice() < bound {
+        key.as_slice() < bound
+    };
+    // a first column of integers is compared as numbers, which order as their keys do: only a row whose first value
+    // is the bound's has its key made (a boundary of a Top-N, which most rows are well past)
+    let (first, flip) = &prepared[0];
+    if let Some(width) = first.integer_width()
+        && bound.len() > width
+        && bound[0] == first.valid_byte
+    {
+        let bound_first = bound[1..=width].iter().fold(0u64, |n, &b| n << 8 | u64::from(b));
+        for row in 0..count {
+            let selected = match first.integer_key(row, width, *flip) {
+                Some(value) => match value.cmp(&bound_first) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Equal => before(row),
+                },
+                None => before(row),
+            };
+            if selected {
+                rows.push(row as u32);
+            }
+        }
+        return Ok(rows);
+    }
+    for row in 0..count {
+        if before(row) {
             rows.push(row as u32);
         }
     }

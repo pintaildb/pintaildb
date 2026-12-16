@@ -38,7 +38,8 @@ impl RowMatcher {
     ///
     /// # Safety
     ///
-    /// `rows[i]` must be a row of `rows_from` for every `i` in `sel`.
+    /// `rows[i]` must be a row of `rows_from` for every `i` in `sel`, or of a collection of its layout whose strings
+    /// are alive, when neither has nested values (the partitions of a [`super::PartitionedRows`]).
     pub unsafe fn match_rows(
         &self,
         rows_from: &TupleDataCollection,

@@ -10,13 +10,13 @@
 
 use std::sync::Arc;
 
-use pintaildb_common::Result;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::comparison::ComparisonType;
 use pintaildb_common::hash::{NULL_HASH, combine_hash, hash_vector};
-use pintaildb_common::row::{RowMatcher, RowPtr, RowValidity, TupleDataCollection, TupleDataLayout};
+use pintaildb_common::row::{PartitionedRows, RowMatcher, RowPtr, RowValidity, TupleDataCollection, TupleDataLayout};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, Vector};
+use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 
 use crate::planner::logical::PerfectHashGroup;
 
@@ -35,10 +35,20 @@ const PREFETCH_DISTANCE: usize = 32;
 /// How many groups [`GroupTable::enter_all`] enters between checks of the query's interrupt.
 const INTERRUPT_EVERY: usize = 1 << 16;
 
+/// The partition of `partitions`, a power of two, that a group of hash `hash` goes to when the groups of tables are
+/// put together by partition.
+pub fn partition_of_hash(hash: u64, partitions: usize) -> usize {
+    (hash >> 32) as usize & (partitions - 1)
+}
+
 /// The groups of an aggregate: their values in rows, their hashes, and a table of entries that finds them.
 #[derive(Debug)]
 pub struct GroupTable {
     data: TupleDataCollection,
+    /// For a table whose groups go to partitions when it fills ([`Self::partition_rows`]): the rows of its groups, in
+    /// place of `data`, already in the partition of their hash, where they stay when the table is cleared, until
+    /// [`Self::take_partitions`] (`PartitionedTupleData` of `GroupedAggregateHashTable`).
+    partitions: Option<PartitionedRows>,
     /// by the id of a group, its row and its hash
     rows: Vec<RowPtr>,
     hashes: Vec<u64>,
@@ -396,6 +406,7 @@ impl GroupTable {
         };
         Ok(Self {
             data: TupleDataCollection::new(layout)?,
+            partitions: None,
             rows: Vec::new(),
             hashes: Vec::new(),
             entries: vec![0; INITIAL_CAPACITY],
@@ -425,10 +436,63 @@ impl GroupTable {
     /// The rows of `chunk` as the next groups, in rows with their hashes.
     fn store(&mut self, chunk: &DataChunk) -> Result<()> {
         let hashes = Self::hash(chunk)?;
-        let rows = self.data.append(chunk);
-        self.rows.extend(rows);
         self.hashes.extend(hashes);
+        self.push_rows(chunk);
         Ok(())
+    }
+
+    /// The rows of `values` as those of the groups after the last that has one, whose hashes are already in
+    /// `hashes`: into the partitions of the hashes, when the table has them.
+    fn push_rows(&mut self, values: &DataChunk) {
+        let first = self.rows.len();
+        let rows = match &mut self.partitions {
+            Some(partitions) => {
+                let count = partitions.partitions();
+                let partition_of: Vec<u32> = self.hashes[first..first + values.len()]
+                    .iter()
+                    .map(|&hash| partition_of_hash(hash, count) as u32)
+                    .collect();
+                partitions.append(values, &partition_of)
+            }
+            None => self.data.append(values),
+        };
+        self.rows.extend(rows);
+    }
+
+    /// From now on the rows of new groups go to `partitions` partitions by their hash, and stay there when the table
+    /// is cleared, so that a table that fills and empties over and over need not copy its groups out each time. Only
+    /// for a table without groups, and groups without nested columns; whether it does.
+    pub fn partition_rows(&mut self, partitions: usize) -> Result<bool> {
+        if self.partitions.is_none() && self.is_empty() {
+            self.partitions = PartitionedRows::new(self.data.layout(), partitions)?;
+        }
+        Ok(self.partitions.is_some())
+    }
+
+    /// Whether the rows of its groups go to partitions ([`Self::partition_rows`]).
+    pub fn has_partitions(&self) -> bool {
+        self.partitions.is_some()
+    }
+
+    /// How many rows partition `partition` has, of the groups since [`Self::partition_rows`].
+    pub fn partition_len(&self, partition: usize) -> usize {
+        self.partitions
+            .as_ref()
+            .map_or(0, |partitions| partitions.len_of(partition))
+    }
+
+    /// The partitions of the rows of its groups, as collections, for a table without groups now, which goes on
+    /// without them; `None` for a table without partitions.
+    pub fn take_partitions(&mut self) -> Option<Vec<TupleDataCollection>> {
+        assert!(self.is_empty(), "the rows of groups the table still has");
+        self.partitions.take().map(PartitionedRows::into_partitions)
+    }
+
+    /// What the rows of its groups are read through: their partitions, or `data`.
+    fn rows_source(&self) -> &TupleDataCollection {
+        self.partitions
+            .as_ref()
+            .map_or(&self.data, PartitionedRows::any_partition)
     }
 
     /// The groups that were never looked up into rows with their hashes, as those of a lookup are: for what reads
@@ -605,7 +669,8 @@ impl GroupTable {
     }
 
     /// No groups, with the room it has for those to come: a table that fills and empties over and over (a
-    /// thread's, whose groups go to their partitions) keeps its entries and its rows' memory.
+    /// thread's, whose groups go to their partitions) keeps its entries and its rows' memory. Rows in partitions
+    /// stay there ([`Self::take_partitions`]).
     pub fn clear(&mut self) {
         self.data.clear();
         self.rows.clear();
@@ -651,7 +716,9 @@ impl GroupTable {
             true => self.entries.len().max((groups * 2).next_power_of_two()),
             false => self.entries.len(),
         };
-        let rows = self.data.size_in_bytes() + self.ordered_len * self.data.layout().row_width();
+        let rows = self.data.size_in_bytes()
+            + self.partitions.as_ref().map_or(0, PartitionedRows::size_in_bytes)
+            + self.ordered_len * self.data.layout().row_width();
         rows + (entries + 2 * groups) * std::mem::size_of::<u64>()
     }
 
@@ -760,10 +827,11 @@ impl GroupTable {
                 candidate_ids[row as usize] = id;
             }
             missed.clear();
-            // SAFETY: each candidate is a row of `self.data`, which is alive and not reset while `self` is
+            // SAFETY: each candidate is a row of `self.data`, or of the partitions, whose layout has no nested values;
+            // they are alive and not reset while `self` is
             unsafe {
                 self.matcher
-                    .match_rows(&self.data, groups, candidates, compare, Some(missed))
+                    .match_rows(self.rows_source(), groups, candidates, compare, Some(missed))
             };
             for &row in compare.iter() {
                 ids[row as usize] = candidate_ids[row as usize];
@@ -883,11 +951,11 @@ impl GroupTable {
         }
         if added.len() == groups.len() {
             // every row of the chunk, in its order: the chunk as it is
-            self.rows.extend(self.data.append(groups));
+            self.push_rows(groups);
         } else {
             let mut values = groups.clone();
             values.slice(&SelectionVector::from_vec(added.to_vec()), added.len());
-            self.rows.extend(self.data.append(&values));
+            self.push_rows(&values);
         }
     }
 
@@ -1050,10 +1118,11 @@ impl GroupTable {
             }
             let mut matched = compare;
             let mut missed = Vec::new();
-            // SAFETY: each candidate is a row of `self.data`, which is alive and not reset while `self` is
+            // SAFETY: each candidate is a row of `self.data`, or of the partitions, whose layout has no nested values;
+            // they are alive and not reset while `self` is
             unsafe {
                 self.matcher
-                    .match_rows(&self.data, groups, &candidates, &mut matched, Some(&mut missed))
+                    .match_rows(self.rows_source(), groups, &candidates, &mut matched, Some(&mut missed))
             };
             for row in matched {
                 ids[row as usize] = Some(candidate_ids[row as usize]);
@@ -1115,7 +1184,18 @@ impl GroupTable {
     /// The values of the groups, in the order of their ids.
     pub fn scan(&self) -> impl Iterator<Item = DataChunk> + '_ {
         let ordered = self.ordered.iter().flat_map(|stretch| stretch.values.chunks().cloned());
-        ordered.chain(self.data.scan())
+        // rows in partitions are in the order of their partitions there, and are read in that of their ids
+        let (data, partitioned) = match self.partitions {
+            Some(_) => (None, Some(self.rows.len())),
+            None => (Some(self.data.scan()), None),
+        };
+        let partitioned = partitioned.into_iter().flat_map(move |groups| {
+            (0..groups).step_by(STANDARD_VECTOR_SIZE).map(move |start| {
+                let ids: Vec<usize> = (start..(start + STANDARD_VECTOR_SIZE).min(groups)).collect();
+                self.gather(&ids)
+            })
+        });
+        ordered.chain(data.into_iter().flatten()).chain(partitioned)
     }
 
     /// The hash of each group, by its id; of a table whose groups are in rows ([`Self::store_ordered`]).
@@ -1132,8 +1212,12 @@ impl GroupTable {
         let types = self.data.layout().types().to_vec();
         let mut chunk = DataChunk::with_capacity(&types, rows.len().max(1));
         for column in 0..types.len() {
-            // SAFETY: the rows are rows of `self.data`, alive while `self` is
-            unsafe { self.data.gather(&rows, column, chunk.column_mut(column)) };
+            match &self.partitions {
+                // SAFETY: the rows are rows of the partitions, alive while `self` is
+                Some(partitions) => unsafe { partitions.gather(&rows, column, chunk.column_mut(column)) },
+                // SAFETY: the rows are rows of `self.data`, alive while `self` is
+                None => unsafe { self.data.gather(&rows, column, chunk.column_mut(column)) },
+            }
         }
         chunk.set_len(rows.len());
         chunk
