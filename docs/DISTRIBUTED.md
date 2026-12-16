@@ -773,9 +773,14 @@ its paths are now under `crates/pintaildb-core` and `crates/pintaildb`, and the 
   A gather that streams from a gather exchange would fix it; see step 4 below.
 - `function_argument_names.test`, the one regression of the first merge, passes.
 
+- Single-mode TPC-H SF1 on the laptop (`tpch-timing/grid409_t1.txt`, `grid409_t8.txt`; best of 5, the two
+  interleaved, load about 3.5 at the start), against main at f40d42a6, the main merged in: 787 against 783 ms at
+  1 thread and 239 against 240 ms at 8, with cycles within 1% (2,538 against 2,535 and 3,602 against 3,600 M). No
+  query differs by more than the 1 ms steps of the timer. Phase 406's change to the worker loop costs nothing
+  measurable (§2 rule 1).
+
 **What was not checked.**
 
-- Single-mode TPC-H timings after phase 406 changed the worker loop (§2 rule 1).
 - The CI job `sqllogictest-forced-exchange` has never run: CI runs only for `v*` tags, pull requests and manual
   runs.
 
