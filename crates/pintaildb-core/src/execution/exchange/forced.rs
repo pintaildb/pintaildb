@@ -1,25 +1,25 @@
 //! Forced exchanges, a test mode (`docs/DISTRIBUTED.md` §9): with `PINTAILDB_FORCE_EXCHANGE=N` in the environment,
 //! every hash aggregate that groups by columns runs as `N` copies, one for each partition of a hash exchange on its
 //! group columns, and every hash join as `N` copies over hash exchanges of both sides on its keys, in fragments over
-//! the in-memory transport; [`PhysicalFragmentGather`] hands on what they produced. Results must not change: the corpus run in this mode checks the exchange path on real plans before
-//! the distributed planner (phase 3) places exchanges itself.
+//! the in-memory transport; [`PhysicalFragmentGather`] hands on what they produce as it comes, through a gather
+//! exchange. Results must not change: the corpus run in this mode checks the exchange path on real plans before the
+//! distributed planner (phase 3) places exchanges itself.
 
 use super::{
-    ExchangeId, ExchangeSpec, ExchangeTransport, Fragment, InMemoryTransport, Partitioning, PhysicalExchangeSink,
-    PhysicalExchangeSource, run_fragments,
+    ExchangeId, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport, Partitioning,
+    PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
 };
 use crate::execution::execute_plan_with;
 use crate::execution::physical::{PhysicalOperator, SourceState};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::JoinCondition;
-use parking_lot::Mutex;
 use pintaildb_common::Result;
-use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::DataChunk;
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// The environment variable that turns the mode on, with the number of partitions.
@@ -145,7 +145,11 @@ pub fn partitioned_inputs(
             )) as Box<dyn PhysicalOperator>
         })
         .collect();
-    let consumers: Vec<GatherCollect> = (0..partitions)
+    let gather = ExchangeId {
+        query: 0,
+        exchange: ids.len() as u32,
+    };
+    let consumers: Vec<Box<dyn PhysicalOperator>> = (0..partitions)
         .map(|partition| {
             let sources = ids
                 .iter()
@@ -159,112 +163,159 @@ pub fn partitioned_inputs(
                     }) as Box<dyn PhysicalOperator>
                 })
                 .collect();
-            GatherCollect::new(operator(sources))
+            Box::new(PhysicalExchangeSink::new(
+                operator(sources),
+                Arc::clone(&transport),
+                gather,
+                Partitioning::Gather,
+                1,
+            )) as Box<dyn PhysicalOperator>
         })
         .collect();
+    let types = consumers[0].types().to_vec();
     Box::new(PhysicalFragmentGather {
-        types: consumers[0].types.clone(),
+        reader: PhysicalExchangeSource {
+            types: types.clone(),
+            transport: Arc::clone(&transport),
+            id: gather,
+            partition: 0,
+        },
+        types,
         transport,
         ids,
+        gather,
         partitions,
-        producers,
-        consumers,
+        producers: Arc::new(producers),
+        consumers: Arc::new(consumers),
+        running: Arc::new(AtomicBool::new(false)),
     })
 }
 
-/// The root of a consumer fragment: keeps the rows of the operator over one partition.
-#[derive(Debug)]
-struct GatherCollect {
-    types: Vec<LogicalType>,
-    children: Vec<Box<dyn PhysicalOperator>>,
-    rows: Mutex<ColumnDataCollection>,
-}
-
-impl GatherCollect {
-    fn new(child: Box<dyn PhysicalOperator>) -> Self {
-        let types = child.types().to_vec();
-        Self {
-            rows: Mutex::new(ColumnDataCollection::new(types.clone())),
-            types,
-            children: vec![child],
-        }
-    }
-}
-
-impl PhysicalOperator for GatherCollect {
-    fn name(&self) -> &'static str {
-        "GATHER_COLLECT"
-    }
-    fn types(&self) -> &[LogicalType] {
-        &self.types
-    }
-    fn children(&self) -> &[Box<dyn PhysicalOperator>] {
-        &self.children
-    }
-    fn is_sink(&self) -> bool {
-        true
-    }
-    fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        self.rows.lock().append(chunk);
-        Ok(())
-    }
-}
-
 /// Runs a producer fragment for each input, which writes it into a hash exchange, and one consumer fragment for each
-/// partition, at once; then hands on the rows of the consumers, partition by partition. Each run opens the exchanges
-/// and closes them again. Its children are the producers, which `EXPLAIN` and the profile show; the pipelines of the
+/// partition, which writes what the operator over it gives into a gather exchange; reads the gather exchange as the
+/// rows come. The fragments run on a thread of their own while the query reads, so that no more than the exchanges'
+/// caps is held at a time. Its children are the producers, which `EXPLAIN` and the profile show; the pipelines of the
 /// query stop at it, as it is a source.
 #[derive(Debug)]
 pub struct PhysicalFragmentGather {
     types: Vec<LogicalType>,
     transport: Arc<dyn ExchangeTransport>,
+    /// the hash exchanges, one for each input
     ids: Vec<ExchangeId>,
+    /// the exchange the consumers write into, of one partition
+    gather: ExchangeId,
     partitions: usize,
-    producers: Vec<Box<dyn PhysicalOperator>>,
-    consumers: Vec<GatherCollect>,
+    producers: Arc<Vec<Box<dyn PhysicalOperator>>>,
+    consumers: Arc<Vec<Box<dyn PhysicalOperator>>>,
+    /// reads the gather exchange
+    reader: PhysicalExchangeSource,
+    /// whether a run has the exchanges open: they are opened by one at a time
+    running: Arc<AtomicBool>,
+}
+
+/// One run of a [`PhysicalFragmentGather`]'s fragments. Dropped before they are done (the query stopped reading, or
+/// failed), it fails the exchanges so that the fragments stop, and waits for them; then it closes the exchanges.
+struct GatherRun {
+    handle: Option<std::thread::JoinHandle<Result<()>>>,
+    transport: Arc<dyn ExchangeTransport>,
+    exchanges: Vec<ExchangeId>,
+    running: Arc<AtomicBool>,
+}
+
+impl GatherRun {
+    /// Waits for the fragments to end, and gives how they went.
+    fn finish(&mut self) -> Result<()> {
+        match self.handle.take() {
+            Some(handle) => handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for GatherRun {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            for &id in &self.exchanges {
+                self.transport.fail(id, "the rows of the fragments were no longer read");
+            }
+            // their error is only the echo of the failure above, or one the query no longer asks about
+            let _ = handle.join();
+        }
+        for &id in &self.exchanges {
+            self.transport.close(id);
+        }
+        self.running.store(false, Ordering::Release);
+    }
 }
 
 /// Where a [`PhysicalFragmentGather`] is in handing on its rows.
 struct GatherState {
-    ran: bool,
-    partition: usize,
-    chunk: usize,
+    run: Option<GatherRun>,
+    /// whether the run handed on all its rows
+    done: bool,
+    /// the state of [`PhysicalFragmentGather::reader`]
+    reader: SourceState,
 }
 
 impl PhysicalFragmentGather {
-    fn run(&self) -> Result<()> {
-        for consumer in &self.consumers {
-            consumer.rows.lock().reset();
+    /// Opens the exchanges and starts the fragments on a thread of their own.
+    fn start(&self) -> Result<GatherRun> {
+        if self.running.swap(true, Ordering::AcqRel) {
+            return Err(pintaildb_common::Error::new(
+                pintaildb_common::ErrorKind::Internal,
+                "the fragments of a forced exchange were run twice at once",
+            ));
+        }
+        let exchanges: Vec<ExchangeId> = self.ids.iter().copied().chain([self.gather]).collect();
+        let mut run = GatherRun {
+            handle: None,
+            transport: Arc::clone(&self.transport),
+            exchanges: Vec::new(),
+            running: Arc::clone(&self.running),
+        };
+        for &id in &self.ids {
+            let spec = ExchangeSpec {
+                partitions: self.partitions,
+                producers: 1,
+                byte_cap: FORCED_BYTE_CAP,
+            };
+            self.transport.open(id, spec)?;
+            run.exchanges.push(id);
         }
         let spec = ExchangeSpec {
-            partitions: self.partitions,
-            producers: 1,
+            partitions: 1,
+            producers: self.partitions,
             byte_cap: FORCED_BYTE_CAP,
         };
-        let mut opened = Vec::with_capacity(self.ids.len());
-        let mut result = Ok(());
-        for &id in &self.ids {
-            result = self.transport.open(id, spec);
-            if result.is_err() {
-                break;
-            }
-            opened.push(id);
-        }
-        if result.is_ok() {
-            let threads = crate::execution::temporary::current().threads();
-            let mut fragments: Vec<Fragment<'_>> = Vec::with_capacity(self.producers.len() + self.consumers.len());
-            for producer in &self.producers {
-                fragments.push(Box::new(move || execute_plan_with(producer.as_ref(), threads)));
-            }
-            for consumer in &self.consumers {
-                fragments.push(Box::new(move || execute_plan_with(consumer, threads)));
-            }
-            result = run_fragments(self.transport.as_ref(), &self.ids, fragments);
-        }
-        for id in opened {
-            self.transport.close(id);
-        }
-        result
+        self.transport.open(self.gather, spec)?;
+        run.exchanges.push(self.gather);
+        let threads = crate::execution::temporary::current().threads();
+        let context = FragmentContext::capture();
+        let (transport, producers, consumers) = (
+            Arc::clone(&self.transport),
+            Arc::clone(&self.producers),
+            Arc::clone(&self.consumers),
+        );
+        let handle = std::thread::Builder::new()
+            .name("pintaildb-fragments".into())
+            .spawn(move || {
+                context.enter(|| {
+                    let fragments: Vec<Fragment<'_>> = producers
+                        .iter()
+                        .chain(consumers.iter())
+                        .map(|fragment| Box::new(move || execute_plan_with(fragment.as_ref(), threads)) as Fragment<'_>)
+                        .collect();
+                    run_fragments(transport.as_ref(), &exchanges, fragments)
+                })
+            })
+            .map_err(|e| {
+                pintaildb_common::Error::new(
+                    pintaildb_common::ErrorKind::Internal,
+                    format!("could not start the fragments of a forced exchange: {e}"),
+                )
+            })?;
+        run.handle = Some(handle);
+        Ok(run)
     }
 }
 
@@ -275,7 +326,7 @@ impl PhysicalOperator for PhysicalFragmentGather {
     fn explain_details(&self) -> Vec<String> {
         vec![
             format!("Partitions: {}", self.partitions),
-            format!("Fragment: {}", self.consumers[0].children[0].name()),
+            format!("Fragment: {}", self.consumers[0].children()[0].name()),
         ]
     }
     fn children(&self) -> &[Box<dyn PhysicalOperator>] {
@@ -289,26 +340,33 @@ impl PhysicalOperator for PhysicalFragmentGather {
     }
     fn source_state(&self) -> SourceState {
         Box::new(GatherState {
-            ran: false,
-            partition: 0,
-            chunk: 0,
+            run: None,
+            done: false,
+            reader: self.reader.source_state(),
         })
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let state = state.downcast_mut::<GatherState>().expect("fragment gather state");
-        if !state.ran {
-            state.ran = true;
-            self.run()?;
+        if state.done {
+            return Ok(None);
         }
-        while let Some(consumer) = self.consumers.get(state.partition) {
-            let rows = consumer.rows.lock();
-            if state.chunk < rows.chunk_count() {
-                state.chunk += 1;
-                return Ok(Some(rows.chunk(state.chunk - 1).clone()));
-            }
-            state.partition += 1;
-            state.chunk = 0;
+        if state.run.is_none() {
+            state.run = Some(self.start()?);
         }
-        Ok(None)
+        let read = self.reader.get_data(&mut state.reader);
+        if let Ok(Some(chunk)) = read {
+            return Ok(Some(chunk));
+        }
+        // every consumer is done, or the gather exchange failed: the fragments end, and the one that failed says why;
+        // the exchanges close as the run goes
+        state.done = true;
+        let mut run = state.run.take().expect("started above");
+        let ended = run.finish();
+        drop(run);
+        match (read, ended) {
+            (_, Err(failed)) => Err(failed),
+            (Err(read), Ok(())) => Err(read),
+            (_, Ok(())) => Ok(None),
+        }
     }
 }

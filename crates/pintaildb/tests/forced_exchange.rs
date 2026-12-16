@@ -182,3 +182,30 @@ fn a_failing_producer_fails_the_query() {
     });
     assert_eq!(again.len(), 50);
 }
+
+#[test]
+fn a_query_that_stops_reading_stops_the_fragments() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query(FILL).unwrap();
+    with_forced_partitions(Some(3), || {
+        // a join of 4 billion rows, of which the query reads 5: the fragments stop once the gather is left
+        let started = std::time::Instant::now();
+        let some = rows(
+            &mut connection,
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.size = b.size LIMIT 5",
+        );
+        assert_eq!(some.len(), 5);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "the join ran to the end: {:?}",
+            started.elapsed()
+        );
+        // the exchanges were closed: the same plan shape runs again, to the end
+        let all = rows(
+            &mut connection,
+            "SELECT count(*) FROM t a JOIN t b ON a.id = b.supplier",
+        );
+        assert_eq!(all, vec![vec!["200000".to_string()]]);
+    });
+}
