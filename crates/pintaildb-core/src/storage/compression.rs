@@ -613,8 +613,10 @@ fn unpack_runs_of<const W: usize, const SIZE: usize>(packed: &[u8], frame: u64, 
 fn unpack_alp_runs(packed: &[u8], packed_width: usize, frame: u64, factor: f64, fraction: f64, out: &mut [f64]) {
     macro_rules! widths {
         ($($bits:literal)*) => {
-            match packed_width {
-                $($bits => unpack_alp_runs_of::<$bits>(packed, frame, factor, fraction, out),)*
+            // a factor of 1 leaves each value as it is (exactly), and its product is left out
+            match (packed_width, factor == 1.0) {
+                $(($bits, true) => unpack_alp_runs_of::<$bits, false>(packed, frame, factor, fraction, out),
+                ($bits, false) => unpack_alp_runs_of::<$bits, true>(packed, frame, factor, fraction, out),)*
                 _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
             }
         };
@@ -623,9 +625,16 @@ fn unpack_alp_runs(packed: &[u8], packed_width: usize, frame: u64, factor: f64, 
 }
 
 /// [`unpack_alp_runs`] of values of `W` bits: as [`unpack_runs_of`] to 8 bytes, with the conversion and the two
-/// products done on the lanes before they are stored, in the order [`AlpFloat::decode`] does them.
+/// products done on the lanes before they are stored, in the order [`AlpFloat::decode`] does them; without the
+/// product by `factor` where it is 1 (not `FACTOR`).
 #[cfg(target_arch = "aarch64")]
-fn unpack_alp_runs_of<const W: usize>(packed: &[u8], frame: u64, factor: f64, fraction: f64, out: &mut [f64]) {
+fn unpack_alp_runs_of<const W: usize, const FACTOR: bool>(
+    packed: &[u8],
+    frame: u64,
+    factor: f64,
+    fraction: f64,
+    out: &mut [f64],
+) {
     use std::arch::aarch64::*;
     let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
     let (runs, _) = out.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
@@ -647,8 +656,11 @@ fn unpack_alp_runs_of<const W: usize>(packed: &[u8], frame: u64, factor: f64, fr
                 let values = vandq_u32(vshlq_u32(words, shifts[n % 2]), mask);
                 let low = vreinterpretq_s64_u64(vaddw_u32(frame, vget_low_u32(values)));
                 let high = vreinterpretq_s64_u64(vaddw_high_u32(frame, values));
-                let low = vmulq_f64(vmulq_f64(vcvtq_f64_s64(low), factor), fraction);
-                let high = vmulq_f64(vmulq_f64(vcvtq_f64_s64(high), factor), fraction);
+                let (mut low, mut high) = (vcvtq_f64_s64(low), vcvtq_f64_s64(high));
+                if FACTOR {
+                    (low, high) = (vmulq_f64(low, factor), vmulq_f64(high, factor));
+                }
+                let (low, high) = (vmulq_f64(low, fraction), vmulq_f64(high, fraction));
                 vst1q_f64(target.add(n * 4), low);
                 vst1q_f64(target.add(n * 4 + 2), high);
             }
@@ -671,6 +683,12 @@ fn unpack_delta_runs_of<const W: usize, const SIZE: usize>(
     let (runs, _) = runs.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
     assert!(W <= MAX_LANE_WIDTH && matches!(SIZE, 4 | 8) && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
     let shuffles = const { [lane_shuffle::<W>(0), lane_shuffle::<W>((4 * W) % 8)] };
+    // a frame within 2^25 either way is added to each value before they are added up, in 32 bits: a value of at most
+    // 25 bits with it stays within 2^26 either way, and 32 of them within 2^31
+    let small = (frame as i64).unsigned_abs() < 1 << 25;
+    if small {
+        return unpack_small_delta_runs_of::<W, SIZE>(packed, frame as i32, carry, runs, run_bytes, shuffles);
+    }
     // what the frames add up to at each value of a run
     let frames: [u64; ALGORITHM_GROUP_SIZE] = std::array::from_fn(|i| frame.wrapping_mul(i as u64 + 1));
     // SAFETY: as in `unpack_runs_of`; the loads of `frames` from `n * 4` and `n * 4 + 2` on, two values each, end at
@@ -708,6 +726,59 @@ fn unpack_delta_runs_of<const W: usize, const SIZE: usize>(
             carry = carry
                 .wrapping_add(frames[ALGORITHM_GROUP_SIZE - 1])
                 .wrapping_add(u64::from(vgetq_lane_u32::<0>(before)));
+        }
+    }
+    carry
+}
+
+/// [`unpack_delta_runs_of`] of `runs`, whose frame `frame` is within 2^25 either way: added to each value before they
+/// are added up, in 32 bits, and the sums widened with their sign onto `carry`. Gives the last one.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn unpack_small_delta_runs_of<const W: usize, const SIZE: usize>(
+    packed: &[u8],
+    frame: i32,
+    mut carry: u64,
+    runs: &mut [[[u8; SIZE]; ALGORITHM_GROUP_SIZE]],
+    run_bytes: usize,
+    shuffles: [([u8; 16], [i32; 4]); 2],
+) -> u64 {
+    use std::arch::aarch64::*;
+    assert!(W <= MAX_LANE_WIDTH && matches!(SIZE, 4 | 8) && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    assert!(frame.unsigned_abs() < 1 << 25);
+    // SAFETY: as in `unpack_delta_runs_of`, whose reads and writes these are, checked by the same assertion.
+    unsafe {
+        let mask = vdupq_n_u32((1u32 << W) - 1);
+        let zero = vdupq_n_s32(0);
+        let frame = vdupq_n_s32(frame);
+        let bytes = [vld1q_u8(shuffles[0].0.as_ptr()), vld1q_u8(shuffles[1].0.as_ptr())];
+        let shifts = [vld1q_s32(shuffles[0].1.as_ptr()), vld1q_s32(shuffles[1].1.as_ptr())];
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr().cast::<u8>();
+            let start = vdupq_n_s64(carry as i64);
+            let mut before = zero;
+            for n in 0..ALGORITHM_GROUP_SIZE / 4 {
+                let words = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(source.add(n * 4 * W / 8)), bytes[n % 2]));
+                let values = vaddq_s32(
+                    vreinterpretq_s32_u32(vandq_u32(vshlq_u32(words, shifts[n % 2]), mask)),
+                    frame,
+                );
+                let pairs = vaddq_s32(values, vextq_s32::<3>(zero, values));
+                let sums = vaddq_s32(vaddq_s32(pairs, vextq_s32::<2>(zero, pairs)), before);
+                before = vdupq_laneq_s32::<3>(sums);
+                let low = vaddw_s32(start, vget_low_s32(sums));
+                let high = vaddw_high_s32(start, sums);
+                let target = target.add(n * 4 * SIZE);
+                if SIZE == 4 {
+                    let narrow = vmovn_high_s64(vmovn_s64(low), high);
+                    vst1q_u8(target, vreinterpretq_u8_s32(narrow));
+                } else {
+                    vst1q_u8(target, vreinterpretq_u8_s64(low));
+                    vst1q_u8(target.add(16), vreinterpretq_u8_s64(high));
+                }
+            }
+            carry = carry.wrapping_add(i64::from(vgetq_lane_s32::<0>(before)) as u64);
         }
     }
     carry
@@ -3350,6 +3421,59 @@ mod tests {
                     .flat_map(|row| delta.wrapping_mul(row as u128).wrapping_add(first).to_le_bytes()[..width].to_vec())
                     .collect();
                 assert_eq!(filled, expected, "width {width}, {first} + {delta} * row");
+            }
+        }
+    }
+
+    /// Runs of DELTA_FOR values unpack as the values read one bit at a time and added up: at every width, to 4 and 8
+    /// bytes, with frames on both sides of the small ones added before the sum (2^25 either way).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn delta_runs_add_up_as_the_values_one_by_one() {
+        let runs = 5;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let frames = [
+            0i64,
+            1,
+            -1,
+            81,
+            -81,
+            (1 << 25) - 1,
+            -(1 << 25) + 1,
+            1 << 25,
+            -(1 << 25),
+            i64::MIN,
+            1 << 40,
+        ];
+        for width in 0..=MAX_LANE_WIDTH {
+            let mut packed: Vec<u8> = (0..runs * ALGORITHM_GROUP_SIZE * width / 8)
+                .map(|_| next() as u8)
+                .collect();
+            packed.extend([0; LANE_PADDING]);
+            let bit = |i: usize| u64::from(packed[i / 8] >> (i % 8) & 1);
+            let values: Vec<u64> = (0..runs * ALGORITHM_GROUP_SIZE)
+                .map(|value| (0..width).map(|b| bit(value * width + b) << b).sum())
+                .collect();
+            for frame in frames {
+                for size in [4usize, 8] {
+                    let carry = next();
+                    let mut out = vec![0u8; runs * ALGORITHM_GROUP_SIZE * size];
+                    let last = unpack_runs(&packed, width, frame as u64, Some(carry), size, &mut out);
+                    let mut sum = carry;
+                    let mut expected = Vec::new();
+                    for &value in &values {
+                        sum = sum.wrapping_add(value).wrapping_add(frame as u64);
+                        expected.extend_from_slice(&sum.to_le_bytes()[..size]);
+                    }
+                    assert_eq!(out, expected, "width {width}, frame {frame}, size {size}");
+                    assert_eq!(last, sum, "width {width}, frame {frame}, size {size}");
+                }
             }
         }
     }

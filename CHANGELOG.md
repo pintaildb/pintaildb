@@ -25,6 +25,9 @@
 
 ### Performance
 
+- On ARM, bit-packed DELTA_FOR integers whose frame is small (within 2^25 either way) add it to each value before
+  the running sum, in 32 bits, and ALP doubles whose factor is 1 skip that product. A grouped sum and average over
+  30 million rows of a file: about 2% less CPU at 1 and at 8 threads.
 - ALP columns of doubles are decoded in one pass on ARM: each run of 32 integers is unpacked, its frame added and
   turned into doubles in registers, never written out as integers first. Integer casts to a narrower type check
   that the values fit with half the work. A grouped sum and average over 30 million rows of a file: about 4%
