@@ -158,9 +158,10 @@ impl QueryMemory {
         self.force_spill.store(force, Ordering::Relaxed);
     }
 
-    /// Whether operators that can spill must spill past [`FORCED_SPILL_BYTES`].
+    /// Whether operators that can spill must spill past [`FORCED_SPILL_BYTES`]: not when there is nowhere to spill to,
+    /// no directory or a `max_temp_directory_size` of 0, where spilling could only fail.
     pub fn forces_spill(&self) -> bool {
-        self.directory.is_some() && self.force_spill.load(Ordering::Relaxed)
+        self.directory.is_some() && self.max_temp_size != Some(0) && self.force_spill.load(Ordering::Relaxed)
     }
 
     pub fn set_encrypt_files(&self, encrypt: bool) {
@@ -1099,8 +1100,11 @@ mod tests {
             assert_eq!(operator.held(), FORCED_SPILL_BYTES / 2 + (1 << 10) + (1 << 20));
             operator.finish();
         });
-        // without a directory to spill to, nothing is forced
+        // without a directory to spill to, or no room in it, nothing is forced
         let memory = QueryMemory::new(BufferPool::new(64 << 20), None, None);
+        memory.set_force_spill(true);
+        assert!(!memory.forces_spill());
+        let memory = QueryMemory::new(BufferPool::new(64 << 20), Some(std::env::temp_dir()), Some(0));
         memory.set_force_spill(true);
         assert!(!memory.forces_spill());
     }

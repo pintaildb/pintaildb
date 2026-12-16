@@ -563,6 +563,9 @@ pub struct PhysicalDelimJoin {
 struct DelimJoinSource {
     chunk: usize,
     state: OperatorState,
+    /// once every left chunk went through the join: where the join's own rows after its input are (the rows of
+    /// partitions it spilled)
+    rest: Option<SourceState>,
 }
 
 impl PhysicalDelimJoin {
@@ -727,6 +730,7 @@ impl PhysicalOperator for PhysicalDelimJoin {
         Box::new(DelimJoinSource {
             chunk: 0,
             state: self.join.operator_state(),
+            rest: None,
         })
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
@@ -745,6 +749,18 @@ impl PhysicalOperator for PhysicalDelimJoin {
                 return Ok(Some(output));
             }
         }
-        Ok(None)
+        drop(left);
+        // the left rows whose partitions the join spilled come after the others, as a pipeline reads them
+        if !self.join.has_unmatched_source() {
+            return Ok(None);
+        }
+        let rest = source.rest.get_or_insert_with(|| self.join.source_state());
+        loop {
+            pintaildb_common::interrupt::check()?;
+            match self.join.get_data(rest)? {
+                Some(chunk) if chunk.is_empty() => continue,
+                other => return Ok(other),
+            }
+        }
     }
 }

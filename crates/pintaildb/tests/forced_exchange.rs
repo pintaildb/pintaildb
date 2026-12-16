@@ -106,6 +106,11 @@ const QUERIES: &[(&str, bool)] = &[
         "SELECT id FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.supplier = a.id)",
         false,
     ),
+    // a correlated subquery: a SINGLE join under a delim join, whose spilled partitions come after its input
+    (
+        "SELECT a.id, (SELECT b.brand FROM (SELECT * FROM t WHERE id % 3 = 0) b WHERE b.id = a.id) FROM t a",
+        false,
+    ),
     (
         "SELECT a.brand, count(*) FROM (SELECT * FROM t WHERE id < 2000) a JOIN (SELECT * FROM t WHERE id < 2000) b \
            ON a.brand IS NOT DISTINCT FROM b.brand AND a.size = b.size GROUP BY a.brand",
