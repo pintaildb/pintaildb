@@ -19,6 +19,7 @@
 #
 # Settings, from the environment or from ~/.config/pintaildb/remote (lines of NAME=value):
 #   PINTAILDB_REMOTE      the build machine, as ssh takes it (user@host or a Host of ~/.ssh/config); empty: run here
+#   PINTAILDB_REMOTE_JOBS how many compile jobs cargo runs at once there (default 10)
 #   PINTAILDB_REMOTE_DIR  the folder there that holds the copies, as an absolute path, such as
 #                         /mnt/data/Projects/pintaildb-builds. It has no default, so that nothing lands in the home
 #                         folder there by mistake; it is made if its parent folder exists. When it is not set, or its
@@ -31,7 +32,7 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}/pintaildb/remote"
 if [ -f "$config" ]; then
     while IFS='=' read -r name value; do
         case "$name" in
-            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR)
+            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS)
                 # the environment wins over the file
                 [ -z "${!name+set}" ] && export "$name=$value" ;;
         esac
@@ -148,9 +149,15 @@ say "running on $host in $base/$name: $*"
 # through sccache (rustc-wrapper in its ~/.cargo/config.toml), a crate is cached only when built without incremental
 # compilation, and the copy's own path is taken out of the cache key, so that a new worktree takes the crates other
 # copies compiled from the cache: a cold build of pintaildb-core there took 3 s instead of 2 minutes.
+# On Linux every test binary carries a copy of the debug info of all it links, so a workspace test build there grew to
+# 95 GB: with split debug info each crate's stays in its own files (as on macOS), and the binaries hold only links to it.
+# Cargo's 16 jobs at once pushed the box's load to 46 and filled its 14 GB of memory: PINTAILDB_REMOTE_JOBS (default
+# 10) caps them.
 copy="$base/$(printf %q "$name")"
-ssh "${ssh_options[@]}" "$host" \
-    "bash -lc $(printf %q "cd $copy && export CARGO_INCREMENTAL=0 SCCACHE_BASEDIRS=$copy && $quoted")"
+jobs="${PINTAILDB_REMOTE_JOBS:-10}"
+env_vars="CARGO_INCREMENTAL=0 SCCACHE_BASEDIRS=$copy CARGO_BUILD_JOBS=$jobs"
+env_vars+=" CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=unpacked"
+ssh "${ssh_options[@]}" "$host" "bash -lc $(printf %q "cd $copy && export $env_vars && $quoted")"
 status=$?
 
 for path in "${fetches[@]+"${fetches[@]}"}"; do
