@@ -25,6 +25,10 @@
 
 ### Performance
 
+- Projections compute their columns from the chunk they are given instead of a copy of it, and a projection's casts
+  write into the buffer they gave last once nothing holds it, rather than a new zeroed one each chunk. A perfect
+  hash aggregate keeps its slot numbers from chunk to chunk instead of zeroing them. A grouped sum and average over
+  30 million rows of a file, 8 threads: about 4% faster (16.1 to 15.4 ms).
 - A GROUP BY of several small integer columns whose first rows have at most 16 groups keeps its groups in tables
   again, which add each group's values together, rather than a state for every possible combination: TPC-H Q1 back
   from 145 to 64 ms on one thread and from 26 to 13 ms on 8, as before the states by slot of phase 599 (phase 644).
