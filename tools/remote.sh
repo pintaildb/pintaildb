@@ -87,7 +87,8 @@ while [ $# -gt 0 ]; do
             if [ -z "$host" ]; then say "no build machine set (PINTAILDB_REMOTE, or $config): commands run here"
             elif reachable; then
                 say "commands run on $host, in $base/$name"
-                ssh "${ssh_options[@]}" "$host" "cd $base 2>/dev/null && du -sh -- */ 2>/dev/null; df -h . | tail -1"
+                # in bash: the box's login shell may be zsh, which stops on a pattern that matches nothing
+                ssh "${ssh_options[@]}" "$host" "bash -c 'cd $base 2>/dev/null && du -sh -- */ 2>/dev/null; df -h . | tail -1'"
             else say "$host does not answer: commands run here"; fi
             exit 0 ;;
         --clean)
