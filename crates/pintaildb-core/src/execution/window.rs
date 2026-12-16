@@ -705,12 +705,14 @@ impl Sorted {
         };
         // keys of one length each, whose bytes after the common ones all fit the prefix: the prefix orders the rows
         // alone, with their row as a sort that keeps order would, and the pairs sort as numbers
-        let exact = ranks.is_none()
-            && fixed_length(&partition_keys)
-                .zip(fixed_length(&keys))
-                .is_some_and(|(partition, order)| {
-                    partition.saturating_sub(partition_common) + order.saturating_sub(common) <= 16
-                });
+        // (the place among the partitions takes the 4 bytes of a rank where the partitions have ranks)
+        let partition_bytes = match &ranks {
+            Some(_) => Some(std::mem::size_of::<u32>()),
+            None => fixed_length(&partition_keys).map(|partition| partition.saturating_sub(partition_common)),
+        };
+        let exact = partition_bytes
+            .zip(fixed_length(&keys))
+            .is_some_and(|(partition, order)| partition + order.saturating_sub(common) <= 16);
         let rows: Vec<usize> = if exact {
             if threads > 1 {
                 workers::install(|| {

@@ -25,6 +25,14 @@
 
 ### Performance
 
+- A window over partitions of strings, ordered by a key of a few bytes, sorts its rows as pairs of numbers, as one
+  over keys of integers does since phase 613: the place of a row's partition among the partitions and its order key
+  make its whole key. TPC-DS SF1 at 8 threads: Q67 144 to 137 ms, with 8% fewer cycles.
+- Each ALP and ALP_RD vector a scan reads no longer allocates for its exceptions or the text of an error it might
+  raise. A grouped sum and average over 30 million rows of a file, 1 thread: about 1% faster.
+- When threads' groups are put together after a `GROUP BY`, a group whose hash no other thread's group has goes
+  straight to the output, without a hash table to find it in: most groups are in one thread's rows only. TPC-DS SF1
+  Q23 at 8 threads: 111 to 106 ms, with 6% fewer cycles.
 - A perfect hash aggregate of one integer group column whose sums and counts need no NULL handling finds each
   row's slot, counts it and adds its values to every sum in one loop, without a list of slots for the chunk. A
   grouped sum and average over 30 million rows of a file: 1 thread 116 → 103 ms; 8 threads 138 → 124 ms of CPU.
@@ -203,6 +211,14 @@
   evaluating an expression.
 
 ### Fixes
+
+- A GROUP BY of many groups stays within `memory_limit`. The groups that threads' tables put into partitions
+  weren't counted against the limit, and once some spilled, every thread's groups went into one more table, which
+  wasn't counted either: ClickBench's GROUP BY WatchID, ClientIP held over 5 GB with a limit of 2 GB, and the system
+  killed it. Those groups now wait in their partitions, each joining its spilled rows as that partition is read
+  (2.1 GB). A Parquet scan that adds up groups by their dictionaries gives rows once the aggregate has no room, as
+  those totals can't spill, and its read buffers take room that spilling operators hold rather than fail: GROUP BY
+  URL with a limit of 2 GB failed with an out-of-memory error and now finishes.
 
 - A `range` or `generate_series` of timestamps or dates too long for a list fails before it builds any of it.
   Planning folds such a range when its bounds are constants, so `EXPLAIN FROM range(<earliest timestamp>, <latest

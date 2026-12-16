@@ -2971,6 +2971,37 @@ impl CteFanout {
     }
 }
 
+/// Hashes that are already mixed, as a key of their own.
+#[derive(Default)]
+struct HashOfHash(u64);
+
+impl std::hash::Hasher for HashOfHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = bytes.iter().fold(self.0, |h, &b| h.rotate_left(8) ^ u64::from(b));
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+/// The hashes that more than one group of some parts has.
+type SharedHashes = std::collections::HashSet<u64, std::hash::BuildHasherDefault<HashOfHash>>;
+
+/// [`SharedHashes`] of the `total` groups of `parts`.
+fn shared_hashes(parts: &[PartData], total: usize) -> SharedHashes {
+    let mut seen: std::collections::HashMap<u64, bool, std::hash::BuildHasherDefault<HashOfHash>> =
+        std::collections::HashMap::with_capacity_and_hasher(total, Default::default());
+    for &hash in parts.iter().flat_map(|part| &part.hashes) {
+        seen.entry(hash).and_modify(|again| *again = true).or_insert(false);
+    }
+    seen.into_iter()
+        .filter_map(|(hash, again)| again.then_some(hash))
+        .collect()
+}
+
 /// From how many rows the morsels a CTE's threads sank are put together on threads.
 const PARALLEL_CTE_ROWS: usize = 1 << 16;
 
@@ -4493,8 +4524,14 @@ impl SpillTarget {
         (hasher.finish() >> 32) as usize % AGGREGATE_PARTITIONS
     }
 
-    /// [`Self::partition`] of a group by its hash in a [`GroupTable`], for an aggregate whose groups are in tables.
+    /// [`Self::partition`] of a group by its hash in a [`GroupTable`], for an aggregate whose groups are in tables. At
+    /// the first level, the bits that pick its merge partition ([`PhysicalAggregate::partition_table`]), of which
+    /// there are a multiple of these: every piece a thread's table went into is then of one partition here
+    /// ([`PhysicalAggregate::finish_spilled_threads`]). Below, the hash mixed with the level, for other bits.
     fn partition_of_hash(&self, hash: u64) -> usize {
+        if self.level == 0 {
+            return (hash >> 32) as usize % AGGREGATE_PARTITIONS;
+        }
         let mixed = pintaildb_common::hash::murmur64(hash ^ u64::from(self.level).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         (mixed >> 32) as usize % AGGREGATE_PARTITIONS
     }
@@ -4516,6 +4553,10 @@ struct PendingPartition {
     level: u32,
     /// the groups in memory of this partition
     groups: Option<AggregateSinkState>,
+    /// groups of threads' tables of this partition, in the pieces they went into, and what they hold of the limit:
+    /// they join the partition's groups when it is aggregated, not all partitions' at once
+    pieces: Vec<PartData>,
+    pieces_bytes: usize,
 }
 
 /// A grouping set of a [`PhysicalAggregate`] (`HashAggregateGroupingData`).
@@ -4814,6 +4855,20 @@ impl PhysicalAggregate {
         2 * key + self.state_bytes_per_group()
     }
 
+    /// What the states of `state`'s groups take: the lists that say, and an estimate per group for the others.
+    fn listed_and_unlisted_bytes(&self, state: &AggregateSinkState) -> usize {
+        let groups = state.table.as_ref().map_or(state.group_count, GroupTable::len);
+        self.aggregates
+            .iter()
+            .zip(&state.states)
+            .map(|(aggregate, states)| {
+                states
+                    .listed_bytes()
+                    .unwrap_or_else(|| groups * self.state_bytes_of(aggregate))
+            })
+            .sum()
+    }
+
     /// Of [`Self::bytes_per_group`], what the states of a group take, which a group in a table has as well.
     fn state_bytes_per_group(&self) -> usize {
         self.aggregates.iter().map(|a| self.state_bytes_of(a)).sum()
@@ -4873,13 +4928,23 @@ impl PhysicalAggregate {
     ) -> Result<()> {
         // the totals of a row group by group, a few rows that are not rows of the input: they go into the states as
         // they are, never spilled with the rows
-        let target = target.filter(|_| crate::function::aggregates::GroupTotals::of(chunk).is_none());
-        let Some(target) = target else {
+        let totals = crate::function::aggregates::GroupTotals::of(chunk);
+        let Some(target) = target.filter(|_| totals.is_none()) else {
             let inputs = self.sink_inputs(chunk)?;
             self.sink_into(chunk, &inputs, states)?;
             let state = &mut states[0];
             state.bytes += self.bytes_of(&inputs.1, chunk.len());
-            return self.charge_states(state, false);
+            // a scan's totals can't spill, but where it can give rows instead, the state is full once the limit
+            // gives no more, and the scan gives the rows of the row groups it starts from then on, whose new groups
+            // spill: only those of the row groups already started go past what the state was given
+            let rows_only = totals
+                .and_then(|totals| totals.rows_only.clone())
+                .filter(|_| target.is_some());
+            self.charge_states(state, rows_only.is_some())?;
+            if let Some(rows_only) = rows_only.filter(|_| state.full) {
+                rows_only.store(true, Ordering::Relaxed);
+            }
+            return Ok(());
         };
         // the chunk, or the rows of it whose groups are known while the others spill: copied only for those
         let mut known = std::borrow::Cow::Borrowed(chunk);
@@ -5121,6 +5186,8 @@ impl PhysicalAggregate {
                     file,
                     level: target.level + 1,
                     groups: groups[partition].take(),
+                    pieces: Vec::new(),
+                    pieces_bytes: 0,
                 })
             })
             .collect())
@@ -5134,11 +5201,25 @@ impl PhysicalAggregate {
     ) -> Result<Vec<DataChunk>> {
         let set = &self.grouping_sets[0];
         let types = set.groups.iter().map(|&g| self.groups[g].return_type.clone()).collect();
-        let mut states = vec![
-            partition
-                .groups
-                .unwrap_or_else(|| AggregateSinkState::new(types, &self.aggregates)),
-        ];
+        let mut state = partition
+            .groups
+            .unwrap_or_else(|| AggregateSinkState::new(types, &self.aggregates));
+        if !partition.pieces.is_empty() {
+            for piece in partition.pieces {
+                self.absorb_values(&mut state, &piece.values, &piece.hashes, piece.states, None)?;
+            }
+            // the pieces are gone, and the table that has their groups now counts instead, from which it grows
+            if let Some(spill) = &self.spill {
+                let given = partition.pieces_bytes.min(spill.reserved.load(Ordering::Relaxed));
+                spill.reserved.fetch_sub(given, Ordering::Relaxed);
+                spill.memory.release(given);
+            }
+            let table_bytes = state.table.as_ref().map_or(0, GroupTable::size_in_bytes);
+            state.bytes += table_bytes.saturating_sub(state.table_bytes) + self.listed_and_unlisted_bytes(&state);
+            state.table_bytes = table_bytes;
+            self.charge_states(&mut state, true)?;
+        }
+        let mut states = vec![state];
         let target = (partition.level <= MAX_AGGREGATE_SPILL_LEVEL).then(|| SpillTarget::new(partition.level));
         let mut reader = partition.file.into_reader()?;
         while let Some(chunk) = reader.next_chunk()? {
@@ -5423,8 +5504,14 @@ impl PhysicalAggregate {
         let groups = table.len();
         // the table filled up, and fills up again as large: the lists of its next groups get room for as many from
         // the start, so that they don't grow by doubling, each time on fresh memory and with a copy
-        let fresh = state.states.iter().map(|states| states.empty_like(groups)).collect();
+        let fresh: Vec<StateList> = state.states.iter().map(|states| states.empty_like(groups)).collect();
+        // what the limit is to know of: the room of the fresh lists, which the groups that fill them don't grow, and
+        // the pieces the groups are copied into, less the lists they leave (counted as they grew)
+        let listed = |lists: &[StateList]| lists.iter().filter_map(StateList::listed_bytes).sum::<usize>();
+        let fresh_bytes = listed(&fresh);
         let mut states = std::mem::replace(&mut state.states, fresh);
+        let left_bytes = listed(&states);
+        let mut pieces_bytes = left_bytes;
         match table.take_ordered() {
             Some(stretches) => {
                 // a run per stretch, from the last, whose states are the end of the lists; the first stretch's are
@@ -5443,10 +5530,11 @@ impl PhysicalAggregate {
                 state.runs[first..].reverse();
             }
             None => {
-                self.partition_table(table, states, &mut state.parts);
+                pieces_bytes = self.partition_table(table, states, &mut state.parts);
                 state.flushes += 1;
             }
         }
+        state.bytes = (state.bytes + pieces_bytes + fresh_bytes).saturating_sub(left_bytes);
         state.part_groups += groups;
         state.group_count = 0;
         state.dictionary_groups = None;
@@ -5458,8 +5546,9 @@ impl PhysicalAggregate {
     }
 
     /// The groups of `table`, whose states per aggregate are `states`, into `parts` by the partition of their hash:
-    /// a piece per partition.
-    fn partition_table(&self, table: &GroupTable, states: Vec<StateList>, parts: &mut Vec<Vec<PartData>>) {
+    /// a piece per partition. What the pieces hold: their values, hashes and lists of states (the states a list
+    /// doesn't size stay as they were counted).
+    fn partition_table(&self, table: &GroupTable, states: Vec<StateList>, parts: &mut Vec<Vec<PartData>>) -> usize {
         let partitions = merge_partitions();
         if parts.is_empty() {
             *parts = (0..partitions).map(|_| Vec::new()).collect();
@@ -5502,11 +5591,20 @@ impl PhysicalAggregate {
                 piece.states.push(list);
             }
         }
+        let bytes = pieces
+            .iter()
+            .map(|piece| {
+                piece.values.iter().map(temporary::estimated_bytes).sum::<usize>()
+                    + piece.hashes.capacity() * std::mem::size_of::<u64>()
+                    + piece.states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
+            })
+            .sum();
         for (parts, piece) in parts.iter_mut().zip(pieces) {
             if !piece.hashes.is_empty() {
                 parts.push(piece);
             }
         }
+        bytes
     }
 
     /// Whether the groups of a state can be found in a [`GroupTable`] while rows come in: one grouping set, and
@@ -5991,8 +6089,10 @@ impl PhysicalOperator for PhysicalAggregate {
             let mut states = self.state.lock();
             return self.combine_slots(&mut states[0], local);
         }
-        // a state that never spilled waits for the others, to be put together by partition
-        if self.partitioned_merge() && local.len() == 1 && !local[0].full {
+        // a state that never spilled waits for the others, to be put together by partition; so does one that spilled,
+        // when its groups are in a table: they then wait in their pieces for the partitions they are of
+        // ([`Self::finish_spilled_threads`]), rather than all go into one table, as large as the memory they took again
+        if self.partitioned_merge() && local.len() == 1 && (!local[0].full || self.spills_by_hash()) {
             // its groups go to their partitions here, on its thread; its table gets no more of them, so its rows,
             // entries and lists go now rather than wait, emptied, for the end of the query (the strings stay with the
             // values in the partitions)
@@ -6022,6 +6122,16 @@ impl PhysicalOperator for PhysicalAggregate {
             self.finish_slots(state)?;
         }
         let mut locals = std::mem::take(&mut *self.locals.lock());
+        if let Some(spill) = &self.spill
+            && locals.iter().any(|local| local.full)
+            && !self.merged_locals.load(Ordering::Relaxed)
+            && states.len() == 1
+            && states[0].is_fresh()
+        {
+            let output = self.finish_spilled_threads(spill, locals)?;
+            *self.output.lock() = output;
+            return Ok(());
+        }
         if !locals.is_empty() {
             // what a pipeline on one thread sank, such as the rows a RIGHT join found no match
             // for after its probe, is put together with the states of threads like one of them
@@ -6426,6 +6536,84 @@ impl PhysicalAggregate {
             && self.aggregates.iter().all(|a| !a.distinct && a.order_by.is_empty())
     }
 
+    /// The states of threads of which some spilled, all of their groups in pieces by merge partition
+    /// (`RadixPartitionedHashTable::Finalize` with external partitions): the pieces of a partition that has spilled
+    /// rows wait for it, to be aggregated with them when it is read; the others are put together by partition now,
+    /// and are the output. What the waiting pieces hold stays taken from the limit until their partition is read.
+    fn finish_spilled_threads(
+        &self,
+        spill: &AggregateSpill,
+        mut locals: Vec<AggregateSinkState>,
+    ) -> Result<Vec<DataChunk>> {
+        let types = locals[0].group_values.types().to_vec();
+        // runs of a table read in order go into pieces like the groups of other tables
+        for local in &mut locals {
+            for run in std::mem::take(&mut local.runs) {
+                let table = GroupTable::from_values(types.clone(), &run.values)?;
+                let _ = self.partition_table(&table, run.states, &mut local.parts);
+            }
+        }
+        let files = spill.target.take()?;
+        debug_assert_eq!(merge_partitions() % AGGREGATE_PARTITIONS, 0);
+        let mut pieces: Vec<Vec<PartData>> = (0..AGGREGATE_PARTITIONS).map(|_| Vec::new()).collect();
+        let mut pieces_bytes = vec![0usize; AGGREGATE_PARTITIONS];
+        for local in &mut locals {
+            for (merge_partition, parts) in local.parts.iter_mut().enumerate() {
+                // the spill partition of the piece's groups, by the same bits of their hashes
+                let partition = merge_partition % AGGREGATE_PARTITIONS;
+                if files[partition].is_none() {
+                    continue;
+                }
+                for piece in std::mem::take(parts) {
+                    pieces_bytes[partition] += piece.values.iter().map(temporary::estimated_bytes).sum::<usize>()
+                        + piece.hashes.capacity() * std::mem::size_of::<u64>()
+                        + piece.states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
+                        + piece.hashes.len() * self.unlisted_bytes_per_group(&piece.states);
+                    pieces[partition].push(piece);
+                }
+            }
+        }
+        let output = match locals
+            .iter()
+            .any(|local| local.parts.iter().any(|parts| !parts.is_empty()))
+        {
+            true => self.merge_parts(locals)?,
+            false => Vec::new(),
+        };
+        let pending: Vec<PendingPartition> = files
+            .into_iter()
+            .enumerate()
+            .filter_map(|(partition, file)| {
+                file.map(|file| PendingPartition {
+                    file,
+                    level: 1,
+                    groups: None,
+                    pieces: std::mem::take(&mut pieces[partition]),
+                    pieces_bytes: pieces_bytes[partition],
+                })
+            })
+            .collect();
+        // what the threads took goes back, but for what the waiting pieces hold
+        let waiting: usize = pending.iter().map(|partition| partition.pieces_bytes).sum();
+        let reserved = spill.reserved.load(Ordering::Relaxed);
+        let given = reserved.saturating_sub(waiting);
+        spill.reserved.store(reserved - given, Ordering::Relaxed);
+        spill.memory.release(given);
+        spill.spilled.store(!pending.is_empty(), Ordering::Relaxed);
+        *spill.pending.lock() = pending;
+        Ok(output)
+    }
+
+    /// What the states of a group take in lists that don't say what they hold: an estimate per such aggregate.
+    fn unlisted_bytes_per_group(&self, states: &[StateList]) -> usize {
+        self.aggregates
+            .iter()
+            .zip(states)
+            .filter(|(_, states)| states.listed_bytes().is_none())
+            .map(|(aggregate, _)| self.state_bytes_of(aggregate))
+            .sum()
+    }
+
     /// `RadixPartitionedHashTable::Finalize` on threads: the groups of each thread's state go into
     /// partitions by the hash of their key, then each partition is put together and gives its output
     /// on a thread of its own. The groups come out in partition order.
@@ -6563,6 +6751,81 @@ impl PhysicalAggregate {
         Ok(())
     }
 
+    /// [`Self::absorb_values`] of `part` for [`Self::merge_parts`], where only groups whose hash is in `shared` go
+    /// into `table`, whose groups have the ids `ids_of_table`; the others are new groups, as no other group can be
+    /// the same. Ids are given in the order of the rows, and `values` gets the values of the new groups in it.
+    fn absorb_apart(
+        &self,
+        into: &mut AggregateSinkState,
+        table: &mut GroupTable,
+        ids_of_table: &mut Vec<usize>,
+        shared: &SharedHashes,
+        part: PartData,
+        values: &mut Vec<DataChunk>,
+    ) -> Result<()> {
+        let before = into.group_count;
+        let mut next = before;
+        let mut targets = Vec::with_capacity(part.hashes.len());
+        let mut chunks: Vec<(usize, bool)> = Vec::with_capacity(part.values.len());
+        let mut offset = 0;
+        for chunk in &part.values {
+            let hashes = &part.hashes[offset..offset + chunk.len()];
+            offset += chunk.len();
+            let in_table: Vec<u32> = (0..chunk.len() as u32)
+                .filter(|&row| shared.contains(&hashes[row as usize]))
+                .collect();
+            let mut found = Vec::new();
+            if !in_table.is_empty() {
+                let mut rows = chunk.clone();
+                rows.slice(&SelectionVector::from_vec(in_table.clone()), in_table.len());
+                let row_hashes: Vec<u64> = in_table.iter().map(|&row| hashes[row as usize]).collect();
+                found = table.find_or_create(&rows, &row_hashes)?.0;
+            }
+            let mut found = found.into_iter().zip(in_table.iter().copied()).peekable();
+            let mut new_rows = Vec::new();
+            for row in 0..chunk.len() as u32 {
+                let target = match found.next_if(|&(_, at)| at == row) {
+                    Some((entry, _)) => {
+                        if entry >= ids_of_table.len() {
+                            ids_of_table.resize(entry + 1, usize::MAX);
+                        }
+                        if ids_of_table[entry] == usize::MAX {
+                            ids_of_table[entry] = next;
+                            next += 1;
+                            new_rows.push(row);
+                        }
+                        ids_of_table[entry]
+                    }
+                    None => {
+                        next += 1;
+                        new_rows.push(row);
+                        next - 1
+                    }
+                };
+                targets.push(target);
+            }
+            let whole = new_rows.len() == chunk.len();
+            if whole {
+                values.push(chunk.clone());
+            } else if !new_rows.is_empty() {
+                let count = new_rows.len();
+                let mut made = chunk.clone();
+                made.slice(&SelectionVector::from_vec(new_rows), count);
+                values.push(made);
+            }
+            chunks.push((chunk.len(), whole));
+        }
+        into.group_count = next;
+        let mut placed = vec![false; next - before];
+        for (i, (aggregate, sourced)) in self.aggregates.iter().zip(part.states).enumerate() {
+            let merged = &mut into.states[i];
+            merged.reserve(next - merged.len());
+            placed.fill(false);
+            merged.absorb(sourced, &chunks, &targets, before, &mut placed, aggregate.function.kind)?;
+        }
+        Ok(())
+    }
+
     /// The output of the groups of one state that are each in its partitions once, partition by partition, in the
     /// order they are there: the order a table they went into would give them in.
     fn output_parts(&self, local: AggregateSinkState) -> Result<Vec<DataChunk>> {
@@ -6642,18 +6905,21 @@ impl PhysicalAggregate {
         let next = AtomicUsize::new(0);
         let merge = |parts: Vec<PartData>| -> Result<Vec<DataChunk>> {
             let mut merged = AggregateSinkState::new(types.clone(), &self.aggregates);
-            // room for every group the parts have, as if none were the same, so that the table grows once
-            // (`GetCapacityForCount(partition.data->Count())`)
             let total: usize = parts.iter().map(|part| part.hashes.len()).sum();
+            // most groups are in one thread's part only: a group whose hash no other group of the parts has is one
+            // of its own, which needs no table to be found in again
+            let shared = shared_hashes(&parts, total);
+            // room for every group that may be another's, as if none were the same, so that the table grows once
+            // (`GetCapacityForCount(partition.data->Count())`)
             let mut table = GroupTable::new(types.clone())?;
-            table.reserve(total)?;
-            merged.table = Some(table);
+            table.reserve(shared.len())?;
             merged.states.iter_mut().for_each(|states| states.reserve(total));
             // the values of the groups in the order of their ids, as the parts had them: the table has them for
             // comparing, and reading them back out of its rows would copy each a second time
             let mut values = Vec::new();
+            let mut ids_of_table = Vec::new();
             for part in parts {
-                self.absorb_values(&mut merged, &part.values, &part.hashes, part.states, Some(&mut values))?;
+                self.absorb_apart(&mut merged, &mut table, &mut ids_of_table, &shared, part, &mut values)?;
             }
             let mut output = Vec::new();
             self.set_output_of(set, &merged, values.into_iter(), &mut output)?;

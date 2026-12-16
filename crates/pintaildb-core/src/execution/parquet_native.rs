@@ -1594,6 +1594,8 @@ impl NativeColumn {
 pub(super) struct NativeAggregate {
     pub groups: Vec<usize>,
     pub values: Vec<usize>,
+    /// [`super::parquet::RowsOnly`]: the row groups started once it is set are read as rows
+    pub rows_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The most combinations of the dictionaries' entries a row group is worked out by; one of more is read as rows.
@@ -2062,13 +2064,16 @@ impl NativeReader {
                 self.rows = self.metadata.row_group(group).num_rows().max(0) as usize;
                 self.group_rows = self.rows;
                 self.group_first = self.row_skip.as_ref().map_or(0, |skip| skip.starts[group]);
-                self.as_rows = false;
+                self.as_rows = self
+                    .aggregate
+                    .as_ref()
+                    .is_some_and(|aggregate| aggregate.rows_only.load(std::sync::atomic::Ordering::Relaxed));
                 self.readers = self
                     .columns
                     .iter()
                     .map(|column| ColumnReader::new(&self.input, &self.metadata, group, column))
                     .collect::<Result<_>>()?;
-                if let Some(aggregate) = &self.aggregate {
+                if let Some(aggregate) = self.aggregate.as_ref().filter(|_| !self.as_rows) {
                     for &at in &aggregate.values {
                         self.readers[at].entry_indices = true;
                     }

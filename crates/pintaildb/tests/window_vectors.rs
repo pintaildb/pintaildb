@@ -89,3 +89,26 @@ fn ranks_of_different_orders_go_back_to_their_rows() {
                  FROM t a JOIN t b ON a.p = b.p GROUP BY a.id, a.o ORDER BY a.id";
     assert!(rows(&mut connection, sql) == rows(&mut connection, expected));
 }
+
+/// Rows of a partition whose order keys tie keep the order they came in, as a stable sort keeps them: on one thread,
+/// the order of the table. Partitions of strings take ranks, which with an order key of a few bytes make the whole key
+/// of a row; so do partitions of integers.
+#[test]
+fn ties_keep_the_order_rows_came_in() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    rows(&mut connection, "SET threads = 1");
+    rows(
+        &mut connection,
+        "CREATE TABLE t AS SELECT i AS id, 'a partition with a long name ' || (i * 7 % 60) AS p, (i % 60)::BIGINT AS q, \
+           CASE WHEN i % 13 = 0 THEN NULL ELSE i * 31 % 40 END AS o \
+         FROM range(70000) r(i)",
+    );
+    for partition in ["p", "q", "p, q"] {
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT row_number() OVER (PARTITION BY {partition} ORDER BY o) AS by_order, \
+               row_number() OVER (PARTITION BY {partition} ORDER BY o, id) AS by_id FROM t) WHERE by_order <> by_id"
+        );
+        assert_eq!(rows(&mut connection, &sql), vec![vec!["0".to_string()]], "{sql}");
+    }
+}

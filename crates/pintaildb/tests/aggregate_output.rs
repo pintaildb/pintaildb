@@ -63,6 +63,16 @@ const AS_WINDOWS: &[(&str, &str, bool)] = &[
            ORDER BY c DESC, brand NULLS FIRST, kind NULLS FIRST, size",
         true,
     ),
+    // groups that are one row each, which no other thread has, beside groups of rows of every thread: in one
+    // partition, those go to the output without a table and these through one
+    (
+        "SELECT CASE WHEN id % 4 = 0 THEN id % 1000 ELSE id END AS g, kind, count(*), sum(supplier), min(brand) \
+           FROM t GROUP BY ALL",
+        "SELECT DISTINCT CASE WHEN id % 4 = 0 THEN id % 1000 ELSE id END AS g, kind, count(*) OVER w, \
+           sum(supplier) OVER w, min(brand) OVER w FROM t \
+           WINDOW w AS (PARTITION BY CASE WHEN id % 4 = 0 THEN id % 1000 ELSE id END, kind)",
+        false,
+    ),
     (
         "SELECT id % 50000 AS g, max(kind), count(*), sum(supplier) FROM t GROUP BY g ORDER BY g",
         "SELECT DISTINCT id % 50000 AS g, max(kind) OVER w, count(*) OVER w, sum(supplier) OVER w FROM t \
