@@ -47,6 +47,10 @@
 
 ### Performance
 
+- A GROUP BY whose keys are constant in a chunk, such as `filename`, a function of it or a hive partition column,
+  finds the group once per chunk, and its counts, sums, minimums and maximums take the whole chunk at once rather
+  than row by row. A count of each of 9 Parquet files' 189 M rows by `parse_filename(filename)` went from 0.7 s to
+  0.1 s.
 - A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
   a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
   a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
