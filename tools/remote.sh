@@ -21,6 +21,9 @@
 #   PINTAILDB_REMOTE      the build machine, as ssh takes it (user@host or a Host of ~/.ssh/config); empty: run here
 #   PINTAILDB_REMOTE_JOBS how many compile jobs cargo runs at once there (default 10)
 #   PINTAILDB_REMOTE_PRUNE 0 keeps old copies of test programs there (see below); default 1 deletes them
+#   PINTAILDB_REMOTE_MIN_FREE_GB the free space kept on the disk of the copies there, in GB (default 30; 0: no check). With
+#                         less, a command is not started there (nor here: the laptop's disk is smaller), and
+#                         tools/disk_guard.sh, running there, stops commands that go on writing to that disk.
 #   PINTAILDB_REMOTE_DIR  the folder there that holds the copies, as an absolute path, such as
 #                         /mnt/data/Projects/pintaildb-builds. It has no default, so that nothing lands in the home
 #                         folder there by mistake; it is made if its parent folder exists. When it is not set, or its
@@ -33,7 +36,8 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}/pintaildb/remote"
 if [ -f "$config" ]; then
     while IFS='=' read -r name value; do
         case "$name" in
-            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS | PINTAILDB_REMOTE_PRUNE)
+            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS | PINTAILDB_REMOTE_PRUNE \
+                | PINTAILDB_REMOTE_MIN_FREE_GB)
                 # the environment wins over the file
                 [ -z "${!name+set}" ] && export "$name=$value" ;;
         esac
@@ -137,6 +141,16 @@ if [ "$local_only" = 1 ] || ! reachable; then
     cd "$root" && exec "$@"
 fi
 
+# Free space on the disk of the copies there, in GB, and whether it is under the limit.
+min_free="${PINTAILDB_REMOTE_MIN_FREE_GB:-30}"
+free_gb() { ssh "${ssh_options[@]}" "$host" "df -Pk $(printf %q "$base")" | awk 'NR == 2 { print int($4 / 1048576) }'; }
+low_space() { [ "$min_free" -gt 0 ] && free="$(free_gb)" && [ -n "$free" ] && [ "$free" -lt "$min_free" ]; }
+if low_space; then
+    say "$base on $host has $free GB free, under the $min_free GB kept free there: not running the command."
+    say "Free space first: tools/remote.sh --clean-all, or --clean in a checkout whose copy is no longer needed."
+    exit 1
+fi
+
 sync "$root" "$name" || { say "copying $name to $host failed: running here"; cd "$root" && exec "$@"; }
 for dir in "${withs[@]+"${withs[@]}"}"; do
     # under the name it has here (../cpp-baseline stays cpp-baseline, even as a link), so relative paths still work
@@ -169,6 +183,9 @@ prune+=" | awk '{ n = \$2; sub(/-[0-9a-f]+\$/, \"\", n); if (seen[n]++) print \$
 ssh "${ssh_options[@]}" "$host" \
     "bash -lc $(printf %q "cd $copy || exit 1; export $env_vars; $quoted; status=\$?; $prune; exit \$status")"
 status=$?
+if [ "$status" != 0 ] && low_space; then
+    say "$base on $host has $free GB free, under $min_free GB: tools/disk_guard.sh there may have stopped the command"
+fi
 
 for path in "${fetches[@]+"${fetches[@]}"}"; do
     mkdir -p "$root/$(dirname "$path")"
