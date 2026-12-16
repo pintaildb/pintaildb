@@ -25,6 +25,9 @@
 
 ### Performance
 
+- When threads' groups are put together after a `GROUP BY`, a group whose hash no other thread's group has goes
+  straight to the output, without a hash table to find it in: most groups are in one thread's rows only. TPC-DS SF1
+  Q23 at 8 threads: 111 to 106 ms, with 6% fewer cycles.
 - A materialized CTE of at least 65,536 rows that its threads sank puts their morsels together on all threads, where
   one thread copied them after each other. TPC-DS SF1 at 8 threads: Q67 187 to 144 ms, Q70 41 to 33, Q14 124 to 109.
 - A query that joins Parquet scans works out the statistics of their columns once, and only of the columns it
