@@ -25,6 +25,10 @@
 
 ### Performance
 
+- Projections compute their columns from the chunk they are given instead of a copy of it, and a projection's casts
+  write into the buffer they gave last once nothing holds it, rather than a new zeroed one each chunk. A perfect
+  hash aggregate keeps its slot numbers from chunk to chunk instead of zeroing them. A grouped sum and average over
+  30 million rows of a file, 8 threads: about 4% faster (16.1 to 15.4 ms).
 - A materialized CTE that puts its threads' rows together keeps their long strings where they are, rather than
   copying their bytes again: TPC-DS Q67 at 8 threads 150 to 140 ms (7% fewer cycles), Q70 16% fewer cycles
   (phase 647).
