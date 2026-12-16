@@ -25,6 +25,9 @@
 
 ### Performance
 
+- A GROUP BY of several small integer columns whose first rows have at most 16 groups keeps its groups in tables
+  again, which add each group's values together, rather than a state for every possible combination: TPC-H Q1 back
+  from 145 to 64 ms on one thread and from 26 to 13 ms on 8, as before the states by slot of phase 599 (phase 644).
 - A `GROUP BY` that spilled to disk aggregates its spilled partitions on all threads, each partition on one thread,
   instead of one after another on one. While threads spill, a thread writes out the rows it gathered without holding
   up the others adding to that partition, and spill files close between writes when the open ones pass a quarter of
