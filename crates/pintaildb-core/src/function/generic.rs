@@ -195,7 +195,49 @@ fn bind_array_slice(children: Vec<BoundExpr>) -> Result<BoundExpr> {
     Ok(bound_function("array_slice", arguments, return_type, array_slice))
 }
 
+/// The characters of a string: the bytes that begin one, where it is UTF-8; otherwise those of the string with each
+/// byte that is not UTF-8 read as U+FFFD, as [`text_of`] reads it.
+fn characters(bytes: &[u8]) -> usize {
+    if bytes.is_ascii() {
+        bytes.len()
+    } else if simdutf8::basic::from_utf8(bytes).is_ok() {
+        bytes.iter().filter(|&&byte| byte & 0xC0 != 0x80).count()
+    } else {
+        String::from_utf8_lossy(bytes).chars().count()
+    }
+}
+
+/// `length` of each string of the one argument, a VARCHAR or BLOB, into the BIGINT `result`, read from the strings
+/// as they lie, without a value for each row. False, with nothing done, for an argument of another type.
+fn string_lengths(args: &DataChunk, result: &mut Vector, length: impl Fn(&[u8]) -> usize) -> bool {
+    use pintaildb_common::types::PhysicalType;
+    if args.column_count() != 1
+        || args.column(0).physical_type() != PhysicalType::Varchar
+        || result.physical_type() != PhysicalType::Int64
+    {
+        return false;
+    }
+    let count = args.len();
+    let strings = args.column(0).to_unified(count);
+    result.prepare_flat(count.max(1));
+    let mut nulls = Vec::new();
+    for (row, out) in result.data_mut::<i64>()[..count].iter_mut().enumerate() {
+        if strings.is_valid(row) {
+            *out = length(strings.str_at(row)) as i64;
+        } else {
+            nulls.push(row);
+        }
+    }
+    for row in nulls {
+        result.set_null(row, true);
+    }
+    true
+}
+
 fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if string_lengths(args, result, characters) {
+        return Ok(());
+    }
     strict_rows(args, result, |row| {
         Ok(Value::bigint(match row[0].data() {
             ValueData::List(items) => items.len() as i64,
@@ -1579,6 +1621,9 @@ fn lower(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// The bytes of a string, where `length` counts its characters.
 fn strlen(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if string_lengths(args, result, |bytes| bytes.len()) {
+        return Ok(());
+    }
     strict_rows(args, result, |row| match row[0].data() {
         ValueData::Bytes(bytes) => Ok(Value::bigint(bytes.len() as i64)),
         _ => unreachable!("a string"),
@@ -1597,6 +1642,9 @@ fn repeat(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn octet_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if string_lengths(args, result, |bytes| bytes.len()) {
+        return Ok(());
+    }
     strict_rows(args, result, |row| match row[0].data() {
         ValueData::Bytes(bytes) => Ok(Value::bigint(bytes.len() as i64)),
         _ => unreachable!("bytes"),

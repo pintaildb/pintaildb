@@ -44,9 +44,27 @@
   bind. `read_parquet` and the other readers still list a glob whole. EXPLAIN shows `glob(...)`, and a table function
   a client registered, as a box named after the function with a `Function:` line, as C++ does, where it was
   `Table Scan`.
+- `read_parquet` of a glob binds on its first file and finds the rest as the scan comes to them, as C++ does:
+  `SELECT * FROM read_parquet('s3://bucket/**/*.parquet') LIMIT 10` lists the first page of the bucket, where it
+  listed the whole bucket before the first row. A hive-partitioned glob,
+  `union_by_name`, and a scan on several threads still list every file.
 
 ### Performance
 
+- Strings read from Parquet are checked for UTF-8 a page at a time, many bytes at once, rather than one string at a
+  time; `length`, `strlen` and `octet_length` read the strings as they lie, rather than as a value for each row; and
+  a `strlen` the scan reads in place of the strings no longer makes a value for each row. On ClickBench's
+  `SearchPhrase` (100 million rows, 16 threads), CPU per query: `sum(length(...))` 6.3 → 3.0 s, `sum(strlen(...))`
+  7.5 → 2.0 s, and `count(*) WHERE SearchPhrase = 'zzz'` 2.4 → 2.0 s, as the C++ baseline takes (phase 677).
+- The parts of a TIMESTAMP (`year`, `month`, `hour`, `dayofweek`, `date_part('…', ts)`, `extract`, …) and
+  `date_trunc('…', ts)` with a constant part are worked out on the column's numbers, the part's name read once per
+  chunk, rather than a value at a time. A GROUP BY of `date_trunc('month', ts)` over 189 M rows went from 3.1 s to
+  0.6 s, of `dayofweek(ts), hour(ts)` from 2.8 s to 0.6 s.
+- The merge of a GROUP BY of many groups gathers the values of new groups from the rows of the threads' tables
+  straight into its output, rather than into chunks first and then into the output; finds the groups that other
+  threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
+  group the next state as it is, without a record of which groups have one. ClickBench Q18 (24 million groups,
+  16 threads): the merge takes about a tenth less, the query about 8% less CPU (phase 667).
 - The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
   thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
   `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).
@@ -302,6 +320,11 @@
 
 ### Fixes
 
+- `dynamic_or_filter_threshold` and `join_filter_pushdown` in `disabled_optimizers` were kept for the whole process,
+  whichever connection had planned last: a connection's setting could change the join filters of another
+  connection, or of another database, planning at the same time. Each connection now plans with its own threshold, and
+  each database with its own `disabled_optimizers`. `null_safe_runtime_filter_plan.test` failed 3 to 7 runs in 10 of
+  test/sql/join (phase 673).
 - Spill files of a process that was killed (by the system when it ran out of memory, say) stayed in the temporary
   directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
   deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running

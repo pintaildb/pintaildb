@@ -1082,6 +1082,36 @@ fn absorb_listed<T: Copy + Default>(
     Ok(())
 }
 
+/// [`absorb_listed`] of states of groups numbered as they come: a new group's id is the next of `merged`, any other
+/// one's that of a group it has.
+fn absorb_listed_in_order<T: Copy>(
+    merged: &mut Vec<T>,
+    sourced: Vec<T>,
+    chunks: &[(usize, bool)],
+    targets: &[usize],
+    combine: impl Fn(&mut T, T) -> Result<()>,
+) -> Result<()> {
+    let mut sourced = sourced.into_iter();
+    let mut first = 0;
+    for &(count, whole) in chunks {
+        let targets = &targets[first..first + count];
+        first += count;
+        if whole {
+            merged.extend(sourced.by_ref().take(count));
+            continue;
+        }
+        for (&target, source) in targets.iter().zip(sourced.by_ref()) {
+            debug_assert!(target <= merged.len(), "a group numbered past the next");
+            if target == merged.len() {
+                merged.push(source);
+            } else {
+                combine(&mut merged[target], source)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl StateList {
     /// An empty list for the states of `kind`.
     pub fn new(kind: AggregateKind) -> Self {
@@ -1465,6 +1495,64 @@ impl StateList {
                     *slot = source;
                     continue;
                 }
+                let current = std::mem::replace(slot, kind.initial_state());
+                *slot = combine_states(kind, current, source)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl StateList {
+    /// [`Self::absorb`] of groups numbered as they come, as a merge numbers the groups of its parts: the id of a
+    /// group new to the list is the next one, so it takes its state as it is, and needs no record of which groups
+    /// have one.
+    pub fn absorb_in_order(
+        &mut self,
+        sourced: StateList,
+        chunks: &[(usize, bool)],
+        targets: &[usize],
+        kind: AggregateKind,
+    ) -> Result<()> {
+        let sourced = match (&mut *self, sourced) {
+            (Self::Counts(merged), Self::Counts(sourced)) => {
+                return absorb_listed_in_order(merged, sourced, chunks, targets, ListedState::combine);
+            }
+            (Self::IntegerSums(merged), Self::IntegerSums(sourced)) => {
+                return absorb_listed_in_order(merged, sourced, chunks, targets, ListedState::combine);
+            }
+            (Self::NarrowSums(merged), Self::NarrowSums(sourced)) => {
+                return absorb_listed_in_order(merged, sourced, chunks, targets, ListedState::combine);
+            }
+            (Self::DoubleSums(merged), Self::DoubleSums(sourced)) => {
+                return absorb_listed_in_order(merged, sourced, chunks, targets, ListedState::combine);
+            }
+            (Self::Extremes(merged, of), Self::Extremes(sourced, _)) => {
+                let least = of.least;
+                return absorb_listed_in_order(merged, sourced, chunks, targets, |into, other| {
+                    combine_extreme(least, into, other);
+                    Ok(())
+                });
+            }
+            (_, sourced) => sourced,
+        };
+        let merged = self.states_mut();
+        let mut sourced = sourced.into_states().into_iter();
+        let mut first = 0;
+        for &(count, whole) in chunks {
+            let targets = &targets[first..first + count];
+            first += count;
+            if whole {
+                merged.extend(sourced.by_ref().take(count));
+                continue;
+            }
+            for (&target, source) in targets.iter().zip(sourced.by_ref()) {
+                debug_assert!(target <= merged.len(), "a group numbered past the next");
+                if target == merged.len() {
+                    merged.push(source);
+                    continue;
+                }
+                let slot = &mut merged[target];
                 let current = std::mem::replace(slot, kind.initial_state());
                 *slot = combine_states(kind, current, source)?;
             }

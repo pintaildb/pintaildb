@@ -95,6 +95,7 @@ fn logical_name(op: &LogicalOperator) -> &'static str {
         K::Projection { .. } | K::ColumnSelect { .. } => "PROJECTION",
         K::CrossProduct => "CROSS_PRODUCT",
         K::Exchange { .. } => "EXCHANGE",
+        K::ScanSplit { .. } => "SCAN_SPLIT",
         K::AsOfJoin { .. } => "ASOF_JOIN",
         K::PositionalJoin => "POSITIONAL_JOIN",
         // `LogicalAnyJoin`: a join on a condition that is no list of comparisons
@@ -721,7 +722,7 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
             if !scan.file_filters.is_empty() {
                 info.extend(entry("File Filters", scan.file_filters.clone()));
                 if let Some(total) = scan.total_files {
-                    info.extend(entry("Scanning Files", format!("{}/{total}", scan.files.len())));
+                    info.extend(entry("Scanning Files", format!("{}/{total}", scan.files.known().len())));
                 }
             }
             info

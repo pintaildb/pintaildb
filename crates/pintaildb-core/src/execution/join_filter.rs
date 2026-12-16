@@ -46,19 +46,21 @@ const VECTOR_PAUSE: u32 = 10;
 /// Gives each join filter its own number, which the selectivity of each thread is kept by.
 static NEXT_FILTER_ID: AtomicU64 = AtomicU64::new(0);
 
-/// `dynamic_or_filter_threshold`: a build side of at most this many rows gives an IN filter. Set by
-/// the client for the plans it runs.
-static IN_FILTER_THRESHOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(50);
-
-pub fn set_in_filter_threshold(threshold: usize) {
-    IN_FILTER_THRESHOLD.store(threshold, Ordering::Relaxed);
+thread_local! {
+    /// `dynamic_or_filter_threshold`: a build side of at most this many rows gives an IN filter. Set by the client
+    /// for the plans it makes on this thread, as each connection plans its queries on the thread that runs them: a
+    /// setting of one connection doesn't reach the plans of another that plans at the same time.
+    static IN_FILTER_THRESHOLD: std::cell::Cell<usize> = const { std::cell::Cell::new(50) };
+    /// `disabled_optimizers` without `join_filter_pushdown`, as the client plans on this thread.
+    static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// `disabled_optimizers` without `join_filter_pushdown`, as the client last planned with it.
-static ENABLED: AtomicBool = AtomicBool::new(true);
+pub fn set_in_filter_threshold(threshold: usize) {
+    IN_FILTER_THRESHOLD.with(|t| t.set(threshold));
+}
 
 pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Relaxed);
+    ENABLED.with(|e| e.set(enabled));
 }
 
 /// `DynamicFilterData` of a Top-N (`TopN::PushdownDynamicFilters`): the scans below drop the rows whose sort key
@@ -1093,7 +1095,7 @@ impl JoinFilter {
             prefixes: OnceLock::new(),
             null_safe,
             ty,
-            in_threshold: IN_FILTER_THRESHOLD.load(Ordering::Relaxed),
+            in_threshold: IN_FILTER_THRESHOLD.with(std::cell::Cell::get),
             keys: OnceLock::new(),
             published: OnceLock::new(),
             off: AtomicBool::new(false),
@@ -1668,7 +1670,7 @@ pub fn note_probe_estimates(plan: &LogicalOperator) {
 /// pintail does not.
 pub fn push_join_filters(op: &mut LogicalOperator) {
     let estimates = PROBE_ESTIMATES.with(|e| e.borrow_mut().take());
-    if !ENABLED.load(Ordering::Relaxed) {
+    if !ENABLED.with(std::cell::Cell::get) {
         return;
     }
     push_join_filters_with(op, estimates.as_deref(), &mut 0);

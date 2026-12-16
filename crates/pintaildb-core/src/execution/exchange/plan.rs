@@ -6,6 +6,9 @@
 //! each split exchange splits is planned the same way, as a region of its own, so a plan of several stages (partial
 //! aggregates over a split, a shuffle by the groups, final aggregates) makes one set of fragments, every one of which
 //! writes one exchange: [`PhysicalFragmentGather`] runs them all at once and reads the gather.
+//!
+//! A scan the planner split ([`LogicalOperatorKind::ScanSplit`]) makes its region run once for each partition too,
+//! each copy reading its share of the scan ([`PhysicalScanSplit`]).
 
 use super::forced::{FORCED_BYTE_CAP, forced_encoding};
 use super::{
@@ -13,7 +16,7 @@ use super::{
     PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
 };
 use crate::execution::execute_plan_with;
-use crate::execution::physical::{PhysicalOperator, SourceState};
+use crate::execution::physical::{PhysicalOperator, SharedSourceState, SourceState};
 use crate::planner::logical::{ExchangePartitioning, ExchangeSource, LogicalOperator, LogicalOperatorKind};
 use pintaildb_common::Result;
 use pintaildb_common::types::LogicalType;
@@ -55,7 +58,7 @@ pub(crate) fn create_exchange(
     };
     let mut fragments = Fragments::new(create);
     let consumers = fragments.instantiate(region);
-    if fragments.exchanges.is_empty() {
+    if consumers.len() == 1 && fragments.exchanges.is_empty() {
         // nothing below is split: the region runs as it is
         return consumers.into_iter().next().expect("a region has a copy");
     }
@@ -165,6 +168,11 @@ impl Fragments {
     /// Replaces each split exchange of the region below `op` with a placeholder of it, which reads partition 0, and
     /// makes the fragments that write it.
     fn bind_frontier(&mut self, op: &mut LogicalOperator, region_partitions: &mut Option<usize>) {
+        if let LogicalOperatorKind::ScanSplit { partitions, .. } = op.kind {
+            debug_assert!(region_partitions.is_none_or(|p| p == partitions));
+            *region_partitions = Some(partitions);
+            return;
+        }
         let LogicalOperatorKind::Exchange {
             partitioning,
             partitions,
@@ -202,16 +210,129 @@ impl Fragments {
     }
 }
 
-/// Points the placeholders of a copy of a region at its partition.
+/// Points the placeholders and scan splits of a copy of a region at its partition.
 fn set_partition(op: &mut LogicalOperator, partition: usize) {
-    if let LogicalOperatorKind::Exchange {
-        source: Some(source), ..
-    } = &mut op.kind
-    {
-        source.partition = partition;
+    match &mut op.kind {
+        LogicalOperatorKind::Exchange {
+            source: Some(source), ..
+        } => source.partition = partition,
+        LogicalOperatorKind::ScanSplit { partition: at, .. } => *at = partition,
+        _ => {}
     }
     for child in &mut op.children {
         set_partition(child, partition);
+    }
+}
+
+/// The physical plan of the scan split `op`, with `create` planning its scan.
+pub(crate) fn create_scan_split(
+    mut op: LogicalOperator,
+    create: fn(LogicalOperator) -> Box<dyn PhysicalOperator>,
+) -> Box<dyn PhysicalOperator> {
+    let LogicalOperatorKind::ScanSplit { partition, partitions } = op.kind else {
+        unreachable!("the caller checked")
+    };
+    let scan = create(op.children.pop().expect("a scan split has a child"));
+    Box::new(PhysicalScanSplit {
+        scan,
+        partition,
+        partitions,
+    })
+}
+
+/// Partition `partition` of `partitions` of a scan: each copy of the region above the scan reads every
+/// `partitions`-th run of the scan's morsels, starting at its own, where its morsels are the same rows whoever reads
+/// them ([`PhysicalOperator::morsel_unit`]): a run is a row group, or the parts of one. Where they aren't, and where
+/// the scan runs on one thread, the first copy reads the whole scan and the others nothing. Every copy decides the
+/// same way, as they are copies of one plan.
+#[derive(Debug)]
+pub struct PhysicalScanSplit {
+    scan: Box<dyn PhysicalOperator>,
+    partition: usize,
+    partitions: usize,
+}
+
+/// What the threads of a [`PhysicalScanSplit`] share: the scan's, and the scan's morsel of each of its own.
+struct SharedScanSplit {
+    scan: SharedSourceState,
+    morsels: Vec<usize>,
+}
+
+impl PhysicalOperator for PhysicalScanSplit {
+    fn name(&self) -> &'static str {
+        self.scan.name()
+    }
+    fn explain_details(&self) -> Vec<String> {
+        let mut details = self.scan.explain_details();
+        details.push(format!("Split: {} of {}", self.partition + 1, self.partitions));
+        details
+    }
+    fn types(&self) -> &[LogicalType] {
+        self.scan.types()
+    }
+    fn is_source(&self) -> bool {
+        true
+    }
+    /// The scan's state for the first copy; none for the others, which read nothing.
+    fn source_state(&self) -> SourceState {
+        Box::new((self.partition == 0).then(|| self.scan.source_state()))
+    }
+    fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
+        let state = state.downcast_mut::<Option<SourceState>>().expect("scan split state");
+        match state {
+            Some(scan) => self.scan.get_data(scan),
+            None => Ok(None),
+        }
+    }
+    fn push_data(
+        &self,
+        state: &mut SourceState,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Option<Result<bool>> {
+        let state = state.downcast_mut::<Option<SourceState>>().expect("scan split state");
+        match state {
+            Some(scan) => self.scan.push_data(scan, emit),
+            None => Some(Ok(false)),
+        }
+    }
+    fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        let (scan, count) = self.scan.parallel_source()?;
+        let unit = self.scan.morsel_unit(&scan)?.max(1);
+        let morsels: Vec<usize> = (0..count)
+            .filter(|morsel| (morsel / unit) % self.partitions == self.partition)
+            .collect();
+        let count = morsels.len();
+        Some((Box::new(SharedScanSplit { scan, morsels }), count))
+    }
+    fn morsel_unit(&self, _state: &SharedSourceState) -> Option<usize> {
+        Some(1)
+    }
+    fn parallel_chunks(
+        &self,
+        state: &SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let state: &SharedScanSplit = state.downcast_ref().expect("scan split shared state");
+        self.scan.parallel_chunks(&state.scan, state.morsels[index], emit)
+    }
+    fn rows_read(&self) -> Option<u64> {
+        self.scan.rows_read()
+    }
+    fn row_groups_scanned(&self) -> Option<(usize, usize)> {
+        self.scan.row_groups_scanned()
+    }
+    fn files_read(&self) -> Option<usize> {
+        self.scan.files_read()
+    }
+    fn dynamic_filters(&self) -> Option<String> {
+        self.scan.dynamic_filters()
+    }
+    fn reports_bytes_scanned(&self) -> bool {
+        self.scan.reports_bytes_scanned()
+    }
+    fn planned_filters(&self) -> Vec<String> {
+        self.scan.planned_filters()
     }
 }
 

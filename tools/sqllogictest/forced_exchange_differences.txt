@@ -22,3 +22,6 @@ test/sql/sql_export/composition_results.test
 test/sql/copy/parquet/page_index/page_index_cache.test
 test/sql/copy/parquet/page_index/page_index_cache_disabled.test
 test/sql/copy/parquet/page_index/page_index_prefetch.test
+# reads query.total_bytes_scanned back from a profile file: a split scan runs as several copies in fragments, and the
+# profile shows the first copy of each fragment only (EXPLAIN and profiles of fragments come later in phase 3)
+test/sql/pragma/profiling/test_profiling_bytes_scanned.test

@@ -1092,6 +1092,7 @@ impl PlanWriter {
             K::ColumnSelect { .. } | K::Projection { .. } => "LOGICAL_PROJECTION",
             K::CrossProduct => "LOGICAL_CROSS_PRODUCT",
             K::Exchange { .. } => "LOGICAL_EXCHANGE",
+            K::ScanSplit { .. } => "LOGICAL_SCAN_SPLIT",
             K::Join { conditions, .. } | K::MarkJoin { conditions, .. } => {
                 if conditions.is_empty() {
                     "LOGICAL_ANY_JOIN"
@@ -1243,7 +1244,10 @@ impl PlanWriter {
                 );
             }
             K::ParquetScan { table_index, scan } => {
-                let files: Vec<&str> = scan.files.iter().map(String::as_str).collect();
+                // the plan names every file, so the rest are listed; where that fails, those found (the scan, when
+                // it runs, fails as the listing did)
+                let all = scan.files.all().unwrap_or_else(|_| scan.files.known());
+                let files: Vec<&str> = all.iter().map(String::as_str).collect();
                 self.file_get(
                     s,
                     *table_index,
@@ -1823,11 +1827,14 @@ impl PlanWriter {
                     Err(error) => self.fail(error),
                 }
             }
-            // a fragment is cut at its exchanges: one is never part of what a worker receives
-            K::LateralJoin { .. } | K::MatchRecognize { .. } | K::Exchange { .. } => self.fail(Error::new(
-                ErrorKind::InvalidInput,
-                format!("Operator '{name}' does not support serialization"),
-            )),
+            // a fragment is cut at its exchanges: one is never part of what a worker receives; its scan splits are
+            // to go in the fragment's envelope (`docs/DISTRIBUTED.md` §3), which isn't written yet
+            K::LateralJoin { .. } | K::MatchRecognize { .. } | K::Exchange { .. } | K::ScanSplit { .. } => {
+                self.fail(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Operator '{name}' does not support serialization"),
+                ))
+            }
         }
     }
 
