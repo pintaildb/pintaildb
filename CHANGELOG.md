@@ -234,6 +234,10 @@
 
 ### Fixes
 
+- A query that runs past `max_execution_time` fails even when the time runs out while its threads' rows are put
+  together into the result, after the last chunk: a `SELECT DISTINCT` of 50 million rows could return them at 57 ms
+  with a limit of 50 ms (phase 648).
+
 - A GROUP BY of many groups stays within `memory_limit`. The groups that threads' tables put into partitions
   weren't counted against the limit, and once some spilled, every thread's groups went into one more table, which
   wasn't counted either: ClickBench's GROUP BY WatchID, ClientIP held over 5 GB with a limit of 2 GB, and the system

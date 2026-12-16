@@ -8135,6 +8135,9 @@ impl ClientContext {
             self.pending_profile = Some((phases, root));
         }
         let collection = collector.take_result()?;
+        // the pipelines check the deadline as their chunks go, but not putting the threads' rows together after them
+        // (tens of milliseconds for tens of millions of rows): a statement that ran past its deadline still fails
+        pintaildb_core::execution::interrupt::check()?;
         // the result has the statement's types, which a collector of e.g. CREATE TABLE lacks
         let collection = if collection.types() == bound.types.as_slice() {
             collection

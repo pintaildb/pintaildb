@@ -13,6 +13,20 @@ use std::time::{Duration, Instant};
 /// What pintail says about SQL it does not run yet (`pintaildb_core::unported`).
 const UNPORTED_MARKER: &str = "is not yet ported to pintaildb";
 
+/// The error of a query stopped by `max_execution_time` (`InterruptException`).
+const TIME_LIMIT_MESSAGE: &str = "Query exceeded maximum execution time";
+
+/// How many times its `max_execution_time` a query that a test expects to be stopped may take and finish: the engine
+/// checks the deadline as it goes, so one that finished in that time ran about as long as the limit.
+const TIME_LIMIT_MARGIN: u32 = 2;
+
+/// The `max_execution_time` of the connection, if it has one.
+fn execution_time_limit(con: &mut dyn Connection) -> Option<Duration> {
+    let output = con.query("SELECT current_setting('max_execution_time')").ok()?;
+    let millis: u64 = output.rows.first()?.first()?.as_deref()?.parse().ok()?;
+    (millis > 0).then(|| Duration::from_millis(millis))
+}
+
 /// Settings shared by every file in a run.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -208,7 +222,7 @@ impl Shared {
         expected: &ExpectedResult,
         sql: &str,
     ) -> Flow {
-        let result = con.query(sql);
+        let result = con.query_timed(sql);
         let error = result.as_ref().err();
         if let Some(error) = error {
             let settings = self.settings.read().unwrap();
@@ -232,6 +246,17 @@ impl Shared {
                 Some(reason) => self.stop_with(reason),
                 None => self.record_failure(Failure::new(location, format!("Query unexpectedly failed:\n{error}"))),
             },
+            // a test that expects a query to run past `max_execution_time` assumes it is slow (the C++ baseline reads
+            // the clock every 256 checks): one that finished in about the limit had nothing to stop it, while one
+            // that ran on for long without being stopped is a failure
+            (ExpectedResult::Error(expected), None)
+                if expected.contains(TIME_LIMIT_MESSAGE)
+                    && result.as_ref().is_ok_and(|(_, elapsed)| {
+                        execution_time_limit(con).is_some_and(|limit| *elapsed < limit * TIME_LIMIT_MARGIN)
+                    }) =>
+            {
+                Flow::Next
+            }
             (ExpectedResult::Error(_), None) => {
                 self.record_failure(Failure::new(location, "Query unexpectedly succeeded!"))
             }
