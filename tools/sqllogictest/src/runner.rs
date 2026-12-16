@@ -24,6 +24,10 @@ pub struct RunConfig {
     pub continue_on_failure: bool,
     /// The engine's `STANDARD_VECTOR_SIZE`, for `require vector_size`.
     pub vector_size: usize,
+    /// The engine runs with forced exchanges (`--force-exchange`), which change plans and the order of rows:
+    /// results that show the plan (EXPLAIN, profiles) are not checked, queries without ORDER BY may give their rows
+    /// in any order, and a LIMIT without ORDER BY any of them.
+    pub any_order: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +108,7 @@ struct Shared {
     stop_reason: Mutex<Option<String>>,
     failure: Mutex<Option<Failure>>,
     continue_on_failure: bool,
+    any_order: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -270,6 +275,12 @@ impl Shared {
                 return self.record_failure(Failure::new(location, format!("Query unexpectedly failed:\n{error}")));
             }
         };
+        let sort_style = match self.any_order.then(|| order_freedom(sql)).flatten() {
+            // the rows are right if the query ran
+            Some(OrderFreedom::Unchecked) => return Flow::Next,
+            Some(OrderFreedom::AnyOrder) if sort_style == SortStyle::NoSort => SortStyle::AnyOrder,
+            _ => sort_style,
+        };
         match self.check_query(&output, column_count, sort_style, label, expected, loops) {
             Ok(()) => Flow::Next,
             Err(message) => self.record_failure(Failure::new(location, message)),
@@ -292,9 +303,14 @@ impl Shared {
         let compare_hash = label.is_some() || (hash_threshold > 0 && total_values > hash_threshold) || result_is_hash;
 
         let mut values = convert_result(output, self.original_sqlite_test);
+        let any_order = sort_style == SortStyle::AnyOrder;
         sort_values(sort_style, &mut values, result_columns)?;
 
         if compare_hash {
+            if any_order && result_is_hash {
+                // the hash is of the rows in the order the test expects, which isn't known here
+                return Ok(());
+            }
             let hash = hash_values(&values);
             if let Some(label) = label {
                 let mut labels = self.labels.lock().unwrap();
@@ -377,6 +393,55 @@ impl Shared {
                 split.extend(parts.into_iter().map(str::to_string));
             }
             comparison = split;
+        }
+        if any_order {
+            // values compare more loosely than their text sorts (`-10.0` is `-10`): each expected row is paired with
+            // an equal row of the result, whatever their order
+            let width = expected_column_count;
+            // rows equal as text pair off at once; only the rest are searched with the looser comparison
+            let mut unpaired: HashMap<&[String], usize> = HashMap::new();
+            for row in values.chunks(width) {
+                *unpaired.entry(row).or_default() += 1;
+            }
+            let mut wanted_rest = Vec::new();
+            for (row, wanted) in comparison.chunks(width).enumerate() {
+                match unpaired.get_mut(wanted) {
+                    Some(count) if *count > 0 => *count -= 1,
+                    _ => wanted_rest.push((row, wanted)),
+                }
+            }
+            let mut unused: Vec<&[String]> = unpaired
+                .into_iter()
+                .flat_map(|(row, count)| std::iter::repeat_n(row, count))
+                .collect();
+            for (row, wanted) in wanted_rest {
+                let equal = |actual: &&[String]| {
+                    actual.iter().zip(wanted).enumerate().all(|(column, (actual, wanted))| {
+                        values_equal(actual, wanted, output.types[column], |s| self.replace_keywords(s))
+                    })
+                };
+                match unused.iter().position(equal) {
+                    Some(found) => {
+                        unused.swap_remove(found);
+                    }
+                    None => {
+                        return Err(format!(
+                            "Wrong result in query!\nNo row of the result (in any order) is expected row {}: {}\n{}",
+                            row + 1,
+                            wanted.join("\t"),
+                            render_result(&values, result_columns)
+                        ));
+                    }
+                }
+            }
+            return if column_mismatch {
+                Err(format!(
+                    "Wrong column count in query!\nexpected {} columns, but got {result_columns} columns (the values themselves are correct)",
+                    comparison.len() / output.row_count().max(1)
+                ))
+            } else {
+                Ok(())
+            };
         }
         for (i, (actual, wanted)) in values.iter().zip(&comparison).enumerate() {
             let column = i % expected_column_count;
@@ -1335,6 +1400,7 @@ pub fn run_file(config: &RunConfig, engine: &dyn Engine, name: &str, file_index:
             stop_reason: Mutex::new(None),
             failure: Mutex::new(None),
             continue_on_failure: config.continue_on_failure,
+            any_order: config.any_order,
         },
         db: None,
         db_path: None,
@@ -1411,5 +1477,76 @@ mod tests {
         assert!(conditions_hold(&cond(Comparison::Greater, false), &loops, &loc).unwrap());
         assert!(!conditions_hold(&cond(Comparison::Greater, true), &loops, &loc).unwrap());
         assert!(!conditions_hold(&cond(Comparison::Equal, false), &loops, &loc).unwrap());
+    }
+}
+
+/// What forced exchanges leave free in the result of `sql`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderFreedom {
+    /// the order of the rows
+    AnyOrder,
+    /// the rows themselves: the result shows the plan (EXPLAIN, profiles, logs), or a LIMIT keeps any rows
+    Unchecked,
+}
+
+/// What forced exchanges may change in the result of `sql`, or `None` when nothing.
+fn order_freedom(sql: &str) -> Option<OrderFreedom> {
+    let lower = sql.to_ascii_lowercase();
+    const PLAN: &[&str] = &[
+        "explain",
+        "profil",
+        "intermediate_rows",
+        "operator_cardinality",
+        "operator_type",
+        "rows_scanned",
+        "_logs",
+    ];
+    if PLAN.iter().any(|word| lower.contains(word)) || (lower.contains("limit") && !lower.contains("order by")) {
+        return Some(OrderFreedom::Unchecked);
+    }
+    // only an ORDER BY outside parentheses orders the result: not one of a window, an aggregate or a subquery
+    let mut depth = 0usize;
+    let mut ordered = false;
+    for (at, c) in lower.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            'o' if depth == 0 && lower[at..].starts_with("order by") => ordered = true,
+            _ => {}
+        }
+    }
+    (!ordered).then_some(OrderFreedom::AnyOrder)
+}
+
+#[cfg(test)]
+mod order_freedom_tests {
+    use super::{OrderFreedom, order_freedom};
+
+    #[test]
+    fn what_forced_exchanges_leave_free() {
+        assert_eq!(order_freedom("SELECT a, count(*) FROM t GROUP BY a ORDER BY a"), None);
+        assert_eq!(
+            order_freedom("SELECT a, count(*) FROM t GROUP BY a"),
+            Some(OrderFreedom::AnyOrder)
+        );
+        assert_eq!(order_freedom("EXPLAIN SELECT 1"), Some(OrderFreedom::Unchecked));
+        assert_eq!(order_freedom("SELECT * FROM t LIMIT 3"), Some(OrderFreedom::Unchecked));
+        assert_eq!(order_freedom("SELECT * FROM t ORDER BY a LIMIT 3"), None);
+        assert_eq!(
+            order_freedom("SELECT a FROM t QUALIFY row_number() OVER (ORDER BY a) < 3"),
+            Some(OrderFreedom::AnyOrder)
+        );
+        assert_eq!(
+            order_freedom("SELECT list(a ORDER BY a) FROM t GROUP BY b"),
+            Some(OrderFreedom::AnyOrder)
+        );
+        assert_eq!(
+            order_freedom("SELECT count(*) FROM duckdb_logs_parsed('ParquetPrefetch')"),
+            Some(OrderFreedom::Unchecked)
+        );
+        assert_eq!(
+            order_freedom("SELECT sum(value->>'intermediate_rows') FROM read_text('p.json')"),
+            Some(OrderFreedom::Unchecked)
+        );
     }
 }
