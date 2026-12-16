@@ -900,12 +900,12 @@ parts, but a full pool did it without them too. Such a build now spills when the
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
   whole TIMESTAMP span took 4.7 GB. Phase 635 on main fixed that (32 MB).
-- Mode 3 at 16 MiB sometimes runs out of memory in two join files (`external_join_runtime_filter.test`,
-  `right_match_scan.test`, in about one run in three): a join loads each spilled partition back whole
-  (`load_partition`, caught for `right_match_scan`; the other is likely the same), and the joins of three fragments
-  can do it at once in one pool. The C++ baseline has the same
-  limit for one partition too large for memory; with fragments it comes sooner. Both files are in
-  `forced_memory_limit_differences.txt` until partitions load only when there is room, or split further.
+- Mode 3 at 16 MiB sometimes ran out of memory in two join files (`external_join_runtime_filter.test`,
+  `right_match_scan.test`, about one run in three): a join read each spilled partition back whole (`load_partition`),
+  and the joins of three fragments could do it at once in one pool. Phase 663 splits a partition that doesn't fit
+  into 64 parts by the next six bits of its keys' hash, build and probe rows alike, up to four times, as C++
+  repartitions with more radix bits; forced spill splits every partition past 256 KiB, so the corpus runs it. Both
+  files pass again (0 of 30 runs each, on the laptop).
 - The CI job `sqllogictest-forced` (forced exchanges, and mode 3) has never run: CI runs only for `v*` tags, pull
   requests and manual runs. Mode 3 was checked with its flags (`-j 2 --timeout 60`) on the Ubuntu box.
 

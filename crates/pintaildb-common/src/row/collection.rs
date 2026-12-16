@@ -375,9 +375,9 @@ impl std::fmt::Debug for PartitionedRows {
 }
 
 impl PartitionedRows {
-    /// The bytes a block of a partition takes: less than a collection's, as a table has many partitions, and each
-    /// has a block that is not full.
-    const BLOCK_SIZE: usize = 64 * 1024;
+    /// The bytes a block of a partition takes: less than a collection's, as a table has many partitions (up to 256),
+    /// and each has a block that is not full.
+    const BLOCK_SIZE: usize = 16 * 1024;
 
     /// `partitions` partitions of rows of `layout`; `None` for a layout with nested columns.
     pub fn new(layout: &TupleDataLayout, partitions: usize) -> Result<Option<Self>> {

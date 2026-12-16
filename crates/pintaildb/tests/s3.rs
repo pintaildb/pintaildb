@@ -862,6 +862,107 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A server that answers a range with the whole file (`ReadAtWithFallback`): for `http(s)://` the file goes in the
+/// query's downloads, which every handle of it shares, with C++'s warning; an S3 handle does not fall back.
+#[test]
+fn a_server_that_ignores_ranges_is_downloaded_once_a_query() {
+    let dir = std::env::temp_dir().join(format!("pintail-ignored-ranges-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("t.parquet");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i, range::VARCHAR AS s FROM range(20000)) TO '{}' (ROW_GROUP_SIZE 5000)",
+            local.display()
+        ))
+        .unwrap();
+    let data = std::fs::read(&local).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let http = TestServer::start();
+    http.put("t.parquet", data.clone());
+    http.put("bucket/t.parquet", data.clone());
+    let b = http.behaviour.clone();
+    b.ignore_ranges.store(true, Ordering::SeqCst);
+    let counts = || (b.heads.swap(0, Ordering::SeqCst), b.gets.swap(0, Ordering::SeqCst));
+    let warnings = |connection: &mut pintaildb::Connection| {
+        let result = connection
+            .query("SELECT message FROM pintaildb_logs() WHERE log_level = 'WARNING'")
+            .unwrap();
+        let messages: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        connection.query("CALL truncate_pintaildb_logs()").unwrap();
+        messages
+    };
+    connection.query("SET enable_logging = true").unwrap();
+    let url = http.url("t.parquet");
+    // the query opens the file twice: the first read gets it whole, and the rest of the query reads that
+    let query = format!("SELECT (SELECT sum(i) FROM '{url}') + (SELECT count(*) FROM '{url}')");
+    let expected = ((0..20000u64).sum::<u64>() + 20000).to_string();
+    assert_eq!(text(&mut connection, &query), expected);
+    assert_eq!(counts(), (1, 1));
+    assert_eq!(
+        warnings(&mut connection),
+        [format!(
+            "Falling back to full file download for file '{url}': the server does not support HTTP range requests. \
+             Performance and memory usage are potentially degraded."
+        )]
+    );
+    // the next query gets it again
+    assert_eq!(text(&mut connection, &query), expected);
+    assert_eq!(counts(), (1, 1));
+    warnings(&mut connection);
+
+    // without the fallback, C++'s error
+    connection.query("SET auto_fallback_to_full_download = false").unwrap();
+    let range_error = "Content-Length from server mismatches requested range, server may not support range \
+                       requests. You can try to resolve this by enabling `SET force_download=true`";
+    let message = error(&mut connection, &query);
+    assert!(message.contains(range_error), "{message}");
+    connection.query("RESET auto_fallback_to_full_download").unwrap();
+    counts();
+
+    // a whole file of another size than the HEAD said (the database's metadata cache knows the file as it was)
+    connection
+        .query("SET enable_http_metadata_cache = true; SET unsafe_disable_etag_checks = true")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), expected);
+    let mut longer = data.clone();
+    longer.extend_from_slice(b"more");
+    http.put("t.parquet", longer.clone());
+    let message = error(&mut connection, &query);
+    assert!(
+        message.contains(&format!(
+            "The size reported by HEAD for '{url}' was {} bytes, but the full GET downloaded {} bytes. You can try \
+             to resolve this by enabling `SET force_download=true`",
+            data.len(),
+            longer.len()
+        )),
+        "{message}"
+    );
+    connection
+        .query("RESET enable_http_metadata_cache; RESET unsafe_disable_etag_checks")
+        .unwrap();
+
+    // an S3 handle does not fall back: C++'s error
+    connection
+        .query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'",
+            http.port
+        ))
+        .unwrap();
+    let message = error(&mut connection, "SELECT count(*) FROM 's3://bucket/t.parquet'");
+    assert!(message.contains(range_error), "{message}");
+    // with `force_download` it is read whole, as a download needs no range
+    connection.query("SET force_download = true").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM 's3://bucket/t.parquet'"),
+        "20000"
+    );
+}
+
 #[test]
 fn force_download_gets_a_file_whole_with_one_request() {
     let dir = std::env::temp_dir().join(format!("pintail-force-download-{}", std::process::id()));
@@ -1560,13 +1661,137 @@ fn globs_list_by_directory_when_directories_are_dense() {
         let message = error(&mut connection, &format!("SET s3_list_concurrency = {value}"));
         assert!(message.contains("s3_list_concurrency must be at least 1"), "{message}");
     }
-    // a directory S3 throttles past its retries is listed once more, alone; twice is the glob's error
-    connection.query("SET http_retries = 0").unwrap();
+    // a directory S3 throttles past its retries is listed once more, alone, with C++'s warning that fewer
+    // directories are listed at once; twice is the glob's error
+    connection
+        .query("SET http_retries = 0; SET enable_logging = true")
+        .unwrap();
     *b.throttle_prefix.lock().unwrap() = Some(("data/y=2/".into(), 1));
     glob(&mut connection);
+    let warning = text(
+        &mut connection,
+        "SELECT string_agg(message, '|') FROM pintaildb_logs() WHERE log_level = 'WARNING'",
+    );
+    assert!(
+        warning.starts_with(
+            "S3 throttled listing requests for glob \"s3://bucket/data/y=*/*.csv\" - reducing concurrent list \
+             requests from "
+        ),
+        "{warning}"
+    );
     *b.throttle_prefix.lock().unwrap() = Some(("data/y=2/".into(), 2));
     let message = error(&mut connection, &format!("SELECT file FROM {files}"));
     assert!(message.contains("SlowDown") || message.contains("503"), "{message}");
+}
+
+/// A request S3 answers with the bucket's region (`GetRegionRedirect`) is sent again there, with C++'s warning for a
+/// file's reads and a glob's listings; the files a glob found start in that region (`AppendMatchingFiles`'
+/// `s3_region`), and so does a file the database's metadata cache knows S3 redirected (`InitializeFromCacheEntry`).
+#[test]
+fn globs_and_reads_pass_on_the_region_s3_names() {
+    let server = TestServer::start();
+    for file in 0..5 {
+        server.put(&format!("bucket/dir/f{file}.csv"), format!("i\n{file}\n").into_bytes());
+    }
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let wrong_region = || server.behaviour.wrong_region_answers.swap(0, Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); SET enable_logging = true",
+            server.port
+        ))
+        .unwrap();
+    let warnings = |connection: &mut pintaildb::Connection| {
+        let result = connection
+            .query("SELECT message FROM pintaildb_logs() WHERE log_level = 'WARNING' ORDER BY timestamp")
+            .unwrap();
+        let messages: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        connection.query("CALL truncate_pintaildb_logs()").unwrap();
+        messages
+    };
+    let advice = "Consider setting the S3 region to this explicitly to avoid extra round-trips.";
+
+    // the glob's first listing goes to the secret's region and is sent again in the bucket's; the files it found are
+    // read in that region at once
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM read_csv('s3://bucket/dir/*.csv')"),
+        "10"
+    );
+    assert_eq!(wrong_region(), 1);
+    assert_eq!(
+        warnings(&mut connection),
+        [format!(
+            "Ran S3 glob \"s3://bucket/dir/\" from incorrect region \"us-east-1\" - retrying with updated region \
+             \"eu-west-1\".\n{advice}"
+        )]
+    );
+
+    // a file read alone: its HEAD goes to the secret's region, once, and the reads after it do not
+    assert_eq!(text(&mut connection, "SELECT i FROM 's3://bucket/dir/f3.csv'"), "3");
+    assert_eq!(wrong_region(), 1);
+    assert_eq!(
+        warnings(&mut connection),
+        [format!(
+            "Read S3 file \"s3://bucket/dir/f3.csv\" from incorrect region \"us-east-1\" - retrying with updated \
+             region \"eu-west-1\".\n{advice}"
+        )]
+    );
+
+    // the database's metadata cache keeps the region of what it knows: a later query starts in it
+    connection.query("SET enable_http_metadata_cache = true").unwrap();
+    assert_eq!(text(&mut connection, "SELECT i FROM 's3://bucket/dir/f4.csv'"), "4");
+    assert_eq!(wrong_region(), 1);
+    assert_eq!(text(&mut connection, "SELECT i FROM 's3://bucket/dir/f4.csv'"), "4");
+    assert_eq!(wrong_region(), 0);
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/dir/*.csv'"),
+        "10"
+    );
+    assert_eq!(wrong_region(), 1);
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/dir/*.csv'"),
+        "10"
+    );
+    // the listing is sent to the secret's region again (C++ keeps no region of a glob), the files are not
+    assert_eq!(wrong_region(), 1);
+    warnings(&mut connection);
+
+    // with the bucket's region set, nothing is corrected and nothing is said
+    connection.query("SET enable_http_metadata_cache = false").unwrap();
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM read_csv('s3://bucket/dir/*.csv')"),
+        "10"
+    );
+    assert_eq!(wrong_region(), 0);
+    assert!(warnings(&mut connection).is_empty());
+
+    // a warning is an error where warnings are errors
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    connection.query("SET warnings_as_errors = true").unwrap();
+    let message = error(&mut connection, "SELECT i FROM 's3://bucket/dir/f1.csv'");
+    assert!(message.contains("Read S3 file"), "{message}");
 }
 
 /// A `config` secret's refresh (`S3SecretBuilder::SetRefresh` and `SetRefreshInfo`, `TryRefreshS3Secret`), after

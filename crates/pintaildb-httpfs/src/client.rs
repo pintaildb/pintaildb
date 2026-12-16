@@ -160,6 +160,16 @@ impl std::fmt::Debug for Logger {
     }
 }
 
+impl Logger {
+    /// `PINTAILDB_LOG_WARNING(params.logger, message)`; nothing where there is no logger.
+    pub fn warn(&self, message: &str) -> pintaildb_common::Result<()> {
+        match &self.0 {
+            Some(logger) => logger.warn(message),
+            None => Ok(()),
+        }
+    }
+}
+
 impl PartialEq for Logger {
     fn eq(&self, _other: &Self) -> bool {
         true

@@ -23,12 +23,33 @@
   frame is read as its query, as a relation is. On its own connection it is made SQL on another connection to the
   database, so it doesn't see that connection's temporary tables or uncommitted changes.
 
+### Object storage
+
+- The files an S3 glob finds are read in the region S3 redirected the glob's listing to, as C++ reads them, rather
+  than each one sent to the configured region first: a glob of files in another region than `s3_region` costs one
+  redirected request, not one more for each file. A file read alone and redirected keeps its region in the database's
+  metadata cache (`enable_http_metadata_cache`), so a later query starts there.
+- C++'s warnings go to the log (`enable_logging`): `Read S3 file "…" from incorrect region …` and `Ran S3 glob "…"
+  from incorrect region …` when S3 redirects a read or a glob's listing, and `S3 throttled listing requests for glob
+  "…" - reducing concurrent list requests from N to M` when a glob lists fewer directories at once. With
+  `warnings_as_errors` they are errors.
+- An `http(s)://` server that answers a range request with the whole file has the file downloaded once for the
+  query: every handle of it in the query reads that copy, and a handle opened after sends no HEAD, where before each
+  handle asked again. The log says `Falling back to full file download for file '…'`. With
+  `auto_fallback_to_full_download = false` it is C++'s error (`Content-Length from server mismatches requested
+  range …`), and so it is for S3 files, which C++ never reads that way; a whole file of another size than its HEAD
+  said is C++'s error too.
+
 ### Performance
 
 - A GROUP BY whose keys are constant in a chunk, such as `filename`, a function of it or a hive partition column,
   finds the group once per chunk, and its counts, sums, minimums and maximums take the whole chunk at once rather
   than row by row. A count of each of 9 Parquet files' 189 M rows by `parse_filename(filename)` went from 0.7 s to
   0.1 s.
+- A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
+  a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
+  a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
+  faster, with a tenth less CPU (phase 655).
 - A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs
   once per chunk and gives a constant, instead of once per row (not for `random`, `uuid` and other volatile ones).
   Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (the C++
@@ -260,6 +281,10 @@
   directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
   deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running
   processes are kept. Not on Windows yet (phase 661).
+- A hash join that spilled to disk read each spilled partition back whole, and failed with an out-of-memory error
+  when the pool had no room for one, as when several joins of a query read theirs at once. A partition that doesn't
+  fit is now split into parts by more bits of its keys' hash, its probe rows too, and each part joins on its own
+  (up to four times; a key that many rows share can still be too large) (phase 663).
 - A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
   no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
   spills its rows to the temporary directory instead (phase 657).
