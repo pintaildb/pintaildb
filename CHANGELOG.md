@@ -25,6 +25,9 @@
 
 ### Performance
 
+- A GROUP BY of several small integer columns whose first rows have at most 16 groups keeps its groups in tables
+  again, which add each group's values together, rather than a state for every possible combination: TPC-H Q1 back
+  from 145 to 64 ms on one thread and from 26 to 13 ms on 8, as before the states by slot of phase 599 (phase 644).
 - On ARM, bit-packed DELTA_FOR integers whose frame is small (within 2^25 either way) add it to each value before
   the running sum, in 32 bits, and ALP doubles whose factor is 1 skip that product. A grouped sum and average over
   30 million rows of a file: about 2% less CPU at 1 and at 8 threads.
