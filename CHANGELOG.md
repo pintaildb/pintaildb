@@ -27,8 +27,8 @@
 
 - A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs
   once per chunk and gives a constant, instead of once per row (not for `random`, `uuid` and other volatile ones).
-  Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s, against 54 ms in the C++
-  baseline.
+  Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (the C++
+  baseline: 54 ms; most of the rest is the GROUP BY of a key that is constant in each chunk).
 - A GROUP BY of many groups on several threads keeps the rows of each thread's groups in the partition of their
   hash from the second time its table fills, where they stay until the merge reads them, rather than copying every
   group out of the table each time it fills; memory accounting no longer sums every block of a growing table with
