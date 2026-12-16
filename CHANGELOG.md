@@ -25,6 +25,10 @@
 
 ### Performance
 
+- A GROUP BY whose keys are constant in a chunk, such as `filename`, a function of it or a hive partition column,
+  finds the group once per chunk, and its counts, sums, minimums and maximums take the whole chunk at once rather
+  than row by row. A count of each of 9 Parquet files' 189 M rows by `parse_filename(filename)` went from 0.7 s to
+  0.1 s.
 - A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs
   once per chunk and gives a constant, instead of once per row (not for `random`, `uuid` and other volatile ones).
   Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (the C++
