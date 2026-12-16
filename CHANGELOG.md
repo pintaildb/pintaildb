@@ -39,9 +39,22 @@
   `auto_fallback_to_full_download = false` it is C++'s error (`Content-Length from server mismatches requested
   range …`), and so it is for S3 files, which C++ never reads that way; a whole file of another size than its HEAD
   said is C++'s error too.
+- `glob(...)` finds its files as the query runs, a page of an S3 listing at a time, as C++ does: `SELECT * FROM
+  glob('s3://bucket/**') LIMIT 10` lists only the first page of a large bucket, where it listed the whole bucket at
+  bind. `read_parquet` and the other readers still list a glob whole. EXPLAIN shows `glob(...)`, and a table function
+  a client registered, as a box named after the function with a `Function:` line, as C++ does, where it was
+  `Table Scan`.
 
 ### Performance
 
+- A hash join on several integer columns, or on one with `IS NOT DISTINCT FROM`, packs each row's values (and a bit
+  for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
+  in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
+  (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8 (phase 653).
+- A GROUP BY whose keys are constant in a chunk, such as `filename`, a function of it or a hive partition column,
+  finds the group once per chunk, and its counts, sums, minimums and maximums take the whole chunk at once rather
+  than row by row. A count of each of 9 Parquet files' 189 M rows by `parse_filename(filename)` went from 0.7 s to
+  0.1 s.
 - A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
   a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
   a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%

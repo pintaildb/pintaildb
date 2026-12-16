@@ -1574,6 +1574,83 @@ fn url_scheme_aliases_are_served_as_s3() {
 /// `S3GlobResult`'s strategy: a glob whose first page is dense in its directories lists by directory (`delimiter=/`),
 /// only those the pattern can match and several at once; `s3_list_concurrency` and `s3_allow_recursive_globbing`
 /// keep it flat; a throttled directory is listed once more, alone.
+/// `glob(...)` finds its files as it runs (`LazyMultiFileList`): a query that needs the first files lists only the
+/// pages that hold them.
+#[test]
+fn a_glob_lists_only_the_pages_a_query_needs() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    for file in 0..500 {
+        server.put(&format!("bucket/many/f{file:03}.csv"), b"i\n1\n".to_vec());
+    }
+    let b = &server.behaviour;
+    b.list_page_size.store(100, Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET s3_allow_recursive_globbing = false",
+            server.port
+        ))
+        .unwrap();
+    let mut files = |query: &str| {
+        b.lists.store(0, Ordering::SeqCst);
+        let result = connection.query(query).unwrap();
+        let found: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        (found, b.lists.load(Ordering::SeqCst))
+    };
+    let all: Vec<String> = (0..500)
+        .map(|file| format!("s3://bucket/many/f{file:03}.csv"))
+        .collect();
+    assert_eq!(
+        files("SELECT file FROM glob('s3://bucket/many/*.csv')"),
+        (all.clone(), 5)
+    );
+    assert_eq!(
+        files("SELECT file FROM glob('s3://bucket/many/*.csv') LIMIT 3"),
+        (all[..3].to_vec(), 1)
+    );
+    // the files of the second page need the first two
+    assert_eq!(
+        files("SELECT file FROM glob('s3://bucket/many/*.csv') LIMIT 2 OFFSET 150"),
+        (all[150..152].to_vec(), 2)
+    );
+    // a pattern that matches nothing on the first pages lists until it finds a file (`f` is the listing's prefix,
+    // what the wildcard matches is not)
+    assert_eq!(
+        files("SELECT file FROM glob('s3://bucket/many/f[4]*.csv') LIMIT 1"),
+        (all[400..401].to_vec(), 5)
+    );
+    // several patterns, in turn; a later one is not listed while an earlier one gives enough
+    assert_eq!(
+        files("SELECT file FROM glob(['s3://bucket/many/f[0]*.csv', 's3://bucket/many/f[1]*.csv']) LIMIT 1"),
+        (all[..1].to_vec(), 1)
+    );
+    assert_eq!(
+        files("SELECT count(*)::VARCHAR FROM glob(['s3://bucket/many/f[0]*.csv', 's3://bucket/many/f[1]*.csv'])"),
+        (vec!["200".to_string()], 10)
+    );
+    // EXPLAIN binds the call without listing
+    b.lists.store(0, Ordering::SeqCst);
+    let result = connection
+        .query("EXPLAIN SELECT file FROM glob('s3://bucket/many/*.csv')")
+        .unwrap();
+    let plan = result.value(1, 0).try_to_string().unwrap();
+    assert!(
+        plan.contains("Glob") && plan.contains("Function: GLOB") && plan.contains("~1 row"),
+        "{plan}"
+    );
+    assert_eq!(b.lists.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn globs_list_by_directory_when_directories_are_dense() {
     let server = TestServer::start();

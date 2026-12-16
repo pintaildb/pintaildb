@@ -19,6 +19,7 @@ pub mod exchange;
 pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
+pub mod glob_scan;
 pub mod group_table;
 pub mod gzip_writer;
 pub mod interrupt;
