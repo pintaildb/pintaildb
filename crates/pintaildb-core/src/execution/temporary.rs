@@ -15,7 +15,9 @@
 //! counted yet.
 //!
 //! The files go to `temp_directory`, which is made when the first one is and removed when the
-//! query is done, if it was made for it. A file is removed once nothing reads it.
+//! query is done, if it was made for it. A file is removed once nothing reads it. A process that is killed removes
+//! none of its files: the first query of a process that uses a directory deletes what processes that have ended left
+//! there ([`remove_stale_spill_files`]).
 
 use crate::storage::block_manager::DEFAULT_BLOCK_ALLOC_SIZE;
 use crate::storage::buffer_pool::{BufferPool, Offloadable};
@@ -33,7 +35,7 @@ use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -135,6 +137,9 @@ pub fn forced_spill_from_environment() -> bool {
 
 impl QueryMemory {
     pub fn new(pool: Arc<BufferPool>, directory: Option<PathBuf>, max_temp_size: Option<u64>) -> Arc<Self> {
+        if let Some(directory) = &directory {
+            remove_stale_spill_files_once(directory);
+        }
         pool.set_temporary_directory(directory.clone());
         Arc::new(Self {
             pool,
@@ -589,6 +594,65 @@ impl Drop for QueryMemory {
             let _ = std::fs::remove_dir(directory);
         }
     }
+}
+
+/// Deletes the spill files in `directory` of processes that have ended, and says how many it deleted. Their names
+/// carry the process's id (`pintail_temp_storage_<pid>_<n>.tmp`); a process that was killed, by the system when it ran
+/// out of memory say, left them, as only a file's owner removes it when done with it. The files of this process and of
+/// any process still running are kept, and so is any other file. Where it cannot tell whether a process runs (not on
+/// Unix), it deletes nothing.
+pub fn remove_stale_spill_files(directory: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    let own = std::process::id();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(pintaildb_common::SPILL_FILE_PREFIX))
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let Some((pid, number)) = rest.split_once('_') else {
+            continue;
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if pid != own && !process_alive(pid) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// [`remove_stale_spill_files`], the first time this process uses `directory`.
+fn remove_stale_spill_files_once(directory: &Path) {
+    static CLEANED: std::sync::OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = std::sync::OnceLock::new();
+    let key = std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf());
+    if CLEANED.get_or_init(Default::default).lock().insert(key) {
+        remove_stale_spill_files(directory);
+    }
+}
+
+/// Whether process `pid` is running: a signal 0 to it finds it, or finds it is another user's.
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) else {
+        return true;
+    };
+    !matches!(rustix::process::test_kill_process(pid), Err(rustix::io::Errno::SRCH))
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    true
 }
 
 /// Microseconds since the epoch.
@@ -1267,5 +1331,45 @@ mod tests {
         }
         let error = file.write(&chunk).unwrap_err().to_string();
         assert!(error.contains("max_temp_directory_size"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_spill_files_of_ended_processes_are_removed() {
+        let directory = std::env::temp_dir().join(format!("pintail-stale-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        // a process that has ended, and one that runs
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let ended_pid = ended.id();
+        ended.wait().unwrap();
+        let mut running = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let prefix = pintaildb_common::SPILL_FILE_PREFIX;
+        let own = std::process::id();
+        let names = [
+            format!("{prefix}{ended_pid}_0.tmp"),
+            format!("{prefix}{ended_pid}_17.tmp"),
+            format!("{prefix}{}_0.tmp", running.id()),
+            format!("{prefix}{own}_0.tmp"),
+            format!("{prefix}{ended_pid}_x.tmp"),
+            format!("{prefix}{ended_pid}_0.txt"),
+            "other.tmp".to_string(),
+        ];
+        for name in &names {
+            std::fs::write(directory.join(name), b"spilled").unwrap();
+        }
+        let removed = remove_stale_spill_files(&directory);
+        running.kill().unwrap();
+        running.wait().unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut expected = names[2..].to_vec();
+        expected.sort();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(left, expected);
     }
 }
