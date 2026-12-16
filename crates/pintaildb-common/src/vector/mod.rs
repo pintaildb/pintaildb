@@ -4,6 +4,7 @@
 mod buffer;
 mod cache;
 mod chunk;
+pub mod codec;
 mod copy;
 mod gather;
 mod selection;
@@ -1094,6 +1095,10 @@ fn gather(source: &Vector, sel: &SelectionVector, count: usize) -> Flat {
     }
     // Resolve dictionaries down to the flat/constant vector holding the values.
     let (base, sel) = resolve(source, sel, count);
+    // a dictionary over a sequence, as a filter leaves rowids: the selected rows come from the sequence
+    if matches!(base.repr, Repr::Sequence { .. }) {
+        return gather(base, &sel, count);
+    }
     let src = base.flat_ref();
     let row_sel = if matches!(base.repr, Repr::Constant(_)) {
         SelectionVector::Zero

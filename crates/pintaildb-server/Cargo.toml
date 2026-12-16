@@ -43,6 +43,8 @@ http-body-util = "0.1"
 webpki-roots = "1"
 
 [dev-dependencies]
+# the chunk codec, which the chunk_codec example times against Arrow IPC
+pintaildb-common.workspace = true
 pintaildb-httpfs = { workspace = true, features = ["test-server"] }
 serde_json = "1"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1"] }
