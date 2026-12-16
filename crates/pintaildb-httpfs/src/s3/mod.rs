@@ -22,7 +22,9 @@
 //!
 //! A glob lists as [`glob`] says: flat, or by directory, several at once, where the first page is dense.
 //!
-//! Differences from C++, for now: S3's retryable error codes in 4xx answers are not retried.
+//! What S3 says to retry is retried as C++ does: the client retries a 400 `RequestTimeout`, a 429 and a 5xx for the
+//! idempotent requests (`retry_timeout`), and completing a multipart upload is sent again on a retryable answer
+//! (`retry_received_response`).
 
 pub mod auth;
 pub mod endpoint;
