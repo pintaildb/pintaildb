@@ -358,7 +358,7 @@ In `crates/pintaildb-core/src/execution/exchange/`:
   thread of their own (phase 636). A query that stops reading fails the exchanges, so the fragments stop. Mark joins and keys of different types are not partitioned, and join filters into scans are
   left out in this mode, as each copy would set them from its own partition.
 
-Not built yet: range partitioning, frames (a frame is one chunk today), the chunk codec of §5.4, the replay
+Not built yet: frames (a frame is one chunk today), the chunk codec of §5.4, the replay
 window (frames are acknowledged as soon as they are read), exact sizes of string data in the byte cap, and
 the distributed planner of §4, which will place exchanges itself.
 
@@ -795,6 +795,15 @@ the others), then reads slowly. It passes only if no paused producer holds a wor
 more than its cap and one morsel for each producer thread (`InMemoryTransport::peak_bytes`). Made to fail on purpose,
 it does: a producer that waits on its worker for room fails the probe, and one that never pauses held 1.6 MB.
 
+**Phase 641: range partitioning.** `Partitioning::Range(RangeBounds)`: sort columns with their order and NULL order,
+and bounds that are sort keys (`pintaildb_common::sort_key`, which compare as bytes). The sink encodes each chunk's
+keys at once and binary-searches the bounds per row, so equal keys meet in one partition and the partitions, read in
+order, give the keys in order. `RangeBounds::from_sample` takes the keys at each `1 / N` of a sorted sample, one bound
+for keys that repeat. `EXPLAIN` shows `Range: #0 ASC NULLS LAST (3 bounds)`. Unit tests cover the bounds of a sample,
+DESC with NULLs first, repeated keys, no sample, and a parallel exchange of 40,000 rows into four partitions of
+about a quarter each, in order. No plan uses it yet: distributed sort (phase 5) needs the sample, local sorts and a
+gather that reads the partitions in order, so the forced corpus does not reach it.
+
 **What was not checked.**
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
@@ -811,8 +820,9 @@ it does: a producer that waits on its worker for room fails the probe, and one t
    forced corpus:
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
-4. Finish phase 2, in this order (the streaming gather is phase 636, the slow-consumer test phase 639): range
-   partitioning; the chunk codec with exact sizes and 256 KB–1 MB frames, and its benchmark against Arrow IPC; two-phase aggregates and forced spill in forced mode.
+4. Finish phase 2, in this order (the streaming gather is phase 636, the slow-consumer test phase 639, range
+   partitioning phase 641): the chunk codec with exact sizes and 256 KB–1 MB frames, and its benchmark against
+   Arrow IPC; two-phase aggregates and forced spill in forced mode.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 

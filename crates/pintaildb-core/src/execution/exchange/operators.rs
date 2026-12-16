@@ -6,6 +6,7 @@ use crate::execution::interrupt;
 use crate::execution::physical::{LocalSinkState, PhysicalOperator, SourceState};
 use pintaildb_common::Result;
 use pintaildb_common::hash::{combine_hash, hash_vector};
+use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::{DataChunk, SelectionVector};
 use std::sync::Arc;
@@ -60,8 +61,8 @@ impl PhysicalExchangeSink {
                     writable &= self.transport.push(self.id, partition, chunk.clone())?;
                 }
             }
-            Partitioning::Hash(keys) => {
-                for (partition, rows) in self.split(chunk, keys)?.into_iter().enumerate() {
+            Partitioning::Hash(_) | Partitioning::Range(_) => {
+                for (partition, rows) in self.split(chunk)?.into_iter().enumerate() {
                     if rows.is_empty() {
                         continue;
                     }
@@ -80,14 +81,24 @@ impl PhysicalExchangeSink {
         Ok(writable)
     }
 
-    /// The rows of `chunk` for each partition, by the hash of the `keys` columns.
-    fn split(&self, chunk: &DataChunk, keys: &[usize]) -> Result<Vec<Vec<u32>>> {
+    /// The rows of `chunk` for each partition, by the hash of the key columns or the ranges of their sort keys.
+    fn split(&self, chunk: &DataChunk) -> Result<Vec<Vec<u32>>> {
         let count = chunk.len();
         let mut rows = vec![Vec::new(); self.partitions];
         if self.partitions == 1 {
             rows[0] = (0..count as u32).collect();
             return Ok(rows);
         }
+        let keys = match &self.partitioning {
+            Partitioning::Hash(keys) => keys,
+            Partitioning::Range(ranges) => {
+                for (row, partition) in ranges.partitions(chunk, count)?.into_iter().enumerate() {
+                    rows[partition].push(row as u32);
+                }
+                return Ok(rows);
+            }
+            Partitioning::Broadcast | Partitioning::Gather => unreachable!("only hash and range exchanges split rows"),
+        };
         let (first, rest) = keys.split_first().expect("a hash exchange has keys");
         let mut hashes = hash_vector(chunk.column(*first), count)?;
         for &key in rest {
@@ -105,6 +116,16 @@ impl PhysicalExchangeSink {
     }
 }
 
+/// `ASC NULLS LAST` and the like, for `EXPLAIN`.
+fn order_text(order: OrderModifiers) -> &'static str {
+    match (order.order, order.nulls) {
+        (OrderType::Ascending, NullOrder::NullsFirst) => "ASC NULLS FIRST",
+        (OrderType::Ascending, NullOrder::NullsLast) => "ASC NULLS LAST",
+        (OrderType::Descending, NullOrder::NullsFirst) => "DESC NULLS FIRST",
+        (OrderType::Descending, NullOrder::NullsLast) => "DESC NULLS LAST",
+    }
+}
+
 impl PhysicalOperator for PhysicalExchangeSink {
     fn name(&self) -> &'static str {
         "EXCHANGE_SINK"
@@ -117,6 +138,14 @@ impl PhysicalOperator for PhysicalExchangeSink {
             }
             Partitioning::Broadcast => "Broadcast".to_string(),
             Partitioning::Gather => "Gather".to_string(),
+            Partitioning::Range(ranges) => {
+                let keys: Vec<String> = ranges
+                    .keys
+                    .iter()
+                    .map(|(k, order)| format!("#{k} {}", order_text(*order)))
+                    .collect();
+                format!("Range: {} ({} bounds)", keys.join(", "), ranges.bounds.len())
+            }
         };
         vec![
             partitioning,
