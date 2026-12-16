@@ -47,6 +47,10 @@
 
 ### Performance
 
+- The parts of a TIMESTAMP (`year`, `month`, `hour`, `dayofweek`, `date_part('…', ts)`, `extract`, …) and
+  `date_trunc('…', ts)` with a constant part are worked out on the column's numbers, the part's name read once per
+  chunk, rather than a value at a time. A GROUP BY of `date_trunc('month', ts)` over 189 M rows went from 3.1 s to
+  0.6 s, of `dayofweek(ts), hour(ts)` from 2.8 s to 0.6 s.
 - The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
   thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
   `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).
