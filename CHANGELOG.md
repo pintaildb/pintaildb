@@ -25,6 +25,11 @@
 
 ### Performance
 
+- A `GROUP BY` that spilled to disk aggregates its spilled partitions on all threads, each partition on one thread,
+  instead of one after another on one. While threads spill, a thread writes out the rows it gathered without holding
+  up the others adding to that partition, and spill files close between writes when the open ones pass a quarter of
+  the process's file descriptors. ClickBench Q34 and Q35 at a 6 GB limit on 16 threads: 7.9 to 4.9 s and 8.2 to
+  4.9 s.
 - When threads' groups are put together after a `GROUP BY`, a group whose hash no other thread's group has goes
   straight to the output, without a hash table to find it in: most groups are in one thread's rows only. TPC-DS SF1
   Q23 at 8 threads: 111 to 106 ms, with 6% fewer cycles.
