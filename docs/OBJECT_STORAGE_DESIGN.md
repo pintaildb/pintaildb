@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -765,7 +765,31 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
 - Left: C++'s warning when S3 throttles the window down, and its region warning of a glob (no log of the context
   here, only the HTTP log); C++ gives the files a glob found the region S3 redirected it to (`s3_region`), which
   opening each one learns again here (all three done in phase 665); C++ expands a glob lazily, a page at a time, where
-  this lists it whole (done for `glob(...)` in phase 670; the readers still list it whole).
+  this lists it whole (done for `glob(...)` in phase 670 and `read_parquet` in phase 676; `read_csv` and `read_json` still list it whole).
+
+**Done, phase 676:** `read_parquet` finds its files as they are asked for, as C++'s `MultiFileReader` reads a
+`GlobMultiFileList`.
+- `ParquetScanData.files` is a `FileList` (`execution/multi_file.rs`), shared by the bind, the plan and the scan: its
+  patterns in turn, a remote glob listed a page at a time (`FileSystem::glob_files`), anything else found at once.
+  `get(i)` lists as far as file `i` (`GetFile`), `count(n)` until `n` are found (`GetFileCount`), `found(i)` only
+  what was found (`FETCH_IF_AVAILABLE`), and `all()` the rest (`GetAllFiles`).
+- The bind reads the schema of the first file only. Hive partitions are detected from the first file's path, and
+  every file is listed only when that path has partitions or partitioning is asked for
+  (`AutoDetectHivePartitioningInternal`); `union_by_name` lists them all, for their schemas. A pattern that finds
+  nothing is the bind's error while the first file is looked for, the scan's after.
+- The cardinality estimate counts up to 500 files, twice that when there are more (`GetFileCount(500)`); the
+  statistics, which are only of files the bind opened, count up to `maximum_files_for_stats`.
+- A scan on one thread (a `LIMIT`) takes the next file as it comes to it, and opens ahead only the files found
+  already. A scan on several threads lists every file, as it hands out the row groups of every file at once.
+- Filters on hive partitions or the file name list every file to leave some out (`ComplexFilterPushdown`), but only
+  when a filter reads such a column; `column_statistics` of files too. EXPLAIN (SQL) and plan serialization name every
+  file.
+- Tests: `read_parquet_lists_and_opens_only_the_files_a_query_needs` in `crates/pintaildb/tests/s3.rs`: 1200 files of
+  100 a page; `count(*)` lists 12 pages and reads every file, `LIMIT 3` lists one page and opens no more than it found;
+  a hive-partitioned glob and `union_by_name` list every page; a pattern that finds nothing fails the bind, or the
+  scan when it is not the first.
+- Left: `read_csv` and `read_json` still list a glob whole at bind; a scan on several threads still lists every file
+  before its first row (the executor gives morsels out by a count known at the start).
 
 **Done, phase 670:** `glob(...)` finds its files as it runs, a page of S3's listing at a time, as C++'s
 `GlobMultiFileList` (a `LazyMultiFileList`) does.

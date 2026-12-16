@@ -262,16 +262,7 @@ pub(super) fn file_list(value: &Value, function: &str) -> Result<Vec<(String, bo
 
 /// The files of `pattern`, or the file itself when it is taken as it is (`GlobMultiFileList::ExpandNextPath`).
 pub(super) fn expand_file(pattern: &str, literal: bool, extension: &str) -> Result<Vec<String>> {
-    if !literal {
-        return file_system::try_glob_or_directory(pattern, extension);
-    }
-    if pintaildb_common::file_system::is_remote(pattern) || std::path::Path::new(pattern).is_file() {
-        return Ok(vec![pattern.to_string()]);
-    }
-    Err(Error::new(
-        ErrorKind::Io,
-        format!("Cannot open file \"{pattern}\": No such file or directory"),
-    ))
+    file_system::expand_file(pattern, literal, extension)
 }
 
 /// The named parameters of `read_csv` (`ReadCSVAddNamedParameters` and `MultiFileReader::AddParameters`),
@@ -3522,6 +3513,16 @@ pub fn reader_hive_columns(
 
 /// The hive partition columns of `files` (`AutoDetectHivePartitioning` and `MultiFileReader::BindOptions`), by
 /// key: also those the files have as a column, which they override.
+/// Whether [`hive_partition_columns`] needs every file, given the first: not when hive partitioning is off, nor when
+/// it is detected and the first file's path has no partitions (`AutoDetectHivePartitioningInternal` stops there).
+pub(super) fn hive_needs_all_files(first: &str, options: &HiveOptions) -> bool {
+    let detected = options.wanted.is_none() && options.types.is_empty();
+    match options.wanted {
+        Some(false) => false,
+        _ => !(detected && sorted_parts(first).is_empty()),
+    }
+}
+
 pub(super) fn hive_partition_columns(files: &[String], options: &HiveOptions) -> Result<Vec<(String, LogicalType)>> {
     let invalid = |message: String| Error::new(ErrorKind::InvalidInput, message);
     let Some(first_file) = files.first() else {

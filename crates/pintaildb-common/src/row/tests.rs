@@ -528,5 +528,16 @@ fn partitioned_rows_keep_each_partition_in_order() {
             }
             at = to;
         }
+        // rows out of the partition's order, after rows a chunk has already; the chunk keeps their strings
+        let ids: Vec<u32> = (0..part.len() as u32).rev().step_by(3).take(500).collect();
+        let mut target = DataChunk::with_capacity(&types, 5 + ids.len());
+        part.gather_rows_into(&ids, &mut target, 5);
+        target.set_len(5 + ids.len());
+        drop(part);
+        for (i, &id) in ids.iter().enumerate() {
+            let (number, text) = &want[id as usize];
+            assert_eq!(&target.column(0).get_value(5 + i), number);
+            assert_eq!(&target.column(1).get_value(5 + i), text);
+        }
     }
 }
