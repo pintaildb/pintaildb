@@ -35,6 +35,8 @@ struct State {
     partitions: Vec<Partition>,
     /// the bytes of the frames held, of all partitions
     held: usize,
+    /// the most `held` has been
+    peak: usize,
     producers_left: usize,
     failure: Option<String>,
 }
@@ -81,6 +83,11 @@ impl InMemoryTransport {
         Self::default()
     }
 
+    /// The most bytes exchange `id` has held at once: its cap, and what producers sent past it before they paused.
+    pub fn peak_bytes(&self, id: ExchangeId) -> Result<usize> {
+        Ok(self.exchange(id)?.state.lock().peak)
+    }
+
     fn exchange(&self, id: ExchangeId) -> Result<Arc<Exchange>> {
         self.exchanges
             .lock()
@@ -103,6 +110,7 @@ impl ExchangeTransport for InMemoryTransport {
                 spec,
                 partitions: (0..spec.partitions).map(|_| Partition::default()).collect(),
                 held: 0,
+                peak: 0,
                 producers_left: spec.producers,
                 failure: None,
             }),
@@ -137,6 +145,7 @@ impl ExchangeTransport for InMemoryTransport {
         target.statistics.bytes += bytes as u64;
         target.frames.push_back((chunk, bytes));
         state.held += bytes;
+        state.peak = state.peak.max(state.held);
         let writable = state.writable();
         drop(state);
         exchange.changed.notify_all();
