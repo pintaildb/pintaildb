@@ -74,6 +74,11 @@ struct Args {
     #[arg(long)]
     allow_failures: bool,
 
+    /// Run pintail with forced exchanges of this many partitions (`PINTAILDB_FORCE_EXCHANGE`); results that show the
+    /// plan are not checked, and rows without ORDER BY may come in any order. Needs --isolate.
+    #[arg(long, value_name = "N")]
+    force_exchange: Option<usize>,
+
     /// Run each file in a child process, so an engine crash or hang fails only that file.
     #[arg(long)]
     isolate: bool,
@@ -190,6 +195,7 @@ fn main() -> ExitCode {
             scratch: scratch.clone(),
             continue_on_failure: args.continue_on_failure,
             vector_size: 2048,
+            any_order: args.force_exchange.is_some(),
         };
         let index = worker[0].parse().unwrap_or(0);
         let engine = match with_diff(&args, engine, diff_out, &worker[1]) {
@@ -225,7 +231,13 @@ fn main() -> ExitCode {
         scratch: std::env::temp_dir().join(format!("pintail-sqllogictest-{}", std::process::id())),
         continue_on_failure: args.continue_on_failure,
         vector_size: 2048,
+        any_order: args.force_exchange.is_some(),
     };
+    if args.force_exchange.is_some() && !args.isolate {
+        // the engine reads the setting once per process, from its environment
+        eprintln!("error: --force-exchange needs --isolate");
+        return ExitCode::from(2);
+    }
     let jobs = args
         .jobs
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
@@ -305,7 +317,18 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let regressions = report::regressions(&known, &reports);
+        let mut regressions = report::regressions(&known, &reports);
+        if args.force_exchange.is_some() {
+            // what differs with forced exchanges for a reason that isn't a bug
+            let differences = path.with_file_name("forced_exchange_differences.txt");
+            let differences = std::fs::read_to_string(&differences).unwrap_or_default();
+            let expected: std::collections::HashSet<&str> = differences
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect();
+            regressions.retain(|file| !expected.contains(file));
+        }
         if !regressions.is_empty() {
             println!(
                 "\n{} regressions (listed in {} but not passing):",
@@ -428,6 +451,12 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
         .stderr(Stdio::piped());
     if args.continue_on_failure {
         command.arg("--continue-on-failure");
+    }
+    if let Some(partitions) = args.force_exchange {
+        command
+            .arg("--force-exchange")
+            .arg(partitions.to_string())
+            .env("PINTAILDB_FORCE_EXCHANGE", partitions.to_string());
     }
     if let Some(kind) = args.diff_against {
         command

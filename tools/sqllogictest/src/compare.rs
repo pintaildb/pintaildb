@@ -42,7 +42,7 @@ pub fn sort_values(style: SortStyle, values: &mut Vec<String>, ncols: usize) -> 
             values.sort();
             Ok(())
         }
-        SortStyle::RowSort => {
+        SortStyle::RowSort | SortStyle::AnyOrder => {
             if ncols == 0 || !values.len().is_multiple_of(ncols) {
                 return Err(format!(
                     "Failed to sort query result - result is not aligned. Found {} rows with {} columns",
