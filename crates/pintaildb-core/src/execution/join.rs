@@ -1903,7 +1903,9 @@ impl PhysicalJoin {
 
     /// The build rows in memory grew by `bytes`: they are taken from the limit, or partitions go to their files
     /// when the join can spill and has enough rows for it to pay; otherwise the build holds them past its part of
-    /// the limit, or fails with the out-of-memory error when the pool has no room for them.
+    /// the limit. When the pool has no room for them either, a join that can spill spills however few rows it has
+    /// (the pool may be full of other data, or the build split among the partitions of an exchange); one that can't
+    /// fails with the out-of-memory error.
     fn charge(&self, build: &mut JoinBuild, bytes: usize) -> Result<()> {
         match &self.spill {
             Some(_) if bytes == 0 => {}
@@ -1912,9 +1914,11 @@ impl PhysicalJoin {
                     build.reserved += bytes;
                 } else if build.count >= MIN_SPILL_ROWS {
                     self.spill_partitions(build, spill)?;
-                } else {
-                    self.memory.hold(bytes)?;
+                } else if self.memory.hold(bytes).is_ok() {
                     build.reserved += bytes;
+                } else {
+                    // the pool's out-of-memory error: the rows, this chunk's among them, go to files instead
+                    self.spill_partitions(build, spill)?;
                 }
             }
             None => {

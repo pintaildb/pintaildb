@@ -248,6 +248,9 @@
 
 ### Fixes
 
+- A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
+  no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
+  spills its rows to the temporary directory instead (phase 657).
 - A correlated subquery whose join spilled to disk lost the rows of the partitions it spilled: under a tight
   `memory_limit`, `SELECT a.i, (SELECT b.x FROM b WHERE b.x = a.i) FROM a` could return half of `a`'s rows. The join
   inside a DELIM join now gives them after its input, as other joins do (phase 651).
