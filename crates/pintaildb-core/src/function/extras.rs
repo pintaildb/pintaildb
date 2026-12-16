@@ -797,6 +797,9 @@ fn temporal_series(args: &DataChunk, result: &mut Vector) -> Result<()> {
     row_wise(args, result, |row| temporal_values(row, &child, true))
 }
 
+/// The most values a temporal `range` list holds before it fails as too large.
+const TEMPORAL_LIST_LIMIT: usize = 100_000_000;
+
 fn temporal_values(row: &[Value], child: &LogicalType, inclusive: bool) -> Result<Value> {
     if row.iter().any(Value::is_null) {
         return Ok(Value::null(LogicalType::list(child.clone())));
@@ -834,6 +837,27 @@ fn temporal_values(row: &[Value], child: &LogicalType, inclusive: bool) -> Resul
         Some(clock) => clock.add(current, *step),
         None => super::dates::add_interval(current, *step),
     };
+    // a series too long for a list fails before any of it is built: constant folding (an EXPLAIN too) would
+    // otherwise fill memory with `Value`s up to the limit, only to drop them for the error
+    if step.months == 0 {
+        // a day is 24 hours without a zone; with one, at most 48 (a DST shift, a skipped or repeated date)
+        let day = if zone.is_some() {
+            2 * MICROS_PER_DAY
+        } else {
+            MICROS_PER_DAY
+        };
+        let longest_step = i128::from(step.days).abs() * i128::from(day) + i128::from(step.micros).abs();
+        // a step away from the end gives no values
+        let span = if forward {
+            i128::from(stop) - i128::from(start)
+        } else {
+            i128::from(start) - i128::from(stop)
+        };
+        let fewest = span.max(0) / longest_step;
+        if fewest > TEMPORAL_LIST_LIMIT as i128 {
+            return Err(invalid("Lists larger than 2^32 elements are not supported"));
+        }
+    }
     let mut items = Vec::new();
     let mut current = start;
     while (forward && (current < stop || (inclusive && current == stop)))
@@ -844,7 +868,7 @@ fn temporal_values(row: &[Value], child: &LogicalType, inclusive: bool) -> Resul
         } else {
             Value::timestamp(Timestamp(current))
         });
-        if items.len() > 100_000_000 {
+        if items.len() > TEMPORAL_LIST_LIMIT {
             return Err(invalid("Lists larger than 2^32 elements are not supported"));
         }
         // the next value outside of the timestamp range ends the series
