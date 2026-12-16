@@ -20,6 +20,75 @@ pub struct ColumnDataCollection {
     count: usize,
 }
 
+/// The rows of several collections one after another, as one collection whose chunks are all full but the last: where
+/// the rows of each of its chunks come from, so that the chunks can be made apart from each other, on threads
+/// ([`Self::build`]), and then put together ([`Self::finish`]).
+#[derive(Debug)]
+pub struct Concat {
+    types: Vec<LogicalType>,
+    parts: Vec<ColumnDataCollection>,
+    /// for each chunk: the pieces it is of, as (part, chunk of the part, first row, rows)
+    pieces: Vec<Vec<(usize, usize, usize, usize)>>,
+}
+
+impl Concat {
+    pub fn new(types: Vec<LogicalType>, parts: Vec<ColumnDataCollection>) -> Self {
+        let mut pieces: Vec<Vec<(usize, usize, usize, usize)>> = Vec::new();
+        let mut filled = STANDARD_VECTOR_SIZE;
+        for (part, collection) in parts.iter().enumerate() {
+            assert_eq!(collection.types, types, "concatenated collections have different types");
+            for (index, chunk) in collection.chunks.iter().enumerate() {
+                let mut done = 0;
+                while done < chunk.len() {
+                    if filled == STANDARD_VECTOR_SIZE {
+                        pieces.push(Vec::new());
+                        filled = 0;
+                    }
+                    let n = (chunk.len() - done).min(STANDARD_VECTOR_SIZE - filled);
+                    pieces.last_mut().expect("just pushed").push((part, index, done, n));
+                    done += n;
+                    filled += n;
+                }
+            }
+        }
+        Self { types, parts, pieces }
+    }
+
+    /// How many chunks the rows make.
+    pub fn chunk_count(&self) -> usize {
+        self.pieces.len()
+    }
+
+    /// Chunk `index`: a chunk of a part that it is all of, shared, and else its rows copied as [`ColumnDataCollection::append`]
+    /// copies them.
+    pub fn build(&self, index: usize) -> DataChunk {
+        let pieces = &self.pieces[index];
+        if let [(part, chunk, 0, rows)] = pieces[..] {
+            let source = &self.parts[part].chunks[chunk];
+            if rows == source.len() {
+                return source.clone();
+            }
+        }
+        let mut target = DataChunk::new(&self.types);
+        let mut offset = 0;
+        for &(part, chunk, first, rows) in pieces {
+            let source = &self.parts[part].chunks[chunk];
+            for (column, source) in target.columns_mut().iter_mut().zip(source.columns()) {
+                column.copy_range_from(source, first, rows, offset, StringCopy::Deep);
+            }
+            offset += rows;
+        }
+        target.set_len(offset);
+        target
+    }
+
+    /// The collection of `chunks`, [`Self::build`] of each chunk in its order.
+    pub fn finish(self, chunks: Vec<DataChunk>) -> ColumnDataCollection {
+        assert_eq!(chunks.len(), self.pieces.len(), "a chunk of the rows is missing");
+        ColumnDataCollection::from_chunks(self.types, chunks)
+    }
+}
+
 /// Hands out chunk indexes to threads scanning the same collection
 /// (`ColumnDataParallelScanState`).
 #[derive(Debug, Default)]
@@ -327,6 +396,56 @@ impl fmt::Display for ColumnDataCollection {
 mod tests {
     use super::*;
     use crate::vector::{SelectionVector, Vector};
+
+    /// The chunks a concatenation builds are those that combining the parts one after another gives: of parts that end
+    /// on partial chunks, of empty parts, and of a part of full chunks only.
+    #[test]
+    fn concat_is_combine() {
+        for sizes in [
+            vec![1000, 3000, 7, 0, 2048, 5000],
+            vec![2048, 4096],
+            vec![0],
+            vec![3, 2045, 1],
+        ] {
+            let parts: Vec<ColumnDataCollection> = sizes
+                .iter()
+                .scan(0i64, |first, &rows| {
+                    let mut part = ColumnDataCollection::new(vec![LogicalType::BIGINT, LogicalType::VARCHAR]);
+                    let mut done = 0;
+                    while done < rows {
+                        let n = (rows - done).min(700);
+                        let mut chunk = DataChunk::new(&[LogicalType::BIGINT, LogicalType::VARCHAR]);
+                        for row in 0..n {
+                            let value = *first + (done + row) as i64;
+                            chunk.columns_mut()[0]
+                                .set_value(row, &Value::bigint(value))
+                                .expect("a BIGINT");
+                            chunk.columns_mut()[1]
+                                .set_value(row, &Value::varchar(format!("a fairly long string {value}")))
+                                .expect("a VARCHAR");
+                        }
+                        chunk.set_len(n);
+                        part.append(&chunk);
+                        done += n;
+                    }
+                    *first += rows as i64;
+                    Some(part)
+                })
+                .collect();
+            let mut combined = ColumnDataCollection::new(vec![LogicalType::BIGINT, LogicalType::VARCHAR]);
+            for part in &parts {
+                combined.append_collection(part);
+            }
+            let concat = Concat::new(vec![LogicalType::BIGINT, LogicalType::VARCHAR], parts);
+            let chunks = (0..concat.chunk_count()).map(|index| concat.build(index)).collect();
+            let concatenated = concat.finish(chunks);
+            assert_eq!(concatenated.len(), combined.len());
+            assert_eq!(concatenated.chunk_count(), combined.chunk_count());
+            for row in 0..combined.len() {
+                assert_eq!(concatenated.row(row), combined.row(row));
+            }
+        }
+    }
 
     fn chunk_of(start: i32, n: usize) -> DataChunk {
         let mut chunk = DataChunk::with_capacity(&[LogicalType::INTEGER, LogicalType::VARCHAR], n.max(1));

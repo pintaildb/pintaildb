@@ -2962,6 +2962,9 @@ impl CteFanout {
     }
 }
 
+/// From how many rows the morsels a CTE's threads sank are put together on threads.
+const PARALLEL_CTE_ROWS: usize = 1 << 16;
+
 impl PhysicalMaterializedCte {
     pub fn new(
         types: Vec<LogicalType>,
@@ -3011,8 +3014,28 @@ impl PhysicalMaterializedCte {
         }
         batches.sort_by_key(|(batch, _)| *batch);
         let mut target = self.target(input).lock();
-        for (_, rows) in batches {
-            target.combine(rows);
+        let rows: usize = batches.iter().map(|(_, rows)| rows.len()).sum();
+        let threads = super::temporary::current().threads();
+        if threads < 2 || rows < PARALLEL_CTE_ROWS {
+            for (_, rows) in batches {
+                target.combine(rows);
+            }
+            return;
+        }
+        // many rows, of morsels that end on partial chunks, which one thread would copy after each other: the
+        // chunks they make are made on the query's threads
+        let types = target.types().to_vec();
+        let parts = std::iter::once(std::mem::replace(
+            &mut *target,
+            ColumnDataCollection::new(types.clone()),
+        ))
+        .chain(batches.into_iter().map(|(_, rows)| rows))
+        .collect();
+        let concat = pintaildb_common::column_data::Concat::new(types.clone(), parts);
+        match super::workers::parts(threads, concat.chunk_count(), |index| Ok(concat.build(index))) {
+            Ok(chunks) => *target = concat.finish(chunks),
+            // stopped: the query fails anyway, and its rows are not read
+            Err(_) => *target = ColumnDataCollection::new(types),
         }
     }
 }

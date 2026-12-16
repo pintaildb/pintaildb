@@ -32,6 +32,13 @@
   the same pass, and a parallel scan of a database file lets go of each chunk before reading the next, so its column
   readers fill the same buffers again instead of zeroing new ones for every chunk. A grouped sum and average over 30
   million rows of a file: 1 thread 144 → 118 ms; 8 threads 153 → 136 ms of CPU, 34 → 27 ms.
+- A materialized CTE of at least 65,536 rows that its threads sank puts their morsels together on all threads, where
+  one thread copied them after each other. TPC-DS SF1 at 8 threads: Q67 187 to 144 ms, Q70 41 to 33, Q14 124 to 109.
+- A query that joins Parquet scans works out the statistics of their columns once, and only of the columns it
+  reads: join ordering, the estimates of the join filters and of compressed materialization each worked them out
+  again, for every column of the files. A self-join of ClickBench's `hits.parquet` takes 83 → 23 ms, and a join of
+  it to a grouped subquery of it 149 → 50 ms.
+
 - The optimizer works out the statistics of a Parquet scan's columns from the footers only for the columns the
   query reads, through views of all of a file's columns too; it did every column of every row group, in each of its
   three passes that use them. On ClickBench's `hits.parquet` (105 columns, 226 row groups) every query takes about
