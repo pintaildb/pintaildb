@@ -11,9 +11,9 @@
 
 use super::buffer_manager::BufferManager;
 use super::compression::{
-    ALP_VECTOR_SIZE, AlpFloat, COMPRESSION_ALP, COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_RLE,
-    COMPRESSION_UNCOMPRESSED, DictFsstSegment, RleSegment, StringRows, alp_vector_ranges, decode_alp_vector,
-    scan_bitpacking_rows, select_bitpacking_rows,
+    ALP_VECTOR_BYTES, ALP_VECTOR_SIZE, AlpFloat, COMPRESSION_ALP, COMPRESSION_BITPACKING, COMPRESSION_CONSTANT,
+    COMPRESSION_RLE, COMPRESSION_UNCOMPRESSED, DictFsstSegment, RleSegment, StringRows, alp_vector_ranges,
+    decode_alp_vector, scan_bitpacking_rows, select_bitpacking_rows,
 };
 use super::table_data::{
     PersistentColumn, check_rows, dictionary_column, fixed_width, numbers_as_in_file, scan_table_column,
@@ -83,7 +83,7 @@ struct AlpSegment {
     doubles: Vec<f64>,
     floats: Vec<f32>,
     /// the integers of the vector being decoded
-    encoded: Vec<u64>,
+    encoded: Vec<u8>,
 }
 
 /// The scratch of an [`AlpSegment`] for floats of a type.
@@ -114,7 +114,7 @@ impl AlpSegment {
             decoded: None,
             doubles: Vec::new(),
             floats: Vec::new(),
-            encoded: vec![0; ALP_VECTOR_SIZE],
+            encoded: vec![0; ALP_VECTOR_BYTES],
         })
     }
 
