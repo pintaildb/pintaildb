@@ -25,6 +25,10 @@
 
 ### Performance
 
+- A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
+  a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
+  a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
+  faster, with a tenth less CPU (phase 655).
 - A GROUP BY of many groups on several threads keeps the rows of each thread's groups in the partition of their
   hash from the second time its table fills, where they stay until the merge reads them, rather than copying every
   group out of the table each time it fills; memory accounting no longer sums every block of a growing table with

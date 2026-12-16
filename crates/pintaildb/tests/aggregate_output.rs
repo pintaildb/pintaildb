@@ -194,3 +194,62 @@ fn groups_of_tables_that_fill_again_are_merged_from_their_partitions() {
     drop(database);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// A GROUP BY whose first rows have many keys and the rest a few of them: the threads whose tables fill put their
+/// groups in more partitions than those whose tables don't, and the merge puts each group's states together all the
+/// same, whichever threads it was in.
+#[test]
+fn groups_of_threads_with_more_partitions_and_fewer_are_merged() {
+    const DISTINCT: i64 = 1_000_000;
+    const REPEATED: i64 = 3_000_000;
+    const FEW: i64 = 100;
+    let directory = std::env::temp_dir().join(format!("pintail-aggregate-mixed-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("aggregate_mixed.db");
+    let _ = std::fs::remove_file(&path);
+    {
+        let database = Database::open(&path, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!(
+                "CREATE TABLE t AS SELECT i, CASE WHEN i < {DISTINCT} THEN i * 7919 % {DISTINCT} ELSE i % {FEW} END AS k \
+                 FROM range({}) r(i)",
+                DISTINCT + REPEATED
+            ))
+            .unwrap();
+        connection.query("CHECKPOINT").unwrap();
+    }
+    let database = Database::open(&path, true).unwrap();
+    let mut connection = database.connect().unwrap();
+    // the first rows have the keys in an order of their own (7919 is a prime that doesn't divide DISTINCT), so that
+    // they are no run of rising keys; the row of each key there
+    let mut first = vec![0i64; DISTINCT as usize];
+    for i in 0..DISTINCT {
+        first[(i * 7919 % DISTINCT) as usize] = i;
+    }
+    // the count and sum of each of the few keys: its first row and those of the rest
+    let mut few = vec![(1i64, 0i64); FEW as usize];
+    for (k, (count, sum)) in few.iter_mut().enumerate() {
+        *sum = first[k];
+        for i in (DISTINCT..DISTINCT + REPEATED).filter(|i| i % FEW == k as i64) {
+            *count += 1;
+            *sum += i;
+        }
+    }
+    for threads in [4, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        let got = rows(&mut connection, "SELECT k, count(*), sum(i) FROM t GROUP BY k");
+        assert_eq!(got.len(), DISTINCT as usize, "{threads} threads");
+        let mut seen = vec![false; DISTINCT as usize];
+        for row in got {
+            let k: i64 = row[0].parse().unwrap();
+            assert!(!std::mem::replace(&mut seen[k as usize], true), "group {k} twice");
+            let (count, sum) = few.get(k as usize).copied().unwrap_or((1, first[k as usize]));
+            assert_eq!(row[1], count.to_string(), "{threads} threads: the count of group {k}");
+            assert_eq!(row[2], sum.to_string(), "{threads} threads: the sum of group {k}");
+        }
+    }
+    drop(connection);
+    drop(database);
+    let _ = std::fs::remove_dir_all(&directory);
+}
