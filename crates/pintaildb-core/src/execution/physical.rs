@@ -4445,10 +4445,27 @@ pub struct PhysicalAggregate {
     /// `PhysicalPerfectHashAggregate`, which C++ plans for groups of small integer ranges: their ranges, by which
     /// the tables of groups find most rows' groups at once ([`GroupTable::enable_direct`])
     pub perfect_hash: Option<Vec<PerfectHashGroup>>,
+    /// whether the groups of a perfect hash aggregate go to states by slot ([`Self::slot_ranges`]): `SLOTS_UNDECIDED`
+    /// until the first chunk a thread sinks says, then the same for every thread, as states by slot and tables of
+    /// groups don't go together
+    slot_choice: std::sync::atomic::AtomicU8,
     /// `PhysicalPartitionedAggregate`, which C++ plans when every file of the scan below holds one value of the groups
     /// (hive partitions): each chunk the scan gives is of one group
     pub partitioned: bool,
 }
+
+/// [`PhysicalAggregate::slot_choice`]: not yet known, states by slot, tables of groups.
+const SLOTS_UNDECIDED: u8 = 0;
+const SLOTS_CHOSEN: u8 = 1;
+const SLOTS_NOT_CHOSEN: u8 = 2;
+
+/// A perfect hash aggregate of several group columns whose first chunk has rows of at most this many slots keeps its
+/// groups in tables, not by slot: rows of so few groups add up in a group's state each after the one before, where the
+/// tables give them as bytes and the aggregates add each group's values apart (`ClusteredRows`, `DIRECT_GROUPS`).
+/// TPC-H Q1, of 4 groups in some hundreds of slots, took twice as long by slot. One group column keeps its slots: it
+/// adds every aggregate's values in one pass ([`PhysicalAggregate::sink_slots_at_once`]), twice as fast as tables for
+/// 4 or 16 groups.
+const FEW_SLOT_GROUPS: usize = 16;
 
 /// From how many groups the states of threads are put together by partition, on threads.
 const PARTITIONED_MERGE_GROUPS: usize = 10_000;
@@ -4824,6 +4841,7 @@ impl PhysicalAggregate {
             children,
             spill: None,
             perfect_hash: None,
+            slot_choice: std::sync::atomic::AtomicU8::new(SLOTS_UNDECIDED),
             partitioned: false,
             grouping_sets: sets,
             state: Mutex::new(state),
@@ -5287,6 +5305,9 @@ impl PhysicalAggregate {
             return Ok(false);
         };
         if state.slots.is_none() && state.is_fresh() {
+            if !self.slots_chosen(ranges, set, vectors, count) {
+                return Ok(false);
+            }
             self.start_slots(ranges, state)?;
         }
         let AggregateSinkState { slots, states, .. } = state;
@@ -5392,7 +5413,7 @@ impl PhysicalAggregate {
             return Ok(RowGroups::ungrouped(count));
         }
         if let Some(ranges) = self.slot_ranges() {
-            if state.slots.is_none() && state.is_fresh() {
+            if state.slots.is_none() && state.is_fresh() && self.slots_chosen(ranges, set, vectors, count) {
                 self.start_slots(ranges, state)?;
             }
             if let Some(slots) = &mut state.slots {
@@ -6391,6 +6412,41 @@ impl PhysicalAggregate {
             && self.bytes_per_row() == 0
             && self.aggregates.iter().all(|a| !a.distinct && a.order_by.is_empty());
         fits.then_some(ranges)
+    }
+
+    /// Whether the groups go to states by slot, for every thread the same: always for one group column; for several,
+    /// decided by the first chunk a thread sinks, `count` rows whose groups are `vectors` of `set`, by how many slots
+    /// its rows have ([`FEW_SLOT_GROUPS`]).
+    fn slots_chosen(&self, ranges: &[PerfectHashGroup], set: &GroupingSet, vectors: &[Vector], count: usize) -> bool {
+        if ranges.len() == 1 {
+            return true;
+        }
+        let chosen = self.slot_choice.load(Ordering::Acquire);
+        if chosen != SLOTS_UNDECIDED {
+            return chosen == SLOTS_CHOSEN;
+        }
+        let columns = set.groups.iter().map(|&g| vectors[g].clone()).collect();
+        let chunk = DataChunk::from_columns(columns, count);
+        let bits: u32 = ranges.iter().map(|range| range.bits).sum();
+        let few = crate::execution::group_table::perfect_hash_slots(ranges, &chunk).is_ok_and(|found| {
+            let mut seen = vec![0u64; (1usize << bits).div_ceil(64)];
+            let mut distinct = 0;
+            for slot in found {
+                let (word, bit) = ((slot / 64) as usize, 1u64 << (slot % 64));
+                if let Some(word) = seen.get_mut(word)
+                    && *word & bit == 0
+                {
+                    *word |= bit;
+                    distinct += 1;
+                }
+            }
+            count > 0 && distinct <= FEW_SLOT_GROUPS
+        });
+        let choice = if few { SLOTS_NOT_CHOSEN } else { SLOTS_CHOSEN };
+        let _ = self
+            .slot_choice
+            .compare_exchange(SLOTS_UNDECIDED, choice, Ordering::AcqRel, Ordering::Acquire);
+        self.slot_choice.load(Ordering::Acquire) == SLOTS_CHOSEN
     }
 
     /// Gives `state` its states by slot, each the initial state, and takes what they hold from the memory limit at
