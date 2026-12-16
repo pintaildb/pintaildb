@@ -25,6 +25,8 @@
 
 ### Performance
 
+- Each ALP and ALP_RD vector a scan reads no longer allocates for its exceptions or the text of an error it might
+  raise. A grouped sum and average over 30 million rows of a file, 1 thread: about 1% faster.
 - When threads' groups are put together after a `GROUP BY`, a group whose hash no other thread's group has goes
   straight to the output, without a hash table to find it in: most groups are in one thread's rows only. TPC-DS SF1
   Q23 at 8 threads: 111 to 106 ms, with 6% fewer cycles.
