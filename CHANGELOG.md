@@ -25,6 +25,12 @@
 
 ### Performance
 
+- A GROUP BY of many groups on several threads keeps the rows of each thread's groups in the partition of their
+  hash from the second time its table fills, where they stay until the merge reads them, rather than copying every
+  group out of the table each time it fills; memory accounting no longer sums every block of a growing table with
+  each chunk; and a Top-N over many rows compares an integer first key as numbers against its boundary, making a
+  sort key only for ties. ClickBench Q18 (24 million groups, 16 threads): about 6% faster, the Top-N after it about
+  three times faster (phase 649).
 - A join filter of many keys over a wide range of values is set by each thread in words of its own, joined after,
   rather than by atomic writes into shared words, where there are at most 2 words a key for all threads; sparser
   filters still share their words but skip the write for a bit already set. TPC-DS Q14 at 8 threads: 120 to 110 ms,
