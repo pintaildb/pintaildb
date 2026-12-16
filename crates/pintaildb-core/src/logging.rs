@@ -1527,6 +1527,15 @@ impl pintaildb_common::file_system::HttpLogger for HttpLog {
         let logger = self.target.logger.lock().expect("not poisoned").clone();
         let _ = logger.log(&self.target.manager, "HTTP", LogLevel::Debug, message, false);
     }
+
+    fn warn(&self, message: &str) -> pintaildb_common::Result<()> {
+        let warnings_as_errors = self
+            .target
+            .warnings_as_errors
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let logger = self.target.logger.lock().expect("not poisoned").clone();
+        logger.log(&self.target.manager, "", LogLevel::Warning, message, warnings_as_errors)
+    }
 }
 
 /// `PINTAILDB_LOG(context, <type>, ...)` of a log type whose message is a STRUCT of `fields`, at the type's level, with

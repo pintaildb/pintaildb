@@ -4,8 +4,8 @@
 //! `S3GlobResult`: the objects a glob names, found by listing. A glob starts with a flat listing of the keys under
 //! the part before its first wildcard. If that takes more than one page and its keys sit in few directories, it lists
 //! by directory instead (`delimiter=/`), going only into the directories the pattern can match, several at a time:
-//! as many as `async_threads + 1` and `s3_list_concurrency` allow, fewer while S3 throttles.
-//! `s3_allow_recursive_globbing = false` keeps it flat.
+//! as many as `async_threads + 1` and `s3_list_concurrency` allow, fewer while S3 throttles (with C++'s warning).
+//! `s3_allow_recursive_globbing = false` keeps it flat. The objects it finds start in the region S3 redirected it to.
 
 use super::{Requester, xml};
 use crate::client::is_throttled_status;
@@ -107,6 +107,8 @@ struct Entry {
 pub(super) struct Glob<'a> {
     requester: &'a Requester,
     opener: &'a dyn FileOpener,
+    /// the pattern as it is shown (`glob_pattern`, without URL parameters)
+    pattern: &'a str,
     /// the URL up to the first wildcard, which flat listings are of
     shared_path: &'a str,
     /// `prefix + bucket + "/"`: what a directory's listing is of, and what a found key is put after
@@ -151,11 +153,12 @@ fn async_threads(opener: &dyn FileOpener) -> usize {
 }
 
 impl<'a> Glob<'a> {
-    /// The glob of the key pattern `key_pattern` (decoded), whose listings start at `shared_path`.
+    /// The glob of the key pattern `key_pattern` (decoded) of `pattern`, whose listings start at `shared_path`.
     pub(super) fn new(
         requester: &'a Requester,
         opener: &'a dyn FileOpener,
         parsed: &super::url::ParsedUrl,
+        pattern: &'a str,
         shared_path: &'a str,
         key_pattern: &'a str,
     ) -> Self {
@@ -171,6 +174,7 @@ impl<'a> Glob<'a> {
         Self {
             requester,
             opener,
+            pattern,
             shared_path,
             bucket_path: format!("{}{}/", parsed.prefix, parsed.bucket),
             query_string: parsed.query_string.clone(),
@@ -256,21 +260,30 @@ impl<'a> Glob<'a> {
         Ok(())
     }
 
-    /// `AdaptListWindow`: half the window when S3 throttled any of `results`, one more when not.
-    fn adapt_list_window(&mut self, results: &[PrefixResult]) {
+    /// `AdaptListWindow`: half the window when S3 throttled any of `results`, one more when not, with C++'s warning
+    /// when it shrinks.
+    fn adapt_list_window(&mut self, results: &[PrefixResult]) -> Result<()> {
         let throttled = results.iter().any(|result| match result {
             Ok((_, throttled_retries)) => *throttled_retries > 0,
             Err(error) => error.throttled,
         });
+        let previous = self.list_window;
         self.list_window = if throttled {
             (self.list_window / 2).max(1)
         } else {
             (self.list_window + 1).min(self.concurrency)
         };
+        if self.list_window < previous {
+            self.requester.http.logger.warn(&format!(
+                "S3 throttled listing requests for glob \"{}\" - reducing concurrent list requests from {previous} to {}",
+                self.pattern, self.list_window
+            ))?;
+        }
+        Ok(())
     }
 
     /// `PrefetchPrefixes`: the next pages of the last directories, as many at once as the window has room for.
-    fn prefetch_prefixes(&mut self, limit: usize) {
+    fn prefetch_prefixes(&mut self, limit: usize) -> Result<()> {
         if self.list_window == 0 {
             self.list_window = self.concurrency;
         }
@@ -317,19 +330,20 @@ impl<'a> Glob<'a> {
                     .collect()
             })
         };
-        self.adapt_list_window(&results);
+        self.adapt_list_window(&results)?;
         self.prefetched_count += pending.len();
         for (i, result) in pending.into_iter().zip(results) {
             if let Some(prefix) = self.entries[i].prefix.as_mut() {
                 prefix.result = Some(result);
             }
         }
+        Ok(())
     }
 
     /// `ScanPrefix`: the next page of the last directory; it stays while it has more.
     fn scan_prefix(&mut self) -> Result<()> {
         if self.last_prefix().result.is_none() {
-            self.prefetch_prefixes(self.concurrency);
+            self.prefetch_prefixes(self.concurrency)?;
         }
         let throttled = matches!(&self.last_prefix().result, Some(Err(error)) if error.throttled);
         if throttled && !self.last_prefix().reissued {
@@ -338,7 +352,7 @@ impl<'a> Glob<'a> {
             prefix.reissued = true;
             prefix.result = None;
             self.prefetched_count -= 1;
-            self.prefetch_prefixes(1);
+            self.prefetch_prefixes(1)?;
         }
         let mut entry = self.entries.pop().expect("a directory");
         self.prefetched_count -= 1;
@@ -423,7 +437,7 @@ impl<'a> Glob<'a> {
             url += &self.query_string;
         }
         if let Some(object) = &entry.object {
-            super::remember_listed(self.opener, &url, object);
+            super::remember_listed(self.opener, &url, object, self.requester.redirected_region());
         }
         self.found.push(url);
     }

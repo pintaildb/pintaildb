@@ -117,6 +117,11 @@ pub trait HttpLogger: Send + Sync {
     fn redact(&self) -> bool;
     /// `WriteLog(HTTPLogType::NAME, HTTPLogType::LEVEL, message)`; failing to log does not fail the request.
     fn log(&self, message: &str);
+    /// `PINTAILDB_LOG_WARNING(params.logger, message)`: a warning in the statement's log, an error where
+    /// `warnings_as_errors` makes it one.
+    fn warn(&self, _message: &str) -> crate::Result<()> {
+        Ok(())
+    }
 }
 
 /// What a database's remote file systems did: bytes and requests over HTTP(S) and S3, counted as they end.

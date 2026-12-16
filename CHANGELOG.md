@@ -23,12 +23,27 @@
   frame is read as its query, as a relation is. On its own connection it is made SQL on another connection to the
   database, so it doesn't see that connection's temporary tables or uncommitted changes.
 
+### Object storage
+
+- The files an S3 glob finds are read in the region S3 redirected the glob's listing to, as C++ reads them, rather
+  than each one sent to the configured region first: a glob of files in another region than `s3_region` costs one
+  redirected request, not one more for each file. A file read alone and redirected keeps its region in the database's
+  metadata cache (`enable_http_metadata_cache`), so a later query starts there.
+- C++'s warnings go to the log (`enable_logging`): `Read S3 file "…" from incorrect region …` and `Ran S3 glob "…"
+  from incorrect region …` when S3 redirects a read or a glob's listing, and `S3 throttled listing requests for glob
+  "…" - reducing concurrent list requests from N to M` when a glob lists fewer directories at once. With
+  `warnings_as_errors` they are errors.
+
 ### Performance
 
 - A hash join on several integer columns, or on one with `IS NOT DISTINCT FROM`, packs each row's values (and a bit
   for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
   in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
   (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8 (phase 653).
+- A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
+  a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
+  a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
+  faster, with a tenth less CPU (phase 655).
 - A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs
   once per chunk and gives a constant, instead of once per row (not for `random`, `uuid` and other volatile ones).
   Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (the C++
@@ -260,6 +275,10 @@
   directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
   deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running
   processes are kept. Not on Windows yet (phase 661).
+- A hash join that spilled to disk read each spilled partition back whole, and failed with an out-of-memory error
+  when the pool had no room for one, as when several joins of a query read theirs at once. A partition that doesn't
+  fit is now split into parts by more bits of its keys' hash, its probe rows too, and each part joins on its own
+  (up to four times; a key that many rows share can still be too large) (phase 663).
 - A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
   no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
   spills its rows to the temporary directory instead (phase 657).

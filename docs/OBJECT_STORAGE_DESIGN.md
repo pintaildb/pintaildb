@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -764,7 +764,38 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
     failing the glob.
 - Left: C++'s warning when S3 throttles the window down, and its region warning of a glob (no log of the context
   here, only the HTTP log); C++ gives the files a glob found the region S3 redirected it to (`s3_region`), which
-  opening each one learns again here; C++ expands a glob lazily, a page at a time, where this lists it whole.
+  opening each one learns again here (all three done in phase 665); C++ expands a glob lazily, a page at a time, where
+  this lists it whole.
+
+**Done, phase 665:** the region S3 redirects a glob to is passed to the files it finds, and C++'s region and throttle
+warnings are logged.
+- A requester keeps whether S3 redirected it (`region_redirected`). The objects a redirected glob lists go into the
+  metadata cache with that region (`AppendMatchingFiles`' `s3_region`), and an S3 file opened or checked (`stats`)
+  starts in the region its cache entry has (`InitializeFromCacheEntry`), so the files a glob found send no request to
+  the wrong region. A HEAD or download after a redirect puts its region in the cache entry too (`GetCacheEntry`), so
+  the database's cache (`enable_http_metadata_cache`) keeps it across queries.
+- C++ hands the region to the handle with the file it found (`ExtendedOpenFileInfo`); here it goes through the cache,
+  as the listing's size and ETag do, so it needs a metadata cache (every query has one) and an object the listing gave
+  a size, ETag and last-modified time.
+- A refreshed secret keeps the redirected region for the rest of the requester's requests (`preserve_region`), not
+  only for the request that was redirected.
+- `HttpLogger::warn` writes a warning to the statement's log (`PINTAILDB_LOG_WARNING`), an error with
+  `warnings_as_errors`. Warnings, as C++'s:
+  - `Read S3 file "…" from incorrect region "…" - retrying with updated region "…".` and the advice to set the region,
+    for a file's HEAD and GETs (`RunHandle`);
+  - `Ran S3 glob "…" ...` for a glob's listings (`ListFilesExtended`); writes, deletes and bulk deletes say nothing;
+  - `S3 throttled listing requests for glob "…" - reducing concurrent list requests from N to M` when the window
+    shrinks (`AdaptListWindow`). The pattern is shown without URL parameters, so a key given in the URL is not logged.
+  - A region another thread already corrected is not warned of again (`SetSessionRegion`).
+- Tests:
+  - `globs_and_reads_pass_on_the_region_s3_names` in `crates/pintaildb/tests/s3.rs`: the test server counts requests
+    signed for the wrong region; a glob's listing is redirected once and its files none, a file read alone once, a
+    file the database's cache knows none, the warnings' text, nothing said with the right region, and a warning as an
+    error.
+  - `globs_list_by_directory_when_directories_are_dense` checks the throttle warning.
+  - By hand against `s3://firebolt-core-us-east-1/test_data/tpch/parquet/` with `s3_region = 'eu-west-1'`: one 301
+    on the glob's listing and none on the files it found, one on a file's HEAD read alone; the warnings word for word
+    those of the C++ 2.0.1 CLI.
 
 **Done, phase 444:** refresh of the `config` secrets, which hold a key (`S3SecretBuilder::SetRefresh` and
 `SetRefreshInfo` of `create_secret_functions.cpp`).
