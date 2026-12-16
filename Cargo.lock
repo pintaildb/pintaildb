@@ -2196,6 +2196,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "ring",
+ "rustix",
  "sha1",
  "sha2 0.10.9",
  "snap",

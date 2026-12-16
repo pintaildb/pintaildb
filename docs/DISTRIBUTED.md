@@ -583,8 +583,8 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   results that show the plan (EXPLAIN, profiles, logs, scan counters) or a LIMIT without ORDER BY, and compares
   the rows of a query without a top-level ORDER BY in any order. `tools/sqllogictest/forced_exchange_differences.txt`
   lists the files that differ for a reason that isn't a bug (an overflow that depends on row order, a row lost
-  to pruning by design). The corpus has no regressions at N = 1, 3 and 4, and CI runs it at N = 3
-  (`sqllogictest-forced-exchange`). Mode 2 needs the planner of phase 3.
+  to pruning by design). The corpus has no regressions at N = 1, 3 and 4, and CI runs it at N = 3 and in
+  mode 3 (the matrix job `sqllogictest-forced`, phase 659). Mode 2 needs the planner of phase 3.
 - **Random strategy forcing:** broadcast vs partitioned join chosen at random gives identical results.
 - **Differential runner** in CI: MD5 of sorted results, single vs distributed, over the corpus and TPC-H.
   SQLancer-style oracles (TLP, NoREC, differential query plans) later.
@@ -900,8 +900,14 @@ parts, but a full pool did it without them too. Such a build now spills when the
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
   whole TIMESTAMP span took 4.7 GB. Phase 635 on main fixed that (32 MB).
-- The CI job `sqllogictest-forced-exchange` has never run: CI runs only for `v*` tags, pull requests and manual
-  runs.
+- Mode 3 at 16 MiB sometimes runs out of memory in two join files (`external_join_runtime_filter.test`,
+  `right_match_scan.test`, in about one run in three): a join loads each spilled partition back whole
+  (`load_partition`, caught for `right_match_scan`; the other is likely the same), and the joins of three fragments
+  can do it at once in one pool. The C++ baseline has the same
+  limit for one partition too large for memory; with fragments it comes sooner. Both files are in
+  `forced_memory_limit_differences.txt` until partitions load only when there is room, or split further.
+- The CI job `sqllogictest-forced` (forced exchanges, and mode 3) has never run: CI runs only for `v*` tags, pull
+  requests and manual runs. Mode 3 was checked with its flags (`-j 2 --timeout 60`) on the Ubuntu box.
 
 **To resume.**
 
@@ -914,7 +920,7 @@ parts, but a full pool did it without them too. Such a build now spills when the
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
 4. Finish phase 2 (the streaming gather is phase 636, the slow-consumer test phase 639, range partitioning
    phase 641, the chunk codec and frames phase 642, two-phase aggregates and forced spill phase 651, LZ4 chosen
-   per stream phase 652, the forced memory limit phase 657): CI jobs for `--force-spill` and `--force-memory-limit`.
+   per stream phase 652, the forced memory limit phase 657, the CI job for mode 3 phase 659). Done on 2026-12-16.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 

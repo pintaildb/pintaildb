@@ -29,6 +29,10 @@
   for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
   in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
   (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8 (phase 653).
+- A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs
+  once per chunk and gives a constant, instead of once per row (not for `random`, `uuid` and other volatile ones).
+  Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (the C++
+  baseline: 54 ms; most of the rest is the GROUP BY of a key that is constant in each chunk).
 - A GROUP BY of many groups on several threads keeps the rows of each thread's groups in the partition of their
   hash from the second time its table fills, where they stay until the merge reads them, rather than copying every
   group out of the table each time it fills; memory accounting no longer sums every block of a growing table with
@@ -252,6 +256,10 @@
 
 ### Fixes
 
+- Spill files of a process that was killed (by the system when it ran out of memory, say) stayed in the temporary
+  directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
+  deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running
+  processes are kept. Not on Windows yet (phase 661).
 - A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
   no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
   spills its rows to the temporary directory instead (phase 657).
