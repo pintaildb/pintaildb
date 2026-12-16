@@ -2,7 +2,7 @@
 
 Status, 2026-12-09: a draft; the first part of phase 2 is built (§5.5): exchanges between plan fragments
 over an in-memory transport, pausable pipelines, and a forced-exchange test mode that the corpus runs in CI.
-Everything else is planned. **Paused on 2026-12-09** in favour of single-node speed; §14 says how to resume. Revised twice on 2026-12-08 the same day: after a survey of about 25
+Everything else is planned. **Paused on 2026-12-09** in favour of single-node speed and resumed on 2026-12-16; §14 says where it stands. Revised twice on 2026-12-08 the same day: after a survey of about 25
 distributed engines (Spark, Flink, Daft, Ray Data, Trino, Prestissimo/Velox, Impala, Greenplum, StarRocks,
 Doris, ClickHouse, CockroachDB, Ballista, datafusion-distributed, Databend, Polars Cloud, Sail, Snowflake,
 BigQuery/Dremel, Redshift, Polaris, MotherDuck, smallpond), and after a survey of research papers on
@@ -742,37 +742,54 @@ Optimization, fault tolerance, scheduling:
 
 ## 14. Where the work stopped, and how to resume
 
-Paused on 2026-12-09: making single-node queries faster comes first.
+Paused on 2026-12-09: making single-node queries faster comes first. Resumed on 2026-12-16 with a merge of main.
 
 **Where it is.** Branch `phase-409-forced-exchange` holds all of it: this document, phase 406 (exchanges and
 pausable pipelines) and phase 409 (forced exchanges, the runner's `--force-exchange`, the CI job). It is not
-merged into main. It contains main up to ad91dcc5. `docs/distributed-design` and `phase-406-pausable-pipelines`
-hold nothing that isn't on it. §5.5 lists the code.
+merged into main, and is kept apart until the user decides. It contains main up to ebc2b02f (2026-12-16).
+`docs/distributed-design` and `phase-406-pausable-pipelines` hold nothing that isn't on it. §5.5 lists the code;
+its paths are now under `crates/pintaildb-core` and `crates/pintaildb`, and the variable is
+`PINTAILDB_FORCE_EXCHANGE`.
 
-**What was checked.**
+**The merge of 2026-12-16.**
 
-- Before main was merged in: the forced corpus had no regressions at N = 1, 3 and 4.
-- After it (5f377e30): clippy was clean, and the forced corpus at N = 3 had one regression,
-  `test/sql/serialization/function_argument_names.test` (`SELECT least(3, x := 2)`). It failed in normal mode
-  too, and passed on this branch before the merge. Phase 451 on main looks like the fix; that is not verified.
-- The normal corpus on the merged tree had that failure, two files that timed out downloading their data, and
-  one that passed when run again.
+- Main had gained its own pause in `run_parallel`: a streaming result whose reader is behind stops the threads
+  taking morsels, and new threads take the rest. Both are kept. An exchange that holds too many rows still pauses a
+  thread at the end of its morsel, and the same thread state goes on afterwards.
+- Main's Parquet scan can count groups itself (`aggregate_in_scan`): it emits a row per group with the totals
+  attached to its chunk, by row. A hash exchange splits that chunk, so the totals no longer matched the rows, and a
+  `GROUP BY` of a string or ENUM read from Parquet gave wrong counts. Forced mode now leaves the scan's own
+  counting out; a query in the `forced_exchange` test covers it. A real exchange will need the same: the totals
+  have to travel with the rows, or the scan must not count below an exchange.
+
+**What was checked** (on the build machine, 2026-12-16).
+
+- Clippy clean; the 11 `exchange` unit tests and the 3 `forced_exchange` tests pass.
+- Normal corpus: no regressions beyond two files that fail the same way on main under a full run, and pass 15 of
+  15 times alone (`max_execution_time.test`, `human_eval.test`).
+- Forced corpus at N = 1, 3 and 4: no regressions beyond `max_execution_time.test` and one file now in
+  `forced_exchange_differences.txt`: `hash_join_dict_surviving_computed_build.test` joins into 150 million rows,
+  and `PhysicalFragmentGather` keeps every row of its fragments before it hands any on, so it runs out of memory.
+  A gather that streams from a gather exchange would fix it; see step 4 below.
+- `function_argument_names.test`, the one regression of the first merge, passes.
 
 **What was not checked.**
 
 - Single-mode TPC-H timings after phase 406 changed the worker loop (§2 rule 1).
-- The CI job `sqllogictest-forced-exchange` has never run: CI runs on pull requests and on pushes to main.
-- N = 1 and N = 4 after the merge and after `FORCED_BYTE_CAP` went from 64 KiB to 1 MiB.
+- The CI job `sqllogictest-forced-exchange` has never run: CI runs only for `v*` tags, pull requests and manual
+  runs.
 
 **To resume.**
 
 1. Merge main into the branch. Expect conflicts in `run_parallel` (`execution/mod.rs`): a paused worker must keep
-   its whole operator state, and output caches must be flushed before it pauses.
+   its whole operator state, and output caches must be flushed before it pauses. Run builds and tests through
+   `tools/remote.sh`.
 2. Run clippy, the tests `exchange` (`pintaildb-core`) and `forced_exchange` (`pintaildb`), the normal corpus, and the
    forced corpus:
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch.
-4. Finish phase 2, in this order: the slow-consumer test; range partitioning; the chunk codec with exact sizes and
+4. Finish phase 2, in this order: a `PhysicalFragmentGather` that streams its rows from a gather exchange
+   instead of keeping them all; the slow-consumer test; range partitioning; the chunk codec with exact sizes and
    256 KB–1 MB frames, and its benchmark against Arrow IPC; two-phase aggregates and forced spill in forced mode.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
@@ -785,3 +802,5 @@ hold nothing that isn't on it. §5.5 lists the code.
 - Join filters can't be set by one copy of a partitioned join: they have to be merged over all partitions first
   (§4.1). Forced mode leaves them out.
 - A sum that overflows partway depends on the order of the rows, so partitioning can make it fail.
+- Anything a scan attaches to a chunk by row (the Parquet scan's group totals) breaks when an exchange splits the
+  chunk.

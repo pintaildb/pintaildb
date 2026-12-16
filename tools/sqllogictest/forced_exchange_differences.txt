@@ -6,3 +6,6 @@
 test/optimizer/partial_aggregate_pushdown.test
 # expects a NaN row to be lost by pruning on Parquet bounds, which depends on the plan
 test/sql/copy/parquet/parquet_nan_setting.test
+# a join of 150 million rows: a forced gather keeps all the rows of its fragments before it hands any on
+# (`PhysicalFragmentGather`), which runs out of memory where the join without it streams into count(*)
+test/sql/join/hash_join/hash_join_dict_surviving_computed_build.test

@@ -43,6 +43,8 @@ const QUERIES: &[(&str, bool)] = &[
         "SELECT brand, size, avg(supplier), list(id ORDER BY id)[1:3] FROM t GROUP BY brand, size",
         false,
     ),
+    // what a Parquet scan can count itself, by the dictionary of a string column
+    ("SELECT brand, count(*), sum(size) FROM t GROUP BY brand", false),
     (
         "SELECT size, count(*) AS c FROM t GROUP BY size ORDER BY c DESC, size",
         true,

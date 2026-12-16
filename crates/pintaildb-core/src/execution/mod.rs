@@ -591,7 +591,11 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     }
     let types = op.types();
     let partitioned = partitioned_aggregate(&op);
-    aggregate_in_scan(&mut op);
+    // forced exchanges split the scan's rows by partition, and the totals the scan would count travel on its chunks
+    // by row: they would no longer match the rows (`docs/DISTRIBUTED.md` §9)
+    if exchange::forced::forced_partitions().is_none() {
+        aggregate_in_scan(&mut op);
+    }
     // `CreatePlan(LogicalSample)`: a SYSTEM sample of rows keeps them at the rate of their number
     // to the child's estimated rows
     let child_cardinality = match &op.kind {
