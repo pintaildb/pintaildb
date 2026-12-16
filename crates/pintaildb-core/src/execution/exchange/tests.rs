@@ -626,6 +626,23 @@ fn a_range_exchange_puts_its_partitions_in_key_order() {
     assert_eq!(read, (0..40_000).collect::<Vec<_>>());
 }
 
+#[test]
+fn a_round_robin_exchange_deals_rows_out_evenly() {
+    // one value over and over: a hash exchange would put every row in one partition
+    let source = Morsels {
+        types: vec![LogicalType::BIGINT],
+        chunks: Arc::new((0..100).map(|_| chunk(std::iter::repeat_n(7, 301))).collect()),
+    };
+    let partitions = run_exchange(Box::new(source), Partitioning::RoundRobin, 4, 2_000, 4, None).unwrap();
+    let counts: Vec<usize> = partitions.iter().map(Vec::len).collect();
+    assert_eq!(counts.iter().sum::<usize>(), 30_100);
+    // each chunk starts where the one before stopped, so no partition gets more than one row more than another
+    assert!(
+        counts.iter().max().unwrap() - counts.iter().min().unwrap() <= 1,
+        "{counts:?}"
+    );
+}
+
 /// A transport whose producers encode frames of about `target_bytes`.
 fn encoded(target_bytes: usize, compression: Compression) -> Arc<InMemoryTransport> {
     Arc::new(InMemoryTransport::encoded(FrameEncoding {

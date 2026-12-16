@@ -79,6 +79,11 @@ struct Args {
     #[arg(long, value_name = "N")]
     force_exchange: Option<usize>,
 
+    /// Run pintail with forced spilling (`PINTAILDB_FORCE_SPILL=1`): operators that can spill hold little in memory
+    /// and spill the rest. Checks results as --force-exchange does; needs --isolate.
+    #[arg(long)]
+    force_spill: bool,
+
     /// Run each file in a child process, so an engine crash or hang fails only that file.
     #[arg(long)]
     isolate: bool,
@@ -195,7 +200,7 @@ fn main() -> ExitCode {
             scratch: scratch.clone(),
             continue_on_failure: args.continue_on_failure,
             vector_size: 2048,
-            any_order: args.force_exchange.is_some(),
+            any_order: args.force_exchange.is_some() || args.force_spill,
         };
         let index = worker[0].parse().unwrap_or(0);
         let engine = match with_diff(&args, engine, diff_out, &worker[1]) {
@@ -231,11 +236,11 @@ fn main() -> ExitCode {
         scratch: std::env::temp_dir().join(format!("pintail-sqllogictest-{}", std::process::id())),
         continue_on_failure: args.continue_on_failure,
         vector_size: 2048,
-        any_order: args.force_exchange.is_some(),
+        any_order: args.force_exchange.is_some() || args.force_spill,
     };
-    if args.force_exchange.is_some() && !args.isolate {
+    if (args.force_exchange.is_some() || args.force_spill) && !args.isolate {
         // the engine reads the setting once per process, from its environment
-        eprintln!("error: --force-exchange needs --isolate");
+        eprintln!("error: --force-exchange and --force-spill need --isolate");
         return ExitCode::from(2);
     }
     let jobs = args
@@ -318,10 +323,18 @@ fn main() -> ExitCode {
             }
         };
         let mut regressions = report::regressions(&known, &reports);
-        if args.force_exchange.is_some() {
-            // what differs with forced exchanges for a reason that isn't a bug
-            let differences = path.with_file_name("forced_exchange_differences.txt");
-            let differences = std::fs::read_to_string(&differences).unwrap_or_default();
+        if args.force_exchange.is_some() || args.force_spill {
+            // what differs with forced exchanges or spilling for a reason that isn't a bug
+            let mut differences = String::new();
+            for (forced, name) in [
+                (args.force_exchange.is_some(), "forced_exchange_differences.txt"),
+                (args.force_spill, "forced_spill_differences.txt"),
+            ] {
+                if forced {
+                    differences.push_str(&std::fs::read_to_string(path.with_file_name(name)).unwrap_or_default());
+                    differences.push('\n');
+                }
+            }
             let expected: std::collections::HashSet<&str> = differences
                 .lines()
                 .map(str::trim)
@@ -457,6 +470,9 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
             .arg("--force-exchange")
             .arg(partitions.to_string())
             .env("PINTAILDB_FORCE_EXCHANGE", partitions.to_string());
+    }
+    if args.force_spill {
+        command.arg("--force-spill").env("PINTAILDB_FORCE_SPILL", "1");
     }
     if let Some(kind) = args.diff_against {
         command

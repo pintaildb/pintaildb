@@ -587,7 +587,7 @@ pub(super) static SETTINGS: &[SettingDefinition] = &[
         default_value: Some("false"),
         enum_name: None,
         enum_values: &[],
-        description: "For testing: makes operators that can spill to disk always do so. Accepted for compatibility; has no effect.",
+        description: "For testing: makes operators that can spill to disk always do so.",
         is_debug: true,
         is_deprecated: false,
     },

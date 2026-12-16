@@ -1,7 +1,8 @@
-//! Forced exchanges (`PINTAILDB_FORCE_EXCHANGE`): a hash aggregate that runs as one copy for each partition of a hash
-//! exchange on its groups, in fragments over the in-memory transport, gives the rows it gives without them, at 1, 3
-//! and 4 partitions; with the table in memory and read from a file by several threads, with small exchange buffers
-//! that pause the producer, and when the producer fails.
+//! Forced exchanges (`PINTAILDB_FORCE_EXCHANGE`): a hash aggregate that runs in two phases (partial copies over a
+//! round-robin split of its input, final copies over a hash exchange of their states on the groups) or, when it can't,
+//! as one copy for each partition of its groups, in fragments over the in-memory transport, gives the rows it gives
+//! without them, at 1, 3 and 4 partitions; with the table in memory and read from a file by several threads, with
+//! small exchange buffers that pause the producer, when the producer fails, and with forced spilling.
 
 use pintaildb::{Connection, Database};
 use pintaildb_core::execution::exchange::forced::with_forced_partitions;
@@ -61,6 +62,24 @@ const QUERIES: &[(&str, bool)] = &[
     ),
     // no rows
     ("SELECT brand, count(*) FROM t WHERE id < 0 GROUP BY brand", false),
+    // two phases: no groups, groups that are expressions, FILTER, sketches; and no rows without groups
+    (
+        "SELECT count(*), sum(id), avg(size), min(brand), max(supplier), bit_or(size) FROM t",
+        true,
+    ),
+    (
+        "SELECT size % 7 AS m, approx_count_distinct(supplier), sum(id) FILTER (WHERE size > 10), \
+           bool_and(brand IS NOT NULL) FROM t GROUP BY m",
+        false,
+    ),
+    ("SELECT count(*), sum(id), max(brand) FROM t WHERE id < 0", true),
+    // one phase: DISTINCT, and aggregates whose result depends on the order of rows or that keep every row
+    ("SELECT size, count(DISTINCT brand) FROM t GROUP BY size", false),
+    (
+        "SELECT size, quantile_disc(id, 0.25), median(supplier), stddev_samp(supplier)::DECIMAL(18, 6) FROM t \
+           GROUP BY size",
+        false,
+    ),
     // joins of every kind the mode partitions, with keys that are NULL and keys that match nothing
     (
         "SELECT a.id, b.id FROM t a JOIN t b ON a.supplier = b.id WHERE a.id % 97 = 0",
@@ -85,6 +104,11 @@ const QUERIES: &[(&str, bool)] = &[
     ),
     (
         "SELECT id FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.supplier = a.id)",
+        false,
+    ),
+    // a correlated subquery: a SINGLE join under a delim join, whose spilled partitions come after its input
+    (
+        "SELECT a.id, (SELECT b.brand FROM (SELECT * FROM t WHERE id % 3 = 0) b WHERE b.id = a.id) FROM t a",
         false,
     ),
     (
@@ -125,10 +149,14 @@ fn forced_exchanges_give_the_same_rows() {
     });
     let plan = plan.concat().join("\n");
     assert!(plan.contains("Fragment Gather"), "the plan has the fragments:\n{plan}");
+    assert!(
+        plan.contains("Round robin") && plan.contains("Hash: #0"),
+        "partial aggregates over a round-robin split, final ones over a hash exchange of the groups:\n{plan}"
+    );
     let plan = with_forced_partitions(Some(3), || {
         rows(
             &mut connection,
-            "EXPLAIN SELECT count(*) FROM t a JOIN t b ON a.supplier = b.id",
+            "EXPLAIN SELECT a.id FROM t a JOIN t b ON a.supplier = b.id",
         )
     });
     let plan = plan.concat().join("\n");
@@ -208,4 +236,26 @@ fn a_query_that_stops_reading_stops_the_fragments() {
         );
         assert_eq!(all, vec![vec!["200000".to_string()]]);
     });
+}
+
+#[test]
+fn forced_spilling_gives_the_same_rows() {
+    let directory = std::env::temp_dir().join(format!("pintail-forced-spill-{}", std::process::id()));
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET threads = 4").unwrap();
+    connection
+        .query(&format!("SET temp_directory = '{}'", directory.display()))
+        .unwrap();
+    connection.query(FILL).unwrap();
+    connection.query("SET debug_force_external = true").unwrap();
+    check(&mut connection);
+    // the aggregates spill: with almost no room for files they fail
+    connection.query("SET max_temp_directory_size = '1KB'").unwrap();
+    let error = connection
+        .query("SELECT supplier, count(*) FROM t GROUP BY supplier")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("max_temp_directory_size"), "{error}");
+    let _ = std::fs::remove_dir_all(&directory);
 }

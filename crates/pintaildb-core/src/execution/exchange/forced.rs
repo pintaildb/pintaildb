@@ -11,7 +11,11 @@ use super::{
 };
 use crate::execution::execute_plan_with;
 use crate::execution::physical::{PhysicalOperator, SourceState};
-use crate::planner::expression::{BoundExpr, BoundExprKind};
+use crate::function::BuiltinFunctions;
+use crate::function::aggregates::export_state;
+use crate::function::binder::bind_aggregate_function;
+use crate::function::extras::bind_function;
+use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind};
 use crate::planner::logical::JoinCondition;
 use pintaildb_common::Result;
 use pintaildb_common::types::LogicalType;
@@ -89,14 +93,147 @@ pub fn aggregate_keys(
         .collect()
 }
 
-/// `child` hash-partitioned on `keys` into `partitions`, with `operator` built over each partition.
+/// An aggregate in two phases, as a distributed query runs it: partial copies over pieces of the input export the state
+/// of each group, and final copies, one for each partition of the groups, combine the states of a group and finalize
+/// them. Built by [`two_phase`].
+#[derive(Debug, Clone)]
+pub struct TwoPhase {
+    /// the aggregates of the partial copies: the same, but each gives its state
+    pub partial: Vec<BoundAggregate>,
+    /// what the partial copies give: the groups, then the states
+    pub partial_types: Vec<LogicalType>,
+    /// the groups of the final copies: the group columns of the partial copies
+    pub final_groups: Vec<BoundExpr>,
+    /// the aggregates of the final copies: `combine_aggr` of each state
+    pub combine: Vec<BoundAggregate>,
+    /// a projection over a final copy: its groups, then each state finalized
+    pub finalize: Vec<BoundExpr>,
+}
+
+/// Whether `aggregate` gives the same result whatever order its rows come in, split over several states: of the
+/// aggregates C++ marks `NOT_ORDER_DEPENDENT` (as `optimizer/remove_redundant_order.rs` lists them) those whose state
+/// is small, `approx_count_distinct` (its sketches merge exactly) and a `sum` or `avg` of integers or decimals, over
+/// arguments and a filter that give the same in any order, of types without an alias (a JSON `min` keeps its state as
+/// VARCHAR). Sums and averages of floating point values differ in their last digits, `first`, `string_agg`, `list` and
+/// the sampling quantiles in what they give, and the exact quantiles keep every row; those run in one phase.
+fn order_independent(aggregate: &BoundAggregate) -> bool {
+    let volatile = aggregate
+        .children
+        .iter()
+        .chain(&aggregate.filter)
+        .any(BoundExpr::is_volatile);
+    let aliased =
+        aggregate.return_type.alias().is_some() || aggregate.children.iter().any(|c| c.return_type.alias().is_some());
+    if volatile || aliased {
+        return false;
+    }
+    let floating = aggregate.children.first().is_some_and(|c| {
+        matches!(
+            c.return_type.id(),
+            pintaildb_common::types::LogicalTypeId::Float | pintaildb_common::types::LogicalTypeId::Double
+        )
+    });
+    match aggregate.function.name.as_str() {
+        "count"
+        | "count_star"
+        | "min"
+        | "max"
+        | "bool_and"
+        | "bool_or"
+        | "bit_and"
+        | "bit_or"
+        | "bit_xor"
+        | "approx_count_distinct" => true,
+        // not `sum_no_overflow`, which fails when one state adds past BIGINT, as split states don't
+        "sum" | "avg" | "mean" => !floating,
+        _ => false,
+    }
+}
+
+/// How a hash aggregate runs in two phases, when it has one grouping set and no `GROUPING()`, and each of its
+/// aggregates gives the same result in any order ([`order_independent`]), has no DISTINCT and no ORDER BY, is not
+/// itself a state (`EXPORT_STATE`, `combine_aggr`), exports a state, and gives back its result from the state.
+pub fn two_phase(
+    groups: &[BoundExpr],
+    aggregates: &[BoundAggregate],
+    grouping_sets: &[BTreeSet<usize>],
+    grouping_functions: &[Vec<usize>],
+) -> Option<TwoPhase> {
+    let one_set = grouping_sets.is_empty() || (grouping_sets.len() == 1 && grouping_sets[0].len() == groups.len());
+    if !one_set || !grouping_functions.is_empty() {
+        return None;
+    }
+    let combine_set = BuiltinFunctions::get().aggregate("combine_aggr")?;
+    let reference = |column: usize, ty: &LogicalType| BoundExpr::new(BoundExprKind::Reference(column), ty.clone());
+    let final_groups: Vec<BoundExpr> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, group)| BoundExpr {
+            alias: group.alias.clone(),
+            ..reference(i, &group.return_type)
+        })
+        .collect();
+    let mut steps = TwoPhase {
+        partial: Vec::with_capacity(aggregates.len()),
+        partial_types: groups.iter().map(|g| g.return_type.clone()).collect(),
+        final_groups: final_groups.clone(),
+        combine: Vec::with_capacity(aggregates.len()),
+        finalize: final_groups,
+    };
+    for (i, aggregate) in aggregates.iter().enumerate() {
+        if aggregate.distinct
+            || !aggregate.order_by.is_empty()
+            || aggregate.function.export.is_some()
+            || aggregate.return_type.is_aggregate_state()
+            || !order_independent(aggregate)
+        {
+            return None;
+        }
+        let arguments: Vec<LogicalType> = aggregate.children.iter().map(|c| c.return_type.clone()).collect();
+        // the constants after the first argument (a quantile's fraction, a separator) go into the state, which
+        // `finalize` reads them from
+        let constants = aggregate
+            .children
+            .iter()
+            .enumerate()
+            .map(|(at, child)| match &child.kind {
+                BoundExprKind::Constant(value) if at > 0 => Some(value.clone()),
+                _ => None,
+            })
+            .collect();
+        let (function, state_type) =
+            export_state(&aggregate.function, &aggregate.return_type, &arguments, constants).ok()?;
+        if !state_type.is_aggregate_state() {
+            return None;
+        }
+        let state = reference(groups.len() + i, &state_type);
+        let combined = bind_aggregate_function(combine_set, vec![state.clone()], None, false).ok()?;
+        let finalized = bind_function("finalize", &[], vec![state]).ok()?;
+        if combined.return_type != state_type || finalized.return_type != aggregate.return_type {
+            return None;
+        }
+        steps.partial.push(BoundAggregate {
+            function: Arc::new(function),
+            return_type: state_type.clone(),
+            ..aggregate.clone()
+        });
+        steps.partial_types.push(state_type);
+        steps.combine.push(combined);
+        steps.finalize.push(finalized);
+    }
+    Some(steps)
+}
+
+/// `child` split by `partitioning` into `partitions`, with `operator` built over each partition.
 pub fn partitioned(
     child: Box<dyn PhysicalOperator>,
-    keys: Vec<usize>,
+    partitioning: Partitioning,
     partitions: usize,
     operator: impl Fn(Box<dyn PhysicalOperator>) -> Box<dyn PhysicalOperator>,
 ) -> Box<dyn PhysicalOperator> {
-    partitioned_inputs(vec![(child, keys)], partitions, |mut inputs| operator(inputs.remove(0)))
+    partitioned_inputs(vec![(child, partitioning)], partitions, |mut inputs| {
+        operator(inputs.remove(0))
+    })
 }
 
 /// The keys of a hash join that its sides can be partitioned on: the columns of its equality conditions, when the
@@ -132,10 +269,10 @@ pub fn join_keys(join_type: JoinType, conditions: &[JoinCondition]) -> Option<(V
     (!keys.0.is_empty()).then_some(keys)
 }
 
-/// Each of `inputs` hash-partitioned on its keys into `partitions`, through an exchange of its own, with `operator`
+/// Each of `inputs` split by its partitioning into `partitions`, through an exchange of its own, with `operator`
 /// built over partition `i` of every input, for each `i`.
 pub fn partitioned_inputs(
-    inputs: Vec<(Box<dyn PhysicalOperator>, Vec<usize>)>,
+    inputs: Vec<(Box<dyn PhysicalOperator>, Partitioning)>,
     partitions: usize,
     operator: impl Fn(Vec<Box<dyn PhysicalOperator>>) -> Box<dyn PhysicalOperator>,
 ) -> Box<dyn PhysicalOperator> {
@@ -147,12 +284,12 @@ pub fn partitioned_inputs(
     let producers: Vec<Box<dyn PhysicalOperator>> = inputs
         .into_iter()
         .zip(&ids)
-        .map(|((child, keys), &id)| {
+        .map(|((child, partitioning), &id)| {
             Box::new(PhysicalExchangeSink::new(
                 child,
                 Arc::clone(&transport),
                 id,
-                Partitioning::Hash(keys),
+                partitioning,
                 partitions,
             )) as Box<dyn PhysicalOperator>
         })
