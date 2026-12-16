@@ -1092,6 +1092,7 @@ impl PlanWriter {
             K::ColumnSelect { .. } | K::Projection { .. } => "LOGICAL_PROJECTION",
             K::CrossProduct => "LOGICAL_CROSS_PRODUCT",
             K::Exchange { .. } => "LOGICAL_EXCHANGE",
+            K::ScanSplit { .. } => "LOGICAL_SCAN_SPLIT",
             K::Join { conditions, .. } | K::MarkJoin { conditions, .. } => {
                 if conditions.is_empty() {
                     "LOGICAL_ANY_JOIN"
@@ -1823,11 +1824,14 @@ impl PlanWriter {
                     Err(error) => self.fail(error),
                 }
             }
-            // a fragment is cut at its exchanges: one is never part of what a worker receives
-            K::LateralJoin { .. } | K::MatchRecognize { .. } | K::Exchange { .. } => self.fail(Error::new(
-                ErrorKind::InvalidInput,
-                format!("Operator '{name}' does not support serialization"),
-            )),
+            // a fragment is cut at its exchanges: one is never part of what a worker receives; its scan splits are
+            // to go in the fragment's envelope (`docs/DISTRIBUTED.md` §3), which isn't written yet
+            K::LateralJoin { .. } | K::MatchRecognize { .. } | K::Exchange { .. } | K::ScanSplit { .. } => {
+                self.fail(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("Operator '{name}' does not support serialization"),
+                ))
+            }
         }
     }
 

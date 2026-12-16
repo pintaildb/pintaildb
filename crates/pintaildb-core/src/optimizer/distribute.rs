@@ -11,6 +11,11 @@
 //!   by them. Otherwise it runs in one place.
 //! - A hash join with equality keys ([`join_keys`]) runs once for each partition of a shuffle of both sides by them.
 //! - Every other operator runs in one place: its inputs are gathered.
+//! - A scan of a table, of Parquet files or of a range is split ([`K::ScanSplit`]): each partition reads a share of
+//!   its row groups or morsels, so the operators above it run once for each partition with no exchange below them.
+//!   A scan with only filters and projections above it is read whole where its rows are needed in one place.
+//!   Not a scan whose rows depend on others (one with a Top-N's or a join's filter), nor one in a plan that writes, as
+//!   each copy of the scan would see the table as it is when that copy starts.
 //!
 //! The pass runs on a plan whose column bindings are resolved, as the physical planner gets it, so the keys of
 //! exchanges are positions. For now only the test mode of forced exchanges turns it on (`PINTAILDB_FORCE_EXCHANGE=N`,
@@ -292,6 +297,7 @@ pub fn distribute(plan: LogicalOperator, partitions: usize) -> LogicalOperator {
     let mut pass = Distribute {
         partitions,
         next_table_index: max_table_index(&plan) + 1,
+        split_scans: !writes(&plan),
     };
     let (plan, distribution, _) = pass.visit(plan);
     pass.single(plan, distribution)
@@ -300,6 +306,61 @@ pub fn distribute(plan: LogicalOperator, partitions: usize) -> LogicalOperator {
 struct Distribute {
     partitions: usize,
     next_table_index: usize,
+    /// whether scans may be split: not in a plan that writes
+    split_scans: bool,
+}
+
+/// Whether `plan` changes a table.
+fn writes(plan: &LogicalOperator) -> bool {
+    matches!(
+        plan.kind,
+        K::Insert { .. } | K::Delete { .. } | K::Update { .. } | K::MergeInto { .. }
+    ) || plan.children.iter().any(writes)
+}
+
+/// Whether `op` is split scans with nothing but filters, projections and column selections above them.
+fn only_scans(op: &LogicalOperator) -> bool {
+    match op.kind {
+        K::ScanSplit { .. } => true,
+        K::Filter { .. } | K::Projection { .. } | K::ColumnSelect { .. } => op.children.iter().all(only_scans),
+        _ => false,
+    }
+}
+
+/// Puts back the scans of the scan splits of `op`, whole.
+fn join_scan_splits(op: &mut LogicalOperator) {
+    if matches!(op.kind, K::ScanSplit { .. }) {
+        *op = op.children.pop().expect("a scan split has a child");
+        return;
+    }
+    op.children.iter_mut().for_each(join_scan_splits);
+}
+
+/// Whether `op` is a scan that can be split: one that gives the same chunks each time it runs, whatever runs beside it.
+fn splittable(op: &LogicalOperator) -> bool {
+    let dynamic = |filters: &[BoundExpr]| {
+        filters.iter().any(|filter| {
+            let mut found = false;
+            filter.walk(&mut |e| {
+                found |= matches!(
+                    e.kind,
+                    BoundExprKind::TopNFilter { .. } | BoundExprKind::JoinFilter { .. }
+                );
+            });
+            found
+        })
+    };
+    match &op.kind {
+        K::Get {
+            filters,
+            index_rows,
+            sample,
+            ..
+        } => index_rows.is_none() && sample.is_none() && !dynamic(filters),
+        K::ParquetScan { scan, .. } => !dynamic(&scan.filters),
+        K::Range { .. } => true,
+        _ => false,
+    }
 }
 
 /// The columns of operators that the pass replaced, by those that give them now: a column selection above them reads
@@ -318,10 +379,16 @@ impl Distribute {
         )
     }
 
-    /// `op`'s rows in one place.
-    fn single(&self, op: LogicalOperator, distribution: Distribution) -> LogicalOperator {
+    /// `op`'s rows in one place. Split scans with nothing but filters and projections above them are read whole
+    /// instead: a gather of them would only add work, and give the rows in another order than the scan, which a
+    /// sample or a window without an order depends on.
+    fn single(&self, mut op: LogicalOperator, distribution: Distribution) -> LogicalOperator {
         match distribution {
             Distribution::Single => op,
+            Distribution::Split(_) if only_scans(&op) => {
+                join_scan_splits(&mut op);
+                op
+            }
             Distribution::Split(_) => self.exchange(op, ExchangePartitioning::Gather),
         }
     }
@@ -359,6 +426,16 @@ impl Distribute {
             }
         }
         let (op, distribution) = match &op.kind {
+            _ if self.split_scans && splittable(&op) => {
+                let split = LogicalOperator::new(
+                    K::ScanSplit {
+                        partition: 0,
+                        partitions: self.partitions,
+                    },
+                    vec![op],
+                );
+                (split, Distribution::Split(None))
+            }
             K::Filter { .. } => {
                 let (child, distribution) = children.pop().expect("a filter has a child");
                 op.children = vec![child];
@@ -510,6 +587,13 @@ impl Distribute {
         }
         if let Some(keys) = aggregate_keys(groups, grouping_sets, grouping_functions) {
             let group_count = keys.len();
+            // a shuffle of split scans interleaves their rows: aggregates that depend on the order of the rows (first,
+            // last) get them from one producer, in the order of the scan, as without exchanges
+            let (mut child, mut distribution) = (child, distribution);
+            if !aggregates.iter().all(order_independent) && only_scans(&child) {
+                join_scan_splits(&mut child);
+                distribution = Distribution::Single;
+            }
             op.children = vec![self.hashed(child, &distribution, &keys)];
             return (op, Distribution::hashed((0..group_count).collect()));
         }

@@ -578,6 +578,9 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     if matches!(op.kind, LogicalOperatorKind::Exchange { .. }) {
         return exchange::plan::create_exchange(op, create_physical);
     }
+    if matches!(op.kind, LogicalOperatorKind::ScanSplit { .. }) {
+        return exchange::plan::create_scan_split(op, create_physical);
+    }
     // `CreatePlan(LogicalMaterializedCTE &)`: what decides how the CTE hands out its rows
     let cte_fanout = matches!(op.kind, LogicalOperatorKind::MaterializedCte { .. }).then(|| {
         (
@@ -1046,6 +1049,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
         }),
         LogicalOperatorKind::ColumnSelect { .. } => unreachable!("create_column_select"),
         LogicalOperatorKind::Exchange { .. } => unreachable!("create_exchange"),
+        LogicalOperatorKind::ScanSplit { .. } => unreachable!("create_scan_split"),
         // `CreatePlan(LogicalProjection)`: a projection of the child's columns in their order is omitted
         LogicalOperatorKind::Projection { expressions, .. }
             if children[0].types().len() == expressions.len()
@@ -1720,6 +1724,7 @@ fn row_order(op: &LogicalOperator) -> RowOrder {
         LogicalOperatorKind::Aggregate { groups, .. } if !groups.is_empty() => return RowOrder::None,
         LogicalOperatorKind::Distinct { .. }
         | LogicalOperatorKind::Exchange { .. }
+        | LogicalOperatorKind::ScanSplit { .. }
         | LogicalOperatorKind::Join { .. }
         | LogicalOperatorKind::DelimJoin { .. }
         | LogicalOperatorKind::AsOfJoin { .. }
