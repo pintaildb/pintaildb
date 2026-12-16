@@ -161,6 +161,19 @@ data already has, so an enforcer is skipped when the input is already partitione
 | Recursive CTE | one node in version 1 |
 | LIMIT | pushed into fragments, applied again at the gather; splits in min/max order where an ORDER BY allows |
 
+Built so far (phase 669): the pass `optimizer/distribute.rs`, run on the plan `create_plan` gets (column bindings
+resolved, so exchange keys are positions). The property is `Single` or `Split`, the latter with the columns the rows
+are split by, and whether a hash of exactly those columns placed them (a cast between integer types keeps equal values
+together but hashes them differently, so a join can't take such a side as it is). Filters, projections and column
+selections run where their input is; an aggregate runs in two phases where its aggregates allow, else on a shuffle by
+its group columns, else in one place; a hash join with equality keys shuffles both sides on them; everything else
+gathers its inputs. Enforcers are skipped where the input is split right already: an aggregate over a join on its
+groups, or a join of an aggregate on its groups, adds no exchange. The logical `Exchange` operator carries the
+partitioning; physical planning (`execution/exchange/plan.rs`) makes each gather the root of a set of fragments,
+copies the region below it once per partition, and binds the split exchanges at its frontier as placeholder
+`ExchangeSource`s (§4.4). Only forced-exchange mode turns the pass on so far; scan splits, broadcast joins, the cost
+model and the other rows of the table come next.
+
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
 Bytes never read beat every network optimization. Snowflake's min/max metadata skips 99.4% of
@@ -923,6 +936,9 @@ parts, but a full pool did it without them too. Such a build now spills when the
    per stream phase 652, the forced memory limit phase 657, the CI job for mode 3 phase 659). Done on 2026-12-16.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
+6. Phase 3 started with phase 669: the distribution property and enforcers (§4, "Built so far"), with forced mode
+   moved onto the pass. Next slices: scan splits (mode 2 of §9), broadcast joins with a cap and random strategy
+   forcing, top-N and LIMIT at the gather, `EXPLAIN` of the logical exchanges, then the cost model.
 
 **Learned on the way.**
 

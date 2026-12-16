@@ -94,6 +94,7 @@ fn logical_name(op: &LogicalOperator) -> &'static str {
         K::LateralJoin { .. } => "DEPENDENT_JOIN",
         K::Projection { .. } | K::ColumnSelect { .. } => "PROJECTION",
         K::CrossProduct => "CROSS_PRODUCT",
+        K::Exchange { .. } => "EXCHANGE",
         K::AsOfJoin { .. } => "ASOF_JOIN",
         K::PositionalJoin => "POSITIONAL_JOIN",
         // `LogicalAnyJoin`: a join on a condition that is no list of comparisons

@@ -150,7 +150,8 @@ Every source file, by module.
 | `execution/exchange/mod.rs` | Exchanges between plan fragments (`docs/DISTRIBUTED.md` §5): `ExchangeTransport` with sequence-numbered, acknowledged frames and a byte cap, `ExchangeSpec`, `Partitioning`, `run_fragments` (fragments on threads of their own). |
 | `execution/exchange/memory.rs` | `InMemoryTransport`: exchanges inside one process. |
 | `execution/exchange/operators.rs` | `PhysicalExchangeSink` (hash, broadcast, gather; pauses parallel workers at morsel ends when full) and `PhysicalExchangeSource`. |
-| `execution/exchange/forced.rs` | Forced exchanges, a test mode (`PINTAILDB_FORCE_EXCHANGE=N`): hash aggregates and hash joins as N copies over hash exchanges, gathered by `PhysicalFragmentGather`. |
+| `execution/exchange/forced.rs` | Forced exchanges, a test mode (`PINTAILDB_FORCE_EXCHANGE=N`): the frame encoding and byte cap of their exchanges. |
+| `execution/exchange/plan.rs` | The physical plan of logical exchanges: each gather and the regions below it as fragments that each write one exchange, placeholder exchanges bound to the in-memory transport, run by `PhysicalFragmentGather`. |
 | `execution/exchange/tests.rs` | Unit tests of the exchange protocol and operators. |
 | `execution/external_sort.rs` | `SortRows`: the rows of an ORDER BY, gathered on several threads, sorted in memory or, beyond `memory_limit`, in runs that go to temporary files and are merged stably. |
 | `execution/file_system.rs` | Globbing and whole or ranged file reads through the statement's virtual file system: `FileReader`, `StatementFiles`, `file_stats`, `~`/`file:` paths, `file_search_path`, compressed files. |
@@ -274,6 +275,7 @@ Every source file, by module.
 | `optimizer/cte_filter_pusher.rs` | `push`: the OR of the filters on every scan of a CTE goes onto its definition. |
 | `optimizer/cte_inlining.rs` | `inline`: inlines materialized CTEs read once or cheap to recompute. |
 | `optimizer/deliminator.rs` | `deliminate`: removes the redundant join with `DelimGet` from flattened subqueries. |
+| `optimizer/distribute.rs` | The distributed planner's pass: a distribution property on every operator and exchanges placed where an input lacks what its operator needs (two-phase aggregates, partitioned hash joins, gathers); for now in forced-exchange mode only. |
 | `optimizer/disjunctive_join.rs` | `rewrite`: a join on an OR of equalities as one hash join per equality over CTEs. |
 | `optimizer/distinct_statistics.rs` | `DistinctState`, `table_column_distinct`: HyperLogLog distinct-count estimates of table columns for join ordering. |
 | `optimizer/duplicate_groups.rs` | `remove`: drops duplicate or derivable GROUP BY expressions. |
