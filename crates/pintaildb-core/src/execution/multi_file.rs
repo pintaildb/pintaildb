@@ -219,3 +219,221 @@ impl ColumnOrder {
         arranged
     }
 }
+
+/// The files of a multi-file scan (`MultiFileList`), shared by the bind, the plan and the scan, and found as they are
+/// asked for (`GlobMultiFileList`, a `LazyMultiFileList`): a remote glob (S3) is listed a page at a time, so a scan
+/// that stops early (`LIMIT`) lists no more than it reads. What needs every file (the files at once of a parallel
+/// scan, their statistics, pruning them by filters, EXPLAIN) asks for [`FileList::all`], which lists the rest.
+#[derive(Clone)]
+pub struct FileList(std::sync::Arc<parking_lot::Mutex<FileListState>>);
+
+struct FileListState {
+    /// what the list was made of, which tells two lists apart before they are listed (`scalar_aggregate_merger`
+    /// compares scans by what they print)
+    given: Vec<(String, bool)>,
+    /// the files found so far, in order
+    files: Vec<String>,
+    /// the patterns still to expand: the path, and whether it is a file taken as it is (a STRUCT)
+    patterns: std::collections::VecDeque<(String, bool)>,
+    /// the glob being listed, of the pattern it is of, and whether it found a file yet
+    current: Option<(String, Box<dyn pintaildb_common::file_system::GlobFiles>, bool)>,
+    /// the extension a directory given as a pattern is read for (`*.parquet` below it)
+    extension: &'static str,
+    /// `allow_empty`: a pattern may find no file
+    allow_empty: bool,
+    /// an expansion failed: every later ask fails as it did
+    failed: Option<pintaildb_common::Error>,
+}
+
+impl std::fmt::Debug for FileList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.0.lock();
+        // a list of files given is those files; one of patterns is those patterns, however far it is listed
+        if state.given.is_empty() {
+            f.debug_struct("FileList").field("files", &state.files).finish()
+        } else {
+            f.debug_struct("FileList")
+                .field("patterns", &state.given)
+                .field("allow_empty", &state.allow_empty)
+                .finish()
+        }
+    }
+}
+
+impl FileListState {
+    fn done(&self) -> bool {
+        self.current.is_none() && self.patterns.is_empty()
+    }
+
+    /// `ExpandNextPathInternal`: more files from the glob being listed or the next pattern; false when there are no
+    /// more.
+    fn expand(&mut self) -> Result<bool> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let result = self.expand_unchecked();
+        if let Err(error) = &result {
+            self.failed = Some(error.clone());
+        }
+        result
+    }
+
+    fn expand_unchecked(&mut self) -> Result<bool> {
+        loop {
+            if let Some((pattern, glob, found)) = &mut self.current {
+                match glob.next_files()? {
+                    Some(files) => {
+                        *found |= !files.is_empty();
+                        let more = !files.is_empty();
+                        self.files.extend(files);
+                        if more {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                    None => {
+                        let (pattern, found) = (pattern.clone(), *found);
+                        self.current = None;
+                        if !found && !self.allow_empty {
+                            return Err(no_files(&pattern));
+                        }
+                    }
+                }
+            }
+            let Some((pattern, literal)) = self.patterns.pop_front() else {
+                return Ok(false);
+            };
+            // a remote glob is listed as the files are asked for; anything else is found at once, a directory
+            // included
+            if !literal
+                && pintaildb_common::file_system::is_remote(&pattern)
+                && pintaildb_common::file_system::has_glob(&pattern)
+            {
+                let glob = crate::execution::file_system::try_glob_files(&pattern)?;
+                self.current = Some((pattern, glob, false));
+                continue;
+            }
+            let found = crate::execution::file_system::expand_file(&pattern, literal, self.extension)?;
+            if found.is_empty() {
+                if !self.allow_empty {
+                    return Err(no_files(&pattern));
+                }
+                continue;
+            }
+            self.files.extend(found);
+            return Ok(true);
+        }
+    }
+}
+
+fn no_files(pattern: &str) -> pintaildb_common::Error {
+    pintaildb_common::Error::new(
+        pintaildb_common::ErrorKind::Io,
+        format!("No files found that match the pattern \"{pattern}\""),
+    )
+}
+
+impl FileList {
+    /// The files given, all known.
+    pub fn new(files: Vec<String>) -> Self {
+        Self::with_state(FileListState {
+            given: Vec::new(),
+            files,
+            patterns: Default::default(),
+            current: None,
+            extension: "",
+            allow_empty: true,
+            failed: None,
+        })
+    }
+
+    /// The files of `patterns`, in turn, found as they are asked for; a pattern that finds none is an error unless
+    /// `allow_empty`.
+    pub fn lazy(patterns: Vec<(String, bool)>, extension: &'static str, allow_empty: bool) -> Self {
+        Self::with_state(FileListState {
+            given: patterns.clone(),
+            files: Vec::new(),
+            patterns: patterns.into(),
+            current: None,
+            extension,
+            allow_empty,
+            failed: None,
+        })
+    }
+
+    fn with_state(state: FileListState) -> Self {
+        Self(std::sync::Arc::new(parking_lot::Mutex::new(state)))
+    }
+
+    /// `GetFile`: file `i`, listing as far as it takes; none past the last.
+    pub fn get(&self, i: usize) -> Result<Option<String>> {
+        let mut state = self.0.lock();
+        while state.files.len() <= i {
+            if !state.expand()? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(state.files[i].clone()))
+    }
+
+    /// `GetFirstFile`.
+    pub fn first(&self) -> Result<Option<String>> {
+        self.get(0)
+    }
+
+    /// File `i`, which was found already: one the bind or the scan asked for.
+    pub fn path(&self, i: usize) -> String {
+        self.found(i).expect("a file of the list that was asked for")
+    }
+
+    /// File `i` if it was found already (`FETCH_IF_AVAILABLE`), without listing more.
+    pub fn found(&self, i: usize) -> Option<String> {
+        self.0.lock().files.get(i).cloned()
+    }
+
+    /// `GetFileCount(min_exact_count)`: how many files there are, once at least `at_least` are found or all are,
+    /// and whether that is all of them.
+    pub fn count(&self, at_least: usize) -> Result<(usize, bool)> {
+        let mut state = self.0.lock();
+        while state.files.len() < at_least && !state.done() {
+            state.expand()?;
+        }
+        Ok((state.files.len(), state.done()))
+    }
+
+    /// `GetAllFiles`: every file, listing the rest.
+    pub fn all(&self) -> Result<Vec<String>> {
+        let mut state = self.0.lock();
+        while state.expand()? {}
+        Ok(state.files.clone())
+    }
+
+    /// Whether there is no file (`NO_FILES`), listing until one is found. A list that fails to list is not empty:
+    /// its scan reports why.
+    pub fn is_empty(&self) -> bool {
+        matches!(self.first(), Ok(None))
+    }
+
+    /// The one file, if there is exactly one (`SINGLE_FILE`), listing no further than a second.
+    pub fn single(&self) -> Option<String> {
+        match self.count(2) {
+            Ok((1, true)) => self.found(0),
+            _ => None,
+        }
+    }
+
+    /// The files found so far, without listing more.
+    pub fn known(&self) -> Vec<String> {
+        self.0.lock().files.clone()
+    }
+
+    /// Whether every file is found.
+    pub fn expanded(&self) -> bool {
+        self.0.lock().done()
+    }
+
+    /// Whether this is the very list `other` is, not a copy of the same files.
+    pub fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}

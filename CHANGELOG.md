@@ -44,6 +44,10 @@
   bind. `read_parquet` and the other readers still list a glob whole. EXPLAIN shows `glob(...)`, and a table function
   a client registered, as a box named after the function with a `Function:` line, as C++ does, where it was
   `Table Scan`.
+- `read_parquet` of a glob binds on its first file and finds the rest as the scan comes to them, as C++ does:
+  `SELECT * FROM read_parquet('s3://bucket/**/*.parquet') LIMIT 10` lists the first page of the bucket, where it
+  listed the whole bucket before the first row. A hive-partitioned glob,
+  `union_by_name`, and a scan on several threads still list every file.
 
 ### Performance
 
@@ -51,6 +55,11 @@
   `date_trunc('…', ts)` with a constant part are worked out on the column's numbers, the part's name read once per
   chunk, rather than a value at a time. A GROUP BY of `date_trunc('month', ts)` over 189 M rows went from 3.1 s to
   0.6 s, of `dayofweek(ts), hour(ts)` from 2.8 s to 0.6 s.
+- The merge of a GROUP BY of many groups gathers the values of new groups from the rows of the threads' tables
+  straight into its output, rather than into chunks first and then into the output; finds the groups that other
+  threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
+  group the next state as it is, without a record of which groups have one. ClickBench Q18 (24 million groups,
+  16 threads): the merge takes about a tenth less, the query about 8% less CPU (phase 667).
 - The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
   thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
   `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).

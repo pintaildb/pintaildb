@@ -288,23 +288,21 @@ impl Binder<'_> {
             .into_iter()
             .map(|(path, _, _, literal, _)| (path, literal))
             .collect();
-        let mut files = Vec::new();
-        for (pattern, literal) in &patterns {
+        for (pattern, _) in &patterns {
             self.check_file_access(pattern)?;
-            let found = super::copy::expand_file(pattern, *literal, "parquet")?;
-            if found.is_empty() && !allow_empty {
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!("No files found that match the pattern \"{pattern}\""),
-                ));
-            }
-            files.extend(found);
         }
+        // `GlobMultiFileList`: the files are found as they are asked for, and the bind asks for the first only, unless
+        // it needs them all (`union_by_name`, hive partitions); a pattern that finds none is an error unless
+        // `allow_empty`
+        let files = crate::execution::multi_file::FileList::lazy(patterns, "parquet", allow_empty);
+        let first = files.first()?;
         // `allow_empty` and no file: one column, and nothing in it
-        let empty = files.is_empty() && allow_empty;
-        if files.is_empty() && !empty {
-            return Err(binder_error(format!("{name} needs at least one file to read")));
-        }
+        let empty = first.is_none() && allow_empty;
+        let first = match first {
+            Some(first) => first,
+            None if empty => String::new(),
+            None => return Err(binder_error(format!("{name} needs at least one file to read"))),
+        };
         let schema = match &schema_value {
             Some(value) if !empty => {
                 if union_by_name {
@@ -321,7 +319,7 @@ impl Binder<'_> {
                 if let Some(text) = &name_mapping {
                     crate::execution::parquet_schema::apply_name_mapping(&mut columns, text)?;
                 }
-                crate::execution::parquet::check_schema(&files[0], binary_as_string, int96_as, geoparquet, &columns)?;
+                crate::execution::parquet::check_schema(&first, binary_as_string, int96_as, geoparquet, &columns)?;
                 Some(Arc::new(columns))
             }
             _ => None,
@@ -352,10 +350,10 @@ impl Binder<'_> {
                 columns.iter().map(|c| c.name.clone()).collect(),
                 columns.iter().map(|c| c.ty.clone()).collect(),
             ),
-            None => file_schema_of(&footers, &files[0], binary_as_string, int96_as, geoparquet)?,
+            None => file_schema_of(&footers, &first, binary_as_string, int96_as, geoparquet)?,
         };
         if union_by_name && !empty {
-            for path in &files[1..] {
+            for path in &files.all()?[1..] {
                 let (file_names, file_types) = file_schema_of(&footers, path, binary_as_string, int96_as, geoparquet)?;
                 for (column, ty) in file_names.iter().zip(&file_types) {
                     match names.iter().position(|n| n.eq_ignore_ascii_case(column)) {
@@ -383,9 +381,9 @@ impl Binder<'_> {
                         .join(", ")
                 };
                 let file_string = if union_by_name {
-                    files.join(",")
+                    files.all()?.join(",")
                 } else {
-                    files[0].clone()
+                    first.clone()
                 };
                 return Err(Error::new(
                     ErrorKind::Conversion,
@@ -420,7 +418,13 @@ impl Binder<'_> {
         if schema.is_some() && hive_options.wanted.is_none() && hive_options.types.is_empty() {
             hive_options.wanted = Some(false);
         }
-        let partitions = super::copy::hive_partition_columns(&files, &hive_options)?;
+        let partitions = if empty {
+            Vec::new()
+        } else if super::copy::hive_needs_all_files(&first, &hive_options) {
+            super::copy::hive_partition_columns(&files.all()?, &hive_options)?
+        } else {
+            super::copy::hive_partition_columns(std::slice::from_ref(&first), &hive_options)?
+        };
         if bound_schema.is_some() && partitions.len() != hive_options.types.len() {
             return Err(binder_error(
                 "'bound_schema' requires hive_types for every Hive partition column",
