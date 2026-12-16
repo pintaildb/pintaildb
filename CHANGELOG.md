@@ -210,6 +210,14 @@
 
 ### Fixes
 
+- A GROUP BY of many groups stays within `memory_limit`. The groups that threads' tables put into partitions
+  weren't counted against the limit, and once some spilled, every thread's groups went into one more table, which
+  wasn't counted either: ClickBench's GROUP BY WatchID, ClientIP held over 5 GB with a limit of 2 GB, and the system
+  killed it. Those groups now wait in their partitions, each joining its spilled rows as that partition is read
+  (2.1 GB). A Parquet scan that adds up groups by their dictionaries gives rows once the aggregate has no room, as
+  those totals can't spill, and its read buffers take room that spilling operators hold rather than fail: GROUP BY
+  URL with a limit of 2 GB failed with an out-of-memory error and now finishes.
+
 - A `range` or `generate_series` of timestamps or dates too long for a list fails before it builds any of it.
   Planning folds such a range when its bounds are constants, so `EXPLAIN FROM range(<earliest timestamp>, <latest
   timestamp>, INTERVAL '1 hour')` built 100 million values (1.4 s, 4.7 GB of memory) only to drop them for the error;

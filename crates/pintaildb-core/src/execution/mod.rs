@@ -505,6 +505,7 @@ fn aggregate_in_scan(op: &mut LogicalOperator) {
         groups: group_own.to_vec(),
         values,
         of_aggregate,
+        rows_only: Default::default(),
     }));
 }
 
