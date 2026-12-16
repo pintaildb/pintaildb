@@ -313,6 +313,10 @@
   to 80 ms and 180 MB; with no GROUP BY 3.0 s and 2.5 GB to 190 ms and 65 MB; `first(x ORDER BY y)` 2.8 s and 1.7 GB
   to 110 ms and 68 MB; over 100,000 groups 1.5 s to 330 ms. Of rows that tie for the least or greatest value, a
   grouped one may now give any, as 2.0.1 does (phase 662).
+- `arg_min` and `arg_max` (and their `_null` and `_nulls_last` forms) of integers, DECIMALs, dates, times and
+  timestamps by such a value keep each group's row as two numbers, as the C++ baseline does, rather than as a value
+  and a sort key behind a pointer. TPC-H SF1, 8 threads: two of them over orders in 100,000 groups 310 ms and 541 MB
+  to 50 ms and 210 MB; over lineitem in 1.5 million groups 460 ms and 467 MB to 30 ms and 214 MB (phase 674).
 
 ### Fixes
 
