@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Runs a command for this checkout on the build machine, so that builds, tests and their target/ folders stay off this
+# laptop. The checkout is copied there first (what git would track: tracked and untracked files, not ignored ones), into
+# a folder of the same name, and the command runs in it. When the build machine does not answer, the command runs here.
+#
+# Usage: tools/remote.sh [--with DIR]... [--fetch PATH]... [--local] [--] COMMAND [ARG]...
+#        tools/remote.sh --status | --clean | --clean-all
+#   --with DIR    also copy DIR, a folder next to this checkout, such as ../cpp-baseline for the corpus
+#   --fetch PATH  after the command, copy PATH (relative to the checkout, such as target/ci-local) back here
+#   --local       run here, whatever the build machine
+#   --status      say which machine a command would run on, and what is kept there
+#   --clean       delete this checkout's copy (and its target/) on the build machine
+#   --clean-all   delete the copies of checkouts whose folder is gone here
+#
+# Examples:
+#   tools/remote.sh cargo test -p pintaildb-core
+#   tools/remote.sh cargo clippy --workspace --all-targets -- -D warnings
+#   tools/remote.sh --with ../cpp-baseline --fetch target/ci-local tools/ci_local.sh --no-notebook
+#
+# Settings, from the environment or from ~/.config/pintaildb/remote (lines of NAME=value):
+#   PINTAILDB_REMOTE      the build machine, as ssh takes it (user@host or a Host of ~/.ssh/config); empty: run here
+#   PINTAILDB_REMOTE_DIR  the folder there that holds the copies (default: pintaildb-builds, in the home folder)
+#
+# The exit status is the command's. Lines this script prints itself start with "remote.sh:" and go to stderr.
+set -u
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}/pintaildb/remote"
+if [ -f "$config" ]; then
+    while IFS='=' read -r name value; do
+        case "$name" in
+            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR)
+                # the environment wins over the file
+                [ -z "${!name+set}" ] && export "$name=$value" ;;
+        esac
+    done < <(grep -E '^[A-Z_]+=' "$config")
+fi
+host="${PINTAILDB_REMOTE:-}"
+base="${PINTAILDB_REMOTE_DIR:-pintaildb-builds}"
+
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "remote.sh: not in a git checkout" >&2; exit 2; }
+name="$(basename "$root")"
+parent="$(dirname "$root")"
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=30)
+
+say() { echo "remote.sh: $*" >&2; }
+reachable() { [ -n "$host" ] && ssh "${ssh_options[@]}" "$host" true 2>/dev/null; }
+
+# The list of the files of the copies, kept in each copy: a file there that is not on it is deleted.
+listed=.remote-sh-files
+
+# Copies folder $1 to $base/$2 on the build machine. In a git checkout that is exactly the files git would track (git's
+# own list, as macOS's rsync does not read .gitignore's `!` lines), and a file of the copy that is gone here is deleted
+# there, so that a deleted test does not still build; target/ there is kept. Any other folder is copied whole.
+sync() {
+    local from="$1" to="$2" list status
+    local dest="$base/$(printf %q "$to")"
+    if ! git -C "$from" rev-parse --git-dir >/dev/null 2>&1; then
+        rsync -a --delete -e "ssh ${ssh_options[*]}" "$from/" "$host:$base/$to/"
+        return
+    fi
+    list="$(mktemp)"
+    # what is not there (a deleted file not yet staged, a link to nothing) is left out: macOS's rsync stops on it
+    (cd "$from" && git ls-files -z -co --exclude-standard |
+        while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done) >"$list"
+    # plain find, sort and comm, as on any Unix (the repository has no file name with a line break in it)
+    local prune="cd $dest && LC_ALL=C comm -23 \
+        <(find . \\( -path ./target -o -path ./$listed \\) -prune -o \\( -type f -o -type l \\) -print | sed 's|^\\./||' | LC_ALL=C sort) \
+        <(tr '\\0' '\\n' <$listed | LC_ALL=C sort) | while IFS= read -r f; do rm -f -- \"\$f\"; done"
+    ssh "${ssh_options[@]}" "$host" "mkdir -p $dest" &&
+        rsync -a --from0 --files-from="$list" -e "ssh ${ssh_options[*]}" "$from/" "$host:$base/$to/" &&
+        rsync -a -e "ssh ${ssh_options[*]}" "$list" "$host:$base/$to/$listed" &&
+        ssh "${ssh_options[@]}" "$host" "bash -c $(printf %q "$prune")"
+    status=$?
+    rm -f "$list"
+    return $status
+}
+
+withs=()
+fetches=()
+local_only=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --with) withs+=("$2"); shift 2 ;;
+        --fetch) fetches+=("$2"); shift 2 ;;
+        --local) local_only=1; shift ;;
+        --status)
+            if [ -z "$host" ]; then say "no build machine set (PINTAILDB_REMOTE, or $config): commands run here"
+            elif reachable; then
+                say "commands run on $host, in $base/$name"
+                # in bash: the box's login shell may be zsh, which stops on a pattern that matches nothing
+                ssh "${ssh_options[@]}" "$host" "bash -c 'cd $base 2>/dev/null && du -sh -- */ 2>/dev/null; df -h . | tail -1'"
+            else say "$host does not answer: commands run here"; fi
+            exit 0 ;;
+        --clean)
+            reachable || { say "$host does not answer"; exit 1; }
+            ssh "${ssh_options[@]}" "$host" "rm -rf -- $base/$(printf %q "$name")" && say "deleted $base/$name on $host"
+            exit $? ;;
+        --clean-all)
+            reachable || { say "$host does not answer"; exit 1; }
+            # only checkouts of this repository (duckrs and duckrs-*) whose folder is gone here
+            for copy in $(ssh "${ssh_options[@]}" "$host" "ls -1 $base 2>/dev/null"); do
+                case "$copy" in duckrs | duckrs-*) ;; *) continue ;; esac
+                if [ ! -d "$parent/$copy" ]; then
+                    ssh "${ssh_options[@]}" "$host" "rm -rf -- $base/$(printf %q "$copy")" && say "deleted $base/$copy"
+                fi
+            done
+            exit 0 ;;
+        --) shift; break ;;
+        -*) say "unknown option: $1"; exit 2 ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || { sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+
+if [ "$local_only" = 1 ] || ! reachable; then
+    [ "$local_only" = 1 ] || { [ -n "$host" ] && say "$host does not answer: running here"; }
+    cd "$root" && exec "$@"
+fi
+
+sync "$root" "$name" || { say "copying $name to $host failed: running here"; cd "$root" && exec "$@"; }
+for dir in "${withs[@]+"${withs[@]}"}"; do
+    # under the name it has here (../cpp-baseline stays cpp-baseline, even as a link), so relative paths still work
+    abs="$(cd "$root" && cd "$dir" && pwd -P)" || { say "no folder $dir"; exit 2; }
+    sync "$abs" "$(basename "$dir")" || { say "copying $dir to $host failed"; exit 1; }
+done
+
+quoted="$(printf '%q ' "$@")"
+say "running on $host in $base/$name: $*"
+# a login shell, so that rustup's ~/.cargo/env and the PATH of the build machine are set
+ssh "${ssh_options[@]}" "$host" "bash -lc $(printf %q "cd $base/$(printf %q "$name") && $quoted")"
+status=$?
+
+for path in "${fetches[@]+"${fetches[@]}"}"; do
+    mkdir -p "$root/$(dirname "$path")"
+    rsync -a -e "ssh ${ssh_options[*]}" "$host:$base/$name/$path" "$root/$(dirname "$path")/" \
+        || say "could not copy $path back"
+done
+exit $status
