@@ -4546,6 +4546,13 @@ impl SpillTarget {
     }
 }
 
+/// What threads read of an aggregate that spilled ([`PhysicalOperator::parallel_source`]): the chunks of the groups it
+/// put out, then the partitions to aggregate, each taken by the thread whose morsel it is.
+struct SpilledOutput {
+    output: Vec<Mutex<Option<DataChunk>>>,
+    pending: Vec<Mutex<Option<PendingPartition>>>,
+}
+
 /// A partition of spilled rows still to aggregate.
 #[derive(Debug)]
 struct PendingPartition {
@@ -5193,12 +5200,13 @@ impl PhysicalAggregate {
             .collect())
     }
 
-    /// Aggregates a spilled partition, whose own spills join `pending`.
+    /// Aggregates a spilled partition, whose own spills join `pending`: its output, and what it took of the limit,
+    /// which [`Self::release_partition`] gives back.
     fn aggregate_partition(
         &self,
         partition: PendingPartition,
         pending: &mut Vec<PendingPartition>,
-    ) -> Result<Vec<DataChunk>> {
+    ) -> Result<(Vec<DataChunk>, usize)> {
         let set = &self.grouping_sets[0];
         let types = set.groups.iter().map(|&g| self.groups[g].return_type.clone()).collect();
         let mut state = partition
@@ -5230,14 +5238,19 @@ impl PhysicalAggregate {
         if let Some(target) = &target {
             pending.extend(self.pending_partitions(&mut state, target, false)?);
         }
-        match &self.spill {
-            Some(spill) => spill.memory.release(state.reserved),
-            None => temporary::current().release(MemoryTag::HashTable, state.reserved),
-        }
         self.finish_ordered(&mut state)?;
         let mut output = Vec::new();
         self.set_output(set, &state, &mut output)?;
-        Ok(output)
+        Ok((output, state.reserved))
+    }
+
+    /// Gives back what a partition [`Self::aggregate_partition`] aggregated took of the limit, once its output is out:
+    /// until then the output holds about as much, and partitions aggregated on other threads meanwhile see it.
+    fn release_partition(&self, reserved: usize) {
+        match &self.spill {
+            Some(spill) => spill.memory.release(reserved),
+            None => temporary::current().release(MemoryTag::HashTable, reserved),
+        }
     }
 
     /// A chunk of a perfect hash aggregate of one group column whose states are by slot, where every aggregate adds
@@ -6204,16 +6217,28 @@ impl PhysicalOperator for PhysicalAggregate {
         Box::new(0usize)
     }
     /// `RadixPartitionedHashTable::GetData` on threads: the chunks the aggregate put out, a morsel each, so that what
-    /// reads them (a filter, a join's build, another aggregate) runs on threads too. Spilled output is aggregated
-    /// partition by partition as it is read, and few chunks are not worth the threads: those stay one source.
+    /// reads them (a filter, a join's build, another aggregate) runs on threads too. Of an aggregate that spilled,
+    /// each partition is a morsel as well, aggregated by the thread that takes it (C++'s tasks per partition): the
+    /// partitions threads aggregate at once share the operator's part of the limit, and one that gets no room spills
+    /// again. Few chunks are not worth the threads: those stay one source.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         const PARALLEL_OUTPUT_CHUNKS: usize = 8;
-        if self
+        if let Some(spill) = self
             .spill
             .as_ref()
-            .is_some_and(|spill| spill.spilled.load(Ordering::Relaxed))
+            .filter(|spill| spill.spilled.load(Ordering::Relaxed))
         {
-            return None;
+            let output = std::mem::take(&mut *self.output.lock());
+            let pending = std::mem::take(&mut *spill.pending.lock());
+            let count = output.len() + pending.len();
+            let source = SpilledOutput {
+                output: output.into_iter().map(|chunk| Mutex::new(Some(chunk))).collect(),
+                pending: pending
+                    .into_iter()
+                    .map(|partition| Mutex::new(Some(partition)))
+                    .collect(),
+            };
+            return Some((Box::new(source), count));
         }
         let mut output = self.output.lock();
         if output.len() < PARALLEL_OUTPUT_CHUNKS {
@@ -6226,6 +6251,37 @@ impl PhysicalOperator for PhysicalAggregate {
     fn parallel_chunk(&self, state: &SharedSourceState, index: usize) -> Result<Option<DataChunk>> {
         let chunks = state.downcast_ref::<Vec<DataChunk>>().expect("aggregate output chunks");
         Ok(chunks.get(index).cloned())
+    }
+    fn parallel_chunks(
+        &self,
+        state: &SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let Some(spilled) = state.downcast_ref::<SpilledOutput>() else {
+            return match self.parallel_chunk(state, index)? {
+                Some(chunk) => emit(chunk),
+                None => Ok(()),
+            };
+        };
+        if let Some(chunk) = spilled.output.get(index) {
+            return match chunk.lock().take() {
+                Some(chunk) => emit(chunk),
+                None => Ok(()),
+            };
+        }
+        let Some(partition) = spilled.pending[index - spilled.output.len()].lock().take() else {
+            return Ok(());
+        };
+        // the partition, and the partitions it spills into again, on this thread
+        let mut partitions = vec![partition];
+        while let Some(partition) = partitions.pop() {
+            let (chunks, reserved) = self.aggregate_partition(partition, &mut partitions)?;
+            let emitted = chunks.into_iter().try_for_each(&mut *emit);
+            self.release_partition(reserved);
+            emitted?;
+        }
+        Ok(())
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let next = state.downcast_mut::<usize>().expect("aggregate scan state");
@@ -6252,7 +6308,8 @@ impl PhysicalOperator for PhysicalAggregate {
             let Some(partition) = pending.pop() else {
                 return Ok(None);
             };
-            let chunks = self.aggregate_partition(partition, &mut pending)?;
+            let (chunks, reserved) = self.aggregate_partition(partition, &mut pending)?;
+            self.release_partition(reserved);
             output.extend(chunks);
         }
     }
