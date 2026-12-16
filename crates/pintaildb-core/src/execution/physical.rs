@@ -5131,6 +5131,132 @@ impl PhysicalAggregate {
         Ok(output)
     }
 
+    /// A chunk of a perfect hash aggregate of one group column whose states are by slot, where every aggregate adds
+    /// its values without counting them ([`AggregateFunction::uncounted_values`]): the slot of each row worked out in
+    /// one pass that checks them all, then in one more each row counted and its values added to every aggregate's
+    /// sums, rather than a list of slots and a pass over it for each aggregate. False, with nothing done, otherwise.
+    fn sink_slots_at_once(
+        &self,
+        set: &GroupingSet,
+        vectors: &[Vector],
+        inputs: &[AggregateInput],
+        count: usize,
+        state: &mut AggregateSinkState,
+    ) -> Result<bool> {
+        use crate::function::aggregates::UncountedValues;
+        let Some(ranges) = self.slot_ranges() else {
+            return Ok(false);
+        };
+        let ([range], [group]) = (ranges, set.groups.as_slice()) else {
+            return Ok(false);
+        };
+        let plain = inputs
+            .iter()
+            .all(|input| input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none());
+        let column = &vectors[*group];
+        if !plain
+            || count > STANDARD_VECTOR_SIZE
+            || column.vector_type() != pintaildb_common::vector::VectorType::Flat
+            || column.validity().count_valid(count) != count
+        {
+            return Ok(false);
+        }
+        let Some(before) = i64::try_from(range.min).ok().and_then(|min| min.checked_sub(1)) else {
+            return Ok(false);
+        };
+        if state.slots.is_none() && state.is_fresh() {
+            self.start_slots(ranges, state)?;
+        }
+        let AggregateSinkState { slots, states, .. } = state;
+        let Some(slots) = slots else {
+            return Ok(false);
+        };
+        // values `min` to `min + slots - 2` have slots 1 to `slots - 1`; any other value is for the general way
+        let last = (slots.rows.len() - 1) as u64;
+        let mut ids = [0u32; STANDARD_VECTOR_SIZE];
+        let mut outside = false;
+        macro_rules! ids {
+            ($t:ty) => {{
+                for (id, &value) in ids.iter_mut().zip(&column.data::<$t>()[..count]) {
+                    let slot = (value as i64).wrapping_sub(before) as u64;
+                    outside |= slot.wrapping_sub(1) >= last;
+                    *id = slot as u32;
+                }
+            }};
+        }
+        use pintaildb_common::types::PhysicalType;
+        match column.logical_type().physical_type() {
+            PhysicalType::Int8 => ids!(i8),
+            PhysicalType::Int16 => ids!(i16),
+            PhysicalType::Int32 => ids!(i32),
+            PhysicalType::Int64 => ids!(i64),
+            PhysicalType::UInt8 => ids!(u8),
+            PhysicalType::UInt16 => ids!(u16),
+            PhysicalType::UInt32 => ids!(u32),
+            _ => return Ok(false),
+        }
+        if outside {
+            return Ok(false);
+        }
+        let slot_count = slots.rows.len();
+        let mut integers = Vec::new();
+        let mut doubles = Vec::new();
+        for ((aggregate, input), states) in self.aggregates.iter().zip(inputs).zip(states.iter_mut()) {
+            match aggregate.function.uncounted_values(input.input.as_ref(), count, states) {
+                Some(UncountedValues::Nothing) => {}
+                Some(UncountedValues::Integers(values, sums)) if sums.len() >= slot_count => {
+                    integers.push((values, sums))
+                }
+                Some(UncountedValues::Doubles(values, sums)) if sums.len() >= slot_count => {
+                    doubles.push((values, sums))
+                }
+                _ => return Ok(false),
+            }
+        }
+        // the aggregates start to lag behind the rows they count here, if they didn't yet
+        for behind in &mut slots.behind {
+            if behind.is_none() {
+                *behind = Some(slots.rows.clone());
+            }
+        }
+        // the slices are taken out of the lists, all as long as `rows`, so that the loops keep them in registers and
+        // one check of a slot is a check for all
+        let ids = &ids[..count];
+        let rows = slots.rows.as_mut_slice();
+        let slot_count = rows.len();
+        match (integers.as_mut_slice(), doubles.as_mut_slice()) {
+            ([(integers, integer_sums)], [(doubles, double_sums)]) => {
+                let (integers, doubles): (&[i64], &[f64]) = (integers, doubles);
+                let integer_sums = &mut integer_sums[..slot_count];
+                let double_sums = &mut double_sums[..slot_count];
+                for ((&id, &integer), &double) in ids.iter().zip(integers).zip(doubles) {
+                    let id = id as usize;
+                    rows[id] += 1;
+                    integer_sums[id].sum += i128::from(integer);
+                    double_sums[id].sum += double;
+                }
+            }
+            (integers, doubles) => {
+                for &id in ids {
+                    rows[id as usize] += 1;
+                }
+                for (values, sums) in integers {
+                    let (values, sums): (&[i64], &mut [_]) = (values, &mut sums[..slot_count]);
+                    for (&id, &value) in ids.iter().zip(values) {
+                        sums[id as usize].sum += i128::from(value);
+                    }
+                }
+                for (values, sums) in doubles {
+                    let (values, sums): (&[f64], &mut [_]) = (values, &mut sums[..slot_count]);
+                    for (&id, &value) in ids.iter().zip(values) {
+                        sums[id as usize].sum += value;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// The group of each row of the chunk the `vectors` of the groups come from, creating
     /// groups as needed.
     fn find_groups(
@@ -6724,6 +6850,9 @@ impl PhysicalAggregate {
         // the totals of rows by group that a Parquet scan worked out for a row group, a row of the chunk each
         let totals = crate::function::aggregates::GroupTotals::of(chunk);
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
+            if totals.is_none() && self.sink_slots_at_once(set, vectors, inputs, chunk.len(), state)? {
+                continue;
+            }
             let found = self.find_groups(set, vectors, chunk.len(), state)?;
             if let Some(totals) = &totals {
                 let ids = found.ids();

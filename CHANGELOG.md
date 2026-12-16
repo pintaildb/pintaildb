@@ -25,6 +25,9 @@
 
 ### Performance
 
+- A perfect hash aggregate of one integer group column whose sums and counts need no NULL handling finds each
+  row's slot, counts it and adds its values to every sum in one loop, without a list of slots for the chunk. A
+  grouped sum and average over 30 million rows of a file: 1 thread 116 → 103 ms; 8 threads 138 → 124 ms of CPU.
 - File scans unpack the integers of ALP-compressed DOUBLE and FLOAT columns 32 at a time with NEON, frame added in
   the same pass, and a parallel scan of a database file lets go of each chunk before reading the next, so its column
   readers fill the same buffers again instead of zeroing new ones for every chunk. A grouped sum and average over 30
