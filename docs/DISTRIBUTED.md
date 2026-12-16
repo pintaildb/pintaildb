@@ -574,10 +574,11 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   Results must match. MotherDuck reused the C++ baseline's test suite the same way, with a fake network in one
   process. This runs in the normal test suite, before any networking exists.
 
-  Built so far (phases 409 and 651): mode 3 as `sqllogictest --force-exchange N --force-spill`, with two-phase
+  Built so far (phases 409, 651 and 657): mode 3 as
+  `sqllogictest --force-exchange N --force-spill --force-memory-limit 16MiB`, with two-phase
   aggregates where results don't depend on row order, and spilling forced by `PINTAILDB_FORCE_SPILL=1` (or
-  `debug_force_external`), which leaves each operator that can spill 64 KiB of memory; mode 3 does not yet lower the
-  memory limit itself. `--force-exchange N` (it sets `PINTAILDB_FORCE_EXCHANGE` in each test process, so it needs
+  `debug_force_external`), which leaves each operator that can spill 64 KiB of memory, and `memory_limit` defaulting
+  to 16 MiB (`PINTAILDB_FORCE_MEMORY_LIMIT`), so that the pool itself runs short. `--force-exchange N` (it sets `PINTAILDB_FORCE_EXCHANGE` in each test process, so it needs
   `--isolate`). Forced exchanges change plans and the order of rows, so in that mode the runner doesn't check
   results that show the plan (EXPLAIN, profiles, logs, scan counters) or a LIMIT without ORDER BY, and compares
   the rows of a query without a top-level ORDER BY in any order. `tools/sqllogictest/forced_exchange_differences.txt`
@@ -884,6 +885,13 @@ The `chunk_codec` example adds a stream that chooses, on the same 2 million rows
 It takes the better of the two at every speed; on fast links the samples cost about 5% of encoding. Measuring whole
 frames instead cost 8% and sent five of the 163 frames compressed.
 
+**Phase 657: a forced memory limit.** Forced spill caps what each operator that can spill holds, but leaves the
+pool its full size, so nothing ran short of room in the pool itself. `PINTAILDB_FORCE_MEMORY_LIMIT=SIZE` now sets the
+default of `memory_limit` (a test's own `SET memory_limit` still wins), and `sqllogictest --force-memory-limit SIZE`
+runs the corpus with it (`forced_memory_limit_differences.txt`). At 32 MiB two files failed and at 16 MiB six, each
+with an out-of-memory error that the C++ baseline also gives at that limit, or a cache count that depends on the
+cache, which lives in the pool, keeping its blocks. It found no bug; mode 3 uses 16 MiB.
+
 **What was not checked.**
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
@@ -902,7 +910,7 @@ frames instead cost 8% and sent five of the 163 frames compressed.
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
 4. Finish phase 2 (the streaming gather is phase 636, the slow-consumer test phase 639, range partitioning
    phase 641, the chunk codec and frames phase 642, two-phase aggregates and forced spill phase 651, LZ4 chosen
-   per stream phase 652): a lower memory limit in forced mode; CI jobs for `--force-spill`.
+   per stream phase 652, the forced memory limit phase 657): CI jobs for `--force-spill` and `--force-memory-limit`.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 
