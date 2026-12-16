@@ -25,6 +25,8 @@
 
 ### Performance
 
+- A materialized CTE of at least 65,536 rows that its threads sank puts their morsels together on all threads, where
+  one thread copied them after each other. TPC-DS SF1 at 8 threads: Q67 187 to 144 ms, Q70 41 to 33, Q14 124 to 109.
 - A query on a Parquet file parses the file's footer once, at bind, and planning and reading use it from there; it
   was parsed again up to six more times (for statistics, cardinality, partitions and each reader). On ClickBench's
   `hits.parquet` (a 2.4 MB footer) small queries take about 30 ms less: `count(*) WHERE CounterID = 62` 53 → 19 ms,
