@@ -135,6 +135,9 @@ pub struct TupleDataCollection {
     blocks: Vec<RowBlock>,
     /// how many of `blocks` have rows: the others are kept from before a [`Self::clear`], for the rows to come
     used_blocks: usize,
+    /// the bytes of `blocks`, kept as blocks are added: [`Self::size_in_bytes`] is asked for with every chunk of
+    /// rows a growing table takes, and summing its blocks each time cost more the more it had
+    block_bytes: usize,
     rows_in_last: usize,
     rows_per_block: usize,
     count: usize,
@@ -154,11 +157,17 @@ impl std::fmt::Debug for TupleDataCollection {
 
 impl TupleDataCollection {
     pub fn new(layout: TupleDataLayout) -> Result<Self> {
-        let rows_per_block = (BLOCK_SIZE / layout.row_width().max(1)).max(1);
+        Self::with_block_size(layout, BLOCK_SIZE)
+    }
+
+    /// A collection whose blocks take about `block_bytes` each, at least a row.
+    fn with_block_size(layout: TupleDataLayout, block_bytes: usize) -> Result<Self> {
+        let rows_per_block = (block_bytes / layout.row_width().max(1)).max(1);
         Ok(Self {
             layout,
             blocks: Vec::new(),
             used_blocks: 0,
+            block_bytes: 0,
             rows_in_last: 0,
             rows_per_block,
             count: 0,
@@ -182,25 +191,33 @@ impl TupleDataCollection {
     /// The bytes of its blocks and of its strings (`SizeInBytes`), for memory accounting: the values of its LIST
     /// and ARRAY columns are not counted.
     pub fn size_in_bytes(&self) -> usize {
-        let blocks: usize = self.blocks.iter().map(|block| block.words * 8).sum();
-        blocks + self.strings.allocated()
+        self.block_bytes + self.strings.allocated()
     }
 
     /// Reserves space for `count` rows and returns their addresses, in order; the rows' bytes are zeroed.
     fn allocate_rows(&mut self, count: usize) -> Vec<RowPtr> {
-        let width = self.layout.row_width();
         let mut rows = Vec::with_capacity(count);
-        while rows.len() < count {
+        self.allocate_rows_into(count, &mut rows);
+        rows
+    }
+
+    /// [`Self::allocate_rows`] onto the end of `rows`.
+    fn allocate_rows_into(&mut self, count: usize, rows: &mut Vec<RowPtr>) {
+        let width = self.layout.row_width();
+        let count_before = rows.len();
+        let count_after = count_before + count;
+        while rows.len() < count_after {
             if self.used_blocks == 0 || self.rows_in_last == self.rows_per_block {
                 if self.used_blocks == self.blocks.len() {
                     let words = (self.rows_per_block * width).div_ceil(8);
                     self.blocks.push(RowBlock::new(words.max(1)));
+                    self.block_bytes += words.max(1) * 8;
                 }
                 self.used_blocks += 1;
                 self.rows_in_last = 0;
             }
             let block = &self.blocks[self.used_blocks - 1];
-            let taken = (count - rows.len()).min(self.rows_per_block - self.rows_in_last);
+            let taken = (count_after - rows.len()).min(self.rows_per_block - self.rows_in_last);
             // each offset + row_width fits within the block, which was sized for rows_per_block rows
             rows.extend(
                 (self.rows_in_last..self.rows_in_last + taken)
@@ -209,7 +226,6 @@ impl TupleDataCollection {
             self.rows_in_last += taken;
         }
         self.count += count;
-        rows
     }
 
     /// Appends the rows of `chunk` (whose columns must match the layout's types) and returns
@@ -258,6 +274,33 @@ impl TupleDataCollection {
         out
     }
 
+    /// The addresses of rows `range`, in insertion order.
+    fn row_pointers_in(&self, range: std::ops::Range<usize>) -> Vec<RowPtr> {
+        assert!(range.end <= self.count, "rows past the end of the collection");
+        let width = self.layout.row_width();
+        range
+            .map(|row| {
+                let block = &self.blocks[row / self.rows_per_block];
+                // every block but the last used is full, so the row lies within its block
+                RowPtr(NonNull::new(block.at(row % self.rows_per_block * width)).expect("block pointers are non-null"))
+            })
+            .collect()
+    }
+
+    /// The values of rows `range`, in insertion order, as one chunk; its strings are those of the collection, which
+    /// the chunk keeps alive.
+    pub fn gather_range(&self, range: std::ops::Range<usize>) -> DataChunk {
+        let rows = self.row_pointers_in(range);
+        let types = self.layout.types().to_vec();
+        let mut chunk = DataChunk::with_capacity(&types, rows.len().max(1));
+        for column in 0..types.len() {
+            // SAFETY: the rows are rows of this collection.
+            unsafe { self.gather(&rows, column, chunk.column_mut(column)) };
+        }
+        chunk.set_len(rows.len());
+        chunk
+    }
+
     /// Reads column `column` of `rows` into `target` (`TupleDataCollection::Gather`). `target`
     /// becomes a flat vector of `rows.len()` values.
     ///
@@ -304,6 +347,7 @@ impl TupleDataCollection {
     /// Frees every row. Previously returned [`RowPtr`]s become dangling.
     pub fn reset(&mut self) {
         self.blocks.clear();
+        self.block_bytes = 0;
         self.used_blocks = 0;
         self.rows_in_last = 0;
         self.count = 0;
@@ -313,6 +357,125 @@ impl TupleDataCollection {
 
     pub(crate) fn nested(&self) -> &NestedStores {
         &self.nested
+    }
+}
+
+/// The rows of one layout in partitions, a collection each, that the rows of a chunk go to together, each to the
+/// partition given for it (`PartitionedTupleData`): their long strings are in one buffer, which all partitions share.
+/// Only for a layout without LIST, ARRAY or STRUCT columns, whose values a collection keeps on its own.
+pub struct PartitionedRows {
+    parts: Vec<TupleDataCollection>,
+    strings: Arc<StringBuffer>,
+}
+
+impl std::fmt::Debug for PartitionedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PartitionedRows({} partitions)", self.parts.len())
+    }
+}
+
+impl PartitionedRows {
+    /// The bytes a block of a partition takes: less than a collection's, as a table has many partitions, and each
+    /// has a block that is not full.
+    const BLOCK_SIZE: usize = 64 * 1024;
+
+    /// `partitions` partitions of rows of `layout`; `None` for a layout with nested columns.
+    pub fn new(layout: &TupleDataLayout, partitions: usize) -> Result<Option<Self>> {
+        let nested = layout.types().iter().any(|ty| {
+            matches!(
+                ty.physical_type(),
+                PhysicalType::List | PhysicalType::Array | PhysicalType::Struct
+            )
+        });
+        if nested || partitions == 0 {
+            return Ok(None);
+        }
+        let strings = Arc::<StringBuffer>::default();
+        let parts = (0..partitions)
+            .map(|_| {
+                let mut part = TupleDataCollection::with_block_size(layout.clone(), Self::BLOCK_SIZE)?;
+                part.strings = strings.clone();
+                Ok(part)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(Self { parts, strings }))
+    }
+
+    /// How many partitions it has.
+    pub fn partitions(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Reads column `column` of `rows` into `target`, as [`TupleDataCollection::gather`] does.
+    ///
+    /// # Safety
+    ///
+    /// Every row must be a row of one of the partitions.
+    pub unsafe fn gather(&self, rows: &[RowPtr], column: usize, target: &mut Vector) {
+        // SAFETY: the rows are rows of partitions of one layout, with no nested values, whose strings are all in the
+        // buffer the first partition has too (caller).
+        unsafe { self.parts[0].gather(rows, column, target) };
+    }
+
+    /// How many rows partition `partition` has.
+    pub fn len_of(&self, partition: usize) -> usize {
+        self.parts[partition].len()
+    }
+
+    /// A partition, whose layout every partition has, for what reads rows of any of them by their layout alone
+    /// ([`super::RowMatcher::match_rows`]): none has nested values.
+    pub fn any_partition(&self) -> &TupleDataCollection {
+        &self.parts[0]
+    }
+
+    /// The bytes of the partitions' blocks and of their strings, counted once.
+    pub fn size_in_bytes(&self) -> usize {
+        self.parts.iter().map(|part| part.block_bytes).sum::<usize>() + self.strings.allocated()
+    }
+
+    /// Appends each row of `chunk` to the partition `partition_of` gives for it and returns their addresses, in the
+    /// order of the rows.
+    pub fn append(&mut self, chunk: &DataChunk, partition_of: &[u32]) -> Vec<RowPtr> {
+        let layout = self.parts[0].layout.clone();
+        assert_eq!(chunk.types(), layout.types(), "appended chunk has the wrong types");
+        assert_eq!(chunk.len(), partition_of.len(), "a partition for each row");
+        let count = chunk.len();
+        // the rows of each partition at once, one after another in `slots`, then each row its partition's next
+        let mut counts = vec![0usize; self.parts.len()];
+        for &partition in partition_of {
+            counts[partition as usize] += 1;
+        }
+        let mut slots = Vec::with_capacity(count);
+        let mut next = Vec::with_capacity(self.parts.len());
+        for (part, &taken) in self.parts.iter_mut().zip(&counts) {
+            next.push(slots.len());
+            part.allocate_rows_into(taken, &mut slots);
+        }
+        let rows: Vec<RowPtr> = partition_of
+            .iter()
+            .map(|&partition| {
+                let at = &mut next[partition as usize];
+                *at += 1;
+                slots[*at - 1]
+            })
+            .collect();
+        for row in &rows {
+            // SAFETY: freshly allocated rows of this layout.
+            unsafe { std::ptr::write_bytes(row.as_ptr(), 0xFF, layout.flag_width()) };
+        }
+        // no column is nested, so no value goes to a collection's own stores
+        let mut nested = NestedStores::default();
+        for (column, vector) in chunk.columns().iter().enumerate() {
+            // SAFETY: the rows were just allocated in partitions of this layout, and the strings of all of them are in
+            // `self.strings`.
+            unsafe { scatter(&layout, column, vector, &rows, count, &self.strings, &mut nested) };
+        }
+        rows
+    }
+
+    /// The partitions, as collections of their rows, which keep the strings they share alive.
+    pub fn into_partitions(self) -> Vec<TupleDataCollection> {
+        self.parts
     }
 }
 

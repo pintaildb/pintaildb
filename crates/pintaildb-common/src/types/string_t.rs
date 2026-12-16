@@ -285,6 +285,9 @@ struct Arena {
     adopted: Vec<Vec<u8>>,
     /// owners of bytes the heap keeps alive as they are, and how many bytes each holds ([`StringHeap::adopt_owner`])
     owners: Vec<(ByteOwner, usize)>,
+    /// the bytes of `chunks`, `adopted` and `owners` ([`StringHeap::allocated`]), kept as they are added, as memory
+    /// accounting asks for it with every chunk of rows
+    allocated: usize,
 }
 
 /// An append-only arena for string bytes (`StringHeap`). Bytes never move once added, so
@@ -362,6 +365,7 @@ impl StringHeap {
         if !fits {
             let size = bytes.len().max(CHUNK_SIZE);
             arena.chunks.push(Chunk::new(size));
+            arena.allocated += size;
             arena.used = 0;
         }
         let used = arena.used;
@@ -377,7 +381,9 @@ impl StringHeap {
     pub fn adopt(&self, bytes: Vec<u8>) -> *const u8 {
         // the bytes of a vector stay where they are when the vector moves
         let ptr = bytes.as_ptr();
-        self.arena.lock().adopted.push(bytes);
+        let mut arena = self.arena.lock();
+        arena.allocated += bytes.capacity();
+        arena.adopted.push(bytes);
         ptr
     }
 
@@ -387,7 +393,9 @@ impl StringHeap {
         // the bytes of an owner that is only read stay where they are when the owner moves
         let bytes = (*owner).as_ref();
         let (ptr, len) = (bytes.as_ptr(), bytes.len());
-        self.arena.lock().owners.push((owner, len));
+        let mut arena = self.arena.lock();
+        arena.allocated += len;
+        arena.owners.push((owner, len));
         ptr
     }
 
@@ -408,10 +416,7 @@ impl StringHeap {
 
     /// Bytes allocated so far, for memory accounting.
     pub fn allocated(&self) -> usize {
-        let arena = self.arena.lock();
-        arena.chunks.iter().map(|c| c.len).sum::<usize>()
-            + arena.adopted.iter().map(Vec::capacity).sum::<usize>()
-            + arena.owners.iter().map(|(_, len)| len).sum::<usize>()
+        self.arena.lock().allocated
     }
 }
 
