@@ -25,6 +25,9 @@
 
 ### Performance
 
+- A window over partitions of strings, ordered by a key of a few bytes, sorts its rows as pairs of numbers, as one
+  over keys of integers does since phase 613: the place of a row's partition among the partitions and its order key
+  make its whole key. TPC-DS SF1 at 8 threads: Q67 144 to 137 ms, with 8% fewer cycles.
 - When threads' groups are put together after a `GROUP BY`, a group whose hash no other thread's group has goes
   straight to the output, without a hash table to find it in: most groups are in one thread's rows only. TPC-DS SF1
   Q23 at 8 threads: 111 to 106 ms, with 6% fewer cycles.
