@@ -141,12 +141,23 @@ jobs:
           name: sqllogictest-status
           path: STATUS.md
 
-  sqllogictest-forced-exchange:
-    # The corpus again with forced exchanges (docs/DISTRIBUTED.md §9): every hash aggregate and hash join runs as
-    # three copies over hash exchanges, in fragments over the in-memory transport. Results that show the plan are not
-    # checked and unordered rows may come in any order; tools/sqllogictest/forced_exchange_differences.txt lists the
-    # files that differ for a reason that isn't a bug. Same memory limits as the job above.
+  sqllogictest-forced:
+    # The corpus again in the forced modes of docs/DISTRIBUTED.md §9. `exchange`: every hash aggregate and hash join
+    # runs as three copies over hash exchanges, in fragments over the in-memory transport. `mode-3`: that, with every
+    # operator that can spill holding at most 64 KiB (--force-spill) and memory_limit defaulting to 16 MiB
+    # (--force-memory-limit), so that spill paths run and the pool runs short. Results that show the plan are not
+    # checked and unordered rows may come in any order; tools/sqllogictest/forced_*_differences.txt list the files that
+    # differ for a reason that isn't a bug. Same memory limits as the job above.
+    name: sqllogictest-forced (${{ matrix.mode }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: exchange
+            flags: --force-exchange 3
+          - mode: mode-3
+            flags: --force-exchange 3 --force-spill --force-memory-limit 16MiB
     steps:
       - uses: actions/checkout@v4
       - name: Check out the C++ baseline test corpus
@@ -158,12 +169,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p sqllogictest
-      - name: Run the corpus with forced exchanges (fails only on regressions)
+      - name: Run the corpus in the forced mode (fails only on regressions)
         run: |
           sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" --same-dir --setenv=HOME="$HOME" \
             "$PWD/target/release/sqllogictest" -j 2 --baseline-root cpp-baseline --allow-failures --isolate --timeout 60 \
-            --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt
+            ${{ matrix.flags }} --known-passing tools/sqllogictest/known_passing.txt
       - name: Memory and disk after a failure
         if: failure()
         run: |
