@@ -1,0 +1,11 @@
+# Test files whose results differ with forced exchanges (sqllogictest --force-exchange) for a reason that isn't a bug:
+# the runner leaves them out of the regressions against --known-passing in that mode. Give each its reason.
+
+# HUGEINT sum that overflows partway: partitioning on the join key puts all the large positive values in one
+# partition in a row, where without exchanges they alternate with the negative ones
+test/optimizer/partial_aggregate_pushdown.test
+# expects a NaN row to be lost by pruning on Parquet bounds, which depends on the plan
+test/sql/copy/parquet/parquet_nan_setting.test
+# a join of 150 million rows: a forced gather keeps all the rows of its fragments before it hands any on
+# (`PhysicalFragmentGather`), which runs out of memory where the join without it streams into count(*)
+test/sql/join/hash_join/hash_join_dict_surviving_computed_build.test

@@ -140,3 +140,33 @@ jobs:
           retention-days: 3
           name: sqllogictest-status
           path: STATUS.md
+
+  sqllogictest-forced-exchange:
+    # The corpus again with forced exchanges (docs/DISTRIBUTED.md §9): every hash aggregate and hash join runs as
+    # three copies over hash exchanges, in fragments over the in-memory transport. Results that show the plan are not
+    # checked and unordered rows may come in any order; tools/sqllogictest/forced_exchange_differences.txt lists the
+    # files that differ for a reason that isn't a bug. Same memory limits as the job above.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the C++ baseline test corpus
+        uses: actions/checkout@v4
+        with:
+          repository: jmishra01/duckdb
+          ref: ${{ env.CPP_BASELINE }}
+          path: cpp-baseline
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p sqllogictest
+      - name: Run the corpus with forced exchanges (fails only on regressions)
+        run: |
+          sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
+            --uid="$(id -u)" --gid="$(id -g)" --same-dir --setenv=HOME="$HOME" \
+            "$PWD/target/release/sqllogictest" -j 2 --baseline-root cpp-baseline --allow-failures --isolate --timeout 60 \
+            --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt
+      - name: Memory and disk after a failure
+        if: failure()
+        run: |
+          free -m
+          df -h
+          sudo dmesg | grep -i -E 'killed process|out of memory' | tail -20 || true

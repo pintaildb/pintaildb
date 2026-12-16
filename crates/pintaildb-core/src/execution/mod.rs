@@ -15,6 +15,7 @@ pub mod csv_sniffer;
 pub mod csv_state_machine;
 mod csv_writer;
 mod cte_fanout;
+pub mod exchange;
 pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
@@ -173,7 +174,10 @@ fn order_plan(
 
 /// `PhysicalPlanGenerator::CreatePlan`.
 pub fn create_plan(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
-    join_filter::push_join_filters(&mut op);
+    // with forced exchanges each copy of a join would set the filter from its own partition: they go without
+    if exchange::forced::forced_partitions().is_none() {
+        join_filter::push_join_filters(&mut op);
+    }
     create_physical(op)
 }
 
@@ -587,7 +591,11 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     }
     let types = op.types();
     let partitioned = partitioned_aggregate(&op);
-    aggregate_in_scan(&mut op);
+    // forced exchanges split the scan's rows by partition, and the totals the scan would count travel on its chunks
+    // by row: they would no longer match the rows (`docs/DISTRIBUTED.md` §9)
+    if exchange::forced::forced_partitions().is_none() {
+        aggregate_in_scan(&mut op);
+    }
     // `CreatePlan(LogicalSample)`: a SYSTEM sample of rows keeps them at the rate of their number
     // to the child's estimated rows
     let child_cardinality = match &op.kind {
@@ -824,11 +832,33 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 ))
             }
             None => {
-                let mut aggregate =
-                    PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
-                aggregate.perfect_hash = perfect_hash;
-                aggregate.partitioned = partitioned;
-                Box::new(aggregate)
+                let forced = exchange::forced::forced_partitions().zip(exchange::forced::aggregate_keys(
+                    &groups,
+                    &grouping_sets,
+                    &grouping_functions,
+                ));
+                let aggregate = |children| -> Box<dyn PhysicalOperator> {
+                    let mut aggregate = PhysicalAggregate::new(
+                        types.clone(),
+                        groups.clone(),
+                        aggregates.clone(),
+                        &grouping_sets,
+                        &grouping_functions,
+                        children,
+                    );
+                    aggregate.perfect_hash = perfect_hash.clone();
+                    aggregate.partitioned = partitioned;
+                    Box::new(aggregate)
+                };
+                match forced {
+                    // the test mode of forced exchanges: one aggregate for each partition of its groups
+                    Some((partitions, keys)) => {
+                        exchange::forced::partitioned(children.remove(0), keys, partitions, |child| {
+                            aggregate(vec![child])
+                        })
+                    }
+                    None => aggregate(children),
+                }
             }
         },
         LogicalOperatorKind::Window { windows, .. } => window::plan(types, windows, children),
@@ -1053,12 +1083,38 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             predicate,
             algorithm,
             error_on_multiple_rows,
-        } => {
-            let mut join =
-                join::PhysicalJoin::for_algorithm(types, join_type, conditions, predicate, algorithm, children);
-            join.error_on_multiple_rows = error_on_multiple_rows;
-            Box::new(join)
-        }
+        } => match exchange::forced::forced_partitions()
+            .filter(|_| algorithm == crate::planner::logical::JoinAlgorithm::Hash)
+            .zip(exchange::forced::join_keys(join_type, &conditions))
+        {
+            // the test mode of forced exchanges: one join for each partition of the keys of both sides
+            Some((partitions, (left, right))) => {
+                let right_child = children.pop().expect("a join has two children");
+                let left_child = children.pop().expect("a join has two children");
+                exchange::forced::partitioned_inputs(
+                    vec![(left_child, left), (right_child, right)],
+                    partitions,
+                    |sides| {
+                        let mut join = join::PhysicalJoin::for_algorithm(
+                            types.clone(),
+                            join_type,
+                            conditions.clone(),
+                            predicate.clone(),
+                            algorithm,
+                            sides,
+                        );
+                        join.error_on_multiple_rows = error_on_multiple_rows;
+                        Box::new(join)
+                    },
+                )
+            }
+            None => {
+                let mut join =
+                    join::PhysicalJoin::for_algorithm(types, join_type, conditions, predicate, algorithm, children);
+                join.error_on_multiple_rows = error_on_multiple_rows;
+                Box::new(join)
+            }
+        },
         LogicalOperatorKind::AsOfJoin {
             join_type,
             conditions,
@@ -1135,6 +1191,12 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             type_dependencies,
         }),
     }
+}
+
+/// What a thread of a parallel pipeline had when its sink paused it, to go on with later.
+struct Paused {
+    local: LocalSinkState,
+    states: OperatorStates,
 }
 
 /// A pipeline (`Pipeline`): chunks flow from the source through the operators into the sink.
@@ -1383,6 +1445,11 @@ impl Pipeline<'_> {
     /// `TaskScheduler`: threads claim morsels of the source, and each sinks on its own. Each thread
     /// pushes the rows too through the `direct` consumers of the CTE this pipeline sinks into, with
     /// states of its own; their batches follow those of pipeline `me`.
+    ///
+    /// A sink can pause its threads (an exchange that holds too many rows, [`PhysicalOperator::pause_local`]): a
+    /// thread it asks stops at the end of its morsel and hands back what it has, so that it holds up no worker, and
+    /// once every thread of the round is back and the sink can take rows again, the paused ones go on where they
+    /// stopped.
     fn run_parallel(
         &self,
         threads: usize,
@@ -1398,9 +1465,12 @@ impl Pipeline<'_> {
         let memory = temporary::current();
         let query_profiler = profiler::current();
         let interrupt = interrupt::state();
-        let worker = || -> Result<()> {
-            let mut local = self.sink.local_sink_state_input(self.input);
-            let mut states = self.operator_states(true);
+        let paused: Mutex<Vec<Paused>> = Mutex::new(Vec::new());
+        let worker = |resume: Option<Paused>| -> Result<()> {
+            let (mut local, mut states) = match resume {
+                Some(Paused { local, states }) => (local, states),
+                None => (self.sink.local_sink_state_input(self.input), self.operator_states(true)),
+            };
             let mut consumer_locals: Vec<LocalSinkState> =
                 direct.iter().map(|d| d.sink.local_sink_state_input(d.input)).collect();
             let mut consumer_states: Vec<OperatorStates> = direct.iter().map(|d| d.operator_states(false)).collect();
@@ -1434,6 +1504,12 @@ impl Pipeline<'_> {
                 for (d, consumer_local) in direct.iter().zip(consumer_locals.iter_mut()) {
                     d.sink.batch_done_local(consumer_local, base + index)?;
                 }
+                // the rows of a CTE's direct consumers follow those of this thread, so only a pipeline without
+                // them pauses
+                if direct.is_empty() && self.sink.pause_local(&mut local) {
+                    paused.lock().push(Paused { local, states });
+                    return Ok(());
+                }
             }
             if failed.load(Ordering::Relaxed) {
                 // another thread failed, or the query was stopped: what this one sank goes with the query, unmerged
@@ -1452,25 +1528,48 @@ impl Pipeline<'_> {
             }
             self.sink.combine_local_input(self.input, local)
         };
+        let mut round: Vec<Option<Paused>> = (0..threads.min(morsels)).map(|_| None).collect();
         loop {
-            workers::scoped(threads.min(morsels), |_| {
-                let run = || {
-                    interrupt::with_state(interrupt.clone(), || {
-                        temporary::with_memory(Arc::clone(&memory), worker)
-                    })
-                };
-                if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
-                    failed.store(true, Ordering::Relaxed);
+            let tasks: Vec<_> = round
+                .into_iter()
+                .map(|resume| {
+                    let (worker, failed, error) = (&worker, &failed, &error);
+                    let (memory, query_profiler, interrupt) = (&memory, &query_profiler, &interrupt);
+                    move || {
+                        let run = || {
+                            interrupt::with_state(interrupt.clone(), || {
+                                temporary::with_memory(Arc::clone(memory), || worker(resume))
+                            })
+                        };
+                        if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
+                            failed.store(true, Ordering::Relaxed);
+                            error.lock().get_or_insert(failure);
+                        }
+                    }
+                })
+                .collect();
+            workers::run_all(tasks);
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let waiting = std::mem::take(&mut *paused.lock());
+            if !waiting.is_empty() {
+                // an exchange that held too many rows paused these threads: they go on where they stopped
+                if let Err(failure) = self.sink.wait_resume() {
                     error.lock().get_or_insert(failure);
+                    break;
                 }
-            });
-            if failed.load(Ordering::Relaxed) || next.load(Ordering::Relaxed) >= morsels || self.unconsumed(direct) {
+                round = waiting.into_iter().map(Some).collect();
+                continue;
+            }
+            if next.load(Ordering::Relaxed) >= morsels || self.unconsumed(direct) {
                 break;
             }
             // the threads stopped for the reader of a streaming result (`BlockSink`): this thread waits for it, so
             // that the shared threads are free for other queries meanwhile, then gives them the rest
             debug_assert!(direct.is_empty(), "only a result collector pauses its threads");
             self.sink.wait_for_reader()?;
+            round = (0..threads.min(morsels)).map(|_| None).collect();
         }
         if let Some(profiler) = &query_profiler {
             profiler.set_rows_scanned(self.source);

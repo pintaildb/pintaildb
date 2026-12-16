@@ -40,6 +40,8 @@ impl std::error::Error for ParseError {}
 pub enum SortStyle {
     NoSort,
     RowSort,
+    /// `nosort`, run with `--force-exchange`: the rows are sorted on both sides before they are compared
+    AnyOrder,
     ValueSort,
 }
 

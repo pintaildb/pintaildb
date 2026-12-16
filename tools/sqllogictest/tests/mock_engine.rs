@@ -71,6 +71,7 @@ fn run(name: &str, body: &str) -> Outcome {
         scratch: dir.join("scratch"),
         continue_on_failure: false,
         vector_size: 2048,
+        any_order: false,
     };
     let report = run_file(&config, &MockEngine, &file, 0);
     let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
