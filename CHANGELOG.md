@@ -25,6 +25,9 @@
 
 ### Performance
 
+- When threads' groups are put together after a `GROUP BY`, a group whose hash no other thread's group has goes
+  straight to the output, without a hash table to find it in: most groups are in one thread's rows only. TPC-DS SF1
+  Q23 at 8 threads: 111 to 106 ms, with 6% fewer cycles.
 - A perfect hash aggregate of one integer group column whose sums and counts need no NULL handling finds each
   row's slot, counts it and adds its values to every sum in one loop, without a list of slots for the chunk. A
   grouped sum and average over 30 million rows of a file: 1 thread 116 → 103 ms; 8 threads 138 → 124 ms of CPU.
