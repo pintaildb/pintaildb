@@ -51,6 +51,10 @@
 
 ### Performance
 
+- The parts of a TIMESTAMP (`year`, `month`, `hour`, `dayofweek`, `date_part('…', ts)`, `extract`, …) and
+  `date_trunc('…', ts)` with a constant part are worked out on the column's numbers, the part's name read once per
+  chunk, rather than a value at a time. A GROUP BY of `date_trunc('month', ts)` over 189 M rows went from 3.1 s to
+  0.6 s, of `dayofweek(ts), hour(ts)` from 2.8 s to 0.6 s.
 - The merge of a GROUP BY of many groups gathers the values of new groups from the rows of the threads' tables
   straight into its output, rather than into chunks first and then into the output; finds the groups that other
   threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
