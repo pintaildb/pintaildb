@@ -3957,6 +3957,35 @@ impl AggregateFunction {
                 *n += count as i64;
                 Ok(true)
             }
+            // numbers, dates, times and booleans: the best row of the vector, then a key of it alone
+            (Min | Max, Some(input), state @ AggregateState::Extreme(_))
+                if ordered_as_stored(input.logical_type())
+                    || matches!(
+                        input.logical_type().id(),
+                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean
+                    ) =>
+            {
+                let row = match input.logical_type().physical_type() {
+                    PhysicalType::Int8 => self.extreme_row::<i8>(input, count),
+                    PhysicalType::Int16 => self.extreme_row::<i16>(input, count),
+                    PhysicalType::Int32 => self.extreme_row::<i32>(input, count),
+                    PhysicalType::Int64 => self.extreme_row::<i64>(input, count),
+                    PhysicalType::Int128 => self.extreme_row::<i128>(input, count),
+                    PhysicalType::UInt8 => self.extreme_row::<u8>(input, count),
+                    PhysicalType::UInt16 => self.extreme_row::<u16>(input, count),
+                    PhysicalType::UInt32 => self.extreme_row::<u32>(input, count),
+                    PhysicalType::UInt64 => self.extreme_row::<u64>(input, count),
+                    PhysicalType::UInt128 => self.extreme_row::<u128>(input, count),
+                    PhysicalType::Float => self.extreme_row::<f32>(input, count),
+                    PhysicalType::Double => self.extreme_row::<f64>(input, count),
+                    PhysicalType::Bool => self.extreme_row::<bool>(input, count),
+                    _ => return Ok(false),
+                };
+                if let Some(row) = row {
+                    self.settle_extreme(input, row, state)?;
+                }
+                Ok(true)
+            }
             (Count, Some(input), AggregateState::Count(n)) => {
                 let u = input.to_unified(count);
                 let valid = if u.validity.all_valid() {
@@ -4151,24 +4180,65 @@ impl AggregateFunction {
             }
         }
         for (group, best) in best.into_iter().enumerate() {
-            let Some((row, _)) = best else {
-                continue;
-            };
-            let AggregateState::Extreme(current) = &mut states[group] else {
-                unreachable!("a min/max state");
-            };
-            let value = input.get_value(row);
-            let mut one = Vector::new(input.logical_type().clone(), 1);
-            one.set_value(0, &value)?;
-            let key = value_keys(&one, 1)?.pop().expect("the key of one row");
-            let wins = current
-                .as_ref()
-                .is_none_or(|extreme| if least { key < extreme.0 } else { key > extreme.0 });
-            if wins {
-                *current = Some(Box::new((key, value)));
+            if let Some((row, _)) = best {
+                self.settle_extreme(input, row, &mut states[group])?;
             }
         }
         Ok(())
+    }
+
+    /// The row `row` of `input`, the best of a chunk for a `min`/`max` state, compared with what the state has by
+    /// its key, and taken where it wins: a key is made once a chunk, not for each row.
+    fn settle_extreme(&self, input: &Vector, row: usize, state: &mut AggregateState) -> Result<()> {
+        let least = self.kind == AggregateKind::Min;
+        let AggregateState::Extreme(current) = state else {
+            unreachable!("a min/max state");
+        };
+        let value = input.get_value(row);
+        let mut one = Vector::new(input.logical_type().clone(), 1);
+        one.set_value(0, &value)?;
+        let key = value_keys(&one, 1)?.pop().expect("the key of one row");
+        let wins = current
+            .as_ref()
+            .is_none_or(|extreme| if least { key < extreme.0 } else { key > extreme.0 });
+        if wins {
+            *current = Some(Box::new((key, value)));
+        }
+        Ok(())
+    }
+
+    /// The row of the first `count` of `input` that is the least (`min`) or greatest (`max`) of them, the first of
+    /// equal ones; `None` where all are NULL. One pass over the values, without the pairs of rows and groups.
+    fn extreme_row<T: NativeType + DuckOrd>(&self, input: &Vector, count: usize) -> Option<usize> {
+        let want = if self.kind == AggregateKind::Min { Less } else { Greater };
+        let u = input.to_unified(count);
+        let data = u.data::<T>();
+        if count == 0 {
+            return None;
+        }
+        if matches!(u.sel, SelectionVector::Identity) && u.validity.all_valid() {
+            // the best value first, in a loop of compares that vectorizes, then where it first is
+            let values = &data[..count];
+            let mut best = values[0];
+            for &value in &values[1..] {
+                if value.duck_cmp(&best) == want {
+                    best = value;
+                }
+            }
+            return values.iter().position(|value| value.duck_eq(&best));
+        }
+        let mut best: Option<(usize, T)> = None;
+        for row in 0..count {
+            let index = u.sel.get(row);
+            if !u.validity.is_valid(index) {
+                continue;
+            }
+            let value = data[index];
+            if best.is_none_or(|(_, have)| value.duck_cmp(&have) == want) {
+                best = Some((row, value));
+            }
+        }
+        best.map(|(row, _)| row)
     }
 
     /// [`Self::update`] of every row of `input` into the state of its group, from the rows of the chunk in the
