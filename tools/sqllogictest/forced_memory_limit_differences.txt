@@ -1,0 +1,13 @@
+# Test files whose results differ with a forced memory limit (sqllogictest --force-memory-limit SIZE) for a reason that
+# isn't a bug: the runner leaves them out of the regressions against --known-passing in that mode. Give each its reason.
+# Checked at 16MiB, the size CI and docs/DISTRIBUTED.md use.
+
+# need more than 16 MiB: the C++ baseline also runs out of memory at that limit
+test/issues/general/test_24936.test
+test/sql/copy/partitioned/partitioned_written_batch_bytes.test
+test/sql/cte/recursive_cte_key_finalize_reads.test
+test/sql/join/hash_join/hash_join_dict_surviving_computed_build.test
+test/sql/json/table/json_table_in_out_threads.test
+
+# the external file cache is held in the buffer pool: at 16 MiB its blocks are evicted, so later reads go to the file
+test/sql/copy/parquet/page_index/page_index_cache.test
