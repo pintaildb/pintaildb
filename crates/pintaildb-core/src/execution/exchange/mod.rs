@@ -31,6 +31,7 @@ pub use operators::{PhysicalExchangeSink, PhysicalExchangeSource};
 
 use super::interrupt;
 use pintaildb_common::Result;
+use pintaildb_common::sort_key::{OrderModifiers, SortKeys};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::DataChunk;
 use std::sync::Arc;
@@ -52,6 +53,55 @@ pub enum Partitioning {
     Broadcast,
     /// all rows go to partition 0
     Gather,
+    /// by the order of some columns: each partition gets a range of sort keys, the next partition the range after
+    Range(RangeBounds),
+}
+
+/// The ranges of a [`Partitioning::Range`]: a row whose sort key (`pintaildb_common::sort_key`, under `keys`) is below
+/// `bounds[0]` goes to partition 0, one at least `bounds[i - 1]` and below `bounds[i]` to partition `i`, and one at
+/// least the last bound to partition `bounds.len()`. So equal keys meet in one partition, and reading the partitions
+/// in order reads the keys in order. The bounds ascend, and there are fewer of them than partitions; when there are
+/// fewer than one less, the last partitions get no rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeBounds {
+    /// the columns of the sink's input, and their order
+    pub keys: Vec<(usize, OrderModifiers)>,
+    pub bounds: Vec<Vec<u8>>,
+}
+
+impl RangeBounds {
+    /// Bounds that split rows like `sample` into `partitions` parts of about the same size: the keys at each
+    /// `1 / partitions` of the sorted sample. Keys that repeat give one bound, as their rows go to one partition anyway.
+    /// Ray takes about 10 sampled rows for each partition.
+    pub fn from_sample(keys: Vec<(usize, OrderModifiers)>, sample: &SortKeys, partitions: usize) -> Self {
+        let mut sorted: Vec<&[u8]> = sample.iter().collect();
+        sorted.sort_unstable();
+        let mut bounds: Vec<Vec<u8>> = Vec::new();
+        if !sorted.is_empty() {
+            for part in 1..partitions {
+                let key = sorted[part * sorted.len() / partitions];
+                if bounds.last().is_none_or(|last| last.as_slice() < key) {
+                    bounds.push(key.to_vec());
+                }
+            }
+        }
+        Self { keys, bounds }
+    }
+
+    /// The partition of each of the first `count` rows of `chunk`.
+    pub fn partitions(&self, chunk: &DataChunk, count: usize) -> Result<Vec<usize>> {
+        let columns: Vec<_> = self
+            .keys
+            .iter()
+            .map(|&(column, order)| (chunk.column(column), order))
+            .collect();
+        let mut keys = SortKeys::empty(0);
+        keys.append(&columns, count)?;
+        Ok(keys
+            .iter()
+            .map(|key| self.bounds.partition_point(|bound| bound.as_slice() <= key))
+            .collect())
+    }
 }
 
 /// What an exchange is opened with.
