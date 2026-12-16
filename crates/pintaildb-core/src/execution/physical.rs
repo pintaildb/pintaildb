@@ -5592,6 +5592,29 @@ impl PhysicalAggregate {
                 return Ok(RowGroups::wide(ids));
             }
         }
+        // keys that are constant in the chunk (the `filename` of a file scan, a function of it, a hive partition):
+        // one group for all its rows, found from one row, which the aggregates take whole
+        if count > 1
+            && set
+                .groups
+                .iter()
+                .all(|&g| vectors[g].vector_type() == pintaildb_common::vector::VectorType::Constant)
+        {
+            let one = self.find_groups_hashed(set, vectors, 1, state)?;
+            return Ok(RowGroups::same(one.ids()[0], count));
+        }
+        self.find_groups_hashed(set, vectors, count, state)
+    }
+
+    /// [`Self::find_groups`] once the perfect hash slots are ruled out: the groups in a table, of dictionaries, or of
+    /// row keys.
+    fn find_groups_hashed(
+        &self,
+        set: &GroupingSet,
+        vectors: &[Vector],
+        count: usize,
+        state: &mut AggregateSinkState,
+    ) -> Result<RowGroups> {
         // a state that has no group yet finds them in a table, when nothing needs their keys while rows come in
         if state.table.is_none()
             && state.group_count == 0
@@ -7580,6 +7603,18 @@ impl PhysicalAggregate {
                     {
                         continue;
                     }
+                    // all the rows in one group: taken whole into a state of their own, then into the group's
+                    if let Some(group) = found.same {
+                        let kind = aggregate.function.kind;
+                        let mut taken = kind.initial_state();
+                        if aggregate
+                            .function
+                            .update_all(input.input.as_ref(), chunk.len(), &mut taken)?
+                        {
+                            state.states[i].combine_at(group, taken, kind)?;
+                            continue;
+                        }
+                    }
                     let groups = state.states[i].len();
                     let clustered = clustered
                         .get_or_insert_with(|| match (&found.codes, &found.narrow) {
@@ -7760,6 +7795,7 @@ fn known_dictionary_groups(
                 wide: std::cell::OnceCell::new(),
                 rows: count,
                 codes: Some(((*sel).clone(), groups_of, entry_rows)),
+                same: None,
             });
         }
     }
@@ -7813,6 +7849,8 @@ struct RowGroups {
         Vec<u32>,
         [u32; crate::function::aggregates::CODE_ENTRIES],
     )>,
+    /// of a chunk whose group keys are constant: the one group of all its rows
+    same: Option<usize>,
 }
 
 impl RowGroups {
@@ -7822,6 +7860,7 @@ impl RowGroups {
             rows: ids.len(),
             wide: std::cell::OnceCell::from(ids),
             codes: None,
+            same: None,
         }
     }
 
@@ -7831,6 +7870,7 @@ impl RowGroups {
             narrow: Some(Arc::new(ids)),
             wide: std::cell::OnceCell::new(),
             codes: None,
+            same: None,
         }
     }
 
@@ -7840,6 +7880,15 @@ impl RowGroups {
             wide: std::cell::OnceCell::new(),
             rows,
             codes: None,
+            same: None,
+        }
+    }
+
+    /// All `rows` rows in `group`.
+    fn same(group: usize, rows: usize) -> Self {
+        Self {
+            same: Some(group),
+            ..Self::ungrouped(rows)
         }
     }
 
@@ -7850,7 +7899,7 @@ impl RowGroups {
                 (None, Some((codes, groups_of, _))) => {
                     (0..self.rows).map(|row| groups_of[codes.get(row)] as usize).collect()
                 }
-                (None, None) => vec![0; self.rows],
+                (None, None) => vec![self.same.unwrap_or(0); self.rows],
             })
     }
 }
