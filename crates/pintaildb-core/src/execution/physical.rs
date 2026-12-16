@@ -204,6 +204,15 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn batch_done_local(&self, _local: &mut LocalSinkState, _batch: usize) -> Result<()> {
         Ok(())
     }
+    /// Whether the thread of `local` should stop at the end of its morsel, until [`Self::wait_resume`] returns: a
+    /// sink that can't take more rows for now (an exchange that holds too many). Clears the request.
+    fn pause_local(&self, _local: &mut LocalSinkState) -> bool {
+        false
+    }
+    /// Waits until the threads that [`Self::pause_local`] stopped can sink again.
+    fn wait_resume(&self) -> Result<()> {
+        Ok(())
+    }
     /// Whether the threads of a parallel pipeline into this sink should stop taking morsels for now (`BlockSink`): a
     /// streaming result whose reader is behind. The pipeline then waits for the reader on its own thread
     /// ([`Self::wait_for_reader`]), and gives the rest of the morsels to the threads again.
