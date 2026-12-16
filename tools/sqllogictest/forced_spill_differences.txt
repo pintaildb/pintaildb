@@ -1,0 +1,2 @@
+# Test files whose results differ with forced spilling (sqllogictest --force-spill) for a reason that isn't a bug:
+# the runner leaves them out of the regressions against --known-passing in that mode. Give each its reason.

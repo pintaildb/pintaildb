@@ -3104,6 +3104,10 @@ impl ClientContext {
         pool.set_block_prefetch(block_prefetch_mode(self.setting("storage_block_prefetch")));
         let memory = QueryMemory::new(self.home.buffer_pool.clone(), directory, max_temp_size);
         memory.set_encrypt_files(text("temp_file_encryption").is_some_and(|value| value == "true"));
+        memory.set_force_spill(
+            text("debug_force_external").is_some_and(|value| value == "true")
+                || pintaildb_core::execution::temporary::forced_spill_from_environment(),
+        );
         Ok(memory)
     }
 

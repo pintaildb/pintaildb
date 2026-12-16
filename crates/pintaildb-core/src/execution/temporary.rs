@@ -114,6 +114,23 @@ pub struct QueryMemory {
     transaction_start: std::sync::atomic::AtomicI64,
     /// `temp_file_encryption`: what goes to temporary files is encrypted
     encrypt_files: std::sync::atomic::AtomicBool,
+    /// `debug_force_external`, or the forced-spill test mode ([`FORCE_SPILL_VARIABLE`]): an operator that can spill
+    /// holds no more than [`FORCED_SPILL_BYTES`] in memory
+    force_spill: std::sync::atomic::AtomicBool,
+}
+
+/// The environment variable of the forced-spill test mode (`docs/DISTRIBUTED.md` §9): with `PINTAILDB_FORCE_SPILL=1`,
+/// every query spills as if `debug_force_external` were set.
+pub const FORCE_SPILL_VARIABLE: &str = "PINTAILDB_FORCE_SPILL";
+
+/// What an operator that can spill holds in memory when spilling is forced: little, so that the small tables of tests
+/// spill too.
+pub const FORCED_SPILL_BYTES: usize = 64 << 10;
+
+/// Whether the environment turns the forced-spill test mode on.
+pub fn forced_spill_from_environment() -> bool {
+    static FROM_ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FROM_ENVIRONMENT.get_or_init(|| std::env::var(FORCE_SPILL_VARIABLE).is_ok_and(|v| v.trim() == "1"))
 }
 
 impl QueryMemory {
@@ -130,10 +147,22 @@ impl QueryMemory {
             threads: AtomicUsize::new(1),
             transaction_start: std::sync::atomic::AtomicI64::new(i64::MIN),
             encrypt_files: std::sync::atomic::AtomicBool::new(false),
+            force_spill: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     /// `temp_file_encryption`.
+    /// Makes the operators of the query that can spill hold no more than [`FORCED_SPILL_BYTES`] in memory, when it has
+    /// a directory to spill to (`debug_force_external`).
+    pub fn set_force_spill(&self, force: bool) {
+        self.force_spill.store(force, Ordering::Relaxed);
+    }
+
+    /// Whether operators that can spill must spill past [`FORCED_SPILL_BYTES`].
+    pub fn forces_spill(&self) -> bool {
+        self.directory.is_some() && self.force_spill.load(Ordering::Relaxed)
+    }
+
     pub fn set_encrypt_files(&self, encrypt: bool) {
         self.encrypt_files.store(encrypt, Ordering::Relaxed);
     }
@@ -471,9 +500,16 @@ impl OperatorMemory {
             .get_or_insert_with(|| pool.temporary_memory().register(&context));
         let seen = inner.seen;
         let both = bytes.saturating_add(ahead);
+        let forced = memory.forces_spill();
         for take in [both, bytes] {
             inner.seen = seen.saturating_add(take);
             let wanted = inner.held.saturating_add(take);
+            if forced && wanted > FORCED_SPILL_BYTES {
+                if ahead == 0 {
+                    break;
+                }
+                continue;
+            }
             // `SetRemainingSizeAndUpdateReservation` when the reservation no longer covers it
             if wanted > state.reservation() {
                 state.set_remaining_size_and_update_reservation(&context, inner.seen.max(wanted));
