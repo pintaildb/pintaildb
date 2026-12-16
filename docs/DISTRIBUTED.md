@@ -350,11 +350,12 @@ In `crates/pintaildb-core/src/execution/exchange/`:
 - `PhysicalExchangeSink` (hash, broadcast, gather; the high bits of the hash pick the partition) and
   `PhysicalExchangeSource` (`operators.rs`).
 - `run_fragments`: fragments on threads of their own, carrying the query's memory, interrupt state, file
-  system, time zone and profiler.
+  system, time zone and profiler (`FragmentContext`).
 - Forced exchanges (`forced.rs`), the test mode of §9: with `PINTAILDB_FORCE_EXCHANGE=N`, every hash aggregate
   that groups by columns runs as N copies over a hash exchange on its groups, and every hash join as N copies
   over hash exchanges of both sides on its keys; `PhysicalFragmentGather` (`Fragment Gather` in EXPLAIN) hands
-  on their rows. Mark joins and keys of different types are not partitioned, and join filters into scans are
+  on their rows as they come, through a gather exchange that the copies write into, while the fragments run on a
+  thread of their own (phase 636). A query that stops reading fails the exchanges, so the fragments stop. Mark joins and keys of different types are not partitioned, and join filters into scans are
   left out in this mode, as each copy would set them from its own partition.
 
 Not built yet: range partitioning, frames (a frame is one chunk today), the chunk codec of §5.4, the replay
@@ -766,10 +767,10 @@ pipelines) and phase 409 (forced exchanges, the runner's `--force-exchange`, the
 - Clippy clean; the 11 `exchange` unit tests and the 3 `forced_exchange` tests pass.
 - Normal corpus: no regressions beyond two files that fail the same way on main under a full run, and pass 15 of
   15 times alone (`max_execution_time.test`, `human_eval.test`).
-- Forced corpus at N = 1, 3 and 4: no regressions beyond `max_execution_time.test` and one file now in
+- Forced corpus at N = 1, 3 and 4: no regressions beyond `max_execution_time.test` and one file then in
   `forced_exchange_differences.txt`: `hash_join_dict_surviving_computed_build.test` joins into 150 million rows,
-  and `PhysicalFragmentGather` keeps every row of its fragments before it hands any on, so it runs out of memory.
-  A gather that streams from a gather exchange would fix it; see step 4 below.
+  and `PhysicalFragmentGather` kept every row of its fragments before it handed any on, so it ran out of memory.
+  Phase 636 (below) fixed it.
 - `function_argument_names.test`, the one regression of the first merge, passes.
 
 - Single-mode TPC-H SF1 on the laptop (`tpch-timing/grid409_t1.txt`, `grid409_t8.txt`; best of 5, the two
@@ -778,10 +779,19 @@ pipelines) and phase 409 (forced exchanges, the runner's `--force-exchange`, the
   query differs by more than the 1 ms steps of the timer. Phase 406's change to the worker loop costs nothing
   measurable (§2 rule 1).
 
+**Phase 636, the same day: a streaming gather.** The consumer fragments write into a gather exchange of one
+partition, and `PhysicalFragmentGather` reads it while the fragments run on a thread of their own. The join of
+`hash_join_dict_surviving_computed_build.test` now takes 0.71 s and 145 MB at N = 3, against 0.45 s and 160 MB
+without exchanges, and the file left `forced_exchange_differences.txt`. A test stops reading a join of 4 billion
+rows after 5 (`LIMIT`): the fragments stop, and the plan runs again. Forced corpus at N = 1, 3 and 4 and the normal
+corpus: no regressions beyond `max_execution_time.test` and one file that joined the differences:
+`complex_top_n.test` sums DOUBLEs whose last digit depends on the order of the interleaved rows. Single-mode TPC-H
+was not timed again: nothing outside forced mode runs the changed code.
+
 **What was not checked.**
 
-- `range_timestamp.test` fails in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
-  whole TIMESTAMP span takes 4.7 GB on main too, and is killed for memory when other files run beside it.
+- `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
+  whole TIMESTAMP span took 4.7 GB. Phase 635 on main fixed that (32 MB).
 - The CI job `sqllogictest-forced-exchange` has never run: CI runs only for `v*` tags, pull requests and manual
   runs.
 
@@ -794,8 +804,7 @@ pipelines) and phase 409 (forced exchanges, the runner's `--force-exchange`, the
    forced corpus:
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
-4. Finish phase 2, in this order: a `PhysicalFragmentGather` that streams its rows from a gather exchange
-   instead of keeping them all; the slow-consumer test; range partitioning; the chunk codec with exact sizes and
+4. Finish phase 2, in this order (the streaming gather is done, phase 636): the slow-consumer test; range partitioning; the chunk codec with exact sizes and
    256 KB–1 MB frames, and its benchmark against Arrow IPC; two-phase aggregates and forced spill in forced mode.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
