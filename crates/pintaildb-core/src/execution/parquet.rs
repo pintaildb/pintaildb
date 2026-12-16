@@ -52,6 +52,9 @@ pub struct ParquetScanData {
     pub files: Vec<String>,
     /// the footers of the files, each parsed once for the query: see [`Footers`]
     pub footers: Footers,
+    /// the statistics of the columns from those footers, each worked out once for the query: see
+    /// [`StatisticsMemo`]
+    pub statistics: StatisticsMemo,
     /// the columns that come from the files
     pub names: Vec<String>,
     pub types: Vec<LogicalType>,
@@ -5828,6 +5831,29 @@ fn read_metadata_shared(path: &str) -> Result<(Arc<ParquetMetaData>, u64)> {
 #[derive(Clone, Default)]
 pub struct Footers(Arc<Mutex<HashMap<String, Footer>>>);
 
+/// The statistics of a scan's columns from the footers of its files ([`file_scan_statistics`]), by column, worked
+/// out once for the query: statistics propagation and the estimates of join ordering, of the join filters and of
+/// compressed materialization each asked for them, and of a wide file they were most of a short query's time. Kept
+/// for the files they are of: filters that leave files out make others.
+#[derive(Clone, Default)]
+pub struct StatisticsMemo(Arc<Mutex<MemoizedStatistics>>);
+
+#[derive(Default)]
+struct MemoizedStatistics {
+    files: Vec<String>,
+    files_for_stats: usize,
+    columns: HashMap<usize, Option<crate::catalog::ColumnStatistics>>,
+    /// what comes after the files' columns (`file_row_number`), once worked out
+    after: Option<Vec<Option<crate::catalog::ColumnStatistics>>>,
+}
+
+impl std::fmt::Debug for StatisticsMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // nothing of what was worked out: `scalar_aggregate_merger` tells scans apart by what this prints
+        f.write_str("StatisticsMemo")
+    }
+}
+
 /// The footer of a file of a scan: the length of the file and the footer, and, once a reader was opened on it, the
 /// footer as [`open_builder_on`] checked and fixed it, for the readers after.
 #[derive(Clone)]
@@ -5839,7 +5865,8 @@ struct Footer {
 
 impl std::fmt::Debug for Footers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Footers({})", self.0.lock().len())
+        // nothing of what was parsed: `scalar_aggregate_merger` tells scans apart by what this prints
+        f.write_str("Footers")
     }
 }
 
@@ -6119,10 +6146,55 @@ fn file_scan_statistics(
     scan: &ParquetScanData,
     wanted: Option<&[bool]>,
 ) -> Vec<Option<crate::catalog::ColumnStatistics>> {
-    let unknown = vec![None; scan.names.len()];
+    let columns = scan.names.len();
     if scan.initial_reader_pruned || !all_files_opened(scan) {
-        return unknown;
+        return vec![None; columns];
     }
+    let wants = |column: usize| wanted.is_none_or(|wanted| wanted.get(column).copied().unwrap_or(true));
+    // the columns wanted that the memo does not have for these files, where something is to be worked out
+    let missing: Option<Vec<bool>> = {
+        let mut memo = scan.statistics.0.lock();
+        if memo.files != scan.files || memo.files_for_stats != scan.files_for_stats {
+            *memo = MemoizedStatistics {
+                files: scan.files.clone(),
+                files_for_stats: scan.files_for_stats,
+                ..Default::default()
+            };
+        }
+        let missing: Vec<bool> = (0..columns)
+            .map(|column| wants(column) && !memo.columns.contains_key(&column))
+            .collect();
+        (memo.after.is_none() || missing.iter().any(|&missing| missing)).then_some(missing)
+    };
+    if let Some(missing) = missing {
+        let mut computed = compute_file_scan_statistics(scan, &missing);
+        let after = computed.split_off(columns.min(computed.len()));
+        let mut memo = scan.statistics.0.lock();
+        if memo.files == scan.files {
+            for (column, statistics) in computed.into_iter().enumerate().filter(|(column, _)| missing[*column]) {
+                memo.columns.insert(column, statistics);
+            }
+            memo.after = Some(after);
+        }
+    }
+    let memo = scan.statistics.0.lock();
+    let mut result: Vec<_> = (0..columns)
+        .map(|column| match wants(column) {
+            true => memo.columns.get(&column).cloned().flatten(),
+            false => None,
+        })
+        .collect();
+    result.extend(memo.after.iter().flatten().cloned());
+    result
+}
+
+/// [`file_scan_statistics`] worked out of the footers, of the columns `wanted` says (the others `None`).
+fn compute_file_scan_statistics(
+    scan: &ParquetScanData,
+    wanted: &[bool],
+) -> Vec<Option<crate::catalog::ColumnStatistics>> {
+    let wanted = Some(wanted);
+    let unknown = vec![None; scan.names.len()];
     let mut result: Vec<Option<crate::catalog::ColumnStatistics>> = Vec::new();
     let mut first = true;
     let mut most_rows: i64 = 0;
