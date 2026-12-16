@@ -19,7 +19,10 @@
 #
 # Settings, from the environment or from ~/.config/pintaildb/remote (lines of NAME=value):
 #   PINTAILDB_REMOTE      the build machine, as ssh takes it (user@host or a Host of ~/.ssh/config); empty: run here
-#   PINTAILDB_REMOTE_DIR  the folder there that holds the copies (default: pintaildb-builds, in the home folder)
+#   PINTAILDB_REMOTE_DIR  the folder there that holds the copies, as an absolute path, such as
+#                         /mnt/data/Projects/pintaildb-builds. It has no default, so that nothing lands in the home
+#                         folder there by mistake; it is made if its parent folder exists. When it is not set, or its
+#                         parent is missing (a disk not mounted), commands run here.
 #
 # The exit status is the command's. Lines this script prints itself start with "remote.sh:" and go to stderr.
 set -u
@@ -35,7 +38,7 @@ if [ -f "$config" ]; then
     done < <(grep -E '^[A-Z_]+=' "$config")
 fi
 host="${PINTAILDB_REMOTE:-}"
-base="${PINTAILDB_REMOTE_DIR:-pintaildb-builds}"
+base="${PINTAILDB_REMOTE_DIR:-}"
 
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "remote.sh: not in a git checkout" >&2; exit 2; }
 name="$(basename "$root")"
@@ -43,7 +46,23 @@ parent="$(dirname "$root")"
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=30)
 
 say() { echo "remote.sh: $*" >&2; }
-reachable() { [ -n "$host" ] && ssh "${ssh_options[@]}" "$host" true 2>/dev/null; }
+# Whether commands go to the build machine: it is set and answers, and the copies' folder can be there. When not, `why`
+# says why.
+why=
+reachable() {
+    if [ -z "$host" ]; then why="no build machine set (PINTAILDB_REMOTE, or $config)"; return 1; fi
+    case "$base" in
+        /?*) ;;
+        *) why="PINTAILDB_REMOTE_DIR is not an absolute path (${base:-not set})"; return 1 ;;
+    esac
+    local parent_dir
+    parent_dir="$(dirname "$base")"
+    if ! ssh "${ssh_options[@]}" "$host" true 2>/dev/null; then why="$host does not answer"; return 1; fi
+    if ! ssh "${ssh_options[@]}" "$host" "test -d $(printf %q "$parent_dir") && mkdir -p $(printf %q "$base")"; then
+        why="$parent_dir is missing on $host, or $base cannot be made there"
+        return 1
+    fi
+}
 
 # The list of the files of the copies, kept in each copy: a file there that is not on it is deleted.
 listed=.remote-sh-files
@@ -84,19 +103,18 @@ while [ $# -gt 0 ]; do
         --fetch) fetches+=("$2"); shift 2 ;;
         --local) local_only=1; shift ;;
         --status)
-            if [ -z "$host" ]; then say "no build machine set (PINTAILDB_REMOTE, or $config): commands run here"
-            elif reachable; then
+            if reachable; then
                 say "commands run on $host, in $base/$name"
                 # in bash: the box's login shell may be zsh, which stops on a pattern that matches nothing
                 ssh "${ssh_options[@]}" "$host" "bash -c 'cd $base 2>/dev/null && du -sh -- */ 2>/dev/null; df -h . | tail -1'"
-            else say "$host does not answer: commands run here"; fi
+            else say "$why: commands run here"; fi
             exit 0 ;;
         --clean)
-            reachable || { say "$host does not answer"; exit 1; }
+            reachable || { say "$why"; exit 1; }
             ssh "${ssh_options[@]}" "$host" "rm -rf -- $base/$(printf %q "$name")" && say "deleted $base/$name on $host"
             exit $? ;;
         --clean-all)
-            reachable || { say "$host does not answer"; exit 1; }
+            reachable || { say "$why"; exit 1; }
             # only checkouts of this repository (duckrs and duckrs-*) whose folder is gone here
             for copy in $(ssh "${ssh_options[@]}" "$host" "ls -1 $base 2>/dev/null"); do
                 case "$copy" in duckrs | duckrs-*) ;; *) continue ;; esac
@@ -113,7 +131,7 @@ done
 [ $# -gt 0 ] || { sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 
 if [ "$local_only" = 1 ] || ! reachable; then
-    [ "$local_only" = 1 ] || { [ -n "$host" ] && say "$host does not answer: running here"; }
+    [ "$local_only" = 1 ] || [ -z "$host" ] || say "$why: running here"
     cd "$root" && exec "$@"
 fi
 
