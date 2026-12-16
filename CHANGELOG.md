@@ -25,6 +25,14 @@
 
 ### Performance
 
+- A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
+  a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
+  a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
+  faster, with a tenth less CPU (phase 655).
+- A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs
+  once per chunk and gives a constant, instead of once per row (not for `random`, `uuid` and other volatile ones).
+  Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (the C++
+  baseline: 54 ms; most of the rest is the GROUP BY of a key that is constant in each chunk).
 - A GROUP BY of many groups on several threads keeps the rows of each thread's groups in the partition of their
   hash from the second time its table fills, where they stay until the merge reads them, rather than copying every
   group out of the table each time it fills; memory accounting no longer sums every block of a growing table with
