@@ -298,6 +298,11 @@
 
 ### Fixes
 
+- `dynamic_or_filter_threshold` and `join_filter_pushdown` in `disabled_optimizers` were kept for the whole process,
+  whichever connection had planned last: a connection's setting could change the join filters of another
+  connection, or of another database, planning at the same time. Each connection now plans with its own threshold, and
+  each database with its own `disabled_optimizers`. `null_safe_runtime_filter_plan.test` failed 3 to 7 runs in 10 of
+  test/sql/join (phase 673).
 - Spill files of a process that was killed (by the system when it ran out of memory, say) stayed in the temporary
   directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
   deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running
