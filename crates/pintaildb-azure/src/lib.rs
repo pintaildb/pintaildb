@@ -295,6 +295,7 @@ fn remember_listed(opener: &dyn FileOpener, path: &str, properties: &Properties)
                 etag: properties.etag.clone(),
                 valid_until: None,
                 object_version: None,
+                region: None,
             },
         );
     }

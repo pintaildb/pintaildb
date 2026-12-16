@@ -23,6 +23,17 @@
   frame is read as its query, as a relation is. On its own connection it is made SQL on another connection to the
   database, so it doesn't see that connection's temporary tables or uncommitted changes.
 
+### Object storage
+
+- The files an S3 glob finds are read in the region S3 redirected the glob's listing to, as C++ reads them, rather
+  than each one sent to the configured region first: a glob of files in another region than `s3_region` costs one
+  redirected request, not one more for each file. A file read alone and redirected keeps its region in the database's
+  metadata cache (`enable_http_metadata_cache`), so a later query starts there.
+- C++'s warnings go to the log (`enable_logging`): `Read S3 file "…" from incorrect region …` and `Ran S3 glob "…"
+  from incorrect region …` when S3 redirects a read or a glob's listing, and `S3 throttled listing requests for glob
+  "…" - reducing concurrent list requests from N to M` when a glob lists fewer directories at once. With
+  `warnings_as_errors` they are errors.
+
 ### Performance
 
 - A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs

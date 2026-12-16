@@ -79,6 +79,8 @@ pub struct Behaviour {
     pub credentials: Mutex<Option<S3Credentials>>,
     /// a request signed with another key gets 400 with this S3 error code (`ExpiredToken`, ...), not 403
     pub stale_key_code: Mutex<Option<String>>,
+    /// the requests signed for a region other than the bucket's (answered with a 400 naming it)
+    pub wrong_region_answers: AtomicUsize,
     /// a listing has at most this many keys a page; 0 for all
     pub list_page_size: AtomicUsize,
     /// the listings asked for
@@ -381,6 +383,7 @@ impl TestServer {
             return Some(Self::s3_error("403 Forbidden", "InvalidAccessKeyId", "", ""));
         }
         if scope[2] != credentials.region {
+            self.behaviour.wrong_region_answers.fetch_add(1, Ordering::SeqCst);
             return Some(Self::s3_error(
                 "400 Bad Request",
                 "AuthorizationHeaderMalformed",

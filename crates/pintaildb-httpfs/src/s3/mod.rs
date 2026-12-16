@@ -167,6 +167,9 @@ fn region_redirect(response: &Response, params: &AuthParams) -> Option<String> {
 #[derive(Debug)]
 struct Requester {
     params: Mutex<AuthParams>,
+    /// `region_redirected`: whether `params` has the region S3 named (or the metadata cache said S3 named), which a
+    /// refreshed secret keeps and the files a glob finds, or the metadata cache, are given
+    redirected: std::sync::atomic::AtomicBool,
     http: HttpParams,
     refresh: Option<Refresh>,
     /// `s3_version_id_pinning`
@@ -256,6 +259,7 @@ impl Requester {
         auth::check_configured_headers(&http.extra_headers, params.route.provider)?;
         Ok(Self {
             params: Mutex::new(params),
+            redirected: std::sync::atomic::AtomicBool::new(false),
             http,
             refresh,
             pinning: opener_flag(opener, "s3_version_id_pinning"),
@@ -280,6 +284,61 @@ impl Requester {
 
     fn params(&self) -> AuthParams {
         self.params.lock().clone()
+    }
+
+    /// `SetSessionRegion`: the requests after this go to `region`; the region they went to before, `None` if they
+    /// already went there (another thread's request was corrected first).
+    fn set_region(&self, region: &str) -> Result<Option<String>> {
+        let previous = {
+            let mut params = self.params.lock();
+            if params.region == region {
+                return Ok(None);
+            }
+            let previous = params.region.clone();
+            *params = params.with_region(region)?;
+            previous
+        };
+        self.redirected.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(previous))
+    }
+
+    /// `S3RequestExecutor::RunHandle` and `ListFilesExtended`'s region correction: the region S3 named for `url`, and
+    /// C++'s warning of it for a file's HEAD and GETs and a glob's listings (other requests warn of nothing).
+    fn correct_region(&self, url: &str, operation: Operation, region: &str) -> Result<()> {
+        let Some(previous) = self.set_region(region)? else {
+            return Ok(());
+        };
+        let what = match operation {
+            Operation::Head | Operation::Get => "Read S3 file",
+            Operation::List => "Ran S3 glob",
+            _ => return Ok(()),
+        };
+        let display = url::display_url(url, &self.params()).to_string();
+        self.http.logger.warn(&format!(
+            "{what} \"{display}\" from incorrect region \"{previous}\" - retrying with updated region \"{region}\".\n\
+             Consider setting the S3 region to this explicitly to avoid extra round-trips."
+        ))
+    }
+
+    /// The region S3 redirected the requests to, if it did (`region_redirected`): what a glob gives the files it
+    /// finds and a HEAD puts in the metadata cache (`properties["s3_region"]`).
+    fn redirected_region(&self) -> Option<String> {
+        self.redirected
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| self.params.lock().region.clone())
+    }
+
+    /// `S3FileHandle::InitializeFromCacheEntry` (and a glob's `ExtendedOpenFileInfo`): the region the metadata cache
+    /// says S3 redirected requests of `path` to, which they start in.
+    fn start_in_cached_region(&self, path: &str, opener: &dyn FileOpener) -> Result<()> {
+        let region = opener
+            .metadata_cache()
+            .and_then(|cache| cache.find(path, now_micros()))
+            .and_then(|entry| entry.region);
+        if let Some(region) = region {
+            self.set_region(&region)?;
+        }
+        Ok(())
     }
 
     /// `S3RequestExecutor::Run`: `operation` of the S3 URL `url`, signed, sent once more in the region S3 names.
@@ -392,13 +451,14 @@ impl Requester {
                 Err(error) => return Ok(Err(error)),
             };
             if !corrected && let Some(region) = region_redirect(&response, &params) {
-                *self.params.lock() = params.with_region(&region)?;
+                self.correct_region(url, operation, &region)?;
                 corrected = true;
                 continue;
             }
+            let keep_region = corrected || self.redirected.load(std::sync::atomic::Ordering::Relaxed);
             if is_auth_refresh_status(&response)
                 && !refreshed
-                && let Some(params) = self.refreshed_params(url, &params, corrected)?
+                && let Some(params) = self.refreshed_params(url, &params, keep_region)?
             {
                 *self.params.lock() = params;
                 refreshed = true;
@@ -442,6 +502,8 @@ impl Requester {
     /// `ReadFileInfo`'s `object_version`: `info` with the version `response` says it is of, where it is kept.
     fn with_version(&self, mut info: FileInfo, response: &Response) -> Result<FileInfo> {
         info.object_version = version::handle_version(self.params().route.provider, response, self.pinning)?;
+        // `GetCacheEntry`'s `s3_region`
+        info.region = self.redirected_region();
         Ok(info)
     }
 
@@ -723,7 +785,9 @@ pub struct S3FileSystem {
 /// What a listing says of an object, in the opener's metadata cache, so that opening it sends no HEAD. C++ hands it
 /// to the handle the glob's caller opens (`ExtendedOpenFileInfo`, which skips the HEAD when it has the size, ETag and
 /// last-modified time), and the handle puts it in the cache; here it goes in at once, for an object with all three.
-fn remember_listed(opener: &dyn FileOpener, path: &str, object: &xml::ListedObject) {
+/// `region` is the region S3 redirected the listing to (`AppendMatchingFiles`' `s3_region`), which opening the object
+/// starts in.
+fn remember_listed(opener: &dyn FileOpener, path: &str, object: &xml::ListedObject, region: Option<String>) {
     let Some(cache) = opener.metadata_cache() else {
         return;
     };
@@ -742,6 +806,7 @@ fn remember_listed(opener: &dyn FileOpener, path: &str, object: &xml::ListedObje
             etag: object.etag.clone(),
             valid_until: None,
             object_version: None,
+            region,
         },
     );
 }
@@ -804,6 +869,7 @@ impl FileSystem for S3FileSystem {
                 upload: upload::Upload::new(path, config),
             }));
         }
+        requester.start_in_cached_region(path, opener)?;
         let etag_checks = !opener_flag(opener, "unsafe_disable_etag_checks");
         // `requested_version`: what the URL chose
         let requested = ParsedUrl::parse(path, &requester.params())?.object_version;
@@ -872,7 +938,7 @@ impl FileSystem for S3FileSystem {
             ));
         }
         let shared_path = &display[..first_wildcard];
-        glob::Glob::new(&requester, opener, &parsed, shared_path, &parsed.key).expand()
+        glob::Glob::new(&requester, opener, &parsed, display, shared_path, &parsed.key).expand()
     }
 
     /// `HTTPFileSystem::FileExists`: whether S3 has the object.
@@ -887,6 +953,7 @@ impl FileSystem for S3FileSystem {
 
     fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
         let requester = Requester::new(path, opener)?;
+        requester.start_in_cached_region(path, opener)?;
         let info = open_file_info(
             path,
             opener,

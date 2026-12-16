@@ -439,6 +439,8 @@ struct FileInfo {
     body: Option<Bytes>,
     /// `object_version`: the version the store served, where it keeps them (S3 with `s3_version_id_pinning`, GCS)
     object_version: Option<ObjectVersion>,
+    /// `properties["s3_region"]`: the region S3 redirected the file's requests to
+    region: Option<String>,
 }
 
 impl FileInfo {
@@ -456,6 +458,7 @@ impl FileInfo {
             valid_until: response_valid_until(response, request_time, response_time),
             body: whole.then(|| response.body.clone()),
             object_version: None,
+            region: None,
         }
     }
 
@@ -468,6 +471,7 @@ impl FileInfo {
             valid_until: entry.valid_until,
             body: None,
             object_version: entry.object_version,
+            region: entry.region,
         }
     }
 
@@ -488,6 +492,7 @@ impl FileInfo {
             etag: self.etag.clone(),
             valid_until: self.valid_until,
             object_version: self.object_version.clone(),
+            region: self.region.clone(),
         }
     }
 }
