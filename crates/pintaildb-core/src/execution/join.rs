@@ -367,6 +367,15 @@ const LOCAL_BUILD_CHUNKS: usize = 64;
 /// How many partitions the keys of the build side go into.
 const PARTITIONS: usize = 64;
 
+/// How many times a spilled partition whose build rows don't fit in the pool is split again, each time into
+/// [`PARTITIONS`] parts by the next bits of its keys' hash (C++ repartitions with more radix bits). Past that the join
+/// fails with the out-of-memory error: the rows of one key don't fit.
+const MAX_SPLITS: u32 = 4;
+
+/// With forced spilling (`debug_force_external`), a spilled partition whose build rows pass this is split as if the
+/// pool had no room for it, so that splitting runs in tests (below [`MAX_SPLITS`]).
+const FORCED_SPLIT_BYTES: usize = 256 << 10;
+
 /// How many build rows a morsel of the rows nothing matched looks at.
 const UNMATCHED_MORSEL_ROWS: usize = 4 * STANDARD_VECTOR_SIZE;
 
@@ -887,6 +896,12 @@ fn partition_of(key: &JoinKey) -> usize {
 
 fn partition_of_hash(hash: u64) -> usize {
     (hash >> 32) as usize % PARTITIONS
+}
+
+/// The part of `hash` in a partition split for the `splits`th time: the bits above those that chose the partition
+/// and the earlier parts.
+fn split_of_hash(hash: u64, splits: u32) -> usize {
+    (hash >> (32 + PARTITIONS.trailing_zeros() * splits)) as usize % PARTITIONS
 }
 
 /// The hash of a key, which picks both its partition and its slot in the partition's table.
@@ -1597,9 +1612,24 @@ struct JoinSource {
     next: usize,
     /// whether the build rows in memory are done
     memory_done: bool,
-    /// the spilled partitions still to join: their build rows and probe rows
-    pending: Option<Vec<(SpillFile, Option<SpillFile>)>>,
+    /// the spilled partitions still to join
+    pending: Option<Vec<PendingPartition>>,
     active: Option<ActivePartition>,
+}
+
+/// A spilled partition still to join: its build rows and probe rows, and how many times it was split
+/// ([`MAX_SPLITS`]). A part of a split partition may have probe rows and no build rows.
+struct PendingPartition {
+    build: Option<SpillFile>,
+    probe: Option<SpillFile>,
+    splits: u32,
+}
+
+/// What [`PhysicalHashJoin::load_partition`] made of a partition's build rows: them in memory, or, when the pool had
+/// no room for them all, the chunks it read and the rest of the file, to split the partition.
+enum LoadedPartition {
+    Whole(FinishedBuild, Held),
+    TooLarge(Vec<DataChunk>, super::temporary::SpillReader),
 }
 
 /// A spilled partition being joined.
@@ -2100,20 +2130,89 @@ impl PhysicalJoin {
         }
     }
 
-    /// The build side of a spilled partition, from its file.
-    fn load_partition(&self, file: SpillFile) -> Result<(FinishedBuild, Held)> {
-        let mut build = JoinBuild::new(self.children[1].types());
+    /// Reads a spilled partition's build rows into memory and builds its table: [`LoadedPartition::Whole`]; or, when
+    /// the pool has no room for them and the partition may be split again, gives back what it read
+    /// ([`LoadedPartition::TooLarge`]). No build file is a partition with probe rows only, whose table is empty.
+    fn load_partition(&self, file: Option<SpillFile>, splits: u32) -> Result<LoadedPartition> {
         let mut memory = current().held(MemoryTag::HashTable);
-        let mut reader = file.into_reader()?;
-        while let Some(chunk) = reader.next_chunk()? {
-            memory.grow(estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY)?;
+        let may_split = splits < MAX_SPLITS && !self.conditions.is_empty();
+        let forced = may_split && current().forces_spill();
+        let mut chunks = Vec::new();
+        if let Some(file) = file {
+            let mut reader = file.into_reader()?;
+            while let Some(chunk) = reader.next_chunk()? {
+                let grown = memory.grow(estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY);
+                chunks.push(chunk);
+                let too_large = match grown {
+                    Err(error) if !may_split => return Err(error),
+                    Err(_) => true,
+                    Ok(()) => forced && memory.bytes() > FORCED_SPLIT_BYTES,
+                };
+                if too_large {
+                    // what it read goes to files again, and its memory back to the pool meanwhile
+                    drop(memory);
+                    return Ok(LoadedPartition::TooLarge(chunks, reader));
+                }
+            }
+        }
+        let mut build = JoinBuild::new(self.children[1].types());
+        for chunk in chunks {
             let keys = self.build_keys(&chunk, false)?;
             Self::append_rows(&mut build, &chunk, keys);
         }
         let main = self.finished();
         let mut finished = Self::finish_build(&mut build, 1, main.total_count, main.has_null_key);
         finished.spilled = vec![false; PARTITIONS];
-        Ok((finished, memory))
+        Ok(LoadedPartition::Whole(finished, memory))
+    }
+
+    /// Splits a partition whose build rows don't fit in the pool into [`PARTITIONS`] parts by the next bits of its
+    /// keys' hash, both its build rows (`loaded`, then the rest of the file) and its probe rows, so that each part
+    /// joins on its own: rows of different parts have different keys. Rows that can match nothing (a NULL key) go
+    /// to the first part, where they are emitted as they would have been.
+    fn split_partition(
+        &self,
+        loaded: Vec<DataChunk>,
+        mut rest: super::temporary::SpillReader,
+        probe: Option<SpillFile>,
+        splits: u32,
+    ) -> Result<Vec<PendingPartition>> {
+        let split = |chunk: &DataChunk, keys: Vec<Option<JoinKey>>, files: &PartitionedSpill| -> Result<()> {
+            let mut parts: Vec<Vec<u32>> = vec![Vec::new(); PARTITIONS];
+            for (row, key) in keys.iter().enumerate() {
+                let part = key.as_ref().map_or(0, |key| split_of_hash(key_hash(key), splits + 1));
+                parts[part].push(row as u32);
+            }
+            for (part, rows) in parts.into_iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
+                files.write(part, &Self::rows_of(chunk, rows))?;
+            }
+            Ok(())
+        };
+        let builds = PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable);
+        for chunk in loaded {
+            split(&chunk, self.keys(&chunk, |c| &c.right)?, &builds)?;
+        }
+        while let Some(chunk) = rest.next_chunk()? {
+            split(&chunk, self.keys(&chunk, |c| &c.right)?, &builds)?;
+        }
+        let probes = PartitionedSpill::new(PARTITIONS, MemoryTag::HashTable);
+        if let Some(probe) = probe {
+            let mut reader = probe.into_reader()?;
+            while let Some(chunk) = reader.next_chunk()? {
+                split(&chunk, self.keys(&chunk, |c| &c.left)?, &probes)?;
+            }
+        }
+        Ok(builds
+            .take()?
+            .into_iter()
+            .zip(probes.take()?)
+            .filter(|(build, probe)| build.is_some() || probe.is_some())
+            .map(|(build, probe)| PendingPartition {
+                build,
+                probe,
+                splits: splits + 1,
+            })
+            .collect())
     }
 
     /// The next build rows of `build` to emit after the probe from row `next` on: those nothing
@@ -2166,7 +2265,11 @@ impl PhysicalJoin {
                         let mut pending = Vec::new();
                         for (partition, build) in builds.into_iter().enumerate() {
                             if let Some(build) = build {
-                                pending.push((build, probes[partition].take()));
+                                pending.push(PendingPartition {
+                                    build: Some(build),
+                                    probe: probes[partition].take(),
+                                    splits: 0,
+                                });
                             }
                         }
                         // popped from the back, so the first partition goes first
@@ -2174,13 +2277,22 @@ impl PhysicalJoin {
                         source.pending.insert(pending)
                     }
                 };
-                let Some((build, probe)) = pending.pop() else {
+                let Some(PendingPartition { build, probe, splits }) = pending.pop() else {
                     return Ok(None);
                 };
                 if probe.is_none() && !self.emits_build_rows() {
                     continue;
                 }
-                let (build, memory) = self.load_partition(build)?;
+                let (build, memory) = match self.load_partition(build, splits)? {
+                    LoadedPartition::Whole(build, memory) => (build, memory),
+                    LoadedPartition::TooLarge(loaded, rest) => {
+                        let mut parts = self.split_partition(loaded, rest, probe, splits)?;
+                        // popped from the back: the first part goes first
+                        parts.reverse();
+                        pending.extend(parts);
+                        continue;
+                    }
+                };
                 source.active = Some(ActivePartition {
                     build,
                     _memory: memory,
