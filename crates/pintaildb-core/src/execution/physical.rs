@@ -1087,6 +1087,12 @@ const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
 const OWN_ROWS_FRACTION: usize = 8;
 
 /// The positions in `column_ids` that an expression reads.
+/// Whether an aggregate of this kind keeps a value of each of its rows, for what its states take: not those that keep
+/// numbers or one value, nor `arg_min` and `arg_max`, which keep one row of a group.
+fn keeps_rows(kind: crate::function::aggregates::AggregateKind) -> bool {
+    !kind.is_order_independent() && !kind.keeps_best_row()
+}
+
 fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
     let mut positions = Vec::new();
     expr.clone().walk_mut(&mut |e| {
@@ -5069,6 +5075,10 @@ impl PhysicalAggregate {
             AggregateState::Extreme(_) | AggregateState::Value(_) => {
                 2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
             }
+            // a row and a key, behind a pointer ([`AggregateState::Best`])
+            _ if aggregate.function.kind.keeps_best_row() => {
+                2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
+            }
             _ => 0,
         };
         2 * list.state_size() + 32 + apart
@@ -5079,7 +5089,7 @@ impl PhysicalAggregate {
     fn bytes_per_row(&self) -> usize {
         self.aggregates
             .iter()
-            .filter(|a| a.distinct || !a.order_by.is_empty() || !a.function.kind.is_order_independent())
+            .filter(|a| a.distinct || !a.order_by.is_empty() || keeps_rows(a.function.kind))
             .count()
             * (std::mem::size_of::<Value>() + 16)
     }
@@ -5089,8 +5099,7 @@ impl PhysicalAggregate {
     fn bytes_of(&self, inputs: &[AggregateInput], rows: usize) -> usize {
         let mut bytes = rows * self.bytes_per_row();
         for (aggregate, input) in self.aggregates.iter().zip(inputs) {
-            let keeps =
-                aggregate.distinct || !aggregate.order_by.is_empty() || !aggregate.function.kind.is_order_independent();
+            let keeps = aggregate.distinct || !aggregate.order_by.is_empty() || keeps_rows(aggregate.function.kind);
             let Some(vector) = input.input.as_ref().filter(|_| keeps) else {
                 continue;
             };
@@ -6411,6 +6420,10 @@ impl PhysicalOperator for PhysicalAggregate {
                     // `combine_aggr` keeps its states and combines them at the end, which threads can each keep
                     // a part of: the states it is planned for combine in any order (`CanCombineAggregateState`)
                     && (a.function.kind.is_order_independent()
+                        // `arg_min` and `arg_max` of groups: a thread's best row of a group, the better of them kept,
+                        // as C++'s threads combine `ArgMinMaxState`s. Without groups they see their rows in order, as
+                        // C++'s ungrouped aggregate does an aggregate that depends on it (`SinkOrderDependent`)
+                        || (a.function.kind.keeps_best_row() && !self.groups.is_empty())
                         || a.function.kind
                             == crate::function::aggregates::AggregateKind::Holistic(
                                 crate::function::holistic::Holistic::CombineAggr,
