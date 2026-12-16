@@ -52,6 +52,12 @@ impl Connection for MockConnection {
             }),
             s if s.starts_with("SELECT ") && s[7..].parse::<i64>().is_ok() => Ok(ints(&[&[s[7..].parse().unwrap()]])),
             s if s.starts_with("CREATE") => Ok(QueryOutput::default()),
+            "SELECT current_setting('max_execution_time')" => Ok(ints(&[&[50]])),
+            "SELECT fast" => Ok(QueryOutput::default()),
+            "SELECT slow" => {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                Ok(QueryOutput::default())
+            }
             "SELECT missing" => Err("Binder Error: Referenced column \"missing\" not found".into()),
             other => Err(format!("Parser Error: mock cannot run {other}")),
         }
@@ -147,4 +153,15 @@ fn concurrent_loop_runs_every_iteration() {
         "concurrentloop i 0 8\n\nquery I\nSELECT ${i}\n----\n<REGEX>:[0-7]\n\nendloop\n",
     );
     assert_eq!(outcome, Outcome::Pass);
+}
+
+#[test]
+fn query_within_time_limit_passes() {
+    let expected = "----\nQuery exceeded maximum execution time\n";
+    // the query finished in about the limit of 50 ms: nothing had to stop it
+    let fast = run("fast", &format!("statement error\nSELECT fast\n{expected}"));
+    assert_eq!(fast, Outcome::Pass);
+    // it ran on well past the limit and was not stopped
+    let slow = run("slow", &format!("statement error\nSELECT slow\n{expected}"));
+    assert!(matches!(slow, Outcome::Fail { .. }), "{slow:?}");
 }

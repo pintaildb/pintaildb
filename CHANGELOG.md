@@ -31,6 +31,17 @@
   each chunk; and a Top-N over many rows compares an integer first key as numbers against its boundary, making a
   sort key only for ties. ClickBench Q18 (24 million groups, 16 threads): about 6% faster, the Top-N after it about
   three times faster (phase 649).
+- A grouped `min` or `max` of integers, DECIMALs, dates, times or timestamps keeps each group's value as a number
+  that orders as the values do, compared once a row, rather than a sort key of bytes and a value behind a pointer:
+  a grouped `max` over 3 million rows at 1 thread 52 to 20 ms with 10,000 groups and 37 to 12 ms with 100 (2.0.1:
+  22 and 10 ms); TPC-DS Q23 390 to 340 ms at 1 thread and 114 to 102 ms at 8 (phase 650).
+- Projections compute their columns from the chunk they are given instead of a copy of it, and a projection's casts
+  write into the buffer they gave last once nothing holds it, rather than a new zeroed one each chunk. A perfect
+  hash aggregate keeps its slot numbers from chunk to chunk instead of zeroing them. A grouped sum and average over
+  30 million rows of a file, 8 threads: about 4% faster (16.1 to 15.4 ms).
+- A materialized CTE that puts its threads' rows together keeps their long strings where they are, rather than
+  copying their bytes again: TPC-DS Q67 at 8 threads 150 to 140 ms (7% fewer cycles), Q70 16% fewer cycles
+  (phase 647).
 - A join filter of many keys over a wide range of values is set by each thread in words of its own, joined after,
   rather than by atomic writes into shared words, where there are at most 2 words a key for all threads; sparser
   filters still share their words but skip the write for a bit already set. TPC-DS Q14 at 8 threads: 120 to 110 ms,
@@ -236,6 +247,17 @@
   evaluating an expression.
 
 ### Fixes
+
+- A correlated subquery whose join spilled to disk lost the rows of the partitions it spilled: under a tight
+  `memory_limit`, `SELECT a.i, (SELECT b.x FROM b WHERE b.x = a.i) FROM a` could return half of `a`'s rows. The join
+  inside a DELIM join now gives them after its input, as other joins do (phase 651).
+- `SET debug_force_external = true` makes the operators that can spill (hash joins, aggregates, sorts, results) keep
+  at most 64 KiB in memory and spill the rest, as its description says; before, it was accepted and did nothing. It
+  doesn't force anything when there is no temporary directory or `max_temp_directory_size` is 0 (phase 651).
+
+- A query that runs past `max_execution_time` fails even when the time runs out while its threads' rows are put
+  together into the result, after the last chunk: a `SELECT DISTINCT` of 50 million rows could return them at 57 ms
+  with a limit of 50 ms (phase 648).
 
 - A GROUP BY of many groups stays within `memory_limit`. The groups that threads' tables put into partitions
   weren't counted against the limit, and once some spilled, every thread's groups went into one more table, which

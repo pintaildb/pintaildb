@@ -320,7 +320,7 @@ storage at hundreds of workers. Worker-to-worker shuffle doesn't need it.
   (`arrow_import.rs`, `arrow_export.rs`), above `execution`: using it here would break the one-way order.
 - A versioned **chunk codec in `pintaildb-common/vector`** (where `unsafe` is allowed and Miri-checked).
   Dictionary, constant and later RLE vectors **always travel encoded**, with each dictionary sent once per
-  stream; that costs almost nothing, and columnar data compresses better than rows with every codec.
+  frame (frames come from many producer threads and must stand alone for replay; built in phase 642); that costs almost nothing, and columnar data compresses better than rows with every codec.
 - **LZ4 is decided per stream, not always on.** LZ4 wins only on slow links (about 1 Gbit and below) and
   loses on the same machine (Raasveldt & Mühleisen: SF10 lineitem 1.5 s plain vs 4.5 s LZ4 locally, 10.4 s
   vs 4.9 s at 1 Gbit). At about 1.2 GB/s per core, compressing a full 25 Gbit link costs about 2.6 cores
@@ -351,16 +351,22 @@ In `crates/pintaildb-core/src/execution/exchange/`:
   `PhysicalExchangeSource` (`operators.rs`).
 - `run_fragments`: fragments on threads of their own, carrying the query's memory, interrupt state, file
   system, time zone and profiler (`FragmentContext`).
-- Forced exchanges (`forced.rs`), the test mode of §9: with `PINTAILDB_FORCE_EXCHANGE=N`, every hash aggregate
-  that groups by columns runs as N copies over a hash exchange on its groups, and every hash join as N copies
+- Forced exchanges (`forced.rs`), the test mode of §9: with `PINTAILDB_FORCE_EXCHANGE=N`, a hash aggregate whose
+  aggregates give the same in any order runs in two phases (phase 651: N partial copies over a round-robin
+  exchange export their states, N final copies over a hash exchange on the groups combine and finalize them, or one
+  final copy when there are no groups); any other that groups by columns runs as N copies over a hash exchange on
+  its groups, and every hash join as N copies
   over hash exchanges of both sides on its keys; `PhysicalFragmentGather` (`Fragment Gather` in EXPLAIN) hands
   on their rows as they come, through a gather exchange that the copies write into, while the fragments run on a
   thread of their own (phase 636). A query that stops reading fails the exchanges, so the fragments stop. Mark joins and keys of different types are not partitioned, and join filters into scans are
   left out in this mode, as each copy would set them from its own partition.
 
-Not built yet: frames (a frame is one chunk today), the chunk codec of §5.4, the replay
-window (frames are acknowledged as soon as they are read), exact sizes of string data in the byte cap, and
-the distributed planner of §4, which will place exchanges itself.
+- Frames and the chunk codec (phase 642, §14): a transport that asks for encoding gets frames of encoded chunks,
+  counted against the byte cap at their exact size.
+
+Not built yet: the replay window (frames are acknowledged as soon as they are read), the per-stream choice of
+LZ4 (§5.4; today it is a setting of the transport), and the distributed planner of §4, which will place exchanges
+itself.
 
 ## 6. Storage and catalog
 
@@ -569,8 +575,10 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   Results must match. MotherDuck reused the C++ baseline's test suite the same way, with a fake network in one
   process. This runs in the normal test suite, before any networking exists.
 
-  Built so far (phase 409): mode 3 without forced spill and without two-phase aggregates, as
-  `sqllogictest --force-exchange N` (it sets `PINTAILDB_FORCE_EXCHANGE` in each test process, so it needs
+  Built so far (phases 409 and 651): mode 3 as `sqllogictest --force-exchange N --force-spill`, with two-phase
+  aggregates where results don't depend on row order, and spilling forced by `PINTAILDB_FORCE_SPILL=1` (or
+  `debug_force_external`), which leaves each operator that can spill 64 KiB of memory; mode 3 does not yet lower the
+  memory limit itself. `--force-exchange N` (it sets `PINTAILDB_FORCE_EXCHANGE` in each test process, so it needs
   `--isolate`). Forced exchanges change plans and the order of rows, so in that mode the runner doesn't check
   results that show the plan (EXPLAIN, profiles, logs, scan counters) or a LIMIT without ORDER BY, and compares
   the rows of a query without a top-level ORDER BY in any order. `tools/sqllogictest/forced_exchange_differences.txt`
@@ -804,6 +812,59 @@ DESC with NULLs first, repeated keys, no sample, and a parallel exchange of 40,0
 about a quarter each, in order. No plan uses it yet: distributed sort (phase 5) needs the sample, local sorts and a
 gather that reads the partitions in order, so the forced corpus does not reach it.
 
+**Phase 642: the chunk codec and frames.** `pintaildb_common::vector::codec`, format version 1, safe code only:
+`FrameWriter` packs chunks into one frame (header `PTF`, version, flags, rows, chunks, body length; LZ4 of the body
+optional), `decode_frame` reads it back. Flat vectors of every type, constants, sequences and dictionaries travel as
+they are; a dictionary that a scan or function shares between chunks (it has a hash cache) goes once per frame and is
+referred to after that; a dictionary with more values than rows, as after a filter, travels flat; a list sends only the
+child rows it uses. Decoding checks everything it reads (BOOLEAN bytes, UTF-8, list and dictionary bounds) and returns
+an error, never panics, for any changed byte (a unit test flips every byte of a frame). Miri passes the codec tests.
+`ExchangeTransport::encoding()` asks for encoded frames (`FrameEncoding`: target bytes, compression); the sink then
+keeps one `FrameWriter` per partition (one for broadcast and gather, whose frame is encoded once for all
+partitions), sends a frame when it reaches the target (`FRAME_TARGET_BYTES`, 256 KiB), and flushes the rest at the end
+of each thread's input. `Frame::Encoded` counts its exact bytes against the cap. Forced mode uses 64 KiB frames, with
+LZ4 when `PINTAILDB_FORCE_EXCHANGE_LZ4=1`, so the corpus runs through the codec: no regressions at N = 3, 4 and 3 with
+LZ4 beyond flaky and loaded-box timeouts. On the way it found two bugs: flattening a dictionary over a sequence (rowids
+after a filter) panicked, and a fragment that panicked left the others waiting for ever; `run_fragments` now fails
+the exchanges on a panic too.
+
+The benchmark (`cargo run --release -p pintaildb-server --example chunk_codec`; laptop, one thread, best of 5,
+2,000,000 lineitem-like rows of 9 columns in 1 MB frames, against Arrow IPC through `arrow_export`):
+
+| | wire MB | ratio | encode GB/s | decode GB/s | 1 Gbit | 10 Gbit | 25 Gbit | 100 Gbit |
+|---|---|---|---|---|---|---|---|---|
+| codec | 182.7 | 1.00 | 3.03 | 5.85 | 0.12 | 1.25 | 3.03 | 3.03 |
+| codec + LZ4 | 73.5 | 2.49 | 0.79 | 2.44 | 0.31 | 0.79 | 0.79 | 0.79 |
+| Arrow IPC | 215.4 | 0.85 | 2.32 | 1.63 | 0.11 | 1.06 | 1.63 | 1.63 |
+| Arrow IPC + LZ4 | 97.8 | 1.87 | 0.73 | 1.12 | 0.23 | 0.73 | 0.73 | 0.73 |
+
+The last four columns are data GB/s of one stream with one core encoding and one decoding. The codec sends 15% fewer
+bytes than Arrow IPC, encodes 1.3 times and decodes 3.6 times as fast. LZ4 pays only on slow links: 2.5 times the data
+rate at 1 Gbit, but from 10 Gbit up one core of LZ4 is the limit (0.79 GB/s against 1.25), as §5.4 expected. At
+25 Gbit and above one stream is bound by its encoding core, so a fast link needs several streams per peer (§5.3).
+
+**Phase 651: two-phase aggregates and forced spill.** In forced mode an aggregate runs as a distributed query
+would run it: partial aggregates over a `Partitioning::RoundRobin` split of their input (new: rows dealt out in
+turn, whatever they hold, as scan splits would give them) export their states (`EXPORT_STATE`), a hash exchange on
+the groups brings each group's states together, and final aggregates `combine_aggr` and `finalize` them; with no
+groups, one final aggregate reads the partial states as they are gathered. Only aggregates whose result doesn't depend
+on the order of rows go this way (`count`, `min`, `max`, `bool_*`, `bit_*`, `approx_count_distinct`, and `sum` and
+`avg` of integers and decimals), without DISTINCT, ORDER BY, volatile arguments or aliased types; the others keep the
+one-phase plan, as `first`, `string_agg`, `list`, floating sums and the sampling quantiles give other results when
+their rows are split, which is a difference and not a bug, and exact quantiles keep every row.
+
+Forced spill: `QueryMemory::set_force_spill` makes `OperatorMemory::try_grow` refuse past 64 KiB, so the hash join,
+aggregate, sort and result collection take their spill paths, while memory that can't spill is held as before.
+`debug_force_external` (accepted until now, doing nothing) and `PINTAILDB_FORCE_SPILL=1` turn it on;
+`sqllogictest --force-spill` runs the corpus with it (`forced_spill_differences.txt`, empty so far). Neither applies
+without a temporary directory or with `max_temp_directory_size` 0.
+
+The corpus found three bugs on the way: an exported state that lost the constant argument of a quantile (the
+constants go into the state now), and two that were already there: a DELIM join never read the rows its join spilled
+to files, so a correlated subquery under memory pressure returned half its rows (`array_join_gather.test`), and
+forced spill without room for files could only fail. Five files joined the forced-exchange differences (a HUGEINT
+overflow now found when states combine, with the combine's message; page-index byte counts that depend on the plan).
+
 **What was not checked.**
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
@@ -820,9 +881,10 @@ gather that reads the partitions in order, so the forced corpus does not reach i
    forced corpus:
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
-4. Finish phase 2, in this order (the streaming gather is phase 636, the slow-consumer test phase 639, range
-   partitioning phase 641): the chunk codec with exact sizes and 256 KB–1 MB frames, and its benchmark against
-   Arrow IPC; two-phase aggregates and forced spill in forced mode.
+4. Finish phase 2 (the streaming gather is phase 636, the slow-consumer test phase 639, range partitioning
+   phase 641, the chunk codec and frames phase 642, two-phase aggregates and forced spill phase 651): LZ4 chosen per
+   stream from its measured ratio and link speed; a lower memory limit in forced mode; CI jobs for
+   `--force-spill`.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 

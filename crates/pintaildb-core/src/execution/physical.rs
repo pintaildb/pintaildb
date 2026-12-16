@@ -10,7 +10,7 @@
 //! global and local states are one.
 
 use super::constraints;
-use super::expression_executor::{execute, select};
+use super::expression_executor::{execute, execute_cached, select};
 use super::join_filter::{mask_of, select_blocks};
 use super::ordered_rows::OrderedRows;
 use super::result_collection::{Ends, Gatherer, ResultCollection};
@@ -44,6 +44,7 @@ use pintaildb_common::sort_key::{
 use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::{Value, ValueData};
+use pintaildb_common::vector::VectorCache;
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{JoinType, SampleMethod, SampleOptions, sql_identifier};
@@ -3685,7 +3686,37 @@ impl PhysicalOperator for PhysicalProjection {
             .collect::<Result<Vec<_>>>()?;
         Ok(DataChunk::from_columns(columns, input.len()))
     }
+    /// Per expression, the buffer of the vector it gave last ([`execute_cached`]).
+    fn operator_state(&self) -> OperatorState {
+        Box::new(ProjectionCaches(
+            self.expressions.iter().map(|_| VectorCache::default()).collect(),
+        ))
+    }
+    /// As [`Self::execute`], on the chunk as it is given rather than a copy of it, and with its casts into the
+    /// buffers they gave last, once those are free.
+    fn execute_stateful(&self, input: &DataChunk, state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
+        let columns = match state.downcast_mut::<ProjectionCaches>() {
+            Some(ProjectionCaches(caches)) if caches.len() == self.expressions.len() => self
+                .expressions
+                .iter()
+                .zip(caches.iter_mut())
+                .map(|(e, cache)| execute_cached(e, input, cache))
+                .collect::<Result<Vec<_>>>()?,
+            _ => self
+                .expressions
+                .iter()
+                .map(|e| execute(e, input))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        Ok((
+            DataChunk::from_columns(columns, input.len()),
+            OperatorResult::NeedMoreInput,
+        ))
+    }
 }
+
+/// The state of a [`PhysicalProjection`] on a thread: a cache per expression.
+struct ProjectionCaches(Vec<VectorCache>);
 
 /// `LogicalOperatorKind::ColumnSelect`.
 #[derive(Debug)]
@@ -4735,6 +4766,9 @@ struct SlotState {
     /// per aggregate whose values went in without being counted ([`AggregateFunction::add_uncounted`]): `rows` when
     /// that began, so that its counts lack `rows` less these
     behind: Vec<Option<Vec<u64>>>,
+    /// the slot of each row of the chunk being added ([`PhysicalAggregate::sink_slots_at_once`]): kept from chunk to
+    /// chunk, so that it is written over and never cleared
+    ids: Vec<u32>,
 }
 
 impl SlotState {
@@ -4761,6 +4795,12 @@ impl SlotState {
     }
 }
 
+/// An empty list for the states of `aggregate` ([`StateList::for_function`]).
+fn state_list(aggregate: &BoundAggregate) -> StateList {
+    let argument = aggregate.children.first().map(|child| &child.return_type);
+    StateList::for_function(&aggregate.function, argument, &aggregate.return_type, 0)
+}
+
 impl AggregateSinkState {
     fn new(group_types: Vec<LogicalType>, aggregates: &[BoundAggregate]) -> Self {
         // a set without groups has its one group from the start, so it has a row for no input
@@ -4774,7 +4814,7 @@ impl AggregateSinkState {
             states: aggregates
                 .iter()
                 .map(|a| match group_count {
-                    0 => StateList::for_function(&a.function, 0),
+                    0 => state_list(a),
                     _ => StateList::States(vec![a.function.kind.initial_state(); group_count]),
                 })
                 .collect(),
@@ -5013,13 +5053,15 @@ impl PhysicalAggregate {
     /// Of [`Self::state_bytes_per_group`], what the state of `aggregate` takes: its list has room to grow, and a state
     /// that holds a value has it behind a pointer, with its sort key for a minimum.
     fn state_bytes_of(&self, aggregate: &BoundAggregate) -> usize {
+        let list = state_list(aggregate);
         let apart = match aggregate.function.kind.initial_state() {
+            _ if list.listed_bytes().is_some() => 0,
             AggregateState::Extreme(_) | AggregateState::Value(_) => {
                 2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
             }
             _ => 0,
         };
-        2 * StateList::for_function(&aggregate.function, 0).state_size() + 32 + apart
+        2 * list.state_size() + 32 + apart
     }
 
     /// Roughly what the states hold for each input row, besides the groups: rows that an
@@ -5428,7 +5470,8 @@ impl PhysicalAggregate {
         };
         // values `min` to `min + slots - 2` have slots 1 to `slots - 1`; any other value is for the general way
         let last = (slots.rows.len() - 1) as u64;
-        let mut ids = [0u32; STANDARD_VECTOR_SIZE];
+        slots.ids.resize(STANDARD_VECTOR_SIZE, 0);
+        let ids = &mut slots.ids[..count];
         let mut outside = false;
         macro_rules! ids {
             ($t:ty) => {{
@@ -5476,7 +5519,7 @@ impl PhysicalAggregate {
         }
         // the slices are taken out of the lists, all as long as `rows`, so that the loops keep them in registers and
         // one check of a slot is a check for all
-        let ids = &ids[..count];
+        let ids = &slots.ids[..count];
         let rows = slots.rows.as_mut_slice();
         let slot_count = rows.len();
         match (integers.as_mut_slice(), doubles.as_mut_slice()) {
@@ -6655,6 +6698,7 @@ impl PhysicalAggregate {
         state.slots = Some(SlotState {
             rows: vec![0; slots],
             behind: vec![None; self.aggregates.len()],
+            ids: Vec::new(),
         });
         state.bytes += slots * self.state_bytes_per_group();
         self.charge_states(state, false)

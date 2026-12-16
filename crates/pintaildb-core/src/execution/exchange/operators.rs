@@ -1,15 +1,19 @@
 //! The operators at the ends of a fragment: [`PhysicalExchangeSink`] writes into an exchange,
 //! [`PhysicalExchangeSource`] reads a partition of one.
 
-use super::{ExchangeId, ExchangeTransport, Fetch, Partitioning, WAIT_SLICE, wait_writable};
+use super::{ExchangeId, ExchangeTransport, Fetch, Frame, FrameEncoding, Partitioning, WAIT_SLICE, wait_writable};
 use crate::execution::interrupt;
 use crate::execution::physical::{LocalSinkState, PhysicalOperator, SourceState};
+use parking_lot::Mutex;
 use pintaildb_common::Result;
 use pintaildb_common::hash::{combine_hash, hash_vector};
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType};
 use pintaildb_common::types::LogicalType;
+use pintaildb_common::vector::codec::{FrameWriter, decode_frame};
 use pintaildb_common::vector::{DataChunk, SelectionVector};
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Writes the rows of its child into an exchange, split into partitions by [`Partitioning`]. It is one producer of
 /// the exchange: it tells the transport it is done when it finalizes.
@@ -22,11 +26,24 @@ pub struct PhysicalExchangeSink {
     pub partitioning: Partitioning,
     /// how many partitions the exchange has
     pub partitions: usize,
+    /// the frames a serial pipeline is filling
+    serial: Mutex<Option<Output>>,
+    /// how many rows a round-robin exchange has dealt out, so that the next chunk starts where the last stopped
+    dealt: AtomicUsize,
 }
 
-/// What a thread of a parallel exchange sink keeps: whether the transport asked it to pause.
+/// What a thread of a parallel exchange sink keeps: whether the transport asked it to pause, and its frames.
 struct LocalExchange {
     paused: bool,
+    output: Output,
+}
+
+/// The frames a producer is filling when the transport wants encoded frames: one for each partition, or one for all
+/// of a broadcast, whose frames every partition gets.
+#[derive(Debug)]
+struct Output {
+    encoding: Option<FrameEncoding>,
+    writers: Vec<FrameWriter>,
 }
 
 impl PhysicalExchangeSink {
@@ -44,24 +61,82 @@ impl PhysicalExchangeSink {
             id,
             partitioning,
             partitions,
+            serial: Mutex::new(None),
+            dealt: AtomicUsize::new(0),
         }
+    }
+
+    fn output(&self) -> Output {
+        let encoding = self.transport.encoding();
+        let writers = match (encoding, &self.partitioning) {
+            (None, _) => 0,
+            (Some(_), Partitioning::Broadcast | Partitioning::Gather) => 1,
+            (Some(_), Partitioning::Hash(_) | Partitioning::Range(_) | Partitioning::RoundRobin) => self.partitions,
+        };
+        Output {
+            encoding,
+            writers: (0..writers)
+                .map(|_| FrameWriter::new(encoding.map(|e| e.compression).unwrap_or_default()))
+                .collect(),
+        }
+    }
+
+    /// Sends `chunk` to `partition`, or adds it to that partition's frame, which goes once it is full.
+    fn send(&self, out: &mut Output, partition: usize, chunk: DataChunk) -> Result<bool> {
+        let Some(encoding) = out.encoding else {
+            return self.transport.push(self.id, partition, chunk.into());
+        };
+        let writer = if out.writers.len() == 1 { 0 } else { partition };
+        out.writers[writer].append(&chunk)?;
+        if out.writers[writer].len() >= encoding.target_bytes {
+            self.flush_one(out, writer)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Sends the frame of writer `writer`: to every partition for a broadcast.
+    fn flush_one(&self, out: &mut Output, writer: usize) -> Result<bool> {
+        let frame = Frame::Encoded(Arc::new(out.writers[writer].finish()?));
+        if matches!(self.partitioning, Partitioning::Broadcast) {
+            let mut writable = true;
+            for partition in 0..self.partitions {
+                writable &= self.transport.push(self.id, partition, frame.clone())?;
+            }
+            Ok(writable)
+        } else {
+            self.transport.push(self.id, writer, frame)
+        }
+    }
+
+    /// Sends the frames not yet full.
+    fn flush(&self, out: &mut Output) -> Result<bool> {
+        let mut writable = true;
+        for writer in 0..out.writers.len() {
+            if !out.writers[writer].is_empty() {
+                writable &= self.flush_one(out, writer)?;
+            }
+        }
+        Ok(writable)
     }
 
     /// Pushes the rows of `chunk` into the partitions they go to. Returns whether the producer may go on without
     /// pausing.
-    fn route(&self, chunk: &DataChunk) -> Result<bool> {
+    fn route(&self, chunk: &DataChunk, out: &mut Output) -> Result<bool> {
         if chunk.is_empty() {
             return Ok(true);
         }
         let mut writable = true;
         match &self.partitioning {
-            Partitioning::Gather => writable &= self.transport.push(self.id, 0, chunk.clone())?,
+            Partitioning::Gather => writable &= self.send(out, 0, chunk.clone())?,
+            // a broadcast's frame is encoded once, for every partition
+            Partitioning::Broadcast if out.encoding.is_some() => writable &= self.send(out, 0, chunk.clone())?,
             Partitioning::Broadcast => {
                 for partition in 0..self.partitions {
-                    writable &= self.transport.push(self.id, partition, chunk.clone())?;
+                    writable &= self.send(out, partition, chunk.clone())?;
                 }
             }
-            Partitioning::Hash(_) | Partitioning::Range(_) => {
+            Partitioning::Hash(_) | Partitioning::Range(_) | Partitioning::RoundRobin => {
                 for (partition, rows) in self.split(chunk)?.into_iter().enumerate() {
                     if rows.is_empty() {
                         continue;
@@ -74,7 +149,7 @@ impl PhysicalExchangeSink {
                         piece.slice(&SelectionVector::from_vec(rows), count);
                         piece
                     };
-                    writable &= self.transport.push(self.id, partition, piece)?;
+                    writable &= self.send(out, partition, piece)?;
                 }
             }
         }
@@ -94,6 +169,13 @@ impl PhysicalExchangeSink {
             Partitioning::Range(ranges) => {
                 for (row, partition) in ranges.partitions(chunk, count)?.into_iter().enumerate() {
                     rows[partition].push(row as u32);
+                }
+                return Ok(rows);
+            }
+            Partitioning::RoundRobin => {
+                let first = self.dealt.fetch_add(count, Ordering::Relaxed);
+                for row in 0..count {
+                    rows[(first + row) % self.partitions].push(row as u32);
                 }
                 return Ok(rows);
             }
@@ -138,6 +220,7 @@ impl PhysicalOperator for PhysicalExchangeSink {
             }
             Partitioning::Broadcast => "Broadcast".to_string(),
             Partitioning::Gather => "Gather".to_string(),
+            Partitioning::RoundRobin => "Round robin".to_string(),
             Partitioning::Range(ranges) => {
                 let keys: Vec<String> = ranges
                     .keys
@@ -165,32 +248,43 @@ impl PhysicalOperator for PhysicalExchangeSink {
     /// The thread that runs a serial pipeline waits here when the exchange is full; fragments run on threads of
     /// their own (`run_fragments`), so that holds up no worker.
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        if !self.route(chunk)? {
+        let writable = {
+            let mut serial = self.serial.lock();
+            let out = serial.get_or_insert_with(|| self.output());
+            self.route(chunk, out)?
+        };
+        if !writable {
             wait_writable(self.transport.as_ref(), self.id)?;
         }
         Ok(())
     }
+    /// The frames not yet full go even past the cap: the producer has nothing more to send.
     fn finalize(&self) -> Result<()> {
+        if let Some(mut out) = self.serial.lock().take() {
+            self.flush(&mut out)?;
+        }
         self.transport.producer_done(self.id)
     }
     fn parallel_sink(&self) -> bool {
         true
     }
     fn local_sink_state(&self) -> LocalSinkState {
-        Box::new(LocalExchange { paused: false })
+        Box::new(LocalExchange {
+            paused: false,
+            output: self.output(),
+        })
     }
     /// A worker doesn't wait: the chunk goes in, and the worker stops at the end of its morsel.
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
-        if !self.route(chunk)? {
-            local
-                .downcast_mut::<LocalExchange>()
-                .expect("exchange sink state")
-                .paused = true;
+        let local = local.downcast_mut::<LocalExchange>().expect("exchange sink state");
+        if !self.route(chunk, &mut local.output)? {
+            local.paused = true;
         }
         Ok(())
     }
-    fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
-        Ok(())
+    fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        let mut local = local.downcast::<LocalExchange>().expect("exchange sink state");
+        self.flush(&mut local.output).map(|_| ())
     }
     fn pause_local(&self, local: &mut LocalSinkState) -> bool {
         std::mem::take(
@@ -203,6 +297,13 @@ impl PhysicalOperator for PhysicalExchangeSink {
     fn wait_resume(&self) -> Result<()> {
         wait_writable(self.transport.as_ref(), self.id)
     }
+}
+
+/// Where a [`PhysicalExchangeSource`] is: the sequence number of the next frame to read, and the chunks of an encoded
+/// frame not yet handed on.
+struct SourceRead {
+    next: u64,
+    decoded: VecDeque<DataChunk>,
 }
 
 /// Reads one partition of an exchange, frame by frame, until its producers are done.
@@ -230,21 +331,32 @@ impl PhysicalOperator for PhysicalExchangeSource {
     fn is_source(&self) -> bool {
         true
     }
-    /// the sequence number of the next frame to read
     fn source_state(&self) -> SourceState {
-        Box::new(0u64)
+        Box::new(SourceRead {
+            next: 0,
+            decoded: VecDeque::new(),
+        })
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        let next = state.downcast_mut::<u64>().expect("exchange source state");
+        let SourceRead { next, decoded } = state.downcast_mut::<SourceRead>().expect("exchange source state");
         loop {
+            if let Some(chunk) = decoded.pop_front() {
+                return Ok(Some(chunk));
+            }
             match self.transport.fetch(self.id, self.partition, *next)? {
-                Fetch::Frame(chunk) => {
+                Fetch::Frame(frame) => {
                     // acknowledged at once for now: a replay window that keeps frames for a consumer that restarts
                     // comes with task retry (docs/DISTRIBUTED.md §5.1)
                     self.transport.acknowledge(self.id, self.partition, *next)?;
                     *next += 1;
-                    if !chunk.is_empty() {
-                        return Ok(Some(chunk));
+                    match frame {
+                        Frame::Chunk(chunk) if !chunk.is_empty() => return Ok(Some(chunk)),
+                        Frame::Chunk(_) => {}
+                        Frame::Encoded(frame) => decoded.extend(
+                            decode_frame(&frame.bytes, &self.types)?
+                                .into_iter()
+                                .filter(|chunk| !chunk.is_empty()),
+                        ),
                     }
                 }
                 Fetch::Finished => return Ok(None),

@@ -114,6 +114,23 @@ pub struct QueryMemory {
     transaction_start: std::sync::atomic::AtomicI64,
     /// `temp_file_encryption`: what goes to temporary files is encrypted
     encrypt_files: std::sync::atomic::AtomicBool,
+    /// `debug_force_external`, or the forced-spill test mode ([`FORCE_SPILL_VARIABLE`]): an operator that can spill
+    /// holds no more than [`FORCED_SPILL_BYTES`] in memory
+    force_spill: std::sync::atomic::AtomicBool,
+}
+
+/// The environment variable of the forced-spill test mode (`docs/DISTRIBUTED.md` §9): with `PINTAILDB_FORCE_SPILL=1`,
+/// every query spills as if `debug_force_external` were set.
+pub const FORCE_SPILL_VARIABLE: &str = "PINTAILDB_FORCE_SPILL";
+
+/// What an operator that can spill holds in memory when spilling is forced: little, so that the small tables of tests
+/// spill too.
+pub const FORCED_SPILL_BYTES: usize = 64 << 10;
+
+/// Whether the environment turns the forced-spill test mode on.
+pub fn forced_spill_from_environment() -> bool {
+    static FROM_ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FROM_ENVIRONMENT.get_or_init(|| std::env::var(FORCE_SPILL_VARIABLE).is_ok_and(|v| v.trim() == "1"))
 }
 
 impl QueryMemory {
@@ -130,10 +147,23 @@ impl QueryMemory {
             threads: AtomicUsize::new(1),
             transaction_start: std::sync::atomic::AtomicI64::new(i64::MIN),
             encrypt_files: std::sync::atomic::AtomicBool::new(false),
+            force_spill: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     /// `temp_file_encryption`.
+    /// Makes the operators of the query that can spill hold no more than [`FORCED_SPILL_BYTES`] in memory, when it has
+    /// a directory to spill to (`debug_force_external`).
+    pub fn set_force_spill(&self, force: bool) {
+        self.force_spill.store(force, Ordering::Relaxed);
+    }
+
+    /// Whether operators that can spill must spill past [`FORCED_SPILL_BYTES`]: not when there is nowhere to spill to,
+    /// no directory or a `max_temp_directory_size` of 0, where spilling could only fail.
+    pub fn forces_spill(&self) -> bool {
+        self.directory.is_some() && self.max_temp_size != Some(0) && self.force_spill.load(Ordering::Relaxed)
+    }
+
     pub fn set_encrypt_files(&self, encrypt: bool) {
         self.encrypt_files.store(encrypt, Ordering::Relaxed);
     }
@@ -471,9 +501,16 @@ impl OperatorMemory {
             .get_or_insert_with(|| pool.temporary_memory().register(&context));
         let seen = inner.seen;
         let both = bytes.saturating_add(ahead);
+        let forced = memory.forces_spill();
         for take in [both, bytes] {
             inner.seen = seen.saturating_add(take);
             let wanted = inner.held.saturating_add(take);
+            if forced && wanted > FORCED_SPILL_BYTES {
+                if ahead == 0 {
+                    break;
+                }
+                continue;
+            }
             // `SetRemainingSizeAndUpdateReservation` when the reservation no longer covers it
             if wanted > state.reservation() {
                 state.set_remaining_size_and_update_reservation(&context, inner.seen.max(wanted));
@@ -1045,6 +1082,31 @@ mod tests {
             operator.finish();
         });
         assert_eq!(memory.pool().used_memory(), 0);
+    }
+
+    #[test]
+    fn forced_spilling_keeps_little_in_memory_but_holds_what_cannot_spill() {
+        let directory = std::env::temp_dir().join(format!("pintail-force-spill-{}", std::process::id()));
+        let memory = QueryMemory::new(BufferPool::new(64 << 20), Some(directory), None);
+        memory.set_force_spill(true);
+        with_memory(memory.clone(), || {
+            let operator = OperatorMemory::new(MemoryTag::HashTable);
+            assert!(operator.try_grow(FORCED_SPILL_BYTES / 2));
+            // past the forced amount: the operator is told to spill, though the pool has room
+            assert!(!operator.try_grow(FORCED_SPILL_BYTES));
+            assert_eq!(operator.try_grow_ahead(1 << 10, FORCED_SPILL_BYTES), Some(1 << 10));
+            // what it must hold, it holds
+            operator.grow(1 << 20).unwrap();
+            assert_eq!(operator.held(), FORCED_SPILL_BYTES / 2 + (1 << 10) + (1 << 20));
+            operator.finish();
+        });
+        // without a directory to spill to, or no room in it, nothing is forced
+        let memory = QueryMemory::new(BufferPool::new(64 << 20), None, None);
+        memory.set_force_spill(true);
+        assert!(!memory.forces_spill());
+        let memory = QueryMemory::new(BufferPool::new(64 << 20), Some(std::env::temp_dir()), Some(0));
+        memory.set_force_spill(true);
+        assert!(!memory.forces_spill());
     }
 
     #[test]

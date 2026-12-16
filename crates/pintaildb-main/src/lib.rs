@@ -3104,6 +3104,10 @@ impl ClientContext {
         pool.set_block_prefetch(block_prefetch_mode(self.setting("storage_block_prefetch")));
         let memory = QueryMemory::new(self.home.buffer_pool.clone(), directory, max_temp_size);
         memory.set_encrypt_files(text("temp_file_encryption").is_some_and(|value| value == "true"));
+        memory.set_force_spill(
+            text("debug_force_external").is_some_and(|value| value == "true")
+                || pintaildb_core::execution::temporary::forced_spill_from_environment(),
+        );
         Ok(memory)
     }
 
@@ -8135,6 +8139,9 @@ impl ClientContext {
             self.pending_profile = Some((phases, root));
         }
         let collection = collector.take_result()?;
+        // the pipelines check the deadline as their chunks go, but not putting the threads' rows together after them
+        // (tens of milliseconds for tens of millions of rows): a statement that ran past its deadline still fails
+        pintaildb_core::execution::interrupt::check()?;
         // the result has the statement's types, which a collector of e.g. CREATE TABLE lacks
         let collection = if collection.types() == bound.types.as_slice() {
             collection
