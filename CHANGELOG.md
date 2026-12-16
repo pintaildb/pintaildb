@@ -46,6 +46,10 @@
   for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
   in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
   (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8 (phase 653).
+- A GROUP BY whose keys are constant in a chunk, such as `filename`, a function of it or a hive partition column,
+  finds the group once per chunk, and its counts, sums, minimums and maximums take the whole chunk at once rather
+  than row by row. A count of each of 9 Parquet files' 189 M rows by `parse_filename(filename)` went from 0.7 s to
+  0.1 s.
 - A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
   a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
   a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
