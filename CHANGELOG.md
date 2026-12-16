@@ -51,6 +51,10 @@
 
 ### Performance
 
+- The parts of a TIMESTAMP (`year`, `month`, `hour`, `dayofweek`, `date_part('…', ts)`, `extract`, …) and
+  `date_trunc('…', ts)` with a constant part are worked out on the column's numbers, the part's name read once per
+  chunk, rather than a value at a time. A GROUP BY of `date_trunc('month', ts)` over 189 M rows went from 3.1 s to
+  0.6 s, of `dayofweek(ts), hour(ts)` from 2.8 s to 0.6 s.
 - The merge of a GROUP BY of many groups gathers the values of new groups from the rows of the threads' tables
   straight into its output, rather than into chunks first and then into the output; finds the groups that other
   threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
@@ -307,6 +311,11 @@
 
 ### Fixes
 
+- `dynamic_or_filter_threshold` and `join_filter_pushdown` in `disabled_optimizers` were kept for the whole process,
+  whichever connection had planned last: a connection's setting could change the join filters of another
+  connection, or of another database, planning at the same time. Each connection now plans with its own threshold, and
+  each database with its own `disabled_optimizers`. `null_safe_runtime_filter_plan.test` failed 3 to 7 runs in 10 of
+  test/sql/join (phase 673).
 - Spill files of a process that was killed (by the system when it ran out of memory, say) stayed in the temporary
   directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
   deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running
