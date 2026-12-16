@@ -18,6 +18,7 @@ use pintaildb_common::executor;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
+use pintaildb_common::vector::VectorCache;
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::ComparisonOp;
@@ -1102,6 +1103,48 @@ fn execute_lambda(
     Ok(result)
 }
 
+/// [`execute`] of an expression whose result, where it is a cast, goes into a buffer of `cache` that is free again
+/// (`VectorCache`), with what it held written over, rather than into a new zeroed one: as a projection's casts give
+/// a vector per chunk.
+pub fn execute_cached(expr: &BoundExpr, input: &DataChunk, cache: &mut VectorCache) -> Result<Vector> {
+    if !matches!(expr.kind, BoundExprKind::Cast { .. }) {
+        return execute(expr, input);
+    }
+    let result = cast(expr, input, cache.take(&expr.return_type, input.len().max(1)))?;
+    cache.keep(&result);
+    Ok(result)
+}
+
+/// A cast `expr` of the rows of `input`, into `result`: a flat vector of its type with room for them.
+fn cast(expr: &BoundExpr, input: &DataChunk, mut result: Vector) -> Result<Vector> {
+    let BoundExprKind::Cast {
+        child,
+        try_cast,
+        location,
+    } = &expr.kind
+    else {
+        unreachable!("not a cast");
+    };
+    let count = input.len();
+    let source = execute(child, input)?;
+    let mode = if *try_cast { CastMode::Try } else { CastMode::Strict };
+    // `HandleCastError::AssignError`: a cast that fails names the column it casts (`cast_source`), and says
+    // where it is (`CastParameters::query_location`)
+    cast_vector(&source, &mut result, count, mode).map_err(|mut error| {
+        if !cast_error_has_parameters(source.logical_type(), &expr.return_type) {
+            return error;
+        }
+        if error.kind == ErrorKind::Conversion && !child.alias.is_empty() {
+            error.message = format!("{} when casting from source column {}", error.message, child.alias);
+        }
+        match error.position {
+            None => location.apply(error),
+            Some(_) => error,
+        }
+    })?;
+    Ok(result)
+}
+
 pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
     let count = input.len();
     match &expr.kind {
@@ -1160,30 +1203,7 @@ pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
             arguments,
             counter_derives_last_value,
         } => execute_sequence(*op, sequence, arguments, *counter_derives_last_value, input),
-        BoundExprKind::Cast {
-            child,
-            try_cast,
-            location,
-        } => {
-            let source = execute(child, input)?;
-            let mut result = Vector::new(expr.return_type.clone(), count.max(1));
-            let mode = if *try_cast { CastMode::Try } else { CastMode::Strict };
-            // `HandleCastError::AssignError`: a cast that fails names the column it casts (`cast_source`), and says
-            // where it is (`CastParameters::query_location`)
-            cast_vector(&source, &mut result, count, mode).map_err(|mut error| {
-                if !cast_error_has_parameters(source.logical_type(), &expr.return_type) {
-                    return error;
-                }
-                if error.kind == ErrorKind::Conversion && !child.alias.is_empty() {
-                    error.message = format!("{} when casting from source column {}", error.message, child.alias);
-                }
-                match error.position {
-                    None => location.apply(error),
-                    Some(_) => error,
-                }
-            })?;
-            Ok(result)
-        }
+        BoundExprKind::Cast { .. } => cast(expr, input, Vector::new(expr.return_type.clone(), count.max(1))),
         BoundExprKind::Comparison { op, left, right } => {
             let (l, r) = (execute(left, input)?, execute(right, input)?);
             if l.logical_type().id() == LogicalTypeId::SqlNull {
