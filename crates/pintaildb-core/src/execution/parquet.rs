@@ -50,6 +50,8 @@ pub type FileZones = Arc<std::collections::HashMap<String, Vec<(usize, crate::ca
 #[derive(Debug, Clone)]
 pub struct ParquetScanData {
     pub files: Vec<String>,
+    /// the footers of the files, each parsed once for the query: see [`Footers`]
+    pub footers: Footers,
     /// the columns that come from the files
     pub names: Vec<String>,
     pub types: Vec<LogicalType>,
@@ -1171,7 +1173,18 @@ pub fn file_schema(
     int96_as: Int96As,
     geoparquet: bool,
 ) -> Result<(Vec<String>, Vec<LogicalType>)> {
-    let builder = open_builder(path)?;
+    file_schema_of(&Footers::default(), path, binary_as_string, int96_as, geoparquet)
+}
+
+/// [`file_schema`] of a file whose footer `footers` keeps for the scan.
+pub fn file_schema_of(
+    footers: &Footers,
+    path: &str,
+    binary_as_string: bool,
+    int96_as: Int96As,
+    geoparquet: bool,
+) -> Result<(Vec<String>, Vec<LogicalType>)> {
+    let builder = footers.builder_on(&PrefetchFile::open(path)?, path)?;
     let int96 = special_columns(&builder, geoparquet)?;
     let schema = builder.schema();
     let names = deduplicate_names(schema.fields().iter().map(|f| f.name()));
@@ -2445,7 +2458,7 @@ fn open_reader(
     path: &str,
 ) -> Result<(OpenedFile, ParquetRecordBatchReaderBuilder<PrefetchFile>)> {
     let input = PrefetchFile::open(path)?;
-    let typed = open_builder_on(&input, path)?;
+    let typed = scan.footers.builder_on(&input, path)?;
     if scan.metadata_cache {
         cache_metadata(path, Arc::clone(typed.metadata()));
     }
@@ -2453,7 +2466,7 @@ fn open_reader(
     let builder = if strip {
         open_builder_as_bytes(&input, path, scan.utf8_validation.repairs())?
     } else {
-        open_builder_on(&input, path)?
+        scan.footers.builder_on(&input, path)?
     };
     let special = special_columns(&builder, scan.geoparquet_conversion)?;
     let builder = with_schema_hints(&input, path, builder, &special, scan.int96_as)?;
@@ -3402,7 +3415,7 @@ fn top_n_rules_out(
     let read;
     let metadata: &ParquetMetaData = match opened.and_then(|opened| opened.reader.as_ref()) {
         Some(reader) => reader.metadata(),
-        None => match read_metadata(path) {
+        None => match scan.footers.metadata(path) {
             Ok((metadata, _)) => {
                 read = metadata;
                 &read
@@ -4452,7 +4465,7 @@ impl PhysicalParquetScan {
         let work = move || {
             let path = &scan.files[file];
             let run = || -> Result<(OpenedFile, usize)> {
-                let (metadata, _) = read_metadata(path)?;
+                let (metadata, _) = scan.footers.metadata(path)?;
                 let (mut opened, _) = open_reader(&scan, file, path)?;
                 opened.open = Some(open);
                 Ok((opened, metadata.num_row_groups()))
@@ -4741,7 +4754,7 @@ impl PhysicalOperator for PhysicalParquetScan {
     fn row_groups_scanned(&self) -> Option<(usize, usize)> {
         let (mut scanned, mut total) = (0, 0);
         for path in &self.scan.files {
-            let (metadata, _) = read_metadata(path).ok()?;
+            let (metadata, _) = self.scan.footers.metadata(path).ok()?;
             let groups = metadata.num_row_groups();
             total += groups;
             // the join filters, which `prune` leaves out, rule row groups out too once their joins have keys
@@ -4778,7 +4791,7 @@ impl PhysicalOperator for PhysicalParquetScan {
         let mut morsels = Vec::new();
         for (file, path) in self.scan.files.iter().enumerate() {
             // a file that can't be read gives its error where the files are read in order
-            let (metadata, _) = read_metadata(path).ok()?;
+            let (metadata, _) = self.scan.footers.metadata(path).ok()?;
             match metadata.num_row_groups() {
                 0 => morsels.push((file, None)),
                 groups => morsels.extend((0..groups).map(|group| (file, Some(group)))),
@@ -4846,7 +4859,7 @@ impl PhysicalOperator for PhysicalParquetScan {
                 let mut only = None;
                 if top_n || !self.scan.prefetch.disabled {
                     if state.pending_groups.is_none() {
-                        let (metadata, _) = read_metadata(path)?;
+                        let (metadata, _) = self.scan.footers.metadata(path)?;
                         let groups = metadata.num_row_groups();
                         // a file without row groups is opened whole, for what opening it checks
                         state.pending_groups = Some(if groups == 0 && !top_n {
@@ -5705,6 +5718,86 @@ fn read_metadata(path: &str) -> Result<(ParquetMetaData, u64)> {
     {
         return Ok((metadata.as_ref().clone(), len));
     }
+    parse_metadata(path)
+}
+
+/// [`read_metadata`] without a copy of a footer from the cache.
+fn read_metadata_shared(path: &str) -> Result<(Arc<ParquetMetaData>, u64)> {
+    if let Some(metadata) = cached_metadata(path)
+        && let Some((len, _)) = file_version(path)
+    {
+        return Ok((metadata, len));
+    }
+    parse_metadata(path).map(|(metadata, len)| (Arc::new(metadata), len))
+}
+
+/// The footers of the files of a scan, by path: each is parsed once for the query, and what binds, plans and reads
+/// the scan uses it from here (C++ keeps the reader it opened at bind for the scan, and one reader per file after).
+/// A scan's data is made by each bind of the query, a prepared statement's too, so a file that changes between two
+/// runs is read again.
+#[derive(Clone, Default)]
+pub struct Footers(Arc<Mutex<HashMap<String, Footer>>>);
+
+/// The footer of a file of a scan: the length of the file and the footer, and, once a reader was opened on it, the
+/// footer as [`open_builder_on`] checked and fixed it, for the readers after.
+#[derive(Clone)]
+struct Footer {
+    len: u64,
+    metadata: Arc<ParquetMetaData>,
+    reader: Option<parquet::arrow::arrow_reader::ArrowReaderMetadata>,
+}
+
+impl std::fmt::Debug for Footers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Footers({})", self.0.lock().len())
+    }
+}
+
+impl Footers {
+    /// The footer of the file at `path` and the file's length, parsed the first time it is asked for.
+    pub fn metadata(&self, path: &str) -> Result<(Arc<ParquetMetaData>, u64)> {
+        if let Some(footer) = self.0.lock().get(path) {
+            return Ok((Arc::clone(&footer.metadata), footer.len));
+        }
+        // parsed outside the lock: threads that open other files at once don't wait for this one
+        let (metadata, len) = read_metadata_shared(path)?;
+        self.0.lock().entry(path.to_string()).or_insert_with(|| Footer {
+            len,
+            metadata: Arc::clone(&metadata),
+            reader: None,
+        });
+        Ok((metadata, len))
+    }
+
+    /// [`open_builder_on`] of the file at `path` through `input`: the first one parses and checks the footer, and
+    /// those after start from it.
+    fn builder_on(&self, input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatchReaderBuilder<PrefetchFile>> {
+        let known = self.0.lock().get(path).and_then(|footer| footer.reader.clone());
+        if let Some(reader) = known {
+            return Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+                input.clone(),
+                reader,
+            ));
+        }
+        let builder = open_builder_on(input, path)?;
+        let reader = parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(
+            Arc::clone(builder.metadata()),
+            parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
+        )
+        .ok();
+        let len = parquet::file::reader::Length::len(input);
+        let footer = Footer {
+            len,
+            metadata: Arc::clone(builder.metadata()),
+            reader,
+        };
+        self.0.lock().insert(path.to_string(), footer);
+        Ok(builder)
+    }
+}
+
+/// The footer of the file at `path`, parsed, and the file's length.
+fn parse_metadata(path: &str) -> Result<(ParquetMetaData, u64)> {
     let file = PrefetchFile::open(path)?;
     let size = parquet::file::reader::Length::len(&file);
     let options = parquet::file::metadata::ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
@@ -5768,7 +5861,7 @@ pub fn partition_statistics(scan: &ParquetScanData) -> Option<Vec<PartitionStati
 
 /// [`partition_statistics`] of the row groups of one file.
 fn file_partition_statistics(scan: &ParquetScanData, file: &str) -> Option<Vec<PartitionStatistics>> {
-    let (metadata, _) = read_metadata(file).ok()?;
+    let (metadata, _) = scan.footers.metadata(file).ok()?;
     let top = TopLeaves::of(&metadata);
     let leaves: Vec<Option<usize>> = (0..scan.names.len())
         .map(|column| statistics_leaf(scan, &metadata, &top, column, file))
@@ -5809,7 +5902,7 @@ pub fn scan_max_cardinality(scan: &ParquetScanData) -> Option<u64> {
         return None;
     }
     scan.files.iter().try_fold(0u64, |total, file| {
-        let (metadata, _) = read_metadata(file).ok()?;
+        let (metadata, _) = scan.footers.metadata(file).ok()?;
         metadata.row_groups().iter().try_fold(total, |total, group| {
             total.checked_add(u64::try_from(group.num_rows()).ok()?)
         })
@@ -5827,7 +5920,7 @@ pub fn scan_cardinality(scan: &ParquetScanData) -> Option<u64> {
     let Some(first) = scan.files.first() else {
         return Some(0);
     };
-    let (metadata, _) = read_metadata(first).ok()?;
+    let (metadata, _) = scan.footers.metadata(first).ok()?;
     let rows = metadata.file_metadata().num_rows().max(0) as u64;
     if scan.files.len() == 1 {
         return Some(rows);
@@ -5836,7 +5929,7 @@ pub fn scan_cardinality(scan: &ParquetScanData) -> Option<u64> {
     if all_files_opened(scan) {
         let mut total = 0u64;
         for file in &scan.files {
-            let (metadata, _) = read_metadata(file).ok()?;
+            let (metadata, _) = scan.footers.metadata(file).ok()?;
             total = total.checked_add(metadata.file_metadata().num_rows().max(0) as u64)?;
         }
         return Some(total);
@@ -5933,7 +6026,7 @@ fn file_scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::Co
     let mut first = true;
     let mut most_rows: i64 = 0;
     for path in &scan.files {
-        let Ok((metadata, _)) = read_metadata(path) else {
+        let Ok((metadata, _)) = scan.footers.metadata(path) else {
             return unknown;
         };
         // an empty file of several has no statistics, and no values the merged bounds must cover

@@ -25,6 +25,11 @@
 
 ### Performance
 
+- A query on a Parquet file parses the file's footer once, at bind, and planning and reading use it from there; it
+  was parsed again up to six more times (for statistics, cardinality, partitions and each reader). On ClickBench's
+  `hits.parquet` (a 2.4 MB footer) small queries take about 30 ms less: `count(*) WHERE CounterID = 62` 53 → 19 ms,
+  `count(*) WHERE AdvEngineID <> 0` 55 → 26 ms. A prepared statement still reads its files as they are when it runs.
+
 - A hash aggregate of many groups stays in memory where it used to spill. `sum` and `avg` of a BOOLEAN, SMALLINT or
   DECIMAL of a SMALLINT keep their sums in 64 bits, as C++ does: 16 bytes a group rather than 32. And the groups'
   counts and sums are charged to the memory limit for what their lists take, where each was estimated at twice its
