@@ -55,6 +55,16 @@ const QUERIES: &[(&str, bool)] = &[
         "SELECT c, count(*) FROM (SELECT supplier, count(*) AS c FROM t GROUP BY supplier) GROUP BY c",
         false,
     ),
+    // operators over partitions that are split right already: no exchange between them
+    (
+        "SELECT a.supplier, count(*), sum(b.size) FROM t a JOIN t b ON a.supplier = b.id GROUP BY a.supplier",
+        false,
+    ),
+    (
+        "SELECT g.supplier, g.c, t.id FROM (SELECT supplier, count(*) AS c FROM t GROUP BY supplier) g \
+           JOIN t ON g.supplier = t.supplier WHERE t.id % 7 = 0",
+        false,
+    ),
     (
         "SELECT t.size, g.c FROM (SELECT size, count(*) AS c FROM t GROUP BY size) g JOIN t ON t.id = g.size \
            ORDER BY t.size",
@@ -161,10 +171,33 @@ fn forced_exchanges_give_the_same_rows() {
     });
     let plan = plan.concat().join("\n");
     assert_eq!(
-        plan.matches("Exchange Sink").count(),
+        plan.matches("Hash: #").count(),
         2,
-        "both sides of the join go through exchanges:\n{plan}"
+        "both sides of the join go through hash exchanges:\n{plan}"
     );
+    // an aggregate over a join on its groups takes the join's partitions as they are, and so does a join of an
+    // aggregate on its groups: no exchange beyond the hash exchanges below the join. Not where compressed
+    // materialization casts the key between them: equal values stay together, but hash differently.
+    connection
+        .query("SET disabled_optimizers = 'compressed_materialization'")
+        .unwrap();
+    for (sql, hashes) in [
+        (
+            "EXPLAIN SELECT a.supplier, count(*) FROM t a JOIN t b ON a.supplier = b.id GROUP BY a.supplier",
+            2,
+        ),
+        (
+            "EXPLAIN SELECT g.supplier, g.c, t.id FROM (SELECT supplier, count(*) AS c FROM t GROUP BY supplier) g \
+               JOIN t ON g.supplier = t.supplier",
+            2,
+        ),
+    ] {
+        let plan = with_forced_partitions(Some(3), || rows(&mut connection, sql));
+        let plan = plan.concat().join("\n");
+        assert_eq!(plan.matches("Hash: #").count(), hashes, "{sql}:\n{plan}");
+        assert_eq!(plan.matches("Fragment Gather").count(), 1, "{sql}:\n{plan}");
+    }
+    connection.query("RESET disabled_optimizers").unwrap();
 }
 
 #[test]
