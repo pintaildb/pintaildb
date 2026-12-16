@@ -481,6 +481,14 @@ pub struct IntegerSum<S = i128> {
     pub count: u64,
 }
 
+/// What [`AggregateFunction::uncounted_values`] gives: how an aggregate adds a chunk's values to its states by slot.
+pub enum UncountedValues<'a> {
+    /// a count, which the rows by slot keep
+    Nothing,
+    Integers(&'a [i64], &'a mut [IntegerSum]),
+    Doubles(&'a [f64], &'a mut [DoubleSum]),
+}
+
 /// The state of a `sum` or `avg` of doubles in a [`StateList`]: an [`AggregateState::Double`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DoubleSum {
@@ -3676,6 +3684,49 @@ impl AggregateFunction {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// What [`Self::add_uncounted`] adds of a chunk of `count` rows, for a loop that adds those of several
+    /// aggregates at once: nothing for a count, or the chunk's values and the sums they go into. `None` where it
+    /// would add none (other aggregates, inputs that aren't flat or have NULLs, integers that aren't `int64_t`).
+    pub fn uncounted_values<'a>(
+        &self,
+        input: Option<&'a Vector>,
+        count: usize,
+        states: &'a mut StateList,
+    ) -> Option<UncountedValues<'a>> {
+        use AggregateKind::*;
+        if self.user.is_some() {
+            return None;
+        }
+        if let (StateList::Counts(_), CountStar) = (&*states, self.kind) {
+            return Some(UncountedValues::Nothing);
+        }
+        let input = input?;
+        if input.vector_type() != VectorType::Flat || input.validity().count_valid(count) != count {
+            return None;
+        }
+        let physical = input.physical_type();
+        let integers = (physical == PhysicalType::Int64)
+            .then(|| input.data::<i64>().get(..count))
+            .flatten();
+        let doubles = (physical == PhysicalType::Double)
+            .then(|| input.data::<f64>().get(..count))
+            .flatten();
+        let integer_sum = match self.kind {
+            SumInteger | SumDecimal | AvgInteger | AvgDecimal => true,
+            SumNoOverflow => self.proven_no_overflow,
+            _ => false,
+        };
+        let double_sum = matches!(self.kind, SumDouble | AvgDouble);
+        match states {
+            StateList::Counts(_) if self.kind == Count => Some(UncountedValues::Nothing),
+            StateList::IntegerSums(sums) if integer_sum => {
+                Some(UncountedValues::Integers(integers?, sums.as_mut_slice()))
+            }
+            StateList::DoubleSums(sums) if double_sum => Some(UncountedValues::Doubles(doubles?, sums.as_mut_slice())),
+            _ => None,
+        }
     }
 
     /// [`Self::update_list`] of a list that keeps counts or sums as they are: false for the others.
