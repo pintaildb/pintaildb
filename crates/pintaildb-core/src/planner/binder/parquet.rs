@@ -528,6 +528,7 @@ impl Binder<'_> {
             initial_reader_pruned: false,
             files,
             footers,
+            statistics: Default::default(),
             names,
             types,
             binary_as_string,

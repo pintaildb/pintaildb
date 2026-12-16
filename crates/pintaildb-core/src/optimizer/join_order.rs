@@ -1216,6 +1216,9 @@ impl Tree {
 /// `JoinOrderOptimizer`.
 #[derive(Default, Clone)]
 struct JoinOrderOptimizer {
+    /// the columns of Parquet scans the plan reads, where [`reorder_joins`] has the plan to tell
+    /// ([`super::unused_columns::read_parquet_columns`]): the others get no statistics from the files
+    parquet_columns: Option<std::collections::HashSet<ColumnBinding>>,
     /// the size of what a `DelimGet` reads, by the rows it shares with its `DelimJoin`
     delim: HashMap<usize, f64>,
     /// what the rows of a materialized CTE (or the working table of a recursive one) are, by its
@@ -1454,7 +1457,18 @@ impl JoinOrderOptimizer {
                 // the range of an integral column's values bounds how many distinct ones it has
                 // (the columns of the files; `file_row_number` comes after them)
                 let file_columns = scan.types.len();
-                for (column, column_stats) in crate::execution::parquet::scan_statistics(scan)
+                // only of the columns the plan reads: those `unused_columns` found, or those of the plan being
+                // reordered; others' are never asked for
+                let wanted: Option<Vec<bool>> = match (&scan.read, &self.parquet_columns) {
+                    (Some(read), _) => Some(read.clone()),
+                    (None, Some(read)) => Some(
+                        (0..scan.names.len())
+                            .map(|column| read.contains(&ColumnBinding::new(*table_index, column)))
+                            .collect(),
+                    ),
+                    (None, None) => None,
+                };
+                for (column, column_stats) in crate::execution::parquet::scan_statistics_of(scan, wanted.as_deref())
                     .into_iter()
                     .take(file_columns)
                     .enumerate()
@@ -2996,6 +3010,11 @@ pub fn estimate_plan(op: &LogicalOperator) -> PlanEstimate {
 }
 
 /// Reorders the trees of joins of `plan`, whose output stays in order at the top.
-pub fn reorder_joins(plan: LogicalOperator) -> LogicalOperator {
-    JoinOrderOptimizer::default().optimize(plan, true)
+pub fn reorder_joins(mut plan: LogicalOperator) -> LogicalOperator {
+    let parquet_columns = super::unused_columns::read_parquet_columns(&mut plan);
+    JoinOrderOptimizer {
+        parquet_columns,
+        ..Default::default()
+    }
+    .optimize(plan, true)
 }

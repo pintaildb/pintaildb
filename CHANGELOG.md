@@ -25,6 +25,23 @@
 
 ### Performance
 
+- A query that joins Parquet scans works out the statistics of their columns once, and only of the columns it
+  reads: join ordering, the estimates of the join filters and of compressed materialization each worked them out
+  again, for every column of the files. A self-join of ClickBench's `hits.parquet` takes 83 → 23 ms, and a join of
+  it to a grouped subquery of it 149 → 50 ms.
+
+- The optimizer works out the statistics of a Parquet scan's columns from the footers only for the columns the
+  query reads, through views of all of a file's columns too; it did every column of every row group, in each of its
+  three passes that use them. On ClickBench's `hits.parquet` (105 columns, 226 row groups) every query takes about
+  10 ms less: Q1 22 → 14 ms, Q2 46 → 35 ms, Q7 51 → 38 ms, Q43 24 → 14 ms.
+
+- A scan of a few columns of a wide Parquet file makes chunks of only the columns the query reads; it put a
+  placeholder in every chunk for each of the others, which was a third of a scan of one column of ClickBench's
+  105. A `count(*)` with a filter emits one column, not every column of the file as NULLs. `min` and `max` without
+  GROUP BY take each vector in one pass over its values. On one thread, `min(EventDate)` over `hits.parquet` uses
+  0.27 → 0.10 s of CPU and `count(*) WHERE AdvEngineID <> 0` 0.29 → 0.12 s; with all threads ClickBench Q2 takes
+  62 → 38 ms, Q7 83 → 41 ms and Q43 128 → 65 ms.
+
 - A query on a Parquet file parses the file's footer once, at bind, and planning and reading use it from there; it
   was parsed again up to six more times (for statistics, cardinality, partitions and each reader). On ClickBench's
   `hits.parquet` (a 2.4 MB footer) small queries take about 30 ms less: `count(*) WHERE CounterID = 62` 53 → 19 ms,

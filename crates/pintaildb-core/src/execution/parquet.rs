@@ -52,6 +52,9 @@ pub struct ParquetScanData {
     pub files: Vec<String>,
     /// the footers of the files, each parsed once for the query: see [`Footers`]
     pub footers: Footers,
+    /// the statistics of the columns from those footers, each worked out once for the query: see
+    /// [`StatisticsMemo`]
+    pub statistics: StatisticsMemo,
     /// the columns that come from the files
     pub names: Vec<String>,
     pub types: Vec<LogicalType>,
@@ -1518,6 +1521,8 @@ pub struct ParquetScanState {
     virtual_needed: Option<Vec<bool>>,
     /// which of the scan's own columns the filter, the pushed fields or the output read ([`PhysicalParquetScan::own_needed`])
     own_needed: Option<Vec<bool>>,
+    /// the scan's filter as it reads a chunk [`batch_chunk`] made compact, where it is
+    chunk_filter: Option<crate::planner::expression::BoundExpr>,
     /// by column of the scan, the dictionary its last batch was read with
     dictionaries: Vec<Option<super::parquet_typed::ScannedDictionary>>,
     /// by column of the scan, the constant it is in every chunk of the file, once made: a column of the file
@@ -1587,7 +1592,9 @@ struct ScanFilters {
 }
 
 impl ScanFilters {
-    fn new(filter: &crate::planner::expression::BoundExpr) -> Self {
+    /// The filters of `filter`, by the scan's columns; with `chunk`, the own columns a compact chunk has
+    /// ([`batch_chunk`]), the expressions read the columns where that chunk has them.
+    fn new(filter: &crate::planner::expression::BoundExpr, chunk: Option<&[bool]>) -> Self {
         use crate::planner::expression::{BoundExpr, BoundExprKind};
         fn conjuncts(expr: &BoundExpr, out: &mut Vec<BoundExpr>) {
             match &expr.kind {
@@ -1615,6 +1622,12 @@ impl ScanFilters {
         }
         // `TableFilterSet`: by column
         columns.sort_by_key(|(column, _)| *column);
+        if let Some(needed) = chunk {
+            // the positions of a compact chunk keep the order of the columns: the filters stay in theirs
+            for expr in columns.iter_mut().flat_map(|(_, exprs)| exprs).chain(&mut rest) {
+                to_compact(expr, needed);
+            }
+        }
         Self { columns, rest }
     }
 
@@ -2905,7 +2918,7 @@ fn native_filters(
         }
     }
     let mut out = Vec::new();
-    for (at, (column, exprs)) in ScanFilters::new(filter).columns.into_iter().enumerate() {
+    for (at, (column, exprs)) in ScanFilters::new(filter, None).columns.into_iter().enumerate() {
         let read_as_is = column < scan.types.len()
             && !scan.hive_overrides.iter().any(|(of, _)| *of == column)
             && !scan.byte_lengths.contains(&column)
@@ -3107,12 +3120,15 @@ fn dictionary_slot(
     &mut dictionaries[index]
 }
 
+/// The chunk of a batch: the scan's own columns, then its file row numbers, file name and hive partitions. With
+/// `compact`, only the own columns `needed` are there, and [`compact_position`] says where a column is.
 fn batch_chunk(
     scan: &ParquetScanData,
     state: &mut ParquetScanState,
     batch: &ScanBatch,
     path: &str,
     needed: &[bool],
+    compact: bool,
 ) -> Result<DataChunk> {
     // the rows that come out, of those read: fewer where the native reader ran filters
     let count = match batch {
@@ -3124,7 +3140,11 @@ fn batch_chunk(
         // a column nothing reads holds its place with a vector of nothing on the heap: of a scan of a few of a wide
         // file's columns, a constant for each of the others was cloned and dropped with every chunk
         if !needed.get(index).copied().unwrap_or(true) {
-            columns.push(Vector::sequence(LogicalType::BIGINT, 0, 0)?);
+            // of a scan of a few of a wide file's columns, even a vector of nothing for each of the others was a
+            // third of the scan: where nothing finds a column by its place, it is left out
+            if !compact {
+                columns.push(Vector::sequence(LogicalType::BIGINT, 0, 0)?);
+            }
             continue;
         }
         // a hive partition that is a column of the file as well: the path gives its values (below)
@@ -3279,10 +3299,37 @@ fn batch_chunk(
     }
     // the hive partitions that are columns of the files as well take their place
     for (column, key) in &scan.hive_overrides {
+        if compact && !needed.get(*column).copied().unwrap_or(true) {
+            continue;
+        }
         let value = super::csv::hive_value(path, key, &scan.types[*column])?;
-        columns[*column] = constant_column(&scan.types[*column], &value)?;
+        let at = if compact {
+            compact_position(needed, *column)
+        } else {
+            *column
+        };
+        columns[at] = constant_column(&scan.types[*column], &value)?;
     }
     Ok(DataChunk::from_columns(columns, count))
+}
+
+/// Where column `at` of the scan's columns ([`ParquetScanData::output_types`]) is in a chunk [`batch_chunk`] made
+/// compact: an own column after the `needed` ones before it, any other after all the `needed` ones.
+fn compact_position(needed: &[bool], at: usize) -> usize {
+    match needed.get(at) {
+        Some(_) => needed[..at].iter().filter(|&&read| read).count(),
+        None => at - needed.len() + needed.iter().filter(|&&read| read).count(),
+    }
+}
+
+/// `expr`, a filter of the scan, reading the columns where a compact chunk has them.
+fn to_compact(expr: &mut crate::planner::expression::BoundExpr, needed: &[bool]) {
+    if let crate::planner::expression::BoundExprKind::Reference(at) = &mut expr.kind {
+        *at = compact_position(needed, *at);
+    }
+    for child in expr.children_mut() {
+        to_compact(child, needed);
+    }
 }
 
 // Ported from cpp-baseline/extension/parquet/parquet_geometry.cpp (GeometryColumnReader) @ rust-port-baseline
@@ -3478,7 +3525,7 @@ impl PhysicalParquetScan {
         if let Some(filter) = &self.filter {
             if state.row_group.is_some() {
                 // a row group read with prefetching: the filters run a column at a time, for what they tell it
-                let filters = Arc::clone(state.filters.get_or_insert_with(|| Arc::new(ScanFilters::new(filter))));
+                let filters = self.scan_filters(state, filter);
                 if filters.apply(
                     &mut chunk,
                     state.row_group.as_mut(),
@@ -3490,11 +3537,19 @@ impl PhysicalParquetScan {
                 }
             } else if let Some(native) = batch.native_filtered() {
                 // the reader ran some of the filters: the rest a column at a time
-                let filters = Arc::clone(state.filters.get_or_insert_with(|| Arc::new(ScanFilters::new(filter))));
+                let filters = self.scan_filters(state, filter);
                 if filters.apply(&mut chunk, None, &mut state.prefetch.eliminated, Some(native))? == 0 {
                     return Ok(None);
                 }
             } else {
+                let filter = match self.compact_needed(state) {
+                    Some(needed) => &*state.chunk_filter.get_or_insert_with(|| {
+                        let mut compact = filter.clone();
+                        to_compact(&mut compact, &needed);
+                        compact
+                    }),
+                    None => filter,
+                };
                 let (sel, matched) = crate::execution::expression_executor::select(filter, &chunk)?;
                 if matched == 0 {
                     return Ok(None);
@@ -3517,10 +3572,47 @@ impl PhysicalParquetScan {
             chunk = DataChunk::from_columns(columns, chunk.len());
         }
         if let Some(output) = &self.scan.output {
-            let columns = output.iter().map(|&at| chunk.column(at).clone()).collect();
+            let columns = match state.own_needed.as_deref() {
+                Some(needed) if self.compact_chunks() => output
+                    .iter()
+                    .map(|&at| chunk.column(compact_position(needed, at)).clone())
+                    .collect(),
+                _ => output.iter().map(|&at| chunk.column(at).clone()).collect(),
+            };
             chunk = DataChunk::from_columns(columns, chunk.len());
         }
         Ok(Some(chunk))
+    }
+
+    /// Whether [`batch_chunk`] leaves out the own columns nothing reads: where the output and the filters find the
+    /// columns where they are ([`compact_position`]), and no pushed field reads them.
+    fn compact_chunks(&self) -> bool {
+        self.scan.extracts.is_empty() && self.scan.output.is_some()
+    }
+
+    /// The own columns a compact chunk of the scan has, where its chunks are compact.
+    fn compact_needed(&self, state: &mut ParquetScanState) -> Option<Vec<bool>> {
+        if !self.compact_chunks() {
+            return None;
+        }
+        Some(state.own_needed.get_or_insert_with(|| self.own_needed()).clone())
+    }
+
+    /// The filters of the scan as they run on its chunks, made once for `state`.
+    fn scan_filters(
+        &self,
+        state: &mut ParquetScanState,
+        filter: &crate::planner::expression::BoundExpr,
+    ) -> Arc<ScanFilters> {
+        if let Some(filters) = &state.filters {
+            return Arc::clone(filters);
+        }
+        let needed = self.compact_needed(state);
+        Arc::clone(
+            state
+                .filters
+                .insert(Arc::new(ScanFilters::new(filter, needed.as_deref()))),
+        )
     }
 
     /// The `rows` of a batch the native reader read past by their row numbers: numbered, and not put out.
@@ -3682,8 +3774,9 @@ impl PhysicalParquetScan {
             Some(needed) => needed,
             None => self.own_needed(),
         };
+        let compact = self.compact_chunks();
         let chunk = with_utf8_validation(self.scan.utf8_validation, || {
-            batch_chunk(&self.scan, state, batch, path, &needed)
+            batch_chunk(&self.scan, state, batch, path, &needed, compact)
         });
         state.own_needed = Some(needed);
         let chunk = chunk?;
@@ -3857,7 +3950,7 @@ impl PhysicalParquetScan {
         let filters = self
             .filter
             .as_ref()
-            .map(|filter| Arc::clone(state.filters.get_or_insert_with(|| Arc::new(ScanFilters::new(filter)))))
+            .map(|filter| self.scan_filters(state, filter))
             .filter(|filters| !filters.columns.is_empty());
         let mut read = RowGroupRead {
             group: info.group,
@@ -5738,6 +5831,29 @@ fn read_metadata_shared(path: &str) -> Result<(Arc<ParquetMetaData>, u64)> {
 #[derive(Clone, Default)]
 pub struct Footers(Arc<Mutex<HashMap<String, Footer>>>);
 
+/// The statistics of a scan's columns from the footers of its files ([`file_scan_statistics`]), by column, worked
+/// out once for the query: statistics propagation and the estimates of join ordering, of the join filters and of
+/// compressed materialization each asked for them, and of a wide file they were most of a short query's time. Kept
+/// for the files they are of: filters that leave files out make others.
+#[derive(Clone, Default)]
+pub struct StatisticsMemo(Arc<Mutex<MemoizedStatistics>>);
+
+#[derive(Default)]
+struct MemoizedStatistics {
+    files: Vec<String>,
+    files_for_stats: usize,
+    columns: HashMap<usize, Option<crate::catalog::ColumnStatistics>>,
+    /// what comes after the files' columns (`file_row_number`), once worked out
+    after: Option<Vec<Option<crate::catalog::ColumnStatistics>>>,
+}
+
+impl std::fmt::Debug for StatisticsMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // nothing of what was worked out: `scalar_aggregate_merger` tells scans apart by what this prints
+        f.write_str("StatisticsMemo")
+    }
+}
+
 /// The footer of a file of a scan: the length of the file and the footer, and, once a reader was opened on it, the
 /// footer as [`open_builder_on`] checked and fixed it, for the readers after.
 #[derive(Clone)]
@@ -5749,7 +5865,8 @@ struct Footer {
 
 impl std::fmt::Debug for Footers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Footers({})", self.0.lock().len())
+        // nothing of what was parsed: `scalar_aggregate_merger` tells scans apart by what this prints
+        f.write_str("Footers")
     }
 }
 
@@ -6006,7 +6123,15 @@ fn cache_metadata(path: &str, metadata: Arc<ParquetMetaData>) {
 /// `ParquetReader::ReadStatistics` over the files of a scan: what the footers say of each column from the
 /// files, `None` where they don't say it.
 pub fn scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::ColumnStatistics>> {
-    let mut result = file_scan_statistics(scan);
+    scan_statistics_of(scan, None)
+}
+
+/// [`scan_statistics`] of the columns `wanted` says (all without it): the others are `None`, unknown.
+pub fn scan_statistics_of(
+    scan: &ParquetScanData,
+    wanted: Option<&[bool]>,
+) -> Vec<Option<crate::catalog::ColumnStatistics>> {
+    let mut result = file_scan_statistics(scan, wanted);
     // `MultiFileOptions::GetColumnStatistics`: what is given is claimed, of the target domain, the rest unknown
     for (column, statistics) in &scan.explicit_statistics {
         if *column >= result.len() {
@@ -6017,11 +6142,59 @@ pub fn scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::Col
     result
 }
 
-fn file_scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::ColumnStatistics>> {
-    let unknown = vec![None; scan.names.len()];
+fn file_scan_statistics(
+    scan: &ParquetScanData,
+    wanted: Option<&[bool]>,
+) -> Vec<Option<crate::catalog::ColumnStatistics>> {
+    let columns = scan.names.len();
     if scan.initial_reader_pruned || !all_files_opened(scan) {
-        return unknown;
+        return vec![None; columns];
     }
+    let wants = |column: usize| wanted.is_none_or(|wanted| wanted.get(column).copied().unwrap_or(true));
+    // the columns wanted that the memo does not have for these files, where something is to be worked out
+    let missing: Option<Vec<bool>> = {
+        let mut memo = scan.statistics.0.lock();
+        if memo.files != scan.files || memo.files_for_stats != scan.files_for_stats {
+            *memo = MemoizedStatistics {
+                files: scan.files.clone(),
+                files_for_stats: scan.files_for_stats,
+                ..Default::default()
+            };
+        }
+        let missing: Vec<bool> = (0..columns)
+            .map(|column| wants(column) && !memo.columns.contains_key(&column))
+            .collect();
+        (memo.after.is_none() || missing.iter().any(|&missing| missing)).then_some(missing)
+    };
+    if let Some(missing) = missing {
+        let mut computed = compute_file_scan_statistics(scan, &missing);
+        let after = computed.split_off(columns.min(computed.len()));
+        let mut memo = scan.statistics.0.lock();
+        if memo.files == scan.files {
+            for (column, statistics) in computed.into_iter().enumerate().filter(|(column, _)| missing[*column]) {
+                memo.columns.insert(column, statistics);
+            }
+            memo.after = Some(after);
+        }
+    }
+    let memo = scan.statistics.0.lock();
+    let mut result: Vec<_> = (0..columns)
+        .map(|column| match wants(column) {
+            true => memo.columns.get(&column).cloned().flatten(),
+            false => None,
+        })
+        .collect();
+    result.extend(memo.after.iter().flatten().cloned());
+    result
+}
+
+/// [`file_scan_statistics`] worked out of the footers, of the columns `wanted` says (the others `None`).
+fn compute_file_scan_statistics(
+    scan: &ParquetScanData,
+    wanted: &[bool],
+) -> Vec<Option<crate::catalog::ColumnStatistics>> {
+    let wanted = Some(wanted);
+    let unknown = vec![None; scan.names.len()];
     let mut result: Vec<Option<crate::catalog::ColumnStatistics>> = Vec::new();
     let mut first = true;
     let mut most_rows: i64 = 0;
@@ -6038,6 +6211,10 @@ fn file_scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::Co
         let mut file_stats = Vec::with_capacity(scan.names.len());
         let top = TopLeaves::of(&metadata);
         for column in 0..scan.names.len() {
+            if wanted.is_some_and(|wanted| !wanted.get(column).copied().unwrap_or(true)) {
+                file_stats.push(None);
+                continue;
+            }
             if scan.types[column].id() == LogicalTypeId::Variant {
                 file_stats.push(variant_stats::variant_statistics(&metadata, &scan.names[column], None));
                 continue;
