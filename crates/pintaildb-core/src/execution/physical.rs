@@ -950,16 +950,18 @@ impl PhysicalTableScan {
             .filter(|_| self.filter.is_none() && fields.is_empty() && self.extracts.iter().all(Option::is_none));
         let mut rows_read = 0;
         let mut chunks = group.chunks();
-        let mut next_vector;
+        let mut next_vector: Option<DataChunk>;
         for local in 0.. {
             let chunk = match &mut vectors {
-                Some(vectors) => match vectors.next_chunk()? {
-                    Some(chunk) => {
-                        next_vector = chunk;
-                        &next_vector
+                Some(vectors) => {
+                    // the last chunk is let go first: while it holds the reader's buffers, the reader can't fill them
+                    // again, and makes new ones
+                    next_vector = None;
+                    match vectors.next_chunk()? {
+                        Some(chunk) => &*next_vector.insert(chunk),
+                        None => break,
                     }
-                    None => break,
-                },
+                }
                 None => match chunks.next() {
                     Some(chunk) => chunk,
                     None => break,

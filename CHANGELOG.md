@@ -25,6 +25,10 @@
 
 ### Performance
 
+- File scans unpack the integers of ALP-compressed DOUBLE and FLOAT columns 32 at a time with NEON, frame added in
+  the same pass, and a parallel scan of a database file lets go of each chunk before reading the next, so its column
+  readers fill the same buffers again instead of zeroing new ones for every chunk. A grouped sum and average over 30
+  million rows of a file: 1 thread 144 → 118 ms; 8 threads 153 → 136 ms of CPU, 34 → 27 ms.
 - Scans of database files decode ALP-compressed DOUBLE and FLOAT columns one vector of 1,024 values at a time,
   straight into the scan's vectors, instead of a whole segment at a time read back through a selection; aggregates
   over them take their fast path again. Bit-packed groups of a constant or of a constant step are written where they
