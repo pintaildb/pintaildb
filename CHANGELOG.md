@@ -47,6 +47,9 @@
 
 ### Performance
 
+- The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
+  thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
+  `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).
 - A hash join on several integer columns, or on one with `IS NOT DISTINCT FROM`, packs each row's values (and a bit
   for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
   in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
