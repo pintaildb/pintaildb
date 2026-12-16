@@ -1791,8 +1791,10 @@ impl Exporter<'_> {
         }
         let files = scan
             .files
-            .iter()
-            .map(|f| Expr::constant(Literal::string(f.clone())))
+            .all()
+            .map_err(|error| error.message.to_string())?
+            .into_iter()
+            .map(|f| Expr::constant(Literal::string(f)))
             .collect();
         let mut function = FunctionExpr::new("read_parquet", vec![system_function("list_value", files)]);
         if scan.binary_as_string {

@@ -722,7 +722,7 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
             if !scan.file_filters.is_empty() {
                 info.extend(entry("File Filters", scan.file_filters.clone()));
                 if let Some(total) = scan.total_files {
-                    info.extend(entry("Scanning Files", format!("{}/{total}", scan.files.len())));
+                    info.extend(entry("Scanning Files", format!("{}/{total}", scan.files.known().len())));
                 }
             }
             info

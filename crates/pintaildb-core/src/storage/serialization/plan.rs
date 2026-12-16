@@ -1244,7 +1244,10 @@ impl PlanWriter {
                 );
             }
             K::ParquetScan { table_index, scan } => {
-                let files: Vec<&str> = scan.files.iter().map(String::as_str).collect();
+                // the plan names every file, so the rest are listed; where that fails, those found (the scan, when
+                // it runs, fails as the listing did)
+                let all = scan.files.all().unwrap_or_else(|_| scan.files.known());
+                let files: Vec<&str> = all.iter().map(String::as_str).collect();
                 self.file_get(
                     s,
                     *table_index,
