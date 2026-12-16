@@ -1,6 +1,7 @@
 //! The operators at the ends of a fragment: [`PhysicalExchangeSink`] writes into an exchange,
 //! [`PhysicalExchangeSource`] reads a partition of one.
 
+use super::compression::SAMPLE_BYTES;
 use super::{
     Compression, CompressionChoice, ExchangeId, ExchangeTransport, Fetch, Frame, FrameEncoding, Partitioning,
     StreamCompression, WAIT_SLICE, wait_writable,
@@ -103,12 +104,20 @@ impl PhysicalExchangeSink {
 
     /// Sends the frame of writer `writer`: to every partition for a broadcast.
     fn flush_one(&self, out: &mut Output, writer: usize) -> Result<bool> {
-        let compression = out.choices[writer].next();
-        let plain = out.writers[writer].len();
-        out.writers[writer].set_compression(compression);
+        let (frame_writer, choice) = (&mut out.writers[writer], &mut out.choices[writer]);
+        if choice.needs_sample() {
+            let (plain, stored, elapsed) = frame_writer.measure_lz4(SAMPLE_BYTES);
+            choice.measure(plain, stored, elapsed);
+        }
+        let compression = choice.next();
+        let plain = frame_writer.len();
+        frame_writer.set_compression(compression);
         let started = Instant::now();
-        let encoded = out.writers[writer].finish()?;
-        out.choices[writer].sent(compression, plain, encoded.bytes.len(), started.elapsed());
+        let encoded = frame_writer.finish()?;
+        if compression == Compression::Lz4 {
+            choice.measure(plain, encoded.bytes.len(), started.elapsed());
+        }
+        choice.sent(compression);
         let frame = Frame::Encoded(Arc::new(encoded));
         if matches!(self.partitioning, Partitioning::Broadcast) {
             let mut writable = true;

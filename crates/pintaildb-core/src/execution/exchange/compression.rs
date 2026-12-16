@@ -22,26 +22,32 @@ pub fn gigabits(gbit: f64) -> u64 {
     (gbit * 1e9 / 8.0) as u64
 }
 
-/// How often a stream that sends plain frames compresses one to measure again: its data may change.
+/// How often a stream that sends plain frames measures LZ4 again: its data may change.
 pub const SAMPLE_EVERY: u32 = 32;
+
+/// How much of a frame a stream that sends plain frames compresses to measure LZ4: enough to time, a small part of
+/// a frame of 256 KB–1 MB, so that measuring costs about 1% of encoding (all of a 1 MB frame cost 8%).
+pub const SAMPLE_BYTES: usize = 64 << 10;
 
 /// How much more data per second LZ4 must carry to be chosen: below it, measurement noise would flip the choice.
 pub const MARGIN: f64 = 1.1;
 
-/// Frames smaller than this are not measured: their time is mostly fixed cost.
-const MIN_SAMPLE_BYTES: usize = 16 << 10;
+/// Samples smaller than this are not measured: their time is mostly fixed cost.
+pub const MIN_SAMPLE_BYTES: usize = 16 << 10;
 
 /// The weight of a new measurement in the running ratio and speed.
 const WEIGHT: f64 = 0.25;
 
-/// What one stream (one producer thread's frames for one partition) knows and chose.
+/// What one stream (one producer thread's frames for one partition) knows and chose. For each frame: when
+/// [`Self::needs_sample`], LZ4 of part of the frame goes to [`Self::measure`]; the frame is stored as [`Self::next`]
+/// says; a compressed frame is measured too, and [`Self::sent`] counts the frame.
 #[derive(Debug, Clone)]
 pub struct CompressionChoice {
     policy: StreamCompression,
     /// the running ratio of plain to compressed bytes, and LZ4's speed in plain bytes per second; `None` before the
     /// first measurement
     measured: Option<(f64, f64)>,
-    /// plain frames sent since the last measurement
+    /// frames sent since the last measurement
     since_sample: u32,
     /// what the measurements chose
     chosen: Compression,
@@ -57,29 +63,29 @@ impl CompressionChoice {
         }
     }
 
-    /// How to store the next frame: LZ4 to measure when the stream knows nothing yet or has not measured for
-    /// [`SAMPLE_EVERY`] frames, otherwise what the measurements chose.
+    /// Whether the stream should measure LZ4 on part of the next frame before it chooses: it knows nothing yet, or it
+    /// has sent [`SAMPLE_EVERY`] plain frames since it last measured (compressed frames measure themselves).
+    pub fn needs_sample(&self) -> bool {
+        matches!(self.policy, StreamCompression::Adaptive { .. })
+            && (self.measured.is_none() || self.since_sample >= SAMPLE_EVERY)
+    }
+
+    /// How to store the next frame.
     pub fn next(&self) -> Compression {
         match self.policy {
             StreamCompression::None => Compression::None,
             StreamCompression::Lz4 => Compression::Lz4,
-            StreamCompression::Adaptive { .. } => {
-                if self.measured.is_none() || self.since_sample >= SAMPLE_EVERY {
-                    Compression::Lz4
-                } else {
-                    self.chosen
-                }
-            }
+            StreamCompression::Adaptive { .. } => self.chosen,
         }
     }
 
-    /// A frame went: `plain` bytes before compression, `stored` after, stored with `used`, which took `elapsed`.
-    pub fn sent(&mut self, used: Compression, plain: usize, stored: usize, elapsed: Duration) {
+    /// LZ4 made `stored` bytes of `plain` in `elapsed`: the running ratio and speed take it in, and the stream
+    /// chooses again. Too small a sample tells little and is left out.
+    pub fn measure(&mut self, plain: usize, stored: usize, elapsed: Duration) {
         let StreamCompression::Adaptive { link_bytes_per_second } = self.policy else {
             return;
         };
-        if used == Compression::None || plain < MIN_SAMPLE_BYTES || stored == 0 {
-            self.since_sample = self.since_sample.saturating_add(1);
+        if plain < MIN_SAMPLE_BYTES || stored == 0 {
             return;
         }
         let ratio = plain as f64 / stored as f64;
@@ -91,6 +97,13 @@ impl CompressionChoice {
         self.measured = Some((ratio, speed));
         self.since_sample = 0;
         self.chosen = choose(link_bytes_per_second as f64, ratio, speed);
+    }
+
+    /// A frame went, stored with `used`.
+    pub fn sent(&mut self, used: Compression) {
+        if used == Compression::None {
+            self.since_sample = self.since_sample.saturating_add(1);
+        }
     }
 
     /// The ratio and LZ4 speed measured so far.
@@ -118,9 +131,15 @@ mod tests {
 
     const FRAME: usize = 256 << 10;
 
-    /// what LZ4 took for a frame of [`FRAME`] bytes, at `speed` bytes per second
-    fn took(speed: f64) -> Duration {
-        Duration::from_secs_f64(FRAME as f64 / speed)
+    /// what LZ4 took for `bytes`, at `speed` bytes per second
+    fn took(bytes: usize, speed: f64) -> Duration {
+        Duration::from_secs_f64(bytes as f64 / speed)
+    }
+
+    fn adaptive(gbit: f64) -> CompressionChoice {
+        CompressionChoice::new(StreamCompression::Adaptive {
+            link_bytes_per_second: gigabits(gbit),
+        })
     }
 
     #[test]
@@ -136,51 +155,55 @@ mod tests {
 
     #[test]
     fn a_stream_measures_chooses_and_measures_again() {
-        let mut slow = CompressionChoice::new(StreamCompression::Adaptive {
-            link_bytes_per_second: gigabits(1.0),
-        });
-        // it knows nothing yet: the first frame is compressed, to measure
-        assert_eq!(slow.next(), Compression::Lz4);
-        slow.sent(Compression::Lz4, FRAME, FRAME * 2 / 5, took(0.8e9));
+        let mut slow = adaptive(1.0);
+        // it knows nothing yet: it measures part of the first frame before it chooses
+        assert!(slow.needs_sample());
+        slow.measure(SAMPLE_BYTES, SAMPLE_BYTES * 2 / 5, took(SAMPLE_BYTES, 0.8e9));
+        assert!(!slow.needs_sample());
         assert_eq!(slow.next(), Compression::Lz4);
         let (ratio, _) = slow.measured().unwrap();
-        assert!((ratio - 2.5).abs() < 1e-4, "{ratio}");
-
-        let mut fast = CompressionChoice::new(StreamCompression::Adaptive {
-            link_bytes_per_second: gigabits(100.0),
-        });
-        assert_eq!(fast.next(), Compression::Lz4);
-        fast.sent(Compression::Lz4, FRAME, FRAME * 2 / 5, took(0.8e9));
-        // plain frames, then one compressed again after SAMPLE_EVERY of them
-        for _ in 0..SAMPLE_EVERY {
-            assert_eq!(fast.next(), Compression::None);
-            fast.sent(Compression::None, FRAME, FRAME, Duration::from_micros(20));
+        assert!((ratio - 2.5).abs() < 1e-3, "{ratio}");
+        // compressed frames measure themselves: it never samples
+        for _ in 0..100 {
+            slow.measure(FRAME, FRAME * 2 / 5, took(FRAME, 0.8e9));
+            slow.sent(Compression::Lz4);
+            assert!(!slow.needs_sample());
         }
-        assert_eq!(fast.next(), Compression::Lz4);
+
+        let mut fast = adaptive(100.0);
+        fast.measure(SAMPLE_BYTES, SAMPLE_BYTES * 2 / 5, took(SAMPLE_BYTES, 0.8e9));
+        // plain frames, then a sample again after SAMPLE_EVERY of them
+        for _ in 0..SAMPLE_EVERY {
+            assert!(!fast.needs_sample());
+            assert_eq!(fast.next(), Compression::None);
+            fast.sent(Compression::None);
+        }
+        assert!(fast.needs_sample());
 
         // the data changes: frames that no longer compress turn a slow stream back to plain frames
         for _ in 0..20 {
-            slow.sent(Compression::Lz4, FRAME, FRAME, took(0.8e9));
+            slow.measure(FRAME, FRAME, took(FRAME, 0.8e9));
         }
         assert_eq!(slow.next(), Compression::None);
     }
 
     #[test]
-    fn small_frames_and_fixed_policies_measure_nothing() {
-        let mut stream = CompressionChoice::new(StreamCompression::Adaptive {
-            link_bytes_per_second: gigabits(1.0),
-        });
-        // the last, small frame of a stream tells little: still nothing measured
-        stream.sent(Compression::Lz4, 1_000, 400, Duration::from_micros(1));
+    fn small_samples_and_fixed_policies_measure_nothing() {
+        let mut stream = adaptive(1.0);
+        // the last, small frame of a stream tells little: still nothing measured, and plain until it knows
+        stream.measure(1_000, 400, Duration::from_micros(1));
         assert!(stream.measured().is_none());
-        assert_eq!(stream.next(), Compression::Lz4);
+        assert!(stream.needs_sample());
+        assert_eq!(stream.next(), Compression::None);
 
         for (policy, always) in [
             (StreamCompression::None, Compression::None),
             (StreamCompression::Lz4, Compression::Lz4),
         ] {
             let mut stream = CompressionChoice::new(policy);
-            stream.sent(always, FRAME, FRAME / 3, took(0.8e9));
+            assert!(!stream.needs_sample());
+            stream.measure(FRAME, FRAME / 3, took(FRAME, 0.8e9));
+            stream.sent(always);
             assert_eq!(stream.next(), always);
             assert!(stream.measured().is_none());
         }

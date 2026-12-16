@@ -2402,6 +2402,7 @@ dependencies = [
  "pgwire",
  "pintaildb",
  "pintaildb-common",
+ "pintaildb-core",
  "pintaildb-httpfs",
  "pintaildb-notebook",
  "postgres-types",

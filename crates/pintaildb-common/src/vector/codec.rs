@@ -118,6 +118,15 @@ impl FrameWriter {
         self.compression
     }
 
+    /// LZ4 of the first `bytes` bytes of the frame's body, to measure how well and how fast it compresses: the bytes
+    /// measured, what LZ4 made of them, and how long that took. The frame stays as it is.
+    pub fn measure_lz4(&self, bytes: usize) -> (usize, usize, std::time::Duration) {
+        let sample = &self.body[..bytes.min(self.body.len())];
+        let started = std::time::Instant::now();
+        let stored = lz4_flex::block::compress(sample).len();
+        (sample.len(), stored, started.elapsed())
+    }
+
     /// The bytes of the chunks added so far, before compression.
     pub fn len(&self) -> usize {
         self.body.len()

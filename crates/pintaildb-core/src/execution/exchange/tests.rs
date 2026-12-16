@@ -762,7 +762,7 @@ fn encoded_frames_pack_chunks_and_count_their_exact_bytes() {
 #[test]
 fn a_stream_compresses_only_when_the_link_is_the_limit() {
     // how many frames of a gather exchange of about 400,000 BIGINTs (3.2 MB) went compressed, of how many, over a
-    // link of `gbit`: a few values over and over, which LZ4 shrinks several times, or a sequence, which it hardly does
+    // link of `gbit`: a few values over and over, which LZ4 shrinks several times, or scrambled ones, which it can't
     let compressed = |gbit: f64, repeating: bool| -> (u64, u64) {
         let transport = encoded(
             64 << 10,
@@ -777,7 +777,16 @@ fn a_stream_compresses_only_when_the_link_is_the_limit() {
             chunks: Arc::new(
                 (0..400_000i64)
                     .step_by(2_048)
-                    .map(|start| chunk((start..start + 2_048).map(|v| if repeating { v % 16 } else { v })))
+                    .map(|start| {
+                        chunk((start..start + 2_048).map(|v| {
+                            if repeating {
+                                v % 16
+                            } else {
+                                // every byte scrambled
+                                v.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64)
+                            }
+                        }))
+                    })
                     .collect(),
             ),
         };
@@ -795,15 +804,11 @@ fn a_stream_compresses_only_when_the_link_is_the_limit() {
         transport.close(ID);
         (lz4, frames)
     };
-    // the first frame, and one after every SAMPLE_EVERY plain ones, measure
-    let sampled = |frames: u64| 1 + (frames - 1) / (u64::from(compression::SAMPLE_EVERY) + 1);
     let (lz4, frames) = compressed(0.1, true);
     assert!(frames >= 40, "{frames} frames");
     assert_eq!(lz4, frames, "every frame compressed over 100 Mbit");
-    // no core compresses 1 TB/s
-    let (lz4, frames) = compressed(8_000.0, true);
-    assert_eq!(lz4, sampled(frames), "of {frames} frames");
+    // no core compresses 1 TB/s; the stream measures on part of a frame and sends it plain
+    assert_eq!(compressed(8_000.0, true).0, 0);
     // data that hardly compresses doesn't pay even over 100 Mbit
-    let (lz4, frames) = compressed(0.1, false);
-    assert_eq!(lz4, sampled(frames), "of {frames} frames");
+    assert_eq!(compressed(0.1, false).0, 0);
 }
