@@ -204,6 +204,14 @@
 
 ### Fixes
 
+- A GROUP BY of many groups stays within `memory_limit`. The groups that threads' tables put into partitions
+  weren't counted against the limit, and once some spilled, every thread's groups went into one more table, which
+  wasn't counted either: ClickBench's GROUP BY WatchID, ClientIP held over 5 GB with a limit of 2 GB, and the system
+  killed it. Those groups now wait in their partitions, each joining its spilled rows as that partition is read
+  (2.1 GB). A Parquet scan that adds up groups by their dictionaries gives rows once the aggregate has no room, as
+  those totals can't spill, and its read buffers take room that spilling operators hold rather than fail: GROUP BY
+  URL with a limit of 2 GB failed with an out-of-memory error and now finishes.
+
 - `LOAD` refuses an extension file whose signature slot holds an ed25519 key of small order, such as a slot with
   the scheme byte set and nothing else. For about one file in four such a signature verified, and with
   `allow_unsigned_extensions` on the file loaded as unsigned instead of being refused as corrupt.

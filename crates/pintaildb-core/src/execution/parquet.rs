@@ -147,7 +147,22 @@ pub struct ScanAggregate {
     pub groups: Vec<usize>,
     pub values: Vec<usize>,
     pub of_aggregate: Vec<Option<usize>>,
+    /// see [`crate::function::aggregates::GroupTotals::rows_only`]
+    pub rows_only: RowsOnly,
 }
+
+/// Whether a scan that works out the aggregate above it by group is to give rows instead, from the next row group on:
+/// the same switch for every reader of the scan and the totals they give. Not part of what the plan is.
+#[derive(Debug, Clone, Default)]
+pub struct RowsOnly(pub Arc<std::sync::atomic::AtomicBool>);
+
+impl PartialEq for RowsOnly {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RowsOnly {}
 
 /// `parquet_use_page_index`, and `can_have_nan` (or `parquet_can_have_nan`): how the statistics of a file may prune.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2808,9 +2823,11 @@ fn open_file(
                 .iter()
                 .map(|&own| native_of(own).filter(|&at| columns[at].adds_up()))
                 .collect();
-            groups
-                .zip(values)
-                .map(|(groups, values)| native::NativeAggregate { groups, values })
+            groups.zip(values).map(|(groups, values)| native::NativeAggregate {
+                groups,
+                values,
+                rows_only: Arc::clone(&spec.rows_only.0),
+            })
         }
         _ => None,
     };
@@ -3722,6 +3739,7 @@ impl PhysicalParquetScan {
             sums: totals.sums.clone(),
             valid: totals.valid.clone(),
             of_aggregate: spec.of_aggregate.clone(),
+            rows_only: Some(Arc::clone(&spec.rows_only.0)),
         });
         let types = self.scan.emitted_types();
         let mut columns = Vec::with_capacity(types.len());

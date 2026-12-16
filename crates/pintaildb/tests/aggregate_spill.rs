@@ -51,3 +51,52 @@ fn groups_past_the_memory_limit_are_those_without_one() {
     run(&mut c, "RESET memory_limit");
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// A GROUP BY over a Parquet scan past the limit, on one thread and on several: the groups that threads' tables put
+/// into pieces stay there, those of a partition that spilled rows joining it when it is read, rather than all going
+/// into one table again; and a scan that works out the groups of its row groups (strings by their dictionaries) gives
+/// rows once the aggregate has no room, as its totals can't spill. Each gives what it gives without a limit.
+#[test]
+fn parquet_groups_past_the_memory_limit_are_those_without_one() {
+    let directory = std::env::temp_dir().join(format!("pintail-aggregate-spill-parquet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("groups.parquet");
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    run(
+        &mut c,
+        &format!("SET temp_directory = '{}'", directory.join("spill").display()),
+    );
+    run(
+        &mut c,
+        &format!(
+            "COPY (SELECT i * 7 % 1000003 AS k, i % 2 AS r, i % 1000 AS w, 'name ' || (i * 7919 % 200000) AS s \
+             FROM range(1500000) r(i)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 50000)",
+            file.display()
+        ),
+    );
+    let scan = format!("read_parquet('{}')", file.display());
+    let queries = [
+        format!(
+            "SELECT count(*), sum(c), sum(r), sum(hash(k, c, r, a)) FROM (SELECT k, count(*) AS c, sum(r) AS r, \
+             avg(w) AS a FROM {scan} GROUP BY k)"
+        ),
+        format!("SELECT count(*), sum(c), sum(hash(s, c)) FROM (SELECT s, count(*) AS c FROM {scan} GROUP BY s)"),
+    ];
+    for (query, groups) in queries.iter().zip(["1000003", "200000"]) {
+        for threads in [1, 8] {
+            run(&mut c, &format!("SET threads = {threads}"));
+            run(&mut c, "RESET memory_limit");
+            let unlimited = one(&mut c, query);
+            run(&mut c, "SET memory_limit = '20MB'");
+            let limited = one(&mut c, query);
+            assert_eq!(limited, unlimited, "{query} on {threads} threads");
+            assert_eq!(unlimited[0], groups, "{query}");
+        }
+    }
+    run(&mut c, "RESET memory_limit");
+    drop(c);
+    drop(db);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
