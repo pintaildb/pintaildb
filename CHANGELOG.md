@@ -29,6 +29,11 @@
   turned into doubles in registers, never written out as integers first. Integer casts to a narrower type check
   that the values fit with half the work. A grouped sum and average over 30 million rows of a file: about 4%
   faster at 8 threads (16.7 to 16.0 ms) and at 1 (102 to 98 ms).
+- A `GROUP BY` that spilled to disk aggregates its spilled partitions on all threads, each partition on one thread,
+  instead of one after another on one. While threads spill, a thread writes out the rows it gathered without holding
+  up the others adding to that partition, and spill files close between writes when the open ones pass a quarter of
+  the process's file descriptors. ClickBench Q34 and Q35 at a 6 GB limit on 16 threads: 7.9 to 4.9 s and 8.2 to
+  4.9 s.
 - A window over partitions of strings, ordered by a key of a few bytes, sorts its rows as pairs of numbers, as one
   over keys of integers does since phase 613: the place of a row's partition among the partitions and its order key
   make its whole key. TPC-DS SF1 at 8 threads: Q67 144 to 137 ms, with 8% fewer cycles.

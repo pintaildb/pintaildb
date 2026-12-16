@@ -2,6 +2,7 @@ use super::*;
 use crate::execution::execute_plan_with;
 use crate::execution::physical::{PhysicalChunkScan, PhysicalOperator, SharedSourceState, SourceState};
 use parking_lot::Mutex;
+use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, SortKeys};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::DataChunk;
@@ -496,4 +497,78 @@ fn a_slow_consumer_bounds_memory_and_leaves_the_workers_free() {
         "held {peak} bytes, past the cap of {CAP} and one morsel for each of {workers} threads"
     );
     transport.close(ID);
+}
+
+const ASC: OrderModifiers = OrderModifiers::ASC_NULLS_LAST;
+
+/// The sort keys of the BIGINT `values` under `order`.
+fn keys_of(values: impl IntoIterator<Item = i64>, order: OrderModifiers) -> SortKeys {
+    let chunk = chunk(values);
+    let mut keys = SortKeys::empty(0);
+    keys.append(&[(chunk.column(0), order)], chunk.len()).unwrap();
+    keys
+}
+
+#[test]
+fn range_bounds_split_a_sample_into_equal_parts() {
+    let sample = keys_of((0..1000).rev(), ASC);
+    let ranges = RangeBounds::from_sample(vec![(0, ASC)], &sample, 4);
+    let expected: Vec<Vec<u8>> = keys_of([250, 500, 750], ASC).iter().map(<[u8]>::to_vec).collect();
+    assert_eq!(ranges.bounds, expected);
+    assert_eq!(
+        ranges
+            .partitions(&chunk([-5, 0, 249, 250, 499, 500, 750, 10_000]), 8)
+            .unwrap(),
+        vec![0, 0, 0, 1, 1, 2, 3, 3]
+    );
+    // keys that repeat give one bound; their rows meet in one partition, and the last partitions get none
+    let repeated = RangeBounds::from_sample(vec![(0, ASC)], &keys_of([7; 100], ASC), 4);
+    assert_eq!(repeated.bounds.len(), 1);
+    assert_eq!(repeated.partitions(&chunk([6, 7, 8]), 3).unwrap(), vec![0, 1, 1]);
+    // no sample: one range
+    let none = RangeBounds::from_sample(vec![(0, ASC)], &SortKeys::empty(0), 4);
+    assert!(none.bounds.is_empty());
+    assert_eq!(none.partitions(&chunk([1, 2]), 2).unwrap(), vec![0, 0]);
+}
+
+#[test]
+fn range_bounds_follow_desc_and_nulls_first() {
+    let order = OrderModifiers::new(OrderType::Descending, NullOrder::NullsFirst);
+    let ranges = RangeBounds::from_sample(vec![(0, order)], &keys_of(0..100, order), 2);
+    let mut rows = DataChunk::with_capacity(&[LogicalType::BIGINT], 4);
+    for value in [
+        Value::bigint(10),
+        Value::null(LogicalType::BIGINT),
+        Value::bigint(90),
+        Value::bigint(40),
+    ] {
+        rows.append_row(&[value]).unwrap();
+    }
+    // descending, the bound is 49: the values above it come first, and NULL before them all
+    assert_eq!(ranges.partitions(&rows, 4).unwrap(), vec![1, 0, 0, 1]);
+}
+
+#[test]
+fn a_range_exchange_puts_its_partitions_in_key_order() {
+    let source = Morsels {
+        types: vec![LogicalType::BIGINT],
+        chunks: Arc::new(input(40_000, 250)),
+    };
+    // a sample of every 97th value, as a planner would take
+    let ranges = RangeBounds::from_sample(vec![(0, ASC)], &keys_of((0..40_000).step_by(97), ASC), 4);
+    let partitions = run_exchange(Box::new(source), Partitioning::Range(ranges), 4, 2_000, 4, None).unwrap();
+    let mut read = Vec::new();
+    for partition in &partitions {
+        let partition = sorted(partition.clone());
+        assert!(
+            (9_000..11_000).contains(&partition.len()),
+            "about a quarter each: {}",
+            partition.len()
+        );
+        if let (Some(last), Some(first)) = (read.last(), partition.first()) {
+            assert!(last < first, "partitions overlap at {last} and {first}");
+        }
+        read.extend(partition);
+    }
+    assert_eq!(read, (0..40_000).collect::<Vec<_>>());
 }

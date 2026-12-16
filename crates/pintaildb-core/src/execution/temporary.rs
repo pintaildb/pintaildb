@@ -43,6 +43,55 @@ use crate::storage::temporary_memory_manager::MAXIMUM_MEMORY_LIMIT_RATIO;
 /// number goes on across them, or one would write over another's file.
 static NEXT_SPILL_FILE: AtomicUsize = AtomicUsize::new(0);
 
+/// How many spill files of the process have their writer open ([`SpillWriter`]).
+static OPEN_SPILL_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// The writer of a [`SpillFile`], counted in [`OPEN_SPILL_WRITERS`] while it is open.
+#[derive(Debug)]
+struct SpillWriter(BufWriter<File>);
+
+impl SpillWriter {
+    fn new(file: File) -> Self {
+        OPEN_SPILL_WRITERS.fetch_add(1, Ordering::Relaxed);
+        Self(BufWriter::new(file))
+    }
+
+    /// Writes out what is buffered, then closes the file.
+    fn finish(mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Drop for SpillWriter {
+    fn drop(&mut self) {
+        OPEN_SPILL_WRITERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl std::ops::Deref for SpillWriter {
+    type Target = BufWriter<File>;
+    fn deref(&self) -> &BufWriter<File> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SpillWriter {
+    fn deref_mut(&mut self) -> &mut BufWriter<File> {
+        &mut self.0
+    }
+}
+
+/// Whether spill files written now and again should close between writes ([`SpillFile::park`]): when the open ones
+/// pass a quarter of the process's file descriptors, as threads that aggregate partitions at once each spill to
+/// as many files, and the rest of the process (scans, the database, clients) needs descriptors too.
+fn too_many_open_spill_writers() -> bool {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let budget = *BUDGET.get_or_init(|| {
+        crate::storage::file_limits::file_descriptor_limit().map_or(usize::MAX, |limit| (limit / 4) as usize)
+    });
+    OPEN_SPILL_WRITERS.load(Ordering::Relaxed) > budget
+}
+
 /// What a query's spilling operators may hold, and where they spill to (`TemporaryMemoryManager`).
 #[derive(Debug)]
 pub struct QueryMemory {
@@ -234,7 +283,8 @@ impl QueryMemory {
             memory: Arc::clone(self),
             tag,
             path,
-            writer: Some(BufWriter::new(file)),
+            writer: Some(SpillWriter::new(file)),
+            parked: false,
             chunks: 0,
             bytes: 0,
             encryption,
@@ -557,7 +607,9 @@ pub struct SpillFile {
     /// what the data is, for `pintaildb_memory()`'s temporary_storage_bytes
     tag: MemoryTag,
     path: PathBuf,
-    writer: Option<BufWriter<File>>,
+    writer: Option<SpillWriter>,
+    /// the writer was closed between writes ([`Self::park`]): the next write opens the file again
+    parked: bool,
     chunks: usize,
     bytes: u64,
     /// of `temp_file_encryption`: each chunk is encrypted, with its nonce and tag (`EncryptTemporaryBuffer`)
@@ -576,11 +628,23 @@ impl SpillFile {
         if chunk.is_empty() {
             return Ok(());
         }
-        let mut bytes = serialize_chunk(chunk)?;
+        self.write_serialized(serialize_chunk(chunk)?)
+    }
+
+    /// [`Self::write`] of a chunk [`serialize_chunk`] made, which can be done before the file is at hand.
+    pub fn write_serialized(&mut self, mut bytes: Vec<u8>) -> Result<()> {
         if let Some(encryption) = self.encryption {
             bytes = encryption.encrypt_log_entry(crate::storage::checksum::checksum(&bytes), &bytes)?;
         }
         self.memory.add_temp_bytes(bytes.len() as u64 + 8)?;
+        if self.parked {
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .map_err(|e| self.io_error(e))?;
+            self.writer = Some(SpillWriter::new(file));
+            self.parked = false;
+        }
         let writer = self
             .writer
             .as_mut()
@@ -592,6 +656,16 @@ impl SpillFile {
         self.chunks += 1;
         self.bytes += bytes.len() as u64 + 8;
         self.memory.pool.add_evicted(self.tag, bytes.len() as u64 + 8);
+        Ok(())
+    }
+
+    /// Closes the file between writes, so that it holds no file descriptor until the next write opens it again: for
+    /// files written a chunk at a time while many are, such as the partitions of a spill on each thread.
+    pub fn park(&mut self) -> Result<()> {
+        if let Some(writer) = self.writer.take() {
+            writer.finish().map_err(|e| self.io_error(e))?;
+            self.parked = true;
+        }
         Ok(())
     }
 
@@ -612,7 +686,7 @@ impl SpillFile {
     /// Ends the writing: the chunks can be read at their positions from now on.
     pub fn into_stored(mut self) -> Result<StoredFile> {
         if let Some(writer) = self.writer.take() {
-            writer.into_inner().map_err(|e| self.io_error(e.into_error()))?;
+            writer.finish().map_err(|e| self.io_error(e))?;
         }
         Ok(StoredFile { file: self })
     }
@@ -653,7 +727,7 @@ impl SpillFile {
     /// Reads the chunks back. The file goes away with the reader.
     pub fn into_reader(mut self) -> Result<SpillReader> {
         if let Some(writer) = self.writer.take() {
-            writer.into_inner().map_err(|e| self.io_error(e.into_error()))?;
+            writer.finish().map_err(|e| self.io_error(e))?;
         }
         let file = File::open(&self.path).map_err(|e| self.io_error(e))?;
         Ok(SpillReader {
@@ -782,7 +856,8 @@ impl PartitionWriter {
         for chunk in rows.chunks() {
             file.write(chunk)?;
         }
-        Ok(())
+        // the file waits to be read, maybe among many: it holds no file descriptor meanwhile
+        file.park()
     }
 }
 
@@ -795,20 +870,44 @@ impl PartitionedSpill {
         }
     }
 
-    /// Adds the rows of `chunk` to `partition`.
+    /// Adds the rows of `chunk` to `partition`. Rows that fill a vector are serialized by the thread that filled it
+    /// while the others go on adding to the partition, which is held again only to write the bytes.
     pub fn write(&self, partition: usize, chunk: &DataChunk) -> Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
+        let full = {
+            let mut writer = self.partitions[partition].lock();
+            let rows = writer
+                .rows
+                .get_or_insert_with(|| ColumnDataCollection::new(chunk.types().to_vec()));
+            rows.append(chunk);
+            match rows.len() >= STANDARD_VECTOR_SIZE {
+                true => writer.rows.take(),
+                false => None,
+            }
+        };
+        let Some(rows) = full else {
+            return Ok(());
+        };
+        let serialized = rows
+            .chunks()
+            .filter(|chunk| !chunk.is_empty())
+            .map(serialize_chunk)
+            .collect::<Result<Vec<_>>>()?;
+        drop(rows);
         let mut writer = self.partitions[partition].lock();
-        let rows = writer
-            .rows
-            .get_or_insert_with(|| ColumnDataCollection::new(chunk.types().to_vec()));
-        rows.append(chunk);
-        if rows.len() >= STANDARD_VECTOR_SIZE {
-            writer.flush(self.tag)?;
+        if writer.file.is_none() {
+            writer.file = Some(current().spill_file(self.tag)?);
         }
-        Ok(())
+        let file = writer.file.as_mut().expect("just made");
+        for bytes in serialized {
+            file.write_serialized(bytes)?;
+        }
+        match too_many_open_spill_writers() {
+            true => file.park(),
+            false => Ok(()),
+        }
     }
 
     /// The files that rows went to, by partition.
@@ -1014,6 +1113,33 @@ mod tests {
             back.column(0).get_value(49),
             Value::varchar("a secret that is not inlined 49")
         );
+        assert!(reader.next_chunk().unwrap().is_none());
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn parked_spill_files_open_again_for_the_next_write() {
+        let directory = std::env::temp_dir().join(format!("pintail_spill_park_test_{}", std::process::id()));
+        let memory = QueryMemory::new(BufferPool::new(1000), Some(directory.clone()), None);
+        let mut file = memory.spill_file(MemoryTag::HashTable).unwrap();
+        let types = [LogicalType::INTEGER];
+        for round in 0..3 {
+            let mut chunk = DataChunk::new(&types);
+            for i in 0..10 {
+                chunk.append_row(&[Value::integer(round * 10 + i)]).unwrap();
+            }
+            file.write(&chunk).unwrap();
+            file.park().unwrap();
+            assert!(file.writer.is_none());
+        }
+        assert_eq!(file.chunk_count(), 3);
+        let mut reader = file.into_reader().unwrap();
+        for round in 0..3 {
+            let back = reader.next_chunk().unwrap().unwrap();
+            assert_eq!(back.len(), 10);
+            assert_eq!(back.column(0).get_value(9), Value::integer(round * 10 + 9));
+        }
         assert!(reader.next_chunk().unwrap().is_none());
         drop(reader);
         let _ = std::fs::remove_dir_all(&directory);
