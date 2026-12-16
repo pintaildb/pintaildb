@@ -497,7 +497,7 @@ SELECT pg_conf_load_time();
 ```
 
 ```text,no-check
-2026-12-09 04:15:50.90178+00
+2026-12-09 12:06:15.703649+00
 ```
 
 ## pg_conversion_is_visible
@@ -699,7 +699,7 @@ SELECT pg_postmaster_start_time();
 ```
 
 ```text,no-check
-2026-12-09 04:15:51.370827+00
+2026-12-09 12:06:15.995739+00
 ```
 
 ## pg_size_pretty

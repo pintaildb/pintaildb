@@ -7,7 +7,8 @@ The examples use three small tables: customers, their orders, and the countries 
 
 ```sql
 CREATE TABLE customers (id INTEGER, name VARCHAR, city VARCHAR);
-INSERT INTO customers VALUES (1, 'Ann', 'Paris'), (2, 'Bob', 'Oslo'), (3, 'Cid', 'Rome');
+INSERT INTO customers VALUES
+    (1, 'Ann', 'Paris'), (2, 'Bob', 'Oslo'), (3, 'Cid', 'Rome');
 
 CREATE TABLE orders (order_id INTEGER, customer_id INTEGER, amount INTEGER);
 INSERT INTO orders VALUES (10, 1, 50), (11, 1, 20), (12, 2, 70), (13, 4, 15);
@@ -227,7 +228,10 @@ A `SEMI JOIN` returns the rows of the left table that have at least one match on
 only the left table's columns. It is the same as `WHERE EXISTS (...)`:
 
 ```sql
-SELECT * FROM customers c SEMI JOIN orders o ON o.customer_id = c.id ORDER BY id;
+SELECT *
+FROM customers c
+SEMI JOIN orders o ON o.customer_id = c.id
+ORDER BY id;
 ```
 
 ```text
@@ -243,7 +247,10 @@ SELECT * FROM customers c SEMI JOIN orders o ON o.customer_id = c.id ORDER BY id
 An `ANTI JOIN` returns the rows of the left table that have no match, like `WHERE NOT EXISTS (...)`:
 
 ```sql
-SELECT * FROM customers c ANTI JOIN orders o ON o.customer_id = c.id ORDER BY id;
+SELECT *
+FROM customers c
+ANTI JOIN orders o ON o.customer_id = c.id
+ORDER BY id;
 ```
 
 ```text
@@ -263,7 +270,13 @@ each row of the tables to its left, and can use their columns. This finds each c
 ```sql
 SELECT c.name, t.order_id, t.amount
 FROM customers c,
-LATERAL (SELECT * FROM orders o WHERE o.customer_id = c.id ORDER BY amount DESC LIMIT 1) AS t
+LATERAL (
+    SELECT *
+    FROM orders o
+    WHERE o.customer_id = c.id
+    ORDER BY amount DESC
+    LIMIT 1
+) AS t
 ORDER BY c.name;
 ```
 
@@ -283,7 +296,11 @@ To keep the rows for which the subquery returns nothing, use `LEFT JOIN LATERAL 
 SELECT c.name, t.order_id
 FROM customers c
 LEFT JOIN LATERAL (
-    SELECT * FROM orders o WHERE o.customer_id = c.id ORDER BY amount DESC LIMIT 1
+    SELECT *
+    FROM orders o
+    WHERE o.customer_id = c.id
+    ORDER BY amount DESC
+    LIMIT 1
 ) AS t ON true
 ORDER BY c.name;
 ```
@@ -335,7 +352,8 @@ INSERT INTO prices VALUES
 
 CREATE TABLE trades (ticker VARCHAR, ts TIMESTAMP, qty INTEGER);
 INSERT INTO trades VALUES
-    ('A', '2024-01-01 09:30', 5), ('A', '2024-01-01 11:15', 3), ('B', '2024-01-01 08:00', 7);
+    ('A', '2024-01-01 09:30', 5), ('A', '2024-01-01 11:15', 3),
+    ('B', '2024-01-01 08:00', 7);
 ```
 
 The `ON` condition has equality conditions (here on `ticker`) and exactly one inequality (`>=`, `>`, `<=` or
@@ -382,7 +400,10 @@ ORDER BY t.ticker, t.ts;
 With `USING`, the last column listed is the inequality column, matched with `>=`:
 
 ```sql
-SELECT ticker, ts, qty, price FROM trades ASOF JOIN prices USING (ticker, ts) ORDER BY ticker, ts;
+SELECT ticker, ts, qty, price
+FROM trades
+ASOF JOIN prices USING (ticker, ts)
+ORDER BY ticker, ts;
 ```
 
 ```text
@@ -451,7 +472,8 @@ A join condition does not have to be an equality. This puts each order into a si
 
 ```sql
 CREATE TABLE bands (lo INTEGER, hi INTEGER, label VARCHAR);
-INSERT INTO bands VALUES (0, 30, 'small'), (30, 60, 'medium'), (60, 100, 'large');
+INSERT INTO bands VALUES
+    (0, 30, 'small'), (30, 60, 'medium'), (60, 100, 'large');
 
 SELECT o.order_id, o.amount, b.label
 FROM orders o

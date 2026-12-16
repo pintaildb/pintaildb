@@ -12,7 +12,8 @@
 
 ## Files and remote storage
 
-- Read and write Parquet, CSV and JSON; read Excel and Avro.
+- Read and write Parquet, CSV, JSON, Excel and Avro files.
+- Read [Apache Iceberg tables](../data/iceberg.md), with time travel.
 - Query files in place, with globs: `SELECT * FROM 'data/*.parquet'`.
 - Remote files over HTTP(S), Amazon S3 (and S3-compatible stores), Google Cloud Storage and Azure Blob Storage,
   with credentials kept as secrets.
@@ -27,14 +28,17 @@
 
 | Interface | For |
 |---|---|
-| `pintail` shell | interactive work and scripts |
+| `pintaildb` shell | interactive work and scripts |
 | Notebook | SQL in cells in the browser, with tables, charts and query plans |
 | Python (`pip install pintaildb`) | DB API 2.0, results as Arrow, pandas or Polars, query dataframes by name |
-| Rust (`pintail` crate) | embedding in Rust programs |
-| C library (`libpintail_capi`) | embedding from C and any language with a C FFI |
-| `pintail-server` | many clients over the Postgres wire protocol and Arrow Flight SQL |
+| Rust (`pintaildb` crate) | embedding in Rust programs |
+| C library (`libpintaildb_capi`) | embedding from C and any language with a C FFI |
+| `pintaildb-server` | many clients over the Postgres wire protocol and Arrow Flight SQL |
 
 ## Built in
 
-- TPC-H and TPC-DS data generators, queries and answers: `CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`.
-- Extensions for remote storage, Excel, Avro, network addresses (`INET`) and text encodings.
+- TPC-H and TPC-DS data generators, queries and answers: `CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`
+  (see [Benchmarks](../more/benchmarks.md)).
+- Built-in extensions for remote storage, Excel, Avro, Iceberg, network addresses (`INET`), text encodings and
+  full-text search, and an SDK to [write your own](../extensions/writing.md) (see
+  [Built-in extensions](../extensions/built-in.md)).

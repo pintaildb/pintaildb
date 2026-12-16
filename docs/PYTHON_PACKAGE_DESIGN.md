@@ -1,8 +1,8 @@
-# pintail for Python: design draft
+# pintaildb for Python: design draft
 
 Status, 2026-12-06: phases 1 to 6 (§7) are built, as phases 282, 283, 288, 290, 293 and 299 of the work, and results
 stream while their query runs since phase 313 (§6, Results out):
-`crates/pintail-python`, with its tests in `crates/pintail-python/tests`. §8 item 1 is decided
+`crates/pintaildb-python`, with its tests in `crates/pintaildb-python/tests`. §8 item 1 is decided
 (`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which. Phase 3 has
 `con.append` (the C++ baseline's API) in place of an appender object; §6 says why. Phase 4 has no progress
 callback: the engine doesn't track query progress yet (§6, The GIL). Phase 5 has the wheel workflow
@@ -14,11 +14,11 @@ can't hold twice anyway: there a scan used to add a second 1.6 GB, and now adds 
 ## 1. Goal
 
 Let Python developers use PintailDB in-process, the way they use the C++ baseline or SQLite: `pip install`,
-`import pintail`, run SQL against files and dataframes, and get results back as pandas, Polars or
+`import pintaildb`, run SQL against files and dataframes, and get results back as pandas, Polars or
 pyarrow without copying.
 
-Out of scope: the remote case. A Python client of `pintail-server` uses Arrow Flight SQL
-(`adbc_driver_flightsql`) and needs no code from this package (`PINTAIL_SERVER_DESIGN.md` §4).
+Out of scope: the remote case. A Python client of `pintaildb-server` uses Arrow Flight SQL
+(`adbc_driver_flightsql`) and needs no code from this package (`PINTAILDB_SERVER_DESIGN.md` §4).
 
 ## 2. Requirements
 
@@ -39,41 +39,41 @@ Out of scope: the remote case. A Python client of `pintail-server` uses Arrow Fl
 
 **Not in this version**
 - Being a drop-in replacement for the `pintaildb` module. The API follows its shape where it can
-  (§5), but the module is `pintail` and nothing pretends to be the C++ baseline.
+  (§5), but the module is `pintaildb` and nothing pretends to be the C++ baseline.
 - Python table functions, filesystem hooks, extensions written in Python.
 
-## 3. Why not the existing `pintaildb` package on `libpintail_capi`
+## 3. Why not the existing `pintaildb` package on `libpintaildb_capi`
 
-`pintail-capi` implements `pintaildb.h` (C API v1), but the `pintaildb` Python package is built on
+`pintaildb-capi` implements `pintaildb.h` (C API v1), but the `pintaildb` Python package is built on
 The C++ baseline's C++ API (`PintailDB`, `Connection`, `Relation` classes, pybind11), not on `pintaildb.h`.
 It can't load our library. A native binding over the Rust API is less work than a C++ shim.
 
 ## 4. Where it sits in the crate graph
 
 ```
-common → parser → core (catalog … execution) → main → pintail → python
+common → parser → core (catalog … execution) → main → pintaildb → python
                                                               ↘ cli, capi, server
 ```
 
-- New crate **`crates/pintail-python`**, `crate-type = ["cdylib"]`, built with **maturin**.
-  The Python distribution is `pintaildb`; the import name is `pintail`.
-- It depends on `pintail` (the public `Database` / `Connection` / `Relation` API) and never on
-  `pintail-core` internals, like `pintail-server`. Missing API goes into `pintail` first. The
+- New crate **`crates/pintaildb-python`**, `crate-type = ["cdylib"]`, built with **maturin**.
+  The Python distribution is `pintaildb`; the import name is `pintaildb`.
+- It depends on `pintaildb` (the public `Database` / `Connection` / `Relation` API) and never on
+  `pintaildb-core` internals, like `pintaildb-server`. Missing API goes into `pintaildb` first. The
   planned crate split (`CLAUDE.md` §1) then doesn't touch this crate.
 - `pyo3` (with the `abi3-py39` feature, so one wheel per platform covers every CPython ≥ 3.9)
   is allowed only in this crate. Arrow interchange uses `arrow::ffi_stream` (the `ffi` feature
-  `pintail-capi` already turns on) or the `pyo3-arrow` crate (§8).
-- Layout: Rust in `crates/pintail-python/src`, a thin pure-Python layer in
-  `crates/pintail-python/python/pintail/` (`__init__.py`, type stubs `__init__.pyi`, `py.typed`,
+  `pintaildb-capi` already turns on) or the `pyo3-arrow` crate (§8).
+- Layout: Rust in `crates/pintaildb-python/src`, a thin pure-Python layer in
+  `crates/pintaildb-python/python/pintaildb/` (`__init__.py`, type stubs `__init__.pyi`, `py.typed`,
   the pandas/Polars helpers), and `pyproject.toml` beside `Cargo.toml`.
 
 ## 5. Python API
 
 ```python
-import pintail
+import pintaildb
 
-con = pintail.connect("analytics.db")          # in-memory: pintail.connect()
-con = pintail.connect("analytics.db", read_only=True, config={"threads": 4})
+con = pintaildb.connect("analytics.db")          # in-memory: pintaildb.connect()
+con = pintaildb.connect("analytics.db", read_only=True, config={"threads": 4})
 
 # DB-API 2.0
 con.execute("CREATE TABLE t AS SELECT * FROM read_parquet('events/*.parquet')")
@@ -136,7 +136,7 @@ The Arrow path uses the Arrow types `arrow_export.rs` already gives (`arrow_type
 
 ## 6. How it works inside
 
-**Connections.** `pintail.connect` opens a `pintail::Database` and one `Connection`. The Python
+**Connections.** `pintaildb.connect` opens a `pintaildb::Database` and one `Connection`. The Python
 object holds `Arc` handles, and is `Send` but used under a `Mutex` so two Python threads on one
 connection take turns (as in the C++ baseline). `con.cursor()` makes another `Connection` on the same database.
 
@@ -162,7 +162,7 @@ does (built in phase 313; up to phase 283's version the result was gathered in f
 - `execute` waits for the columns and the first batch (or the end, or an error), so a short
   query's error is raised by `execute`, and a later one by the fetch that reaches it.
 - The connection runs one statement at a time. A new `execute` closes the channel: the query's next
-  send fails with `pintail::reader_stopped()`, which ends it without failing its transaction (C++
+  send fails with `pintaildb::reader_stopped()`, which ends it without failing its transaction (C++
   closes a pending result the same way; an interrupt would fail the transaction). Any other use of
   the connection (a relation, `begin`, `commit`, `register`, ...) first reads the open result in,
   so it stays fetchable.
@@ -189,7 +189,7 @@ pandas ≥ 2.2 frames), an older pandas frame through `pyarrow.Table.from_pandas
 LazyFrame after `collect()`, and turns its batches into chunks with `arrow_chunks`. Other objects
 of that name are ignored, so the query fails as it would without them.
 
-A `pintail.Relation` of that name is not read through its Arrow stream: that would run it on its connection, which
+A `pintaildb.Relation` of that name is not read through its Arrow stream: that would run it on its connection, which
 may be the one binding, and so wait for itself (it hung until phase 369). As the C++ baseline's `PythonRelationRef`
 does, the scan gives `Replacement::Query { sql, scope }`: the relation's SQL, which the binder binds as a subquery of
 the name. `scope` is a replacement scan of the objects the relation read when it was made; the binder tries it first,
@@ -199,7 +199,7 @@ with the baseline's message. Queries nested this way stop at 32 levels with an e
 
 Up to phase 6 the scan gave `Replacement::Rows`: every row converted to chunks while the query bound, so a
 dataframe was in memory twice. Since phase 6 (phase 299 of the work) it gives `Replacement::TableFunction`, a call
-of the table function `__pintail_python_scan` (`src/scan.rs`) with a number that stands for the object in a
+of the table function `__pintaildb_python_scan` (`src/scan.rs`) with a number that stands for the object in a
 registry; the connection takes its numbers out when the statement ends, and the bound scan keeps the object. The
 function's bind reads only the schema: `__arrow_c_stream__` opened for it (and kept, for the first scan, as a
 RecordBatchReader can be read only once), `pyarrow.Schema.from_pandas`, a LazyFrame's `head(0)`, a dataset's
@@ -207,7 +207,7 @@ RecordBatchReader can be read only once), `pyarrow.Schema.from_pandas`, a LazyFr
 held twice. It has projection pushdown, which the engine now honours for table functions (it accepted the flag
 before and ignored it): `RemoveUnusedColumns` keeps the columns read in the scan's `projection`, `init` gets them,
 and the scan outputs NULL constants for the rest, so the plan's columns keep their numbers. With them a pandas
-frame converts only those columns, 122,880 rows at a time (`python/pintail/_scan.py`); a LazyFrame computes only
+frame converts only those columns, 122,880 rows at a time (`python/pintaildb/_scan.py`); a LazyFrame computes only
 those; a pyarrow dataset reads only those from its files; any other object gives all its columns and the scan picks
 out those read. A frame or table also gives its row count, which the join order now takes from a table function
 (`TableFunction::cardinality`), as it took the count of the chunks before.
@@ -220,7 +220,7 @@ chunk into Arrow (`chunk_batch`) and takes the GIL. A `native` function is calle
 Python values (rows with a NULL argument are NULL without a call, unless
 `null_handling="special"`); its results go to an Arrow array through `pyarrow.array`. An `arrow`
 function is called once per chunk with a `pyarrow.Array` per argument and returns an array. The
-Arrow result is written into the result vector by `pintail::arrow_into_vector` (added for this),
+Arrow result is written into the result vector by `pintaildb::arrow_into_vector` (added for this),
 which casts as SQL casts when the Arrow type reads as another SQL type. So UDFs need pyarrow. A
 Python exception fails the query (`InvalidInputException`, naming the exception), or makes the
 row NULL with `exception_handling="return_null"`. `side_effects=True` makes the function
@@ -229,11 +229,11 @@ function, so there is no `remove_function`; registering the same name and argume
 replaces it.
 
 **Errors.** Each `ErrorKind` maps to a Python exception class, under the PEP 249 hierarchy
-(`pintail.Error` → `DatabaseError` → `CatalogException`, `BinderException`, `ParserException`,
+(`pintaildb.Error` → `DatabaseError` → `CatalogException`, `BinderException`, `ParserException`,
 `ConstraintException`, `ConversionException`, `InterruptException`, ...). Messages are the engine's,
 with `with_error_location`.
 
-**Relations.** `pintail.Relation` wraps `pintail::Relation` (SQL text) and its connection. It is bound
+**Relations.** `pintaildb.Relation` wraps `pintaildb::Relation` (SQL text) and its connection. It is bound
 when it is made (`prepare`), so a bad column fails then, and its column names and types are known
 without running it. Python objects the binding found in the caller's variables are kept with the
 relation and put in reach of the replacement scan whenever it runs, so a relation over a local
@@ -246,7 +246,7 @@ statements that return no rows at once and gives `None`, as the C++ baseline doe
 **Bulk inserts.** `con.append(table, data, by_name=False)` (the C++ baseline's name) takes a dataframe, sent as
 Arrow chunks through `Connection::append_query` (`INSERT INTO t [BY NAME] SELECT * FROM
 appended_data`, so the columns are cast as an INSERT casts them), or a list of row tuples, which go
-through `pintail::Appender`. An appender object would hold the connection's lock between calls from
+through `pintaildb::Appender`. An appender object would hold the connection's lock between calls from
 Python, so there is none. `executemany` prepares its statement once and runs every row under one
 lock.
 
@@ -256,7 +256,7 @@ lock.
 |---|---|---|
 | 1 | Crate, maturin, `pyproject.toml`, `connect`, `execute` with parameters, `fetch*`, `description`, DB-API cursor, errors, type mapping | `pip install -e` works; a PEP 249 compliance test and the type round-trip tests pass |
 | 2 | Arrow out (`arrow`, `fetch_record_batch`, `__arrow_c_stream__`, `df`, `pl`); dataframes in by name and `register` | TPC-H SF1 Q1 result into Polars without per-row Python objects; a Polars frame joined in SQL |
-| 3 | `Relation` API over `pintail::Relation`, prepared statements, appender, `read_csv` / `read_parquet` helpers | relation tests adapted from `cpp-baseline/tools/pythonpkg/tests/fast/relational_api` pass |
+| 3 | `Relation` API over `pintaildb::Relation`, prepared statements, appender, `read_csv` / `read_parquet` helpers | relation tests adapted from `cpp-baseline/tools/pythonpkg/tests/fast/relational_api` pass |
 | 4 | Python scalar UDFs, interrupt, progress callback | Ctrl-C stops a long query within 100 ms; UDF tests pass |
 | 5 | Wheels in CI (`maturin-action`, abi3), type stubs, docs page, PyPI release | `pip install pintaildb` on a clean machine of each platform |
 | 6 | `arrow_scan` streaming table function for dataframes, with projection pushdown | scanning a 10 GB Arrow dataset doesn't hold it twice in memory |
@@ -265,23 +265,26 @@ Each phase is its own branch, with the next free phase number.
 
 ## 8. Open decisions
 
-1. **`unsafe`. Decided 2026-12-06: a, `pyo3-arrow` 0.21 (arrow 60, pyo3 0.30).** `CLAUDE.md` §3 allows new `unsafe` only in `pintail-common`,
-   storage and `pintail-capi`. PyO3 code itself needs almost none, but exporting an Arrow C stream
+1. **`unsafe`. Decided 2026-12-06: a, `pyo3-arrow` 0.21 (arrow 60, pyo3 0.30).** `CLAUDE.md` §3 allows new `unsafe` only in `pintaildb-common`,
+   storage and `pintaildb-capi`. PyO3 code itself needs almost none, but exporting an Arrow C stream
    inside a PyCapsule and importing one from Python does. Options:
    - a. Use the `pyo3-arrow` crate, which wraps that `unsafe`; the binding stays safe Rust.
      Costs a dependency that must track our `arrow` version (60).
-   - b. Add `pintail-python` to the allowed list for the FFI boundary only, worded like the
-     `pintail-capi` entry of 2026-11-26.
+   - b. Add `pintaildb-python` to the allowed list for the FFI boundary only, worded like the
+     `pintaildb-capi` entry of 2026-11-26.
 
    Recommended: a, with b as the fallback if `pyo3-arrow` lags our `arrow` version.
-2. **Name on PyPI.** `pintaildb` (import `pintail`). Checked 2026-12-06: `pintaildb` is free. The import name
-   `pintail` is also the module of an unrelated PyPI package (`pintail` 0.6, a Mallard documentation site
-   builder), so the two can't be installed together; the user guide says so. To publish:
+2. **Name on PyPI.** `pintaildb` (import `pintaildb`). Checked 2026-12-09: `pintaildb` is free. The import name
+   was `pintail` until 2026-12-10; an unrelated PyPI package (`pintail`, a documentation site builder) has that
+   module, so the two couldn't be installed together. To publish:
    - On pypi.org, add a pending trusted publisher for `pintaildb`: repository `pintaildb/PintailDB`, workflow
      `python.yml`, environment `pypi`.
    - Make the `pypi` environment in the GitHub repository's settings, with required reviewers if a person
      should approve each upload.
    - A `v*` tag then builds, tests and uploads the wheels and the sdist.
+
+   Without the trusted publisher, `tools/publish_python.sh` uploads the files of the latest successful run of the
+   workflow on main with an API token: `--dry-run` only checks them, `--test` uploads to TestPyPI.
 3. **Lowest Python version.** 3.9 (abi3-py39) matches what pandas and Polars still support; 3.10
    drops one wheel tag and nothing else.
 4. **Free-threaded CPython (3.13t).** Not in the first release; abi3 wheels don't cover it. Revisit
@@ -289,10 +292,10 @@ Each phase is its own branch, with the next free phase number.
 
 ## 9. Testing
 
-- `pytest` suite in `crates/pintail-python/tests`, run in CI against the built wheel on each platform.
+- `pytest` suite in `crates/pintaildb-python/tests`, run in CI against the built wheel on each platform.
 - The C++ baseline's own Python tests (`tests/fast` of its Python package, kept in a repository of their own), run
-  unchanged against `pintail` as a parity check and tracked like the SQL corpus: `third_party/cpp-baseline/python_tests`
-  (phase 360). Its README has the counts and the failures by cause. The first run (2026-12-08) passed 1,961 of
+  unchanged against `pintaildb` as a parity check, by a runner of phase 360 that is no longer in the repository
+  (phase 505). The first run (2026-12-08) passed 1,961 of
   7,266 tests; after phases 369 (a relation named in its own connection's query) and 383 (ICU loaded, so `TimeZone`;
   `to_arrow_table` / `to_arrow_reader`), 4,009 of 8,179; after phase 394 (the module-level default connection), 4,112
   of 8,329; after phase 400 (file writers on relations), 4,336 of 8,325; after phase 415 (`sql(params=...)`), 4,424. The

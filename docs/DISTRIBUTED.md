@@ -9,7 +9,7 @@ BigQuery/Dremel, Redshift, Polaris, MotherDuck, smallpond), and after a survey o
 performance, resource use and cost. The main sources are in §13. Figures marked *(unverified)* come from
 abstracts, summaries or vendors and need checking before anything depends on them.
 
-`PINTAIL_SERVER_DESIGN.md` §9 says distributed queries are not planned and that nothing in the server
+`PINTAILDB_SERVER_DESIGN.md` §9 says distributed queries are not planned and that nothing in the server
 design blocks a coordinator built on top later. This document says what that coordinator, and the engine
 changes under it, would be.
 
@@ -20,9 +20,9 @@ working set is larger than one node's memory and local disk, or that need a late
 
 The levels of the cloud plan:
 
-- **Level 1:** `pintail-server`, one process, many clients (`PINTAIL_SERVER_DESIGN.md`). Built.
+- **Level 1:** `pintaildb-server`, one process, many clients (`PINTAILDB_SERVER_DESIGN.md`). Built.
 - **Level 2:** data on object storage (`OBJECT_STORAGE_DESIGN.md`). Built.
-- **Level 2b:** many users at once: several `pintail-server` instances over the same object storage, a
+- **Level 2b:** many users at once: several `pintaildb-server` instances over the same object storage, a
   router in front, a result cache (§11). Needs none of Level 3.
 - **Level 3:** one query runs across several workers. This document.
 
@@ -111,7 +111,7 @@ Rules:
    the process-wide `RANDOM_STATE` in `function/generic.rs` and the optimizer's thread-local state in
    `optimizer/unused_columns.rs`. Phase 0 audits the rest.
 4. **Same results in both modes.** The SQL logic tests run in three modes (§9).
-5. **Behaviour one mode lacks fails clearly.** For example, writes to a local `.pintail` file are refused
+5. **Behaviour one mode lacks fails clearly.** For example, writes to a local `.pintaildb` file are refused
    in cluster mode with an error, not run differently.
 6. **Measure against ourselves at equal cost.** Every distributed result is reported against single-node
    PintailDB in node-seconds and dollars, not only against other engines (McSherry's COST).
@@ -123,7 +123,7 @@ Polaris do (Polaris even re-optimizes each task with fresh statistics). Physical
 carry no serialization code, and workers resolve functions against their own registry.
 
 - Format: the plan serializer we already have, `storage/serialization/plan.rs` on top of the versioned
-  field-id `pintail_common::serializer::BinarySerializer` (what `json_serialize_plan` uses). Its known
+  field-id `pintaildb_common::serializer::BinarySerializer` (what `json_serialize_plan` uses). Its known
   gaps must be closed: `LateralJoin`, `MatchRecognize`, subquery expressions, and file readers that don't
   write their options. An operator that can't be serialized fails the distributed plan with a clear
   error, never a silent fallback.
@@ -132,11 +132,11 @@ carry no serialization code, and workers resolve functions against their own reg
 - The worker's physical planner may choose differently from the coordinator. That is fine except where
   partitioning or order is part of the exchange contract, so the contract is stated on the exchange
   operator, never inferred.
-- **Protobuf** (prost, already in `pintail-server`) only for control-plane RPC messages. **Substrait**
+- **Protobuf** (prost, already in `pintaildb-server`) only for control-plane RPC messages. **Substrait**
   only at the front door, for interop; it is a logical format with few physical operators and deep plans
   hit protobuf nesting limits.
 - Capability check: workers register with build ID and extension names and versions (through
-  `pintail-ext-host`); the coordinator refuses to send a fragment a worker can't run. Prestissimo's
+  `pintaildb-ext-host`); the coordinator refuses to send a fragment a worker can't run. Prestissimo's
   experience is that this check is what prevents coordinator–worker skew.
 - Acceptance: a `verify_fragment_serialization` setting round-trips every optimized plan before
   execution, and the whole SQL logic corpus passes with it on.
@@ -292,7 +292,7 @@ implementation is behind it:
 
 Each node has **one multiplexer** that batches, serializes and schedules sends for all exchanges of all
 queries, instead of every thread holding its own connections (Rödiger et al.: "decoupled exchanges").
-That multiplexer is the network implementation of the trait. It lives in `pintail-cluster` (§8) and is
+That multiplexer is the network implementation of the trait. It lives in `pintaildb-cluster` (§8) and is
 passed in, as the crate order requires: `execution` imports nothing above it.
 
 Multiplexer tuning (measured on InfiniBand and RDMA; to be checked on cloud TCP):
@@ -316,9 +316,9 @@ storage at hundreds of workers. Worker-to-worker shuffle doesn't need it.
 - Databend does the same with its own `DataBlock`; Prestissimo even switches to a row format for wide
   shuffles to save memory and network.
 - Converting our vectors to Arrow costs most for inline `string_t`, constant and dictionary vectors and
-  validity masks, and the Arrow conversion code lives in the top-level `pintail` crate
+  validity masks, and the Arrow conversion code lives in the top-level `pintaildb` crate
   (`arrow_import.rs`, `arrow_export.rs`), above `execution`: using it here would break the one-way order.
-- A versioned **chunk codec in `pintail-common/vector`** (where `unsafe` is allowed and Miri-checked).
+- A versioned **chunk codec in `pintaildb-common/vector`** (where `unsafe` is allowed and Miri-checked).
   Dictionary, constant and later RLE vectors **always travel encoded**, with each dictionary sent once per
   stream; that costs almost nothing, and columnar data compresses better than rows with every codec.
 - **LZ4 is decided per stream, not always on.** LZ4 wins only on slow links (about 1 Gbit and below) and
@@ -329,7 +329,7 @@ storage at hundreds of workers. Worker-to-worker shuffle doesn't need it.
   compresses only when the link is the bottleneck and the ratio is good; never for local IPC. No paper has
   tested such a policy, so its thresholds are measured in phase 2. ZSTD as an option for slow links.
 - Flight `FlightData` bodies are opaque, so Flight works as framing and transport around our bytes.
-  `pintail-server` already depends on `arrow-flight`, `tonic` and `arrow-ipc` with lz4/zstd. Published
+  `pintaildb-server` already depends on `arrow-flight`, `tonic` and `arrow-ipc` with lz4/zstd. Published
   Flight throughput is over 2–3 GB/s per stream (one paper reports about 6 GB/s, *unverified*), so 100 Gbit
   needs several streams per peer (§5.3), and the transport won't be the first limit.
 - Arrow IPC stays the format at the edge: the final result to Flight SQL clients and any interop.
@@ -341,7 +341,7 @@ Operators work on typed vector data; per-row `Value` stays out of the exchange p
 
 ### 5.5 Built so far (phases 406 and 409)
 
-In `crates/pintail-core/src/execution/exchange/`:
+In `crates/pintaildb-core/src/execution/exchange/`:
 
 - `ExchangeTransport` and `InMemoryTransport` (`mod.rs`, `memory.rs`): frames numbered per partition, read by
   sequence number and freed only when acknowledged; push never blocks and returns `false` past the byte cap
@@ -351,7 +351,7 @@ In `crates/pintail-core/src/execution/exchange/`:
   `PhysicalExchangeSource` (`operators.rs`).
 - `run_fragments`: fragments on threads of their own, carrying the query's memory, interrupt state, file
   system, time zone and profiler.
-- Forced exchanges (`forced.rs`), the test mode of §9: with `PINTAIL_FORCE_EXCHANGE=N`, every hash aggregate
+- Forced exchanges (`forced.rs`), the test mode of §9: with `PINTAILDB_FORCE_EXCHANGE=N`, every hash aggregate
   that groups by columns runs as N copies over a hash exchange on its groups, and every hash join as N copies
   over hash exchanges of both sides on its keys; `PhysicalFragmentGather` (`Fragment Gather` in EXPLAIN) hands
   on their rows. Mark joins and keys of different types are not partitioned, and join filters into scans are
@@ -363,7 +363,7 @@ the distributed planner of §4, which will place exchanges itself.
 
 ## 6. Storage and catalog
 
-- The `.pintail` database file belongs to one machine and has local MVCC, so it is not distributed.
+- The `.pintaildb` database file belongs to one machine and has local MVCC, so it is not distributed.
   (MotherDuck's one-writer, many-snapshot-readers storage shows a later path if needed.)
 - Version 1 reads shared object storage: Parquet, CSV and JSON on S3, Azure or HTTP(S), through the
   `FileSystem` trait of Level 2. A read-only `ATTACH 's3://...'` database can be scanned the same way,
@@ -537,20 +537,20 @@ persisting anything:
 
 ## 8. Crates and binaries
 
-- `pintail-common`: the chunk codec (§5.4); the memory-pool trait.
-- `execution/` (later `pintail-execution`): exchange operators, the `ExchangeTransport` trait, the
+- `pintaildb-common`: the chunk codec (§5.4); the memory-pool trait.
+- `execution/` (later `pintaildb-execution`): exchange operators, the `ExchangeTransport` trait, the
   in-memory transport, pausable pipelines.
 - `planner/` or `optimizer/`: the distributed planner pass, off unless a cluster is configured.
 - `storage/serialization/plan.rs`: fragment serialization (§3).
 - Storage and the object-store `FileSystem`: the reader of §6.1, decode of §6.2, the cache of §6.3.
-- New crate `pintail-cluster`, above `pintail-main`: coordinator, worker, scheduler, cost model, the
+- New crate `pintaildb-cluster`, above `pintaildb-main`: coordinator, worker, scheduler, cost model, the
   exchange multiplexer and network transport, RPC. Reuses the `tonic`, `prost` and `arrow-flight` versions
-  already in `pintail-server`. Behind a Cargo feature, so `pintail`, `libpintail_capi` and the Python
+  already in `pintaildb-server`. Behind a Cargo feature, so `pintaildb`, `libpintaildb_capi` and the Python
   package don't pull in tokio or gRPC.
-- `pintail-server` gains `--coordinator` and `--worker <coordinator-address>`; plain `pintail` stays as
+- `pintaildb-server` gains `--coordinator` and `--worker <coordinator-address>`; plain `pintaildb` stays as
   it is.
 
-**Prerequisite: the crate split of `pintail-core`** into the crates of §8, with dependencies one way. The distributed planner and the
+**Prerequisite: the crate split of `pintaildb-core`** into the crates of §8, with dependencies one way. The distributed planner and the
 exchange trait need the boundaries the split creates; building a cluster on today's cycle would make the
 split harder.
 
@@ -569,7 +569,7 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   process. This runs in the normal test suite, before any networking exists.
 
   Built so far (phase 409): mode 3 without forced spill and without two-phase aggregates, as
-  `sqllogictest --force-exchange N` (it sets `PINTAIL_FORCE_EXCHANGE` in each test process, so it needs
+  `sqllogictest --force-exchange N` (it sets `PINTAILDB_FORCE_EXCHANGE` in each test process, so it needs
   `--isolate`). Forced exchanges change plans and the order of rows, so in that mode the runner doesn't check
   results that show the plan (EXPLAIN, profiles, logs, scan counters) or a LIMIT without ORDER BY, and compares
   the rows of a query without a top-level ORDER BY in any order. `tools/sqllogictest/forced_exchange_differences.txt`
@@ -602,11 +602,11 @@ that runs real queries on several nodes. Track A runs before phase 4 and pays in
 | Phase | Work | Done when | Study |
 |---|---|---|---|
 | A (before 4) | Object-store reader (§6.1); decode improvements (§6.2); join filters pruning splits, row groups and pages, sized from actual counts, LIP order (§4.1); top-k and LIMIT pruning; adaptive pre-aggregation (§4.2); stride scheduler (§7.1) | Single-node TPC-H on S3 at SF100 within 2.5× of the in-memory run (Durner: 2.42×); average GET ≥ 8 MiB; pruning measured on a skewed workload; single-mode TPC-H not slower | Durner et al., BtrBlocks, Snowflake pruning, LIP, Umbra scheduler |
-| 0 | Crate split of `pintail-core`. Move process-wide and thread-local state (`RANDOM_STATE`, optimizer thread-locals, others found) onto the database instance | Clippy gate clean; two engine instances in one process with different settings and extensions give independent results; TPC-H timings unchanged | Doris (per-task local state) |
+| 0 | Crate split of `pintaildb-core`. Move process-wide and thread-local state (`RANDOM_STATE`, optimizer thread-locals, others found) onto the database instance | Clippy gate clean; two engine instances in one process with different settings and extensions give independent results; TPC-H timings unchanged | Doris (per-task local state) |
 | 1 | Close the plan serializer's gaps; fragment envelope; `verify_fragment_serialization`; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
-| 2 (in progress: §5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintail-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
+| 2 (in progress: §5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintaildb-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
 | 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; cost model for distribute-or-not and N; co-partition awareness; estimated-vs-actual logging; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode; on TPC-H and TPC-DS the chosen N is within 1.25× of the best N found by sweeping, in node-seconds | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB, Leis & Kuschewski, AutoExecutor |
-| 4 | `pintail-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
+| 4 | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
 | 5 | Partitioned hash join; distributed sort; window; DISTINCT and set operations; holistic aggregates; partitioned-join runtime filters merged at the coordinator; predicate transfer over the join graph; heavy-hitter sketch at shuffle write; local rebalancing after shuffles; per-node memory pool with exchange budget; differential runner in CI | All 22 TPC-H queries and a TPC-DS subset distributed; bytes shuffled per query lower than in phase 4; a one-hot-key skew test completes without OOM | Greenplum Motions, Doris runtime filters and Local Exchange, Predicate Transfer, Flow-Join, Ray range sampling |
 | 6 | Cost-triggered materialization (Salama formula), local NVMe first, one file plus index per map task, reducer cap and coalesced reads ≥ 8 MiB; task retry with placeholder rollback; indeterminate stages; hierarchical state machines; adaptive execution at stage boundaries; memory arbitrator and coordinator killer | Killing a worker re-runs only lost tasks; normal-operation overhead 0% for queries the model keeps on whole-query retry and ≤ 15% for persisted runs; AQE median overhead < 1% and no regressions; forced-spill mode passes the corpus | Salama et al., Quokka, Ballista shuffle, Trino fault-tolerant execution, Databricks AQE, Dremel, Polaris, Velox, Magnet, Riffle |
 | 7 | Iceberg REST catalog as the shared catalog, REST scan planning as the split source; distributed `COPY TO`; Iceberg append and overwrite through one coordinator commit with conflict validation; write layout of §6.2; Delta through `delta_kernel` second | Concurrent-writer tests lose no commits; Puffin NDV statistics feed the cost model; Iceberg v2/v3 delete files are honoured in scans | Iceberg spec and REST protocol, iceberg-rust, Delta, Snowflake pruning |
@@ -614,7 +614,7 @@ that runs real queries on several nodes. Track A runs before phase 4 and pays in
 
 ## 11. Alongside the phases
 
-- **Concurrency scaling (Level 2b):** several `pintail-server` instances over shared object storage behind
+- **Concurrency scaling (Level 2b):** several `pintaildb-server` instances over shared object storage behind
   a router, plus a result cache keyed on exact repetition, with Iceberg snapshot IDs as exact invalidation
   keys. Needs none of phases 1–3 and can ship before phase 4; the traces of §1.1 suggest it serves more
   users than anything in §10. It also gains from track A's stride scheduler and from the worker cache.
@@ -768,7 +768,7 @@ hold nothing that isn't on it. §5.5 lists the code.
 
 1. Merge main into the branch. Expect conflicts in `run_parallel` (`execution/mod.rs`): a paused worker must keep
    its whole operator state, and output caches must be flushed before it pauses.
-2. Run clippy, the tests `exchange` (`pintail-core`) and `forced_exchange` (`pintail`), the normal corpus, and the
+2. Run clippy, the tests `exchange` (`pintaildb-core`) and `forced_exchange` (`pintaildb`), the normal corpus, and the
    forced corpus:
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch.

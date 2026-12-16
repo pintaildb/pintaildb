@@ -53,7 +53,8 @@ LINE 1: SELECT 256::UTINYINT;
 values that do not fit in `HUGEINT`.
 
 ```sql
-SELECT '123456789012345678901234567890123456789012345'::BIGNUM AS n, typeof(n) AS type;
+SELECT '123456789012345678901234567890123456789012345'::BIGNUM AS n,
+       typeof(n) AS type;
 ```
 
 ```text
@@ -88,7 +89,8 @@ other values that must not pick up rounding errors. `DECIMAL` without arguments 
 `DECIMAL(p)` is `DECIMAL(p,0)`.
 
 ```sql
-SELECT 3.14159::DECIMAL(5,2) AS a, typeof(1::DECIMAL) AS b, typeof(1::DECIMAL(10)) AS c;
+SELECT 3.14159::DECIMAL(5,2) AS a, typeof(1::DECIMAL) AS b,
+       typeof(1::DECIMAL(10)) AS c;
 ```
 
 ```text
@@ -189,7 +191,8 @@ Floating-point types have three special values: `inf` (infinity), `-inf` and `na
 them as strings cast to the type; `'Infinity'`, `'-Infinity'` and `'NaN'` are accepted too.
 
 ```sql
-SELECT 'inf'::DOUBLE AS a, '-inf'::DOUBLE AS b, 'nan'::DOUBLE AS c, 'Infinity'::FLOAT AS d;
+SELECT 'inf'::DOUBLE AS a, '-inf'::DOUBLE AS b, 'nan'::DOUBLE AS c,
+       'Infinity'::FLOAT AS d;
 ```
 
 ```text
@@ -205,7 +208,10 @@ Unlike in the IEEE 754 standard, `nan` is equal to itself and sorts above every 
 included, so it can be compared, grouped and ordered like any other value:
 
 ```sql
-SELECT x FROM (VALUES (1.0::DOUBLE), ('nan'::DOUBLE), ('inf'::DOUBLE), ('-inf'::DOUBLE)) t(x)
+SELECT x
+FROM (
+    VALUES (1.0::DOUBLE), ('nan'::DOUBLE), ('inf'::DOUBLE), ('-inf'::DOUBLE)
+) t(x)
 ORDER BY x;
 ```
 
@@ -238,8 +244,8 @@ The type of a number written in a query depends on how it is written:
 Underscores may separate groups of digits.
 
 ```sql
-SELECT typeof(1) AS a, typeof(3000000000) AS b, typeof(123.45) AS c, typeof(1e3) AS d,
-       1_000_000 AS e;
+SELECT typeof(1) AS a, typeof(3000000000) AS b, typeof(123.45) AS c,
+       typeof(1e3) AS d, 1_000_000 AS e;
 ```
 
 ```text
@@ -381,7 +387,8 @@ A cast from a decimal or a floating-point number to an integer type rounds to th
 round halves away from zero; floating-point numbers round halves to the even neighbour.
 
 ```sql
-SELECT 2.5::INTEGER AS a, 3.5::INTEGER AS b, (-3.7)::INTEGER AS c, 2.5::DOUBLE::INTEGER AS d;
+SELECT 2.5::INTEGER AS a, 3.5::INTEGER AS b, (-3.7)::INTEGER AS c,
+       2.5::DOUBLE::INTEGER AS d;
 ```
 
 ```text

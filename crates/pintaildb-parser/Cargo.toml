@@ -1,0 +1,19 @@
+[package]
+name = "pintaildb-parser"
+description = "SQL parser, tokenizer and formatter of PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+
+[dependencies]
+pintaildb-common.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+sqllogictest = { path = "../../tools/sqllogictest" }
+
+[lints]
+workspace = true

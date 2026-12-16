@@ -1,14 +1,14 @@
 #!/bin/zsh
-# The phase 1 acceptance check of pintail-server (docs/PINTAIL_SERVER_DESIGN.md §11), on this machine:
+# The phase 1 acceptance check of pintaildb-server (docs/PINTAILDB_SERVER_DESIGN.md §11), on this machine:
 #   1. psql over TLS (sslmode=verify-full) runs TPC-H Q1–Q22 and gets what the CLI gets, byte for byte;
 #   2. Ctrl-C (SIGINT to psql) cancels a long query, and the session goes on;
 #   3. 50 clients at once get the right results; their peak resident memory is reported next to memory_limit.
 #
 #   tools/server_acceptance/run.sh <TPC-H database file> <the C++ baseline checkout> [memory_limit, default 500MB]
 #
-# Needs release builds of pintail and pintail-server (cargo build --release -p pintail-cli -p pintail-server),
+# Needs release builds of pintaildb and pintaildb-server (cargo build --release -p pintaildb-cli -p pintaildb-server),
 # psql, nc and python3. It works on copies of the database file in a temporary directory, with the test
-# certificates of crates/pintail-server/tests/tls; nothing outside that directory is written.
+# certificates of crates/pintaildb-server/tests/tls; nothing outside that directory is written.
 set -eu
 here=${0:a:h}
 root=${here:h:h}
@@ -17,7 +17,7 @@ queries=${2:a}/extension/tpch/dbgen/queries
 limit=${3:-500MB}
 port=54399
 http=59399
-tls=$root/crates/pintail-server/tests/tls
+tls=$root/crates/pintaildb-server/tests/tls
 work=$(mktemp -d)
 export PGPASSWORD=accept-pw
 connection="host=localhost port=$port user=alice dbname=tpch sslmode=verify-full sslrootcert=$tls/ca.crt"
@@ -27,7 +27,7 @@ cp $database $work/cli.db
 
 # the CLI's answers, from its own copy of the file
 for i in $(seq -w 1 22); do
-	$root/target/release/pintail -list -noheader -separator '|' $work/cli.db < $queries/q$i.sql > $work/cli/q$i.txt
+	$root/target/release/pintaildb -list -noheader -separator '|' $work/cli.db < $queries/q$i.sql > $work/cli/q$i.txt
 done
 
 {
@@ -43,9 +43,9 @@ memory_limit = "$limit"
 [http]
 listen = "127.0.0.1:$http"
 EOF
-	echo $PGPASSWORD | $root/target/release/pintail-server hash-password alice --database tpch
+	echo $PGPASSWORD | $root/target/release/pintaildb-server hash-password alice --database tpch
 } > $work/server.toml
-$root/target/release/pintail-server serve -c $work/server.toml 2> $work/server.log &
+$root/target/release/pintaildb-server serve -c $work/server.toml 2> $work/server.log &
 server=$!
 trap 'kill $server 2>/dev/null; wait $server 2>/dev/null; rm -rf $work' EXIT
 for _ in {1..100}; do nc -z 127.0.0.1 $port 2>/dev/null && break; sleep 0.1; done
@@ -74,5 +74,5 @@ psql "$connection" -Atc "SELECT '   the session goes on: ' || count(*) || ' line
 
 echo "3. 50 clients at once, memory_limit $limit"
 python3 $here/clients.py $work $server 50 $queries $port $tls/ca.crt
-curl -s http://127.0.0.1:$http/metrics | grep -E '^pintail_queries_total' | sed 's/^/   /'
+curl -s http://127.0.0.1:$http/metrics | grep -E '^pintaildb_queries_total' | sed 's/^/   /'
 psql "$connection" -Atc "SELECT '   engine reports: limit ' || memory_limit || ', in use ' || memory_usage FROM pragma_database_size()"

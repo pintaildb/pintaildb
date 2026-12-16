@@ -1,20 +1,21 @@
 # Rust
 
-The `pintail` crate is PintailDB's Rust API. The database runs inside your program: there is no server to start.
+The `pintaildb` crate is PintailDB's Rust API. The database runs inside your program: there is no server to start.
 You open a `Database`, make a `Connection`, and run SQL on it.
 
 ## Adding the dependency
 
-The crates are not on crates.io yet. Add `pintail` from git:
+Add [`pintaildb`](https://crates.io/crates/pintaildb) from crates.io:
 
-```toml
-[dependencies]
-pintail = { git = "https://github.com/pintaildb/pintaildb" }
+```bash
+cargo add pintaildb
 ```
+
+This adds a line like `pintaildb = "0.1.2"` to your `Cargo.toml`, with the newest version.
 
 You need Rust 1.95 or later. The first build compiles the whole engine and takes several minutes.
 
-`pintail` re-exports the types you need (`Value`, `LogicalType`, `DataChunk`, `Error`, `Result`) and the `arrow`
+`pintaildb` re-exports the types you need (`Value`, `LogicalType`, `DataChunk`, `Error`, `Result`) and the `arrow`
 crate its record batches come from, so you don't need to add those yourself.
 
 ## A complete example
@@ -23,13 +24,17 @@ crate its record batches come from, so you don't need to add those yourself.
 use std::sync::Arc;
 use std::thread;
 
-use pintail::{Database, Result, Value};
+use pintaildb::{Database, Result, Value};
 
 fn main() -> Result<()> {
     let db = Database::open("cities.db", false)?;
     let mut con = db.connect()?;
 
-    con.query("CREATE OR REPLACE TABLE cities (name VARCHAR, country VARCHAR, population BIGINT)")?;
+    con.query(
+        "CREATE OR REPLACE TABLE cities (
+             name VARCHAR, country VARCHAR, population BIGINT
+         )",
+    )?;
 
     // Load rows with an appender.
     {
@@ -50,7 +55,10 @@ fn main() -> Result<()> {
 
     // Query with a parameter.
     let by_country = con.prepare(
-        "SELECT name, population FROM cities WHERE country = $1 ORDER BY population DESC",
+        "SELECT name, population
+         FROM cities
+         WHERE country = $1
+         ORDER BY population DESC",
     )?;
     let result = con.execute(&by_country, &[Value::varchar("FR")])?;
     for row in 0..result.row_count() {
@@ -95,7 +103,7 @@ The rest of this page goes through each part.
 ## Opening a database
 
 ```rust
-use pintail::Database;
+use pintaildb::Database;
 
 // In memory: gone when the Database is dropped.
 let db = Database::open_in_memory()?;
@@ -116,7 +124,7 @@ settings)`, where `settings` holds the settings for reading that file, such as `
 `s3_access_key_id`:
 
 ```rust
-use pintail::{Database, Value};
+use pintaildb::{Database, Value};
 
 let db = Database::open_remote(
     "s3://my-bucket/sales.db",
@@ -154,10 +162,13 @@ take `&mut self`, so a connection runs one statement at a time.
 ```rust
 con.query(
     "CREATE TABLE cities (name VARCHAR, country VARCHAR, population BIGINT);
-     INSERT INTO cities VALUES ('Paris', 'FR', 2100000), ('Lyon', 'FR', 520000)",
+     INSERT INTO cities VALUES
+         ('Paris', 'FR', 2100000), ('Lyon', 'FR', 520000)",
 )?;
 
-let result = con.query("SELECT name, population FROM cities ORDER BY population DESC")?;
+let result = con.query(
+    "SELECT name, population FROM cities ORDER BY population DESC",
+)?;
 ```
 
 Any SQL works here: queries, DDL, `INSERT`, `COPY`, `ATTACH`, `SET`, `PRAGMA`, and reading files in place
@@ -198,7 +209,7 @@ What a `Value` gives you:
 | `as_i128()` | an integer value of any width, or a DECIMAL's unscaled integer, as `Option<i128>` |
 | `try_to_string()` | the value as text, as `CAST(value AS VARCHAR)` gives it (`NULL` for NULL) |
 
-To get another type, cast in SQL (`SELECT x::DOUBLE`), or cast a value with `pintail::cast_value(&value, &ty)`.
+To get another type, cast in SQL (`SELECT x::DOUBLE`), or cast a value with `pintaildb::cast_value(&value, &ty)`.
 
 If a result was too large for memory, part of it sits in temporary files. `value` gives NULL if such a row can't be
 read; `try_value(column, row)` returns the error instead.
@@ -235,7 +246,7 @@ unscaled integer. `chunk.get_value(column, row)` gives a single `Value`.
 all in memory, use `query_stream`. It calls your closure with the columns first, then with each chunk:
 
 ```rust
-use pintail::StreamItem;
+use pintaildb::StreamItem;
 
 let mut rows = 0;
 con.query_stream("SELECT * FROM 'events/*.parquet'", |item| {
@@ -253,13 +264,16 @@ If the closure falls behind, the query waits for it. If the closure returns an e
 ### Arrow
 
 `query_arrow` returns the rows as Arrow `RecordBatch`es of up to `batch_rows` rows. Use the `arrow` crate that
-`pintail` re-exports, so the versions match:
+`pintaildb` re-exports, so the versions match:
 
 ```rust
-use pintail::arrow::array::{Array, Int64Array, StringArray};
+use pintaildb::arrow::array::{Array, Int64Array, StringArray};
 
 let batches = con.query_arrow(
-    "SELECT country, sum(population)::BIGINT AS people FROM cities GROUP BY country ORDER BY country",
+    "SELECT country, sum(population)::BIGINT AS people
+     FROM cities
+     GROUP BY country
+     ORDER BY country",
     2048,
 )?;
 for batch in &batches {
@@ -274,7 +288,7 @@ for batch in &batches {
 `query_arrow_stream` gives the schema and then one batch per chunk while the query runs, as `query_stream` does:
 
 ```rust
-use pintail::ArrowStreamItem;
+use pintaildb::ArrowStreamItem;
 
 con.query_arrow_stream("SELECT * FROM cities", |item| {
     match item {
@@ -285,8 +299,12 @@ con.query_arrow_stream("SELECT * FROM cities", |item| {
 })?;
 ```
 
-To go the other way, `pintail::arrow_chunks` turns Arrow record batches into data chunks you can append to a table
+To go the other way, `pintaildb::arrow_chunks` turns Arrow record batches into data chunks you can append to a table
 with `Connection::append_chunks`.
+
+## Frames
+
+`pintaildb::frame` builds a query as a chain of method calls over typed expressions. See [Frames](frames.md).
 
 ## Prepared statements and parameters
 
@@ -294,9 +312,11 @@ with `Connection::append_chunks`.
 as `?` or `$1`, `$2`, ...:
 
 ```rust
-use pintail::Value;
+use pintaildb::Value;
 
-let stmt = con.prepare("SELECT name FROM cities WHERE country = $1 AND population > $2")?;
+let stmt = con.prepare(
+    "SELECT name FROM cities WHERE country = $1 AND population > $2",
+)?;
 let result = con.execute(&stmt, &[Value::varchar("FR"), Value::bigint(1_000_000)])?;
 
 let insert = con.prepare("INSERT INTO cities VALUES (?, ?, ?)")?;
@@ -327,7 +347,7 @@ given type.
 An `Appender` adds many rows to a table much faster than `INSERT` statements:
 
 ```rust
-use pintail::{LogicalType, Value};
+use pintaildb::{LogicalType, Value};
 
 con.query("CREATE TABLE events (id INTEGER, kind VARCHAR)")?;
 
@@ -369,7 +389,7 @@ kind `ErrorKind::Transaction` ("Conflict on update!"); roll that transaction bac
 
 ## Errors
 
-Every fallible call returns `pintail::Result<T>`, whose error is `pintail::Error`. It has public fields:
+Every fallible call returns `pintaildb::Result<T>`, whose error is `pintaildb::Error`. It has public fields:
 
 | Field | What it holds |
 |---|---|
@@ -381,7 +401,7 @@ Every fallible call returns `pintail::Result<T>`, whose error is `pintail::Error
 crates such as `anyhow`.
 
 ```rust
-use pintail::ErrorKind;
+use pintaildb::ErrorKind;
 
 match con.query("SELECT * FROM no_such_table") {
     Ok(result) => println!("{} rows", result.row_count()),
@@ -401,7 +421,8 @@ LINE 1: SELECT * FROM no_such_table
 ```
 
 A query can be stopped from another thread: `con.interrupt_handle()` gives a handle whose `interrupt()` makes the
-running query fail with an `Interrupt` error.
+running query fail with an `Interrupt` error. An interrupt that comes before the query starts is not kept for it. When
+it should be, make an `InterruptHandle` for the query and run it in `con.with_interrupt(&handle, |con| ...)`.
 
 ## Threads
 
@@ -414,7 +435,7 @@ let db = Arc::new(Database::open("analytics.db", false)?);
 let handles: Vec<_> = (0..4)
     .map(|i| {
         let db = Arc::clone(&db);
-        std::thread::spawn(move || -> pintail::Result<()> {
+        std::thread::spawn(move || -> pintaildb::Result<()> {
             let mut con = db.connect()?;
             con.query(&format!("INSERT INTO log VALUES ({i})"))?;
             Ok(())
@@ -438,7 +459,7 @@ open gives a separate instance that does not see the first one's changes.
 A `Relation` builds a query a step at a time and runs it on a connection:
 
 ```rust
-use pintail::Relation;
+use pintaildb::Relation;
 
 let french = Relation::table("cities")
     .filter("country = 'FR'")
@@ -453,7 +474,7 @@ Its steps are `filter`, `project`, `aggregate`, `order`, `limit`, `distinct`, `j
 ## More
 
 The crate has more for programs that extend the engine: user-defined scalar, aggregate, table and cast functions
-(`register_scalar_functions` and the traits in `pintail::udf`), replacement scans that supply a table for an unknown
+(`register_scalar_functions` and the traits in `pintaildb::udf`), replacement scans that supply a table for an unknown
 name (`add_replacement_scan`), and the profile of the last query (`profiling_info`). See the crate's
-[`src/lib.rs`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail/src/lib.rs) and its
-[examples](https://github.com/pintaildb/pintaildb/tree/main/crates/pintail/examples).
+[`src/lib.rs`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb/src/lib.rs) and its
+[examples](https://github.com/pintaildb/pintaildb/tree/main/crates/pintaildb/examples).

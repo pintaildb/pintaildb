@@ -10,14 +10,14 @@ A database lives either in memory or in one file on disk. The shell opens a data
 started without a file name. Everything in it is lost when the shell exits:
 
 ```bash
-pintail
+pintaildb
 ```
 
 With a file name, the shell opens that file, and creates it if it does not exist. Tables written to it stay
 there after the shell exits:
 
 ```bash
-pintail shop.db
+pintaildb shop.db
 ```
 
 A running session can open more databases with [ATTACH](../sql/databases.md#attach), files and databases in
@@ -27,7 +27,8 @@ memory alike:
 ATTACH 'shop.db';
 ATTACH ':memory:' AS scratch;
 CREATE TABLE shop.orders AS
-SELECT range AS id, range % 100 AS customer, DATE '2026-01-01' + (range % 365)::INTEGER AS day
+SELECT range AS id, range % 100 AS customer,
+       DATE '2026-01-01' + (range % 365)::INTEGER AS day
 FROM range(300000);
 ```
 
@@ -92,7 +93,9 @@ and `ROW_GROUP_SIZE` options of `ATTACH`. The block size is a power of two from 
 
 ```sql
 ATTACH 'small_blocks.db' (BLOCK_SIZE 16384, ROW_GROUP_SIZE 8192);
-SELECT database_name, options FROM pintaildb_databases() WHERE database_name = 'small_blocks';
+SELECT database_name, options
+FROM pintaildb_databases()
+WHERE database_name = 'small_blocks';
 ```
 
 ```text
@@ -173,7 +176,8 @@ block size, how many blocks the file has and how many of them are in use or free
 write-ahead log.
 
 ```sql
-SELECT database_name, database_size, block_size, total_blocks, used_blocks, free_blocks, wal_size
+SELECT database_name, database_size, block_size, total_blocks, used_blocks,
+       free_blocks, wal_size
 FROM pragma_database_size()
 WHERE database_name = 'shop';
 ```
@@ -232,7 +236,9 @@ can only read that version; the shell's `-storage-version` option does the same 
 
 ```sql
 ATTACH 'portable.db' (STORAGE_VERSION 'v1.1.0');
-SELECT database_name, tags FROM pintaildb_databases() WHERE database_name = 'portable';
+SELECT database_name, tags
+FROM pintaildb_databases()
+WHERE database_name = 'portable';
 ```
 
 ```text
@@ -257,7 +263,9 @@ same key is needed every time it is attached. Blocks, metadata and the write-ahe
 ```sql
 ATTACH 'secret.db' AS secret (ENCRYPTION_KEY 'my secret key');
 CREATE TABLE secret.notes AS SELECT 'hello' AS note;
-SELECT database_name, encrypted, cipher FROM pintaildb_databases() WHERE database_name = 'secret';
+SELECT database_name, encrypted, cipher
+FROM pintaildb_databases()
+WHERE database_name = 'secret';
 ```
 
 ```text
@@ -317,11 +325,11 @@ Between processes, PintailDB locks the file when it opens it:
   the same file, for reading or for writing, gets an IO Error, `Could not set lock on file "shop.db":
   Conflicting lock is held by another process`.
 - Processes that open a file read-only share it: any number of them can read it at once. Open it with
-  `ATTACH 'shop.db' (READ_ONLY)` or `pintail -readonly shop.db`. While they have it open, no process can
+  `ATTACH 'shop.db' (READ_ONLY)` or `pintaildb -readonly shop.db`. While they have it open, no process can
   open it for writing.
 
 ```bash
-pintail -readonly shop.db
+pintaildb -readonly shop.db
 ```
 
 To have several programs write to one database, let one process own the file and have the others send it

@@ -1,17 +1,12 @@
 name: Python
 
 # Builds the pintaildb wheels (abi3: one wheel per platform serves Python 3.9 and later) and the sdist, installs each wheel in a
-# fresh environment and runs the package's tests against it. A tag like v1.0.0 also publishes them to PyPI, through PyPI's trusted
+# fresh environment and runs the package's tests against it. A tag like v0.1.0 also publishes them to PyPI, through PyPI's trusted
 # publishing (no token in the repository: the project on PyPI names this repository, this workflow and the `pypi` environment).
+# Runs for a release tag, a pull request or by hand; a push to main runs nothing (Actions minutes).
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/python.yml"
   pull_request:
     paths:
       - "crates/**"
@@ -22,13 +17,36 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  PACKAGE: crates/pintail-python
+  PACKAGE: crates/pintaildb-python
+  WEB_DIST: crates/pintaildb-notebook/web/dist
+  # the notebook's web app must be in the wheels: build.rs fails without it rather than serve the fallback page
+  PINTAILDB_NOTEBOOK_REQUIRE_WEB: "1"
 
 permissions:
   contents: read
 
 jobs:
+  # The notebook's web app (`pintaildb.notebook()`), the same files for every platform.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the notebook's web app
+        working-directory: crates/pintaildb-notebook/web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          retention-days: 1
+          name: notebook-web
+          path: ${{ env.WEB_DIST }}
+
   wheels:
+    needs: web
     name: wheel ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -57,6 +75,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: notebook-web
+          path: ${{ env.WEB_DIST }}
       - name: Build the wheel
         uses: PyO3/maturin-action@v1
         with:
@@ -64,23 +86,34 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
           args: --release --out dist
+          # the Linux wheels are built in a container, which gets only the variables named here
+          docker-options: -e PINTAILDB_NOTEBOOK_REQUIRE_WEB
           sccache: "true"
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 1
           name: wheel-${{ matrix.name }}
           path: ${{ env.PACKAGE }}/dist/*.whl
 
   sdist:
+    needs: web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: notebook-web
+          path: ${{ env.WEB_DIST }}
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: ${{ env.PACKAGE }}
           command: sdist
           args: --out dist
+      - name: Check that the notebook's web app is in it
+        run: tar tzf "$PACKAGE"/dist/*.tar.gz | grep -q 'pintaildb-notebook/web/dist/index.html$'
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 1
           name: sdist
           path: ${{ env.PACKAGE }}/dist/*.tar.gz
 
@@ -116,12 +149,13 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --only-binary :all: --find-links dist pintaildb pytest
+          # the file itself: by name, pip may take the same version from PyPI instead
+          python -m pip install --only-binary :all: dist/*.whl pytest
           # pyarrow, pandas and polars are optional: the tests that use them skip without them. Install what has wheels here.
           python -m pip install --only-binary :all: pyarrow pandas polars || python -m pip install --only-binary :all: pyarrow || true
       - name: Run the tests against the installed wheel
         shell: bash
-        # from a folder without the package's sources, so `import pintail` finds the wheel
+        # from a folder without the package's sources, so `import pintaildb` finds the wheel
         working-directory: ${{ env.PACKAGE }}/tests
         run: python -m pytest -q -p no:cacheprovider .
 
@@ -139,9 +173,9 @@ jobs:
           path: dist
       - name: Check the stubs against the compiled module
         run: |
-          python -m pip install --find-links dist pintaildb mypy
-          python -m mypy.stubtest pintail --allowlist ${{ env.PACKAGE }}/stubtest-allowlist.txt
-          python -m mypy --strict ${{ env.PACKAGE }}/python/pintail/__init__.py ${{ env.PACKAGE }}/python/pintail/exceptions.py ${{ env.PACKAGE }}/python/pintail/_default.py
+          python -m pip install dist/*.whl mypy
+          python -m mypy.stubtest pintaildb --allowlist ${{ env.PACKAGE }}/stubtest-allowlist.txt
+          python -m mypy --strict ${{ env.PACKAGE }}/python/pintaildb/__init__.py ${{ env.PACKAGE }}/python/pintaildb/exceptions.py ${{ env.PACKAGE }}/python/pintaildb/_default.py
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -151,10 +185,16 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # by name: the run's other artifact, the notebook's web app, is not for PyPI
       - uses: actions/download-artifact@v4
         with:
+          pattern: wheel-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist

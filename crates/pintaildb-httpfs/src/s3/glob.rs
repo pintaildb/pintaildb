@@ -1,0 +1,460 @@
+// Ported from cpp-baseline-httpfs/src/s3/s3_list.cpp (`S3GlobResult`, `Match`, `AWSListObjectV2::AppendFileList`), at
+// the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+//
+//! `S3GlobResult`: the objects a glob names, found by listing. A glob starts with a flat listing of the keys under
+//! the part before its first wildcard. If that takes more than one page and its keys sit in few directories, it lists
+//! by directory instead (`delimiter=/`), going only into the directories the pattern can match, several at a time:
+//! as many as `async_threads + 1` and `s3_list_concurrency` allow, fewer while S3 throttles.
+//! `s3_allow_recursive_globbing = false` keeps it flat.
+
+use super::{Requester, xml};
+use crate::client::is_throttled_status;
+use pintaildb_common::file_system::{FileOpener, glob_match};
+use pintaildb_common::{Error, ErrorKind, Result};
+use std::collections::HashSet;
+
+/// `S3GlobMatchMode`: whether a key must match the whole pattern, or only start as it may (a directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MatchMode {
+    Prefix,
+    Complete,
+}
+
+/// `StringUtil::Split(path, "/")`: the segments of a path, without empty ones (the path itself if none).
+pub(super) fn split(path: &str) -> Vec<&str> {
+    let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+    if segments.is_empty() { vec![path] } else { segments }
+}
+
+/// `Match`: whether the key's segments match the pattern's, `*`, `?` and `[...]` within a segment and `**` any number
+/// of them; in [`MatchMode::Prefix`], whether a key below it could.
+pub(super) fn segments_match(key: &[&str], pattern: &[&str], mode: MatchMode) -> bool {
+    if key.is_empty() && mode == MatchMode::Prefix {
+        return true;
+    }
+    let (mut key, mut pattern) = (key, pattern);
+    while let (Some((first, key_rest)), Some((pattern_first, pattern_rest))) =
+        (key.split_first(), pattern.split_first())
+    {
+        if *pattern_first == "**" {
+            if pattern_rest.is_empty() {
+                return true;
+            }
+            while !key.is_empty() {
+                if segments_match(key, pattern_rest, mode) {
+                    return true;
+                }
+                key = &key[1..];
+            }
+            return mode == MatchMode::Prefix;
+        }
+        if !glob_match(first.as_bytes(), pattern_first.as_bytes()) {
+            return false;
+        }
+        key = key_rest;
+        pattern = pattern_rest;
+    }
+    if !pattern.is_empty() && mode == MatchMode::Prefix {
+        return true;
+    }
+    key.is_empty() && pattern.is_empty()
+}
+
+/// `S3ListMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListMode {
+    Flat,
+    Hierarchical,
+}
+
+/// `GlobType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobType {
+    Hierarchical,
+    Listing,
+    Unknown,
+}
+
+/// A listing that failed, and whether S3 was throttling it.
+#[derive(Debug)]
+struct ListError {
+    error: Error,
+    throttled: bool,
+}
+
+/// `PrefixResult`: a page of a directory, with how often S3 throttled it, or why there is none.
+type PrefixResult = std::result::Result<(xml::Listing, u32), ListError>;
+
+/// `Prefix`: a directory still to list, from its next page.
+#[derive(Debug, Default)]
+struct Prefix {
+    continuation_token: String,
+    result: Option<PrefixResult>,
+    /// a throttled directory is listed once more, alone, before its failure is reported
+    reissued: bool,
+}
+
+/// `Entry`: an object the listing found, or a directory to list.
+#[derive(Debug)]
+struct Entry {
+    /// the key, decoded
+    key: String,
+    object: Option<xml::ListedObject>,
+    prefix: Option<Prefix>,
+}
+
+/// `S3GlobResult`, expanded at once.
+pub(super) struct Glob<'a> {
+    requester: &'a Requester,
+    opener: &'a dyn FileOpener,
+    /// the URL up to the first wildcard, which flat listings are of
+    shared_path: &'a str,
+    /// `prefix + bucket + "/"`: what a directory's listing is of, and what a found key is put after
+    bucket_path: String,
+    query_string: String,
+    pattern_segments: Vec<&'a str>,
+    main_continuation_token: String,
+    entries: Vec<Entry>,
+    prefetched_count: usize,
+    /// `GetConcurrency`: `async_threads + 1`, at most `s3_list_concurrency`
+    concurrency: usize,
+    /// the directories listed at once: down by half when S3 throttles, up by one when it does not
+    list_window: usize,
+    glob_type: GlobType,
+    recursive: bool,
+    found: Vec<String>,
+}
+
+/// `S3GlobResult::Request`, of any thread.
+fn request(requester: &Requester, url: &str, prefix: Option<&str>, token: &str, mode: ListMode) -> PrefixResult {
+    requester
+        .list_page(url, prefix, token, mode == ListMode::Hierarchical)
+        .map_err(|(error, status)| ListError {
+            error,
+            throttled: status.is_some_and(is_throttled_status),
+        })
+}
+
+/// `ListPrefix`: the next page of the directory `key`.
+fn list_prefix(requester: &Requester, bucket_path: &str, key: &str, token: &str) -> PrefixResult {
+    request(requester, bucket_path, Some(key), token, ListMode::Hierarchical)
+}
+
+/// `TaskScheduler::NumberOfAsyncThreads`: the setting, or `GetSystemMaxAsyncThreads` (four a core, at most 256).
+fn async_threads(opener: &dyn FileOpener) -> usize {
+    opener
+        .setting("async_threads")
+        .and_then(|value| value.as_i128())
+        .and_then(|threads| usize::try_from(threads).ok())
+        .filter(|threads| *threads > 0)
+        .unwrap_or_else(|| (4 * std::thread::available_parallelism().map_or(1, |n| n.get())).min(256))
+}
+
+impl<'a> Glob<'a> {
+    /// The glob of the key pattern `key_pattern` (decoded), whose listings start at `shared_path`.
+    pub(super) fn new(
+        requester: &'a Requester,
+        opener: &'a dyn FileOpener,
+        parsed: &super::url::ParsedUrl,
+        shared_path: &'a str,
+        key_pattern: &'a str,
+    ) -> Self {
+        let max_list_concurrency = opener
+            .setting("s3_list_concurrency")
+            .and_then(|value| value.as_i128())
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap_or(256)
+            .max(1);
+        let recursive = !opener
+            .setting("s3_allow_recursive_globbing")
+            .is_some_and(|value| matches!(value.data(), pintaildb_common::value::ValueData::Bool(false)));
+        Self {
+            requester,
+            opener,
+            shared_path,
+            bucket_path: format!("{}{}/", parsed.prefix, parsed.bucket),
+            query_string: parsed.query_string.clone(),
+            pattern_segments: split(key_pattern),
+            main_continuation_token: String::new(),
+            entries: Vec::new(),
+            prefetched_count: 0,
+            concurrency: (async_threads(opener) + 1).min(max_list_concurrency),
+            list_window: 0,
+            glob_type: GlobType::Unknown,
+            recursive,
+            found: Vec::new(),
+        }
+    }
+
+    /// `ExpandNextPath` until there is no more: the URLs of the objects that match, in key order.
+    pub(super) fn expand(mut self) -> Result<Vec<String>> {
+        let mut started = false;
+        loop {
+            if self.entries.is_empty() {
+                if started && self.main_continuation_token.is_empty() {
+                    break;
+                }
+                self.scan_top_level()?;
+                started = true;
+            } else if self.entries.last().is_some_and(|entry| entry.prefix.is_some()) {
+                self.scan_prefix()?;
+            }
+            while self.entries.last().is_some_and(|entry| entry.prefix.is_none()) {
+                let entry = self.entries.pop().expect("an entry");
+                self.append_matching(entry);
+            }
+            if self.main_continuation_token.is_empty() && self.entries.is_empty() {
+                break;
+            }
+        }
+        Ok(self.found)
+    }
+
+    /// `S3GlobResult::Request`: a page of the keys under `prefix`, with how often S3 throttled it.
+    fn request(&self, url: &str, prefix: Option<&str>, token: &str, mode: ListMode) -> PrefixResult {
+        request(self.requester, url, prefix, token, mode)
+    }
+
+    /// `AWSListObjectV2::AppendFileList`: the objects of a page, decoded, without the "directories" (keys ending in `/`).
+    fn files(listing: &xml::Listing) -> Result<Vec<Entry>> {
+        let mut result = Vec::new();
+        for object in &listing.objects {
+            let key = super::url::decode(&object.key).map_err(|error| {
+                Error::new(
+                    ErrorKind::Io,
+                    format!("Malformed S3 list response for key \"{}\": {error}", object.key),
+                )
+            })?;
+            if key.ends_with('/') {
+                continue;
+            }
+            result.push(Entry {
+                key,
+                object: Some(object.clone()),
+                prefix: None,
+            });
+        }
+        Ok(result)
+    }
+
+    /// `AppendPage`: a page's objects, and its directories the pattern may match, merged by key before any is listed.
+    fn append_page(&mut self, listing: &xml::Listing) -> Result<()> {
+        let start = self.entries.len();
+        self.entries.extend(Self::files(listing)?);
+        for prefix in &listing.common_prefixes {
+            let path = super::url::decode(prefix)?;
+            if segments_match(&split(&path), &self.pattern_segments, MatchMode::Prefix) {
+                self.entries.push(Entry {
+                    key: path,
+                    object: None,
+                    prefix: Some(Prefix::default()),
+                });
+            }
+        }
+        // the last is taken first: the page sorted backwards
+        self.entries[start..].sort_by(|left, right| right.key.cmp(&left.key));
+        Ok(())
+    }
+
+    /// `AdaptListWindow`: half the window when S3 throttled any of `results`, one more when not.
+    fn adapt_list_window(&mut self, results: &[PrefixResult]) {
+        let throttled = results.iter().any(|result| match result {
+            Ok((_, throttled_retries)) => *throttled_retries > 0,
+            Err(error) => error.throttled,
+        });
+        self.list_window = if throttled {
+            (self.list_window / 2).max(1)
+        } else {
+            (self.list_window + 1).min(self.concurrency)
+        };
+    }
+
+    /// `PrefetchPrefixes`: the next pages of the last directories, as many at once as the window has room for.
+    fn prefetch_prefixes(&mut self, limit: usize) {
+        if self.list_window == 0 {
+            self.list_window = self.concurrency;
+        }
+        let window = self.list_window.min(limit);
+        let available = if window > self.prefetched_count {
+            window - self.prefetched_count
+        } else {
+            1
+        };
+        let pending: Vec<usize> = (0..self.entries.len())
+            .rev()
+            .filter(|&i| {
+                self.entries[i]
+                    .prefix
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.result.is_none())
+            })
+            .take(available)
+            .collect();
+        debug_assert!(!pending.is_empty());
+        let jobs: Vec<(&str, &str)> = pending
+            .iter()
+            .map(|&i| {
+                let entry = &self.entries[i];
+                let token = entry
+                    .prefix
+                    .as_ref()
+                    .map_or("", |prefix| prefix.continuation_token.as_str());
+                (entry.key.as_str(), token)
+            })
+            .collect();
+        let (requester, bucket_path) = (self.requester, self.bucket_path.as_str());
+        let results: Vec<PrefixResult> = if jobs.len() == 1 {
+            vec![list_prefix(requester, bucket_path, jobs[0].0, jobs[0].1)]
+        } else {
+            std::thread::scope(|scope| {
+                let tasks: Vec<_> = jobs
+                    .iter()
+                    .map(|&(key, token)| scope.spawn(move || list_prefix(requester, bucket_path, key, token)))
+                    .collect();
+                tasks
+                    .into_iter()
+                    .map(|task| task.join().expect("a listing does not panic"))
+                    .collect()
+            })
+        };
+        self.adapt_list_window(&results);
+        self.prefetched_count += pending.len();
+        for (i, result) in pending.into_iter().zip(results) {
+            if let Some(prefix) = self.entries[i].prefix.as_mut() {
+                prefix.result = Some(result);
+            }
+        }
+    }
+
+    /// `ScanPrefix`: the next page of the last directory; it stays while it has more.
+    fn scan_prefix(&mut self) -> Result<()> {
+        if self.last_prefix().result.is_none() {
+            self.prefetch_prefixes(self.concurrency);
+        }
+        let throttled = matches!(&self.last_prefix().result, Some(Err(error)) if error.throttled);
+        if throttled && !self.last_prefix().reissued {
+            // it ran out of retries beside the rest of its wave: one more try, alone, before the glob fails
+            let prefix = self.last_prefix();
+            prefix.reissued = true;
+            prefix.result = None;
+            self.prefetched_count -= 1;
+            self.prefetch_prefixes(1);
+        }
+        let mut entry = self.entries.pop().expect("a directory");
+        self.prefetched_count -= 1;
+        let mut prefix = entry.prefix.take().expect("a directory");
+        let (listing, _) = match prefix.result.take().expect("listed") {
+            Ok(page) => page,
+            Err(error) => return Err(error.error),
+        };
+        if !listing.continuation_token.is_empty() {
+            prefix.continuation_token.clone_from(&listing.continuation_token);
+            entry.prefix = Some(prefix);
+            self.entries.push(entry);
+        }
+        self.append_page(&listing)
+    }
+
+    fn last_prefix(&mut self) -> &mut Prefix {
+        self.entries
+            .last_mut()
+            .and_then(|entry| entry.prefix.as_mut())
+            .expect("a directory last")
+    }
+
+    /// `ScanTopLevel`: the next page under the shared path, flat unless the glob lists by directory.
+    fn scan_top_level(&mut self) -> Result<()> {
+        let mode = if self.glob_type == GlobType::Hierarchical {
+            ListMode::Hierarchical
+        } else {
+            ListMode::Flat
+        };
+        let (mut listing, _) = self
+            .request(self.shared_path, None, &self.main_continuation_token, mode)
+            .map_err(|error| error.error)?;
+        if self.glob_type == GlobType::Unknown && self.recursive && !listing.continuation_token.is_empty() {
+            self.select_glob_type(&mut listing)?;
+        }
+        self.main_continuation_token.clone_from(&listing.continuation_token);
+        self.append_page(&listing)
+    }
+
+    /// `SelectGlobType`: a first page of more than one whose keys are dense in their directories is listed again, by
+    /// directory.
+    fn select_glob_type(&mut self, listing: &mut xml::Listing) -> Result<()> {
+        let keys = Self::files(listing)?;
+        if !self.contains_dense_directories(&keys) {
+            self.glob_type = GlobType::Listing;
+            return Ok(());
+        }
+        *listing = self
+            .request(
+                self.shared_path,
+                None,
+                &self.main_continuation_token,
+                ListMode::Hierarchical,
+            )
+            .map_err(|error| error.error)?
+            .0;
+        self.glob_type = GlobType::Hierarchical;
+        Ok(())
+    }
+
+    /// `ContainsDenseDirectories`: more than a hundred keys a directory, or enough for the listings at once to pay.
+    fn contains_dense_directories(&self, keys: &[Entry]) -> bool {
+        let directories: HashSet<&str> = keys
+            .iter()
+            .map(|entry| entry.key.rfind('/').map_or("", |slash| &entry.key[..=slash]))
+            .collect();
+        if directories.len() * 100 < keys.len() {
+            return true;
+        }
+        !keys.is_empty() && directories.len() * 1000 <= keys.len() * self.concurrency
+    }
+
+    /// `AppendMatchingFiles`: a found object, if the whole pattern matches it, as a URL with the pattern's query.
+    fn append_matching(&mut self, entry: Entry) {
+        if !segments_match(&split(&entry.key), &self.pattern_segments, MatchMode::Complete) {
+            return;
+        }
+        let mut url = format!("{}{}", self.bucket_path, entry.key);
+        if !self.query_string.is_empty() {
+            url += "?";
+            url += &self.query_string;
+        }
+        if let Some(object) = &entry.object {
+            super::remember_listed(self.opener, &url, object);
+        }
+        self.found.push(url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(key: &str, pattern: &str, mode: MatchMode) -> bool {
+        segments_match(&split(key), &split(pattern), mode)
+    }
+
+    #[test]
+    fn keys_match_as_cpp_matches_them() {
+        use MatchMode::{Complete, Prefix};
+        assert!(m("a/b.csv", "a/*.csv", Complete));
+        assert!(!m("a/b/c.csv", "a/*.csv", Complete));
+        assert!(m("a/b/c.csv", "a/**/*.csv", Complete));
+        assert!(m("a/c.csv", "a/**/*.csv", Complete));
+        assert!(m("a/b/c/d", "a/**", Complete));
+        // `**` matches no segment only before another
+        assert!(!m("a", "a/**", Complete));
+        // C++ splits without empty segments
+        assert!(m("a//b.csv", "a/*.csv", Complete));
+        // a directory may hold what the pattern matches
+        assert!(m("a", "a/*/c.csv", Prefix));
+        assert!(m("a/b", "a/*/c.csv", Prefix));
+        assert!(!m("x/b", "a/*/c.csv", Prefix));
+        assert!(m("a/b/c/d", "a/**/z.csv", Prefix));
+        assert!(m("y=2024/m=1", "y=*/m=1/*.parquet", Prefix));
+        assert!(!m("y=2024/m=2", "y=*/m=1/*.parquet", Prefix));
+    }
+}

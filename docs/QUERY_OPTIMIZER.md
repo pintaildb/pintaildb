@@ -2,7 +2,7 @@
 
 The binder turns SQL into a logical plan: scans, filters, joins, aggregates. The optimizer rewrites that plan into one that returns exactly the same rows with less work. Stage 3 ported the C++ baseline's optimizer passes to Rust so that pintail picks the same plans the C++ baseline does.
 
-*Branch phase-52-stage3-optimizer · crates/pintail-core/src/optimizer/ · 48 files, about 22,500 lines added*
+*Branch phase-52-stage3-optimizer · crates/pintaildb-core/src/optimizer/ · 48 files, about 22,500 lines added*
 
 ## Five ways a pass saves work
 

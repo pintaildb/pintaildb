@@ -1,0 +1,937 @@
+//! What Postgres clients ask of a Postgres server that PintailDB doesn't have: the catalog functions and tables that
+//! `psql`'s `\d` commands, drivers and BI tools query, and the session settings they `SET` and `SHOW`.
+//!
+//! None of this is the C++ baseline's: the C++ baseline has `pg_catalog` views but not `pg_get_userbyid`, `pg_roles` or the newer columns
+//! of `pg_database`, and no `application_name`. So it lives in the server, not the engine:
+//! - [`SETUP`] makes TEMP macros in each session: functions, and table macros in place of the tables. TEMP keeps them
+//!   out of the database, and macros keep them out of `pg_class` and `\dv`.
+//! - [`translate`] rewrites a statement to use them (`pg_catalog.pg_roles` → `pg_roles()`), drops what PintailDB
+//!   can't parse (`COLLATE pg_catalog.default`, `OPERATOR(pg_catalog.~)`), and answers `SET` and `SHOW` of the
+//!   settings only Postgres has.
+//!
+//! The rewrite works on tokens, so text in strings, quoted names and comments is never touched.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+/// The Postgres version clients are told (`server_version`, `version()`); what PintailDB is goes after it.
+pub const POSTGRES_VERSION: &str = "16.0";
+
+/// The TEMP macros of a session.
+pub const SETUP: &str = r#"
+CREATE OR REPLACE TEMP MACRO pg_get_userbyid(role_oid) AS 'pintaildb';
+CREATE OR REPLACE TEMP MACRO pg_encoding_to_char(encoding) AS 'UTF8';
+CREATE OR REPLACE TEMP MACRO pg_char_to_encoding(name) AS 6;
+CREATE OR REPLACE TEMP MACRO pg_get_function_result(func_oid) AS
+    (SELECT f.return_type FROM pintaildb_functions() f WHERE f.function_oid = func_oid LIMIT 1);
+CREATE OR REPLACE TEMP MACRO pg_get_function_arguments(func_oid) AS
+    (SELECT array_to_string(f.parameter_types, ', ') FROM pintaildb_functions() f WHERE f.function_oid = func_oid LIMIT 1);
+CREATE OR REPLACE TEMP MACRO pg_get_function_identity_arguments(func_oid) AS
+    (SELECT array_to_string(f.parameter_types, ', ') FROM pintaildb_functions() f WHERE f.function_oid = func_oid LIMIT 1);
+CREATE OR REPLACE TEMP MACRO pg_get_indexdef(idx_oid) AS
+    (SELECT i.sql FROM pintaildb_indexes() i WHERE i.index_oid = idx_oid);
+CREATE OR REPLACE TEMP MACRO pg_get_indexdef(idx_oid, column_no, pretty) AS
+    (SELECT i.sql FROM pintaildb_indexes() i WHERE i.index_oid = idx_oid);
+CREATE OR REPLACE TEMP MACRO pg_get_expr(expression, relation) AS pg_catalog.pg_get_expr(expression, relation),
+    (expression, relation, pretty) AS pg_catalog.pg_get_expr(expression, relation);
+CREATE OR REPLACE TEMP MACRO quote_ident(ident) AS
+    CASE WHEN regexp_full_match(ident, '[a-z_][a-z0-9_$]*') THEN ident ELSE '"' || replace(ident, '"', '""') || '"' END;
+CREATE OR REPLACE TEMP MACRO pg_regclass(rel_name) AS
+    coalesce(TRY_CAST(rel_name AS BIGINT), (SELECT c.oid FROM pg_catalog.pg_class c
+        WHERE c.relname = trim(regexp_extract(rel_name, '([^.]+)$', 1), '"') LIMIT 1));
+CREATE OR REPLACE TEMP MACRO pg_partition_ancestors(relation) AS NULL::BIGINT;
+CREATE OR REPLACE TEMP MACRO pg_get_triggerdef(trigger_oid) AS NULL, (trigger_oid, pretty) AS NULL;
+CREATE OR REPLACE TEMP MACRO pg_get_viewdef(view_oid) AS
+        regexp_replace(pg_catalog.pg_get_viewdef(view_oid), '^\s*CREATE\s+.*?\bVIEW\s+.*?\s+AS\s+', '', 'is'),
+    (view_oid, pretty) AS
+        regexp_replace(pg_catalog.pg_get_viewdef(view_oid), '^\s*CREATE\s+.*?\bVIEW\s+.*?\s+AS\s+', '', 'is');
+CREATE OR REPLACE TEMP MACRO array_upper(arr, dimension) AS CASE WHEN dimension = 1 AND len(arr) > 0 THEN len(arr) END;
+CREATE OR REPLACE TEMP MACRO array_lower(arr, dimension) AS CASE WHEN dimension = 1 AND len(arr) > 0 THEN 1 END;
+CREATE OR REPLACE TEMP MACRO array_remove(arr, element) AS list_filter(arr, lambda pintail_x: pintail_x IS DISTINCT FROM element);
+CREATE OR REPLACE TEMP MACRO _pg_expandarray(arr) AS
+    unnest(list_transform(range(1, len(arr) + 1), lambda pintail_i: {'x': arr[pintail_i], 'n': pintail_i}));
+CREATE OR REPLACE TEMP MACRO pg_stat_get_numscans(relation) AS 0;
+CREATE OR REPLACE TEMP MACRO pg_regtype(type_name) AS
+    coalesce(TRY_CAST(type_name AS BIGINT), (SELECT t.oid FROM pg_catalog.pg_type t
+        WHERE t.typname = trim(regexp_extract(type_name, '([^.]+)$', 1), '"') LIMIT 1));
+CREATE OR REPLACE TEMP MACRO pg_get_ruledef(rule_oid) AS NULL, (rule_oid, pretty) AS NULL;
+CREATE OR REPLACE TEMP MACRO pg_get_functiondef(func_oid) AS NULL;
+CREATE OR REPLACE TEMP MACRO pg_get_partition_constraintdef(table_oid) AS NULL;
+CREATE OR REPLACE TEMP MACRO pg_relation_is_publishable(table_oid) AS false;
+CREATE OR REPLACE TEMP MACRO pg_statistics_obj_is_visible(statistics_oid) AS true;
+CREATE OR REPLACE TEMP MACRO pg_describe_object(class_oid, object_oid, sub_id) AS NULL;
+CREATE OR REPLACE TEMP MACRO pg_tablespace_size(tablespace) AS 0;
+CREATE OR REPLACE TEMP MACRO pg_get_statisticsobjdef_columns(statistics_oid) AS NULL;
+CREATE OR REPLACE TEMP MACRO pg_get_partkeydef(table_oid) AS NULL;
+CREATE OR REPLACE TEMP MACRO pg_get_serial_sequence(table_name, column_name) AS NULL;
+CREATE OR REPLACE TEMP MACRO pg_tablespace_location(tablespace_oid) AS '';
+CREATE OR REPLACE TEMP MACRO pg_total_relation_size(table_oid) AS 0;
+CREATE OR REPLACE TEMP MACRO pg_relation_size(table_oid) AS 0;
+CREATE OR REPLACE TEMP MACRO pg_table_size(table_oid) AS 0;
+CREATE OR REPLACE TEMP MACRO pg_database_size(database_name) AS 0;
+CREATE OR REPLACE TEMP MACRO pg_backend_pid() AS 0;
+CREATE OR REPLACE TEMP MACRO pg_is_in_recovery() AS false;
+CREATE OR REPLACE TEMP MACRO pg_client_database() AS __DATABASE__;
+CREATE OR REPLACE TEMP MACRO pg_postgres_version() AS
+    '__VERSION__';
+CREATE OR REPLACE TEMP MACRO pg_roles() AS TABLE
+    SELECT 10::BIGINT AS oid, 'pintaildb' AS rolname, true AS rolsuper, true AS rolinherit, true AS rolcreaterole,
+        true AS rolcreatedb, true AS rolcanlogin, false AS rolreplication, -1 AS rolconnlimit,
+        '********' AS rolpassword, NULL::TIMESTAMPTZ AS rolvaliduntil, true AS rolbypassrls, NULL::VARCHAR[] AS rolconfig;
+CREATE OR REPLACE TEMP MACRO pg_user() AS TABLE
+    SELECT 'pintaildb' AS usename, 10::BIGINT AS usesysid, true AS usecreatedb, true AS usesuper, false AS userepl,
+        true AS usebypassrls, '********' AS passwd, NULL::TIMESTAMPTZ AS valuntil, NULL::VARCHAR[] AS useconfig;
+CREATE OR REPLACE TEMP MACRO pg_database() AS TABLE
+    SELECT d.oid, CASE WHEN d.datname = pg_catalog.current_database() THEN pg_client_database() ELSE d.datname END AS datname,
+        10::BIGINT AS datdba, 6 AS encoding, 'c' AS datlocprovider, d.datistemplate,
+        d.datallowconn, -1 AS datconnlimit, 0::BIGINT AS datfrozenxid, 0::BIGINT AS datminmxid,
+        0::BIGINT AS dattablespace, 'C' AS datcollate, 'C' AS datctype, NULL::VARCHAR AS daticulocale,
+        NULL::VARCHAR AS datlocale, NULL::VARCHAR AS daticurules, NULL::VARCHAR AS datcollversion,
+        NULL::VARCHAR[] AS datacl
+    FROM pg_catalog.pg_database d
+    WHERE d.datname NOT IN ('system', 'temp');
+CREATE OR REPLACE TEMP MACRO pg_class() AS TABLE
+    SELECT * REPLACE (CASE WHEN relkind = 'i' THEN relam END AS relam, coalesce(nullif(relreplident, ''), 'd') AS relreplident),
+        false AS relforcerowsecurity
+    FROM pg_catalog.pg_class;
+CREATE OR REPLACE TEMP MACRO pg_attribute() AS TABLE
+    SELECT * REPLACE (coalesce(nullif(attstorage, ''), 'p') AS attstorage, NULL::INTEGER AS attstattarget)
+    FROM pg_catalog.pg_attribute;
+CREATE OR REPLACE TEMP MACRO pg_settings() AS TABLE
+    SELECT s.name, s.setting, NULL::VARCHAR AS unit, NULL::VARCHAR AS category, s.short_desc, NULL::VARCHAR AS extra_desc,
+        'user' AS context, s.vartype, 'default' AS source, NULL::VARCHAR AS min_val, NULL::VARCHAR AS max_val,
+        NULL::VARCHAR[] AS enumvals, s.setting AS boot_val, s.setting AS reset_val, NULL::VARCHAR AS sourcefile,
+        NULL::INTEGER AS sourceline, false AS pending_restart
+    FROM pg_catalog.pg_settings s;
+CREATE OR REPLACE TEMP MACRO pg_get_keywords() AS TABLE
+    SELECT keyword_name AS word,
+        CASE keyword_category WHEN 'reserved' THEN 'R' WHEN 'unreserved' THEN 'U' WHEN 'column_name' THEN 'C' ELSE 'T' END AS catcode,
+        keyword_category <> 'reserved' AS barelabel,
+        replace(keyword_category, '_', ' ') AS catdesc,
+        CASE WHEN keyword_category <> 'reserved' THEN 'can be bare label' ELSE 'requires AS' END AS baredesc
+    FROM pintaildb_keywords();
+CREATE OR REPLACE TEMP MACRO pg_index() AS TABLE
+    SELECT *, false AS indnullsnotdistinct FROM pg_catalog.pg_index;
+CREATE OR REPLACE TEMP MACRO pg_stat_activity() AS TABLE
+    SELECT NULL::BIGINT AS datid, NULL::VARCHAR AS datname, NULL::INTEGER AS pid, NULL::VARCHAR AS usename,
+        NULL::VARCHAR AS application_name, NULL::VARCHAR AS state, NULL::VARCHAR AS query
+    WHERE false;
+"#;
+
+/// The tables of [`SETUP`], as table macros: a reference to one becomes a call.
+const TABLES: &[&str] = &[
+    "pg_roles",
+    "pg_user",
+    "pg_database",
+    "pg_class",
+    "pg_attribute",
+    "pg_index",
+    "pg_settings",
+    "pg_stat_activity",
+];
+
+/// The catalog tables PintailDB has nothing for, with their Postgres columns: each is an empty table macro, so the
+/// queries that join them still bind. OIDs are BIGINT, `name` and `text` VARCHAR.
+const EMPTY_TABLES: &[(&str, &str)] = &[
+    (
+        "pg_policy",
+        "oid BIGINT, polname VARCHAR, polrelid BIGINT, polcmd VARCHAR, polpermissive BOOLEAN, polroles BIGINT[], polqual VARCHAR, polwithcheck VARCHAR",
+    ),
+    (
+        "pg_extension",
+        "oid BIGINT, extname VARCHAR, extowner BIGINT, extnamespace BIGINT, extrelocatable BOOLEAN, extversion VARCHAR, extconfig BIGINT[], extcondition VARCHAR[]",
+    ),
+    (
+        "pg_available_extensions",
+        "name VARCHAR, default_version VARCHAR, installed_version VARCHAR, comment VARCHAR",
+    ),
+    (
+        "pg_available_extension_versions",
+        "name VARCHAR, version VARCHAR, installed BOOLEAN, superuser BOOLEAN, trusted BOOLEAN, relocatable BOOLEAN, schema VARCHAR, requires VARCHAR[], comment VARCHAR",
+    ),
+    (
+        "pg_statistic_ext",
+        "oid BIGINT, stxrelid BIGINT, stxname VARCHAR, stxnamespace BIGINT, stxowner BIGINT, stxstattarget INTEGER, stxkeys SMALLINT[], stxkind VARCHAR[], stxexprs VARCHAR",
+    ),
+    (
+        "pg_publication",
+        "oid BIGINT, pubname VARCHAR, pubowner BIGINT, puballtables BOOLEAN, pubinsert BOOLEAN, pubupdate BOOLEAN, pubdelete BOOLEAN, pubtruncate BOOLEAN, pubviaroot BOOLEAN",
+    ),
+    (
+        "pg_publication_rel",
+        "oid BIGINT, prpubid BIGINT, prrelid BIGINT, prqual VARCHAR, prattrs SMALLINT[]",
+    ),
+    ("pg_publication_namespace", "oid BIGINT, pnpubid BIGINT, pnnspid BIGINT"),
+    (
+        "pg_subscription",
+        "oid BIGINT, subdbid BIGINT, subname VARCHAR, subowner BIGINT, subenabled BOOLEAN, subbinary BOOLEAN, substream VARCHAR, subconninfo VARCHAR, subslotname VARCHAR, subsynccommit VARCHAR, subpublications VARCHAR[]",
+    ),
+    (
+        "pg_inherits",
+        "inhrelid BIGINT, inhparent BIGINT, inhseqno INTEGER, inhdetachpending BOOLEAN",
+    ),
+    (
+        "pg_trigger",
+        "oid BIGINT, tgrelid BIGINT, tgparentid BIGINT, tgname VARCHAR, tgfoid BIGINT, tgtype SMALLINT, tgenabled VARCHAR, tgisinternal BOOLEAN, tgconstrrelid BIGINT, tgconstrindid BIGINT, tgconstraint BIGINT, tgdeferrable BOOLEAN, tginitdeferred BOOLEAN, tgnargs SMALLINT, tgattr SMALLINT[], tgargs BLOB, tgqual VARCHAR, tgoldtable VARCHAR, tgnewtable VARCHAR",
+    ),
+    (
+        "pg_event_trigger",
+        "oid BIGINT, evtname VARCHAR, evtevent VARCHAR, evtowner BIGINT, evtfoid BIGINT, evtenabled VARCHAR, evttags VARCHAR[]",
+    ),
+    (
+        "pg_rewrite",
+        "oid BIGINT, rulename VARCHAR, ev_class BIGINT, ev_type VARCHAR, ev_enabled VARCHAR, is_instead BOOLEAN, ev_qual VARCHAR, ev_action VARCHAR",
+    ),
+    (
+        "pg_rules",
+        "schemaname VARCHAR, tablename VARCHAR, rulename VARCHAR, definition VARCHAR",
+    ),
+    (
+        "pg_foreign_table",
+        "ftrelid BIGINT, ftserver BIGINT, ftoptions VARCHAR[]",
+    ),
+    (
+        "pg_foreign_server",
+        "oid BIGINT, srvname VARCHAR, srvowner BIGINT, srvfdw BIGINT, srvtype VARCHAR, srvversion VARCHAR, srvacl VARCHAR[], srvoptions VARCHAR[]",
+    ),
+    (
+        "pg_foreign_data_wrapper",
+        "oid BIGINT, fdwname VARCHAR, fdwowner BIGINT, fdwhandler BIGINT, fdwvalidator BIGINT, fdwacl VARCHAR[], fdwoptions VARCHAR[]",
+    ),
+    (
+        "pg_user_mappings",
+        "umid BIGINT, srvid BIGINT, srvname VARCHAR, umuser BIGINT, usename VARCHAR, umoptions VARCHAR[]",
+    ),
+    (
+        "pg_auth_members",
+        "oid BIGINT, roleid BIGINT, member BIGINT, grantor BIGINT, admin_option BOOLEAN, inherit_option BOOLEAN, set_option BOOLEAN",
+    ),
+    (
+        "pg_db_role_setting",
+        "setdatabase BIGINT, setrole BIGINT, setconfig VARCHAR[]",
+    ),
+    (
+        "pg_default_acl",
+        "oid BIGINT, defaclrole BIGINT, defaclnamespace BIGINT, defaclobjtype VARCHAR, defaclacl VARCHAR[]",
+    ),
+    (
+        "pg_language",
+        "oid BIGINT, lanname VARCHAR, lanowner BIGINT, lanispl BOOLEAN, lanpltrusted BOOLEAN, lanplcallfoid BIGINT, laninline BIGINT, lanvalidator BIGINT, lanacl VARCHAR[]",
+    ),
+    (
+        "pg_cast",
+        "oid BIGINT, castsource BIGINT, casttarget BIGINT, castfunc BIGINT, castcontext VARCHAR, castmethod VARCHAR",
+    ),
+    (
+        "pg_conversion",
+        "oid BIGINT, conname VARCHAR, connamespace BIGINT, conowner BIGINT, conforencoding INTEGER, contoencoding INTEGER, conproc BIGINT, condefault BOOLEAN",
+    ),
+    (
+        "pg_operator",
+        "oid BIGINT, oprname VARCHAR, oprnamespace BIGINT, oprowner BIGINT, oprkind VARCHAR, oprcanmerge BOOLEAN, oprcanhash BOOLEAN, oprleft BIGINT, oprright BIGINT, oprresult BIGINT, oprcom BIGINT, oprnegate BIGINT, oprcode BIGINT, oprrest BIGINT, oprjoin BIGINT",
+    ),
+    (
+        "pg_opclass",
+        "oid BIGINT, opcmethod BIGINT, opcname VARCHAR, opcnamespace BIGINT, opcowner BIGINT, opcfamily BIGINT, opcintype BIGINT, opcdefault BOOLEAN, opckeytype BIGINT",
+    ),
+    (
+        "pg_opfamily",
+        "oid BIGINT, opfmethod BIGINT, opfname VARCHAR, opfnamespace BIGINT, opfowner BIGINT",
+    ),
+    (
+        "pg_largeobject_metadata",
+        "oid BIGINT, lomowner BIGINT, lomacl VARCHAR[]",
+    ),
+    (
+        "pg_cursors",
+        "name VARCHAR, statement VARCHAR, is_holdable BOOLEAN, is_binary BOOLEAN, is_scrollable BOOLEAN, creation_time TIMESTAMPTZ",
+    ),
+    (
+        "pg_ts_config",
+        "oid BIGINT, cfgname VARCHAR, cfgnamespace BIGINT, cfgowner BIGINT, cfgparser BIGINT",
+    ),
+    (
+        "pg_ts_dict",
+        "oid BIGINT, dictname VARCHAR, dictnamespace BIGINT, dictowner BIGINT, dicttemplate BIGINT, dictinitoption VARCHAR",
+    ),
+    (
+        "pg_ts_parser",
+        "oid BIGINT, prsname VARCHAR, prsnamespace BIGINT, prsstart BIGINT, prstoken BIGINT, prsend BIGINT, prsheadline BIGINT, prslextype BIGINT",
+    ),
+    (
+        "pg_ts_template",
+        "oid BIGINT, tmplname VARCHAR, tmplnamespace BIGINT, tmplinit BIGINT, tmpllexize BIGINT",
+    ),
+];
+
+/// What a Postgres type without a PintailDB one is cast to: an OID is a number here.
+fn pg_type(name: &str) -> Option<&'static str> {
+    match name {
+        "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" | "regrole" | "regoper" => Some("BIGINT"),
+        "name" => Some("VARCHAR"),
+        _ => None,
+    }
+}
+
+/// The PintailDB function that does what a Postgres one of another name does.
+fn renamed(name: &str) -> Option<&'static str> {
+    match name {
+        "json_build_object" | "jsonb_build_object" => Some("json_object"),
+        // the TEMP macros may not be called current_database and version: the views of pg_catalog call those
+        "current_database" => Some("pg_client_database"),
+        "version" => Some("pg_postgres_version"),
+        _ => None,
+    }
+}
+
+/// The words that may follow a table in FROM and are not its alias.
+const CLAUSE_WORDS: &[&str] = &[
+    "where",
+    "join",
+    "left",
+    "right",
+    "inner",
+    "outer",
+    "full",
+    "cross",
+    "natural",
+    "on",
+    "using",
+    "group",
+    "order",
+    "limit",
+    "offset",
+    "having",
+    "union",
+    "except",
+    "intersect",
+    "window",
+    "qualify",
+    "lateral",
+    "for",
+    "fetch",
+    "returning",
+    "tablesample",
+];
+
+/// Whether `name` is one of the table macros of [`setup`].
+fn is_table(name: &str) -> bool {
+    TABLES.contains(&name) || EMPTY_TABLES.iter().any(|(table, _)| *table == name)
+}
+
+/// The settings only Postgres has: `SET` keeps them for `SHOW`, and changes nothing. With what `SHOW` says before a
+/// `SET`; keys are lowercase.
+const POSTGRES_SETTINGS: &[(&str, &str)] = &[
+    ("application_name", ""),
+    ("bytea_output", "hex"),
+    ("client_encoding", "UTF8"),
+    ("client_min_messages", "notice"),
+    ("datestyle", "ISO, MDY"),
+    ("default_transaction_isolation", "repeatable read"),
+    ("default_transaction_read_only", "off"),
+    ("extra_float_digits", "1"),
+    ("geqo", "on"),
+    ("idle_in_transaction_session_timeout", "0"),
+    ("integer_datetimes", "on"),
+    ("intervalstyle", "postgres"),
+    ("is_superuser", "on"),
+    ("jit", "off"),
+    ("lc_collate", "C"),
+    ("lc_ctype", "C"),
+    ("lc_messages", "C"),
+    ("lc_monetary", "C"),
+    ("lc_numeric", "C"),
+    ("lc_time", "C"),
+    ("lock_timeout", "0"),
+    ("max_identifier_length", "63"),
+    ("row_security", "on"),
+    ("server_encoding", "UTF8"),
+    ("server_version", POSTGRES_VERSION),
+    ("server_version_num", "160000"),
+    ("standard_conforming_strings", "on"),
+    ("statement_timeout", "0"),
+    ("synchronous_commit", "on"),
+    ("timezone", "UTC"),
+    ("transaction_isolation", "repeatable read"),
+    ("transaction_read_only", "off"),
+];
+
+/// What the server does with a statement.
+#[derive(Debug, PartialEq)]
+pub enum Translated<'a> {
+    /// run this SQL instead
+    Sql(Cow<'a, str>),
+    /// a `SET` or `RESET` of a Postgres setting, answered with this command tag and not run
+    Done(&'static str),
+}
+
+/// The Postgres settings a session has set.
+#[derive(Debug, Default)]
+pub struct Settings(HashMap<String, String>);
+
+/// `statement` as PintailDB can run it: a `SET`, `RESET` or `SHOW` of a Postgres setting is answered here, and a
+/// query of the catalog uses the session's macros.
+pub fn translate<'a>(statement: &'a str, settings: &mut Settings) -> Translated<'a> {
+    let tokens = tokenize(statement);
+    let words: Vec<&Token> = tokens.iter().filter(|t| !t.is_blank()).collect();
+    if let Some(answer) = setting(statement, &words, settings) {
+        return answer;
+    }
+    Translated::Sql(rewrite(statement, &tokens))
+}
+
+/// The statements of `sql`: split at the semicolons outside strings, quoted names and comments, without the empty
+/// ones. PintailDB's own splitter would need to parse them, and Postgres clients send what it can't parse until
+/// [`translate`] rewrites it.
+pub fn split(sql: &str) -> Vec<&str> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    for token in tokenize(sql) {
+        if !token.blank && token.text(sql) == ";" {
+            statements.push(&sql[start..token.end]);
+            start = token.end;
+        }
+    }
+    statements.push(&sql[start..]);
+    statements
+        .into_iter()
+        .filter(|statement| tokenize(statement).iter().any(|t| !t.blank && t.text(statement) != ";"))
+        .map(str::trim)
+        .collect()
+}
+
+/// `SET`, `RESET` and `SHOW` of a Postgres setting.
+fn setting<'a>(statement: &str, words: &[&Token], settings: &mut Settings) -> Option<Translated<'a>> {
+    let word = |i: usize| words.get(i).map(|t| t.text(statement).to_ascii_lowercase());
+    let first = word(0)?;
+    match first.as_str() {
+        "set" => {
+            // SET [SESSION | LOCAL] name {TO | =} value, and SET TIME ZONE value
+            let mut at = 1;
+            if matches!(word(1).as_deref(), Some("session" | "local")) {
+                at = 2;
+            }
+            let (name, value_at) = if word(at).as_deref() == Some("time") && word(at + 1).as_deref() == Some("zone") {
+                ("timezone".to_string(), at + 2)
+            } else {
+                let name = word(at)?;
+                match word(at + 1).as_deref() {
+                    Some("to" | "=") => (name, at + 2),
+                    _ => return None,
+                }
+            };
+            known(&name)?;
+            let start = words.get(value_at)?.start;
+            let end = words.last()?.end;
+            let value = statement[start..end].trim_end_matches(';').trim();
+            settings.0.insert(name, unquote(value));
+            Some(Translated::Done("SET"))
+        }
+        "reset" => {
+            let name = word(1)?;
+            if name == "all" {
+                settings.0.clear();
+                return Some(Translated::Done("RESET"));
+            }
+            known(&name)?;
+            settings.0.remove(&name);
+            Some(Translated::Done("RESET"))
+        }
+        "show" => {
+            let rest: Vec<String> = (1..words.len()).filter_map(word).filter(|w| w != ";").collect();
+            // the column is named as Postgres names it
+            let (name, column) = match rest.join(" ").as_str() {
+                "transaction isolation level" => {
+                    ("transaction_isolation".to_string(), "transaction_isolation".to_string())
+                }
+                "time zone" => ("timezone".to_string(), "TimeZone".to_string()),
+                one if rest.len() == 1 => (
+                    one.to_string(),
+                    words.get(1)?.text(statement).trim_matches('"').to_string(),
+                ),
+                _ => return None,
+            };
+            let default = known(&name)?;
+            let value = settings.0.get(&name).map_or(default, String::as_str);
+            Some(Translated::Sql(Cow::Owned(format!(
+                "SELECT {} AS {}",
+                quote_literal(value),
+                quote_identifier(&column)
+            ))))
+        }
+        _ => None,
+    }
+}
+
+/// The default of a Postgres setting, if `name` is one.
+fn known(name: &str) -> Option<&'static str> {
+    POSTGRES_SETTINGS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, default)| *default)
+}
+
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].replace("''", "'")
+    } else {
+        value.to_string()
+    }
+}
+
+fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// `statement` with its catalog references pointed at the session's macros.
+fn rewrite<'a>(statement: &'a str, tokens: &[Token]) -> Cow<'a, str> {
+    // the significant tokens, by their index in `tokens`
+    let significant: Vec<usize> = (0..tokens.len()).filter(|&i| !tokens[i].is_blank()).collect();
+    let text = |k: usize| significant.get(k).map_or("", |&i| tokens[i].text(statement));
+    let lower = |k: usize| text(k).to_ascii_lowercase();
+    // (start, end, replacement) in `statement`, in order
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let span = |from: usize, to: usize| (tokens[significant[from]].start, tokens[significant[to]].end);
+    let mut k = 0;
+    while k < significant.len() {
+        let word = lower(k);
+        // ::pg_catalog.text → ::text; ::regclass → ::BIGINT (an OID is a number here)
+        if word == ":" && text(k + 1) == ":" {
+            // 'orders'::regclass and 'int4'::regtype are looked up by name; 'array_in'::regproc has no OID here
+            let type_at = if lower(k + 2) == "pg_catalog" && text(k + 3) == "." {
+                k + 4
+            } else {
+                k + 2
+            };
+            let literal = k > 0 && text(k - 1).starts_with('\'');
+            let lookup = match lower(type_at).as_str() {
+                "regclass" => Some("pg_regclass"),
+                "regtype" => Some("pg_regtype"),
+                "regproc" | "regprocedure" | "regnamespace" | "regrole" | "regoper" => Some("TRY_CAST"),
+                _ => None,
+            };
+            if let (true, Some(lookup)) = (literal, lookup) {
+                let (start, end) = span(k - 1, type_at);
+                let call = if lookup == "TRY_CAST" {
+                    format!("TRY_CAST({} AS BIGINT)", text(k - 1))
+                } else {
+                    format!("{lookup}({})", text(k - 1))
+                };
+                edits.push((start, end, call));
+                k = type_at + 1;
+                continue;
+            }
+            let qualified = lower(k + 2) == "pg_catalog" && text(k + 3) == ".";
+            let name_at = if qualified { k + 4 } else { k + 2 };
+            let name = lower(name_at);
+            let replacement = match pg_type(&name) {
+                Some(mapped) => Some(mapped.to_string()),
+                None if qualified => Some(text(name_at).to_string()),
+                None => None,
+            };
+            if let Some(replacement) = replacement {
+                let (start, end) = span(k + 2, name_at);
+                edits.push((start, end, replacement));
+                k = name_at + 1;
+                continue;
+            }
+        }
+        // COLLATE pg_catalog.default, COLLATE "default", COLLATE pg_catalog."default"
+        if word == "collate" {
+            let qualified = lower(k + 1) == "pg_catalog" && text(k + 2) == ".";
+            let name = if qualified { k + 3 } else { k + 1 };
+            if matches!(text(name), "default" | "\"default\"" | "DEFAULT") {
+                let (start, end) = span(k, name);
+                edits.push((start, end, String::new()));
+                k = name + 1;
+                continue;
+            }
+        }
+        // OPERATOR(pg_catalog.~) → ~
+        if word == "operator"
+            && text(k + 1) == "("
+            && lower(k + 2) == "pg_catalog"
+            && text(k + 3) == "."
+            && let Some(close) = (k + 4..significant.len()).find(|&j| text(j) == ")")
+        {
+            let operator: String = (k + 4..close).map(text).collect();
+            let (start, end) = span(k, close);
+            edits.push((start, end, operator));
+            k = close + 1;
+            continue;
+        }
+        // CAST(x AS pg_catalog.text) → CAST(x AS text); CAST(x AS regclass) → CAST(x AS BIGINT)
+        if word == "as" {
+            let qualified = lower(k + 1) == "pg_catalog" && text(k + 2) == ".";
+            let type_at = if qualified { k + 3 } else { k + 1 };
+            // the type of a CAST is followed by its ")"; an alias called name is left alone
+            let cast_type = text(type_at + 1) == ")";
+            let replacement = match cast_type.then(|| pg_type(&lower(type_at))).flatten() {
+                Some(mapped) => Some(mapped.to_string()),
+                None if qualified && type_at < significant.len() => Some(text(type_at).to_string()),
+                None => None,
+            };
+            if let Some(replacement) = replacement {
+                let (start, end) = span(k + 1, type_at);
+                edits.push((start, end, replacement));
+                k = type_at + 1;
+                continue;
+            }
+        }
+        let qualified = word == "pg_catalog" && text(k + 1) == "." && k + 2 < significant.len();
+        let (name_at, from) = if qualified { (k + 2, k) } else { (k, k) };
+        let name = lower(name_at);
+        let after_dot = !qualified && k > 0 && text(k - 1) == ".";
+        let called = text(name_at + 1) == "(";
+        // pg_catalog.pg_class.relname → pg_class.relname: the table may have become pg_class()
+        if qualified && text(name_at + 1) == "." {
+            let (start, end) = span(from, name_at);
+            edits.push((start, end, text(name_at).to_string()));
+            k = name_at + 1;
+            continue;
+        }
+        // information_schema._pg_expandarray( → _pg_expandarray(
+        if word == "information_schema" && text(k + 1) == "." && lower(k + 2) == "_pg_expandarray" {
+            let (start, end) = span(k, k + 2);
+            edits.push((start, end, "_pg_expandarray".into()));
+            k += 3;
+            continue;
+        }
+        if qualified && called {
+            // pg_catalog.f( → f(: the search path has pg_catalog, and also finds the TEMP macros of SETUP and the
+            // functions in main (unnest)
+            let (start, end) = span(from, name_at);
+            edits.push((start, end, renamed(&name).unwrap_or(text(name_at)).to_string()));
+            k = name_at + 1;
+            continue;
+        }
+        // current_catalog, a word without parentheses
+        if !after_dot && !qualified && !called && name == "current_catalog" {
+            let (start, end) = span(k, k);
+            edits.push((start, end, "pg_client_database()".into()));
+            k += 1;
+            continue;
+        }
+        if !after_dot
+            && !qualified
+            && called
+            && let Some(renamed) = renamed(&name)
+        {
+            let (start, end) = span(k, k);
+            edits.push((start, end, renamed.to_string()));
+            k += 1;
+            continue;
+        }
+        if !after_dot && is_table(&name) && !called && text(name_at + 1) != "." {
+            // a table, where a FROM or JOIN names one
+            let previous = if from > 0 { lower(from - 1) } else { String::new() };
+            if matches!(previous.as_str(), "from" | "join" | ",") {
+                // a call has no name of its own: pg_catalog.pg_class.relname needs one
+                let next = lower(name_at + 1);
+                let aliased = next == "as"
+                    || (next.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '"')
+                        && !CLAUSE_WORDS.contains(&next.as_str()));
+                let (start, end) = span(from, name_at);
+                let call = if aliased {
+                    format!("{name}()")
+                } else {
+                    format!("{name}() AS {name}")
+                };
+                edits.push((start, end, call));
+                k = name_at + 1;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    if edits.is_empty() {
+        return Cow::Borrowed(statement);
+    }
+    let mut out = String::with_capacity(statement.len() + 16);
+    let mut at = 0;
+    for (start, end, replacement) in edits {
+        out.push_str(&statement[at..start]);
+        out.push_str(&replacement);
+        at = end;
+    }
+    out.push_str(&statement[at..]);
+    Cow::Owned(out)
+}
+
+/// A token of SQL text, by its byte range.
+#[derive(Debug, Clone, Copy)]
+struct Token {
+    start: usize,
+    end: usize,
+    blank: bool,
+}
+
+impl Token {
+    fn text<'a>(&self, sql: &'a str) -> &'a str {
+        &sql[self.start..self.end]
+    }
+
+    /// whitespace or a comment
+    fn is_blank(&self) -> bool {
+        self.blank
+    }
+}
+
+/// Splits SQL into words, numbers, strings (`'...'`, `E'...'`, `$tag$...$tag$`), quoted names, comments, whitespace
+/// and single characters. Enough to tell what is a name and what is text; not a parser.
+fn tokenize(sql: &str) -> Vec<Token> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let token = |start: usize, end: usize, blank: bool| Token { start, end, blank };
+    while i < bytes.len() {
+        let start = i;
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            tokens.push(token(start, i, true));
+        } else if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            tokens.push(token(start, i, true));
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            tokens.push(token(start, i, true));
+        } else if c == b'\'' || ((c == b'e' || c == b'E') && bytes.get(i + 1) == Some(&b'\'')) {
+            // a string; E'...' takes backslash escapes
+            let escapes = c != b'\'';
+            i += if escapes { 2 } else { 1 };
+            while i < bytes.len() {
+                if escapes && bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(token(start, i.min(bytes.len()), false));
+        } else if c == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(token(start, i.min(bytes.len()), false));
+        } else if c == b'$'
+            && let Some(len) = dollar_tag(&bytes[i..])
+        {
+            // $tag$ ... $tag$
+            let tag = &sql[i..i + len];
+            let body = i + len;
+            i = sql[body..].find(tag).map_or(bytes.len(), |at| body + at + len);
+            tokens.push(token(start, i, false));
+        } else if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$' || bytes[i] >= 0x80)
+            {
+                i += 1;
+            }
+            tokens.push(token(start, i, false));
+        } else if c.is_ascii_digit() {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+                i += 1;
+            }
+            tokens.push(token(start, i, false));
+        } else {
+            // one character; a multi-byte one is whole
+            i += sql[i..].chars().next().map_or(1, char::len_utf8);
+            tokens.push(token(start, i, false));
+        }
+    }
+    tokens
+}
+
+/// The length of a `$tag$` at the start of `bytes`, if one is there.
+fn dollar_tag(bytes: &[u8]) -> Option<usize> {
+    let end = bytes[1..].iter().position(|&b| b == b'$')? + 1;
+    bytes[1..end]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .then_some(end + 1)
+        .filter(|_| !bytes.get(1).is_some_and(u8::is_ascii_digit))
+}
+
+/// [`SETUP`] with the version clients are told, and the name of the database they connected to.
+pub fn setup(database: &str) -> String {
+    let mut sql = SETUP
+        .replace(
+            "__VERSION__",
+            &format!(
+                "PostgreSQL {POSTGRES_VERSION} (PintailDB {}), compiled by Rust, 64-bit",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        // an in-memory database is `memory` in the catalog: clients look for the name they connected with
+        .replace("__DATABASE__", &quote_literal(database));
+    for (name, columns) in EMPTY_TABLES {
+        let columns: Vec<String> = columns
+            .split(", ")
+            .map(|column| {
+                let (column, kind) = column.split_once(' ').expect("a column and its type");
+                format!("NULL::{kind} AS {column}")
+            })
+            .collect();
+        sql.push_str(&format!(
+            "CREATE OR REPLACE TEMP MACRO {name}() AS TABLE SELECT {} WHERE false;\n",
+            columns.join(", ")
+        ));
+    }
+    sql
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sql(statement: &str) -> String {
+        match translate(statement, &mut Settings::default()) {
+            Translated::Sql(sql) => sql.into_owned(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn catalog_references_point_at_the_session_macros() {
+        assert_eq!(
+            sql("SELECT pg_catalog.pg_get_userbyid(c.relowner) FROM pg_catalog.pg_roles r, pg_user u"),
+            "SELECT pg_get_userbyid(c.relowner) FROM pg_roles() r, pg_user() u"
+        );
+        assert_eq!(
+            sql("SELECT * FROM pg_catalog.pg_database d JOIN pg_database e ON true"),
+            "SELECT * FROM pg_database() d JOIN pg_database() e ON true"
+        );
+        assert_eq!(
+            sql("WHERE c.relname OPERATOR(pg_catalog.~) '^(orders)$' COLLATE pg_catalog.default AND x"),
+            "WHERE c.relname ~ '^(orders)$'  AND x"
+        );
+        assert_eq!(
+            sql("SELECT pg_catalog.version(), version()"),
+            "SELECT pg_postgres_version(), pg_postgres_version()"
+        );
+        assert_eq!(
+            sql("SELECT pg_catalog.format_type(1, 2), pg_catalog.unnest(x), current_database(), current_catalog"),
+            "SELECT format_type(1, 2), unnest(x), pg_client_database(), pg_client_database()"
+        );
+        // a table that becomes a call keeps its name for the columns that use it
+        assert_eq!(
+            sql("SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON true"),
+            "SELECT pg_class.relname FROM pg_class() AS pg_class JOIN pg_catalog.pg_namespace ON true"
+        );
+        assert_eq!(sql("DESCRIBE pg_catalog.pg_class"), "DESCRIBE pg_catalog.pg_class");
+        // what is not a catalog name stays as it is
+        for unchanged in [
+            "SELECT 'pg_catalog.pg_roles', \"pg_roles\" FROM t",
+            "SELECT version, s.pg_roles FROM s -- pg_catalog.pg_roles",
+            "SELECT $$ FROM pg_roles $$, E'it\\'s pg_roles'",
+            "SELECT x COLLATE nocase",
+        ] {
+            assert_eq!(sql(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn postgres_types_become_pintail_types() {
+        assert_eq!(
+            sql("SELECT c.reloftype::pg_catalog.regtype::pg_catalog.text, a::name, x::int4"),
+            "SELECT c.reloftype::BIGINT::text, a::VARCHAR, x::int4"
+        );
+        assert_eq!(
+            sql("WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND t = 'int4'::regtype"),
+            "WHERE d.classid = pg_regclass('pg_catalog.pg_class') AND t = pg_regtype('int4')"
+        );
+        assert_eq!(
+            sql("SELECT typinput='array_in'::regproc"),
+            "SELECT typinput=TRY_CAST('array_in' AS BIGINT)"
+        );
+        assert_eq!(
+            sql("SELECT CAST('*' AS pg_catalog.text), CAST(CAST(a AS REGCLASS) AS TEXT), x AS name, y AS regclass"),
+            "SELECT CAST('*' AS text), CAST(CAST(a AS BIGINT) AS TEXT), x AS name, y AS regclass"
+        );
+        assert_eq!(
+            sql("SELECT json_build_object('a', 1), (information_schema._pg_expandarray(i.indkey)).n"),
+            "SELECT json_object('a', 1), (_pg_expandarray(i.indkey)).n"
+        );
+    }
+
+    #[test]
+    fn setup_makes_the_empty_tables_and_names_the_database() {
+        let sql = setup("it's");
+        assert!(sql.contains("pg_client_database() AS 'it''s';"), "{sql}");
+        assert!(sql.contains(
+            "CREATE OR REPLACE TEMP MACRO pg_inherits() AS TABLE SELECT NULL::BIGINT AS inhrelid, NULL::BIGINT AS \
+             inhparent, NULL::INTEGER AS inhseqno, NULL::BOOLEAN AS inhdetachpending WHERE false;"
+        ));
+        assert!(!sql.contains("__"), "a placeholder is left");
+        assert_eq!(
+            translate("SELECT * FROM pg_trigger t", &mut Settings::default()),
+            Translated::Sql(Cow::Borrowed("SELECT * FROM pg_trigger() t"))
+        );
+    }
+
+    #[test]
+    fn statements_split_at_their_semicolons() {
+        assert_eq!(
+            split("SELECT ';'; -- a; comment\nSELECT $$;$$;;  SELECT \"a;b\""),
+            ["SELECT ';';", "-- a; comment\nSELECT $$;$$;", "SELECT \"a;b\""]
+        );
+        assert!(split("  ;  -- nothing\n").is_empty());
+    }
+
+    #[test]
+    fn postgres_settings_are_kept_for_show() {
+        let mut settings = Settings::default();
+        let mut run = |statement: &str| match translate(statement, &mut settings) {
+            Translated::Sql(sql) => sql.into_owned(),
+            Translated::Done(tag) => tag.to_string(),
+        };
+        assert_eq!(run("SHOW application_name"), "SELECT '' AS \"application_name\"");
+        assert_eq!(run("SET application_name = 'PostgreSQL JDBC Driver'"), "SET");
+        assert_eq!(run("SET SESSION extra_float_digits TO 3"), "SET");
+        assert_eq!(run("SET TIME ZONE 'UTC';"), "SET");
+        assert_eq!(
+            run("show APPLICATION_NAME"),
+            "SELECT 'PostgreSQL JDBC Driver' AS \"APPLICATION_NAME\""
+        );
+        assert_eq!(run("SHOW extra_float_digits"), "SELECT '3' AS \"extra_float_digits\"");
+        assert_eq!(
+            run("SHOW TRANSACTION ISOLATION LEVEL"),
+            "SELECT 'repeatable read' AS \"transaction_isolation\""
+        );
+        assert_eq!(run("RESET application_name"), "RESET");
+        assert_eq!(run("SHOW application_name"), "SELECT '' AS \"application_name\"");
+        // PintailDB's own settings go to PintailDB
+        assert_eq!(run("SET default_order = 'DESC'"), "SET default_order = 'DESC'");
+        assert_eq!(run("SHOW TABLES"), "SHOW TABLES");
+    }
+}

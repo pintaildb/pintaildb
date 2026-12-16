@@ -1,0 +1,413 @@
+// Ported from azure-ext/src/azure_storage_account_client.cpp (`ConnectToBlobStorageAccount`,
+// `ConnectToDfsStorageAccount`, `GetBlobStorageAccountClient*`, `GetDfsStorageAccountClient*`,
+// `GetTransportOptions`, `ConnectionStringMatchStorageAccountName`, `AccountUrl`) and the Azure SDK's
+// `_internal::ParseConnectionString`, at the commit cpp-baseline/.github/config/extensions/azure.cmake pins
+// @ rust-port-baseline
+//
+//! Where a path's requests go and what signs them: the best `azure` secret for the path and its provider, else the
+//! `azure_*` settings. The result is an [`Account`]: the service URL (Blob Storage's or ADLS Gen2's) and the
+//! [`Credential`]. Tokens are not asked for here but by the first request, as the SDK does, so that an error of the
+//! identity provider is the file system's "could not open file" error.
+
+use crate::credentials::{self, CachedToken, Credential, IdentityId};
+use crate::url::{BLOB_PREFIXES, DFS_PREFIXES, ParsedUrl};
+use base64::Engine;
+use pintaildb_common::file_system::{FileOpener, SecretValues};
+use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_httpfs::client::HttpParams;
+
+const DEFAULT_BLOB_ENDPOINT: &str = "blob.core.windows.net";
+const DEFAULT_DFS_ENDPOINT: &str = "dfs.core.windows.net";
+
+/// Azurite's well-known account and key (`UseDevelopmentStorage=true`).
+const DEVELOPMENT_ACCOUNT: &str = "devstoreaccount1";
+const DEVELOPMENT_KEY: &str =
+    "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+
+/// Blob Storage or ADLS Gen2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    Blob,
+    Dfs,
+}
+
+/// A storage account's service client (`BlobServiceClient`, `DataLakeServiceClient`).
+#[derive(Debug, Clone)]
+pub struct Account {
+    /// the service URL, without a trailing `/`: `https://<account>.<endpoint>`, or a connection string's endpoint
+    pub url: String,
+    pub credential: Credential,
+    pub params: HttpParams,
+}
+
+impl Account {
+    /// The URL of `path` in `container`, percent-encoded.
+    pub fn url_of(&self, container: &str, path: &str) -> String {
+        if path.is_empty() {
+            format!("{}/{}", self.url, crate::rest::encode_path(container))
+        } else {
+            format!(
+                "{}/{}/{}",
+                self.url,
+                crate::rest::encode_path(container),
+                crate::rest::encode_path(path)
+            )
+        }
+    }
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidInput, message)
+}
+
+/// `TryGetCurrentSetting(...).ToString()`: the setting as text, empty where it is unset or NULL.
+pub fn setting(opener: &dyn FileOpener, name: &str) -> String {
+    opener
+        .setting(name)
+        .filter(|value| !value.is_null())
+        .and_then(|value| value.try_to_string().ok())
+        .unwrap_or_default()
+}
+
+/// A secret's key as text, `None` where it is not set (`TryGetValue(...).IsNull()`).
+fn secret_value(secret: &SecretValues, key: &str) -> Option<String> {
+    secret
+        .values
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_null())
+        .and_then(|value| value.try_to_string().ok())
+}
+
+/// `TryGetValue(key, error_on_missing = true)`.
+fn required_secret_value(secret: &SecretValues, key: &str) -> Result<String> {
+    secret_value(secret, key).ok_or_else(|| {
+        invalid(format!(
+            "Failed to fetch key '{key}' from secret '{}' of type '{}'",
+            secret.name, secret.secret_type
+        ))
+    })
+}
+
+/// `ConnectionStringMatchStorageAccountName`.
+fn connection_string_matches(connection_string: &str, account: &str) -> Result<bool> {
+    let at = connection_string
+        .find("AccountName=")
+        .ok_or_else(|| invalid("A invalid connection string has been provided."))?;
+    Ok(connection_string[at + 12..].starts_with(account))
+}
+
+/// `_internal::ParseConnectionString`: the endpoint of `service` and the credential a connection string gives.
+fn from_connection_string(connection_string: &str, service: Service, params: HttpParams) -> Result<Account> {
+    let mut values: Vec<(String, String)> = Vec::new();
+    for pair in connection_string.split(';').filter(|pair| !pair.trim().is_empty()) {
+        let (name, value) = pair
+            .split_once('=')
+            .ok_or_else(|| invalid("Invalid connection string."))?;
+        values.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    let get = |name: &str| {
+        values
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.is_empty())
+    };
+    let development = get("UseDevelopmentStorage").is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let (account, key) = if development {
+        (Some(DEVELOPMENT_ACCOUNT.to_string()), Some(DEVELOPMENT_KEY.to_string()))
+    } else {
+        (get("AccountName"), get("AccountKey"))
+    };
+    let protocol = get("DefaultEndpointsProtocol").unwrap_or_else(|| "https".to_string());
+    let suffix = get("EndpointSuffix").unwrap_or_else(|| "core.windows.net".to_string());
+    let (endpoint_key, kind) = match service {
+        Service::Blob => ("BlobEndpoint", "blob"),
+        Service::Dfs => ("DfsEndpoint", "dfs"),
+    };
+    let url = if let Some(endpoint) = get(endpoint_key) {
+        endpoint
+    } else if development && service == Service::Blob {
+        format!("http://127.0.0.1:10000/{DEVELOPMENT_ACCOUNT}")
+    } else if let Some(account) = &account {
+        format!("{protocol}://{account}.{kind}.{suffix}")
+    } else {
+        return Err(invalid("Cannot find account name in connection string."));
+    };
+    let credential = if let (Some(account), Some(key)) = (&account, &key) {
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(key)
+            .map_err(|_| invalid("Invalid connection string: the account key is not base64."))?;
+        Credential::SharedKey {
+            account: account.clone(),
+            key,
+        }
+    } else if let Some(sas) = get("SharedAccessSignature") {
+        Credential::Sas(sas)
+    } else {
+        Credential::Anonymous
+    };
+    Ok(Account {
+        url: url.trim_end_matches('/').to_string(),
+        credential,
+        params,
+    })
+}
+
+/// `AccountUrl`.
+fn account_url(account: &str, endpoint: &str) -> String {
+    format!("https://{account}.{endpoint}")
+}
+
+/// `GetTransportOptions`: `azure_transport_option_type` must be one the SDK knows; the client is pintaildb-httpfs's
+/// either way. A proxy is refused, as the client cannot use one yet.
+fn transport(opener: &dyn FileOpener, proxy: &str) -> Result<HttpParams> {
+    let transport = setting(opener, "azure_transport_option_type");
+    if !transport.is_empty() && transport != "default" && transport != "curl" {
+        return Err(invalid(format!(
+            "transport_option_type cannot take value '{transport}'"
+        )));
+    }
+    if !proxy.is_empty() {
+        return Err(Error::new(
+            ErrorKind::NotImplemented,
+            format!("Azure: requests through an HTTP proxy ('{proxy}') are not supported yet"),
+        ));
+    }
+    Ok(pintaildb_httpfs::HttpFileSystem::params(opener))
+}
+
+/// The proxy a secret names. (The SDK falls back on `HTTP_PROXY`; that is left aside here, as for the settings.)
+fn secret_proxy(secret: &SecretValues) -> String {
+    secret_value(secret, "http_proxy").unwrap_or_default()
+}
+
+/// The proxy the settings name, where it is not the environment's `HTTP_PROXY` (its default).
+fn settings_proxy(opener: &dyn FileOpener) -> String {
+    let proxy = setting(opener, "azure_http_proxy");
+    let environment = std::env::var("HTTP_PROXY").unwrap_or_default();
+    if proxy == environment { String::new() } else { proxy }
+}
+
+/// `AccountUrl(secret, default_endpoint)`, or the URL's own account where it names one.
+fn secret_account_url(secret: &SecretValues, parsed: &ParsedUrl, default_endpoint: &str) -> Result<String> {
+    if parsed.is_fully_qualified {
+        return Ok(account_url(&parsed.storage_account_name, &parsed.endpoint));
+    }
+    let endpoint = secret_value(secret, "endpoint").unwrap_or_else(|| default_endpoint.to_string());
+    Ok(account_url(&required_secret_value(secret, "account_name")?, &endpoint))
+}
+
+/// A token credential shared across queries by `key`.
+fn token(key: String, source: Box<dyn credentials::TokenSource>) -> Credential {
+    Credential::Token(CachedToken::shared(key, source))
+}
+
+/// `GetBlobStorageAccountClient(opener, secret, url)` and `GetDfsStorageAccountClient`: by the secret's provider.
+fn from_secret(
+    opener: &dyn FileOpener,
+    secret: &SecretValues,
+    parsed: &ParsedUrl,
+    service: Service,
+) -> Result<Account> {
+    let params = transport(opener, &secret_proxy(secret))?;
+    let default_endpoint = match service {
+        Service::Blob => DEFAULT_BLOB_ENDPOINT,
+        Service::Dfs => DEFAULT_DFS_ENDPOINT,
+    };
+    let credential = match secret.provider.as_str() {
+        "config" => {
+            if let Some(connection_string) = secret_value(secret, "connection_string") {
+                if parsed.is_fully_qualified
+                    && !connection_string_matches(&connection_string, &parsed.storage_account_name)?
+                {
+                    return Err(invalid(format!(
+                        "The provided connection string does not match the storage account named {}",
+                        parsed.storage_account_name
+                    )));
+                }
+                return from_connection_string(&connection_string, service, params);
+            }
+            // no connection string: a public account
+            Credential::Anonymous
+        }
+        "credential_chain" => {
+            let chain = secret_value(secret, "chain").unwrap_or_else(|| "default".to_string());
+            token(
+                format!("chain:{chain}"),
+                Box::new(credentials::chain_credential(&chain)?),
+            )
+        }
+        "managed_identity" => {
+            let ids = [
+                secret_value(secret, "client_id").map(IdentityId::ClientId),
+                secret_value(secret, "object_id").map(IdentityId::ObjectId),
+                secret_value(secret, "resource_id").map(IdentityId::ResourceId),
+            ];
+            let mut given = ids.into_iter().flatten();
+            let id = given.next().unwrap_or_default();
+            if given.next().is_some() {
+                return Err(invalid(
+                    "Only 1 of client_id, object_id, or resource_id, may be specified with provider managed_identity",
+                ));
+            }
+            token(
+                format!("managed_identity:{id:?}"),
+                Box::new(credentials::ManagedIdentity(id)),
+            )
+        }
+        "service_principal" => {
+            let tenant_id = required_secret_value(secret, "tenant_id")?;
+            let client_id = required_secret_value(secret, "client_id")?;
+            if let Some(client_secret) = secret_value(secret, "client_secret") {
+                token(
+                    format!(
+                        "client_secret:{tenant_id}:{client_id}:{}",
+                        credentials::fingerprint(&client_secret)
+                    ),
+                    Box::new(credentials::ClientSecret {
+                        tenant_id,
+                        client_id,
+                        client_secret,
+                    }),
+                )
+            } else if let Some(certificate_path) = secret_value(secret, "client_certificate_path") {
+                token(
+                    format!("client_certificate:{tenant_id}:{client_id}:{certificate_path}"),
+                    Box::new(credentials::ClientCertificate {
+                        tenant_id,
+                        client_id,
+                        certificate_path,
+                    }),
+                )
+            } else {
+                return Err(invalid(
+                    "Failed to fetch key 'client_secret' or 'client_certificate_path' from secret \
+                     'service_principal' of type 'azure'",
+                ));
+            }
+        }
+        "access_token" => {
+            let access_token = required_secret_value(secret, "access_token")?;
+            token(
+                format!("access_token:{}", credentials::fingerprint(&access_token)),
+                Box::new(credentials::StaticToken(access_token)),
+            )
+        }
+        provider => {
+            return Err(invalid(format!("Unsupported provider type {provider} for azure")));
+        }
+    };
+    Ok(Account {
+        url: secret_account_url(secret, parsed, default_endpoint)?,
+        credential,
+        params,
+    })
+}
+
+/// `GetBlobStorageAccountClient(opener, account, endpoint)`: from the `azure_*` settings, with no secret.
+fn blob_from_settings(opener: &dyn FileOpener, parsed: &ParsedUrl) -> Result<Account> {
+    let params = transport(opener, &settings_proxy(opener))?;
+    let connection_string = setting(opener, "azure_storage_connection_string");
+    if !connection_string.is_empty() && connection_string_matches(&connection_string, &parsed.storage_account_name)? {
+        return from_connection_string(&connection_string, Service::Blob, params);
+    }
+    let endpoint = if parsed.endpoint.is_empty() {
+        Some(setting(opener, "azure_endpoint"))
+            .filter(|endpoint| !endpoint.is_empty())
+            .unwrap_or_else(|| DEFAULT_BLOB_ENDPOINT.to_string())
+    } else {
+        parsed.endpoint.clone()
+    };
+    let account = if parsed.storage_account_name.is_empty() {
+        setting(opener, "azure_account_name")
+    } else {
+        parsed.storage_account_name.clone()
+    };
+    if account.is_empty() {
+        return Err(invalid("No valid Azure credentials found!"));
+    }
+    let chain = setting(opener, "azure_credential_chain");
+    let credential = if chain.is_empty() {
+        Credential::Anonymous
+    } else {
+        token(
+            format!("chain:{chain}"),
+            Box::new(credentials::chain_credential(&chain)?),
+        )
+    };
+    Ok(Account {
+        url: account_url(&account, &endpoint),
+        credential,
+        params,
+    })
+}
+
+/// `LookupSecret`: the best `azure` secret for `path`.
+pub fn lookup_secret(opener: &dyn FileOpener, path: &str) -> Result<Option<SecretValues>> {
+    opener.secret(path, &["azure"])
+}
+
+/// `ConnectToBlobStorageAccount`.
+pub fn connect_blob(opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl) -> Result<Account> {
+    match lookup_secret(opener, path)? {
+        Some(secret) => from_secret(opener, &secret, parsed, Service::Blob),
+        None => blob_from_settings(opener, parsed),
+    }
+}
+
+/// `ConnectToDfsStorageAccount`.
+pub fn connect_dfs(opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl) -> Result<Account> {
+    if let Some(secret) = lookup_secret(opener, path)? {
+        return from_secret(opener, &secret, parsed, Service::Dfs);
+    }
+    if !parsed.is_fully_qualified {
+        return Err(invalid(format!(
+            "Cannot identify the storage account from path '{path}'. To connect anonymously to a storage account \
+             easier a fully qualified path has to be provided or secret must be created."
+        )));
+    }
+    let params = transport(opener, &settings_proxy(opener))?;
+    Ok(Account {
+        url: account_url(&parsed.storage_account_name, &parsed.endpoint),
+        credential: Credential::Anonymous,
+        params,
+    })
+}
+
+/// The scopes of an `azure` secret made without one (`CreateAzureSecretFromConfig` and the others).
+pub fn default_secret_scope() -> Vec<String> {
+    BLOB_PREFIXES
+        .iter()
+        .chain(DFS_PREFIXES.iter())
+        .map(|prefix| prefix.to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AZURITE: &str = "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:28000/devstoreaccount1;";
+
+    #[test]
+    fn connection_strings() {
+        let account = from_connection_string(AZURITE, Service::Blob, HttpParams::default()).unwrap();
+        assert_eq!(account.url, "http://127.0.0.1:28000/devstoreaccount1");
+        assert!(matches!(&account.credential, Credential::SharedKey { account, .. } if account == "devstoreaccount1"));
+        let account = from_connection_string(AZURITE, Service::Dfs, HttpParams::default()).unwrap();
+        assert_eq!(account.url, "http://devstoreaccount1.dfs.core.windows.net");
+        let sas = "BlobEndpoint=https://acc.blob.core.windows.net/;SharedAccessSignature=sv=2020&sig=abc";
+        let account = from_connection_string(sas, Service::Blob, HttpParams::default()).unwrap();
+        assert_eq!(account.url, "https://acc.blob.core.windows.net");
+        assert!(matches!(&account.credential, Credential::Sas(sas) if sas == "sv=2020&sig=abc"));
+        assert!(connection_string_matches(AZURITE, "devstoreaccount1").unwrap());
+        assert!(connection_string_matches(AZURITE, "").unwrap());
+        assert!(!connection_string_matches(AZURITE, "other").unwrap());
+        assert_eq!(
+            connection_string_matches("x", "y").unwrap_err().message,
+            "A invalid connection string has been provided."
+        );
+    }
+}

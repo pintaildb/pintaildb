@@ -1,19 +1,19 @@
-# The pintail shell
+# The pintaildb shell
 
-`pintail` is the command-line shell of PintailDB. You type SQL and dot commands (such as `.mode` or `.tables`), and
+`pintaildb` is the command-line shell of PintailDB. You type SQL and dot commands (such as `.mode` or `.tables`), and
 it prints each result as a table. It also runs SQL from the command line, from a file or from a pipe, so you can use it
 in scripts. To get it, see [Install](../getting-started/install.md).
 
 ## Start the shell
 
-Run `pintail` with no arguments to open a database in memory. Everything in it is gone when you quit.
+Run `pintaildb` with no arguments to open a database in memory. Everything in it is gone when you quit.
 
 ```bash
-pintail
+pintaildb
 ```
 
 ```text
-v1.0.0 (pintail)
+v0.1.3 (pintaildb)
 Enter ".help" for usage hints.
 ```
 
@@ -23,13 +23,13 @@ Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty 
 To work with a database file, give its name. The shell creates the file if it does not exist.
 
 ```bash
-pintail shop.db
+pintaildb shop.db
 ```
 
 To open a file without changing it, add `-readonly`. Statements that write then fail:
 
 ```bash
-pintail -readonly shop.db -c "INSERT INTO items VALUES (4, 'cup', 3.00)"
+pintaildb -readonly shop.db -c "INSERT INTO items VALUES (4, 'cup', 3.00)"
 ```
 
 ```text
@@ -42,9 +42,11 @@ Invalid Input Error: Cannot execute statement of type "INSERT" on database "shop
 `-c`.
 
 ```bash,run
-pintail shop.db -c "CREATE TABLE items (id INTEGER, name VARCHAR, price DECIMAL(6,2))" \
-                -c "INSERT INTO items VALUES (1, 'pen', 1.50), (2, 'notebook', 4.25), (3, 'bag', 19.99)"
-pintail shop.db -c "SELECT * FROM items"
+pintaildb shop.db \
+    -c "CREATE TABLE items (id INTEGER, name VARCHAR, price DECIMAL(6,2))" \
+    -c "INSERT INTO items VALUES
+            (1, 'pen', 1.50), (2, 'notebook', 4.25), (3, 'bag', 19.99)"
+pintaildb shop.db -c "SELECT * FROM items"
 ```
 
 ```text
@@ -61,7 +63,7 @@ pintail shop.db -c "SELECT * FROM items"
 A second argument after the database name is run as a command too:
 
 ```bash,run
-pintail shop.db "SELECT max(price) FROM items"
+pintaildb shop.db "SELECT max(price) FROM items"
 ```
 
 ```text
@@ -77,7 +79,7 @@ pintail shop.db "SELECT max(price) FROM items"
 
 ```bash,run
 echo "SELECT name, price FROM items ORDER BY price;" > report.sql
-pintail shop.db -f report.sql
+pintaildb shop.db -f report.sql
 ```
 
 ```text
@@ -94,8 +96,8 @@ pintail shop.db -f report.sql
 When the input is not a terminal, the shell reads SQL from it, so you can pipe SQL in or redirect a file:
 
 ```bash,run
-echo "SELECT count(*) AS n FROM items;" | pintail shop.db
-pintail shop.db < report.sql
+echo "SELECT count(*) AS n FROM items;" | pintaildb shop.db
+pintaildb shop.db < report.sql
 ```
 
 ```text
@@ -122,7 +124,7 @@ error. When it reads from a pipe it reports the error and goes on with the next 
 
 ```bash,run
 printf "SELECT 1 AS a;\nSELEC 2;\nSELECT 3 AS c;\n" > bad.sql
-pintail < bad.sql
+pintaildb < bad.sql
 ```
 
 ```text
@@ -133,6 +135,7 @@ pintail < bad.sql
 │     1 │
 └───────┘
 Parser Error: syntax error at or near "SELEC"
+Did you mean "SELECT"?
 
 LINE 1: SELEC 2;
         ^^^^^
@@ -144,12 +147,12 @@ LINE 1: SELEC 2;
 └───────┘
 ```
 
-With `pintail -bail < bad.sql`, the output stops after the error.
+With `pintaildb -bail < bad.sql`, the output stops after the error.
 
 ## Command-line options
 
 ```text
-pintail [OPTIONS] [FILENAME [SQL]]
+pintaildb [OPTIONS] [FILENAME [SQL]]
 ```
 
 `FILENAME` is the database file; without it the database is in memory. An option can start with `-` or `--`.
@@ -177,7 +180,7 @@ pintail [OPTIONS] [FILENAME [SQL]]
 | `-version` | print the version and exit |
 | `-h`, `-help` | print the options and exit |
 
-`pintail -help` prints this list.
+`pintaildb -help` prints this list.
 
 ## Dot commands
 
@@ -253,7 +256,7 @@ version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.h
 
 ```bash,run
 printf "city,population\nOslo,709000\nBergen,291000\n" > cities.csv
-pintail shop.db
+pintaildb shop.db
 ```
 
 <!-- doccheck: db shop.db -->
@@ -320,7 +323,7 @@ result. `.mode` with no match lists the modes:
 Some examples:
 
 ```bash,run
-pintail -csv shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
+pintaildb -csv shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
 ```
 
 ```text
@@ -330,7 +333,7 @@ id,name,price
 ```
 
 ```bash,run
-pintail -markdown shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
+pintaildb -markdown shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
 ```
 
 ```text
@@ -341,7 +344,7 @@ pintail -markdown shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
 ```
 
 ```bash,run
-pintail -line shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
+pintaildb -line shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
 ```
 
 ```text
@@ -468,7 +471,7 @@ every session there. `-init FILE` runs another file in its place, which is a han
 
 ```bash,run
 printf '.mode markdown\n.nullvalue (null)\n' > settings.sql
-pintail -init settings.sql -c "SELECT 1 AS a, NULL::VARCHAR AS b"
+pintaildb -init settings.sql -c "SELECT 1 AS a, NULL::VARCHAR AS b"
 ```
 
 ```text
@@ -488,7 +491,7 @@ exits.
 be turned off in the session.
 
 ```bash,run
-pintail -safe -c "SELECT * FROM 'cities.csv'"
+pintaildb -safe -c "SELECT * FROM 'cities.csv'"
 ```
 
 ```text
@@ -558,5 +561,5 @@ name it lists the names. Set the `NO_COLOR` environment variable to turn highlig
 
 ## The notebook
 
-`pintail notebook` opens the PintailDB notebook in your browser: SQL in cells, with tables, charts and query plans.
+`pintaildb notebook` opens the PintailDB notebook in your browser: SQL in cells, with tables, charts and query plans.
 See [Notebook](notebook.md).

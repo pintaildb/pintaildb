@@ -1,0 +1,15 @@
+[package]
+name = "pintaildb-tpch"
+description = "TPC-H data generator, queries and answers in Rust, from PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license-file = "LICENSE"
+
+[dependencies]
+pintaildb-common.workspace = true
+
+[lints]
+workspace = true

@@ -13,35 +13,35 @@ SQL ─► parser (PEG grammar) ─► AST ─► binder ─► logical plan ─
 ## Crates
 
 Today the workspace has five members. Following the plan, the engine starts as one crate,
-`pintail-core`, with a module per the C++ baseline `src/` directory; each module becomes its own crate
+`pintaildb-core`, with a module per the C++ baseline `src/` directory; each module becomes its own crate
 once its boundaries settle. The target layout follows the C++ baseline's `src/` modules, so any C++ file
 has an obvious Rust home:
 
 | Crate (target) | C++ source | Phase | Today |
 |---|---|---|---|
-| `pintail-common` | `src/common` | 1 | crate |
-| `pintail-parser` | `src/parser` | 2 | crate |
-| `pintail-catalog` | `src/catalog` | 3 | `pintail-core::catalog` |
-| `pintail-planner` | `src/planner` | 3, 6 | `pintail-core::planner` |
-| `pintail-execution` | `src/execution` | 3 | `pintail-core::execution` |
-| `pintail-parallel` | `src/parallel` | 3, 8 | `pintail-core::execution` (pipelines) |
-| `pintail-function` | `src/function`, `extension/core_functions` | 4–5 | `pintail-core::function` |
-| `pintail-optimizer` | `src/optimizer` | 7 | |
-| `pintail-storage` | `src/storage` | 9 | `pintail-core::storage` |
-| `pintail-transaction` | `src/transaction` | 10 | |
-| `pintail-main` | `src/main` | 3, 12 | `pintail-core::client` |
-| `pintail` | public API facade | 0 | crate |
-| `pintail-capi` | `src/main/capi`, `pintaildb.h` | 12 | |
-| `pintail-cli` | `tools/shell` | 12 | crate (the `pintail` binary) |
+| `pintaildb-common` | `src/common` | 1 | crate |
+| `pintaildb-parser` | `src/parser` | 2 | crate |
+| `pintaildb-catalog` | `src/catalog` | 3 | `pintaildb-core::catalog` |
+| `pintaildb-planner` | `src/planner` | 3, 6 | `pintaildb-core::planner` |
+| `pintaildb-execution` | `src/execution` | 3 | `pintaildb-core::execution` |
+| `pintaildb-parallel` | `src/parallel` | 3, 8 | `pintaildb-core::execution` (pipelines) |
+| `pintaildb-function` | `src/function`, `extension/core_functions` | 4–5 | `pintaildb-core::function` |
+| `pintaildb-optimizer` | `src/optimizer` | 7 | |
+| `pintaildb-storage` | `src/storage` | 9 | `pintaildb-core::storage` |
+| `pintaildb-transaction` | `src/transaction` | 10 | |
+| `pintaildb-main` | `src/main` | 3, 12 | `pintaildb-core::client` |
+| `pintaildb` | public API facade | 0 | crate |
+| `pintaildb-capi` | `src/main/capi`, `pintaildb.h` | 12 | |
+| `pintaildb-cli` | `tools/shell` | 12 | crate (the `pintaildb` binary) |
 | `sqllogictest` | `test/sqlite` | 0 | crate |
 | `benchmark` | `benchmark` | 13 | crate (`benchmark_runner`) |
 
 Dependencies point downward only:
-`common → parser → catalog → function → planner → optimizer → storage/transaction → execution → parallel → main → pintail`.
+`common → parser → catalog → function → planner → optimizer → storage/transaction → execution → parallel → main → pintaildb`.
 Where the C++ modules reference each other (for example, a table catalog entry owning its
 storage), the lower crate defines a trait and the higher crate implements it.
 
-## Core data structures (`pintail-common`)
+## Core data structures (`pintaildb-common`)
 
 - `Vector` is a column of up to 2048 rows. It is flat (one value per row), constant (one value
   for all rows), dictionary (a `SelectionVector` over a child vector) or sequence. Buffers are
@@ -54,7 +54,7 @@ storage), the lower crate defines a trait and the higher crate implements it.
 - Executors take closures (`|a: i32, b: i32| a + b`) and handle vector representations and
   NULLs; the closures are monomorphized and vectorize.
 
-## Parser (`pintail-parser`)
+## Parser (`pintaildb-parser`)
 
 The parser runs the C++ baseline's grammar unchanged: the `.gram` rules are vendored and interpreted at
 run time, so grammar changes upstream are picked up by re-syncing, not re-porting. The C++
@@ -92,7 +92,7 @@ live in `transformer/statements.rs` (ALTER, COMMENT and SHOW in `statements/alte
 in `statements/utility.rs`, PIVOT, MERGE and NEAREST in `statements/pivot.rs`, MATCH_RECOGNIZE in
 `statements/match_recognize.rs`); every statement the grammar accepts is transformed.
 
-## Engine (`pintail-core`)
+## Engine (`pintaildb-core`)
 
 A statement goes `parse_ast` → `Binder` (bound expressions, `LogicalOperator` tree) →
 `ColumnBindingResolver` (column references become input positions) → `create_plan`
@@ -116,7 +116,7 @@ A statement goes `parse_ast` → `Binder` (bound expressions, `LogicalOperator` 
   select list entries (by position, alias, unaliased column name or equal expression, after
   qualifying column names), entries ORDER BY needs are appended and pruned by a final
   projection, and the modifiers apply in the order they were written. ORDER BY gathers and
-  sorts with the byte-comparable sort keys of `pintail-common`; DISTINCT keeps the first row
+  sorts with the byte-comparable sort keys of `pintaildb-common`; DISTINCT keeps the first row
   per sort key. Select list entries and WHERE may use select list aliases.
 - **Aggregates** bind like `BaseSelectBinder`: groups naming a select list entry swap places with
   it, expressions matching a group or an aggregate become column references of the aggregate
@@ -142,7 +142,7 @@ condition to a BOOLEAN vector rather than using the C++ baseline's specialized `
 VARCHAR and from or to DECIMAL, CASE and COALESCE write row by row through `Value`. Tables and
 blocking operators are capped at about 2 GiB and fail as not yet ported beyond that, until
 out-of-core operators (Phase 8) and the rest of storage (Phase 9) exist. Errors for SQL beyond the slice
-say it `is not yet ported to pintail`, wording the C++ baseline never uses, so that no test expecting an
+say it `is not yet ported to pintaildb`, wording the C++ baseline never uses, so that no test expecting an
 error passes because a feature is missing.
 
 ## Phase 6
@@ -176,7 +176,7 @@ blocking its gate directories: COLLATE (Phase 6 has no collation work) and `SET 
 
 ## Phase 7
 
-The optimizer (`crates/pintail-core/src/optimizer`) runs between the binder and the
+The optimizer (`crates/pintaildb-core/src/optimizer`) runs between the binder and the
 `ColumnBindingResolver`. Subquery plans and the recursive part of a recursive CTE are resolved
 while binding, so the binder optimizes those itself. `PRAGMA disable_optimizer` turns it off, and
 `disabled_optimizers` turns off single passes.
@@ -201,7 +201,7 @@ while binding, so the binder optimizes those itself. `PRAGMA disable_optimizer` 
   correlated columns, FULL joins, grouping sets with an empty set, LIMIT with a percentage, SAMPLE,
   ASOF, recursive CTEs). C++ decorrelates nearly all of those. LATERAL joins are not flattened yet.
 - Hash joins, grouping, DISTINCT and delim joins key their rows with `RowKey`
-  (`pintail-common/src/sort_key.rs`): the bytes of a sort key, built a column at a time, inline up to
+  (`pintaildb-common/src/sort_key.rs`): the bytes of a sort key, built a column at a time, inline up to
   30 bytes, and hashed with `KeyHasher`. Keys are not chosen to attack a hash table here, so it is
   a multiplicative hash and not SipHash. Other operators use the slower `group_keys`.
 - The **deliminator** (`optimizer/deliminator.rs`) runs right after filter pushdown. An equality
@@ -331,13 +331,12 @@ Most of the C++ baseline's pruning tests start with `ATTACH ... (ROW_GROUP_SIZE 
 until Phase 9; the others want statistics per function (`contains`, `substr`, `length`, ...).
 
 TPC-H gives all 22 answers right at SF 0.01, 0.1 and 1, with `examples/tpch.rs` against the C++ baseline's
-answer files. Data comes from `third_party/cpp-baseline/tpch/build_dbgen.sh`, which builds the C++ baseline's generators with text
-output. At SF 1 it is 6.5 times slower than the C++ baseline on one thread, by the geometric mean, and no
+answer files. Data comes from pintail's own `dbgen` (`pintaildb-tpch`), written out as `.tbl` files. At SF 1 it is 6.5 times slower than the C++ baseline on one thread, by the geometric mean, and no
 query is more than 15 times slower. Phase 8 brings parallelism.
 
 TPC-DS gives all 99 answers right at SF 0.01 and 1, with `examples/tpcds.rs` against the C++ baseline's
-answer files, within a relative tolerance of 1e-9. Data comes from `third_party/cpp-baseline/tpcds/build_dsdgen.sh`,
-which builds the C++ baseline's generator with text output. At SF 1 the 99 queries take 82 s, and loading
+answer files, within a relative tolerance of 1e-9. Data comes from pintail's own `dsdgen` (`pintaildb-tpcds`),
+written out as `.tbl` files. At SF 1 the 99 queries take 82 s, and loading
 takes 26 minutes through INSERT, as there is no COPY yet.
 
 Not ported yet: the box rendering of EXPLAIN, moving LEFT joins in the join order, and SEMI and ANTI joins that read several
@@ -662,7 +661,7 @@ among them on 32 of its values; a value is an exception unless it decodes to the
 group has one ALPRD dictionary, so the vectors of its segments share it. ZSTD, Chimp and Patas are read
 and not written. Segments share blocks, as a block per column would make small tables
 large, which the C++ baseline has to be told of in `multi_use_blocks`. After the free list a file has the list of
-metadata blocks with their free sub-blocks: nothing in `pintail` reads it, but C++ doesn't find them
+metadata blocks with their free sub-blocks: nothing in `pintaildb` reads it, but C++ doesn't find them
 otherwise. Numeric columns have bounds; strings say that nothing is known of them.
 
 `tools/check_written.py` has the v2.0.0 reference engine read a file from `write_database_file.rs`,
@@ -775,14 +774,14 @@ through the binder like `CREATE TABLE`, for its defaults, generated columns and 
 and macros aren't bound until they are used, as nothing in a file needs that. Types that a file has
 already are `CastType::Resolved`. A type that is only named, like a cast to a type of the catalog,
 is `LogicalType::unbound`, which keeps the SQL of the name and is resolved when bound. Parsed
-expressions are beyond `pintail-common`, so reading one inside a `LogicalType` goes through
+expressions are beyond `pintaildb-common`, so reading one inside a `LogicalType` goes through
 `BinaryDeserializer::with_type_expressions`.
 
 Where this differs from C++: `lead` and `lag` from before v2.0.0 keep their offset and default,
 which the C++ reader drops. A constant from before v2.0.0 is a value and not text, so a type that
 no literal reads back as, like DOUBLE, becomes a cast of its text.
 
-`crates/pintail/tests/read_database_file.rs` compares every row of files from the real the C++ baseline with what
+`crates/pintaildb/tests/read_database_file.rs` compares every row of files from the real the C++ baseline with what
 The C++ baseline reads from them; `tests/fixtures/generate.sh` makes both. `damaged_database_file.rs` changes
 bytes of a block and fixes its checksum, to get past that to the decoders. Layout checks match C++
 exactly and not just bounds: an FSST symbol table in the wrong place is corruption even if it is in
@@ -914,13 +913,13 @@ Not ported: `json_serialize_sql` and its kin, `json_serialize_plan`, GeoJSON, `j
 
 The gate is not met: `test/sql/copy` is at about 51% against 85%, now that the Parquet tests in it run.
 
-## Shell (`pintail-cli`)
+## Shell (`pintaildb-cli`)
 
-The `pintail` binary ports `tools/shell`. `main.rs` holds `ShellState`: the command-line options
+The `pintaildb` binary ports `tools/shell`. `main.rs` holds `ShellState`: the command-line options
 (two passes, as C++: those needed to open the database, then the rest after the init file),
 `ProcessInput` (lines are gathered until a statement ends in a `;` outside quotes and comments,
 and a line starting with `.` is a dot command), and `ExecuteStatement`. Each statement runs on its
-own through `Connection::query`. The statement's kind (from `pintail_parser`) decides whether its
+own through `Connection::query`. The statement's kind (from `pintaildb_parser`) decides whether its
 result is rows to show: DDL, `SET` and the like answer with an empty `Success` column, and INSERT,
 UPDATE and DELETE with a `Count` that only `.changes` reports.
 
@@ -941,7 +940,7 @@ Interactive input goes through `rustyline`, with the history in `~/.pintaildb_hi
 `$PINTAILDB_HISTORY`). The shell's pytest suite (`cpp-baseline/tools/shell/tests`) runs against the binary:
 
 ```
-cd ../cpp-baseline && PYTHONPATH=. pytest tools/shell/tests --shell-binary ../duckrs/target/release/pintail
+cd ../cpp-baseline && PYTHONPATH=. pytest tools/shell/tests --shell-binary ../duckrs/target/release/pintaildb
 ```
 
 ## Benchmarks (`tools/benchmark`)
@@ -955,20 +954,20 @@ the values to text. With `--features reference --engine=both` it also times the 
 the ratios, their geometric mean and the v1 gate.
 
 Neither engine here has the `tpch` or `tpcds` extension, so `CALL dbgen(sf=N)` and `CALL dsdgen(sf=N)`
-in a load are done by the runner: `third_party/cpp-baseline/tpch/build_dbgen.sh` and `third_party/cpp-baseline/tpcds/build_dsdgen.sh` build
-the generators of the checkout, whose `.tbl` files are copied into tables of the extensions' columns.
+in a load are done by the runner (`tools/benchmark/src/datagen.rs`): pintail's own generators write the tables
+to `.tbl` files, which are copied into tables of the extensions' columns in the engine being timed.
 
 ```
 cargo run --release -p benchmark -- 'benchmark/tpch/sf1/.*'
 cargo run --release -p benchmark --features reference -- --engine=both --threads=8 'benchmark/micro/.*'
-cargo bench -p pintail --bench kernels
+cargo bench -p pintaildb --bench kernels
 ```
 
 Larger scale factors go through `--sf N`. The benchmark measures SF10 on the file C++ writes: run the reference
 engine once (`--engine=reference --sf 10`), copy `duckdb_benchmark_data/reference/tpch_sf10.pintaildb` to
 `duckdb_benchmark_data/pintail/`, then `--engine=both --sf 10`. pintail can load SF10 into a file of its own too
 (CREATE TABLE and `COPY ... FROM` the `.tbl` files, about 35 seconds, under 800MB at the most, as appends write
-their full row groups to blocks as they fill), and `TPCH_DATABASE=<file> cargo run --release -p pintail --example
+their full row groups to blocks as they fill), and `TPCH_DATABASE=<file> cargo run --release -p pintaildb --example
 tpch -- - ../cpp-baseline/extension/tpch/dbgen 10` checks the 22 queries on it against `answers/sf10`.
 
 ## Testing

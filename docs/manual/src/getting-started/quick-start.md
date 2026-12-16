@@ -1,18 +1,18 @@
 # Quick start
 
-This page takes you from nothing to query results in about five minutes. You need the `pintail` shell; see
+This page takes you from nothing to query results in about five minutes. You need the `pintaildb` shell; see
 [Install](install.md) if you do not have it yet.
 
 ## Open the shell
 
-Run `pintail` with no arguments to open a database in memory:
+Run `pintaildb` with no arguments to open a database in memory:
 
 ```bash
-pintail
+pintaildb
 ```
 
 ```text
-v1.0.0 (pintail)
+v0.1.3 (pintaildb)
 Enter ".help" for usage hints.
 D
 ```
@@ -23,13 +23,13 @@ in memory is gone when you quit.
 To keep your data, give the shell a file name. The file is created if it does not exist:
 
 ```bash
-pintail ducks.db
+pintaildb birds.db
 ```
 
 You can also run one command and exit with `-c`, which is handy in scripts:
 
 ```bash,run
-pintail -c "SELECT 42 AS answer"
+pintaildb -c "SELECT 42 AS answer"
 ```
 
 ```text
@@ -41,15 +41,17 @@ pintail -c "SELECT 42 AS answer"
 └────────┘
 ```
 
-The rest of this page assumes you opened `pintail ducks.db`.
+The rest of this page assumes you opened `pintaildb birds.db`.
 
 ## Create a table and insert rows
 
-<!-- doccheck: db ducks.db -->
+<!-- doccheck: db birds.db -->
 ```sql
-CREATE TABLE ducks (id INTEGER, name VARCHAR, weight DOUBLE);
-INSERT INTO ducks VALUES (1, 'Mallard', 1.1), (2, 'Pintail', 0.9), (3, 'Teal', 0.35), (4, 'Eider', 2.2);
-SELECT * FROM ducks;
+CREATE TABLE birds (id INTEGER, name VARCHAR, weight DOUBLE);
+INSERT INTO birds VALUES
+    (1, 'Mallard', 1.1), (2, 'Pintail', 0.9), (3, 'Teal', 0.35),
+    (4, 'Eider', 2.2);
+SELECT * FROM birds;
 ```
 
 ```text
@@ -71,7 +73,7 @@ Each result shows the column names and, under them, the column types.
 Filter and sort:
 
 ```sql
-SELECT name, weight FROM ducks WHERE weight > 0.5 ORDER BY weight DESC;
+SELECT name, weight FROM birds WHERE weight > 0.5 ORDER BY weight DESC;
 ```
 
 ```text
@@ -88,27 +90,27 @@ SELECT name, weight FROM ducks WHERE weight > 0.5 ORDER BY weight DESC;
 Aggregate:
 
 ```sql
-SELECT count(*) AS ducks, round(avg(weight), 2) AS avg_weight FROM ducks;
+SELECT count(*) AS birds, round(avg(weight), 2) AS avg_weight FROM birds;
 ```
 
 ```text
 ┌───────┬────────────┐
-│ ducks │ avg_weight │
+│ birds │ avg_weight │
 │ int64 │   double   │
 ├───────┼────────────┤
 │     4 │       1.14 │
 └───────┴────────────┘
 ```
 
-The table is stored in `ducks.db`. Quit, open the file again, and it is still there:
+The table is stored in `birds.db`. Quit, open the file again, and it is still there:
 
 ```bash,run
-pintail ducks.db -c "SELECT count(*) AS ducks FROM ducks;"
+pintaildb birds.db -c "SELECT count(*) AS birds FROM birds;"
 ```
 
 ```text
 ┌───────┐
-│ ducks │
+│ birds │
 │ int64 │
 ├───────┤
 │     4 │
@@ -157,7 +159,10 @@ PintailDB found the header, the delimiter and the column types on its own: `date
 The same file through the `read_csv` function, which you can use anywhere a table can go:
 
 ```sql
-SELECT species, sum(count) AS total FROM read_csv('sightings.csv') GROUP BY species ORDER BY total DESC;
+SELECT species, sum(count) AS total
+FROM read_csv('sightings.csv')
+GROUP BY species
+ORDER BY total DESC;
 ```
 
 ```text
@@ -176,8 +181,13 @@ yourself:
 
 ```sql
 SELECT *
-FROM read_csv('sightings.csv',
-              columns = {'date': 'DATE', 'place': 'VARCHAR', 'species': 'VARCHAR', 'count': 'INTEGER'})
+FROM read_csv(
+    'sightings.csv',
+    columns = {
+        'date': 'DATE', 'place': 'VARCHAR', 'species': 'VARCHAR',
+        'count': 'INTEGER'
+    }
+)
 WHERE place = 'River Bend';
 ```
 
@@ -197,9 +207,9 @@ To keep the data in the database, create a table from the file. Then you can joi
 ```sql
 CREATE TABLE sightings AS SELECT * FROM 'sightings.csv';
 
-SELECT s.species, sum(s.count) AS seen, d.weight
-FROM sightings s JOIN ducks d ON d.name = s.species
-GROUP BY s.species, d.weight
+SELECT s.species, sum(s.count) AS seen, b.weight
+FROM sightings s JOIN birds b ON b.name = s.species
+GROUP BY s.species, b.weight
 ORDER BY seen DESC;
 ```
 
@@ -220,7 +230,8 @@ ORDER BY seen DESC;
 most data tools read:
 
 ```sql
-COPY (SELECT * FROM sightings WHERE species = 'Pintail') TO 'pintails.parquet' (FORMAT parquet);
+COPY (SELECT * FROM sightings WHERE species = 'Pintail')
+TO 'pintails.parquet' (FORMAT parquet);
 ```
 
 Query the new file just as you queried the CSV file:
@@ -243,7 +254,10 @@ SELECT * FROM 'pintails.parquet';
 Or with the `read_parquet` function:
 
 ```sql
-SELECT place, sum(count) AS pintails FROM read_parquet('pintails.parquet') GROUP BY place ORDER BY place;
+SELECT place, sum(count) AS pintails
+FROM read_parquet('pintails.parquet')
+GROUP BY place
+ORDER BY place;
 ```
 
 ```text
@@ -260,7 +274,7 @@ Parquet files keep the column types, so nothing has to be guessed when you read 
 
 ## Next steps
 
-- [The pintail shell](../interfaces/shell.md): dot commands, output modes and options.
+- [The pintaildb shell](../interfaces/shell.md): dot commands, output modes and options.
 - [Python](../interfaces/python.md): the same SQL from Python, with pandas, Polars and pyarrow.
 - [Tutorial: analyse a dataset](tutorial.md): a longer walk through joins, window functions and exports on a
   generated dataset.

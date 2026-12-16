@@ -1,6 +1,0 @@
-# Differences stubtest reports between _pintail.pyi and the compiled module that are not errors in the stubs.
-
-# PyO3 adds __all__ to the extension module.
-pintail._pintail.__all__
-# rel.column_name: PyO3 implements __getattr__ as the type's attribute slot, which stubtest can't see as a method.
-pintail._pintail.Relation.__getattr__

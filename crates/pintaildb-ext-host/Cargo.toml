@@ -1,0 +1,26 @@
+[package]
+name = "pintaildb-ext-host"
+description = "The extension loader and pintaildb-pack tool of PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+
+[[bin]]
+name = "pintaildb-pack"
+path = "src/bin/pack.rs"
+
+[dependencies]
+pintaildb-common.workspace = true
+pintaildb-core.workspace = true
+pintaildb-parser.workspace = true
+pintaildb-extension.workspace = true
+pintaildb-extension-abi.workspace = true
+parking_lot.workspace = true
+libloading.workspace = true
+ring.workspace = true
+
+[lints]
+workspace = true

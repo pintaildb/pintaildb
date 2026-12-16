@@ -1,0 +1,23 @@
+[package]
+name = "pintaildb-cli"
+description = "The pintaildb shell, ported from the C++ baseline's CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pintaildb"
+path = "src/main.rs"
+
+[dependencies]
+pintaildb.workspace = true
+pintaildb-common.workspace = true
+pintaildb-core.workspace = true
+pintaildb-notebook.workspace = true
+pintaildb-parser.workspace = true
+rustyline.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true

@@ -74,7 +74,7 @@ struct Args {
     #[arg(long)]
     allow_failures: bool,
 
-    /// Run pintail with forced exchanges of this many partitions (`PINTAIL_FORCE_EXCHANGE`); results that show the
+    /// Run pintail with forced exchanges of this many partitions (`PINTAILDB_FORCE_EXCHANGE`); results that show the
     /// plan are not checked, and rows without ORDER BY may come in any order. Needs --isolate.
     #[arg(long, value_name = "N")]
     force_exchange: Option<usize>,
@@ -106,7 +106,7 @@ fn engine(kind: EngineKind) -> Result<(Box<dyn Engine>, String), String> {
             Box::new(PintailEngine),
             format!("pintail {}", env!("CARGO_PKG_VERSION")),
         )),
-        #[cfg(feature = "reference")]
+        #[cfg(feature = "reference-api")]
         EngineKind::Reference => {
             use sqllogictest::engine::ReferenceEngine;
             Ok((
@@ -114,7 +114,7 @@ fn engine(kind: EngineKind) -> Result<(Box<dyn Engine>, String), String> {
                 format!("C++ baseline {}", ReferenceEngine::version()),
             ))
         }
-        #[cfg(not(feature = "reference"))]
+        #[cfg(not(feature = "reference-api"))]
         EngineKind::Reference => {
             Err("the reference engine is not compiled in; rebuild with `--features reference`".into())
         }
@@ -456,7 +456,7 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
         command
             .arg("--force-exchange")
             .arg(partitions.to_string())
-            .env("PINTAIL_FORCE_EXCHANGE", partitions.to_string());
+            .env("PINTAILDB_FORCE_EXCHANGE", partitions.to_string());
     }
     if let Some(kind) = args.diff_against {
         command

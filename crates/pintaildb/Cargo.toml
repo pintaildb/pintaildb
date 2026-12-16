@@ -1,0 +1,51 @@
+[package]
+name = "pintaildb"
+description = "An embedded analytical SQL database: a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+keywords = ["database", "sql", "analytics", "olap", "arrow"]
+categories = ["database-implementations"]
+# the test fixtures are database files, 36 MB of them: over the 10 MB a crate may have
+exclude = ["tests/**"]
+
+[dependencies]
+pintaildb-common.workspace = true
+pintaildb-core.workspace = true
+pintaildb-parser.workspace = true
+# the extensions linked in: all of pintaildb-main's defaults, excel through the feature below
+pintaildb-main = { path = "../pintaildb-main", version = "=0.1.3", default-features = false, features = [
+    "httpfs",
+    "aws",
+    "azure",
+    "encodings",
+    "inet",
+    "avro",
+    "iceberg",
+    "fts",
+] }
+arrow.workspace = true
+regex.workspace = true
+
+[features]
+default = ["linked-excel"]
+# read_xlsx, COPY ... (FORMAT xlsx) and text() linked in; without it, `LOAD 'excel.pintaildb_extension'` adds them
+linked-excel = ["pintaildb-main/excel"]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+libc.workspace = true
+pintaildb-httpfs = { workspace = true, features = ["test-server"] }
+pintaildb-aws.workspace = true
+pintaildb-azure = { workspace = true, features = ["test-server"] }
+bytes.workspace = true
+
+[[bench]]
+name = "kernels"
+harness = false

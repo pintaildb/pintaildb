@@ -1,5 +1,5 @@
 [package]
-name = "pintail-ext-demo"
+name = "pintaildb-ext-demo"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -9,7 +9,7 @@ description = "A demo extension of PintailDB, and the extension system's test fi
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pintail-extension.workspace = true
+pintaildb-extension.workspace = true
 
 [lints]
 workspace = true

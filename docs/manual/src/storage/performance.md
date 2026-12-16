@@ -13,7 +13,8 @@ They also compare correctly; text compares letter by letter:
 
 ```sql
 SELECT '10' < '9' AS as_text, 10 < 9 AS as_integer,
-       '2026-10-01' < '2026-9-30' AS date_as_text, DATE '2026-10-01' < DATE '2026-9-30' AS as_date;
+       '2026-10-01' < '2026-9-30' AS date_as_text,
+       DATE '2026-10-01' < DATE '2026-9-30' AS as_date;
 ```
 
 ```text
@@ -26,7 +27,7 @@ SELECT '10' < '9' AS as_text, 10 < 9 AS as_integer,
 ```
 
 When a CSV file gives you text, cast it once while loading (`CAST(col AS DATE)`, or the `types` option of
-[read_csv](../data/csv.md)) rather than in every query. See [Data types](../sql/types/README.md) for the types.
+[read_csv](../data/csv.md)) rather than in every query. See [Data types](../sql/types/index.html) for the types.
 
 For columns with few distinct strings, such as a status or a country, an `ENUM` stores each value as a small
 number (see [Other types](../sql/types/other.md)).
@@ -37,10 +38,17 @@ Load many rows with one statement: `COPY ... FROM`, `INSERT INTO ... SELECT` fro
 `CREATE TABLE ... AS SELECT`. Each of these runs on all cores and writes whole row groups at once.
 
 ```sql
-COPY (SELECT range AS id, range % 100 AS customer, DATE '2026-01-01' + (range % 365)::INTEGER AS day
-      FROM range(300000)) TO 'orders.csv';
+COPY (
+    SELECT range AS id, range % 100 AS customer,
+           DATE '2026-01-01' + (range % 365)::INTEGER AS day
+    FROM range(300000)
+)
+TO 'orders.csv';
 CREATE TABLE orders AS SELECT * FROM read_csv('orders.csv');
-INSERT INTO orders SELECT id + 300000, customer, day FROM read_csv('orders.csv') WHERE id < 10;
+INSERT INTO orders
+SELECT id + 300000, customer, day
+FROM read_csv('orders.csv')
+WHERE id < 10;
 SELECT count(*) FROM orders;
 ```
 
@@ -124,7 +132,10 @@ CREATE TABLE orders_shuffled AS SELECT * FROM orders ORDER BY hash(id);
 row group of three:
 
 ```sql
-EXPLAIN ANALYZE SELECT count(*) FROM orders_by_day WHERE day = DATE '2026-06-01';
+EXPLAIN ANALYZE
+SELECT count(*)
+FROM orders_by_day
+WHERE day = DATE '2026-06-01';
 ```
 
 ```text,no-check
@@ -147,7 +158,10 @@ EXPLAIN ANALYZE SELECT count(*) FROM orders_by_day WHERE day = DATE '2026-06-01'
 On the shuffled table the same query has to read all three:
 
 ```sql
-EXPLAIN ANALYZE SELECT count(*) FROM orders_shuffled WHERE day = DATE '2026-06-01';
+EXPLAIN ANALYZE
+SELECT count(*)
+FROM orders_shuffled
+WHERE day = DATE '2026-06-01';
 ```
 
 ```text,no-check
@@ -178,8 +192,14 @@ order in which you write the joins does not matter. With several joins, it also 
 join the tables. See [Joins](../sql/joins.md).
 
 ```sql
-CREATE TABLE customers AS SELECT range AS id, 'customer ' || range AS name FROM range(100);
-EXPLAIN SELECT c.name, count(*) FROM orders o JOIN customers c ON o.customer = c.id GROUP BY c.name;
+CREATE TABLE customers AS
+SELECT range AS id, 'customer ' || range AS name
+FROM range(100);
+EXPLAIN
+SELECT c.name, count(*)
+FROM orders o
+JOIN customers c ON o.customer = c.id
+GROUP BY c.name;
 ```
 
 In the plan (the lower part is shown here), the build side of the `Hash Join` is the one on the right, here

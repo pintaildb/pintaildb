@@ -7,61 +7,61 @@ Arithmetic and mathematical functions on numbers. The result of each example is 
 
 | Function | Description |
 |---|---|
-| [`abs`](#abs) | Absolute value |
-| [`acos`](#acos) | Computes the arccosine of x |
-| [`acosh`](#acosh) | Computes the inverse hyperbolic cos of x |
+| [`abs`](#abs) | Returns `x` without its sign, keeping the input type: negative numbers become positive, others are unchanged. |
+| [`acos`](#acos) | Returns the angle in radians, from 0 to pi, whose cosine is `x`. |
+| [`acosh`](#acosh) | Returns the value whose hyperbolic cosine is `x`. |
 | [`add`](#add) |  |
-| [`asin`](#asin) | Computes the arcsine of x |
-| [`asinh`](#asinh) | Computes the inverse hyperbolic sin of x |
-| [`atan`](#atan) | Computes the arctangent of x |
-| [`atan2`](#atan2) | Computes the arctangent (y, x) |
-| [`atanh`](#atanh) | Computes the inverse hyperbolic tan of x |
-| [`binom`](#binom) | Returns binom(n,k) |
-| [`bit_count`](#bit_count) | Returns the number of bits that are set |
-| [`cbrt`](#cbrt) | Returns the cube root of x |
-| [`ceil`](#ceil) | Rounds the number up |
-| [`cos`](#cos) | Computes the cos of x |
-| [`cosh`](#cosh) | Computes the hyperbolic cos of x |
-| [`cot`](#cot) | Computes the cotangent of x |
-| [`decimal_division`](#decimal_division) | Divides two DECIMAL values using exact integer arithmetic and round-half-to-even, returning a DECIMAL result with scale determined by SQL Server semantics (result_scale = max(6, s1 + p2 + 1)). |
-| [`degrees`](#degrees) | Converts radians to degrees |
+| [`asin`](#asin) | Returns the angle in radians, from -pi/2 to pi/2, whose sine is `x`. |
+| [`asinh`](#asinh) | Returns the value whose hyperbolic sine is `x`. |
+| [`atan`](#atan) | Returns the angle in radians, between -pi/2 and pi/2, whose tangent is `x`. |
+| [`atan2`](#atan2) | The angle in radians between the positive x-axis and the point (`x`, `y`), from -pi to pi. |
+| [`atanh`](#atanh) | Returns the value whose hyperbolic tangent is `x`; `x` of 1 gives infinity. |
+| [`binom`](#binom) | The number of ways to choose `k` items out of `n` (the binomial coefficient), as a `HUGEINT`. |
+| [`bit_count`](#bit_count) | Counts the 1 bits in `x`. |
+| [`cbrt`](#cbrt) | Returns the number whose cube is `x`; negative inputs give negative results. |
+| [`ceil`](#ceil) | Returns the smallest whole number that is greater than or equal to `x`. |
+| [`cos`](#cos) | The cosine of `x`, an angle given in radians. |
+| [`cosh`](#cosh) | The hyperbolic cosine of `x`, that is (e^x + e^-x) / 2. |
+| [`cot`](#cot) | The cotangent of `x` (1 divided by its tangent), with `x` in radians. |
+| [`decimal_division`](#decimal_division) | Divides `x` by `y` as `DECIMAL` values with exact integer arithmetic, rounding the last digit half to even. |
+| [`degrees`](#degrees) | Turns an angle `x` measured in radians into the same angle in degrees. |
 | [`divide`](#divide) |  |
-| [`even`](#even) | Rounds x to next even number by rounding away from zero |
-| [`exp`](#exp) | Computes e to the power of x |
-| [`factorial`](#factorial) | Factorial of x. |
+| [`even`](#even) | Rounds `x` away from zero to the nearest even whole number; values that are already even stay as they are. |
+| [`exp`](#exp) | Returns Euler's number e raised to the power `x`. |
+| [`factorial`](#factorial) | The product of all whole numbers from 1 up to `x`, written `x!` or `factorial(x)`. |
 | [`fdiv`](#fdiv) | Divides `x` by `y` and rounds the result down to the nearest integer, returned as a `DOUBLE`. |
-| [`floor`](#floor) | Rounds the number down |
-| [`fmod`](#fmod) | Calculates the modulo value with the sign of y. |
-| [`gamma`](#gamma) | Interpolation of (x-1) factorial (so decimal inputs are allowed) |
-| [`greatest_common_divisor`](#greatest_common_divisor) | Computes the greatest common divisor of x and y |
-| [`isfinite`](#isfinite) | Returns true if the floating point value is finite, false otherwise |
-| [`isinf`](#isinf) | Returns true if the floating point value is infinite, false otherwise |
-| [`isnan`](#isnan) | Returns true if the floating point value is not a number, false otherwise |
-| [`least_common_multiple`](#least_common_multiple) | Computes the least common multiple of x and y |
-| [`lgamma`](#lgamma) | Computes the log of the gamma function |
-| [`ln`](#ln) | Computes the natural logarithm of x |
-| [`log`](#log) | Computes the logarithm of x to base b. |
-| [`log10`](#log10) | Computes the 10-log of x |
-| [`log2`](#log2) | Computes the 2-log of x |
+| [`floor`](#floor) | Returns the largest whole number that is less than or equal to `x`. |
+| [`fmod`](#fmod) | The remainder of dividing `x` by `y`, taking the sign of `y` (so `fmod(-7, 3)` is 2). |
+| [`gamma`](#gamma) | The gamma function of `x`, which extends the factorial to non-integers: `gamma(n)` equals `(n - 1)!` for a positive whole `n`. |
+| [`greatest_common_divisor`](#greatest_common_divisor) | The largest positive integer that divides both `x` and `y` without a remainder. |
+| [`isfinite`](#isfinite) | True when `x` is an ordinary number, false when it is infinite or `NaN`. |
+| [`isinf`](#isinf) | True when `x` is positive or negative infinity, false otherwise. |
+| [`isnan`](#isnan) | True when `x` is the floating point `NaN` (not a number) value, false otherwise. |
+| [`least_common_multiple`](#least_common_multiple) | The smallest positive integer that both `x` and `y` divide evenly. |
+| [`lgamma`](#lgamma) | Returns the natural logarithm of the absolute value of the gamma function at `x`; useful where `gamma(x)` itself would overflow. |
+| [`ln`](#ln) | The logarithm of `x` to base e. |
+| [`log`](#log) | The logarithm of `x` to base `b`. |
+| [`log10`](#log10) | The base-10 logarithm of `x`: the power 10 must be raised to in order to give `x`. |
+| [`log2`](#log2) | The base-2 logarithm of `x`: the power 2 must be raised to in order to give `x`. |
 | [`mod`](#mod) |  |
 | [`multiply`](#multiply) |  |
-| [`nextafter`](#nextafter) | Returns the next floating point value after x in the direction of y |
-| [`pi`](#pi) | Returns the value of pi |
-| [`pow`](#pow) | Computes x to the power of y |
-| [`power`](#power) | Computes x to the power of y |
-| [`radians`](#radians) | Converts degrees to radians |
-| [`round`](#round) | Rounds x to s decimal places |
-| [`round_even`](#round_even) | Rounds x to s decimal places, rounding halfway cases to the nearest even digit |
-| [`sign`](#sign) | Returns the sign of x as -1, 0 or 1 |
-| [`signbit`](#signbit) | Returns whether the signbit is set or not |
-| [`sin`](#sin) | Computes the sin of x |
-| [`sinh`](#sinh) | Computes the hyperbolic sin of x |
-| [`sqrt`](#sqrt) | Returns the square root of x |
+| [`nextafter`](#nextafter) | Returns the floating point number closest to `x` in the direction of `y`, one representable step away from `x`. |
+| [`pi`](#pi) | The constant pi (about 3.14159), the ratio of a circle's circumference to its diameter, as a `DOUBLE`. |
+| [`pow`](#pow) | Raises `x` to the power `y` and returns a `DOUBLE`. |
+| [`power`](#power) | Raises `x` to the power `y` and returns a `DOUBLE`. |
+| [`radians`](#radians) | Turns an angle `x` measured in degrees into the same angle in radians. |
+| [`round`](#round) | Rounds `x` to `precision` digits after the decimal point, with halves going away from zero. |
+| [`round_even`](#round_even) | Rounds `x` to `precision` digits after the decimal point, sending exact halves to whichever neighbour has an even last digit (banker's rounding), so 2.5 becomes 2 and 3.5 becomes 4. |
+| [`sign`](#sign) | Returns -1 when `x` is negative, 1 when it is positive and 0 when it is zero. |
+| [`signbit`](#signbit) | True when the sign bit of `x` is set. |
+| [`sin`](#sin) | The sine of `x`, an angle given in radians. |
+| [`sinh`](#sinh) | The hyperbolic sine of `x`, that is (e^x - e^-x) / 2. |
+| [`sqrt`](#sqrt) | Returns the non-negative number whose square is `x`. |
 | [`subtract`](#subtract) |  |
-| [`tan`](#tan) | Computes the tan of x |
-| [`tanh`](#tanh) | Computes the hyperbolic tan of x |
-| [`trunc`](#trunc) | Truncates the number |
-| [`xor`](#xor) | Bitwise XOR |
+| [`tan`](#tan) | The tangent of `x`, an angle given in radians. |
+| [`tanh`](#tanh) | The hyperbolic tangent of `x`: `sinh(x) / cosh(x)`, always between -1 and 1. |
+| [`trunc`](#trunc) | Cuts off the digits of `x` beyond `precision` places after the decimal point, moving toward zero without rounding. |
+| [`xor`](#xor) | Combines `left` and `right` bit by bit, keeping the bits set in exactly one of them. |
 
 ## abs
 
@@ -81,14 +81,14 @@ abs(x UBIGINT) → UBIGINT
 abs(x UHUGEINT) → UHUGEINT
 ```
 
-Absolute value
+Returns `x` without its sign, keeping the input type: negative numbers become positive, others are unchanged.
 
 ```sql
-SELECT abs(-17.4);
+SELECT abs(-2.75);
 ```
 
 ```text
-17.4
+2.75
 ```
 
 ## acos
@@ -97,14 +97,14 @@ SELECT abs(-17.4);
 acos(x DOUBLE) → DOUBLE
 ```
 
-Computes the arccosine of x
+Returns the angle in radians, from 0 to pi, whose cosine is `x`. Inputs outside -1 to 1 give `NaN`.
 
 ```sql
-SELECT acos(0.5);
+SELECT acos(1);
 ```
 
 ```text
-1.0471975511965976
+0.0
 ```
 
 ## acosh
@@ -113,14 +113,14 @@ SELECT acos(0.5);
 acosh(x DOUBLE) → DOUBLE
 ```
 
-Computes the inverse hyperbolic cos of x
+Returns the value whose hyperbolic cosine is `x`. `x` below 1 gives `NaN`.
 
 ```sql
-SELECT acosh(2.3);
+SELECT acosh(1);
 ```
 
 ```text
-1.4750447812414251
+0.0
 ```
 
 ## add
@@ -186,14 +186,14 @@ add(left TIME WITH TIME ZONE, right DATE) → TIMESTAMP WITH TIME ZONE
 asin(x DOUBLE) → DOUBLE
 ```
 
-Computes the arcsine of x
+Returns the angle in radians, from -pi/2 to pi/2, whose sine is `x`.
 
 ```sql
-SELECT asin(0.5);
+SELECT asin(1);
 ```
 
 ```text
-0.5235987755982988
+1.5707963267948966
 ```
 
 ## asinh
@@ -202,14 +202,14 @@ SELECT asin(0.5);
 asinh(x DOUBLE) → DOUBLE
 ```
 
-Computes the inverse hyperbolic sin of x
+Returns the value whose hyperbolic sine is `x`.
 
 ```sql
-SELECT asinh(0.5);
+SELECT asinh(1);
 ```
 
 ```text
-0.48121182505960347
+0.881373587019543
 ```
 
 ## atan
@@ -218,14 +218,14 @@ SELECT asinh(0.5);
 atan(x DOUBLE) → DOUBLE
 ```
 
-Computes the arctangent of x
+Returns the angle in radians, between -pi/2 and pi/2, whose tangent is `x`.
 
 ```sql
-SELECT atan(0.5);
+SELECT atan(1);
 ```
 
 ```text
-0.46364760900080615
+0.7853981633974483
 ```
 
 ## atan2
@@ -234,14 +234,14 @@ SELECT atan(0.5);
 atan2(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Computes the arctangent (y, x)
+The angle in radians between the positive x-axis and the point (`x`, `y`), from -pi to pi. Unlike `atan(y / x)`, the signs of both arguments pick the quadrant.
 
 ```sql
-SELECT atan2(1.0, 0.0);
+SELECT atan2(0, -1);
 ```
 
 ```text
-1.5707963267948966
+3.141592653589793
 ```
 
 ## atanh
@@ -250,14 +250,14 @@ SELECT atan2(1.0, 0.0);
 atanh(x DOUBLE) → DOUBLE
 ```
 
-Computes the inverse hyperbolic tan of x
+Returns the value whose hyperbolic tangent is `x`; `x` of 1 gives infinity.
 
 ```sql
-SELECT atanh(0.5);
+SELECT round(atanh(0.5), 12);
 ```
 
 ```text
-0.5493061443340549
+0.549306144334
 ```
 
 ## binom
@@ -266,14 +266,14 @@ SELECT atanh(0.5);
 binom(n INTEGER, k INTEGER) → HUGEINT
 ```
 
-Returns binom(n,k)
+The number of ways to choose `k` items out of `n` (the binomial coefficient), as a `HUGEINT`. It is 0 when `k` is greater than `n`; negative input is an error.
 
 ```sql
-SELECT binom(5,2);
+SELECT binom(52, 5);
 ```
 
 ```text
-10
+2598960
 ```
 
 ## bit_count
@@ -287,14 +287,14 @@ bit_count(x BIGINT) → TINYINT
 bit_count(x HUGEINT) → SMALLINT
 ```
 
-Returns the number of bits that are set
+Counts the 1 bits in `x`. For a negative integer this counts the bits of its two's-complement form, so `-1` gives the bit width of its type.
 
 ```sql
-SELECT bit_count(31);
+SELECT bit_count(255);
 ```
 
 ```text
-5
+8
 ```
 
 ## cbrt
@@ -303,14 +303,14 @@ SELECT bit_count(31);
 cbrt(x DOUBLE) → DOUBLE
 ```
 
-Returns the cube root of x
+Returns the number whose cube is `x`; negative inputs give negative results.
 
 ```sql
-SELECT cbrt(8);
+SELECT cbrt(-27);
 ```
 
 ```text
-2.0
+-3.0
 ```
 
 ## ceil
@@ -319,16 +319,16 @@ SELECT cbrt(8);
 ceil(x DOUBLE) → DOUBLE
 ```
 
-Rounds the number up
+Returns the smallest whole number that is greater than or equal to `x`.
 
 Also: `ceiling`.
 
 ```sql
-SELECT ceil(17.4);
+SELECT ceil(-2.5);
 ```
 
 ```text
-18.0
+-2.0
 ```
 
 ## cos
@@ -337,14 +337,14 @@ SELECT ceil(17.4);
 cos(x DOUBLE) → DOUBLE
 ```
 
-Computes the cos of x
+The cosine of `x`, an angle given in radians.
 
 ```sql
-SELECT cos(90);
+SELECT cos(pi());
 ```
 
 ```text
--0.4480736161291702
+-1.0
 ```
 
 ## cosh
@@ -353,14 +353,14 @@ SELECT cos(90);
 cosh(x DOUBLE) → DOUBLE
 ```
 
-Computes the hyperbolic cos of x
+The hyperbolic cosine of `x`, that is (e^x + e^-x) / 2.
 
 ```sql
-SELECT cosh(1);
+SELECT cosh(0);
 ```
 
 ```text
-1.5430806348152437
+1.0
 ```
 
 ## cot
@@ -369,14 +369,14 @@ SELECT cosh(1);
 cot(x DOUBLE) → DOUBLE
 ```
 
-Computes the cotangent of x
+The cotangent of `x` (1 divided by its tangent), with `x` in radians. `cot(0)` is infinity.
 
 ```sql
-SELECT cot(0.5);
+SELECT cot(pi() / 4);
 ```
 
 ```text
-1.830487721712452
+1.0000000000000002
 ```
 
 ## decimal_division
@@ -386,14 +386,14 @@ decimal_division(x DECIMAL, y DECIMAL) → DECIMAL
 decimal_division(x DECIMAL, y DECIMAL, scale INTEGER) → DECIMAL
 ```
 
-Divides two DECIMAL values using exact integer arithmetic and round-half-to-even, returning a DECIMAL result with scale determined by SQL Server semantics (result_scale = max(6, s1 + p2 + 1)).
+Divides `x` by `y` as `DECIMAL` values with exact integer arithmetic, rounding the last digit half to even. Without `scale`, the result scale is the larger of 6 and (scale of `x` + precision of `y` + 1); a constant `scale` from 0 to 38 sets it instead. Dividing by zero is an error.
 
 ```sql
-SELECT decimal_division(10.00::DECIMAL(10,2), 3.00::DECIMAL(10,2));
+SELECT decimal_division(7.50::DECIMAL(5,2), 2.0::DECIMAL(4,1), 3);
 ```
 
 ```text
-3.3333333333333
+3.750
 ```
 
 ## degrees
@@ -402,14 +402,14 @@ SELECT decimal_division(10.00::DECIMAL(10,2), 3.00::DECIMAL(10,2));
 degrees(x DOUBLE) → DOUBLE
 ```
 
-Converts radians to degrees
+Turns an angle `x` measured in radians into the same angle in degrees.
 
 ```sql
-SELECT degrees(pi());
+SELECT degrees(pi() / 2);
 ```
 
 ```text
-180.0
+90.0
 ```
 
 ## divide
@@ -437,14 +437,14 @@ divide(left BIGNUM, right BIGNUM) → BIGNUM
 even(x DOUBLE) → DOUBLE
 ```
 
-Rounds x to next even number by rounding away from zero
+Rounds `x` away from zero to the nearest even whole number; values that are already even stay as they are.
 
 ```sql
-SELECT even(2.9);
+SELECT even(-1.2);
 ```
 
 ```text
-4.0
+-2.0
 ```
 
 ## exp
@@ -453,14 +453,14 @@ SELECT even(2.9);
 exp(x DOUBLE) → DOUBLE
 ```
 
-Computes e to the power of x
+Returns Euler's number e raised to the power `x`.
 
 ```sql
-SELECT exp(1);
+SELECT exp(2);
 ```
 
 ```text
-2.718281828459045
+7.38905609893065
 ```
 
 ## factorial
@@ -469,14 +469,14 @@ SELECT exp(1);
 factorial(x INTEGER) → HUGEINT
 ```
 
-Factorial of x. Computes the product of the current integer and all integers below it
+The product of all whole numbers from 1 up to `x`, written `x!` or `factorial(x)`. The result is a `HUGEINT`; `0!` is 1, a negative `x` is an error, and values above 33 overflow.
 
 ```sql
-SELECT 4!;
+SELECT 6!;
 ```
 
 ```text
-24
+720
 ```
 
 ## fdiv
@@ -509,14 +509,14 @@ SELECT fdiv(-7, 2);
 floor(x DOUBLE) → DOUBLE
 ```
 
-Rounds the number down
+Returns the largest whole number that is less than or equal to `x`.
 
 ```sql
-SELECT floor(17.4);
+SELECT floor(-3.2);
 ```
 
 ```text
-17.0
+-4.0
 ```
 
 ## fmod
@@ -526,14 +526,14 @@ fmod(x FLOAT, y FLOAT) → FLOAT
 fmod(x DOUBLE, y DOUBLE) → DOUBLE
 ```
 
-Calculates the modulo value with the sign of y. Always returns a floating point number.
+The remainder of dividing `x` by `y`, taking the sign of `y` (so `fmod(-7, 3)` is 2). The result is always a `DOUBLE`; a zero `y` gives `NaN`.
 
 ```sql
-SELECT fmod(-10, 3);
+SELECT fmod(-7.5, 2);
 ```
 
 ```text
-2.0
+0.5
 ```
 
 ## gamma
@@ -542,14 +542,14 @@ SELECT fmod(-10, 3);
 gamma(x DOUBLE) → DOUBLE
 ```
 
-Interpolation of (x-1) factorial (so decimal inputs are allowed)
+The gamma function of `x`, which extends the factorial to non-integers: `gamma(n)` equals `(n - 1)!` for a positive whole `n`.
 
 ```sql
-SELECT gamma(5.5);
+SELECT gamma(5);
 ```
 
 ```text
-52.34277778455353
+24.0
 ```
 
 ## greatest_common_divisor
@@ -559,16 +559,16 @@ greatest_common_divisor(x BIGINT, y BIGINT) → BIGINT
 greatest_common_divisor(x HUGEINT, y HUGEINT) → HUGEINT
 ```
 
-Computes the greatest common divisor of x and y
+The largest positive integer that divides both `x` and `y` without a remainder. Signs are ignored, and `gcd(0, 0)` is 0.
 
 Also: `gcd`.
 
 ```sql
-SELECT greatest_common_divisor(42, 57);
+SELECT greatest_common_divisor(12, 18);
 ```
 
 ```text
-3
+6
 ```
 
 ## isfinite
@@ -581,14 +581,14 @@ isfinite(x TIMESTAMP) → BOOLEAN
 isfinite(x TIMESTAMP WITH TIME ZONE) → BOOLEAN
 ```
 
-Returns true if the floating point value is finite, false otherwise
+True when `x` is an ordinary number, false when it is infinite or `NaN`.
 
 ```sql
-SELECT isfinite(5.5);
+SELECT isfinite('inf'::DOUBLE);
 ```
 
 ```text
-true
+false
 ```
 
 ## isinf
@@ -601,10 +601,10 @@ isinf(x TIMESTAMP) → BOOLEAN
 isinf(x TIMESTAMP WITH TIME ZONE) → BOOLEAN
 ```
 
-Returns true if the floating point value is infinite, false otherwise
+True when `x` is positive or negative infinity, false otherwise.
 
 ```sql
-SELECT isinf('Infinity'::float);
+SELECT isinf('-inf'::DOUBLE);
 ```
 
 ```text
@@ -618,10 +618,10 @@ isnan(x FLOAT) → BOOLEAN
 isnan(x DOUBLE) → BOOLEAN
 ```
 
-Returns true if the floating point value is not a number, false otherwise
+True when `x` is the floating point `NaN` (not a number) value, false otherwise.
 
 ```sql
-SELECT isnan('NaN'::FLOAT);
+SELECT isnan(sqrt(-1));
 ```
 
 ```text
@@ -635,16 +635,16 @@ least_common_multiple(x BIGINT, y BIGINT) → BIGINT
 least_common_multiple(x HUGEINT, y HUGEINT) → HUGEINT
 ```
 
-Computes the least common multiple of x and y
+The smallest positive integer that both `x` and `y` divide evenly. Signs are ignored, and the result is 0 if either argument is 0.
 
 Also: `lcm`.
 
 ```sql
-SELECT least_common_multiple(42, 57);
+SELECT least_common_multiple(4, 6);
 ```
 
 ```text
-798
+12
 ```
 
 ## lgamma
@@ -653,14 +653,14 @@ SELECT least_common_multiple(42, 57);
 lgamma(x DOUBLE) → DOUBLE
 ```
 
-Computes the log of the gamma function
+Returns the natural logarithm of the absolute value of the gamma function at `x`; useful where `gamma(x)` itself would overflow.
 
 ```sql
-SELECT lgamma(2);
+SELECT lgamma(10);
 ```
 
 ```text
-0.0
+12.80182748008147
 ```
 
 ## ln
@@ -669,14 +669,14 @@ SELECT lgamma(2);
 ln(x DOUBLE) → DOUBLE
 ```
 
-Computes the natural logarithm of x
+The logarithm of `x` to base e. Zero gives minus infinity and negative input gives `NaN`.
 
 ```sql
-SELECT ln(2);
+SELECT ln(exp(3));
 ```
 
 ```text
-0.6931471805599453
+3.0
 ```
 
 ## log
@@ -686,14 +686,14 @@ log(b DOUBLE) → DOUBLE
 log(b DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Computes the logarithm of x to base b. b may be omitted, in which case the default 10
+The logarithm of `x` to base `b`. Called with a single argument, the base is 10.
 
 ```sql
-SELECT log(2, 64);
+SELECT log(3, 81);
 ```
 
 ```text
-6.0
+4.0
 ```
 
 ## log10
@@ -702,14 +702,14 @@ SELECT log(2, 64);
 log10(x DOUBLE) → DOUBLE
 ```
 
-Computes the 10-log of x
+The base-10 logarithm of `x`: the power 10 must be raised to in order to give `x`.
 
 ```sql
-SELECT log10(1000);
+SELECT log10(0.01);
 ```
 
 ```text
-3.0
+-2.0
 ```
 
 ## log2
@@ -718,14 +718,14 @@ SELECT log10(1000);
 log2(x DOUBLE) → DOUBLE
 ```
 
-Computes the 2-log of x
+The base-2 logarithm of `x`: the power 2 must be raised to in order to give `x`.
 
 ```sql
-SELECT log2(8);
+SELECT log2(1024);
 ```
 
 ```text
-3.0
+10.0
 ```
 
 ## mod
@@ -779,14 +779,14 @@ nextafter(x DOUBLE, y DOUBLE) → DOUBLE
 nextafter(x FLOAT, y FLOAT) → FLOAT
 ```
 
-Returns the next floating point value after x in the direction of y
+Returns the floating point number closest to `x` in the direction of `y`, one representable step away from `x`.
 
 ```sql
-SELECT nextafter(1::float, 2::float);
+SELECT nextafter(2.0::DOUBLE, 1.0::DOUBLE);
 ```
 
 ```text
-1.0000001
+1.9999999999999998
 ```
 
 ## pi
@@ -795,14 +795,14 @@ SELECT nextafter(1::float, 2::float);
 pi() → DOUBLE
 ```
 
-Returns the value of pi
+The constant pi (about 3.14159), the ratio of a circle's circumference to its diameter, as a `DOUBLE`.
 
 ```sql
-SELECT pi();
+SELECT 2 * pi();
 ```
 
 ```text
-3.141592653589793
+6.283185307179586
 ```
 
 ## pow
@@ -811,7 +811,7 @@ SELECT pi();
 pow(x DOUBLE, y DOUBLE) → DOUBLE
 ```
 
-Computes x to the power of y
+Raises `x` to the power `y` and returns a `DOUBLE`.
 
 ```sql
 SELECT pow(2, 3);
@@ -835,7 +835,7 @@ SELECT power(2, 3);
 power(x DOUBLE, y DOUBLE) → DOUBLE
 ```
 
-Computes x to the power of y
+Raises `x` to the power `y` and returns a `DOUBLE`.
 
 ```sql
 SELECT power(2, 3);
@@ -851,14 +851,14 @@ SELECT power(2, 3);
 radians(x DOUBLE) → DOUBLE
 ```
 
-Converts degrees to radians
+Turns an angle `x` measured in degrees into the same angle in radians.
 
 ```sql
-SELECT radians(90);
+SELECT radians(45);
 ```
 
 ```text
-1.5707963267948966
+0.7853981633974483
 ```
 
 ## round
@@ -873,14 +873,14 @@ round(x HUGEINT, precision INTEGER) → HUGEINT
 round(x DOUBLE, precision INTEGER) → DOUBLE
 ```
 
-Rounds x to s decimal places
+Rounds `x` to `precision` digits after the decimal point, with halves going away from zero. A negative `precision` rounds to tens, hundreds and so on; without `precision`, `x` is rounded to a whole number.
 
 ```sql
-SELECT round(42.4332, 2);
+SELECT round(3.14159, 3);
 ```
 
 ```text
-42.43
+3.142
 ```
 
 ## round_even
@@ -890,16 +890,16 @@ round_even(x DOUBLE) → DOUBLE
 round_even(x DOUBLE, precision INTEGER) → DOUBLE
 ```
 
-Rounds x to s decimal places, rounding halfway cases to the nearest even digit
+Rounds `x` to `precision` digits after the decimal point, sending exact halves to whichever neighbour has an even last digit (banker's rounding), so 2.5 becomes 2 and 3.5 becomes 4.
 
 Also: `roundbankers`.
 
 ```sql
-SELECT round_even(24.5, 0);
+SELECT round_even(0.125, 2);
 ```
 
 ```text
-24
+0.12
 ```
 
 ## sign
@@ -913,10 +913,10 @@ sign(x HUGEINT) → TINYINT
 sign(x DOUBLE) → TINYINT
 ```
 
-Returns the sign of x as -1, 0 or 1
+Returns -1 when `x` is negative, 1 when it is positive and 0 when it is zero.
 
 ```sql
-SELECT sign(-349);
+SELECT sign(-2.5);
 ```
 
 ```text
@@ -930,14 +930,14 @@ signbit(x FLOAT) → BOOLEAN
 signbit(x DOUBLE) → BOOLEAN
 ```
 
-Returns whether the signbit is set or not
+True when the sign bit of `x` is set. For floating point values this includes negative zero, so `signbit(-0.0::DOUBLE)` is true.
 
 ```sql
-SELECT signbit(-0.0);
+SELECT signbit(-0.0::DOUBLE);
 ```
 
 ```text
-false
+true
 ```
 
 ## sin
@@ -946,14 +946,14 @@ false
 sin(x DOUBLE) → DOUBLE
 ```
 
-Computes the sin of x
+The sine of `x`, an angle given in radians.
 
 ```sql
-SELECT sin(90);
+SELECT sin(pi() / 2);
 ```
 
 ```text
-0.8939966636005579
+1.0
 ```
 
 ## sinh
@@ -962,14 +962,14 @@ SELECT sin(90);
 sinh(x DOUBLE) → DOUBLE
 ```
 
-Computes the hyperbolic sin of x
+The hyperbolic sine of `x`, that is (e^x - e^-x) / 2.
 
 ```sql
-SELECT sinh(1);
+SELECT round(sinh(2), 12);
 ```
 
 ```text
-1.1752011936438014
+3.626860407847
 ```
 
 ## sqrt
@@ -978,14 +978,14 @@ SELECT sinh(1);
 sqrt(x DOUBLE) → DOUBLE
 ```
 
-Returns the square root of x
+Returns the non-negative number whose square is `x`. Negative input gives `NaN`.
 
 ```sql
-SELECT sqrt(4);
+SELECT sqrt(2);
 ```
 
 ```text
-2.0
+1.4142135623730951
 ```
 
 ## subtract
@@ -1042,14 +1042,14 @@ subtract(left TIMESTAMP WITH TIME ZONE, right TIMESTAMP WITH TIME ZONE) → INTE
 tan(x DOUBLE) → DOUBLE
 ```
 
-Computes the tan of x
+The tangent of `x`, an angle given in radians.
 
 ```sql
-SELECT tan(90);
+SELECT round(tan(1), 12);
 ```
 
 ```text
--1.995200412208242
+1.557407724655
 ```
 
 ## tanh
@@ -1058,14 +1058,14 @@ SELECT tan(90);
 tanh(x DOUBLE) → DOUBLE
 ```
 
-Computes the hyperbolic tan of x
+The hyperbolic tangent of `x`: `sinh(x) / cosh(x)`, always between -1 and 1.
 
 ```sql
-SELECT tanh(1);
+SELECT tanh(0.5);
 ```
 
 ```text
-0.7615941559557649
+0.46211715726000974
 ```
 
 ## trunc
@@ -1075,14 +1075,14 @@ trunc(x DOUBLE) → DOUBLE
 trunc(x DOUBLE, precision INTEGER) → DOUBLE
 ```
 
-Truncates the number
+Cuts off the digits of `x` beyond `precision` places after the decimal point, moving toward zero without rounding. Without `precision`, the fractional part is dropped.
 
 ```sql
-SELECT trunc(17.4);
+SELECT trunc(-8.97, 1);
 ```
 
 ```text
-17.0
+-8.9
 ```
 
 ## xor
@@ -1101,12 +1101,12 @@ xor(left UBIGINT, right UBIGINT) → UBIGINT
 xor(left UHUGEINT, right UHUGEINT) → UHUGEINT
 ```
 
-Bitwise XOR
+Combines `left` and `right` bit by bit, keeping the bits set in exactly one of them.
 
 ```sql
-SELECT xor(17, 5);
+SELECT xor(12, 10);
 ```
 
 ```text
-20
+6
 ```

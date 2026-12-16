@@ -99,8 +99,8 @@ impl Engine for PintailEngine {
 
     fn open(&self, path: Option<&Path>, read_only: bool) -> Result<Box<dyn Database>, String> {
         let db = match path {
-            Some(path) => pintail::Database::open(path, read_only),
-            None => pintail::Database::open_in_memory(),
+            Some(path) => pintaildb::Database::open(path, read_only),
+            None => pintaildb::Database::open_in_memory(),
         };
         Ok(Box::new(PintailDatabase(db.map_err(|e| e.to_string())?)))
     }
@@ -113,7 +113,7 @@ impl Engine for PintailEngine {
     ) -> Result<Box<dyn Database>, String> {
         match (path, version) {
             (Some(path), Some(version)) => {
-                let db = pintail::Database::open_with_storage_version(path, read_only, version);
+                let db = pintaildb::Database::open_with_storage_version(path, read_only, version);
                 Ok(Box::new(PintailDatabase(db.map_err(|e| e.to_string())?)))
             }
             _ => self.open(path, read_only),
@@ -121,7 +121,7 @@ impl Engine for PintailEngine {
     }
 }
 
-struct PintailDatabase(pintail::Database);
+struct PintailDatabase(pintaildb::Database);
 
 impl Database for PintailDatabase {
     fn connect(&self) -> Result<Box<dyn Connection>, String> {
@@ -131,7 +131,32 @@ impl Database for PintailDatabase {
     }
 }
 
-struct PintailConnection(pintail::Connection);
+struct PintailConnection(pintaildb::Connection);
+
+/// `PINTAILDB_SLT_PARSED=1`: every statement is parsed first and run with `Connection::query_statement`, which checks
+/// that running the parsed form gives what running the text does.
+fn via_parsed() -> bool {
+    static VIA_PARSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VIA_PARSED.get_or_init(|| std::env::var_os("PINTAILDB_SLT_PARSED").is_some_and(|v| v == "1"))
+}
+
+impl PintailConnection {
+    /// Runs `sql` one parsed statement at a time; the result is the last one's. Text that doesn't parse runs as text,
+    /// so that its error is the one `query` gives.
+    fn query_parsed(&mut self, sql: &str) -> pintaildb::Result<pintaildb::QueryResult> {
+        let Ok(statements) = self.0.parse(sql) else {
+            return self.0.query(sql);
+        };
+        if statements.is_empty() {
+            return self.0.query(sql);
+        }
+        let mut last = None;
+        for statement in statements {
+            last = Some(self.0.query_statement(statement)?);
+        }
+        Ok(last.expect("one statement at least"))
+    }
+}
 
 impl Connection for PintailConnection {
     fn query(&mut self, sql: &str) -> Result<QueryOutput, String> {
@@ -140,7 +165,12 @@ impl Connection for PintailConnection {
 
     fn query_timed(&mut self, sql: &str) -> Result<(QueryOutput, std::time::Duration), String> {
         let started = std::time::Instant::now();
-        let result = self.0.query(sql).map_err(|e| e.to_string())?;
+        let result = if via_parsed() {
+            self.query_parsed(sql)
+        } else {
+            self.0.query(sql)
+        }
+        .map_err(|e| e.to_string())?;
         let elapsed = started.elapsed();
         let types = result.types.iter().map(column_type).collect();
         // the values turn into text in the session, as C++ casts them to VARCHAR with the connection's context
@@ -171,10 +201,10 @@ impl Connection for PintailConnection {
     }
 
     fn load_extension(&mut self, name: &str) -> bool {
-        // PINTAIL_EXTENSION_DIR: an extension with a file `name.pintail_extension` there is loaded from it (for a
+        // PINTAILDB_EXTENSION_DIR: an extension with a file `name.pintaildb_extension` there is loaded from it (for a
         // runner built without that extension linked in: `--no-default-features` leaves out excel)
-        if let Some(dir) = std::env::var_os("PINTAIL_EXTENSION_DIR") {
-            let path = std::path::Path::new(&dir).join(format!("{name}.pintail_extension"));
+        if let Some(dir) = std::env::var_os("PINTAILDB_EXTENSION_DIR") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.pintaildb_extension"));
             if path.is_file() {
                 let load = format!("LOAD '{}'", path.display().to_string().replace('\'', "''"));
                 return self.query("SET allow_unsigned_extensions = true").is_ok() && self.query(&load).is_ok();
@@ -188,14 +218,16 @@ impl Connection for PintailConnection {
             // httpfs and aws are compiled in; loading them adds their settings (and aws its default secrets)
             "httpfs" => self.query("LOAD httpfs").is_ok(),
             "aws" => self.query("LOAD aws").is_ok(),
+            // iceberg is compiled in; loading it adds its settings
+            "iceberg" => self.query("LOAD iceberg").is_ok(),
             _ => false,
         }
     }
 }
 
 /// The comparison category of a result column (as the reference engine maps C API types).
-fn column_type(ty: &pintail::LogicalType) -> ColumnType {
-    use pintail::LogicalTypeId::*;
+fn column_type(ty: &pintaildb::LogicalType) -> ColumnType {
+    use pintaildb::LogicalTypeId::*;
     match ty.id() {
         Boolean => ColumnType::Boolean,
         TinyInt | SmallInt | Integer | BigInt | HugeInt | UTinyInt | USmallInt | UInteger | UBigInt | UHugeInt => {
@@ -210,15 +242,15 @@ fn column_type(ty: &pintail::LogicalType) -> ColumnType {
     }
 }
 
-#[cfg(feature = "reference")]
+#[cfg(feature = "reference-api")]
 pub use reference::ReferenceEngine;
 
-#[cfg(feature = "reference")]
+#[cfg(feature = "reference-api")]
 mod reference {
     //! The C++ baseline engine, linked through its C API.
 
     use super::{ColumnType, Connection, Database, Engine, QueryOutput};
-    use libduckdb_sys as ffi;
+    use crate::reference_ffi as ffi;
     use std::ffi::{CStr, CString};
     use std::path::Path;
     use std::ptr;

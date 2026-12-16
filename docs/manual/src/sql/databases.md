@@ -514,7 +514,8 @@ BEGIN;                                        BEGIN;
 UPDATE accounts SET balance = 0
 WHERE name = 'alice';
                                               SELECT balance FROM accounts
-                                              WHERE name = 'alice';   -- 70: A has not committed
+                                              WHERE name = 'alice';
+                                              -- 70: A has not committed
                                               UPDATE accounts SET balance = 1
                                               WHERE name = 'alice';   -- fails
 ```

@@ -1,0 +1,17 @@
+[package]
+name = "pintaildb-tpcds"
+description = "TPC-DS data generator, queries and answers in Rust, from PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license-file = "LICENSE-TPC"
+# The generator, distributions, queries and answers are TPC material; see LICENSE-TPC.
+include = ["src/**", "data/**", "tests/**", "LICENSE-TPC", "Cargo.toml"]
+
+[dependencies]
+pintaildb-common.workspace = true
+
+[lints]
+workspace = true

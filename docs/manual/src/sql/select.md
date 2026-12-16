@@ -28,7 +28,13 @@ first, before `SELECT`.
 The examples on this page use one small table:
 
 ```sql
-CREATE TABLE emp (id INTEGER, name VARCHAR, dept VARCHAR, salary INTEGER, mgr INTEGER);
+CREATE TABLE emp (
+    id INTEGER,
+    name VARCHAR,
+    dept VARCHAR,
+    salary INTEGER,
+    mgr INTEGER
+);
 INSERT INTO emp VALUES
     (1, 'Ann', 'eng',   120, NULL),
     (2, 'Bob', 'eng',   100, 1),
@@ -211,7 +217,9 @@ SELECT DISTINCT dept FROM emp ORDER BY dept;
 `ORDER BY` order. This picks the best-paid person of each department:
 
 ```sql
-SELECT DISTINCT ON (dept) dept, name, salary FROM emp ORDER BY dept, salary DESC;
+SELECT DISTINCT ON (dept) dept, name, salary
+FROM emp
+ORDER BY dept, salary DESC;
 ```
 
 ```text
@@ -414,7 +422,10 @@ SELECT name FROM emp WHERE dept = 'ops' AND salary > 90;
 The condition can contain subqueries:
 
 ```sql
-SELECT name, salary FROM emp WHERE salary > (SELECT avg(salary) FROM emp) ORDER BY name;
+SELECT name, salary
+FROM emp
+WHERE salary > (SELECT avg(salary) FROM emp)
+ORDER BY name;
 ```
 
 ```text
@@ -433,7 +444,10 @@ SELECT name, salary FROM emp WHERE salary > (SELECT avg(salary) FROM emp) ORDER 
 [aggregate functions](../functions/aggregate.md) in the select list are computed per group:
 
 ```sql
-SELECT dept, count(*) AS n, avg(salary) AS avg_salary FROM emp GROUP BY dept ORDER BY dept;
+SELECT dept, count(*) AS n, avg(salary) AS avg_salary
+FROM emp
+GROUP BY dept
+ORDER BY dept;
 ```
 
 ```text
@@ -450,7 +464,10 @@ SELECT dept, count(*) AS n, avg(salary) AS avg_salary FROM emp GROUP BY dept ORD
 An aggregate can take a `FILTER (WHERE ...)` clause, which limits the rows it sees:
 
 ```sql
-SELECT dept, count(*) FILTER (WHERE salary > 90) AS well_paid FROM emp GROUP BY dept ORDER BY dept;
+SELECT dept, count(*) FILTER (WHERE salary > 90) AS well_paid
+FROM emp
+GROUP BY dept
+ORDER BY dept;
 ```
 
 ```text
@@ -469,7 +486,10 @@ SELECT dept, count(*) FILTER (WHERE salary > 90) AS well_paid FROM emp GROUP BY 
 `GROUP BY ALL` groups by every item of the select list that is not an aggregate:
 
 ```sql
-SELECT dept, mgr IS NULL AS top, count(*) AS n FROM emp GROUP BY ALL ORDER BY ALL;
+SELECT dept, mgr IS NULL AS top, count(*) AS n
+FROM emp
+GROUP BY ALL
+ORDER BY ALL;
 ```
 
 ```text
@@ -512,7 +532,10 @@ ORDER BY dept NULLS LAST;
 `CUBE (a, b)` is short for every combination: `GROUPING SETS ((a, b), (a), (b), ())`.
 
 ```sql
-SELECT dept, mgr, count(*) AS n FROM emp GROUP BY ROLLUP (dept, mgr) ORDER BY ALL;
+SELECT dept, mgr, count(*) AS n
+FROM emp
+GROUP BY ROLLUP (dept, mgr)
+ORDER BY ALL;
 ```
 
 ```text
@@ -566,7 +589,11 @@ The row `NULL, NULL, 2` is the group of people whose `mgr` is NULL, not a total.
 `HAVING` filters groups, after the aggregates are computed. It can use aggregates, which `WHERE` cannot:
 
 ```sql
-SELECT dept, avg(salary) AS avg_salary FROM emp GROUP BY dept HAVING count(*) > 1 ORDER BY dept;
+SELECT dept, avg(salary) AS avg_salary
+FROM emp
+GROUP BY dept
+HAVING count(*) > 1
+ORDER BY dept;
 ```
 
 ```text
@@ -745,9 +772,9 @@ any joins), before `WHERE`, `GROUP BY` and the rest of the query. It can be a nu
 percentage, with a sampling method and a seed:
 
 ```sql,no-run
-SELECT ... FROM ... USING SAMPLE 10;                       -- 10 rows
+SELECT ... FROM ... USING SAMPLE 10;      -- 10 rows
 SELECT ... FROM ... USING SAMPLE 10 ROWS;
-SELECT ... FROM ... USING SAMPLE 10%;                      -- about 10% of the rows
+SELECT ... FROM ... USING SAMPLE 10%;     -- about 10% of the rows
 SELECT ... FROM ... USING SAMPLE 10 PERCENT (bernoulli);
 SELECT ... FROM ... USING SAMPLE reservoir(20%) REPEATABLE (42);
 SELECT ... FROM tbl TABLESAMPLE reservoir(5 ROWS) REPEATABLE (1);
@@ -778,7 +805,9 @@ SELECT count(*) AS n FROM range(1000) USING SAMPLE 10 ROWS;
 ```
 
 ```sql
-SELECT count(*) AS n FROM range(1000) TABLESAMPLE reservoir(5 ROWS) REPEATABLE (1);
+SELECT count(*) AS n
+FROM range(1000)
+TABLESAMPLE reservoir(5 ROWS) REPEATABLE (1);
 ```
 
 ```text

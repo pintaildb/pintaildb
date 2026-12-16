@@ -3,15 +3,15 @@
 
     python3 tools/function_docs.py import [../cpp-baseline]
         Reads the C++ baseline's functions.json files into
-        crates/pintail-core/src/function/descriptions.json, the file to edit from then on. Names are
-        renamed as third_party/cpp-baseline/names.tsv says. Entries already in descriptions.json are kept as
+        crates/pintaildb-core/src/function/descriptions.json, the file to edit from then on. Names are
+        renamed as tools/sqllogictest/names.tsv says. Entries already in descriptions.json are kept as
         they are (edits win); only functions it lacks are added.
 
     python3 tools/function_docs.py rust
-        Writes crates/pintail-core/src/function/descriptions.rs from descriptions.json: the table that
+        Writes crates/pintaildb-core/src/function/descriptions.rs from descriptions.json: the table that
         pintaildb_functions() takes description, examples, categories and parameter names from.
 
-    python3 tools/function_docs.py pages --pintail target/release/pintail
+    python3 tools/function_docs.py pages --pintail target/release/pintaildb
         Writes the function reference of the manual (docs/manual/src/functions/) from pintaildb_functions()
         of that shell, so it lists the functions the engine has, with their signatures.
 
@@ -29,10 +29,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / 'crates/pintail-core/src/function/descriptions.json'
-RUST = ROOT / 'crates/pintail-core/src/function/descriptions.rs'
+DATA = ROOT / 'crates/pintaildb-core/src/function/descriptions.json'
+RUST = ROOT / 'crates/pintaildb-core/src/function/descriptions.rs'
 PAGES = ROOT / 'docs/manual/src/functions'
-NAMES = ROOT / 'third_party/cpp-baseline/names.tsv'
+NAMES = ROOT / 'tools/sqllogictest/names.tsv'
 
 # the folder of a functions.json -> the group (page) of the reference
 GROUPS = {

@@ -7,11 +7,11 @@ Functions on bit strings (BIT). The result of each example is shown under it.
 
 | Function | Description |
 |---|---|
-| [`bit_position`](#bit_position) | Returns first starting index of the specified substring within bits, or zero if it is not present. |
-| [`bitstring`](#bitstring) | Pads the bitstring until the specified length |
-| [`bitstring_byte_comparable`](#bitstring_byte_comparable) | Converts a BIT to a binary comparable sort key |
-| [`get_bit`](#get_bit) | Extracts the nth bit from bitstring; the first (leftmost) bit is indexed 0 |
-| [`set_bit`](#set_bit) | Sets the nth bit in bitstring to newvalue; the first (leftmost) bit is indexed 0. |
+| [`bit_position`](#bit_position) | Finds `substring` in `bitstring` and returns where its first match starts, counting the leftmost bit as 1. |
+| [`bitstring`](#bitstring) | Left-pads `bitstring` with zero bits until it is `length` bits long. |
+| [`bitstring_byte_comparable`](#bitstring_byte_comparable) | Turns `bitstring` into a `BLOB` key that sorts in the same order as the bit strings, so keys can be compared byte by byte. |
+| [`get_bit`](#get_bit) | Returns the bit at position `index` of `bitstring` as 0 or 1. |
+| [`set_bit`](#set_bit) | Returns a copy of `bitstring` with the bit at position `index` set to `new_value` (0 or 1). |
 
 ## bit_position
 
@@ -19,14 +19,14 @@ Functions on bit strings (BIT). The result of each example is shown under it.
 bit_position(substring BIT, bitstring BIT) → INTEGER
 ```
 
-Returns first starting index of the specified substring within bits, or zero if it is not present. The first (leftmost) bit is indexed 1
+Finds `substring` in `bitstring` and returns where its first match starts, counting the leftmost bit as 1. Gives 0 when there is no match.
 
 ```sql
-SELECT bit_position('010'::BIT, '1110101'::BIT);
+SELECT bit_position('11'::BIT, '0100110'::BIT);
 ```
 
 ```text
-4
+5
 ```
 
 ## bitstring
@@ -36,14 +36,14 @@ bitstring(bitstring VARCHAR, length INTEGER) → BIT
 bitstring(bitstring BIT, length INTEGER) → BIT
 ```
 
-Pads the bitstring until the specified length
+Left-pads `bitstring` with zero bits until it is `length` bits long.
 
 ```sql
-SELECT bitstring('1010'::BIT, 7);
+SELECT bitstring('101'::BIT, 8);
 ```
 
 ```text
-0001010
+00000101
 ```
 
 ## bitstring_byte_comparable
@@ -52,14 +52,14 @@ SELECT bitstring('1010'::BIT, 7);
 bitstring_byte_comparable(bitstring BIT) → BLOB
 ```
 
-Converts a BIT to a binary comparable sort key
+Turns `bitstring` into a `BLOB` key that sorts in the same order as the bit strings, so keys can be compared byte by byte.
 
 ```sql
-SELECT bitstring_byte_comparable('1010'::BIT);
+SELECT bitstring_byte_comparable('101'::BIT);
 ```
 
 ```text
-\x03\x02\x03\x02
+\x03\x02\x03
 ```
 
 ## get_bit
@@ -68,10 +68,10 @@ SELECT bitstring_byte_comparable('1010'::BIT);
 get_bit(bitstring BIT, index INTEGER) → INTEGER
 ```
 
-Extracts the nth bit from bitstring; the first (leftmost) bit is indexed 0
+Returns the bit at position `index` of `bitstring` as 0 or 1. Positions count from 0 at the leftmost bit.
 
 ```sql
-SELECT get_bit('0110010'::BIT, 2);
+SELECT get_bit('10110'::BIT, 0);
 ```
 
 ```text
@@ -84,12 +84,12 @@ SELECT get_bit('0110010'::BIT, 2);
 set_bit(bitstring BIT, index INTEGER, new_value INTEGER) → BIT
 ```
 
-Sets the nth bit in bitstring to newvalue; the first (leftmost) bit is indexed 0. Returns a new bitstring
+Returns a copy of `bitstring` with the bit at position `index` set to `new_value` (0 or 1). Positions count from 0 at the leftmost bit.
 
 ```sql
-SELECT set_bit('0110010'::BIT, 2, 0);
+SELECT set_bit('10110'::BIT, 4, 1);
 ```
 
 ```text
-0100010
+10111
 ```

@@ -1,0 +1,28 @@
+[package]
+name = "pintaildb-aws"
+description = "AWS credential chain (environment, profiles, SSO, roles) for PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+
+[dependencies]
+pintaildb-common.workspace = true
+# load_aws_credentials, a table function
+pintaildb-core.workspace = true
+# the HTTP client (STS, SSO, the instance and container metadata endpoints) and the SigV4 date stamps
+pintaildb-httpfs.workspace = true
+# SHA-256 and HMAC for the SigV4 signature of STS requests; already in the build through rustls
+ring.workspace = true
+# the file name of a cached SSO token
+sha1.workspace = true
+# the JSON of the metadata endpoints, SSO and credential_process; already in the build through pintaildb-server
+serde_json = "1"
+
+[dev-dependencies]
+sha1.workspace = true
+
+[lints]
+workspace = true

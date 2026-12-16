@@ -7,11 +7,11 @@ Functions on ENUM types and values. The result of each example is shown under it
 
 | Function | Description |
 |---|---|
-| [`enum_code`](#enum_code) | Returns the numeric value backing the given enum value |
-| [`enum_first`](#enum_first) | Returns the first value of the input enum type |
-| [`enum_last`](#enum_last) | Returns the last value of the input enum type |
-| [`enum_range`](#enum_range) | Returns all values of the input enum type as an array |
-| [`enum_range_boundary`](#enum_range_boundary) | Returns the range between the two given enum values as an array. |
+| [`enum_code`](#enum_code) | Returns the position of `enum` within its enum type, counting from 0. |
+| [`enum_first`](#enum_first) | Returns the first value, as `VARCHAR`, of the enum type of `enum`. |
+| [`enum_last`](#enum_last) | Returns the last value, as `VARCHAR`, of the enum type of `enum`. |
+| [`enum_range`](#enum_range) | Lists every value of the enum type of `enum`, in order, as a `VARCHAR[]`. |
+| [`enum_range_boundary`](#enum_range_boundary) | Lists the values of an enum type from `start` to `end`, both included, as a `VARCHAR[]`. |
 
 ## enum_code
 
@@ -19,10 +19,14 @@ Functions on ENUM types and values. The result of each example is shown under it
 enum_code(enum ANY) → ANY
 ```
 
-Returns the numeric value backing the given enum value
+Returns the position of `enum` within its enum type, counting from 0.
 
-```sql,no-run
-SELECT enum_code('happy'::mood);
+```sql
+SELECT enum_code('high'::ENUM('low', 'mid', 'high'));
+```
+
+```text
+2
 ```
 
 ## enum_first
@@ -31,10 +35,14 @@ SELECT enum_code('happy'::mood);
 enum_first(enum ANY) → VARCHAR
 ```
 
-Returns the first value of the input enum type
+Returns the first value, as `VARCHAR`, of the enum type of `enum`. Only the type matters, so `enum` may be `NULL`.
 
-```sql,no-run
-SELECT enum_first(NULL::mood);
+```sql
+SELECT enum_first(NULL::ENUM('low', 'mid', 'high'));
+```
+
+```text
+low
 ```
 
 ## enum_last
@@ -43,10 +51,14 @@ SELECT enum_first(NULL::mood);
 enum_last(enum ANY) → VARCHAR
 ```
 
-Returns the last value of the input enum type
+Returns the last value, as `VARCHAR`, of the enum type of `enum`. Only the type matters, so `enum` may be `NULL`.
 
-```sql,no-run
-SELECT enum_last(NULL::mood);
+```sql
+SELECT enum_last(NULL::ENUM('low', 'mid', 'high'));
+```
+
+```text
+high
 ```
 
 ## enum_range
@@ -55,10 +67,14 @@ SELECT enum_last(NULL::mood);
 enum_range(enum ANY) → VARCHAR[]
 ```
 
-Returns all values of the input enum type as an array
+Lists every value of the enum type of `enum`, in order, as a `VARCHAR[]`. Only the type matters, so `enum` may be `NULL`.
 
-```sql,no-run
-SELECT enum_range(NULL::mood);
+```sql
+SELECT enum_range(NULL::ENUM('low', 'mid', 'high'));
+```
+
+```text
+[low, mid, high]
 ```
 
 ## enum_range_boundary
@@ -67,8 +83,12 @@ SELECT enum_range(NULL::mood);
 enum_range_boundary(start ANY, end ANY) → VARCHAR[]
 ```
 
-Returns the range between the two given enum values as an array. The values must be of the same enum type. When the first parameter is NULL, the result starts with the first value of the enum type. When the second parameter is NULL, the result ends with the last value of the enum type
+Lists the values of an enum type from `start` to `end`, both included, as a `VARCHAR[]`. Both must have the same enum type. A `NULL` `start` begins at the first value; a `NULL` `end` stops at the last.
 
-```sql,no-run
-SELECT enum_range_boundary(NULL, 'happy'::mood);
+```sql
+SELECT enum_range_boundary('mid'::ENUM('low', 'mid', 'high'), NULL);
+```
+
+```text
+[mid, high]
 ```

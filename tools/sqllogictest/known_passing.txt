@@ -4,6 +4,7 @@
 test/common/test_cast_hugeint.test
 test/common/test_cast_struct.test
 test/common/test_local_file_urls.test
+test/extension/load_error.test
 test/fuzzer/afl/alter_if_exists.test
 test/fuzzer/afl/analyze_empty_table.test
 test/fuzzer/afl/case_map_cast.test
@@ -68,6 +69,7 @@ test/fuzzer/duckfuzz/ordagg_nargs.test
 test/fuzzer/duckfuzz/order_by_positional_reference.test
 test/fuzzer/duckfuzz/pivot_aggregate_mismatch.test
 test/fuzzer/duckfuzz/qualify_column_reference.test
+test/fuzzer/duckfuzz/read_ndjson_non_varchar_input.test
 test/fuzzer/duckfuzz/regex_syntax_2889.test
 test/fuzzer/duckfuzz/regexp_replace_constant.test
 test/fuzzer/duckfuzz/repeat_row_null.test
@@ -151,6 +153,7 @@ test/fuzzer/pedro/in_clause_setop_rewrite.test
 test/fuzzer/pedro/incomplete_checkpoint.test
 test/fuzzer/pedro/incorrect_offset_result.test
 test/fuzzer/pedro/index_current_timestamp.test
+test/fuzzer/pedro/index_generated_column.test
 test/fuzzer/pedro/index_insert_from_union.test
 test/fuzzer/pedro/index_not_updated_returning.test
 test/fuzzer/pedro/index_on_altered_table.test
@@ -213,6 +216,7 @@ test/fuzzer/pedro/update_default_segv.test
 test/fuzzer/pedro/update_join_bind_error.test
 test/fuzzer/pedro/update_join_statistics.test
 test/fuzzer/pedro/utf8_invalid_unicode.test
+test/fuzzer/pedro/vacuum_table_with_generated_column.test
 test/fuzzer/pedro/vacuum_unsupported_type.test
 test/fuzzer/pedro/verify_parallelism_batch_index.test
 test/fuzzer/pedro/view_not_rebound_error.test
@@ -517,6 +521,8 @@ test/issues/rigger/test_value_binop.test
 test/issues/rigger/timestamp_overflow.test
 test/issues/rigger/zonemap_column_out_of_range.test
 test/ldbc/ldbc-empty.test
+test/logging/offset_order_warning.test
+test/logging/warnings_as_errors.test
 test/optimizer/aggregate_reuse.test
 test/optimizer/any_join_condition_pruning.test
 test/optimizer/arithmetic_simplification.test
@@ -858,6 +864,7 @@ test/parquet/variant/variant_group_by.test
 test/parquet/variant/variant_invalid_layout.test
 test/parquet/variant/variant_invalid_type.test
 test/parquet/variant/variant_json_copy.test
+test/parquet/variant/variant_legacy_encoding.test
 test/parquet/variant/variant_list_of_struct_partial_shredding.test
 test/parquet/variant/variant_list_of_struct_shredding.test
 test/parquet/variant/variant_list_shredding.test
@@ -1109,6 +1116,7 @@ test/sql/alter/add_col/test_add_col_user_type.test
 test/sql/alter/add_pk/test_add_multi_column_pk.test
 test/sql/alter/add_pk/test_add_pk.test
 test/sql/alter/add_pk/test_add_pk_alter_in_tx.test
+test/sql/alter/add_pk/test_add_pk_attach.test
 test/sql/alter/add_pk/test_add_pk_catalog_error.test
 test/sql/alter/add_pk/test_add_pk_commit.test
 test/sql/alter/add_pk/test_add_pk_concurrent_create_index.test
@@ -1222,6 +1230,7 @@ test/sql/alter/struct/rename_col_struct_case_insensitive.test
 test/sql/alter/test_alter_if_exists.test
 test/sql/attach/attach_all_types.test
 test/sql/attach/attach_catalog_error_early_out.test
+test/sql/attach/attach_checkpoint_on_detach.test
 test/sql/attach/attach_checkpoint_vacuum.test
 test/sql/attach/attach_conflicting_options.test
 test/sql/attach/attach_copy.test
@@ -1242,8 +1251,12 @@ test/sql/attach/attach_did_you_mean.test
 test/sql/attach/attach_different_alias.test
 test/sql/attach/attach_duckdb_type.test
 test/sql/attach/attach_enable_external_access.test
+test/sql/attach/attach_encrypted_db_key_test.test
 test/sql/attach/attach_encrypted_storage_version.test
 test/sql/attach/attach_encrypted_v1_4_file.test
+test/sql/attach/attach_encryption_block_header.test
+test/sql/attach/attach_encryption_downgrade_prevention.test
+test/sql/attach/attach_encryption_fallback_readonly.test
 test/sql/attach/attach_enums.test
 test/sql/attach/attach_export_import.test
 test/sql/attach/attach_expr.test
@@ -1255,6 +1268,7 @@ test/sql/attach/attach_home_directory.test
 test/sql/attach/attach_huggingface_index.test
 test/sql/attach/attach_icu_collation.test
 test/sql/attach/attach_if_not_exists.test
+test/sql/attach/attach_if_not_exists_detach.test
 test/sql/attach/attach_index.test
 test/sql/attach/attach_issue16122.test
 test/sql/attach/attach_issue7567.test
@@ -1276,6 +1290,7 @@ test/sql/attach/attach_pragma_storage_info.test
 test/sql/attach/attach_prefetch_header.test
 test/sql/attach/attach_read_only.test
 test/sql/attach/attach_read_only_transaction.test
+test/sql/attach/attach_replay_with_no_wal_writes.test
 test/sql/attach/attach_reserved.test
 test/sql/attach/attach_row_group_size.test
 test/sql/attach/attach_same_db.test
@@ -1308,6 +1323,7 @@ test/sql/attach/external_resource_statements.test
 test/sql/attach/external_resource_type_autoload.test
 test/sql/attach/in_memory_attach.test
 test/sql/attach/reattach_schema.test
+test/sql/attach/remote_file_concurrently.test
 test/sql/attach/show_databases.test
 test/sql/attach/show_schemas.test
 test/sql/attach/system_catalog.test
@@ -1620,6 +1636,8 @@ test/sql/collate/test_unsupported_collations.test
 test/sql/conjunction/or_between.test
 test/sql/conjunction/or_comparison.test
 test/sql/conjunction/or_select_order.test
+test/sql/connect/connect_string_ephemeral.test
+test/sql/connect/connect_syntax.test
 test/sql/constraints/check/check_qualified_names.test
 test/sql/constraints/check/check_struct.test
 test/sql/constraints/check/test_check.test
@@ -1689,6 +1707,7 @@ test/sql/constraints/unique/test_unique_temp.test
 test/sql/copy/async_file_character_device.test
 test/sql/copy/copy_blob.test
 test/sql/copy/copy_blob_options.test
+test/sql/copy/copy_column_identifier_conversion.test
 test/sql/copy/copy_cte.test
 test/sql/copy/copy_legacy_options.test
 test/sql/copy/copy_order_by_collation.test
@@ -1813,6 +1832,7 @@ test/sql/copy/csv/null_terminator.test
 test/sql/copy/csv/null_value_wrong_type.test
 test/sql/copy/csv/overwrite/test_copy_overwrite.test
 test/sql/copy/csv/parallel/csv_parallel_buffer_size.test
+test/sql/copy/csv/parallel/csv_parallel_null_option.test
 test/sql/copy/csv/parallel/parallel_csv_hive_partitioning.test
 test/sql/copy/csv/parallel/parallel_csv_union_by_name.test
 test/sql/copy/csv/parallel/test_5438.test
@@ -1972,11 +1992,21 @@ test/sql/copy/csv/unquoted_escape/identical.test
 test/sql/copy/csv/unquoted_escape/mixed.test
 test/sql/copy/csv/write_header_default.test
 test/sql/copy/csv/zstd_fs.test
+test/sql/copy/encryption/concurrent_encrypted_attach.test
+test/sql/copy/encryption/different_aes_ciphers.test
+test/sql/copy/encryption/different_encryption_versions_and_ciphers.test
+test/sql/copy/encryption/encryption_storage_versions.test
+test/sql/copy/encryption/force_mbedtls.test
+test/sql/copy/encryption/test_different_encryption_versions.test
+test/sql/copy/encryption/unencrypted_to_encrypted.test
+test/sql/copy/encryption/unencrypted_to_encrypted_direct_query.test
+test/sql/copy/encryption/write_encrypted_database.test
 test/sql/copy/file_size_bytes.test
 test/sql/copy/file_size_bytes_csv_compression.test
 test/sql/copy/file_size_bytes_existing_target.test
 test/sql/copy/file_size_bytes_tiny_limit.test
 test/sql/copy/filename_pattern_serialization.test
+test/sql/copy/format_uuid.test
 test/sql/copy/hive_partition_null_overwrite.test
 test/sql/copy/parquet/afl.test
 test/sql/copy/parquet/allow_empty.test
@@ -2122,7 +2152,6 @@ test/sql/copy/parquet/parquet_no_stats.test
 test/sql/copy/parquet/parquet_nullbyte.test
 test/sql/copy/parquet/parquet_pandas_date.test
 test/sql/copy/parquet/parquet_prefetch_cost_model.test
-test/sql/copy/parquet/parquet_prefetch_cost_model_remote.test
 test/sql/copy/parquet/parquet_prefetch_first_group_cost.test
 test/sql/copy/parquet/parquet_prefetch_footer_once.test
 test/sql/copy/parquet/parquet_prefetch_metrics_multifile.test
@@ -2243,6 +2272,7 @@ test/sql/copy/parquet/writer/parquet_write_uuid.test
 test/sql/copy/parquet/writer/partition_without_hive.test
 test/sql/copy/parquet/writer/row_group_size_bytes.test
 test/sql/copy/parquet/writer/skip_empty_write.test
+test/sql/copy/parquet/writer/test_copy_overwrite_parquet.test
 test/sql/copy/parquet/writer/test_parquet_write.test
 test/sql/copy/parquet/writer/test_parquet_write_complex.test
 test/sql/copy/parquet/writer/write_complex_nested.test
@@ -2286,6 +2316,7 @@ test/sql/copy/partitioned/partitioned_write_batch_limits.test
 test/sql/copy/partitioned/partitioned_written_batch_bytes.test
 test/sql/copy/partitioned/partitioned_written_key_edges.test
 test/sql/copy/partitioned/skip_partition_column_writes.test
+test/sql/copy/per_thread_output.test
 test/sql/copy/return_column_types.test
 test/sql/copy/return_files.test
 test/sql/copy/return_stats_all_null_row_group.test
@@ -2308,6 +2339,7 @@ test/sql/copy_database/copy_database_with_index.test
 test/sql/copy_database/copy_database_with_unique_index.test
 test/sql/create/create_as.test
 test/sql/create/create_as_issue_11968.test
+test/sql/create/create_as_partition_sorted_options.test
 test/sql/create/create_database.test
 test/sql/create/create_index_on_issue_13643.test
 test/sql/create/create_objects_readonly.test
@@ -2318,6 +2350,7 @@ test/sql/create/create_table_as_error.test
 test/sql/create/create_table_as_no_data_limit.test
 test/sql/create/create_table_compression.test
 test/sql/create/create_table_empty_name.test
+test/sql/create/create_table_extra_options.test
 test/sql/create/create_using_index.test
 test/sql/cte/cte_bc.test
 test/sql/cte/cte_colname_issue_10074.test
@@ -2430,16 +2463,19 @@ test/sql/delete/test_using_delete.test
 test/sql/delete/test_using_delete_duplicates.test
 test/sql/detailed_profiler/test_detailed_profiler.test
 test/sql/error/aggregate_order_by.test
+test/sql/error/correlated_at_clause.test
 test/sql/error/error_location_copied_query.test
 test/sql/error/error_location_multicaret.test
 test/sql/error/error_location_not_duplicated.test
 test/sql/error/error_position.test
 test/sql/error/error_position_json_execute.test
 test/sql/error/escape_percent_sign.test
+test/sql/error/identifier_quoting_in_messages.test
 test/sql/error/incorrect_sql.test
 test/sql/error/lineitem_errors.test
 test/sql/error/missing_type.test
 test/sql/error/mix_aggregate_and_non_aggregate.test
+test/sql/error/qualified_column_error.test
 test/sql/error/subquery_single_column.test
 test/sql/error/table_function_as_scalar_function.test
 test/sql/error/test_has_error_expression.test
@@ -2454,12 +2490,15 @@ test/sql/execution/lazy_chunk_scalar_execution.test
 test/sql/execution/limit_percent_runtime.test
 test/sql/execution/physical_verify_vector.test
 test/sql/execution/positional_scan_nested.test
+test/sql/explain/explain_all_statements.test
 test/sql/explain/explain_execute.test
 test/sql/explain/explain_formats.test
 test/sql/explain/order_by_topn_explain_fqn.test
 test/sql/explain/test_explain.test
 test/sql/explain/test_explain_analyze.test
+test/sql/explain/test_explain_limit.test
 test/sql/explain/test_explain_table_scan.test
+test/sql/explain/tree_renderer_branches.test
 test/sql/export/empty_export.test
 test/sql/export/export_compression_level.test
 test/sql/export/export_csv_empty_strings.test
@@ -2467,6 +2506,7 @@ test/sql/export/export_database.test
 test/sql/export/export_exhausted_sequence.test
 test/sql/export/export_external_access.test
 test/sql/export/export_functions.test
+test/sql/export/export_generated_columns.test
 test/sql/export/export_hive_path.test
 test/sql/export/export_indexes.test
 test/sql/export/export_legacy_options.test
@@ -2487,7 +2527,10 @@ test/sql/export/parquet/export_parquet_map.test
 test/sql/export/parquet/export_parquet_struct.test
 test/sql/export/parquet/export_parquet_union.test
 test/sql/export/parquet_export.test
+test/sql/extensions/checked_load.test
 test/sql/extensions/concurrent_failed_aliased_load.test
+test/sql/extensions/load_arbitrary_path.test
+test/sql/extensions/permissions_duckdb_extension.test
 test/sql/extensions/require_direct_load.test
 test/sql/filter/between_nested_exponential.test
 test/sql/filter/default_boolean_selection.test
@@ -3279,9 +3322,11 @@ test/sql/join/mark/residual_vector_reuse.test
 test/sql/join/mark/test_null_safe_semi_uncommitted_stats.test
 test/sql/join/mark/tuple_inequality.test
 test/sql/join/mark/tuple_value_semantics.test
+test/sql/join/natural/natural_join.test
 test/sql/join/nearest/nearest_basic.test
 test/sql/join/nearest/nearest_errors.test
 test/sql/join/nearest/nearest_parser.test
+test/sql/join/nearest/nearest_storage.test
 test/sql/join/non_inner_decorrelation_regressions.test
 test/sql/join/non_inner_join_subquery.test
 test/sql/join/non_inner_join_subquery_binding.test
@@ -3309,6 +3354,7 @@ test/sql/join/runtime_filter_row_number.test
 test/sql/join/runtime_filter_scalar_pushdown.test
 test/sql/join/runtime_filter_target_safety.test
 test/sql/join/semianti/10406-anti-on-ints-strings.test
+test/sql/join/semianti/antijoin.test
 test/sql/join/semianti/constant_comparison_join.test
 test/sql/join/semianti/mix_equality_inequality.test
 test/sql/join/semianti/plan_blockwise_NL_join_with_mutliple_conditions.test
@@ -3323,6 +3369,7 @@ test/sql/join/test_between_null_bound_join.test
 test/sql/join/test_complex_join_expr.test
 test/sql/join/test_complex_range_join.test
 test/sql/join/test_join_always_true_conditions.test
+test/sql/join/test_join_by.test
 test/sql/join/test_join_on_aggregates.test
 test/sql/join/test_merge_join_predicate.test
 test/sql/join/test_nested_inequality.test
@@ -3332,6 +3379,7 @@ test/sql/json/copy_geojson.test
 test/sql/json/copy_geojson_column_option_constant.test
 test/sql/json/copy_geojson_write_bbox_constant.test
 test/sql/json/copy_json_null_options.test
+test/sql/json/copy_json_partition_by.test
 test/sql/json/issues/internal_issue1035.test
 test/sql/json/issues/internal_issue2732.test
 test/sql/json/issues/internal_issue3146.test
@@ -3426,6 +3474,7 @@ test/sql/json/table/read_geojson_ndjson.test
 test/sql/json/table/read_geojson_nested.test
 test/sql/json/table/read_geojson_pseudo_columns.test
 test/sql/json/table/read_json_case_insensitive_keys.test
+test/sql/json/table/read_json_dates.test
 test/sql/json/table/read_json_dates_vector_boundary.test
 test/sql/json/table/read_json_decimal.test
 test/sql/json/table/read_json_ignore_errors_spanning.test
@@ -3453,9 +3502,11 @@ test/sql/json/test_json_deserialize_depth.test
 test/sql/json/test_json_deserialize_grouping_sets.test
 test/sql/json/test_json_deserialize_invalid_statements.test
 test/sql/json/test_json_deserialize_invalid_types.test
+test/sql/json/test_json_deserialize_invalid_values.test
 test/sql/json/test_json_deserialize_missing_refs.test
 test/sql/json/test_json_deserialize_pointer.test
 test/sql/json/test_json_empty_object.test
+test/sql/json/test_json_execute_serialized_types.test
 test/sql/json/test_json_export.test
 test/sql/json/test_json_group_window_macro.test
 test/sql/json/test_json_macros.test
@@ -3477,15 +3528,21 @@ test/sql/limit/test_limit0.test
 test/sql/limit/test_preserve_insertion_order.test
 test/sql/logging/enable_logging_file_keeps_path.test
 test/sql/logging/enable_logging_file_no_path.test
+test/sql/logging/file_system_logging_attach.test
+test/sql/logging/http_log_timing.test
+test/sql/logging/http_request_log_redaction.test
 test/sql/logging/logging.test
 test/sql/logging/logging_branch_coverage.test
 test/sql/logging/logging_buffer_size.test
 test/sql/logging/logging_call_functions.test
 test/sql/logging/logging_config_change_other_connection.test
+test/sql/logging/logging_config_separate_databases.test
 test/sql/logging/logging_context_ids.test
+test/sql/logging/logging_csv.test
 test/sql/logging/logging_file_bind_replace.test
 test/sql/logging/logging_file_persistence.test
 test/sql/logging/logging_file_truncate_rewrite.test
+test/sql/logging/logging_memory_after_truncate.test
 test/sql/logging/logging_non_queryable_storage.test
 test/sql/logging/logging_types.test
 test/sql/logging/test_enable_logging_unknown_type_file_storage.test
@@ -3540,6 +3597,9 @@ test/sql/merge/merge_into_too_few_columns.test
 test/sql/merge/merge_into_update_star.test
 test/sql/merge/merge_multi_match_error.test
 test/sql/merge/merge_not_matched_by_source_join_order.test
+test/sql/multi_file/multi_file_file_row_number.test
+test/sql/multi_file/multi_file_open_options.test
+test/sql/multi_file/multi_file_schema.test
 test/sql/multi_file/multi_file_schema_filter_casts.test
 test/sql/optimizer/aggregate_group_domain_cardinality.test
 test/sql/optimizer/aggregate_stats_propagation.test
@@ -3785,6 +3845,7 @@ test/sql/parser/columns_issue9867.test
 test/sql/parser/columns_unpacked_empty.test
 test/sql/parser/create_macro_tostring.test
 test/sql/parser/cte_printing.test
+test/sql/parser/custom_prefix_operator.test
 test/sql/parser/deeply_nested_types.test
 test/sql/parser/digit_separators.test
 test/sql/parser/division_operator_precedence.test
@@ -3816,11 +3877,16 @@ test/sql/parser/reject_accidental_type_syntax.test
 test/sql/parser/reject_unknown_option_values.test
 test/sql/parser/single_quoted_names.test
 test/sql/parser/star_expression.test
+test/sql/parser/statement_tostring_roundtrip.test
 test/sql/parser/switch_case.test
 test/sql/parser/switch_null_arguments.test
+test/sql/parser/syntax_error_hints.test
+test/sql/parser/table_at_clause.test
 test/sql/parser/test_columns.test
+test/sql/parser/test_columns_lists.test
 test/sql/parser/test_columns_order.test
 test/sql/parser/test_columns_prepared.test
+test/sql/parser/test_columns_unpacked.test
 test/sql/parser/test_columns_where.test
 test/sql/parser/test_deep_expression_chains.test
 test/sql/parser/test_deep_expression_nesting.test
@@ -3829,6 +3895,7 @@ test/sql/parser/test_many_or.test
 test/sql/parser/test_nested_subquery_depth.test
 test/sql/parser/test_operator_precedence.test
 test/sql/parser/test_value_functions.test
+test/sql/parser/tostring_load_export_quoting.test
 test/sql/parser/trailing_commas.test
 test/sql/parser/unicode_whitespace_error_position.test
 test/sql/parser/unquoted_underscore_digit_identifiers.test
@@ -3991,10 +4058,14 @@ test/sql/pragma/profiling/test_custom_profiling_result_set_size.test
 test/sql/pragma/profiling/test_custom_profiling_rows_scanned.test
 test/sql/pragma/profiling/test_custom_profiling_rows_scanned_parquet.test
 test/sql/pragma/profiling/test_custom_profiling_total_memory_allocated.test
+test/sql/pragma/profiling/test_custom_profiling_using_groups.test
 test/sql/pragma/profiling/test_default_profiling_settings.test
 test/sql/pragma/profiling/test_duckdb_profiling_settings_function.test
 test/sql/pragma/profiling/test_empty_profiling_settings.test
+test/sql/pragma/profiling/test_io_operation_metrics.test
 test/sql/pragma/profiling/test_legacy_metrics_format.test
+test/sql/pragma/profiling/test_logging_interaction.test
+test/sql/pragma/profiling/test_metrics_log_timing.test
 test/sql/pragma/profiling/test_no_reset_setting.test
 test/sql/pragma/profiling/test_operator_info_suppression.test
 test/sql/pragma/profiling/test_profiling_all.test
@@ -4064,6 +4135,7 @@ test/sql/prepared/test_prepare_select.test
 test/sql/prepared/test_prepare_subquery.test
 test/sql/prepared/test_prepare_types.test
 test/sql/prepared/test_prepare_unused_cte.test
+test/sql/profiling/test_io_time_metrics.test
 test/sql/projection/coalesce_error.test
 test/sql/projection/coalesce_rowid.test
 test/sql/projection/reference_only_output.test
@@ -4179,10 +4251,12 @@ test/sql/settings/max_execution_time_nested_expansion.test
 test/sql/settings/max_memory_percentage.test
 test/sql/settings/max_streaming_buffer_size.test
 test/sql/settings/memory_limit_settings_unlimited.test
+test/sql/settings/operator_memory_limit.test
 test/sql/settings/pragma_assignment_deprecated.test
 test/sql/settings/reset/reset_threads.test
 test/sql/settings/set_null_settings.test
 test/sql/settings/set_schema_temp_main.test
+test/sql/settings/set_scoped_time_zone_schema.test
 test/sql/settings/setting_alias.test
 test/sql/settings/setting_collation.test
 test/sql/settings/setting_collection_roundtrip.test
@@ -4205,6 +4279,7 @@ test/sql/settings/test_lock_configuration.test
 test/sql/settings/test_nan_percentage_settings.test
 test/sql/settings/test_progress_bar_null.test
 test/sql/settings/test_progress_bar_time_negative.test
+test/sql/settings/user_agent.test
 test/sql/show_select/describe_case_alias.test
 test/sql/show_select/describe_rowid.test
 test/sql/show_select/describe_subquery.test
@@ -4245,11 +4320,13 @@ test/sql/sql_export/explain_sql.test
 test/sql/sql_export/explain_sql_formatting.test
 test/sql/sql_export/explain_sql_roundtrip.test
 test/sql/sql_export/explain_sql_scopes.test
+test/sql/sql_export/expression_results.test
 test/sql/sql_export/function_result_types.test
 test/sql/sql_export/geometry_values.test
 test/sql/sql_export/grouped_mark_roundtrip.test
 test/sql/sql_export/grouped_tuple_mark_roundtrip.test
 test/sql/sql_export/icu_datepart_roundtrip.test
+test/sql/sql_export/join_multiplicities.test
 test/sql/sql_export/json_ordering.test
 test/sql/sql_export/legacy_source_serialization.test
 test/sql/sql_export/mark_collation.test
@@ -4271,11 +4348,13 @@ test/sql/sql_export/plan_reconstruction_coverage.test
 test/sql/sql_export/pruned_offset.test
 test/sql/sql_export/pure_values_input.test
 test/sql/sql_export/pushed_column_paths.test
+test/sql/sql_export/pushed_projection_rejection.test
 test/sql/sql_export/quantile_constant_arguments.test
 test/sql/sql_export/range_folded_offset.test
 test/sql/sql_export/range_frames.test
 test/sql/sql_export/range_origin_inputs.test
 test/sql/sql_export/recursive_payload_types.test
+test/sql/sql_export/recursive_state.test
 test/sql/sql_export/regex_range_filter_export.test
 test/sql/sql_export/result_modifiers.test
 test/sql/sql_export/rewrite_qualification.test
@@ -4286,6 +4365,7 @@ test/sql/sql_export/scope_reuse.test
 test/sql/sql_export/scope_reuse_plan.test
 test/sql/sql_export/single_child_union.test
 test/sql/sql_export/slices_and_limits.test
+test/sql/sql_export/source_arguments.test
 test/sql/sql_export/source_invocation_results.test
 test/sql/sql_export/source_names.test
 test/sql/sql_export/source_results.test
@@ -4303,6 +4383,7 @@ test/sql/sql_export/values_effect_rejection.test
 test/sql/sql_export/variant_key_order.test
 test/sql/sql_export/variant_key_rejection.test
 test/sql/sql_export/window_unnest_results.test
+test/sql/sql_export/zero_column_relations.test
 test/sql/storage/adaptive_segment_lifecycle.test
 test/sql/storage/adaptive_segment_rollback.test
 test/sql/storage/alter/alter_add_col_defaultexpr_sequence.test
@@ -4356,6 +4437,7 @@ test/sql/storage/checkpoint/checkpoint_with_outstanding_insertions.test
 test/sql/storage/checkpoint/checkpoint_without_transactions.test
 test/sql/storage/checkpoint/initial_database_autocheckpoint_failure.test
 test/sql/storage/checkpoint/sql_maintenance_checkpoint_lock.test
+test/sql/storage/checkpoint/test_checkpoint_abort_truncate.test
 test/sql/storage/checkpoint/test_checkpoint_failure_delayed_commit.test
 test/sql/storage/checkpoint/test_checkpoint_failure_delayed_rollback.test
 test/sql/storage/checkpoint/test_checkpoint_failure_on_detach.test
@@ -4500,6 +4582,7 @@ test/sql/storage/compression/patas/patas_corrupt_metadata_offset_low.test
 test/sql/storage/compression/patas/patas_corrupted_file.test
 test/sql/storage/compression/rle/force_rle.test
 test/sql/storage/compression/rle/rle_bool.test
+test/sql/storage/compression/rle/rle_constant.test
 test/sql/storage/compression/rle/rle_corrupt_run_undercount.test
 test/sql/storage/compression/rle/rle_corrupt_value_capacity.test
 test/sql/storage/compression/rle/rle_corrupted_count_offset.test
@@ -4535,6 +4618,7 @@ test/sql/storage/compression/roaring/roaring_bool_inverted_run_simple.test
 test/sql/storage/compression/roaring/roaring_bool_run_simple.test
 test/sql/storage/compression/roaring/roaring_bool_run_simple_w_null.test
 test/sql/storage/compression/roaring/roaring_bool_smaller_than_vector.test
+test/sql/storage/compression/roaring/roaring_bool_uncompressed_under_v1_5_0.test
 test/sql/storage/compression/roaring/roaring_corrupt_boolean_metadata_offset.test
 test/sql/storage/compression/roaring/roaring_corrupt_cardinality_bitset.test
 test/sql/storage/compression/roaring/roaring_corrupt_container_count.test
@@ -4613,6 +4697,11 @@ test/sql/storage/delete/test_unchanged_deletes.test
 test/sql/storage/delete/test_unchanged_deletes_large.test
 test/sql/storage/distinct_statistics_sample.test
 test/sql/storage/distinct_statistics_storage.test
+test/sql/storage/encryption/temp_files/temp_directory_enable_external_access.test
+test/sql/storage/encryption/wal/encrypted_wal_blob_storage.test
+test/sql/storage/encryption/wal/encrypted_wal_lazy_creation.test
+test/sql/storage/encryption/wal/encrypted_wal_pragmas.test
+test/sql/storage/encryption/wal/encrypted_wal_restart.test
 test/sql/storage/extended_string_stats.test
 test/sql/storage/extensions/extension_default.test
 test/sql/storage/extensions/extension_views.test
@@ -4663,6 +4752,7 @@ test/sql/storage/optimistic_write/optimistic_write_unique_index_wal_replay.test
 test/sql/storage/optimistic_write/optimistic_write_unique_index_wal_replay_desync.test
 test/sql/storage/optimistic_write/optimistic_write_update.test
 test/sql/storage/overflow_strings/blob_row_fetch.test
+test/sql/storage/overflow_strings/null_overflow_string_memory.test
 test/sql/storage/partial_blocks/deferred_checkpoint_colocation.test
 test/sql/storage/partial_blocks/in_memory_checkpoint_abort.test
 test/sql/storage/partial_blocks/many_columns_drop_table.test
@@ -4736,6 +4826,7 @@ test/sql/storage/temp_directory/test_default_temp_directory.test
 test/sql/storage/temp_directory/test_runner_temp_directory.test
 test/sql/storage/test_empty_shutdown.test
 test/sql/storage/test_empty_table.test
+test/sql/storage/test_eviction_queue_dead_nodes_underflow.test
 test/sql/storage/test_ignore_duplicate_deletes_unique_index.test
 test/sql/storage/test_index_checkpoint.test
 test/sql/storage/test_large_commits.test
@@ -4776,6 +4867,7 @@ test/sql/storage/types/test_uhugeint_storage.test
 test/sql/storage/types/test_unsigned_storage.test
 test/sql/storage/types/test_uuid.storage.test
 test/sql/storage/types/variant/append_shredded.test
+test/sql/storage/types/variant/extension_types.test
 test/sql/storage/types/variant/index_fetch.test
 test/sql/storage/types/variant/struct_of_variant.test
 test/sql/storage/types/variant/test_all_types.test
@@ -4788,6 +4880,7 @@ test/sql/storage/types/variant/variant_comparator_shredded.test
 test/sql/storage/types/variant/variant_duplicate_keys_shredding.test
 test/sql/storage/types/variant/variant_extract_filter_pushdown.test
 test/sql/storage/types/variant/variant_extract_stats.test
+test/sql/storage/types/variant/variant_index.test
 test/sql/storage/types/variant/variant_null_missing.test
 test/sql/storage/types/variant/variant_null_shredding_inconsistency_issue.test
 test/sql/storage/types/variant/variant_object_key_order_shredded.test
@@ -4818,6 +4911,7 @@ test/sql/storage/update/update_base_rows.test
 test/sql/storage/update/wal_restart_update_insert.test
 test/sql/storage/vacuum/temp_table_vacuum_on_commit.test
 test/sql/storage/wal/test_wal_bc.test
+test/sql/storage/wal/wal_autocheckpoint_entries.test
 test/sql/storage/wal/wal_blob_storage.test
 test/sql/storage/wal/wal_check_constraint.test
 test/sql/storage/wal/wal_create_index.test
@@ -5052,6 +5146,7 @@ test/sql/table_function/test_range_function.test
 test/sql/table_function/test_repeat_function.test
 test/sql/table_function/test_repeat_row_function.test
 test/sql/table_function/test_table_function.test
+test/sql/table_function/warn_deprecated_identifier_conversion.test
 test/sql/timezone/disable_timestamptz_casts.test
 test/sql/timezone/icu_calendar_operations.test
 test/sql/timezone/test_icu_calendar.test
@@ -5553,6 +5648,7 @@ test/sql/types/struct/create_qualified_type_array.test
 test/sql/types/struct/create_type_struct.test
 test/sql/types/struct/empty_struct.test
 test/sql/types/struct/empty_tuple_storage.test
+test/sql/types/struct/inet_struct_comparison.test
 test/sql/types/struct/nested_struct_projection_pushdown.test
 test/sql/types/struct/nested_structs.test
 test/sql/types/struct/remap_struct.test
@@ -5825,6 +5921,7 @@ test/sql/upsert/upsert_set_expressions.test
 test/sql/upsert/upsert_shorthand.test
 test/sql/upsert/upsert_transaction.test
 test/sql/upsert/upsert_unique_null.test
+test/sql/vacuum/test_analyze.test
 test/sql/vacuum/vacuum_nested_types.test
 test/sql/variables/test_variable_assignment.test
 test/sql/variables/test_variable_syntax.test

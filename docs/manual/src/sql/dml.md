@@ -17,9 +17,11 @@ CREATE TABLE items (
 ## INSERT
 
 ```sql,no-run
-INSERT [OR REPLACE | OR IGNORE] INTO table [BY NAME | BY POSITION] [(column, ...)]
+INSERT [OR REPLACE | OR IGNORE] INTO table
+    [BY NAME | BY POSITION] [(column, ...)]
     { VALUES (expr, ...) [, ...] | query | DEFAULT VALUES }
-    [ON CONFLICT [(column, ...)] DO NOTHING | DO UPDATE SET column = expr, ... [WHERE condition]]
+    [ON CONFLICT [(column, ...)]
+        DO NOTHING | DO UPDATE SET column = expr, ... [WHERE condition]]
     [RETURNING expr, ...]
 ```
 
@@ -107,7 +109,8 @@ SELECT * FROM items WHERE id = 9;
 expressions:
 
 ```sql
-INSERT INTO items VALUES (10, 'hat', 6.00, 2) RETURNING id, price * qty AS total;
+INSERT INTO items VALUES (10, 'hat', 6.00, 2)
+RETURNING id, price * qty AS total;
 ```
 
 ```text
@@ -178,7 +181,8 @@ list updates only the rows that meet it; the others are left as they are:
 
 ```sql
 INSERT INTO items VALUES (3, 'lamp', 40.00, 1)
-ON CONFLICT (id) DO UPDATE SET price = EXCLUDED.price WHERE EXCLUDED.price > 100;
+ON CONFLICT (id) DO UPDATE SET price = EXCLUDED.price
+WHERE EXCLUDED.price > 100;
 SELECT price FROM items WHERE id = 3;
 ```
 
@@ -341,10 +345,14 @@ SELECT count(*) FROM price_changes;
 MERGE INTO target [AS alias]
     USING source [AS alias]
     { ON condition | USING (column, ...) }
-    WHEN MATCHED [AND condition] THEN { UPDATE SET ... | UPDATE BY NAME | UPDATE SET * | DELETE | DO NOTHING | ERROR }
-    WHEN NOT MATCHED [BY TARGET] [AND condition] THEN { INSERT VALUES (...) | INSERT (column, ...) VALUES (...)
-                                                      | INSERT BY NAME | INSERT * | DO NOTHING | ERROR }
-    WHEN NOT MATCHED BY SOURCE [AND condition] THEN { UPDATE SET ... | DELETE | DO NOTHING | ERROR }
+    WHEN MATCHED [AND condition] THEN
+        { UPDATE SET ... | UPDATE BY NAME | UPDATE SET *
+        | DELETE | DO NOTHING | ERROR }
+    WHEN NOT MATCHED [BY TARGET] [AND condition] THEN
+        { INSERT VALUES (...) | INSERT (column, ...) VALUES (...)
+        | INSERT BY NAME | INSERT * | DO NOTHING | ERROR }
+    WHEN NOT MATCHED BY SOURCE [AND condition] THEN
+        { UPDATE SET ... | DELETE | DO NOTHING | ERROR }
     [RETURNING expr, ...]
 ```
 

@@ -1,6 +1,581 @@
 # Changelog
 
-## 1.0.0
+## Unreleased
+
+### Server
+
+- Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
+  `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
+  on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
+  data volume. Before, an image built from the `Dockerfile` served only the page that says how to build the web app.
+
+### Notebook
+
+- The Inputs panel: the panel on the right has an **Inputs** tab beside **Tables**, with every input of the notebook
+  as a card to set, and **+ New input** to make one with a label, a help line and, for a number, a range. An input
+  made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
+  back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
+  outside the input's range.
+
+### Python
+
+- A SQL query that names a frame (`con.sql("SELECT * FROM fr")`) on the frame's own connection no longer hangs. The
+  frame is read as its query, as a relation is. On its own connection it is made SQL on another connection to the
+  database, so it doesn't see that connection's temporary tables or uncommitted changes.
+
+### Performance
+
+- A query on a Parquet file parses the file's footer once, at bind, and planning and reading use it from there; it
+  was parsed again up to six more times (for statistics, cardinality, partitions and each reader). On ClickBench's
+  `hits.parquet` (a 2.4 MB footer) small queries take about 30 ms less: `count(*) WHERE CounterID = 62` 53 → 19 ms,
+  `count(*) WHERE AdvEngineID <> 0` 55 → 26 ms. A prepared statement still reads its files as they are when it runs.
+
+- A hash aggregate of many groups stays in memory where it used to spill. `sum` and `avg` of a BOOLEAN, SMALLINT or
+  DECIMAL of a SMALLINT keep their sums in 64 bits, as C++ does: 16 bytes a group rather than 32. And the groups'
+  counts and sums are charged to the memory limit for what their lists take, where each was estimated at twice its
+  size and 32 bytes more. ClickBench Q33 (`GROUP BY WatchID, ClientIP` with `count(*)`, `sum(IsRefresh)` and
+  `avg(ResolutionWidth)`, 100M groups) on 16 threads: 11.9 to 4.3 s, with no spill, at 8.9 GB.
+- A Top-N over a Parquet scan (`ORDER BY ... LIMIT`) reads the row groups on all threads; it read them on one. Each
+  row group still checks the Top-N's boundary as it starts, and is skipped when its statistics rule it out.
+  ClickBench on 16 threads: Q26 (`ORDER BY SearchPhrase LIMIT 10`) 1.83 to 0.26 s, Q24 (`SELECT * ... ORDER BY
+  EventTime LIMIT 10`) 1.61 to 0.73 s, Q25 and Q27 0.41 to 0.13 s.
+- Scans of database files decode ALP-compressed DOUBLE and FLOAT columns one vector of 1,024 values at a time,
+  straight into the scan's vectors, instead of a whole segment at a time read back through a selection; aggregates
+  over them take their fast path again. Bit-packed groups of a constant or of a constant step are written where they
+  go. A grouped sum and average over 30 million rows of a file: 1 thread about 210 → 155 ms, 8 threads 41 → 28 ms.
+- `make_date(INTEGER)` and `epoch_ms(BIGINT)` work on the column's numbers, not one value at a time. ClickBench Q7
+  (`MIN(EventDate), MAX(EventDate)` over a view that wraps `EventDate` in `make_date`) on 16 threads: 397 to 89 ms;
+  Q43 (`toDateTime`, an `epoch_ms` macro): 117 to 91 ms.
+- A window whose partition and order keys have one length each, and differ in at most 16 bytes, sorts its rows as
+  pairs of numbers, without comparing keys; a partition key that differs in at most 8 bytes no longer takes ranks of
+  its own first. TPC-DS SF1 Q51 at 8 threads: 130 to 100 ms.
+- A perfect hash aggregate of one group column works out each row's slot, checks it and counts the row in one pass
+  over the chunk, where it took three. `SELECT k, sum(v), avg(d), count(*) FROM t GROUP BY k` over 1M rows in
+  memory on one thread took 3.58 ms before and 3.35 ms now (DuckDB 2.0.1: 5.7 ms); over 30M rows on 8 threads it
+  is at the memory's speed: 17.8 ms, where reading the three columns alone takes 16.4 ms (DuckDB: 33.4 ms).
+- A join filter over build keys with NULLs is set on all threads, as one over keys without NULLs was already, and a
+  filter of few words is set in words of each thread's own, so threads don't wait on each other's lines. TPC-DS SF1 at
+  8 threads: Q7 24 to 20 ms, Q27 24 to 22, Q14 122 to 120 (it was 186 with shared words).
+- A table of one row group but at least 65,536 rows is scanned on all threads, in parts of at least four vectors, so
+  the joins and aggregates above its scan no longer run on one thread. Before, a table needed two row groups (on
+  disk) or 245,760 rows (in memory). On TPC-DS SF1 at 8 threads, where `customer` is one row group: Q4 91 to 77 ms,
+  Q38 42 to 36, Q87 40 to 36, Q31 38 to 35, Q11 53 to 50. Smaller tables stay on one thread, in order.
+- The shell parses each line once. It parsed a line with the default parser settings to split it into statements,
+  and the engine then parsed each statement again with the session's; now the shell parses with the session's
+  settings and runs the statements as parsed. A statement that changes a parser setting (`SET integer_division =
+  true; SELECT 7 / 2`) has the rest of its line parsed again. A short query such as `SELECT 1` took 0.141 ms in the
+  shell before and 0.075 ms now.
+- A Top-N over a table in memory on several threads takes less work per thread. A scan checks the Top-N's boundary
+  against each vector's cached zone directly, without copying the zone. Each thread sorts the rows it holds by the
+  query's own keys, which on one thread already keep ties in morsel order, so the keys fit one word. And the number
+  of the morsel a row came from is a vector of the chunk's rows rather than a constant made into a full vector.
+  `SELECT id, d FROM t ORDER BY d DESC LIMIT 10` over 30M rows on 8 threads took 6.7 ms of CPU and 1.49 ms per
+  query before, 5.3 ms and 1.34 ms now (DuckDB 2.0.1: 13.9 ms and 3.3 ms).
+- `LIKE '%...%'` and `contains` with a constant of up to 12 bytes compare each short string with every byte of it at
+  once, in one 16-byte register on ARM (NEON), rather than as 128-bit arithmetic. The loaded-table filter
+  `d > 0.5 AND s LIKE '%77%'` over 30M rows went from 131 ms to 91 ms on 1 thread (DuckDB 2.0.1: 333 ms) and from
+  27 ms to 21 ms on 8 threads (59 ms).
+- `CREATE TABLE ... AS` on several threads finds the minimum and maximum of each chunk once: the statistics of the
+  table and the zones of its vectors came from two passes over the same rows, and now the zone of a vector of numbers
+  or strings is made from the statistics of its chunk. Loading 30M rows from Parquet into a table in memory went
+  from 317 ms to 286 ms on 8 threads (DuckDB 2.0.1: 344 ms), and 10M rows from 108 ms to 98 ms (120 ms).
+- `sum` and `avg` of a `DOUBLE` without `GROUP BY` add a whole vector at a time, in the order of its rows as before,
+  rather than one row at a time through the grouped path. `SELECT sum(v), sum(d) FROM t` on a loaded table of 30M
+  rows went from 163 ms to 55 ms on 1 thread (DuckDB 2.0.1: 46 ms), and from 42 ms to 16 ms on 8 threads (15 ms).
+- A `GROUP BY` of integer groups of few values (up to 65,536 combinations, as statistics give them) keeps the states
+  of each thread in an array by the value, as the C++ baseline's perfect hash aggregate does, rather than in a table
+  of groups it looks each row up in. The rows of each group are counted once, and `count(*)` and the counts of `sum`
+  and `avg` over values that are never NULL come from those counts. `SELECT k, sum(v), avg(d), count(*) ... GROUP BY k`
+  on a loaded table of 30M rows (1,000 groups) went from 148 ms to 98 ms on 1 thread (DuckDB 2.0.1: 146–150 ms), and
+  from 26 ms to 17 ms on 8 threads (27 ms). The groups now come out in the order of their values.
+- A hash join whose build side has many integer keys (131,072 or more, without NULLs) finds their smallest and
+  largest and sets the bits of its join filter on all threads, where the main thread did that alone while the others
+  waited. On TPC-H SF1 at 8 threads Q9 takes 4% less time, Q18, Q21 and Q3 2-3%.
+- Threads scanning a table in memory take up to 16 vectors at a time rather than one, so a scan whose filter or
+  Top-N skips most vectors no longer spends its time handing them out. `SELECT id, d FROM t ORDER BY d DESC LIMIT 10`
+  on a loaded table of 30M rows went from 3.3 ms to 1.5 ms on 8 threads (DuckDB 2.0.1: 3.0 ms).
+- On macOS, a thread keeps the memory it freed for 50 ms rather than 5 before giving it back to the system, so that a
+  query no longer gives memory back and asks for it again between chunks, and a `GROUP BY` of many groups gives each
+  thread's next groups their room at once. On TPC-H SF1 at 8 threads, Q9, Q13 and Q18 take about 10% fewer CPU
+  cycles and Q10 and Q21 3–4%; SF10 under a 400 MB `memory_limit` peaks as before, within 4%. Setting
+  `MIMALLOC_PURGE_DELAY` (milliseconds) in the environment now overrides the 50 ms.
+- `contains`, and the `LIKE '%...%'` it stands for, with a constant needle of up to 12 bytes searches each string of
+  12 bytes or fewer where it is stored, comparing every place in it with the needle at once, and searches longer
+  strings after. `SELECT count(*), sum(v) ... WHERE d > 0.5 AND s LIKE '%77%'` on a loaded table of 30M rows went
+  from 331 ms to 132 ms on 1 thread (DuckDB 2.0.1: 339 ms), and from 61 ms to 33 ms on 8 threads (68 ms).
+- `GROUP BY` keeps the states of `sum`, `avg` and `count` as plain sums and counts per group, and takes the group of
+  each row as it is, without first pairing rows with groups. The cast that narrows a key to a smaller integer type
+  also runs faster. `SELECT k, sum(v), avg(d), count(*) ... GROUP BY k` on a loaded table of 30M rows (1,000 groups)
+  went from 166 ms to 145 ms on 1 thread (DuckDB 2.0.1: 145 ms), and from 34 ms to 30 ms on 8 threads.
+- `CREATE TABLE ... AS` on several threads finds most of the new table's zone maps and distinct-value counts as each
+  thread finishes its share of the rows, instead of reading the whole table again once the load is done. Loading
+  30M rows from Parquet at 8 threads went from 343 ms to 318 ms (DuckDB 2.0.1: 338 ms), with 8% less CPU time.
+- On macOS the shell takes small memory blocks from mimalloc, which caches them per thread, instead of the system's
+  malloc, whose shared free lists made the many small blocks of a query cost twice as much at 8 threads as at 1.
+  TPC-H SF10 at 8 threads: Q1 from 209 ms to 156 ms (DuckDB 2.0.1: 194 ms), all 22 queries 5% faster. Freed pages
+  are given back after 5 ms, which keeps peak memory within a few percent of before.
+- Queries over `DECIMAL` columns scale better across threads. Every thread used to update one shared reference
+  count each time it made, copied or freed a vector of a `DECIMAL` column, and the threads slowed each other down.
+  A plain `DECIMAL` type now holds its width and scale itself. TPC-H SF10 Q1 at 8 threads went from 213 ms to
+  192 ms (about 10% less CPU time), level with DuckDB 2.0.1. Single-thread times are unchanged.
+- The first query of a table made by `CREATE TABLE ... AS` no longer reads the whole table on one thread first.
+  The zone maps and distinct-value counts its optimizer needs are gathered by all threads while the table is
+  loaded. On a 30M-row table the first `count(*)` went from 0.62 s to 1 ms, a first `GROUP BY` from 0.38 s to
+  0.04 s and a first filter from 0.58 s to 0.12 s (8 threads). Distinct counts hash only the rows they sample, and
+  the minimum and maximum of numbers are found with vectorized loops, which also makes the load itself faster with
+  one thread (2.15 s to 1.7 s at 30M rows).
+- `ORDER BY ... LIMIT` on a table in memory skips each 2048-row vector that its boundary rules out, also when
+  threads scan the table, and a filter of a `FLOAT` or `DOUBLE` column against a constant no longer goes through
+  a vector of booleans. A Top-N of a 30M-row table took 21 ms and now takes 3 ms (8 threads).
+- `LIKE '%...%'` and `contains` read a constant pattern once per vector, not once per row, and search strings of
+  up to 32 bytes byte by byte rather than with a search set up for long texts. `s LIKE '%77%'` on a 30M-row table
+  took 100 ms and now takes 61 ms (8 threads).
+- `CREATE TABLE ... AS` keeps the full chunks of its query as they are, sharing their values, instead of copying
+  them into the table. Loading a 30M-row Parquet file into memory took 2.8 s on one thread and now takes 2.0 s
+  (8 threads: 0.50 s to 0.37 s), with the same peak memory.
+- `sum` and `avg` in a `GROUP BY` add the rows of a vector without NULLs in a loop that looks up neither where each
+  row is nor whether it is NULL: a `GROUP BY` of 1,000 groups over 30M rows went from 183 ms to 169 ms on one
+  thread (8 threads: 38 ms to 34 ms).
+- `INSERT INTO ... SELECT` from `read_parquet` and `COPY ... FROM` a Parquet file load on all threads, as a CSV load
+  does, appending the file's rows in order and keeping full chunks instead of copying them: 30M rows on 8 threads
+  went from 1.36 s to about 0.38 s. Into an empty table, they also gather the statistics that the first query
+  gathered before, as `CREATE TABLE AS` does: the first `GROUP BY` after the load went from 321 ms to 41 ms.
+- `ORDER BY ... LIMIT` over Parquet files reads fewer row groups. The Top-N tightens its boundary sooner, so the
+  scan skips more row groups by their statistics, and it checks each row group without parsing the file's footer
+  again. The second scan of a late materialization reads only the row groups that hold the rows it kept, by
+  `file_row_number`, as does a `WHERE` on `file_row_number`. A Top-N on a 30M-row file took 0.8 s and now takes
+  0.08 s. `EXPLAIN ANALYZE` counts the row groups these skip.
+- Reading strings from plain-encoded Parquet pages holds each page once per batch, not once per string: a
+  filter on a string column of a 30M-row file went from 1.33 s to 1.07 s.
+- A `WHERE col IN (...)` of six or more values over Parquet files reads only the row groups that can hold the
+  values. The list is still a join, and the scan now gets it as well, to skip row groups by their statistics, or by
+  their row numbers for `file_row_number`. Ten row numbers of a 30M-row file took 0.9 s and now take 0.03 s.
+- `GROUP BY` of a few hundred to a thousand integer keys is faster: `sum` adds rows straight into their
+  groups where its per-chunk banks cost more than they save, and integer keys find their slot without a lookup
+  per row. A group-by of 1000 keys over a 30M-row Parquet file went from 0.50 s to 0.44 s.
+- A `WHERE` over a Parquet file reads the other columns only for the rows it keeps. The native decoder runs the
+  filters on one column each as it reads, a column at a time, and reads the next filter's column and then the rest
+  for the rows still left. Strings of rows a filter drops are never built. On a 10M-row file, `max(s)` of the rows
+  with `d > 0.9` went from 272 ms to 232 ms, and `SELECT *` of 1% of the rows from 347 ms to 306 ms.
+- Snappy-compressed Parquet files are read faster by the native decoder, which now reads their pages itself and
+  decompresses them with PintailDB's own Snappy decoder, as fast as the C++ one, into buffers it does not zero
+  first. The `snap` crate took 186 ms for the pages of a 10M-row file and the new decoder takes 149 ms; a filter
+  over that file uses 29 ms less CPU time per query. Other codecs, and the Arrow reader, are as before.
+- The second scan of a Top-N's late materialization, and a `WHERE` on `file_row_number`, put out only the
+  2048-row batches that hold the rows they want, not whole row groups: the native decoder checks each batch's row
+  numbers against the filter and reads past the others, over whole pages where it can. The fetch of a Top-N of
+  10 rows over a 30M-row file puts out 20,480 rows instead of 1.2M, and the query went from 91 ms to 74 ms.
+- Opening a Parquet file costs less. The check of its footer for what C++ refuses, which reads the footer a second
+  time, runs once per file version (path, size and modification time) instead of at every open: the binder, the
+  statistics and each scan open the file. A query that reads one row of a 30M-row file went from 7.9 ms to 4.8 ms.
+- Tables in memory skip work they can't use sooner. The zone maps a query builds the first time it filters a
+  column (the bounds of its values per vector and per row group) take each bound from the values as they are
+  stored, instead of from a sort key, and for strings a `Value`, made for every row: on a fresh 30M-row table the
+  first `d > 0.5 AND s LIKE '%77%'` went from 12.7 s to 1.75 s. A Top-N checks its boundary against a row group
+  once, not at each of its vectors, and the fetch of its rows by row id skips the row groups and vectors that hold
+  none of them: the Top-N of 10 rows went from 24 ms to 13 ms. Bounds of FLOAT and DOUBLE compare without
+  evaluating an expression.
+
+### Fixes
+
+- `LOAD` refuses an extension file whose signature slot holds an ed25519 key of small order, such as a slot with
+  the scheme byte set and nothing else. For about one file in four such a signature verified, and with
+  `allow_unsigned_extensions` on the file loaded as unsigned instead of being refused as corrupt.
+- A perfect hash aggregate gives its groups in the order of their values again, the first group column first and
+  NULL before the other values, as the C++ baseline does. Since it kept its states by slot, the last group column
+  ordered them, so a query with no `ORDER BY` could list its rows in another order: `GROUP BY k, x` gave the groups
+  by `x`, and a correlated subquery could put the NULL row first.
+
+- A scan of a table in memory could miss rows after a transaction that deleted rows and committed, when a query
+  before the transaction had filtered the table and a write followed the commit (an `INSERT`, say). The commit
+  rewrites the rows without saying which moved, and the next write said only what it did itself, so the bounds of
+  the table's vectors that the first query worked out were kept although rows had moved into other vectors; a
+  filter then skipped a vector that held rows it wanted. A write now drops what was known when one before it went
+  unreported.
+
+### Documentation
+
+- A new logo: the pintail now has a neck, an eye and a raised tail. It is the documentation site's icon and
+  heads the README.
+- The quick start's example table and database file are now `birds` and `birds.db` (were `ducks`).
+
+## 0.1.3
+
+### Changes that may need attention
+
+- Notebook files are saved in format `pintaildb-notebook/2` (each cell's source as a list of its lines), which
+  PintailDB 0.1.2 and before can't open. Notebooks of format `/1` are still read.
+- Python: `df()` and `fetchdf()` give DECIMAL columns as `float64` and DATE columns as `datetime64[us]`, where they
+  gave a `decimal.Decimal` or `datetime.date` object for each value. A `float64` does not hold every decimal exactly:
+  `arrow()` and `pl()` keep the exact decimals, and the dates.
+- Python: two `pintaildb.connect()` calls on the same file in one process are connections to one database (see
+  Python below). Connecting with another `read_only` than the open database has raises `ConnectionException`.
+- `SET GLOBAL schema`, `SET GLOBAL search_path` and their `RESET GLOBAL` fail, as these are settings of the session.
+  They were taken as settings of the session.
+- A bare name given to a table function (`glob(file.csv)`) logs a deprecation warning, which is an error under
+  `warnings_as_errors`. Write it as a string (`glob('file.csv')`), or see `table_function_identifier_conversion`
+  under COPY and table functions.
+
+### DataFrame API
+
+Queries can be written as method chains over typed expressions, as in Polars, from Python and from Rust. A frame
+turns into the same statement SQL parses to, so it is planned and optimized as that SQL is. The manual has a chapter
+on it, Frames.
+
+- Python: `con.frame(...)` (a table, a Relation or a pandas, Polars or pyarrow frame), `con.scan_parquet`,
+  `scan_csv` and `scan_json` start a frame. Its steps are `filter(col("price") > 3)`, `select`,
+  `with_columns(total=col("price") * col("qty"))`, `drop`, `rename`, `group_by(...).agg(...)` (with
+  `maintain_order=True` to keep the groups in the order they first come), `sort`, `head` / `slice` / `tail`,
+  `unique`, `join` (inner, left, right, full, semi, anti, cross, with expressions as keys:
+  `left_on=col("name").str.to_lowercase()`), `join_asof`, `concat`, `union`, `intersect`, `except_`, `pivot`,
+  `unpivot`, `explode`, `fill_null`, `drop_nulls`, `with_row_index`, `sample` and `cache`. `collect()` /
+  `to_arrow()`, `to_pandas()`, `to_polars()`, `fetchall()`, `show()`, `write_parquet()` and `write_csv()` run it;
+  `sql()` and `explain()` show it.
+- Python expressions: `col`, `lit`, `when` and `concat` are in `pintaildb`, and `pintaildb.frames` has the rest
+  (`len`, `all`, `exclude`, `call`, `sql_expr`). Windows (`col("price").sum().over("region")`,
+  `over(order_by=...)`, `rank`, `row_number`, `shift`, `diff`, `cum_sum` / `cum_count` / `cum_min` / `cum_max`,
+  `forward_fill` / `backward_fill`), the `Expr.str`, `Expr.dt` and `Expr.list` namespaces, and
+  `pintaildb.selectors` (`numeric()`, `string()`, `by_name()`, `matches()`, ..., combined with `|`, `&`, `-`, `~`).
+  The type stubs match the module under `mypy.stubtest`.
+- A frame's errors name the step that causes them: ``Binder Error: in `select` (step 3): Referenced column
+  "pricee" not found``. In Rust, `Frame::diagnose` gives the first step that doesn't bind.
+- Rust: `pintaildb::frame` has the same steps and expressions. `Frame::table`, `scan_parquet`, `scan_csv`,
+  `scan_json`, `sql` and `values` start a frame; `collect`, `to_arrow`, `stream_arrow`, `schema`, `explain`,
+  `to_sql`, `create_table`, `write_parquet` and `write_csv` run or show it. Expressions are `col`, `lit`,
+  `when(...).then(...).otherwise(...)`, operators (`+ - * / % ! & |`), comparisons, casts, aggregates, windows
+  (`Expr::over`, `over_ordered`, ...), `Expr::str()` / `dt()` / `list()`, selectors (`frame::selectors`) and
+  `call(name, args)` for any function.
+- Rust: `Connection::query_statement` runs a statement already parsed or built from parts (`pintaildb::ast`), as
+  running its text would; `prepare_parsed` prepares one, which gives the names and types of its result without
+  running it, and `query_statement_arrow`, `query_statement_stream` and `query_statement_arrow_stream` give its rows
+  as their text counterparts do. `Connection::parse` and `Connection::parse_expression` parse with the session's
+  settings (`integer_division`, `preserve_identifier_case`, ...); `pintaildb_parser::parse_expression` parses one
+  select-list expression.
+
+### SQL
+
+- `strftime` takes TIMESTAMPTZ_NS.
+- Syntax errors carry a hint on a second line, found by re-parsing the statement with one token changed: `Did you
+  mean "GROUP"?` for a misspelled keyword, `Missing ","` or `Missing ")"`, `Unexpected "WHERE"` for a doubled or
+  stray token, or what was expected there (`Expected an expression`). The caret points at the token the hint is
+  about.
+- `JOIN BY (TYPE single)` works: each left row gets its one match or NULLs. More than one match is an error unless
+  `scalar_subquery_error_on_multiple_rows` is off, and then the row gets the last match, as a scalar subquery does.
+  `EXPLAIN (SQL)` writes it as `JOIN BY (TYPE SINGLE)`.
+- `EXPLAIN` works in a prepared statement. It failed with "EXPLAIN statements is not yet ported" whenever it went
+  through one: run with parameters, from Python's `execute()` with values or `con.sql()` with `params=`, and
+  `Relation.explain()` of a relation made with `params=`.
+- EXPLAIN works on statements that have no query plan (`ALTER`, `SET`, `ATTACH`, `PREPARE`, `CHECKPOINT`, ...),
+  showing one operator of the statement's name, and shows the percentage of `LIMIT x%`.
+- `@x` is the absolute value of `x`, as `abs(x)`.
+- `*COLUMNS(...)` and `UNPACK(expr)` repeat the expression around the star for each column (`[UNPACK(a +
+  COLUMNS(['a', 'b']))]` is `[a + a, a + b]`), and an UNPACK without a star, or inside another, is an error.
+- `ANALYZE t` and `VACUUM t` count the distinct values of all rows of the table's columns (or the columns named),
+  so `stats()` and the join order see a closer `approx_unique` than the sample taken as rows are inserted. They
+  checked their arguments and did nothing else.
+- A recursive CTE declared `MATERIALIZED`, or any recursive CTE when `cte_inlining` is disabled, runs to the end even
+  when a LIMIT reads only part of it, so an error in a later round is raised.
+- A recursive CTE with USING KEY runs its recursive part once even when the anchor has no rows.
+- A join whose right side has no rows no longer evaluates the join keys of the left side, so a key cast that would
+  fail (`BOOLEAN` to `DATE`) does not.
+- `EXPLAIN (SQL)` names a `date_part` call with a constant part after the part's own function for every type
+  (`main.epoch(ts)`), spells `test_all_types(...)` as the call rather than its rows, and leaves the unread columns
+  of DESCRIBE and SHOW rows out. It refuses a Parquet scan that computes `strlen` or `octet_length` itself.
+- `FROM t AT (VERSION => ...)` fails with "Catalog type does not support time travel", or with "AT clause cannot
+  contain column names" or "... subqueries". It gave "AT clauses is not yet ported".
+- `COPY ... (FORMAT name)` of a format no COPY function has fails with "Copy Function with name ... does not
+  exist!". `CREATE TABLE ... PARTITIONED BY` / `SORTED BY` say which clause is not supported.
+- `CONNECT` and `DISCONNECT` say why they fail, as no database in PintailDB supports `CONNECT`: `CONNECT name` says
+  the database is not attached or does not support CONNECT, and `DISCONNECT` that there is no active CONNECT. They
+  said they were not yet ported.
+- Transaction conflicts quote the table name: `attempting to insert into table "t"`.
+
+### Python
+
+- Two `pintaildb.connect()` calls on the same file in one process are connections to one database, as cursors are, so
+  each sees the other's commits. They opened two separate databases on the file, and the one to close last undid the
+  other's commits. `Database::open_shared` in the Rust API does the same.
+- `close()` and the end of a `with` block close the database when that was its last connection: the write-ahead log
+  goes into the file, and the file can be opened again read-only. The database stayed open until Python collected
+  the connection object.
+- Two streaming results open at once no longer hang: `execute()` of a large query on one connection or cursor, then
+  on another, never returned on a machine with 8 or more cores (`SET threads` at the number of cores). The first
+  query, with nobody reading its rows, held all the threads, so the second got none. The same held for
+  `query_stream` in Rust.
+- A relation's `fetchmany` gives `[]` once when its rows run out, so a `while rows := rel.fetchmany(n)` loop ends. It
+  ran the query again after the last rows, unless the number of rows was a multiple of `n`. `fetchall`, `df()` and
+  `arrow()` after the last rows give none, where they ran the query again.
+- Results reach Python faster: the record batches are made on several threads, string columns are copied in one
+  piece, and `df()`'s float and datetime columns are made batch by batch on all threads. Of a Parquet file of 9.6
+  million rows with 4 DECIMAL and 3 DATE columns, `fetchdf()` takes 0.7 s, where it took 7 to 9 s (with the new
+  types of DECIMAL and DATE columns above), `to_arrow_table()` 0.4 s (1.4 s) and `pl()` 0.7 s (1.6 s).
+
+### Notebook
+
+- The **Tables** panel can drop a table or view: the bin at the right of its row asks first, then runs `DROP TABLE` or
+  `DROP VIEW` on the notebook's connection. A drop the database refuses says why and keeps the table.
+- **Run this and the cells that read name**, in a named SQL cell's ⋯ menu and in Commands, runs the cell and every
+  cell that reads its result, directly or through other named cells. Each cell runs after the cells it reads, not in
+  the notebook's order, so a cell that joins two named results runs after both, even when it is above them. **Run
+  the N cells that read it**, a changed input and **Run the cells that are out of date** use the same order; before,
+  a reader placed above what it reads ran first and failed.
+- Every cell's result can be scrolled to its end after other cells ran: running a cell, a plan or an export reads the
+  rest of the open result first and keeps it, in memory up to 256 MB for all results, then in a file of its own.
+  Before, it was closed, and scrolling past its loaded rows asked to run it again. A result whose rest takes over 5
+  seconds or 1 GB to read keeps the rows it has, and says how many.
+- The chart of a result larger than the rows the page has loaded is worked out by the database, of every row: the
+  cell's last statement runs again grouped by the chart's x and split column, with the cell's inputs and the table's
+  filter. Before, sums and counts were of the rows loaded, and **Load all rows** went to 1,000,000 rows at most. A
+  chart of every row as a point is an even sample of 50,000 rows.
+- An HTML report made with `pintaildb notebook FILE --run --report` has the charts of the cells that show their Chart
+  tab, of every row of the result, drawn by the notebook itself without a browser. Before, such a report had no
+  charts.
+- Notebook files diff well under version control: each cell's source is saved as a list of its lines, in a file of
+  format `pintaildb-notebook/2` with its keys in one order. Notebooks of format `/1` are still read, and saved as
+  `/2`; PintailDB 0.1.2 and before can't open a `/2` notebook.
+- `pintaildb notebook diff OLD NEW` shows what changed between two notebooks cell by cell (cells added, removed or
+  moved, a source as a line diff), and can be git's diff driver for `.pnb` files.
+- Scheduled runs: a notebook keeps a cron line (`"schedule"`, set from the notebook menu's **Schedule…**), and
+  `pintaildb notebook schedule DIR` runs the folder's notebooks when theirs say. Each run is recorded with
+  `run.json`, an HTML report and a CSV snapshot of each result, compared with the run before (`--history`, also for
+  `--run`), and `--webhook URL` is called when a run fails and when the next one succeeds.
+- Expectations: a SQL cell can expect something of its result (**+ expect**: rows `= 0`, `≥ 1`, or its first value
+  compared with a number or text). The server checks it on every run; a result that doesn't hold fails the cell, so
+  Run all, `--run` (exit code 1) and scheduled runs stop there. Notebooks become data tests for CI.
+- A notebook as a pipeline step: `--run --set-file inputs.json` takes the inputs from a JSON object, `--output DIR`
+  writes each named cell's result as Parquet (or `--output-format csv|json`), and `--json` prints a summary of the
+  run (each cell's status, rows and error, the files written) on stdout.
+- Connections: the sidebar's Connections section sets up S3 (and S3-compatible), R2, Google Cloud Storage, Azure and
+  HTTP credentials as the database's persistent secrets, readable by you alone, checks which one a URL uses, and
+  marks the ones the open notebook uses. The notebook file keeps only their names; `--run` stops early, naming any
+  the machine lacks.
+- A notebook for a team: `pintaildb-server` serves the notebook when its configuration has a `[notebook]` section.
+  Users log in with their server password (or through a single sign-on proxy's `trusted_header`), each gets a kernel
+  of their own on a database they may open, under its limits and sandbox, and the notebooks are one shared folder.
+  Logins count towards the lockout and go to the audit log.
+- Building the notebook from source takes its chart library, FacetViz 0.2.3, from npm. It needed a FacetViz checkout
+  built next to PintailDB's.
+
+### Extensions
+
+- Extension files can be signed. `pintaildb-pack keygen` makes an ed25519 key pair, `--sign KEY` signs while
+  packing, `pintaildb-pack sign` signs a packed file and `pintaildb-pack info` shows who signed one. A file signed
+  by a key in the new setting `trusted_extension_keys` loads without `allow_unsigned_extensions`. A file changed
+  after it was signed is refused even with unsigned extensions allowed; one signed by a key that is not trusted
+  loads only as an unsigned one would. Signed files were refused before.
+- `LOAD` of a file that is not a `.pintaildb_extension` file fails with a Permission Error that says so. It gave
+  "IO Error: Extension ... not found", or "LOAD statements is not yet ported" for a path without a folder.
+- `LOAD` of a name that is neither built in nor installed fails with "Extension "name" not found." and the known
+  extensions closest to it (`LOAD motherduk` suggests motherduck). It gave "LOAD statements is not yet ported".
+- `ATTACH` of a database file for writing refuses names reserved for extension files (`name.pintaildb_extension`,
+  `name.pintaildb_extension.info`), as `COPY ... TO` does. The check ignores case in both.
+
+### Attached databases and storage
+
+- `SET checkpoint_on_detach` (`ENABLED`, `DISABLED`, `DEFAULT`) decides whether DETACH checkpoints the database;
+  by default `checkpoint_on_shutdown` does.
+- ATTACH of a file whose database was detached while a transaction still holds it fails with "in the process of
+  being detached", instead of opening the file twice.
+- A checkpoint cuts the free blocks at the end of the database file off it, so the file shrinks after a DROP.
+- `RECOVERY_MODE NO_WAL_WRITES` keeps a replayed log until the next CHECKPOINT.
+- With `autoload_known_extensions` off, httpfs is no longer loaded on its own, so writing an encrypted database
+  needs `force_mbedtls_unsafe`.
+- `DROP MACRO` fails if a table's generated column calls the macro, and drops the table under CASCADE.
+- `COPY FROM DATABASE ... (SCHEMA)` copies each sequence's current value; `DROP SEQUENCE` finds the tables of other
+  schemas that use it; a name that is both a schema and another attached database is an ambiguous reference.
+- `CREATE VIEW` and `CREATE MACRO` with a NEAREST join in a database of a storage version before v2.0.0 fail, instead
+  of writing what the file can't hold.
+- A VARIANT column is refused as the key of an index or a UNIQUE or PRIMARY KEY constraint.
+- `force_compression = 'roaring'` on a BOOLEAN column of a file before v1.5.0 stores it uncompressed.
+- `pintaildb_memory()` counts the blocks of overflow strings and ZSTD pages as `OVERFLOW_STRINGS`, and
+  `pragma_storage_info(..., include_segment_info = true)` lists their block ids.
+
+### COPY and table functions
+
+- `read_csv` and `read_json` with the `schema` option read files whose columns differ: each file is mapped onto the
+  schema by its own column names, and a column a file lacks gets the schema's default. `read_csv` failed with
+  "Schema mismatch between globbed files"; `read_json` did not take the option.
+- A file given as a STRUCT (or VARIANT) of its `filename` and options is read as it is, not as a glob pattern, by
+  `read_csv`, `read_json`, `read_parquet` and `glob`. The options `footer_size`, `file_size`,
+  `validate_external_file_cache`, `force_full_download` and `last_modified` must have a value of their type, and
+  `read_parquet` checks `footer_size` against the file and refuses an `encryption_key` for a file that is not
+  encrypted. `read_csv`, `read_json` and `glob` did not take STRUCTs.
+- `read_csv(..., file_row_number=true)` and `read_json(..., file_row_number=true)` fail with "The file_row_number
+  option is not supported by this reader", as only Parquet has the column. They said it was not yet ported.
+- `table_function_identifier_conversion` works: a bare name given to a table function (`glob(file.csv)`) is still
+  read as its text but logs a deprecation warning (an error under `warnings_as_errors`); `ENABLE_IMPLICIT_STRING`
+  takes it silently and `DISABLE_IMPLICIT_STRING` refuses it. The column lists of COPY (`PARTITION_BY p`,
+  `FORCE_QUOTE`, ...) take bare names with no warning. Setting it to anything but the default was refused before.
+- `filename_pattern` with `{uuidv7}` names files with a version 7 UUID (it gave a version 4 one), and COPY options
+  that need a value (`FILENAME_PATTERN`, `FILE_EXTENSION`, `ROW_GROUP_SIZE`, `ROW_GROUPS_PER_FILE`) are refused
+  without one.
+- `PER_THREAD_OUTPUT` writes a file for each thread (it wrote one), and with `USE_TMP_FILE false` the file is
+  emptied when the copy starts, so a query that fails leaves no old contents behind.
+- A table function given the same named parameter twice fails with "Duplicate named argument", before it opens any
+  file.
+- COPY TO JSON formats TIMESTAMPTZ_NS values and MAP keys with `timestampformat` and `dateformat`, and a list given
+  to a BOOLEAN option such as `write_partition_columns` is an error. `read_json` with a `dateformat` or
+  `timestampformat` that doesn't parse fails when it is bound.
+- `json_execute_serialized_sql` checks VALUES lists as binding does (same lengths, as many expected types and names
+  as columns, no incomplete expected types), refuses MAP values whose entries are not key-value pairs and STRUCT
+  values with a child of the wrong type, and reads UNION constants.
+- The `PARQUET_VARIANT` type name works, as the Parquet extension registers it, and
+  `debug_delta_only_variant_encoding_enabled` shows false and can't be set or reset.
+
+### Logging and profiling
+
+- Profiles are written to `profiling_output` in the `html`, `compact`, `graphviz`, `mermaid` and `yaml` formats
+  too, not only `json`, and in the `query_tree` format the text profile (its total time and operator tree) is
+  written there too, where nothing was. The operator tree of a profile starts at `RESULT_COLLECTOR`, and profiles
+  have `parser.total_time`, `planner.binding_time` and the physical planner's `column_binding`, `create_plan` and
+  `resolve_types`. The bytes COPY TO writes count in `io.total_bytes_written`.
+- With `Metrics` logging on, a profiled query logs each tracked metric with its value, and the timing metrics with
+  their start and end time. The metric `storage.wal_replay_entry_count` counts every entry of the log, its version
+  and commits too.
+- A query that applies OFFSET to rows whose order is not fixed logs a warning that suggests an ORDER BY.
+- A failed `LOAD` logs `Failed to load extension <name>: <error>` at INFO.
+- The database file logs its opening, its writes (with size and position) and its closing as `FileSystem` trace
+  entries.
+- `SET warnings_as_errors = true` is refused while logging is off, as there is no logger to turn warnings into
+  errors, and NULL is refused.
+
+### Performance
+
+- The threads of a `read_csv` scan wait less for each other: each finds where the part after its own starts while
+  the threads before it still look for theirs, from where its own most likely starts, and uses that if it guessed
+  right. On a 5 GB file the threads spent 0.8% of their time waiting instead of 6.4%.
+- Parquet files are read faster, most of all by queries that read a few of a file's columns or group by a column
+  the file stores as a dictionary. The times below are each change's own, on a file of 108 million rows:
+  - PintailDB's own page decoder reads pages straight into vectors, where the Arrow reader decoded them into Arrow
+    arrays that were then copied. It reads flat columns of integers, decimals stored as integers, dates, floats,
+    booleans and strings, in PLAIN and dictionary pages of either version; other files, and files whose pages the
+    page index skips, are still read by the Arrow reader, and `parquet_native_decoder = false` reads every file that
+    way. `sum` of one column takes 0.25 s of CPU time instead of 0.32 s.
+  - A scan sends on only the columns the rest of the query reads, where it sent the unread ones as NULLs through
+    every operator above it, and it does the work of the unread columns, the virtual columns and the row numbers
+    once per row group, or only when something reads them. Grouping by one column and averaging another takes
+    0.25 s, where it took 0.41 s, and `sum` of one column 0.34 s of CPU time instead of 0.43 s.
+  - A GROUP BY of string columns with `count`, `sum` and `avg` of integer and decimal columns is worked out by the
+    scan, for each row group whose strings are dictionary-encoded: it adds the rows up by dictionary entry and gives
+    the aggregate one row per group. `avg` of one column by a string takes 0.37 s of CPU time instead of 0.59 s.
+    `parquet_aggregate_in_scan = false` turns it off. Other groupings of a dictionary-encoded column count and sum
+    their rows by dictionary index first, then add those totals into the groups.
+  - DECIMAL columns stored as INT32 or INT64 are read at that width, where each value was widened to 128 bits and
+    narrowed again, and a GROUP BY of up to 16 groups sorts its rows into their groups in one copy. Grouping by one
+    column and averaging a DECIMAL takes 0.19 s, where it took 0.41 s.
+- Files and queries of thousands of columns bind as fast as narrow ones. Of a Parquet file of 5000 columns and
+  40,000 rows, `count(*)` takes 0.06 s (it took 1.3 s), `DESCRIBE` 0.1 s (2.7 s), `SELECT *` 2.1 s (5.7 s) and
+  `SELECT * ... LIMIT 5` 2 s (4 s).
+- `range` and `generate_series` make their values on all threads, so the query over them runs on all threads too:
+  summing 100 million values of `range` takes 0.15 s, where it took 0.65 s, and making a table of 20 million rows
+  from it 0.36 s, where it took 1.4 s.
+- The first filtered query on a table of a database file whose row groups are not all full (written by several
+  threads, or by inserts with a checkpoint after each) no longer reads the whole table first. The bounds of each row
+  group come from what the file says of the groups it overlaps, as they do for files of full groups. On TPC-H at
+  scale factor 10, the first Q6 takes 0.8 s instead of 15 s, and the 22 queries, each run on its own, 11 s instead of
+  159 s.
+
+## 0.1.2
+
+### Installing
+
+- One command installs the shell on Linux and macOS:
+  `wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash`. It downloads the latest release and checks its
+  SHA-256.
+- The archives are smaller: the one for macOS on Apple silicon is about 20 MB, where it was 193 MB. The binaries have no
+  line tables, and the archives for Linux and macOS are `.tar.xz` files.
+- The static C library is in an archive of its own, whose name ends in `-static`.
+
+### C API
+
+- `pintaildb.h` is now generated from PintailDB's own C API code (with cbindgen), not from the C++ baseline's header,
+  and is in the repository at `crates/pintaildb-capi/include/pintaildb.h`, so a build from source has it too. The
+  functions, types and values are the same. The header has fewer comments than before, and no longer has the
+  `PINTAILDB_API_VERSION_*` and `PINTAILDB_C_API` macros or the loadable-extension structs.
+
+### Python
+
+- The notebook starts from Python: `pintaildb.notebook("sales.db")` and `con.notebook()` serve it in the background,
+  the second on the connection's own database, and `python -m pintaildb notebook` is the shell's command.
+
+### Files
+
+- A `**` in the path of files to read, and a directory given as the path, no longer go into links to directories: a link
+  to a directory above it gave the rows of the same files 33 times over. A `**` at the end of a path gives all the
+  files, where it gave none.
+- A database file can be opened again as soon as it is closed. It could fail with "Conflicting lock is held by another
+  process" when a program started from this one still had the file open, or when another thread opened it while it was
+  being closed.
+
+### Server
+
+- A query that was cancelled, or whose server was stopped, just before it started now stops. It ran to its end. A cancel
+  that comes while a session runs nothing no longer stops the next statement of its transaction.
+
+### Performance
+
+- The first query that needs statistics of a new table with LIST, ARRAY, MAP or STRUCT columns gathers them from typed
+  columns on all threads, where it took each value by itself: 7 million rows of a struct and a list took over 20 s of
+  CPU and take about 1 s. The statistics are the same.
+- So does the first query that needs the least and greatest values of the other columns: on 7 million rows of 17
+  columns it took 9 s on one thread and takes 0.7 s. A bound that is a zero still has the sign of the first zero of
+  the column. `min` and `max` of FLOAT, DOUBLE and BOOLEAN compare the values themselves, and those of strings look at
+  the bytes stored with a string before they read it.
+- `CREATE TABLE AS` and `INSERT` into a table in memory keep its statistics as they write the rows, so the first query
+  that needs them no longer reads the whole table: for 7 million rows of 17 columns, writing takes 0.2 s more and the
+  first `COPY` to a Parquet file takes 0.65 s, where it took 1.2 s. Tables with a GEOMETRY, VARIANT or collated VARCHAR
+  column, and rows that went to disk, still have their statistics gathered by the first query.
+- `CREATE TABLE AS` into a table in memory runs on all threads, and the rows keep the order of the query: 7 million rows
+  of 17 columns from a Parquet file take 0.5 s, where they took 1.6 s, and from another table 0.23 s, where they took
+  1.1 s. A table in a database file is still written on one thread.
+- `COPY ... TO` a Parquet file of a table in memory always encodes on all threads: one thread could be left with the
+  whole file when the others had passed on their rows before it.
+- `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted
+  into a CSV or a Parquet file in about 1.5 s, where they took 3.5 s, and sorting two columns of them takes a third of
+  the time. Rows with equal keys keep the order they came in, as before.
+- `COPY ... TO` a CSV file writes typed columns and works on all threads: 7 million rows of 17 columns, 1 GB of CSV, are
+  written in about 1 s, where they took 16 s. The files are the same as before.
+- `COPY ... TO` a JSON file writes typed columns, nested ones too, and works on all threads: 7 million rows of 17
+  columns, 2.4 GB of JSON, are written in about 2.5 s. The files are the same as before.
+- `COPY ... TO` a Parquet file works on whole columns and on all threads, and takes about a twentieth of the time: 7
+  million rows of 17 columns are written in about 1 to 1.5 s, where they took 28 s. Partitioned files gain as much. The
+  files are the same as before, whatever the number of threads.
+- `read_xlsx` takes 60 to 70% less time on large sheets than in 0.1.0; in 0.1.1 it took about 40% less.
+- `read_csv` on several threads waits less for memory on files of many columns: counting the rows of a 5 GB file of 17
+  columns takes about 20% less time.
+- `read_csv` of a large compressed file on several threads no longer looks through the rest of the file for each part of
+  it: 1 GB of CSV compressed with gzip takes 1.7 s, where it took 13 s.
+- Reading all of a hive-partitioned Parquet dataset into a result takes less than half the time, and `count(*)` of
+  Parquet files reads no column of them.
+- `pintaildb -c` keeps only the rows it prints of the last query's result: `SELECT *` of a 5 GB CSV file takes about
+  140 MB of memory, where it took 9 GB, and about 25% less time.
+- Window functions are faster, and so are aggregates of a `CASE` expression: several TPC-DS queries take 20 to 50% fewer
+  CPU cycles. Window functions, `UNION ALL`, `ORDER BY ... LIMIT` of up to 65,536 rows and cross products also run on
+  all threads, where one thread did their work, and give their rows in the same order as before: the 99 TPC-DS queries
+  take about 28% less time on 8 threads, 2.5 s where they took 3.4 s.
+- Joins with small tables are faster, and so are grouping by their columns and sums with a condition on them. A scan
+  skips the row groups that no key of the join can match. The 99 TPC-DS queries take about 15% fewer CPU cycles in
+  total, and the one that gains most takes 40 ms on one thread, where it took 250 ms.
+- Queries on several threads wait less when other programs keep the machine busy: the 22 TPC-H queries took about 30%
+  less time next to 8 busy processes.
+- `median` of integers takes much less memory: 0.33 GB for 20 million rows, where it took 12.9 GB.
+
+## 0.1.1
+
+### Python
+
+- `df()` gives HUGEINT and UHUGEINT columns to pandas as `float64`, where they were `decimal.Decimal` objects. This
+  includes `sum()` of an integer column. Integers beyond 2^53 are rounded: for exact ones, cast in the query
+  (`sum(amount)::BIGINT`) or use `fetchall()`. DECIMAL columns, `arrow()` and `pl()` are as before.
+- The package's page on PyPI is written for its users: features, examples, supported platforms and links.
+
+### Performance
+
+- `read_xlsx` takes about 40% less time on large sheets.
+- Grouping on several threads waits less for memory when the machine is busy, and grouping by a few
+  dictionary-compressed columns is a little faster.
+
+## 0.1.0
 
 The first release of PintailDB, a port of the C++ baseline to Rust. It follows the C++ baseline commit `d4eea3f208d`
 (see [`docs/UPSTREAM_SYNC.md`](docs/UPSTREAM_SYNC.md)) and is measured against that commit's test
@@ -9,8 +584,8 @@ suite.
 ### Name
 
 - The project is PintailDB. While it was being ported it was called duckrs; the crates are now
-  `pintail-*`, the shell is `pintail` and the C library is `libpintail_capi`. The C API keeps
-  The C++ baseline's `pintaildb_*` functions and `pintaildb.h`.
+  `pintaildb-*`, the shell is `pintaildb` and the C library is `libpintaildb_capi`. The C API keeps
+  the C++ baseline's `pintaildb_*` functions and `pintaildb.h`.
 
 ### SQL
 
@@ -29,22 +604,27 @@ suite.
 - Parquet, CSV (with the C++ baseline's sniffer) and JSON reading and writing.
 - TPC-H and TPC-DS: `dbgen` / `dsdgen` (as `CALL` and in a FROM clause), `PRAGMA tpch(n)` /
   `PRAGMA tpcds(n)`, and their queries and answers. TPC-H at scale factor 10 ran at 0.58× of
-  C++ baseline's time in the last measurement.
+  the C++ baseline's time in the last measurement.
+
+### Extensions
+
+- Built in, with nothing to install: files over HTTP(S), S3, Google Cloud Storage and Azure, Excel, Avro and
+  Iceberg, time zones and collations (ICU), full-text search, `INET` and text encodings.
+- Extensions of your own, written in Rust, with `LOAD 'name.pintaildb_extension'`.
 
 ### Interfaces
 
-- The `pintail` shell, ported from the C++ baseline's CLI (dot commands, output modes, highlighting).
-- `pintail notebook`: a notebook in the browser, served on this machine. SQL and Markdown cells,
+- The `pintaildb` shell, ported from the C++ baseline's CLI (dot commands, output modes, highlighting).
+- `pintaildb notebook`: a notebook in the browser, served on this machine. SQL and Markdown cells,
   results that scroll through millions of rows, charts, plans, export to CSV, Parquet or JSON
   lines, and notebooks saved as `.pnb` files. See [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md).
-- The Rust API (`pintail::Database`, `Connection`, prepared statements, appenders, user-defined
+- The Rust API (`pintaildb::Database`, `Connection`, prepared statements, appenders, user-defined
   scalar, aggregate and table functions, replacement scans).
 - The C++ baseline's C API (`pintaildb.h`, v1): all 548 functions, including prepared statements, appenders
   (also over a query), data chunks and vectors, Arrow, user-defined functions, casts, types, copy
   functions, config options, profiling, logging, the instance cache, the catalog and threading.
   167 of the 179 test cases of the C++ baseline's C API tests pass.
 
-### Not in 1.0.0
+### Not in 0.1.0
 
-- Extensions (`LOAD`, ICU, httpfs, ...), an event-driven executor and streaming CTEs, and the
-  C API v2. See [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md).
+- An event-driven executor and streaming CTEs, and the C API v2. See [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md).

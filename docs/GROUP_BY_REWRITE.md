@@ -45,7 +45,7 @@ Two cheaper attempts were measured and reverted:
 
 ## What already exists
 
-`pintail-common/src/row` (Phase 1, parts 3 and 5) is a port of the row format that nothing uses
+`pintaildb-common/src/row` (Phase 1, parts 3 and 5) is a port of the row format that nothing uses
 yet:
 - `TupleDataLayout`: validity bits, columns, and 8-byte-aligned aggregate slots.
 - `TupleDataCollection`: in-memory blocks that never move, `append(chunk) -> Vec<RowPtr>`,
@@ -53,7 +53,7 @@ yet:
 - `RowMatcher`: compares column `i` of a chunk with column `i` of candidate rows, per
   `ComparisonType`.
 
-`pintail-common/src/hash.rs` has `hash_vector` and `combine_hash` (C++'s `VectorOperations::Hash`
+`pintaildb-common/src/hash.rs` has `hash_vector` and `combine_hash` (C++'s `VectorOperations::Hash`
 and `CombineHash`).
 
 ## What must keep working
@@ -84,7 +84,7 @@ exactly the same values together:
 
 ## Design
 
-1. **`GroupTable`** (new, in `pintail-core/src/execution/group_table.rs`):
+1. **`GroupTable`** (new, in `pintaildb-core/src/execution/group_table.rs`):
    - Group columns live in a `TupleDataCollection` with no aggregate slots at first.
    - Entries are `u64` values: the hash's top 16 bits as salt, and the group id + 1 in the low
      48 bits (0 means empty). Probing is linear, and the table resizes at 50% load

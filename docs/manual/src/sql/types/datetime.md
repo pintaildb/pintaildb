@@ -29,7 +29,8 @@ convert it to UTC.
 Write a value as a string after the type name, or cast a string to the type:
 
 ```sql
-SELECT DATE '2024-03-15' AS d, TIME '13:45:30.5' AS t, TIMESTAMP '2024-03-15 13:45:30' AS ts;
+SELECT DATE '2024-03-15' AS d, TIME '13:45:30.5' AS t,
+       TIMESTAMP '2024-03-15 13:45:30' AS ts;
 ```
 
 ```text
@@ -42,7 +43,8 @@ SELECT DATE '2024-03-15' AS d, TIME '13:45:30.5' AS t, TIMESTAMP '2024-03-15 13:
 ```
 
 ```sql
-SELECT TIMESTAMPTZ '2024-03-15 13:45:30+02' AS tstz, TIMETZ '13:45:30+05:30' AS ttz;
+SELECT TIMESTAMPTZ '2024-03-15 13:45:30+02' AS tstz,
+       TIMETZ '13:45:30+05:30' AS ttz;
 ```
 
 ```text
@@ -64,8 +66,8 @@ The formats accepted:
 - A year before 1 AD is written with `(BC)` after it: `'0044-03-15 (BC)'::DATE`.
 
 ```sql
-SELECT '2024-3-5'::DATE AS a, '2024/03/15'::DATE AS b, '2024-03-15T10:20:30'::TIMESTAMP AS c,
-       '2024-03-15'::TIMESTAMP AS d;
+SELECT '2024-3-5'::DATE AS a, '2024/03/15'::DATE AS b,
+       '2024-03-15T10:20:30'::TIMESTAMP AS c, '2024-03-15'::TIMESTAMP AS d;
 ```
 
 ```text
@@ -118,8 +120,8 @@ SELECT '2024-03-15 13:45:30.123456789'::TIMESTAMP_NS AS ns,
 other value. `isinf` tests for them. `'epoch'` is 1970-01-01 at midnight.
 
 ```sql
-SELECT 'infinity'::DATE AS a, '-infinity'::TIMESTAMP AS b, 'infinity'::DATE > DATE '9999-12-31' AS c,
-       'epoch'::TIMESTAMP AS d;
+SELECT 'infinity'::DATE AS a, '-infinity'::TIMESTAMP AS b,
+       'infinity'::DATE > DATE '9999-12-31' AS c, 'epoch'::TIMESTAMP AS d;
 ```
 
 ```text
@@ -158,8 +160,8 @@ is not always 24 hours.
 Write an interval as `INTERVAL` followed by a number and a unit, or as a string:
 
 ```sql
-SELECT INTERVAL 3 DAY AS a, INTERVAL '1 year 2 months 3 days 04:05:06.5' AS b, INTERVAL (1 + 2) HOUR AS c,
-       '90 minutes'::INTERVAL AS d;
+SELECT INTERVAL 3 DAY AS a, INTERVAL '1 year 2 months 3 days 04:05:06.5' AS b,
+       INTERVAL (1 + 2) HOUR AS c, '90 minutes'::INTERVAL AS d;
 ```
 
 ```text
@@ -176,7 +178,8 @@ The units are `MICROSECOND`, `MILLISECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `
 12 months:
 
 ```sql
-SELECT INTERVAL 2 WEEK AS w, INTERVAL 2 QUARTER AS q, INTERVAL 1 DECADE AS d, INTERVAL 36 HOUR AS h;
+SELECT INTERVAL 2 WEEK AS w, INTERVAL 2 QUARTER AS q, INTERVAL 1 DECADE AS d,
+       INTERVAL 36 HOUR AS h;
 ```
 
 ```text
@@ -191,8 +194,8 @@ SELECT INTERVAL 2 WEEK AS w, INTERVAL 2 QUARTER AS q, INTERVAL 1 DECADE AS d, IN
 Intervals add, subtract, negate, and multiply or divide by a number:
 
 ```sql
-SELECT INTERVAL 1 DAY * 3 AS a, INTERVAL 1 HOUR / 2 AS b, INTERVAL 1 DAY + INTERVAL 2 HOUR AS c,
-       -INTERVAL 1 DAY AS d;
+SELECT INTERVAL 1 DAY * 3 AS a, INTERVAL 1 HOUR / 2 AS b,
+       INTERVAL 1 DAY + INTERVAL 2 HOUR AS c, -INTERVAL 1 DAY AS d;
 ```
 
 ```text
@@ -207,7 +210,8 @@ SELECT INTERVAL 1 DAY * 3 AS a, INTERVAL 1 HOUR / 2 AS b, INTERVAL 1 DAY + INTER
 To compare intervals, a month counts as 30 days and a day as 24 hours:
 
 ```sql
-SELECT INTERVAL '1 month' = INTERVAL '30 days' AS a, INTERVAL '1 day' = INTERVAL '24 hours' AS b;
+SELECT INTERVAL '1 month' = INTERVAL '30 days' AS a,
+       INTERVAL '1 day' = INTERVAL '24 hours' AS b;
 ```
 
 ```text
@@ -222,7 +226,8 @@ SELECT INTERVAL '1 month' = INTERVAL '30 days' AS a, INTERVAL '1 day' = INTERVAL
 `date_part` and `extract` take a part of an interval, and `epoch` its length in seconds:
 
 ```sql
-SELECT date_part('hour', INTERVAL '1 day 05:30:00') AS h, epoch(INTERVAL '1 day') AS seconds;
+SELECT date_part('hour', INTERVAL '1 day 05:30:00') AS h,
+       epoch(INTERVAL '1 day') AS seconds;
 ```
 
 ```text
@@ -263,7 +268,8 @@ SELECT DATE '2024-03-15' + 10 AS a, DATE '2024-03-15' - DATE '2024-01-01' AS b,
 ```sql
 SELECT TIMESTAMP '2024-03-15 10:00' - TIMESTAMP '2024-03-14 08:30' AS a,
        TIMESTAMP '2024-03-15 10:00' + INTERVAL 30 MINUTE AS b,
-       DATE '2024-03-15' + TIME '10:30' AS c, TIME '23:30' + INTERVAL 2 HOUR AS d;
+       DATE '2024-03-15' + TIME '10:30' AS c,
+       TIME '23:30' + INTERVAL 2 HOUR AS d;
 ```
 
 ```text
@@ -318,7 +324,8 @@ By default, `TIMESTAMPTZ` values are converted and shown in UTC. Converting betw
 `TIMESTAMPTZ` then changes nothing but the type:
 
 ```sql
-SELECT TIMESTAMPTZ '2024-03-15 12:00:00-05' AS a, TIMESTAMPTZ '2024-03-15 12:00:00+00'::TIMESTAMP AS b;
+SELECT TIMESTAMPTZ '2024-03-15 12:00:00-05' AS a,
+       TIMESTAMPTZ '2024-03-15 12:00:00+00'::TIMESTAMP AS b;
 ```
 
 ```text

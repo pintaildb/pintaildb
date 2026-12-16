@@ -1,10 +1,10 @@
 #!/bin/zsh
 # The object-storage check of PintailDB against a real S3 (docs/OBJECT_STORAGE_DESIGN.md §5, phase 4g): MinIO, in
 # Docker. C++ baseline writes a database file and Parquet files locally; they go into a bucket; then it checks that:
-#   - the pintail shell reads the Parquet files from s3:// (one, and a glob) with C++'s results on the local files;
-#   - the pintail shell ATTACHes C++'s database file from s3://, read-only, with C++'s results;
+#   - the pintaildb shell reads the Parquet files from s3:// (one, and a glob) with C++'s results on the local files;
+#   - the pintaildb shell ATTACHes C++'s database file from s3://, read-only, with C++'s results;
 #   - a COPY TO s3:// of more than 5 MiB (a multipart upload) is there whole: C++ reads the object back;
-#   - pintail-server serves the remote database of [[databases]] read-only with the keys of [s3] (a credentials
+#   - pintaildb-server serves the remote database of [[databases]] read-only with the keys of [s3] (a credentials
 #     file of mode 600), over Postgres (psql): C++'s results, an INSERT refused, and /metrics counting its remote
 #     bytes and requests;
 #   - with C++'s httpfs installed (`INSTALL httpfs` done beforehand), C++ reads the bucket too.
@@ -17,7 +17,7 @@
 #   (cd <dir> && go build -trimpath -o ~/.local/share/pintail-acceptance/bin/minio .)
 # An argument that is not a file is a docker image already there: the script pulls nothing (docker run --pull
 # never). C++'s httpfs is only used if it is installed. Needs psql, curl (for --aws-sigv4) and nc, and the C++
-# shell at $PINTAILDB (default ../cpp-baseline-build/release/pintaildb). It builds pintail and pintail-server in
+# shell at $PINTAILDB (default ../cpp-baseline-build/release/pintaildb). It builds pintaildb and pintaildb-server in
 # $CARGO_TARGET_DIR or target/ (release), works in a temporary directory, and stops MinIO at the end.
 set -eu
 here=${0:a:h}
@@ -33,8 +33,8 @@ secret=pintail-acceptance-secret
 work=$(mktemp -d)
 container=pintail-s3-$$
 
-(cd $root && cargo build --offline -q --release -p pintail-cli -p pintail-server)
-pintail=$target/release/pintail
+(cd $root && cargo build --offline -q --release -p pintaildb-cli -p pintaildb-server)
+pintail=$target/release/pintaildb
 
 server=
 minio_pid=
@@ -145,7 +145,7 @@ check "shell: COPY TO s3:// of more than 5 MiB (multipart), read back by C++" co
 print -r -- "access_key_id = \"$key\"
 secret_access_key = \"$secret\"" > $work/s3-credentials.toml
 chmod 600 $work/s3-credentials.toml
-salted=$(echo "pw" | $target/release/pintail-server hash-password alice --database sales)
+salted=$(echo "pw" | $target/release/pintaildb-server hash-password alice --database sales)
 cat > $work/server.toml <<TOML
 listen = "127.0.0.1:$pg_port"
 plaintext = true
@@ -163,7 +163,7 @@ use_ssl = false
 credentials_file = "$work/s3-credentials.toml"
 $salted
 TOML
-$target/release/pintail-server serve -c $work/server.toml 2> $work/server.log &
+$target/release/pintaildb-server serve -c $work/server.toml 2> $work/server.log &
 server=$!
 for _ in {1..100}; do nc -z 127.0.0.1 $pg_port 2>/dev/null && break; sleep 0.1; done
 psql_sales() { PGPASSWORD=pw psql "host=127.0.0.1 port=$pg_port user=alice dbname=sales sslmode=disable" -X -At -F , -c "$1"; }
@@ -173,8 +173,8 @@ check "server: the remote database over Postgres, as C++ reads it" same \
 check "server: the remote database takes no writes" refused "read-only" psql_sales "INSERT INTO orders SELECT * FROM orders LIMIT 1"
 metrics_counted() {
 	curl -sf http://127.0.0.1:$http_port/metrics > $work/metrics
-	grep -E '^pintail_remote_bytes_total\{database="sales",direction="read"\} [1-9]' $work/metrics
-	grep -E '^pintail_remote_requests_total\{database="sales",outcome="ok"\} [1-9]' $work/metrics
+	grep -E '^pintaildb_remote_bytes_total\{database="sales",direction="read"\} [1-9]' $work/metrics
+	grep -E '^pintaildb_remote_requests_total\{database="sales",outcome="ok"\} [1-9]' $work/metrics
 }
 check "server: /metrics counts the remote bytes and requests" metrics_counted
 

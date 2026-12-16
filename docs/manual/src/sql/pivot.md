@@ -7,10 +7,16 @@ own, and a clause in `FROM` written the SQL-standard way.
 The examples use sales per region, year and quarter:
 
 ```sql
-CREATE TABLE sales (region VARCHAR, year INTEGER, quarter VARCHAR, amount INTEGER);
+CREATE TABLE sales (
+    region VARCHAR,
+    year INTEGER,
+    quarter VARCHAR,
+    amount INTEGER
+);
 INSERT INTO sales VALUES
-    ('east', 2023, 'Q1', 10), ('east', 2023, 'Q2', 20), ('east', 2024, 'Q1', 15),
-    ('west', 2023, 'Q1', 5),  ('west', 2024, 'Q2', 25), ('west', 2024, 'Q2', 5);
+    ('east', 2023, 'Q1', 10), ('east', 2023, 'Q2', 20),
+    ('east', 2024, 'Q1', 15), ('west', 2023, 'Q1', 5),
+    ('west', 2024, 'Q2', 25), ('west', 2024, 'Q2', 5);
 ```
 
 ## PIVOT
@@ -70,7 +76,11 @@ By default there is one column for each distinct value of the `ON` column, in so
 values to make columns for. Values with no rows give NULL columns, and values not in the list are left out:
 
 ```sql
-PIVOT sales ON quarter IN ('Q1', 'Q2', 'Q3') USING sum(amount) GROUP BY region ORDER BY region;
+PIVOT sales
+ON quarter IN ('Q1', 'Q2', 'Q3')
+USING sum(amount)
+GROUP BY region
+ORDER BY region;
 ```
 
 ```text
@@ -89,7 +99,11 @@ With several aggregates in `USING`, each value gets one column per aggregate, na
 `value_alias`:
 
 ```sql
-PIVOT sales ON quarter USING sum(amount) AS total, count(*) AS n GROUP BY region ORDER BY region;
+PIVOT sales
+ON quarter
+USING sum(amount) AS total, count(*) AS n
+GROUP BY region
+ORDER BY region;
 ```
 
 ```text
@@ -180,7 +194,11 @@ The SQL-standard form is a clause after the table in `FROM`:
 
 ```sql,no-run
 SELECT ... FROM dataset
-PIVOT (aggregate [AS name] [, ...] FOR column IN (value [AS name] [, ...]) [GROUP BY column [, ...]])
+PIVOT (
+    aggregate [AS name] [, ...]
+    FOR column IN (value [AS name] [, ...])
+    [GROUP BY column [, ...]]
+)
 ```
 
 The `IN` list is required here. Without `GROUP BY`, the rows are grouped by every column not used in the
@@ -208,7 +226,10 @@ The values can be given column names, and there can be several aggregates:
 ```sql
 SELECT *
 FROM (SELECT region, quarter, amount FROM sales)
-PIVOT (sum(amount) AS total, max(amount) AS top FOR quarter IN ('Q1' AS first, 'Q2' AS second))
+PIVOT (
+    sum(amount) AS total, max(amount) AS top
+    FOR quarter IN ('Q1' AS first, 'Q2' AS second)
+)
 ORDER BY region;
 ```
 
@@ -225,7 +246,9 @@ ORDER BY region;
 A `GROUP BY` inside the parentheses picks the row columns, as in the short form:
 
 ```sql
-FROM sales PIVOT (sum(amount) FOR quarter IN ('Q1', 'Q2') GROUP BY region) ORDER BY region;
+FROM sales
+PIVOT (sum(amount) FOR quarter IN ('Q1', 'Q2') GROUP BY region)
+ORDER BY region;
 ```
 
 ```text
@@ -258,7 +281,10 @@ INTO NAME name_column VALUE value_column [, ...]
 name goes into the `NAME` column and its value into the `VALUE` column. The other columns are copied:
 
 ```sql
-UNPIVOT wide ON Q1, Q2, Q3 INTO NAME quarter VALUE amount ORDER BY region, quarter;
+UNPIVOT wide
+ON Q1, Q2, Q3
+INTO NAME quarter VALUE amount
+ORDER BY region, quarter;
 ```
 
 ```text
@@ -298,7 +324,9 @@ UNPIVOT wide ON Q1, Q2, Q3 ORDER BY region, name;
 `AS` sets the name that goes into the `NAME` column:
 
 ```sql
-UNPIVOT wide ON Q1 AS first, Q2 AS second, Q3 AS third INTO NAME quarter VALUE amount
+UNPIVOT wide
+ON Q1 AS first, Q2 AS second, Q3 AS third
+INTO NAME quarter VALUE amount
 ORDER BY region, amount;
 ```
 
@@ -321,7 +349,10 @@ Instead of listing the columns, use `COLUMNS(...)`: `COLUMNS(* EXCLUDE (...))` f
 or a regular expression on the names:
 
 ```sql
-UNPIVOT wide ON COLUMNS(* EXCLUDE (region)) INTO NAME quarter VALUE amount ORDER BY region, quarter;
+UNPIVOT wide
+ON COLUMNS(* EXCLUDE (region))
+INTO NAME quarter VALUE amount
+ORDER BY region, quarter;
 ```
 
 ```text
@@ -338,7 +369,10 @@ UNPIVOT wide ON COLUMNS(* EXCLUDE (region)) INTO NAME quarter VALUE amount ORDER
 ```
 
 ```sql
-UNPIVOT wide ON COLUMNS('^Q[12]$') INTO NAME quarter VALUE amount ORDER BY region, quarter;
+UNPIVOT wide
+ON COLUMNS('^Q[12]$')
+INTO NAME quarter VALUE amount
+ORDER BY region, quarter;
 ```
 
 ```text
@@ -359,7 +393,13 @@ To unpivot pairs (or larger sets) of columns together, list them in parentheses 
 for each column of the set:
 
 ```sql
-CREATE TABLE budget (region VARCHAR, q1_sales INTEGER, q1_cost INTEGER, q2_sales INTEGER, q2_cost INTEGER);
+CREATE TABLE budget (
+    region VARCHAR,
+    q1_sales INTEGER,
+    q1_cost INTEGER,
+    q2_sales INTEGER,
+    q2_cost INTEGER
+);
 INSERT INTO budget VALUES ('east', 10, 4, 20, 9), ('west', 5, 2, 30, 12);
 
 UNPIVOT budget
@@ -406,11 +446,17 @@ ORDER BY region, quarter;
 
 ```sql,no-run
 SELECT ... FROM dataset
-UNPIVOT [INCLUDE NULLS | EXCLUDE NULLS] (value_column FOR name_column IN (column [AS name] [, ...]))
+UNPIVOT [INCLUDE NULLS | EXCLUDE NULLS] (
+    value_column
+    FOR name_column IN (column [AS name] [, ...])
+)
 ```
 
 ```sql
-SELECT * FROM wide UNPIVOT (amount FOR quarter IN (Q1, Q2, Q3)) ORDER BY region, quarter;
+SELECT *
+FROM wide
+UNPIVOT (amount FOR quarter IN (Q1, Q2, Q3))
+ORDER BY region, quarter;
 ```
 
 ```text
@@ -429,7 +475,10 @@ SELECT * FROM wide UNPIVOT (amount FOR quarter IN (Q1, Q2, Q3)) ORDER BY region,
 `INCLUDE NULLS` keeps the rows where the value is NULL; `EXCLUDE NULLS`, the default, leaves them out:
 
 ```sql
-SELECT * FROM wide UNPIVOT INCLUDE NULLS (amount FOR quarter IN (Q1, Q2, Q3)) ORDER BY region, quarter;
+SELECT *
+FROM wide
+UNPIVOT INCLUDE NULLS (amount FOR quarter IN (Q1, Q2, Q3))
+ORDER BY region, quarter;
 ```
 
 ```text
@@ -452,7 +501,10 @@ parentheses:
 ```sql
 SELECT *
 FROM budget
-UNPIVOT ((sales, cost) FOR quarter IN ((q1_sales, q1_cost) AS q1, (q2_sales, q2_cost) AS q2))
+UNPIVOT (
+    (sales, cost)
+    FOR quarter IN ((q1_sales, q1_cost) AS q1, (q2_sales, q2_cost) AS q2)
+)
 ORDER BY region, quarter;
 ```
 

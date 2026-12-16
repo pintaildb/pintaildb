@@ -3,7 +3,7 @@
 PintailDB's SQL test runner. It runs `.test` files, which hold SQL statements and queries with their expected
 results and errors, against PintailDB and records which files pass. The files are read from a checkout at
 `../cpp-baseline` (set another path with `--baseline-root`). [`known_passing.txt`](known_passing.txt) is the CI
-regression gate: every file listed there must still pass. The runner uses only the public API of `pintail`, behind
+regression gate: every file listed there must still pass. The runner uses only the public API of `pintaildb`, behind
 an `Engine` trait of its own, so the same runner can drive a second engine or two engines at once.
 
 ## Running
@@ -55,7 +55,7 @@ hang or an abort becomes an `ERROR` for that file while the run goes on. Scratch
 killed are swept at the end.
 
 **The engine is a trait, and outputs are text.** `engine.rs` defines `Engine`, `Database` and `Connection`;
-`PintailEngine` wraps `pintail`. A query result comes back as `QueryOutput`: every cell cast to text (or NULL) and a
+`PintailEngine` wraps `pintaildb`. A query result comes back as `QueryOutput`: every cell cast to text (or NULL) and a
 coarse type per column (boolean, integer, float, double, decimal with its scale, other). `compare.rs` then works as
 the format asks: booleans as `1`/`0`, empty strings as `(empty)`, integers and decimals compared exactly, floats
 and doubles with a tolerance, expected values written as a regex matched as one. Large results (past
@@ -76,12 +76,23 @@ optimizer pass keeps results the same (the unoptimized side may fail where the o
 engine gets a `.difftest` suffix so the two never share one. Differences go to standard error or, with
 `--diff-out`, one line each to a file.
 
+**`PINTAILDB_SLT_PARSED=1` runs parsed statements.** Each statement is parsed first and run with
+`Connection::query_statement` instead of as text, which checks that the parsed form of every statement in the corpus
+runs as its text does. A parsed statement's text (in logs, profiles, `current_query()` and error locations) is the
+statement printed as SQL, not what the test wrote, so the files that compare that text fail in this mode and only
+there: `catalog/test_set_search_path`, `error/error_location_copied_query`, `error/lineitem_errors`,
+`explain/test_explain_analyze`, `json/table/json_table_in_out_threads`, `logging/logging`,
+`logging/logging_file_bind_replace`, `logging/logging_non_queryable_storage`, `logging/logging_types`,
+`pg_catalog/system_functions`, `pragma/profiling/test_custom_profiling_disable_metrics` and
+`table_function/range_lateral_threads` (all under `test/sql/`). Any other known-passing file that fails is a bug.
+
 **CI fails on regressions, not on failures.** CI runs the whole set with `-j 2 --isolate --timeout 60
 --allow-failures --known-passing tools/sqllogictest/known_passing.txt --status-out STATUS.md`. `--allow-failures`
 lets files that never passed fail; `--known-passing` fails the run if any listed file that ran no longer passes.
 Only files that ran are checked, so a run of one directory checks only that directory's entries. After a change that
 makes more files pass, regenerate the list with `--passing-out` (the command is in the header of
-`known_passing.txt`).
+`known_passing.txt`). A file whose result depends on the speed of the network is left out of the list: name it in
+`NETWORK_DEPENDENT` in `src/report.rs`. It still runs and is counted.
 
 ## Where to add things
 
@@ -108,6 +119,8 @@ Every source and test file.
 | `src/compare.rs` | `convert_result`, `sort_values`, `hash_values`, `values_equal`: renders, sorts and hashes results before comparing them |
 | `src/diff.rs` | `DiffEngine`, `DiffOptions`: runs every statement on two engines (for example with the optimizer off) and records where results differ |
 | `src/report.rs` | `totals`, `status_markdown`, `passing_list`, `regressions`: the summary, the per-directory status table and the known-passing check |
-| `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function and product names in a test's SQL, expected errors and expected results to PintailDB's |
+| `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function and product names in a test's SQL, expected errors and expected results to PintailDB's, as `names.tsv` lists them |
+| `src/reference_ffi.rs` | the C++ baseline's C API names the `reference` engine calls in `libduckdb-sys`, under the `pintaildb_*` names `engine.rs` uses |
 | `tests/mock_engine.rs` | drives the runner end to end with a scripted engine |
 | `known_passing.txt` | the sorted list of test files that must pass in CI |
+| `names.tsv` | every name the rename of 2026-12-08 changed (the baseline's, PintailDB's, occurrences); `src/baseline_names.rs` and `tools/function_docs.py` read it |

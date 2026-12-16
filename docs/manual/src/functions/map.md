@@ -7,19 +7,19 @@ Functions on MAP values. The result of each example is shown under it.
 
 | Function | Description |
 |---|---|
-| [`cardinality`](#cardinality) | Returns the size of the map (or the number of entries in the map) |
-| [`map`](#map) | Creates a map from a set of keys and values |
-| [`map_concat`](#map_concat) | Returns a map created from merging the input maps, on key collision the value is taken from the last map with that key |
-| [`map_contains`](#map_contains) | Checks if a map contains a given key. |
+| [`cardinality`](#cardinality) | The number of key/value pairs in `map`. |
+| [`map`](#map) | Builds a `MAP` by pairing the `keys` list with the `values` list position by position. |
+| [`map_concat`](#map_concat) | Merges the maps into one. |
+| [`map_contains`](#map_contains) | True when `map` has an entry for `key`, false when it does not. |
 | [`map_contains_entry`](#map_contains_entry) | Returns `true` if `map` contains an entry with the key `key` and the value `value`. |
 | [`map_contains_value`](#map_contains_value) | Returns `true` if `map` contains `value` as one of its values. |
-| [`map_entries`](#map_entries) | Returns the map entries as a list of keys/values |
-| [`map_extract`](#map_extract) | Returns a list containing the value for a given key or an empty list if the key is not contained in the map. |
-| [`map_extract_value`](#map_extract_value) | Returns the value for a given key or NULL if the key is not contained in the map. |
-| [`map_from_entries`](#map_from_entries) | Returns a map created from the entries of the array |
-| [`map_keys`](#map_keys) | Returns the keys of a map as a list |
-| [`map_values`](#map_values) | Returns the values of a map as a list |
-| [`switch`](#switch) | Creates a switch statement similar to CASE WHEN/THEN |
+| [`map_entries`](#map_entries) | Turns `map` into a list of structs, one per entry, each with a `key` and a `value` field. |
+| [`map_extract`](#map_extract) | Looks up `key` in `map` and returns a list holding its value, or an empty list when the key is absent. |
+| [`map_extract_value`](#map_extract_value) | Looks up `key` in `map` and returns its value directly, or `NULL` when the key is absent. |
+| [`map_from_entries`](#map_from_entries) | Builds a `MAP` from a list of two-field structs, taking the first field as the key and the second as the value. |
+| [`map_keys`](#map_keys) | Returns a list of the keys of `map`, in entry order. |
+| [`map_values`](#map_values) | Returns a list of the values of `map`, in entry order. |
+| [`switch`](#switch) | A compact `CASE`: compares `key` with each key of the constant `map` and returns the matching value, or `value` (`NULL` if omitted) when nothing matches. |
 
 ## cardinality
 
@@ -27,14 +27,14 @@ Functions on MAP values. The result of each example is shown under it.
 cardinality(map ANY) → UBIGINT
 ```
 
-Returns the size of the map (or the number of entries in the map)
+The number of key/value pairs in `map`.
 
 ```sql
-SELECT cardinality( map([4, 2], ['a', 'b']) );
+SELECT cardinality(MAP {'x': 1, 'y': 2, 'z': 3});
 ```
 
 ```text
-2
+3
 ```
 
 ## map
@@ -44,14 +44,14 @@ map() → MAP("NULL", "NULL")
 map(keys K[], values V[]) → MAP(K, V)
 ```
 
-Creates a map from a set of keys and values
+Builds a `MAP` by pairing the `keys` list with the `values` list position by position. The lists must be the same length, and keys must be unique and not `NULL`. With no arguments it returns an empty map.
 
 ```sql
-SELECT map(['key1', 'key2'], ['val1', 'val2']);
+SELECT map(['red', 'blue'], [10, 20]);
 ```
 
 ```text
-{key1=val1, key2=val2}
+{red=10, blue=20}
 ```
 
 ## map_concat
@@ -60,14 +60,14 @@ SELECT map(['key1', 'key2'], ['val1', 'val2']);
 map_concat() → LIST
 ```
 
-Returns a map created from merging the input maps, on key collision the value is taken from the last map with that key
+Merges the maps into one. When a key appears in more than one map, the value from the right-most map wins; `NULL` arguments are skipped.
 
 ```sql
-SELECT map_concat(map([1, 2], ['a', 'b']), map([2, 3], ['c', 'd']));
+SELECT map_concat(MAP {'a': 1, 'b': 2}, MAP {'b': 20, 'c': 30});
 ```
 
 ```text
-{1=a, 2=c, 3=d}
+{a=1, b=20, c=30}
 ```
 
 ## map_contains
@@ -76,10 +76,10 @@ SELECT map_concat(map([1, 2], ['a', 'b']), map([2, 3], ['c', 'd']));
 map_contains(map MAP(K, V), key K) → BOOLEAN
 ```
 
-Checks if a map contains a given key.
+True when `map` has an entry for `key`, false when it does not.
 
 ```sql
-SELECT map_contains(MAP {'key1': 10, 'key2': 20, 'key3': 30}, 'key2');
+SELECT map_contains(MAP {'apple': 3, 'pear': 5}, 'pear');
 ```
 
 ```text
@@ -132,14 +132,14 @@ true
 map_entries(map MAP(K, V)) → STRUCT("key" K, "value" V)[]
 ```
 
-Returns the map entries as a list of keys/values
+Turns `map` into a list of structs, one per entry, each with a `key` and a `value` field.
 
 ```sql
-SELECT map_entries(map(['key'], ['val']));
+SELECT map_entries(MAP {'a': 1, 'b': 2});
 ```
 
 ```text
-[{'key': key, 'value': val}]
+[{'key': a, 'value': 1}, {'key': b, 'value': 2}]
 ```
 
 ## map_extract
@@ -148,16 +148,16 @@ SELECT map_entries(map(['key'], ['val']));
 map_extract(map MAP(K, V), key K) → V[]
 ```
 
-Returns a list containing the value for a given key or an empty list if the key is not contained in the map. The type of the key provided in the second parameter must match the type of the map’s keys else an error is returned
+Looks up `key` in `map` and returns a list holding its value, or an empty list when the key is absent. `key` is cast to the map's key type; if that cast fails, so does the call.
 
 Also: `element_at`.
 
 ```sql
-SELECT map_extract(map(['key'], ['val']), 'key');
+SELECT map_extract(MAP {'mon': 1, 'tue': 2}, 'tue');
 ```
 
 ```text
-[val]
+[2]
 ```
 
 ## map_extract_value
@@ -166,14 +166,14 @@ SELECT map_extract(map(['key'], ['val']), 'key');
 map_extract_value(map MAP(K, V), key K) → V
 ```
 
-Returns the value for a given key or NULL if the key is not contained in the map. The type of the key provided in the second parameter must match the type of the map’s keys else an error is returned
+Looks up `key` in `map` and returns its value directly, or `NULL` when the key is absent. `key` is cast to the map's key type; if that cast fails, so does the call.
 
 ```sql
-SELECT map_extract_value(map(['key'], ['val']), 'key');
+SELECT map_extract_value(MAP {10: 'ten', 20: 'twenty'}, 20);
 ```
 
 ```text
-val
+twenty
 ```
 
 ## map_from_entries
@@ -182,14 +182,14 @@ val
 map_from_entries(map TUPLE(K, V)[]) → MAP(K, V)
 ```
 
-Returns a map created from the entries of the array
+Builds a `MAP` from a list of two-field structs, taking the first field as the key and the second as the value. Duplicate or `NULL` keys are an error.
 
 ```sql
-SELECT map_from_entries([{k: 5, v: 'val1'}, {k: 3, v: 'val2'}]);
+SELECT map_from_entries([{k: 'x', v: 1.5}, {k: 'y', v: 2.5}]);
 ```
 
 ```text
-{5=val1, 3=val2}
+{x=1.5, y=2.5}
 ```
 
 ## map_keys
@@ -198,14 +198,14 @@ SELECT map_from_entries([{k: 5, v: 'val1'}, {k: 3, v: 'val2'}]);
 map_keys(map MAP(K, V)) → K[]
 ```
 
-Returns the keys of a map as a list
+Returns a list of the keys of `map`, in entry order.
 
 ```sql
-SELECT map_keys(map(['key'], ['val']));
+SELECT map_keys(MAP {'x': 1, 'y': 2});
 ```
 
 ```text
-[key]
+[x, y]
 ```
 
 ## map_values
@@ -214,14 +214,14 @@ SELECT map_keys(map(['key'], ['val']));
 map_values(map MAP(K, V)) → V[]
 ```
 
-Returns the values of a map as a list
+Returns a list of the values of `map`, in entry order.
 
 ```sql
-SELECT map_values(map(['key'], ['val']));
+SELECT map_values(MAP {'x': 1, 'y': 2});
 ```
 
 ```text
-[val]
+[1, 2]
 ```
 
 ## switch
@@ -233,8 +233,16 @@ switch(map MAP(K, V), value V) → V
 switch(map MAP(K, V)) → V
 ```
 
-Creates a switch statement similar to CASE WHEN/THEN
+A compact `CASE`: compares `key` with each key of the constant `map` and returns the matching value, or `value` (`NULL` if omitted) when nothing matches. Without `key`, the map's keys are conditions and the first true one picks the result.
 
-```sql,no-run
-SELECT switch(x, map({1 : 1}, default);
+```sql
+SELECT x, switch(x, MAP {1: 'low', 2: 'mid'}, 'high')
+FROM range(1, 4) t(x)
+ORDER BY x;
+```
+
+```text
+1|low
+2|mid
+3|high
 ```

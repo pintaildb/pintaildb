@@ -91,7 +91,8 @@ See [Other types](other.md).
 `typeof` returns the type of its argument as text:
 
 ```sql
-SELECT typeof(42) AS a, typeof(3000000000) AS b, typeof(1.5) AS c, typeof('x') AS d, typeof([1, 2]) AS e;
+SELECT typeof(42) AS a, typeof(3000000000) AS b, typeof(1.5) AS c,
+       typeof('x') AS d, typeof([1, 2]) AS e;
 ```
 
 ```text

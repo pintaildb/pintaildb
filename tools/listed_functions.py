@@ -1,4 +1,4 @@
-"""Usage: python3 tools/listed_functions.py <baseline pintaildb> <pintail> crates/pintail-core/src/planner/binder/listed_functions.tsv
+"""Usage: python3 tools/listed_functions.py <baseline pintaildb> <pintail> crates/pintaildb-core/src/planner/binder/listed_functions.tsv
 
 Writes listed_functions.tsv: the baseline's rows of pintaildb_functions() for the functions pintail binds but
 whose rows its typed registry doesn't make (scalar functions bound by name, table functions, pragmas)."""

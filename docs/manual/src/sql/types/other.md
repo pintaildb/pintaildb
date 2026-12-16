@@ -12,7 +12,8 @@ This page covers the types that are not numbers, text, dates or nested values: `
 the result on its own.
 
 ```sql
-SELECT true AND NULL AS a, false AND NULL AS b, true OR NULL AS c, NOT NULL::BOOLEAN AS d;
+SELECT true AND NULL AS a, false AND NULL AS b, true OR NULL AS c,
+       NOT NULL::BOOLEAN AS d;
 ```
 
 ```text
@@ -28,7 +29,8 @@ Strings cast to `BOOLEAN` are read without regard to case: `true`, `t`, `yes`, `
 `f`, `no`, `n` and `0` are false. A number casts to `true` unless it is 0.
 
 ```sql
-SELECT 'yes'::BOOLEAN AS a, 'F'::BOOLEAN AS b, 2::BOOLEAN AS c, true::INTEGER AS d;
+SELECT 'yes'::BOOLEAN AS a, 'F'::BOOLEAN AS b, 2::BOOLEAN AS c,
+       true::INTEGER AS d;
 ```
 
 ```text
@@ -136,7 +138,8 @@ SELECT enum_range(NULL::mood) AS all_values, enum_code('ok'::mood) AS code;
 (spaces included). Other values cast to `JSON` are converted to their JSON form.
 
 ```sql
-SELECT '{"a": [1, 2], "b": "x"}'::JSON AS j, {'a': 1, 'b': [1, 2]}::JSON AS from_struct;
+SELECT '{"a": [1, 2], "b": "x"}'::JSON AS j,
+       {'a': 1, 'b': [1, 2]}::JSON AS from_struct;
 ```
 
 ```text
@@ -281,7 +284,10 @@ SELECT 3.14159::money AS m, {'x': 1, 'y': 2}::point2d AS p;
 `false`:
 
 ```sql
-SELECT type_name, logical_type FROM pintaildb_types() WHERE NOT internal ORDER BY type_name;
+SELECT type_name, logical_type
+FROM pintaildb_types()
+WHERE NOT internal
+ORDER BY type_name;
 ```
 
 ```text

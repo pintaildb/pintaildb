@@ -111,7 +111,8 @@ SELECT * FROM read_xlsx('products.xlsx', all_varchar = true);
 Reading stops at the first empty row, unless `stop_at_empty = false`:
 
 ```sql
-COPY (SELECT * FROM (VALUES (1, 'a'), (NULL, NULL), (3, 'c')) t(n, s)) TO 'gap.xlsx' (FORMAT xlsx, HEADER true);
+COPY (SELECT * FROM (VALUES (1, 'a'), (NULL, NULL), (3, 'c')) t(n, s))
+TO 'gap.xlsx' (FORMAT xlsx, HEADER true);
 SELECT * FROM read_xlsx('gap.xlsx', stop_at_empty = false);
 ```
 
@@ -143,7 +144,13 @@ Did you mean: "Sheet1"
 It takes the read options above:
 
 ```sql
-CREATE TABLE stock (id INTEGER, name VARCHAR, price DECIMAL(6,2), added DATE, in_stock BOOLEAN);
+CREATE TABLE stock (
+    id INTEGER,
+    name VARCHAR,
+    price DECIMAL(6,2),
+    added DATE,
+    in_stock BOOLEAN
+);
 COPY stock FROM 'products.xlsx';
 SELECT * FROM stock;
 ```
@@ -193,7 +200,8 @@ time format (so they read back with their type), and every other type as text.
 `MODE 'append'` adds a sheet and keeps the others:
 
 ```sql
-COPY (SELECT 'restock bags' AS note) TO 'products.xlsx' (FORMAT xlsx, HEADER true, SHEET 'notes', MODE 'append');
+COPY (SELECT 'restock bags' AS note)
+TO 'products.xlsx' (FORMAT xlsx, HEADER true, SHEET 'notes', MODE 'append');
 SELECT * FROM read_xlsx('products.xlsx', sheet = 'notes');
 ```
 
@@ -209,7 +217,8 @@ SELECT * FROM read_xlsx('products.xlsx', sheet = 'notes');
 Appending a sheet that already exists is an error; `MODE 'replace'` rewrites it:
 
 ```sql
-COPY (SELECT 'order more pens' AS note) TO 'products.xlsx' (FORMAT xlsx, HEADER true, SHEET 'notes', MODE 'append');
+COPY (SELECT 'order more pens' AS note)
+TO 'products.xlsx' (FORMAT xlsx, HEADER true, SHEET 'notes', MODE 'append');
 ```
 
 ```text
@@ -217,7 +226,8 @@ Invalid Input Error: Sheet 'notes' already exists in 'products.xlsx' (use REPLAC
 ```
 
 ```sql
-COPY (SELECT 'order more pens' AS note) TO 'products.xlsx' (FORMAT xlsx, HEADER true, SHEET 'notes', MODE 'replace');
+COPY (SELECT 'order more pens' AS note)
+TO 'products.xlsx' (FORMAT xlsx, HEADER true, SHEET 'notes', MODE 'replace');
 SELECT * FROM read_xlsx('products.xlsx', sheet = 'notes');
 ```
 
@@ -236,7 +246,8 @@ The scalar function `text(number, format)`, also called `excel_text`, formats a 
 format and returns VARCHAR:
 
 ```sql
-SELECT text(1234.5, '#,##0.00') AS amount, excel_text(0.25, '0%') AS share, text(45352, 'yyyy-mm-dd') AS day;
+SELECT text(1234.5, '#,##0.00') AS amount, excel_text(0.25, '0%') AS share,
+       text(45352, 'yyyy-mm-dd') AS day;
 ```
 
 ```text
@@ -292,7 +303,10 @@ and one type (the usual way to write a nullable field) becomes that type with NU
 
 ```sql
 COPY (SELECT 3 AS id, 'login' AS kind) TO 'more_events.avro';
-SELECT id, kind, filename FROM read_avro(['events.avro', 'more_events.avro'], union_by_name = true, filename = true);
+SELECT id, kind, filename
+FROM read_avro(
+    ['events.avro', 'more_events.avro'], union_by_name = true, filename = true
+);
 ```
 
 ```text
@@ -325,7 +339,12 @@ SELECT * FROM avro_metadata('events.avro') WHERE key = 'avro.codec';
 `COPY ... FROM` loads an Avro file into an existing table with the same columns:
 
 ```sql
-CREATE TABLE events_copy (id INTEGER, kind VARCHAR, ts TIMESTAMP, tags INTEGER[]);
+CREATE TABLE events_copy (
+    id INTEGER,
+    kind VARCHAR,
+    ts TIMESTAMP,
+    tags INTEGER[]
+);
 COPY events_copy FROM 'events.avro';
 SELECT count(*) FROM events_copy;
 ```
@@ -353,7 +372,8 @@ as a nullable Avro field.
 | `SANITIZE_FIELD_NAMES` | `false` | Replace characters that Avro names cannot hold, instead of failing |
 
 ```sql
-COPY events TO 'events_snappy.avro' (FORMAT avro, CODEC 'snappy', METADATA {owner: 'ops'});
+COPY events
+TO 'events_snappy.avro' (FORMAT avro, CODEC 'snappy', METADATA {owner: 'ops'});
 SELECT * FROM avro_metadata('events_snappy.avro') WHERE key <> 'avro.schema';
 ```
 
@@ -379,7 +399,8 @@ Invalid Input Error: Invalid Avro identifier
 ```
 
 ```sql
-COPY (SELECT 1 AS "order id") TO 'names.avro' (FORMAT avro, SANITIZE_FIELD_NAMES true);
+COPY (SELECT 1 AS "order id")
+TO 'names.avro' (FORMAT avro, SANITIZE_FIELD_NAMES true);
 SELECT * FROM 'names.avro';
 ```
 

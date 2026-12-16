@@ -1,13 +1,14 @@
+<img src="docs/site/static/favicon.svg" alt="PintailDB logo" width="96">
+
 # PintailDB
 
-PintailDB is an analytical SQL database engine written in Rust. It is a Rust port of
-[DuckDB](https://duckdb.org) ([source](https://github.com/duckdb/duckdb)), the in-process analytical database
-by DuckDB Labs and its contributors, and keeps DuckDB's SQL dialect, file format and C API; DuckDB's code is
-used under its MIT licence. PintailDB is not affiliated with or endorsed by DuckDB Labs or the DuckDB
-Foundation.
+PintailDB is an analytical SQL database engine written in Rust. It runs in your process, like SQLite, but is
+built for analytics: columnar storage, vectorized execution on all cores, and queries that spill to disk when
+they outgrow memory.
 
-It runs in your process, like SQLite, but is built for analytics: columnar storage, vectorized execution
-on all cores, and queries that spill to disk when they outgrow memory.
+PintailDB is a Rust port of [DuckDB](https://github.com/duckdb/duckdb) and keeps its SQL dialect, file format
+and C API. DuckDB's code is used under its MIT licence. PintailDB is an independent project, not affiliated
+with or endorsed by DuckDB Labs or the DuckDB Foundation.
 
 ## Features
 
@@ -18,7 +19,7 @@ on all cores, and queries that spill to disk when they outgrow memory.
   and read Excel files. Remote files over HTTP(S), S3, Google Cloud Storage and Azure Blob Storage.
 - **Storage:** a single-file database with a write-ahead log, checkpoints and compression (RLE, bit-packing,
   dictionaries, FSST and more), or an in-memory database.
-- **Interfaces:** the `pintail` shell, a notebook in the browser, Rust, Python, a C API, and a server that
+- **Interfaces:** the `pintaildb` shell, a notebook in the browser, Rust, Python, a C API, and a server that
   speaks the Postgres wire protocol and Arrow Flight SQL.
 - **Benchmarks built in:** TPC-H and TPC-DS data generators, queries and answers
   (`CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`, `tpch_queries()`, ...).
@@ -31,55 +32,65 @@ Rust, C and the server, with tested examples. Its source is [`docs/manual/`](doc
 ## Performance
 
 TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data), against DuckDB 2.0.1 on the same
-database files. Times are CPU milliseconds on one thread (`SET threads = 1`), the best of five runs after a
-warm-up, on an Apple M1 Pro (8 cores, 16 GB). Speed above 1 means PintailDB is faster.
+database files, measured on 2026-12-12. Times are milliseconds on one thread (`SET threads = 1`), the startup of the
+shell taken out, on an Apple M1 Pro (8 cores, 16 GB). At SF1 each query runs ten times in one shell, best of five
+shells; at SF10 each query runs once in a fresh shell, best of three. Speed above 1 means PintailDB is faster.
 
 | Query | SF1 PintailDB | SF1 DuckDB 2.0.1 | SF1 speed | SF10 PintailDB | SF10 DuckDB 2.0.1 | SF10 speed |
 |---|--:|--:|--:|--:|--:|--:|
-| Q1 | 104 | 81 | 0.77× | 946 | 902 | 0.95× |
-| Q2 | 9 | 7 | 0.79× | 45 | 41 | 0.90× |
-| Q3 | 41 | 35 | 0.85× | 411 | 463 | 1.13× |
-| Q4 | 28 | 29 | 1.01× | 410 | 357 | 0.87× |
-| Q5 | 44 | 37 | 0.85× | 456 | 419 | 0.92× |
-| Q6 | 13 | 18 | 1.37× | 135 | 179 | 1.32× |
-| Q7 | 46 | 37 | 0.80× | 529 | 431 | 0.81× |
-| Q8 | 35 | 36 | 1.03× | 337 | 388 | 1.15× |
-| Q9 | 129 | 126 | 0.98× | 1,878 | 1,866 | 0.99× |
-| Q10 | 97 | 70 | 0.72× | 1,029 | 760 | 0.74× |
-| Q11 | 8 | 7 | 0.89× | 55 | 56 | 1.02× |
-| Q12 | 50 | 38 | 0.76× | 484 | 368 | 0.76× |
-| Q13 | 182 | 206 | 1.13× | 2,487 | 2,430 | 0.98× |
-| Q14 | 28 | 27 | 0.97× | 339 | 407 | 1.20× |
-| Q15 | 17 | 22 | 1.26× | 227 | 249 | 1.10× |
-| Q16 | 33 | 24 | 0.73× | 345 | 262 | 0.76× |
-| Q17 | 27 | 35 | 1.31× | 313 | 473 | 1.51× |
-| Q18 | 88 | 182 | 2.08× | 1,540 | 2,481 | 1.61× |
-| Q19 | 26 | 31 | 1.19× | 222 | 321 | 1.45× |
-| Q20 | 38 | 42 | 1.11× | 457 | 533 | 1.17× |
-| Q21 | 85 | 104 | 1.22× | 1,134 | 1,377 | 1.21× |
-| Q22 | 26 | 23 | 0.92× | 313 | 323 | 1.03× |
-| **Total** | **1,154** | **1,218** | **1.06×** | **14,090** | **15,086** | **1.07×** |
+| Q1 | 70 | 75 | 1.07× | 834 | 873 | 1.05× |
+| Q2 | 5 | 7 | 1.40× | 40 | 54 | 1.35× |
+| Q3 | 28 | 36 | 1.29× | 510 | 556 | 1.09× |
+| Q4 | 19 | 30 | 1.58× | 367 | 401 | 1.09× |
+| Q5 | 29 | 39 | 1.34× | 487 | 562 | 1.15× |
+| Q6 | 11 | 19 | 1.73× | 211 | 284 | 1.35× |
+| Q7 | 30 | 39 | 1.30× | 498 | 589 | 1.18× |
+| Q8 | 24 | 38 | 1.58× | 456 | 592 | 1.30× |
+| Q9 | 82 | 127 | 1.55× | 1,351 | 1,940 | 1.44× |
+| Q10 | 57 | 68 | 1.19× | 968 | 933 | 0.96× |
+| Q11 | 4 | 7 | 1.75× | 47 | 65 | 1.38× |
+| Q12 | 35 | 38 | 1.09× | 437 | 459 | 1.05× |
+| Q13 | 89 | 183 | 2.06× | 1,169 | 2,142 | 1.83× |
+| Q14 | 19 | 28 | 1.47× | 323 | 468 | 1.45× |
+| Q15 | 12 | 23 | 1.92× | 228 | 337 | 1.48× |
+| Q16 | 23 | 23 | 1.00× | 240 | 217 | 0.90× |
+| Q17 | 16 | 37 | 2.31× | 259 | 470 | 1.81× |
+| Q18 | 71 | 147 | 2.07× | 893 | 2,003 | 2.24× |
+| Q19 | 18 | 31 | 1.72× | 302 | 408 | 1.35× |
+| Q20 | 23 | 42 | 1.83× | 355 | 548 | 1.54× |
+| Q21 | 58 | 91 | 1.57× | 789 | 1,059 | 1.34× |
+| Q22 | 21 | 22 | 1.05× | 228 | 243 | 1.07× |
+| **Total** | **744** | **1,150** | **1.55×** | **10,992** | **15,202** | **1.38×** |
 
-Overall the two engines are close: PintailDB's total is 5% lower at SF1 and 7% lower at SF10. At SF10 it is
-faster on 12 of the 22 queries, most of all on Q18 (1.6×), Q17 (1.5×), Q19 (1.5×) and Q6 (1.3×), and slower on
-Q10, Q12 and Q16 (about 0.75×) and Q7 (0.8×). To run the queries yourself: `CALL dbgen(sf = 1)`, then
-`PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
+PintailDB takes 35% less time than DuckDB 2.0.1 at SF1 (1.55× faster) and 28% less at SF10 (1.38×). It is faster on
+21 of the 22 queries at SF1 and 20 at SF10, most of all on Q18 (2.1× and 2.2×), Q17 (2.3× and 1.8×) and Q13 (2.1×
+and 1.8×). Q16 is level at SF1 and 0.9× at SF10, and Q10 0.96× at SF10. To run the queries yourself:
+`CALL dbgen(sf = 1)`, then `PRAGMA tpch(1)` ... `PRAGMA tpch(22)` in the shell, with `.timer on`.
 
 ## Status
 
-Version 1.0.0. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
+Version 0.1.3. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Install
 
-Build from source with Rust 1.95 or later (`rust-toolchain.toml` selects it):
+The shell, on Linux and macOS:
 
 ```bash
-cargo build --release -p pintail-cli
+wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash
 ```
 
-The shell is then `target/release/pintail`. For Python:
+or, with curl, `curl -fsSL https://pintaildb.github.io/pintaildb/install.sh | bash`. It installs `pintaildb` to `~/.local/bin`
+([options, Windows and the C library](https://pintaildb.github.io/pintaildb/getting-started/install/)).
+
+Or build from source with Rust 1.95 or later (`rust-toolchain.toml` selects it):
+
+```bash
+cargo build --release -p pintaildb-cli
+```
+
+The shell is then `target/release/pintaildb`. For Python:
 
 ```bash
 pip install pintaildb
@@ -90,18 +101,22 @@ pip install pintaildb
 ### Shell
 
 ```bash
-target/release/pintail my.db "CREATE TABLE t AS SELECT range AS i FROM range(10); SELECT sum(i) FROM t"
-target/release/pintail                  # an in-memory database, interactively
+target/release/pintaildb my.db "
+    CREATE TABLE t AS SELECT range AS i FROM range(10);
+    SELECT sum(i) FROM t"
+target/release/pintaildb                  # an in-memory database, interactively
 ```
 
 ### Notebook
 
-`pintail notebook` opens a notebook in the browser: SQL in cells, results as tables, charts and query
+`pintaildb notebook` opens a notebook in the browser: SQL in cells, results as tables, charts and query
 plans, saved to `.pnb` files ([the manual](https://pintaildb.github.io/pintaildb/interfaces/notebook.html)).
 
 ```bash
-target/release/pintail notebook my.db
+target/release/pintaildb notebook my.db
 ```
+
+The Python package has it too: `python -m pintaildb notebook my.db`, or `con.notebook()` in a program.
 
 ### Python
 
@@ -109,26 +124,27 @@ A DB API 2.0 connection, with results as Arrow, pandas or Polars, and dataframes
 ([the manual](https://pintaildb.github.io/pintaildb/interfaces/python.html)):
 
 ```python
-import pintail
+import pintaildb
 
-con = pintail.connect("my.db")
+con = pintaildb.connect("my.db")
 con.execute("SELECT sum(i) FROM range(10) t(i)").fetchone()
 ```
 
 ### Rust
 
-Add the `pintail` crate (by path or git for now):
+Add the `pintaildb` crate (by path or git for now):
 
 ```rust
-let db = pintail::Database::open_in_memory()?;
+let db = pintaildb::Database::open_in_memory()?;
 let mut connection = db.connect()?;
 let result = connection.query("SELECT 42 AS answer")?;
-assert_eq!(result.value(0, 0), pintail::Value::integer(42));
+assert_eq!(result.value(0, 0), pintaildb::Value::integer(42));
 ```
 
 ### C
 
-Build `cargo build --release -p pintail-capi`, include `pintaildb.h` and link `-lpintail_capi`:
+Build `cargo build --release -p pintaildb-capi`, include `pintaildb.h` (in `crates/pintaildb-capi/include/`) and link
+`-lpintaildb_capi`:
 
 ```c
 pintaildb_database db;
@@ -146,15 +162,15 @@ pintaildb_close(&db);
 
 ### Server
 
-`pintail-server` serves databases to many clients over the Postgres wire protocol (so `psql` and Postgres
+`pintaildb-server` serves databases to many clients over the Postgres wire protocol (so `psql` and Postgres
 drivers can connect) and Arrow Flight SQL. Copy
-[`pintail-server.example.toml`](crates/pintail-server/pintail-server.example.toml), set its users and listeners,
+[`pintaildb-server.example.toml`](crates/pintaildb-server/pintaildb-server.example.toml), set its users and listeners,
 and run:
 
 ```bash
-cargo build --release -p pintail-server
-echo 'a password' | target/release/pintail-server hash-password alice   # prints a [[users]] entry for the file
-target/release/pintail-server serve --config pintail-server.toml
+cargo build --release -p pintaildb-server
+echo 'a password' | target/release/pintaildb-server hash-password alice   # prints a [[users]] entry for the file
+target/release/pintaildb-server serve --config pintaildb-server.toml
 ```
 
 ## Using it
@@ -172,7 +188,8 @@ Keep data in a database file, attach others next to it, and write results back o
 ```sql
 CREATE TABLE events AS SELECT * FROM 'data/events.parquet';
 ATTACH 'archive.db' AS archive;
-COPY (SELECT * FROM events WHERE day = DATE '2026-12-01') TO 'day.parquet' (FORMAT parquet);
+COPY (SELECT * FROM events WHERE day = DATE '2026-12-01')
+TO 'day.parquet' (FORMAT parquet);
 ```
 
 Credentials for remote storage are secrets (`CREATE SECRET (TYPE s3, KEY_ID '...', SECRET '...', REGION '...')`),
@@ -186,17 +203,17 @@ PintailDB is a library first. The shell, the notebook, the server and the Python
 clients of the same engine, and they all run it in their own process.
 
 ```
- pintail shell   notebook   pintail-server   Python   C API   Rust
+ pintaildb shell   notebook   pintaildb-server   Python   C API   Rust
         └───────────┴────────────┴───────────┴────────┴───────┘
                                  │
-                pintail-main  (databases, connections, settings, transactions)
+                pintaildb-main  (databases, connections, settings, transactions)
                                  │
-   SQL text ─► pintail-parser ─► pintail-core: bind ─► optimize ─► pipelines on all cores ─► result
+   SQL text ─► pintaildb-parser ─► pintaildb-core: bind ─► optimize ─► pipelines on all cores ─► result
                                  │
            storage: one database file, buffer pool, write-ahead log, temporary files
                                  │
-    extensions: built in (httpfs, Azure, AWS, Excel, Avro, INET, encodings, TPC-H, TPC-DS),
-                or loaded at run time from a .pintail_extension file through the extension ABI
+    extensions: built in (httpfs, Azure, AWS, Excel, Avro, Iceberg, INET, encodings, TPC-H, TPC-DS),
+                or loaded at run time from a .pintaildb_extension file through the extension ABI
 ```
 
 A few ideas shape all of it:
@@ -224,20 +241,20 @@ Each crate's README explains its part in detail:
 
 | Crate | What it is |
 |---|---|
-| [`pintail-common`](crates/pintail-common/) | vectors, data chunks, types, the row format, sort keys, the file system layer |
-| [`pintail-parser`](crates/pintail-parser/) | the SQL grammar and the syntax tree |
-| [`pintail-core`](crates/pintail-core/) | the engine: catalog, functions, binder, optimizer, execution, storage |
-| [`pintail-main`](crates/pintail-main/) | databases, connections, settings, loading extensions: the client API the others build on |
-| [`pintail`](crates/pintail/) | the Rust API |
-| [`pintail-cli`](crates/pintail-cli/) | the `pintail` shell |
-| [`pintail-notebook`](crates/pintail-notebook/) | the browser notebook |
-| [`pintail-server`](crates/pintail-server/) | the Postgres-wire and Flight SQL server |
-| [`pintail-python`](crates/pintail-python/) | the Python package |
-| [`pintail-capi`](crates/pintail-capi/) | the C API (`pintaildb.h`) |
-| [`pintail-httpfs`](crates/pintail-httpfs/), [`pintail-aws`](crates/pintail-aws/), [`pintail-azure`](crates/pintail-azure/) | remote files and their credentials |
-| [`pintail-excel`](crates/pintail-excel/), [`pintail-avro`](crates/pintail-avro/), [`pintail-inet`](crates/pintail-inet/), [`pintail-encodings`](crates/pintail-encodings/) | Excel (.xlsx) and Avro files, the INET type, text encodings for CSV |
-| [`pintail-tpch`](crates/pintail-tpch/), [`pintail-tpcds`](crates/pintail-tpcds/) | the TPC-H and TPC-DS generators, queries and answers |
-| [`pintail-extension`](crates/pintail-extension/), [`pintail-extension-abi`](crates/pintail-extension-abi/), [`pintail-ext-host`](crates/pintail-ext-host/) | the SDK extensions are written with, the binary interface they use, and the loader behind `LOAD` |
+| [`pintaildb-common`](crates/pintaildb-common/) | vectors, data chunks, types, the row format, sort keys, the file system layer |
+| [`pintaildb-parser`](crates/pintaildb-parser/) | the SQL grammar and the syntax tree |
+| [`pintaildb-core`](crates/pintaildb-core/) | the engine: catalog, functions, binder, optimizer, execution, storage |
+| [`pintaildb-main`](crates/pintaildb-main/) | databases, connections, settings, loading extensions: the client API the others build on |
+| [`pintaildb`](crates/pintaildb/) | the Rust API |
+| [`pintaildb-cli`](crates/pintaildb-cli/) | the `pintaildb` shell |
+| [`pintaildb-notebook`](crates/pintaildb-notebook/) | the browser notebook |
+| [`pintaildb-server`](crates/pintaildb-server/) | the Postgres-wire and Flight SQL server |
+| [`pintaildb-python`](crates/pintaildb-python/) | the Python package |
+| [`pintaildb-capi`](crates/pintaildb-capi/) | the C API (`pintaildb.h`) |
+| [`pintaildb-httpfs`](crates/pintaildb-httpfs/), [`pintaildb-aws`](crates/pintaildb-aws/), [`pintaildb-azure`](crates/pintaildb-azure/) | remote files and their credentials |
+| [`pintaildb-excel`](crates/pintaildb-excel/), [`pintaildb-avro`](crates/pintaildb-avro/), [`pintaildb-inet`](crates/pintaildb-inet/), [`pintaildb-encodings`](crates/pintaildb-encodings/) | Excel (.xlsx) and Avro files, the INET type, text encodings for CSV |
+| [`pintaildb-tpch`](crates/pintaildb-tpch/), [`pintaildb-tpcds`](crates/pintaildb-tpcds/) | the TPC-H and TPC-DS generators, queries and answers |
+| [`pintaildb-extension`](crates/pintaildb-extension/), [`pintaildb-extension-abi`](crates/pintaildb-extension-abi/), [`pintaildb-ext-host`](crates/pintaildb-ext-host/) | the SDK extensions are written with, the binary interface they use, and the loader behind `LOAD` |
 | [`tools/sqllogictest`](tools/sqllogictest/) | the SQL test runner and the CI gate |
 
 ## Building from source and contributing
@@ -254,6 +271,5 @@ The SQL test suite runs with [`tools/sqllogictest`](tools/sqllogictest/); its RE
 
 ## License
 
-MIT ([`LICENSE`](LICENSE)); third-party notices are in
-[`third_party/cpp-baseline/LICENSE`](third_party/cpp-baseline/LICENSE). The TPC-H and TPC-DS generators come
-under the TPC's licenses.
+MIT ([`LICENSE`](LICENSE)), which also carries the copyright notice of the code it is ported from. The
+TPC-H and TPC-DS generators come under the TPC's licenses.

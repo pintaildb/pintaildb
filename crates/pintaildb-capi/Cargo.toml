@@ -1,0 +1,24 @@
+[package]
+name = "pintaildb-capi"
+description = "the C++ baseline's C API (pintaildb.h, v1) over PintailDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "pintaildb_capi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+# the Arrow C data interface (`arrow::ffi`) of the Arrow functions
+arrow = { workspace = true, features = ["ffi"] }
+pintaildb.workspace = true
+pintaildb-common.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+pintaildb-httpfs = { workspace = true, features = ["test-server"] }

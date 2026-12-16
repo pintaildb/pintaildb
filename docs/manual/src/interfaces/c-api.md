@@ -1,50 +1,59 @@
 # C API
 
-The C library `libpintail_capi` lets programs in C, and in any language that can call C, use PintailDB in-process.
+The C library `libpintaildb_capi` lets programs in C, and in any language that can call C, use PintailDB in-process.
 Its functions are declared in the header `pintaildb.h` and are all named `pintaildb_*`.
 
 ## Getting the library
 
 ### From a release
 
-Each [release](https://github.com/pintaildb/pintaildb/releases) has an archive for Linux (x86_64) and macOS (Apple
-silicon) with everything you need:
+Each [release](https://github.com/pintaildb/pintaildb/releases) has archives for Linux, macOS and Windows with
+everything you need. This is the one for macOS on Apple silicon, with `VERSION` for the release's version:
 
 ```text
-pintail-v1.0.0-aarch64-apple-darwin/
-  bin/pintail
+pintaildb-vVERSION-aarch64-apple-darwin/
+  bin/pintaildb
   include/pintaildb.h
-  lib/libpintail_capi.dylib      (libpintail_capi.so on Linux)
-  lib/libpintail_capi.a
+  lib/libpintaildb_capi.dylib      (libpintaildb_capi.so on Linux)
 ```
 
 ```bash
-tar xzf pintail-v1.0.0-aarch64-apple-darwin.tar.gz
+tar xf pintaildb-vVERSION-aarch64-apple-darwin.tar.xz
 ```
+
+The static library is in an archive of its own, with the header:
+
+```text
+pintaildb-vVERSION-aarch64-apple-darwin-static/
+  include/pintaildb.h
+  lib/libpintaildb_capi.a
+```
+
+Up to release 0.1.1, one `.tar.gz` archive has both libraries.
 
 ### From source
 
 ```bash
 git clone https://github.com/pintaildb/pintaildb.git
 cd pintaildb
-cargo build --release -p pintail-capi
+cargo build --release -p pintaildb-capi
 ```
 
-This writes `target/release/libpintail_capi.dylib` (`.so` on Linux) and `target/release/libpintail_capi.a`. The
-source build does not write the header: take `include/pintaildb.h` from a release archive of the same version.
+This writes `target/release/libpintaildb_capi.dylib` (`.so` on Linux) and `target/release/libpintaildb_capi.a`. The
+header is `crates/pintaildb-capi/include/pintaildb.h` in the same checkout.
 
 ## Compiling and linking
 
-Include the header and link with `-lpintail_capi`. Point the compiler at the folders with `-I` and `-L`. In these
+Include the header and link with `-lpintaildb_capi`. Point the compiler at the folders with `-I` and `-L`. In these
 commands `pintail/` is the folder you unpacked (or one where you put the header and the library):
 
 ```bash
 # macOS
-cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintail_capi \
+cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintaildb_capi \
    -Wl,-rpath,"$PWD/pintail/lib" -o example
 
 # Linux
-cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintail_capi \
+cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintaildb_capi \
    -Wl,-rpath,'$ORIGIN/pintail/lib' -o example
 ```
 
@@ -53,18 +62,19 @@ The `-rpath` option records where the shared library is, so the program finds it
 system looks for libraries. On Linux, `$ORIGIN` means the folder the program is in; the single quotes keep the
 shell from expanding it.
 
-To link the static library instead, give its path (`pintail/lib/libpintail_capi.a`) in place of `-lpintail_capi`.
-It needs some system libraries as well. On macOS this links:
+To link the static library instead, unpack its archive as `pintail/` and give the library's path
+(`pintail/lib/libpintaildb_capi.a`) in place of `-lpintaildb_capi`. It needs some system libraries as well. On macOS
+this links:
 
 ```bash
-cc -std=c11 -Ipintail/include example.c pintail/lib/libpintail_capi.a \
+cc -std=c11 -Ipintail/include example.c pintail/lib/libpintaildb_capi.a \
    -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -o example
 ```
 
 In a source checkout, this command lists the libraries your platform needs:
 
 ```bash
-cargo rustc --release -p pintail-capi --crate-type staticlib -- --print native-static-libs
+cargo rustc --release -p pintaildb-capi --crate-type staticlib -- --print native-static-libs
 ```
 
 ## Opening, connecting and querying
@@ -94,9 +104,11 @@ if (pintaildb_connect(db, &con) == PintailDBError) {
     /* handle the error */
 }
 
-pintaildb_query(con, "CREATE TABLE t (i INTEGER, s VARCHAR)", NULL);   /* NULL: no result wanted */
+/* NULL: no result wanted */
+pintaildb_query(con, "CREATE TABLE t (i INTEGER, s VARCHAR)", NULL);
 
-if (pintaildb_query(con, "INSERT INTO t VALUES (1, 'a'), (2, NULL)", &result) == PintailDBError) {
+if (pintaildb_query(con, "INSERT INTO t VALUES (1, 'a'), (2, NULL)",
+                    &result) == PintailDBError) {
     fprintf(stderr, "%s\n", pintaildb_result_error(&result));
 }
 printf("%llu rows inserted\n", (unsigned long long)pintaildb_rows_changed(&result));
@@ -314,7 +326,9 @@ int main(void) {
     }
 
     /* A statement whose result you don't need: pass NULL. */
-    if (pintaildb_query(con, "CREATE OR REPLACE TABLE cities (name VARCHAR, country VARCHAR, population BIGINT)",
+    if (pintaildb_query(con,
+                        "CREATE OR REPLACE TABLE cities ("
+                        "name VARCHAR, country VARCHAR, population BIGINT)",
                         NULL) == PintailDBError) {
         fprintf(stderr, "CREATE TABLE failed\n");
         return 1;
@@ -349,7 +363,9 @@ int main(void) {
 
     /* A prepared statement with a parameter. */
     pintaildb_prepared_statement stmt;
-    if (pintaildb_prepare(con, "SELECT name, population FROM cities WHERE country = $1 ORDER BY name",
+    if (pintaildb_prepare(con,
+                          "SELECT name, population FROM cities "
+                          "WHERE country = $1 ORDER BY name",
                           &stmt) == PintailDBError) {
         fprintf(stderr, "prepare: %s\n", pintaildb_prepare_error(stmt));
         pintaildb_destroy_prepare(&stmt);
@@ -401,7 +417,7 @@ int main(void) {
 Build and run it (macOS; on Linux use the `$ORIGIN` form shown above):
 
 ```bash
-cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintail_capi \
+cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintaildb_capi \
    -Wl,-rpath,"$PWD/pintail/lib" -o example
 ./example
 ```
@@ -419,5 +435,5 @@ error: Catalog Error: Table with name no_such_table does not exist!
 The header has much more than this page covers: values and logical types of every kind (lists, structs, maps,
 decimals), table descriptions, pending (step-by-step) execution, profiling information, and user-defined scalar,
 aggregate, table, cast and copy functions written in C. Each function is documented in `pintaildb.h`. The
-crate's [README](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-capi/README.md) lists which
+crate's [README](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb-capi/README.md) lists which
 source file implements each area.

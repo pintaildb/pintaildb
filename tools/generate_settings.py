@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Generates crates/pintail-main/src/settings_table.rs from the PintailDB checkout.
+"""Generates crates/pintaildb-main/src/settings_table.rs from the PintailDB checkout.
 
 The settings come from cpp-baseline/src/common/settings.json, which PintailDB's own
 scripts/generate_settings.py turns into C++; the extra aliases are the
-PINTAILDB_SETTING_ALIAS entries of cpp-baseline/src/main/config.cpp.
+PINTAILDB_SETTING_ALIAS entries of cpp-baseline/src/main/config.cpp. The descriptions are PintailDB's own,
+from tools/setting_descriptions.json (setting name to description); a setting missing from it keeps the
+baseline's text, so add new settings there.
 
     python3 tools/generate_settings.py [../cpp-baseline]
 """
@@ -15,7 +17,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PINTAILDB = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT.parent / "pintaildb")
-OUTPUT = ROOT / "crates/pintail-main/src/settings_table.rs"
+OUTPUT = ROOT / "crates/pintaildb-main/src/settings_table.rs"
+DESCRIPTIONS = json.loads((ROOT / "tools/setting_descriptions.json").read_text())
+
+
+def own_name(name):
+    """The setting's name in PintailDB, where the baseline's carries its own product name."""
+    return re.sub("^" + "duck" + "db_", "pintaildb_", name)
 
 
 def struct_name(setting):
@@ -82,7 +90,7 @@ def main():
             f"        default_value: {'None' if default is None else 'Some(' + rust_string(str(default)) + ')'},",
             f"        enum_name: {'None' if enum is None else 'Some(' + rust_string(enum[0]) + ')'},",
             f"        enum_values: &[{'' if enum is None else ', '.join(rust_string(v) for v in enum[1])}],",
-            f"        description: {rust_string(s['description'])},",
+            f"        description: {rust_string(DESCRIPTIONS.get(own_name(s['name']), s['description']))},",
             f"        is_debug: {'true' if s.get('is_debug') else 'false'},",
             f"        is_deprecated: {'true' if s.get('is_deprecated') else 'false'},",
             "    },",

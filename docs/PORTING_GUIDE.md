@@ -35,7 +35,7 @@ Every ported file starts with its source and the baseline marker:
 
 ## Error messages
 
-Copy them **verbatim**, including the `<Kind> Error: ` prefix that `pintail::Error`'s `Display`
+Copy them **verbatim**, including the `<Kind> Error: ` prefix that `pintaildb::Error`'s `Display`
 adds. sqllogictest `statement error` blocks match message substrings, so a reworded message fails
 tests. Find the C++ text with `grep -rn "message fragment" ../cpp-baseline/src`.
 

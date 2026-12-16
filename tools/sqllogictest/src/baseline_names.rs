@@ -1,17 +1,19 @@
 //! The C++ baseline's tests call its functions and expect its messages by the baseline's own names
 //! (its system functions, its C API, its product name); PintailDB has renamed them. The map is
-//! `third_party/cpp-baseline/names.tsv`: before a test runs on pintail, the names it lists are
+//! `tools/sqllogictest/names.tsv`: before a test runs on pintail, the names it lists are
 //! replaced by PintailDB's in the test's SQL, its expected errors and its expected results.
 //!
 //! What stays as it is:
 //! - a word inside a path (a run of name characters, `.`, `-` and `/` that has a `/` in it): it
-//!   names a file of the checkout or one the test writes itself;
+//!   names a file of the checkout or one the test writes itself. Not the suffix of an extension file
+//!   (`.<name>_extension`), which is the engine's, nor the files the engine names itself, such as the
+//!   `<name>_log_entries.csv` that file log storage writes in the directory it is given;
 //! - the product name on its own, written as a value: in a string literal of the SQL, or in an
 //!   expected result (`SELECT 'name'`, the `created_by` of a Parquet file the baseline wrote). Only
 //!   names made with it (`<name>_tables`) are values that come from the engine. One value names the
 //!   engine all the same: the `<name>:` prefix of a path, which ATTACH reads as the type of the
 //!   database (`DBPathAndType::ExtractExtensionPrefix`); at the start of a string literal it is
-//!   replaced. So is a literal that is the product name alone and the value of a name that ends in
+//!   replaced, as is `^<name>/` there, a pattern of the user agent (`<name>/<version>`). So is a literal that is the product name alone and the value of a name that ends in
 //!   `type` (`TYPE '<name>'`, `db_type = '<name>'`, `'attached_db_type': '<name>'`): it is the
 //!   storage type of a database. And in the expected result of a query that reads the user name
 //!   (`user`, `current_user`, `session_user`, or a column such as `viewowner`), a value that is the
@@ -21,7 +23,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-const NAMES: &str = include_str!("../../../third_party/cpp-baseline/names.tsv");
+const NAMES: &str = include_str!("../names.tsv");
+
+/// The files the engine writes under names of its own, in a directory the test gives (`FileLogStorage`).
+const ENGINE_FILES: &[&str] = &["duckdb_log_entries", "duckdb_log_contexts"];
 
 fn names() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
@@ -72,7 +77,10 @@ fn in_path(bytes: &[u8], start: usize, end: usize) -> bool {
 fn compound_prefix(word: &str) -> Option<String> {
     static PREFIX: OnceLock<Option<(&'static str, &'static str)>> = OnceLock::new();
     let (from_product, to_product) = (*PREFIX.get_or_init(|| {
-        names().iter().find(|(_, to)| **to == "pintaildb").map(|(from, to)| (*from, *to))
+        names()
+            .iter()
+            .find(|(_, to)| **to == "pintaildb")
+            .map(|(from, to)| (*from, *to))
     }))?;
     let rest = word.strip_prefix(from_product)?.strip_prefix('_')?;
     let full = names().iter().find(|(from, to)| {
@@ -99,6 +107,15 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
             i += 1;
         }
         let word = &text[start..i];
+        // the suffix of an extension file is the engine's, wherever the file is and however it is written
+        let suffix_at = start > 0 && bytes[start - 1] == b'.';
+        if suffix_at && names.get(word.to_ascii_lowercase().as_str()) == Some(&"pintaildb_extension") {
+            out.push_str(&text[copied..start]);
+            out.push_str("pintaildb_extension");
+            copied = i;
+            changed = true;
+            continue;
+        }
         // a name written in capitals, as EXPLAIN prints a function, is the map's name in capitals
         let to = match names.get(word) {
             Some(to) => Cow::Borrowed(*to),
@@ -113,12 +130,17 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
                 None => continue,
             },
         };
+        // `^<name>/` at the start of a literal is a pattern of the user agent, not a path
+        let user_agent = words == Words::Literal && start == 1 && bytes[0] == b'^' && bytes.get(i) == Some(&b'/');
         let value = match words {
             Words::All => false,
             Words::Compound => true,
-            Words::Literal => !(start == 0 && bytes.get(i) == Some(&b':')),
+            // `<name>:` opens a path with a database type
+            Words::Literal => !(user_agent || (start == 0 && bytes.get(i) == Some(&b':'))),
         };
-        if (value && to.eq_ignore_ascii_case("pintaildb")) || in_path(bytes, start, i) {
+        let engine_file = ENGINE_FILES.contains(&word) && bytes.get(i) == Some(&b'.');
+        if (value && to.eq_ignore_ascii_case("pintaildb")) || (in_path(bytes, start, i) && !user_agent && !engine_file)
+        {
             continue;
         }
         out.push_str(&text[copied..start]);
@@ -145,10 +167,12 @@ pub fn translate(text: &str, words: Words) -> Cow<'_, str> {
 /// literals.
 pub fn reads_user_name(sql: &str) -> bool {
     sql.split('\'').step_by(2).any(|outside| {
-        outside.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| {
-            let word = word.to_ascii_lowercase();
-            matches!(word.as_str(), "user" | "current_user" | "session_user") || word.ends_with("owner")
-        })
+        outside
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| {
+                let word = word.to_ascii_lowercase();
+                matches!(word.as_str(), "user" | "current_user" | "session_user") || word.ends_with("owner")
+            })
     })
 }
 
@@ -177,7 +201,9 @@ pub fn translate_result(line: &str, user_name: bool) -> Cow<'_, str> {
 /// quote, `before`, ends in that name, perhaps quoted, then perhaps `=` or `:`.
 fn is_storage_type(before: &str, literal: &str) -> bool {
     let body = literal.strip_suffix('\'').unwrap_or(literal);
-    let to = names().get(body).or_else(|| names().get(body.to_ascii_lowercase().as_str()));
+    let to = names()
+        .get(body)
+        .or_else(|| names().get(body.to_ascii_lowercase().as_str()));
     if !to.is_some_and(|to| to.eq_ignore_ascii_case("pintaildb")) {
         return false;
     }
@@ -222,7 +248,11 @@ mod tests {
 
     /// The baseline's spelling of a PintailDB name, from the map itself, so this file names none.
     fn baseline(pintail: &str) -> &'static str {
-        names().iter().find(|(_, to)| **to == pintail).map(|(from, _)| *from).unwrap()
+        names()
+            .iter()
+            .find(|(_, to)| **to == pintail)
+            .map(|(from, _)| *from)
+            .unwrap()
     }
 
     #[test]
@@ -244,11 +274,51 @@ mod tests {
     }
 
     #[test]
+    fn a_user_agent_pattern_is_renamed() {
+        let product = baseline("pintaildb");
+        let sql = format!("SELECT regexp_matches(user_agent, '^{product}/.*'), '{product}/x'");
+        assert_eq!(
+            translate_sql(&sql),
+            format!("SELECT regexp_matches(user_agent, '^pintaildb/.*'), '{product}/x'")
+        );
+    }
+
+    #[test]
+    fn a_file_the_engine_names_is_renamed_in_paths() {
+        assert_eq!(
+            translate("FROM '/tmp/logs/duckdb_log_entries.csv'", Words::Literal),
+            "FROM '/tmp/logs/pintaildb_log_entries.csv'"
+        );
+        assert_eq!(
+            translate("FROM '/tmp/duckdb_data.csv'", Words::Literal),
+            "FROM '/tmp/duckdb_data.csv'"
+        );
+    }
+
+    #[test]
+    fn the_extension_file_suffix_is_renamed_in_paths() {
+        let suffix = baseline("pintaildb_extension");
+        let sql = format!("COPY t TO '__TEST_DIR__/name.{suffix}.info'; COPY t TO '__TEST_DIR__/{suffix}.csv'");
+        assert_eq!(
+            translate_sql(&sql),
+            format!("COPY t TO '__TEST_DIR__/name.pintaildb_extension.info'; COPY t TO '__TEST_DIR__/{suffix}.csv'")
+        );
+        let upper = suffix.to_uppercase();
+        assert_eq!(
+            translate_sql(&format!("COPY t TO 'x.{upper}'")),
+            "COPY t TO 'x.pintaildb_extension'"
+        );
+    }
+
+    #[test]
     fn values_keep_the_product_name() {
         let tables = baseline("pintaildb_tables");
         let product = baseline("PintailDB");
         let text = format!("{product} version 1\t{tables}");
-        assert_eq!(translate(&text, Words::Compound), format!("{product} version 1\tpintaildb_tables"));
+        assert_eq!(
+            translate(&text, Words::Compound),
+            format!("{product} version 1\tpintaildb_tables")
+        );
         assert_eq!(translate(&text, Words::All), "PintailDB version 1\tpintaildb_tables");
     }
 
@@ -286,7 +356,9 @@ mod tests {
     fn user_names_in_results() {
         let product = baseline("pintaildb");
         assert!(reads_user_name("SELECT CURRENT_USER"));
-        assert!(reads_user_name("SELECT viewname, viewowner FROM pg_views WHERE viewname='v1'"));
+        assert!(reads_user_name(
+            "SELECT viewname, viewowner FROM pg_views WHERE viewname='v1'"
+        ));
         assert!(!reads_user_name("SELECT 'user', name FROM t"));
         let line = format!("v1\t{product}");
         assert_eq!(translate_result(&line, true), "v1\tpintaildb");
@@ -300,7 +372,10 @@ mod tests {
     fn starts_of_compound_names() {
         let types = baseline("pintaildb_types");
         let start = &types[..types.len() - 3];
-        assert_eq!(translate_sql(&format!("SELECT * FROM f('call {start}')")), "SELECT * FROM f('call pintaildb_ty')");
+        assert_eq!(
+            translate_sql(&format!("SELECT * FROM f('call {start}')")),
+            "SELECT * FROM f('call pintaildb_ty')"
+        );
         // a word that starts no listed name stays as it is
         let product = baseline("pintaildb");
         let other = format!("{product}_zzz");
@@ -310,6 +385,9 @@ mod tests {
     #[test]
     fn names_in_capitals() {
         let types = baseline("pintaildb_types").to_ascii_uppercase();
-        assert_eq!(translate(&format!("Function: {types}"), Words::Compound), "Function: PINTAILDB_TYPES");
+        assert_eq!(
+            translate(&format!("Function: {types}"), Words::Compound),
+            "Function: PINTAILDB_TYPES"
+        );
     }
 }

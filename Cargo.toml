@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/pintail", "crates/pintail-aws", "crates/pintail-azure", "crates/pintail-capi","crates/pintail-cli", "crates/pintail-avro", "crates/pintail-common", "crates/pintail-core", "crates/pintail-encodings", "crates/pintail-excel", "crates/pintail-ext-host", "crates/pintail-extension", "crates/pintail-extension-abi", "extensions/demo", "extensions/excel", "crates/pintail-fts", "crates/pintail-httpfs", "crates/pintail-inet", "crates/pintail-main", "crates/pintail-notebook", "crates/pintail-server", "crates/pintail-parser", "crates/pintail-python", "crates/pintail-tpch", "crates/pintail-tpcds", "tools/benchmark", "tools/sqllogictest"]
+members = ["crates/pintaildb", "crates/pintaildb-aws", "crates/pintaildb-azure", "crates/pintaildb-capi", "crates/pintaildb-cli", "crates/pintaildb-avro", "crates/pintaildb-common", "crates/pintaildb-core", "crates/pintaildb-encodings", "crates/pintaildb-excel", "crates/pintaildb-ext-host", "crates/pintaildb-extension", "crates/pintaildb-extension-abi", "extensions/demo", "extensions/excel", "crates/pintaildb-fts", "crates/pintaildb-httpfs", "crates/pintaildb-iceberg", "crates/pintaildb-inet", "crates/pintaildb-main", "crates/pintaildb-notebook", "crates/pintaildb-server", "crates/pintaildb-parser", "crates/pintaildb-python", "crates/pintaildb-tpch", "crates/pintaildb-tpcds", "tools/benchmark", "tools/sqllogictest"]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -20,25 +20,26 @@ ring = "0.17"
 arrow = { version = "60", default-features = false }
 parquet = { version = "60", features = ["arrow_canonical_extension_types"] }
 bytes = "1"
-pintail = { path = "crates/pintail" }
-pintail-aws = { path = "crates/pintail-aws" }
-pintail-azure = { path = "crates/pintail-azure" }
-pintail-common = { path = "crates/pintail-common" }
-pintail-core = { path = "crates/pintail-core" }
-pintail-avro = { path = "crates/pintail-avro" }
-pintail-encodings = { path = "crates/pintail-encodings" }
-pintail-excel = { path = "crates/pintail-excel" }
-pintail-ext-host = { path = "crates/pintail-ext-host" }
-pintail-extension = { path = "crates/pintail-extension" }
-pintail-extension-abi = { path = "crates/pintail-extension-abi" }
-pintail-httpfs = { path = "crates/pintail-httpfs" }
-pintail-fts = { path = "crates/pintail-fts" }
-pintail-inet = { path = "crates/pintail-inet" }
-pintail-main = { path = "crates/pintail-main" }
-pintail-notebook = { path = "crates/pintail-notebook" }
-pintail-parser = { path = "crates/pintail-parser" }
-pintail-tpch = { path = "crates/pintail-tpch" }
-pintail-tpcds = { path = "crates/pintail-tpcds" }
+pintaildb = { path = "crates/pintaildb", version = "=0.1.3" }
+pintaildb-aws = { path = "crates/pintaildb-aws", version = "=0.1.3" }
+pintaildb-azure = { path = "crates/pintaildb-azure", version = "=0.1.3" }
+pintaildb-common = { path = "crates/pintaildb-common", version = "=0.1.3" }
+pintaildb-core = { path = "crates/pintaildb-core", version = "=0.1.3" }
+pintaildb-avro = { path = "crates/pintaildb-avro", version = "=0.1.3" }
+pintaildb-encodings = { path = "crates/pintaildb-encodings", version = "=0.1.3" }
+pintaildb-excel = { path = "crates/pintaildb-excel", version = "=0.1.3" }
+pintaildb-ext-host = { path = "crates/pintaildb-ext-host", version = "=0.1.3" }
+pintaildb-extension = { path = "crates/pintaildb-extension", version = "=0.1.3" }
+pintaildb-extension-abi = { path = "crates/pintaildb-extension-abi", version = "=0.1.3" }
+pintaildb-httpfs = { path = "crates/pintaildb-httpfs", version = "=0.1.3" }
+pintaildb-iceberg = { path = "crates/pintaildb-iceberg", version = "=0.1.3" }
+pintaildb-fts = { path = "crates/pintaildb-fts", version = "=0.1.3" }
+pintaildb-inet = { path = "crates/pintaildb-inet", version = "=0.1.3" }
+pintaildb-main = { path = "crates/pintaildb-main", version = "=0.1.3" }
+pintaildb-notebook = { path = "crates/pintaildb-notebook", version = "=0.1.3" }
+pintaildb-parser = { path = "crates/pintaildb-parser", version = "=0.1.3" }
+pintaildb-tpch = { path = "crates/pintaildb-tpch", version = "=0.1.3" }
+pintaildb-tpcds = { path = "crates/pintaildb-tpcds", version = "=0.1.3" }
 parking_lot = "0.13"
 rayon = "1.12"
 proptest = "1.12"
@@ -62,7 +63,8 @@ unicode-segmentation = "1.13"
 walkdir = "2.5"
 # the IANA time zone database, bundled (the time zones of ICU)
 rustyline = { version = "19", default-features = false, features = ["with-file-history", "custom-bindings"] }
-libduckdb-sys = { version = "1.20000.1", features = ["bundled", "parquet", "json"] }
+# Without default features: the `reference` features of tools/sqllogictest add `bundled`, `parquet` and `json`.
+libduckdb-sys = { version = "1.20000.1", default-features = false, features = ["capi-v1"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

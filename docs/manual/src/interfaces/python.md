@@ -1,7 +1,7 @@
 # Python
 
 The `pintaildb` package runs PintailDB inside your Python process: there is no server to start, and the database is
-a file (or lives in memory). You import it as `pintail`. It follows the DB API 2.0 (PEP 249). Results come out as
+a file (or lives in memory). You import it as `pintaildb`. It follows the DB API 2.0 (PEP 249). Results come out as
 Python tuples, pyarrow tables, or pandas or Polars dataframes, and you can query the dataframes in your program by
 their variable names.
 
@@ -17,20 +17,17 @@ optional: install the ones you use. Python functions in SQL need pyarrow.
 
 On other platforms, pip builds the package from source. That needs a Rust toolchain (1.95 or later).
 
-The import name `pintail` is also used by an unrelated package on PyPI (`pintail`, a documentation site builder).
-Don't install both in one environment.
-
 See also [Install](../getting-started/install.md).
 
 ## Connect and query
 
 ```python
-import pintail
+import pintaildb
 
-con = pintail.connect()                  # a database in memory, gone when the process ends
-con = pintail.connect("sales.db")        # a database file, created if it isn't there
-con = pintail.connect("sales.db", read_only=True)
-con = pintail.connect(config={"threads": 4, "memory_limit": "2GB"})
+con = pintaildb.connect()                  # a database in memory, gone when the process ends
+con = pintaildb.connect("sales.db")        # a database file, created if it isn't there
+con = pintaildb.connect("sales.db", read_only=True)
+con = pintaildb.connect(config={"threads": 4, "memory_limit": "2GB"})
 ```
 
 A connection is also a cursor: `execute` returns the connection, so calls chain.
@@ -50,28 +47,29 @@ Parameters are `?` (with a sequence) or `$name` (with a mapping). They are sent 
 ```python
 con.execute("SELECT * FROM trips WHERE city = ? AND fare > ?", ["Pune", 20.0])
 con.execute("SELECT * FROM trips WHERE city = $city", {"city": "Pune"})
-con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)])   # prepared once
+# prepared once, run for each row
+con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)])
 ```
 
-`con.close()` closes the connection. Use `with pintail.connect(...) as con:` to close it at the end of a block.
+`con.close()` closes the connection. Use `with pintaildb.connect(...) as con:` to close it at the end of a block.
 
 ### The default connection
 
-The module has functions with the same names as the connection's methods: `pintail.sql`, `pintail.execute`,
-`pintail.fetchall`, `pintail.register`, `pintail.from_df`, `pintail.read_parquet`, `pintail.begin`, and so on. They
+The module has functions with the same names as the connection's methods: `pintaildb.sql`, `pintaildb.execute`,
+`pintaildb.fetchall`, `pintaildb.register`, `pintaildb.from_df`, `pintaildb.read_parquet`, `pintaildb.begin`, and so on. They
 run on the connection you pass as `connection=`, or else on the module's default connection, a database in memory
 opened the first time it is needed:
 
 ```python
-pintail.execute("CREATE TABLE t AS SELECT * FROM range(10)")
-pintail.sql("SELECT sum(range) FROM t").fetchall()                # [(45,)]
-pintail.sql("SELECT 1", connection=con)                            # on `con` instead
-pintail.filter(frame, "fare > 20")                                 # a relation over a DataFrame
-pintail.default_connection()                                       # the same as pintail.connect(":default:")
-pintail.set_default_connection(con)
+pintaildb.execute("CREATE TABLE t AS SELECT * FROM range(10)")
+pintaildb.sql("SELECT sum(range) FROM t").fetchall()                # [(45,)]
+pintaildb.sql("SELECT 1", connection=con)                            # on `con` instead
+pintaildb.filter(frame, "fare > 20")                                 # a relation over a DataFrame
+pintaildb.default_connection()                                       # the same as pintaildb.connect(":default:")
+pintaildb.set_default_connection(con)
 ```
 
-Closing the default connection (`pintail.close()`) loses what its database held; the next call opens a new one.
+Closing the default connection (`pintaildb.close()`) loses what its database held; the next call opens a new one.
 
 ### Big results
 
@@ -118,6 +116,17 @@ Every connection has time zone support loaded. `SET TimeZone = 'Asia/Kolkata'` s
 shows times in (by default the machine's own zone; each cursor has its own setting), and `Calendar` sets the
 calendar. A TIMESTAMP WITH TIME ZONE value comes to Python in the zone the statement ran in. Arrow, pandas and Polars
 results still label those columns `UTC`: the instants are the same, shown in UTC.
+
+The table is for `fetchone`, `fetchmany`, `fetchall` and iteration. In a pandas frame from `df()`, HUGEINT and
+UHUGEINT columns are `float64`, with NaN for NULL, because NumPy has no 128-bit integer. This includes `sum()` of an
+integer column, which is HUGEINT. A `float64` holds integers exactly up to 2^53 (about 9 × 10^15) and rounds larger
+ones. For exact integers, cast in the query (`sum(amount)::BIGINT` gives `int64` if there are no NULLs), or use
+`fetchall()`. DECIMAL columns are `float64` too, which doesn't hold every decimal exactly: for exact decimals use
+`arrow()`, `pl()` or `fetchall()`. DATE columns are `datetime64[us]`. 128-bit integers and decimals inside a LIST or
+STRUCT stay exact, as `decimal.Decimal` values.
+
+`arrow()` and `pl()` give HUGEINT and UHUGEINT as a decimal with 38 digits and no fraction (`decimal128(38, 0)` and
+`Decimal(38, 0)`). A UHUGEINT of 2^127 or more doesn't fit in it and comes out negative; read those with `fetchall()`.
 
 Parameters go the other way. An `int` becomes BIGINT, or HUGEINT or UHUGEINT if it is too large. A `list` or `tuple`
 becomes a LIST, and a `dict` becomes a STRUCT. An aware `datetime` becomes TIMESTAMP WITH TIME ZONE.
@@ -166,6 +175,8 @@ be read only once, as in pyarrow.
 
 ## Relations
 
+To write queries as Polars does, with typed expressions (`col("price") * 2`), use a [frame](frames.md).
+
 A relation is a query you build one step at a time. It runs only when you ask for its rows:
 
 ```python
@@ -198,12 +209,17 @@ a relation, and a query can't name one yet.
 ```python
 recent = con.sql("SELECT * FROM trips WHERE fare > ?", params=[20.0])
 recent.filter("city = 'Pune'").fetchall()
-pintail.query_df(frame, "f", "SELECT count(*) FROM f")       # a DataFrame named `f` in the query
+pintaildb.query_df(frame, "f", "SELECT count(*) FROM f")       # a DataFrame named `f` in the query
 ```
 
 The steps are `filter`, `project`/`select`, `aggregate`, `order`/`sort`, `limit`, `distinct`, `join` (`how` is
 `inner`, `left`, `right`, `outer`, `semi` or `anti`; the condition is SQL, or a list of column names for `USING`),
 `cross`, `union`, `except_`, `intersect` and `set_alias`. `rel.column_name` is a relation of that one column.
+
+`fetchone` and `fetchmany(n)` read a relation's rows a few at a time, and `fetchall`, `df()` or `arrow()` take the
+rest. The first read runs the whole query and keeps its rows (a relation doesn't stream as `execute` does), so add
+`limit(n)` when you want only the first rows. When the rows run out, `fetchmany` gives `[]` and `fetchone` gives
+`None` once, which ends a `while rows := rel.fetchmany(1000):` loop; the read after that runs the query again.
 
 ### Save and write relations
 
@@ -221,16 +237,17 @@ run `COPY ... TO`. The keyword arguments are:
 ```python
 rel.write_parquet("trips.parquet", compression="zstd")
 rel.write_csv("by_city", partition_by=["city"])
-pintail.write_csv(frame, "frame.csv")                  # a DataFrame, on the default connection
+pintaildb.write_csv(frame, "frame.csv")                  # a DataFrame, on the default connection
 ```
 
 ### Relations in SQL
 
-A query can name a relation, as it names a dataframe: `con.sql("SELECT * FROM rel JOIN other USING (id)")`. The
-relation's query is used in its place, with the Python objects it read when it was made, so a name reused later
-(`rel = con.sql("SELECT ... FROM rel")`) still means what it meant then. The relation must belong to the same
-database: made on `con` or on one of its cursors. A relation of another database, or of a closed connection, raises
-`InvalidInputException`.
+A query can name a relation, as it names a dataframe: `con.sql("SELECT * FROM rel JOIN other USING (id)")`. A
+[frame](frames.md) can be named the same way. The relation's query is used in its place, with the Python objects it
+read when it was made, so a name reused later (`rel = con.sql("SELECT ... FROM rel")`) still means what it meant
+then. The relation must belong to the same database: made on `con` or on one of its cursors. A relation of another
+database, or of a closed connection, raises `InvalidInputException`. A frame named on its own connection is made SQL
+on another connection to the database, so it can't read that connection's temporary tables or uncommitted changes.
 
 ## Load data
 
@@ -278,6 +295,56 @@ Options:
 A Python function holds Python's GIL while it runs, so Python functions don't run in parallel with each other. The
 rest of the query does.
 
+## Notebook
+
+`con.notebook()` opens the [notebook](notebook.md), a page in your browser to write SQL in cells, on the connection's
+database. It runs in the background, so your program goes on, and both see the same tables:
+
+```python
+con = pintaildb.connect("sales.db")
+nb = con.notebook()                 # opens the browser
+nb.url                              # the link, with its token
+con.execute("""
+    CREATE TABLE totals AS
+    SELECT city, sum(fare) AS fare
+    FROM trips
+    GROUP BY city
+""")                                # now in the notebook too
+nb.stop()
+```
+
+`pintaildb.notebook(...)` opens the files itself, as `pintaildb notebook` does in a terminal:
+
+```python
+pintaildb.notebook("sales.db")                  # a database file
+pintaildb.notebook("sales.db", "report.pnb")    # a database and a notebook
+pintaildb.notebook("trips.parquet")             # a data file: in memory, with views over the file
+pintaildb.notebook()                            # the default connection's database
+```
+
+| Argument | What it does |
+|---|---|
+| `dir` | the folder of notebooks to list and save to |
+| `port` | the port to listen on, on 127.0.0.1 (default 8765; a free one when that is taken) |
+| `open_browser` | `False`: don't open a browser; use `nb.url` |
+| `read_only` | open the database file read-only (`pintaildb.notebook` only) |
+| `connection` | the connection whose database to use (`pintaildb.notebook` only) |
+
+The notebook stops with `nb.stop()`, at the end of a `with` block, or when the program ends. A script that should stay
+open ends with `nb.wait()`, which returns when you press Ctrl+C:
+
+```python
+pintaildb.notebook("sales.db").wait()
+```
+
+The notebook has connections of its own. Cells see the database's tables and views and the functions you made with
+`create_function`, but not temporary tables, uncommitted changes, or dataframes by name. To use a dataframe in a cell,
+make it a table first: `con.execute("CREATE TABLE sales AS SELECT * FROM df")`. The notebook keeps the database open
+until it stops, also after `con.close()`.
+
+From a terminal, `python -m pintaildb notebook [FILES]` is the same as `pintaildb notebook [FILES]`, with
+[its options](notebook.md#options).
+
 ## Transactions
 
 Each statement commits on its own, unless you open a transaction:
@@ -303,12 +370,12 @@ From another thread, `con.interrupt()` stops the query running on `con`.
 ## Errors
 
 Errors are the PEP 249 classes, with subclasses for each kind of engine error. All of them are subclasses of
-`pintail.Error`:
+`pintaildb.Error`:
 
 ```python
 try:
     con.execute("SELECT * FROM no_such_table")
-except pintail.CatalogException as e:      # a ProgrammingError
+except pintaildb.CatalogException as e:      # a ProgrammingError
     print(e)
 ```
 

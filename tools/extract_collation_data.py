@@ -2,7 +2,7 @@
 """Extracts the ICU collation tables from the baseline's generated C++.
 
 Reads cpp-baseline/extension/icu/collation/generated/collation_data.cpp and writes, next to the Rust
-collator in crates/pintail-core/src/function/icu/collation/:
+collator in crates/pintaildb-core/src/function/icu/collation/:
 
 - collation_data.bin: the zstd dictionary followed by every compressed unit, byte for byte
 - index.rs: where each unit starts in that file, its sizes, and the collations by name
@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT.parent / "cpp-baseline/extension/icu/collation/generated/collation_data.cpp"
-TARGET = ROOT / "crates/pintail-core/src/function/icu/collation"
+TARGET = ROOT / "crates/pintaildb-core/src/function/icu/collation"
 
 
 def byte_array(text, name):

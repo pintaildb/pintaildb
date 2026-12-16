@@ -1,17 +1,17 @@
 # Notebook
 
 The notebook is a page in your browser where you write SQL in cells and see each result under its cell, as a table,
-a chart or a query plan. You save the cells to a file and open them again later. The `pintail` shell serves the
-page from your own machine; nothing is sent anywhere else.
+a chart or a query plan. You save the cells to a file and open them again later. The `pintaildb` shell, or
+the Python package, serves the page from your own machine; nothing is sent anywhere else.
 
 ## Start it
 
 ```bash
-pintail notebook                  # a database in memory
-pintail notebook sales.db         # a database file
-pintail notebook report.pnb       # a notebook, with the database it was saved with
-pintail notebook sales.db q.pnb   # a database and a notebook
-pintail notebook trips.parquet    # a data file: in memory, with views over the file
+pintaildb notebook                  # a database in memory
+pintaildb notebook sales.db         # a database file
+pintaildb notebook report.pnb       # a notebook, with the database it was saved with
+pintaildb notebook sales.db q.pnb   # a database and a notebook
+pintaildb notebook trips.parquet    # a data file: in memory, with views over the file
 ```
 
 The command prints a link with a token and opens it in your browser:
@@ -39,9 +39,21 @@ it read-only (`--read-only`) in both.
 Relative paths in SQL (`FROM 'data.csv'`) are read from the notebook's folder, so a notebook finds its files
 wherever you start it from.
 
+### From Python
+
+The Python package has the notebook in it, so it needs no shell. `python -m pintaildb notebook` takes the same files
+and options as `pintaildb notebook`:
+
+```bash
+python -m pintaildb notebook sales.db
+```
+
+In a program, `pintaildb.notebook("sales.db")` or `con.notebook()` starts it in the background: see
+[Notebook](python.md#notebook) on the Python page.
+
 ### Options
 
-`pintail notebook --help` lists them.
+`pintaildb notebook --help` lists them.
 
 | Option | What it does |
 |---|---|
@@ -51,9 +63,19 @@ wherever you start it from.
 | `--read-only` | open the database read-only |
 | `--run` | run the notebook's cells here, with no browser, and stop (see [Run a notebook from the command line](#run-a-notebook-from-the-command-line)) |
 | `--set NAME=VALUE` | with `--run`: the value of input `$NAME` |
+| `--set-file FILE` | with `--run`: the inputs' values from a JSON object; `--set` overrides it |
+| `--output DIR` | with `--run`: write each named cell's result to DIR, all its rows |
+| `--output-format F` | with `--output`: `parquet` (default), `csv` or `json` |
+| `--json` | with `--run`: print a summary of the run as JSON on stdout |
 | `--report FILE` | with `--run`: write a report to FILE |
-| `--rows N` | with `--report`: the most rows of each result in the report |
-| `--no-sql` | with `--report`: leave the SQL of each cell out of the report |
+| `--rows N` | with `--report` or `--history`: the most rows of each result in the report and the snapshot |
+| `--no-sql` | with `--report` or `--history`: leave the SQL of each cell out of the report |
+| `--history DIR` | with `--run`: record the run under DIR (see [Scheduled runs](#scheduled-runs)) |
+| `--keep N` | with `--history`: the most runs of the notebook to keep (default 100) |
+| `--webhook URL` | with `--run`: call URL when the run fails, and when it succeeds after a failed run |
+
+`pintaildb notebook diff OLD NEW` compares two notebooks ([Notebooks in git](#notebooks-in-git)), and
+`pintaildb notebook schedule DIR` runs a folder's notebooks on their schedules ([Scheduled runs](#scheduled-runs)).
 
 ## Cells
 
@@ -115,10 +137,37 @@ time it is read, so `random()` or `now()` give new values each time.
 - A name is letters, digits and `_`, not starting with a digit, and belongs to one cell.
 - The **Tables** panel shows the views under `temp.main`. The notebook file keeps the names.
 
-After a named cell has run, its header offers **Run the N cells that read it**: the cells whose SQL reads the name
-(`FROM name`, `JOIN name`), and the cells that read those, in notebook order. A cell that reads a named cell that has
+**Run this and the cells that read name**, in the cell's ⋯ menu or in Commands (Ctrl/⌘+K), runs a named cell, then
+the cells whose SQL reads its name (`FROM name`, `JOIN name`), and the cells that read those in turn. Each runs after
+the cells it reads, wherever it sits in the notebook: if `t2` and `t3` read `t1`, and another cell joins `t2` and
+`t3`, that cell runs last, even when it is above them. Cells that depend on nothing between them keep the notebook's
+order. After a named cell has run, its header offers **Run the N cells that read it**, which runs the same cells
+without it. Changing an input, and **Run the cells that are out of date**, run their cells in this order too. A cell that reads a named cell that has
 not run since the page opened fails with "does not exist". It then says which cell that is, with **Run it, then this
 cell**.
+
+### Expectations
+
+**+ expect** in a SQL cell's header says what its result should be, which turns a notebook into a set of data checks:
+
+- **rows** compared with a whole number: `rows = 0` for a query that finds the rows breaking a rule (orders with no
+  customer, negative amounts, duplicate keys), `rows ≥ 1` for a table that mustn't be empty;
+- **first value**, the first column of the first row, compared with a number or text: `value ≥ 1000` for a
+  `SELECT count(*)`, `value = ok` for a status. For a statement it is what the statement did (the rows it changed).
+
+The comparisons are `=`, `≠`, `<`, `≤`, `>` and `≥`. A value is compared as a number when it and the value expected
+both read as numbers (`1e9` too), else as the text the result shows (a date as `2026-12-13`); NULL and no rows never
+match.
+
+The server checks it each time the cell runs, and the line above the result says how it went: `✓ Expected rows = 0: 0
+rows.` or `✗ Expected rows = 0, but there are 3 rows.` A result that doesn't hold fails the cell, so **Run all** stops
+there, and so do `--run` (exit code 1) and a [scheduled run](#scheduled-runs), which calls its webhook. To count the rows
+of a result longer than its first page, the server reads it to its end as it keeps a result when another cell runs,
+within the same [limits](#limits): a result cut by them gives only a least number of rows, and an expectation that
+number can't settle fails, saying so. The rows stay there for the table to scroll through.
+
+The file keeps it on the cell: `"expect": { "of": "rows", "op": "=", "value": "0" }` (`of` is `rows` or `value`;
+`op` one of `=`, `!=`, `<`, `<=`, `>`, `>=`). Reports, from the page or `--run --report`, show the line too.
 
 ### Out of date results
 
@@ -150,7 +199,22 @@ ends. **Run the cells that read inputs** in Commands runs every cell that reads 
 
 In a SQL cell, typing `$` offers the inputs' names, with their kinds and values. Hovering over `$name` shows its value,
 or that no input has that name. A cell that reads `$name` when there is no input of that name says so, with **Add an
-input $name**.
+input $name**, which opens the Inputs panel's form with the name filled in and the kind the SQL suggests (a number
+in arithmetic or a `LIMIT`, a date before `::DATE` or an interval, text otherwise).
+
+#### The Inputs panel
+
+**Inputs**, the first tab of the panel on the right, lists every input of the notebook as a card: its label, its
+`$name`, its kind, its value to set, a help line, and how many cells it runs when it changes. A card under the pointer
+outlines the cells that read it. **Run the cells that read a changed input**, at the bottom, can be turned off to
+set several inputs before running (Run all then runs with them); the browser remembers it.
+
+**+ New input** opens a form: the name, a label, the kind, the value (for a choice, the query of its values), for a
+number the smallest and largest value it takes, and a help line. An input made there shows in the panel alone,
+unless **Also show it as a cell in the notebook** is ticked. The **⋯** of a card changes it, shows it as a cell (or
+goes to its cell), or deletes it; an input cell's **⋯** has **Show in the Inputs panel only**. A notebook with inputs
+in the panel alone opens with the panel on them. A number out of its range is refused, in the panel, in its cell and
+in `--set`.
 
 Each run sets every input as a variable of the connection (`SET VARIABLE "name" = value`), and `$name` reads it as
 `getvariable('name')`. The value goes in as a typed literal, never as SQL text. `$name` inside a string, a quoted
@@ -165,7 +229,8 @@ from the same folder: its SQL cells, in order, on this notebook's connection. Wh
 below: tables, and the views of their named cells. So one notebook that prepares data can be shared by several that
 read it. Pick the notebook in the cell; **Open** opens it in place of this one.
 
-The cell lists the inputs of the notebook it runs:
+It is laid out as a SQL cell: the run button at the left, then the notebook it runs and when it last ran. A box below
+lists the inputs of that notebook, if it has any:
 
 - an input left empty keeps the value saved in that notebook;
 - an input given a value runs with it;
@@ -256,12 +321,17 @@ and distinct values, the smallest and largest, the mean of numbers, and how the 
 bars for numbers with many values, else the most common values with their counts). It is of the rows loaded, or of
 those the filter keeps.
 
-Only one result is open at a time. Running another cell (or its plan, or an export) closes the one before. The rows
-it had loaded stay, and scrolling past them then asks you to run it again.
+Every cell's result can be scrolled to its end, also after other cells ran. The notebook has one connection, which
+is inside a query until its rows have all been read, so running another cell (or a plan, or an export) first reads
+the rest of the open result and keeps it: in memory up to 256 MB for all results together, then in a file of its
+own. That wait is at most 5 seconds, and a result keeps at most 1 GB in its file; past either, it keeps the rows it
+has, and scrolling past them says how many it kept and asks you to run it again for the rest. **Stop** on the cell
+that waits cuts the result it waits for, too. Running a cell again, clearing it or deleting it lets its last result
+go, and the notebook keeps the last 64 results read.
 
 ### Charts
 
-The **Chart** tab draws the rows the cell has loaded:
+The **Chart** tab draws a chart of the cell's result:
 
 - **X**: the column across. Dates and times make a time axis; text makes categories.
 - **Y**: one or more number columns. To start, it picks the first number column that isn't a key (`id`, `..._id`).
@@ -273,10 +343,17 @@ The **Chart** tab draws the rows the cell has loaded:
 - **Stack**: for column, bar and area charts with two or more series: side by side, stacked, or 100% stacked (each x
   split into its shares of the total).
 
+When the page has all the result's rows, it draws the chart from them. When it doesn't (the result is larger than
+the rows loaded), the database works the chart out of every row: it runs the cell's last statement again, with its
+inputs and the table's filter and sort, grouped by x (and by the split column) with the aggregate picked, and the
+line under the chart says "Charted from all N rows of the result". The result you scroll stays as it is. With
+aggregate none (every row a point), the chart is of an even sample of 50,000 rows, in the result's order. A split
+chart has a series for each of the first 12 values of the split column that come, and the database gives at most
+100,000 values of x; the line under the chart says when it left some out. A notebook opened with saved results isn't
+run again to chart them: their chart is of the rows saved.
+
 A series shows at most 5,000 points, evenly sampled, and a category axis its first 200 values; the line under the
-chart says when. When the result isn't all loaded, sums and counts are of the rows loaded so far, and a note above
-the chart says so. **Load all rows** fetches the rest of the result first, up to 1,000,000 rows. For more, aggregate
-in SQL and chart that result.
+chart says when.
 
 The notebook file keeps the tab a cell has open (Chart or Plan) and the chart you set up, so the cell shows them again
 when it runs after you open the notebook. If the result no longer has the columns the chart was set up for, the cell
@@ -306,10 +383,41 @@ Dropping the same file again uses the copy that is there; another file with the 
 `sales-2.csv`. A file in the folder is never overwritten. The largest file you can drop is 4 GiB. For larger files, or
 to read a file where it is, write its path in a cell.
 
+### Connections
+
+Files in cloud storage and behind web servers are read by their URL, as `SELECT * FROM 's3://sales/2026/*.parquet'`,
+`FROM 'az://lake/orders.csv'` or `FROM iceberg_scan('s3://lake/orders')`. The **Connections** section of the sidebar
+keeps the credentials they need:
+
+| Kind | URLs | Credentials |
+|---|---|---|
+| Amazon S3, and S3-compatible storage (MinIO, Ceph) | `s3://` | an access key (with a region, an endpoint, a session token), or the AWS credential chain (environment, `~/.aws`, SSO, instance role) |
+| Cloudflare R2 | `r2://` | an account ID and an access key |
+| Google Cloud Storage | `gs://`, `gcs://` | an HMAC key |
+| Azure Blob Storage | `az://`, `azure://`, `abfss://` | a connection string, the Azure credential chain (`az login`, managed identity, environment), or a service principal |
+| HTTP(S) | `https://`, `http://` | a bearer token |
+
+**Add** asks for a name, the kind and its credentials, and the URLs it is for (`s3://sales/`): a URL uses the
+connection whose URL is the longest start of it, and a connection with none is for every URL of its kind. **Check a
+URL**, in the same form, says which connection a URL would use and lists the first files there.
+
+A connection is a persistent secret of the database (`CREATE PERSISTENT SECRET`), kept in a file of its own under
+`~/.pintaildb/stored_secrets` (the `secret_directory` setting), readable by you alone. So it works for every notebook,
+for `--run` and scheduled runs, and in the shell and Python, and a secret made with SQL shows in the list too. Secret
+values are never sent back to the page: the list shows them as `redacted`. Removing a connection removes it for all of
+them.
+
+The notebook file keeps only the names of the connections it uses (the box by each one; a new connection is ticked for
+the open notebook): `"connections": ["sales_s3"]`. Opened on a machine that lacks one, the section shows it as **not set
+up here**, with **Set up** to add it under that name; `--run` stops before the first cell and says which ones are
+missing (exit code 1). A `CREATE SECRET` written in a SQL cell works too, but is saved in the notebook file with its
+credentials: use the Connections section for anything you will share or commit.
+
 ## Tables and completion
 
-**Tables**, the panel on the right, lists the tables and views with their columns. The table-grid button in the
-header (or **Show the tables** in Commands) shows and hides it, and the browser remembers which. In a window narrower
+**Tables**, the second tab of the panel on the right (the first is [Inputs](#the-inputs-panel)), lists the tables
+and views with their columns. The table-grid button in the header (or **Show the tables** in Commands) shows and
+hides the panel, and the browser remembers which, and which tab. In a window narrower
 than 1100 pixels it is a drawer over the cells; Escape or a click beside it closes it. Type in **Find a table or
 column** to filter by name.
 
@@ -325,6 +433,10 @@ column** to filter by name.
   rows and runs it.
 - The eye beside a table or view shows its first 10 rows in a box beside the list, without adding a cell. Escape or a
   click elsewhere closes it.
+- The bin at the right of a table or view drops it from the database (`DROP TABLE` or `DROP VIEW`), after asking:
+  **Drop** drops it, **Cancel** or Escape keeps it. If the database refuses (another table's foreign key points at
+  it, or the database is read-only), the panel says why and keeps the table. A view that reads a dropped table stays,
+  and fails when it is read. The views of named cells have no bin: the cell makes them again when it runs.
 - The list is read again after each run, or with **Refresh**. Temporary tables don't show.
 
 Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser remembers which are folded.
@@ -359,7 +471,7 @@ Take this notebook, `sales.pnb`, with a Markdown cell, an input `$region`, and t
 
 ```json
 {
-  "format": "pintail-notebook/1",
+  "format": "pintaildb-notebook/2",
   "database": ":memory:",
   "cells": [
     { "id": "a1", "kind": "markdown", "source": "# Sales by region" },
@@ -372,7 +484,7 @@ Take this notebook, `sales.pnb`, with a Markdown cell, an input `$region`, and t
 ```
 
 ```bash
-pintail notebook sales.pnb --run
+pintaildb notebook sales.pnb --run
 ```
 
 ```text
@@ -403,7 +515,7 @@ The options that go with `--run`:
 | `--no-sql` | leave each cell's SQL out of the report |
 
 ```bash
-pintail notebook sales.pnb --run --set region=south --report sales.md
+pintaildb notebook sales.pnb --run --set region=south --report sales.md
 ```
 
 ```text
@@ -415,9 +527,126 @@ Wrote sales.md.
 ```
 
 The report is written even when a cell fails: it shows the error, and the cells after it as not run. Each result's
-line says how many rows it had, since the run reads every result to the end. Charts are drawn by the page, so a report
-made with `--run` has none. The database is the one the notebook was saved with, or the one you give on the command
+line says how many rows it had, since the run reads every result to the end. A cell that shows its **Chart** tab has
+its chart in an HTML report: the chart you set up (or the one the tab suggests), of every row of the result, as the
+database works it out, with a line under it saying how many rows it charted. The notebook draws it itself, without a
+browser, so it looks close to the chart in the page but not exactly the same. A Markdown report has no charts. The
+database is the one the notebook was saved with, or the one you give on the command
 line, as when you open the notebook in the browser.
+
+### A notebook as a step of a pipeline
+
+Three more options make a notebook something another program calls with inputs and reads the results of, as a
+function: a step of a pipeline (Airflow, make, a shell script) that takes its parameters from a file and leaves its
+results as files.
+
+| Option | What it does |
+|---|---|
+| `--set-file FILE` | the inputs' values from FILE, a JSON object: `{"region": "south", "year": 2026}`. A `$` before a name may be left in; numbers and booleans are taken as their text, `null` as no value. `--set` gives a value over the file's |
+| `--output DIR` | when every cell ran, write the result of each named cell to DIR as `NAME.parquet`: every row, with the columns' types. DIR is made when it isn't there; files of the same names are replaced |
+| `--output-format F` | the files' format: `parquet` (the default), `csv` (with a header) or `json` (JSON lines, `NAME.jsonl`) |
+| `--json` | print a summary of the run on stdout as JSON, the lines a cell on stderr |
+
+```bash
+echo '{"region": "south"}' > inputs.json
+pintaildb notebook sales.pnb --run --set-file inputs.json --output out --json > run.json
+```
+
+```json
+{
+  "notebook": "sales.pnb",
+  "status": "ok",
+  "started": "2026-12-13T09:00:00Z",
+  "ms": 31,
+  "inputs": { "region": "south" },
+  "cells": [
+    { "cell": 3, "kind": "sql", "status": "done", "summary": "Done · 3 rows changed" },
+    { "cell": 4, "kind": "sql", "name": "picked", "status": "rows", "rows": 1 },
+    { "cell": 5, "kind": "sql", "status": "rows", "rows": 1 }
+  ],
+  "outputs": [{ "name": "picked", "file": "out/picked.parquet", "format": "parquet", "rows": 1 }]
+}
+```
+
+A cell's `status` is `rows`, `done` (a statement), `failed` (with its `error`) or `not run`; a cell with an
+[expectation](#expectations) has `expect` (`status` `pass` or `fail`, and its `text`). A run that fails has `"status":
+"failed"`, `failed_at` (the cell's number) and `error`, and writes no outputs, so a step after it never reads half a
+run's files; the exit code is 1. `report` and `run` give the report written and the [history](#scheduled-runs) folder.
+
+## Scheduled runs
+
+A notebook can run on a schedule, with a history of its runs and a webhook called when one fails.
+
+**Give it a schedule.** In the page, the notebook menu's **Schedule…** takes a cron line, in UTC: minute, hour, day of
+the month, month, day of the week. A field is `*`, a number, a range `1-5`, a list `1,15`, any of these with a step
+(`*/15`, `9-17/2`); months and days can be named (`jan`, `mon`), and Sunday is 0 or 7. When both the day of the month
+and the day of the week are given, either one matching is enough, as in cron. `@hourly`, `@daily`, `@weekly`,
+`@monthly` and `@yearly` work too. The line is kept in the notebook file as `"schedule": "30 6 * * mon-fri"`, so you can
+also write it there. **Save as** and **New** make notebooks with no schedule.
+
+**Run the scheduler.** `pintaildb notebook schedule` runs the notebooks of a folder (and its subfolders, three deep)
+when their schedules say, until you stop it. Run it where it can keep running: a terminal, a systemd or launchd
+service, a container.
+
+```bash
+pintaildb notebook schedule reports/ --webhook https://hooks.slack.com/services/...
+```
+
+```text
+Running the scheduled notebooks of /srv/reports (times in UTC; 2 now); history in /srv/reports/.pintaildb-runs. Ctrl-C stops.
+  daily.pnb  0 6 * * *  next: 2026-12-14 06:00 UTC
+  team/checks.pnb  */30 9-17 * * mon-fri  next: 2026-12-14 09:00 UTC
+2026-12-14 06:00 UTC: running daily.pnb
+cell 2: 3 rows, 12 ms
+Ran 1 cell in 15 ms.
+Changed since the last run: cell 2 (2 → 3 rows).
+Recorded the run in /srv/reports/.pintaildb-runs/daily/20261214T060000Z.
+2026-12-14 06:00 UTC: daily.pnb ran
+```
+
+It reads the folder each minute, so a schedule you add, change or remove counts from the next minute. Notebooks due at
+the same minute run one after another, each as `--run` runs it, on the database it was saved with; a minute that
+passes while runs take long is skipped, and the log says so. A schedule it can't read is named once, with why.
+`--list` prints the scheduled notebooks and when each runs next, and stops.
+
+| Option | |
+|---|---|
+| `--history DIR` | where runs are recorded; default `DIR/.pintaildb-runs` in the notebook folder (hidden from the notebook list) |
+| `--keep N` | the most runs of each notebook to keep, default 100 |
+| `--webhook URL` | the URL to call when a run fails (below) |
+| `--rows N`, `--no-sql` | as for `--report`: the rows of each result in a run's report and snapshot, and its SQL left out |
+
+**The history of runs.** Each run gets a folder of its own, `<history>/<notebook>/<UTC time>/`:
+
+- `run.json`: when it started, how long it took, `ok` or `failed` (with the cell and the error), the inputs' values,
+  and each SQL or run cell's outcome: its rows, its statement's summary, or its error;
+- `report.html`: the report `--report` would write;
+- `cell-N.csv`: a snapshot of each result, its first rows (`--rows`) as CSV.
+
+Each run is compared with the one before: a result whose snapshot or number of rows changed is marked `"changed":
+true` in `run.json`, and the run's last lines say which. Compare two runs' snapshots with any diff tool. Only the newest
+`--keep` runs of a notebook are kept.
+
+`--run` records a run the same way when you give it `--history DIR`, for a notebook you run from your own scheduler
+or from CI:
+
+```bash
+pintaildb notebook daily.pnb --run --history runs/ --webhook https://example.com/hook
+```
+
+**Webhooks.** With `--webhook URL` (http:// or https://), a run that fails sends a POST with JSON, and so does the
+first run without errors after one that failed (that needs a history to know). The `text` line is what Slack,
+Mattermost and Teams incoming webhooks show; the rest is for your own tools:
+
+```json
+{ "text": "PintailDB notebook daily.pnb failed at cell 2: Binder Error: ...", "status": "failed",
+  "notebook": "daily.pnb", "started": "2026-12-14T06:00:00Z", "ms": 15, "cell": 2, "error": "Binder Error: ...",
+  "run": "/srv/reports/.pintaildb-runs/daily/20261214T060000Z" }
+```
+
+`"status": "recovered"` has no `cell` or `error`. A webhook that fails, or doesn't answer in 10 seconds, is reported
+on the log and doesn't change the run's outcome. The URL is given on the command line, not kept in the notebook: a
+webhook URL is a secret, and notebook files go into git.
 
 ## Notebook files
 
@@ -440,28 +669,37 @@ A `.pnb` file is JSON:
 
 ```json
 {
-  "format": "pintail-notebook/1",
+  "format": "pintaildb-notebook/2",
   "database": "sales.db",
   "cells": [
-    { "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } },
-    { "id": "b2", "kind": "sql", "source": "SELECT day, sales FROM t", "name": "daily",
+    { "id": "a1", "kind": "sql", "source": ["SELECT 42"], "collapsed": { "output": true } },
+    { "id": "b2", "kind": "sql", "source": ["SELECT day, sales", "FROM t"], "name": "daily",
       "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "sum", "kind": "line", "of": "day\u0000sales" } } },
-    { "id": "c3", "kind": "input", "source": "north", "name": "region",
+    { "id": "c3", "kind": "input", "source": ["north"], "name": "region",
       "input": { "type": "choice", "sql": "SELECT DISTINCT region FROM t", "of": "text" } }
   ]
 }
 ```
 
+- `schedule`, when there is one, is when `pintaildb notebook schedule` runs the notebook: a cron line in UTC
+  ([Scheduled runs](#scheduled-runs)).
+- `connections`, when there are some, are the names of the [connections](#connections) the notebook reads with;
+  their credentials are never in the file.
 - `database` is the database the notebook was saved with: a path relative to the notebook's folder, an absolute
   path, or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has
   another database open; a banner says so, and **Use this database** changes it to the open one.
-- A cell's `kind` is `sql`, `markdown`, `input` or `run`, and `source` is its text.
+- A cell's `kind` is `sql`, `markdown`, `input` or `run`, and `source` is its text as a list of its lines. A file
+  can also give it as one string, as notebooks of format `pintaildb-notebook/1` (PintailDB 0.1.2 and before) do;
+  this version reads those and saves them as `/2`. A version before this one can't open a `/2` notebook.
 - `collapsed` says what is folded (`source`, `output`); it is left out when nothing is.
 - `view` is the tab and chart the cell shows: columns by their position in the result, `of` the column names they were
   picked for, and `hidden` the names of hidden columns. It is left out when the cell shows its table as at first.
 - `name` is the name later cells read the result by.
+- `expect` is what the cell expects of its result ([Expectations](#expectations)); left out when it expects nothing.
 - An input cell's `source` is its value, `name` the `$name` SQL reads it as, and `input` its kind (`type`: `text`,
-  `number`, `date`, `boolean` or `choice`; for a choice, its `sql` and the type `of` its values).
+  `number`, `date`, `boolean` or `choice`; for a choice, its `sql` and the type `of` its values). `input` may also
+  give its `label` and `help` in the Inputs panel, a number's `min` and `max`, and `"panel": true` for an input shown
+  in the panel alone. PintailDB 0.1.3 and before ignore these and show the input as a cell.
 - A run cell (`"kind": "run"`) has the path of the notebook it runs, in the folder, as its `source`, and in `args` the
   values it gives that notebook's inputs, by name (`{"region": "south"}`, or `{"region": "$where"}` for this
   notebook's `$where`). `args` is left out when it gives none.
@@ -489,6 +727,43 @@ how many cells differ. If the file was deleted, you can save it again or close i
 A save that fails (because the notebook server stopped, say) is tried again, with a banner, and your edits are kept in
 the browser meanwhile. The page asks before you leave a notebook, or close the tab, with edits that aren't saved.
 
+### Notebooks in git
+
+A saved notebook is laid out to diff well: each cell's source is a list of its lines, the keys come in the same order
+every time, a cell keeps its id across saves, and a notebook saved with no change is the same file to the byte. So a
+change to one line of a cell is a change to one line of the file.
+
+`pintaildb notebook diff OLD NEW` shows what changed between two notebooks, cell by cell: cells added, removed or
+moved, a changed source as a line diff, and the other parts of a cell that changed (its name, view, input, folds,
+kept result) one line each. Its exit code is that of `diff`: 0 when they are the same, 1 when they differ, 2 when one
+can't be read. `--color always|never|auto` colours the lines added and removed (auto: on a terminal, unless
+`NO_COLOR` is set).
+
+```text
+--- a/sales.pnb
++++ b/sales.pnb
+cell 2 (sql "SELECT region,"): changed
+  view: none → {"tab":"chart"}
+  @@ -1,4 +1,4 @@
+   SELECT region,
+  -  sum(amount)
+  +  sum(amount) AS total
+   FROM sales
+   GROUP BY 1
+cell 3 (sql "SELECT 3"): added
+  +SELECT 3
+```
+
+To have `git diff`, `git log -p` and `git show` show notebooks this way, make it git's diff driver for `.pnb` files:
+
+```bash
+echo '*.pnb diff=pintaildb' >> .gitattributes
+```
+
+```bash
+git config diff.pintaildb.command "pintaildb notebook diff"
+```
+
 ### The Untitled notebook
 
 A notebook not saved to a file yet (Untitled) is kept until you save it (**Save as…** in the header); the sidebar
@@ -496,11 +771,13 @@ lists it as **Untitled (unsaved)**. It is kept in your data folder:
 
 | System | Folder |
 |---|---|
-| macOS | `~/Library/Application Support/pintail/notebook` |
-| Linux | `~/.local/share/pintail/notebook` (or under `$XDG_DATA_HOME`) |
-| Windows | `%APPDATA%\pintail\notebook` |
+| macOS | `~/Library/Application Support/pintaildb/notebook` |
+| Linux | `~/.local/share/pintaildb/notebook` (or under `$XDG_DATA_HOME`) |
+| Windows | `%APPDATA%\pintaildb\notebook` |
 
-Set `PINTAIL_NOTEBOOK_DATA` to use another folder. Every notebook you start sees it, whatever its port, and a restart
+If only a `pintail/notebook` folder from an earlier version is there, the notebook goes on using that one.
+
+Set `PINTAILDB_NOTEBOOK_DATA` to use another folder. Every notebook you start sees it, whatever its port, and a restart
 doesn't lose it. Only you can read the folder, since the cells may hold what others shouldn't see. Without a home
 folder, it stays in the browser.
 
@@ -514,17 +791,14 @@ named cells, in order. Click one to go to its cell. As you scroll, the one at th
 
 ## Appearance
 
-The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark, and under Colours, the colour set:
-Pintail (the default), Paper or Slate. They are also in the command list, as Colours: …. The browser remembers both
-choices, and charts follow them.
+The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark. The browser remembers the choice, and charts
+follow it.
 
-- **Pintail:** graphite text on a warm gray page (a deep green-gray at night), with teal-green for what is picked or run.
-- **Paper:** a warm off-white page with blue ink, soft charcoal at night.
-- **Slate:** cool blue-gray with indigo, deep navy at night.
-
-Each set's accent colour is also its charts' first series colour. In every set, amber marks what needs a look (a result
-out of date, a link to renew) and red what failed, and every text colour has a contrast of at least 4.5:1 with its
-background.
+A cell is gray on a near-white page, or charcoal on a darker page at night, and looks the same before and after it
+runs. Each query sits in a box of its own, a step off the cell, and its result opens below on white (near-black at
+night). One blue marks what is picked, run or followed: the run buttons, Run all, the selected cell,
+keywords, links and a chart's first series. Amber marks what needs a look (a result out of date, a link to renew) and
+red what failed. Every text colour has a contrast of at least 4.5:1 with its background.
 
 ## Security
 
@@ -534,13 +808,29 @@ background.
 - Requests from other web sites are refused, including through DNS rebinding (the `Host` must be this machine).
 - Markdown is shown with HTML turned off, so HTML in a notebook someone sent you is shown as text and never runs.
 - An export is downloaded once, within two minutes, from a one-time link, and then deleted.
+- Credentials given in the Connections section go to the database, which keeps them readable by you alone; the
+  server never sends them back to the page, and leaves them out of its error messages.
 
 The notebook can read and write whatever the database and SQL can (`COPY`, `ATTACH`, files you query). Open only
 notebooks you trust, as you would run only SQL scripts you trust.
 
+## A notebook for a team
+
+`pintaildb-server` serves the notebook to its users when its configuration has a `[notebook]` section (see
+[the server's notebook](server.md#the-notebook)). Each person logs in with their server user and password, or through
+the single sign-on proxy in front of the server, and gets a kernel of their own on a database they may open. The
+notebooks are one folder everyone shares. The status bar shows who is logged in, **Change database**, and **Log out**.
+What differs from the notebook on your own machine:
+
+- the database's limits and file sandbox apply: without the server's `external_access = true`, exports to a file and
+  dropped data files are refused;
+- the Connections section is not there: the server's operator sets up the credentials for remote data;
+- `--run`, `diff` and `schedule` are commands of your own machine, on a copy of the folder.
+
 ## Limits
 
-- One result is open at a time (see [Results](#results)).
+- A result whose rest takes more than 5 seconds or 1 GB to read is cut when another cell runs (see
+  [Results](#results)).
 - The browser keeps the rows it has loaded: a few million rows of a few columns take a few hundred MB.
 - Charts are drawn from rows in the browser, at most 1,000,000 rows.
 - A notebook is for one person at a time. Two browser tabs on one notebook see each other's saves as a change on

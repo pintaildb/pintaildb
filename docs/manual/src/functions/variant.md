@@ -7,19 +7,19 @@ Functions on VARIANT values. The result of each example is shown under it.
 
 | Function | Description |
 |---|---|
-| [`variant_array_length`](#variant_array_length) | Returns the number of elements in the array for each specified path in the variant, or `0` if not an array. |
+| [`variant_array_length`](#variant_array_length) | Like the single-path form, but for a list of keys: returns one array length per entry of `path`, with `0` for values that are not arrays. |
 | [`variant_bytes_to_variant`](#variant_bytes_to_variant) | Decodes `blob`, a value in the binary Parquet Variant encoding (metadata followed by value), into a `VARIANT`. |
-| [`variant_comparator`](#variant_comparator) | Returns a binary sort key that orders `input_variant` according to the logical ordering of VARIANT values (used internally for comparison and ordering). |
-| [`variant_contains`](#variant_contains) | Returns whether the needle is contained in the haystack, recursively checking nested arrays and objects. |
-| [`variant_exists`](#variant_exists) | Returns a boolean for each specified path, indicating whether that path exists in the variant. |
-| [`variant_extract`](#variant_extract) | Returns the entry at `index` from the `input_variant` if it's an ARRAY. |
-| [`variant_extract_string`](#variant_extract_string) | Returns the stringified representation for each `path` from the `input_variant`. |
+| [`variant_comparator`](#variant_comparator) | Encodes `input_variant` as a `BLOB` whose byte order matches the logical sort order of `VARIANT` values. |
+| [`variant_contains`](#variant_contains) | True when `variant_needle` occurs somewhere inside `variant_haystack`. |
+| [`variant_exists`](#variant_exists) | Checks a list of keys at once: returns a list of booleans, one per entry of `path`, saying whether `input_variant` has that key. |
+| [`variant_extract`](#variant_extract) | Takes the element at position `index` (counting from 1) of an array `input_variant`, as a `VARIANT`; `NULL` if the position is past the end or the value is not an array. |
+| [`variant_extract_string`](#variant_extract_string) | Like the single-path form, but takes a list of keys and returns a list of strings, one for each entry of `path`. |
 | [`variant_group_array`](#variant_group_array) | Collects the values of `x` into a list and returns it as a `VARIANT`. |
-| [`variant_keys`](#variant_keys) | Returns the keys present at the root level of the object. |
-| [`variant_normalize`](#variant_normalize) | Normalizes the `input_variant` to a canonical representation. |
+| [`variant_keys`](#variant_keys) | The keys of `input_variant` if it is an object, as a sorted list; an empty list for any other value. |
+| [`variant_normalize`](#variant_normalize) | Rewrites `input_variant` into its canonical form, for example with object keys in sorted order, so that equal values are stored the same way. |
 | [`variant_to_parquet_variant`](#variant_to_parquet_variant) | Encodes `variant` in the binary Parquet Variant encoding, as a struct of `metadata` and `value` blobs. |
-| [`variant_type`](#variant_type) | Returns a list of types for the values at each specified path. |
-| [`variant_typeof`](#variant_typeof) | Returns the internal type of the `input_variant`. |
+| [`variant_type`](#variant_type) | Like the single-path form, but takes a list of keys and returns a list with the kind of value under each. |
+| [`variant_typeof`](#variant_typeof) | A detailed description of how `input_variant` is stored: the physical type for scalars (such as `INT32`), and the element count or key names for arrays and objects. |
 
 ## variant_array_length
 
@@ -29,32 +29,34 @@ variant_array_length(input_variant VARIANT, path VARCHAR) → UBIGINT
 variant_array_length(input_variant VARIANT) → UBIGINT
 ```
 
-- `variant_array_length(input_variant VARIANT, path VARCHAR[]) → UBIGINT[]`: Returns the number of elements in the array for each specified path in the variant, or `0` if not an array.
-- `variant_array_length(input_variant VARIANT, path VARCHAR) → UBIGINT`: Returns the number of elements in the array at the specified path in the variant, or `0` if not an array.
-- `variant_array_length(input_variant VARIANT) → UBIGINT`: Returns the number of elements in the variant, or `0` if not an array.
+- `variant_array_length(input_variant VARIANT, path VARCHAR[]) → UBIGINT[]`: Like the single-path form, but for a list of keys: returns one array length per entry of `path`, with `0` for values that are not arrays.
+- `variant_array_length(input_variant VARIANT, path VARCHAR) → UBIGINT`: The length of the array found under key `path` of `input_variant`; `0` if that value is not an array, `NULL` if the key is missing. `path` must be a constant.
+- `variant_array_length(input_variant VARIANT) → UBIGINT`: The number of elements when `input_variant` is an array, and `0` for any other kind of value.
 
 ```sql
-SELECT variant_array_length({'a': 1, 'b': ['duck', 'goose']}::VARIANT, ['a', 'b']);
+SELECT variant_array_length(
+    {'ids': [4, 5, 6], 'name': 'box'}::VARIANT, ['ids', 'name']
+);
 ```
 
 ```text
-[0, 2]
+[3, 0]
 ```
 
 ```sql
-SELECT variant_array_length({'a': ['duck', 'goose']}::VARIANT, 'a');
-```
-
-```text
-2
-```
-
-```sql
-SELECT variant_array_length(['duck', 'goose']::VARIANT);
+SELECT variant_array_length({'tags': ['red', 'blue']}::VARIANT, 'tags');
 ```
 
 ```text
 2
+```
+
+```sql
+SELECT variant_array_length([10, 20, 30]::VARIANT);
+```
+
+```text
+3
 ```
 
 ## variant_bytes_to_variant
@@ -74,7 +76,9 @@ SELECT variant_bytes_to_variant('\x01\x00\x00\x14\x2A\x00\x00\x00'::BLOB);
 ```
 
 ```sql
-SELECT variant_bytes_to_variant('\x01\x01\x00\x01a\x02\x01\x00\x00\x05\x14\x01\x00\x00\x00'::BLOB);
+SELECT variant_bytes_to_variant(
+    '\x01\x01\x00\x01a\x02\x01\x00\x00\x05\x14\x01\x00\x00\x00'::BLOB
+);
 ```
 
 ```text
@@ -87,14 +91,14 @@ SELECT variant_bytes_to_variant('\x01\x01\x00\x01a\x02\x01\x00\x00\x05\x14\x01\x
 variant_comparator(input_variant VARIANT) → BLOB
 ```
 
-Returns a binary sort key that orders `input_variant` according to the logical ordering of VARIANT values (used internally for comparison and ordering).
+Encodes `input_variant` as a `BLOB` whose byte order matches the logical sort order of `VARIANT` values. Used internally to compare and sort variants.
 
 ```sql
-SELECT variant_comparator({'a': 1, 'b': 2}::VARIANT);
+SELECT variant_comparator('b'::VARIANT) > variant_comparator('a'::VARIANT);
 ```
 
 ```text
-\x0Fb\x00\x02\x02\x80\x02\x00c\x00\x02\x02\x80\x03\x00\x00
+true
 ```
 
 ## variant_contains
@@ -103,10 +107,12 @@ SELECT variant_comparator({'a': 1, 'b': 2}::VARIANT);
 variant_contains(variant_haystack VARIANT, variant_needle VARIANT) → BOOLEAN
 ```
 
-Returns whether the needle is contained in the haystack, recursively checking nested arrays and objects.
+True when `variant_needle` occurs somewhere inside `variant_haystack`. The search goes down into nested arrays and objects; an object needle matches an object that has the same keys and values, and an array needle matches when all its elements are found.
 
 ```sql
-SELECT variant_contains({'a': {'b': 42}}::VARIANT, {'b': 42}::VARIANT);
+SELECT variant_contains(
+    {'item': {'sku': 'A1', 'qty': 2}}::VARIANT, {'sku': 'A1'}::VARIANT
+);
 ```
 
 ```text
@@ -120,11 +126,11 @@ variant_exists(input_variant VARIANT, path VARCHAR[]) → BOOLEAN[]
 variant_exists(input_variant VARIANT, path VARCHAR) → BOOLEAN
 ```
 
-- `variant_exists(input_variant VARIANT, path VARCHAR[]) → BOOLEAN[]`: Returns a boolean for each specified path, indicating whether that path exists in the variant.
-- `variant_exists(input_variant VARIANT, path VARCHAR) → BOOLEAN`: Returns whether the specified path exists in the variant.
+- `variant_exists(input_variant VARIANT, path VARCHAR[]) → BOOLEAN[]`: Checks a list of keys at once: returns a list of booleans, one per entry of `path`, saying whether `input_variant` has that key.
+- `variant_exists(input_variant VARIANT, path VARCHAR) → BOOLEAN`: True when `input_variant` is an object that has the key `path`. `path` must be a constant.
 
 ```sql
-SELECT variant_exists({'a': 1, 'b': 2}::VARIANT, ['a', 'c']);
+SELECT variant_exists({'x': 1, 'y': 2}::VARIANT, ['y', 'z']);
 ```
 
 ```text
@@ -132,7 +138,7 @@ SELECT variant_exists({'a': 1, 'b': 2}::VARIANT, ['a', 'c']);
 ```
 
 ```sql
-SELECT variant_exists({'a': { 'a': 1, 'b': 2}}::VARIANT, 'a');
+SELECT variant_exists({'city': 'Oslo', 'zip': '0150'}::VARIANT, 'zip');
 ```
 
 ```text
@@ -146,15 +152,25 @@ variant_extract(input_variant VARIANT, index UINTEGER) → VARIANT
 variant_extract(input_variant VARIANT, field VARCHAR) → VARIANT
 ```
 
-- `variant_extract(input_variant VARIANT, index UINTEGER) → VARIANT`: Returns the entry at `index` from the `input_variant` if it's an ARRAY.
-- `variant_extract(input_variant VARIANT, field VARCHAR) → VARIANT`: Returns the `field` from the `input_variant` if it's an OBJECT.
+- `variant_extract(input_variant VARIANT, index UINTEGER) → VARIANT`: Takes the element at position `index` (counting from 1) of an array `input_variant`, as a `VARIANT`; `NULL` if the position is past the end or the value is not an array. Index `0` is an error.
+- `variant_extract(input_variant VARIANT, field VARCHAR) → VARIANT`: Takes the value stored under key `field` of an object `input_variant`, as a `VARIANT`; `NULL` if the key is missing or the value is not an object.
 
-```sql,no-run
-SELECT variant_extract([1,2,3]::VARIANT, 0);
+```sql
+SELECT variant_extract(['red', 'green', 'blue']::VARIANT, 2);
 ```
 
-```sql,no-run
-SELECT variant_extract({'a': 42, 'b': [1,2,3]::VARIANT, 'b');
+```text
+green
+```
+
+```sql
+SELECT variant_extract(
+    {'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, 'langs'
+);
+```
+
+```text
+[en, fr]
 ```
 
 ## variant_extract_string
@@ -164,15 +180,27 @@ variant_extract_string(input_variant VARIANT, path VARCHAR[]) → VARCHAR[]
 variant_extract_string(input_variant VARIANT, path VARCHAR) → VARCHAR
 ```
 
-- `variant_extract_string(input_variant VARIANT, path VARCHAR[]) → VARCHAR[]`: Returns the stringified representation for each `path` from the `input_variant`.
-- `variant_extract_string(input_variant VARIANT, path VARCHAR) → VARCHAR`: Returns the stringified representation at `path` from the `input_variant`.
+- `variant_extract_string(input_variant VARIANT, path VARCHAR[]) → VARCHAR[]`: Like the single-path form, but takes a list of keys and returns a list of strings, one for each entry of `path`.
+- `variant_extract_string(input_variant VARIANT, path VARCHAR) → VARCHAR`: The value under key `path` of `input_variant`, rendered as text (arrays and objects in JSON form); `NULL` if the key is missing.
 
-```sql,no-run
-SELECT variant_extract_string({'a': 42, 'b': [1,2,3]::VARIANT, ['a', 'b']);
+```sql
+SELECT variant_extract_string(
+    {'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, ['name', 'langs']
+);
 ```
 
-```sql,no-run
-SELECT variant_extract_string({'a': 42, 'b': [1,2,3]::VARIANT, 'b');
+```text
+[Ada, '["en","fr"]']
+```
+
+```sql
+SELECT variant_extract_string(
+    {'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, 'langs'
+);
+```
+
+```text
+["en","fr"]
 ```
 
 ## variant_group_array
@@ -199,32 +227,34 @@ variant_keys(input_variant VARIANT, path VARCHAR[]) → VARCHAR[][]
 variant_keys(input_variant VARIANT, path VARCHAR) → VARCHAR[]
 ```
 
-- `variant_keys(input_variant VARIANT) → VARCHAR[]`: Returns the keys present at the root level of the object.
-- `variant_keys(input_variant VARIANT, path VARCHAR[]) → VARCHAR[][]`: Returns a list of keys present at the level of each specified path.
-- `variant_keys(input_variant VARIANT, path VARCHAR) → VARCHAR[]`: Returns the keys present at the level of the specified path.
+- `variant_keys(input_variant VARIANT) → VARCHAR[]`: The keys of `input_variant` if it is an object, as a sorted list; an empty list for any other value.
+- `variant_keys(input_variant VARIANT, path VARCHAR[]) → VARCHAR[][]`: Like the single-path form, but takes a list of keys and returns one list of keys for each entry of `path`.
+- `variant_keys(input_variant VARIANT, path VARCHAR) → VARCHAR[]`: The keys of the object stored under key `path` of `input_variant`, as a sorted list.
 
 ```sql
-SELECT variant_keys({'a': { 'a': 1, 'b': 2}}::VARIANT);
+SELECT variant_keys({'width': 3, 'height': 4}::VARIANT);
 ```
 
 ```text
-[a]
+[height, width]
 ```
 
 ```sql
-SELECT variant_keys({'a': { 'a': 1, 'b': 2}, 'b': {'c': 3}}::VARIANT, ['a', 'b']);
+SELECT variant_keys(
+    {'p': {'a': 1}, 'q': {'z': 2, 'y': 3}}::VARIANT, ['p', 'q']
+);
 ```
 
 ```text
-[[a, b], [c]]
+[[a], [y, z]]
 ```
 
 ```sql
-SELECT variant_keys({'a': { 'a': 1, 'b': 2}}::VARIANT, 'a');
+SELECT variant_keys({'size': {'w': 3, 'h': 4}}::VARIANT, 'size');
 ```
 
 ```text
-[a, b]
+[h, w]
 ```
 
 ## variant_normalize
@@ -233,7 +263,7 @@ SELECT variant_keys({'a': { 'a': 1, 'b': 2}}::VARIANT, 'a');
 variant_normalize(input_variant VARIANT) → VARIANT
 ```
 
-Normalizes the `input_variant` to a canonical representation.
+Rewrites `input_variant` into its canonical form, for example with object keys in sorted order, so that equal values are stored the same way.
 
 ```sql
 SELECT variant_normalize({'b': [1,2,3], 'a': 42}::VARIANT);
@@ -275,32 +305,32 @@ variant_type(input_variant VARIANT) → VARCHAR
 variant_type(input_variant VARIANT, path VARCHAR) → VARCHAR
 ```
 
-- `variant_type(input_variant VARIANT, path VARCHAR[]) → VARCHAR[]`: Returns a list of types for the values at each specified path.
-- `variant_type(input_variant VARIANT) → VARCHAR`: Returns the type of the root `input_variant`.
-- `variant_type(input_variant VARIANT, path VARCHAR) → VARCHAR`: Returns the type of the value at the specified path.
+- `variant_type(input_variant VARIANT, path VARCHAR[]) → VARCHAR[]`: Like the single-path form, but takes a list of keys and returns a list with the kind of value under each.
+- `variant_type(input_variant VARIANT) → VARCHAR`: The kind of value at the top of `input_variant`, such as `OBJECT`, `ARRAY`, `VARCHAR` or `DECIMAL`.
+- `variant_type(input_variant VARIANT, path VARCHAR) → VARCHAR`: The kind of value stored under key `path` of `input_variant`; `NULL` if the key is missing. `path` must be a constant.
 
 ```sql
-SELECT variant_type({'a': { 'a': 1, 'b': 2}, 'b': {'c': 3}}::VARIANT, ['a', 'b']);
+SELECT variant_type({'s': 'x', 'l': [1]}::VARIANT, ['s', 'l']);
 ```
 
 ```text
-[OBJECT, OBJECT]
+[VARCHAR, ARRAY]
 ```
 
 ```sql
-SELECT variant_type({'a': { 'a': 1, 'b': 2}}::VARIANT);
+SELECT variant_type([1, 2]::VARIANT);
 ```
 
 ```text
-OBJECT
+ARRAY
 ```
 
 ```sql
-SELECT variant_type({'a': { 'a': 1, 'b': 2}}::VARIANT, 'a');
+SELECT variant_type({'name': 'kiwi', 'price': 1.25}::VARIANT, 'price');
 ```
 
 ```text
-OBJECT
+DECIMAL
 ```
 
 ## variant_typeof
@@ -309,7 +339,7 @@ OBJECT
 variant_typeof(input_variant VARIANT) → VARCHAR
 ```
 
-Returns the internal type of the `input_variant`.
+A detailed description of how `input_variant` is stored: the physical type for scalars (such as `INT32`), and the element count or key names for arrays and objects.
 
 ```sql
 SELECT variant_typeof({'a': 42, 'b': [1,2,3]}::VARIANT);

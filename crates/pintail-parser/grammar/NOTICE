@@ -1,4 +1,0 @@
-The grammar files in this directory are copied from the C++ baseline
-(third_party/cpp-baseline/), licensed under the MIT License; its copyright notice is
-in third_party/cpp-baseline/LICENSE.
-Re-sync them with ../sync_grammar.sh.

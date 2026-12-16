@@ -2,7 +2,7 @@
 """Runs the examples in the user manual (docs/manual/src) and checks their output.
 
 Usage:
-    python3 tools/doccheck.py --pintail target/release/pintail [--page PART] [--bless] [docs/manual/src]
+    python3 tools/doccheck.py --pintail target/release/pintaildb [--page PART] [--bless] [docs/manual/src]
 
 What runs, page by page, in order, in a fresh empty folder for each page:
 
@@ -11,7 +11,7 @@ What runs, page by page, in order, in a fresh empty folder for each page:
   reader typing them in. The session opens `:memory:` unless a `<!-- doccheck: db FILE -->` line above
   the block names a database file (a new `db` line starts a new session). `<!-- doccheck: sql LINE -->` runs
   LINE (a statement or a dot command, such as `.mode list`) in the session without showing its output.
-- A ```bash,run block runs with bash, with `pintail` on the PATH. The page's session is closed first, so
+- A ```bash,run block runs with bash, with `pintaildb` on the PATH. The page's session is closed first, so
   the commands can open its database file; the next SQL block opens it again.
 - A ```text block right after a block that ran (only blank lines between) is that block's expected
   output, compared line by line with trailing spaces ignored.
@@ -87,7 +87,7 @@ def normalize(text):
 
 
 class Session:
-    """A pintail shell reading SQL from a pipe; each block ends with a marker printed by `.print`."""
+    """A pintaildb shell reading SQL from a pipe; each block ends with a marker printed by `.print`."""
 
     def __init__(self, pintail, db, cwd, env):
         self.proc = subprocess.Popen([pintail, db], cwd=cwd, env=env, stdin=subprocess.PIPE,
@@ -227,7 +227,7 @@ def check_page(path, pintail, bless):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('src', nargs='?', default='docs/manual/src')
-    ap.add_argument('--pintail', required=True, help='the pintail shell to run the examples with')
+    ap.add_argument('--pintail', required=True, help='the pintaildb shell to run the examples with')
     ap.add_argument('--page', help='only pages whose path contains this')
     ap.add_argument('--bless', action='store_true', help='write the actual output into the pages')
     args = ap.parse_args()

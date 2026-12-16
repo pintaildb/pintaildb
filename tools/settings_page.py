@@ -1,6 +1,6 @@
 """The manual's settings page (docs/manual/src/config/settings.md), written from pintaildb_settings().
 
-Usage: python3 tools/settings_page.py --pintail target/release/pintail [--out PATH]
+Usage: python3 tools/settings_page.py --pintail target/release/pintaildb [--out PATH]
 
 Every setting the shell has gets a row: its name (and aliases), type, default, scope and description. The
 settings are grouped by the map below; a setting the map does not name goes under "Other settings". A

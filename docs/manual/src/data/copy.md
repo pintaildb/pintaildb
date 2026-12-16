@@ -5,13 +5,16 @@ a query result to a file, `COPY ... FROM` loads a file into a table, and `EXPORT
 `IMPORT DATABASE` write and read a whole database as a folder of files. The options of each file format are on
 the format's own page: [CSV](csv.md), [JSON](json.md), [Parquet](parquet.md) and [Excel and Avro](excel-avro.md).
 
-The examples run in a database file, `shop.db` (opened with `pintail shop.db`), and use this table:
+The examples run in a database file, `shop.db` (opened with `pintaildb shop.db`), and use this table:
 
 <!-- doccheck: db shop.db -->
 
 ```sql
 CREATE TABLE items AS
-SELECT * FROM (VALUES (1, 'pen', 1.50), (2, 'notebook', 4.25), (3, 'bag', 19.99)) t(id, name, price);
+SELECT *
+FROM (
+    VALUES (1, 'pen', 1.50), (2, 'notebook', 4.25), (3, 'bag', 19.99)
+) t(id, name, price);
 ```
 
 ## COPY ... TO
@@ -26,7 +29,8 @@ succeeds. An existing file of the same name is replaced.
 
 ```sql
 COPY items TO 'items.csv';
-COPY (SELECT name, price FROM items WHERE price > 2 ORDER BY price) TO 'expensive.parquet';
+COPY (SELECT name, price FROM items WHERE price > 2 ORDER BY price)
+TO 'expensive.parquet';
 COPY items (id, name) TO 'names.json';
 SELECT * FROM 'expensive.parquet';
 ```
@@ -139,7 +143,8 @@ COPY items TO 'items.parquet' (RETURN_FILES);
 folder's:
 
 ```sql
-COPY (SELECT range AS n FROM range(20000)) TO 'chunks' (FORMAT csv, FILE_SIZE_BYTES '30KB');
+COPY (SELECT range AS n FROM range(20000))
+TO 'chunks' (FORMAT csv, FILE_SIZE_BYTES '30KB');
 SELECT * FROM glob('chunks/*');
 ```
 
@@ -248,7 +253,11 @@ GROUP BY ALL ORDER BY ALL;
 a pattern with neither gets the number at the end. `FILE_EXTENSION` sets the extension:
 
 ```sql
-COPY sales TO 'named' (FORMAT csv, PARTITION_BY (region), FILENAME_PATTERN 'sales_{i}', FILE_EXTENSION 'txt');
+COPY sales
+TO 'named' (
+    FORMAT csv, PARTITION_BY (region), FILENAME_PATTERN 'sales_{i}',
+    FILE_EXTENSION 'txt'
+);
 SELECT * FROM glob('named/*/*');
 ```
 
@@ -325,7 +334,11 @@ its schemas, tables, views, sequences, types and macros, a `load.sql` file with 
 one data file per table. The folder is created if it does not exist.
 
 ```sql
-CREATE TABLE orders (order_id INTEGER PRIMARY KEY, item_id INTEGER, qty INTEGER);
+CREATE TABLE orders (
+    order_id INTEGER PRIMARY KEY,
+    item_id INTEGER,
+    qty INTEGER
+);
 INSERT INTO orders VALUES (10, 1, 3), (11, 3, 1);
 CREATE VIEW big_orders AS SELECT * FROM orders WHERE qty > 1;
 EXPORT DATABASE 'backup';
@@ -424,7 +437,8 @@ SELECT * FROM big_orders;
 From the command line, the same makes a database file from an export:
 
 ```bash,run
-pintail restored.db -c "IMPORT DATABASE 'backup'" -c "SELECT count(*) AS n FROM items"
+pintaildb restored.db -c "IMPORT DATABASE 'backup'" \
+    -c "SELECT count(*) AS n FROM items"
 ```
 
 ```text

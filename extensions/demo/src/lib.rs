@@ -1,4 +1,4 @@
-//! A demo extension of PintailDB, built on `pintail-extension` with no `unsafe` of its own. It shows each kind of
+//! A demo extension of PintailDB, built on `pintaildb-extension` with no `unsafe` of its own. It shows each kind of
 //! thing an extension can add, and the extension system's tests load it:
 //!
 //! - scalar functions: `demo_hello(name)` (whose bind reads the setting `demo_greeting`), `demo_add(a, b)`, and
@@ -12,15 +12,15 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use pintail_extension::types::{type_from_bytes, type_to_bytes};
-use pintail_extension::{
+use pintaildb_extension::types::{type_from_bytes, type_to_bytes};
+use pintaildb_extension::{
     Aggregate, AggregateFunction, Chunk, ChunkMut, Column, ColumnMut, Copy, CopyTo, CopyToBindInput, CopyToBound,
     CopyToSink, Error, ErrorKind, Extension, InputFile, Interval, ListEntry, LogicalType, OutputFile, PhysicalType,
     Replacement, Result, STANDARD_VECTOR_SIZE, Scalar, Setting, Table, TableBindInput, TableBinding, TableFunction,
     TableRun, TableScan, Value, current_setting,
 };
 
-pintail_extension::export_extension!(name: "demo", version: env!("CARGO_PKG_VERSION"), init: init);
+pintaildb_extension::export_extension!(name: "demo", version: env!("CARGO_PKG_VERSION"), init: init);
 
 /// Registers what the extension adds.
 pub fn init(ext: &mut Extension) -> Result<()> {
@@ -31,14 +31,19 @@ pub fn init(ext: &mut Extension) -> Result<()> {
         global_default: false,
     })?;
     ext.scalar(
-        Scalar::new("demo_hello", vec![LogicalType::VARCHAR], LogicalType::VARCHAR, hello("Hello".into()))
-            .bind(|_| {
-                let greeting = match current_setting("demo_greeting")? {
-                    Some(value) if !value.is_null() => value.try_to_string()?,
-                    _ => "Hello".into(),
-                };
-                Ok(Arc::new(hello(greeting)))
-            }),
+        Scalar::new(
+            "demo_hello",
+            vec![LogicalType::VARCHAR],
+            LogicalType::VARCHAR,
+            hello("Hello".into()),
+        )
+        .bind(|_| {
+            let greeting = match current_setting("demo_greeting")? {
+                Some(value) if !value.is_null() => value.try_to_string()?,
+                _ => "Hello".into(),
+            };
+            Ok(Arc::new(hello(greeting)))
+        }),
     )?;
     ext.scalar(Scalar::new(
         "demo_add",
@@ -73,11 +78,11 @@ pub fn init(ext: &mut Extension) -> Result<()> {
         Product,
     ))?;
     ext.table(Table::new("read_demo_bin", vec![LogicalType::VARCHAR], ReadDemoBin))?;
-    ext.copy(
-        Copy::new("demo_bin")
-            .to(DemoBinTo)
-            .from(Table::new("read_demo_bin", vec![LogicalType::VARCHAR], ReadDemoBin)),
-    )?;
+    ext.copy(Copy::new("demo_bin").to(DemoBinTo).from(Table::new(
+        "read_demo_bin",
+        vec![LogicalType::VARCHAR],
+        ReadDemoBin,
+    )))?;
     ext.replacement_scan(|name| {
         name.to_ascii_lowercase().ends_with(".demo_bin").then(|| {
             Ok(Replacement {
@@ -309,7 +314,11 @@ fn encode(column: &Column<'_>, start: usize, count: usize, out: &mut Vec<u8>) ->
         ($t:ty, $bytes:expr) => {{
             let data = column.data::<$t>();
             for row in rows {
-                let value = if column.is_valid(row) { data[column.index(row)] } else { <$t>::default() };
+                let value = if column.is_valid(row) {
+                    data[column.index(row)]
+                } else {
+                    <$t>::default()
+                };
                 out.extend_from_slice(&$bytes(value));
             }
         }};
@@ -352,7 +361,11 @@ fn encode(column: &Column<'_>, start: usize, count: usize, out: &mut Vec<u8>) ->
             let entries = column.data::<ListEntry>();
             let entries: Vec<ListEntry> = rows
                 .map(|row| {
-                    if column.is_valid(row) { entries[column.index(row)] } else { ListEntry::default() }
+                    if column.is_valid(row) {
+                        entries[column.index(row)]
+                    } else {
+                        ListEntry::default()
+                    }
                 })
                 .collect();
             for entry in &entries {

@@ -140,7 +140,8 @@ SELECT * FROM read_csv(['part1.csv', 'other.csv'], union_by_name = true);
 Folders named `key=value` (as `COPY ... (PARTITION_BY ...)` writes them, see [COPY](copy.md)) become columns:
 
 ```sql
-COPY (SELECT * FROM (VALUES (1, 2023), (2, 2024)) t(x, year)) TO 'sales' (FORMAT csv, PARTITION_BY (year));
+COPY (SELECT * FROM (VALUES (1, 2023), (2, 2024)) t(x, year))
+TO 'sales' (FORMAT csv, PARTITION_BY (year));
 SELECT * FROM read_csv('sales/*/*.csv', hive_partitioning = true) ORDER BY x;
 ```
 
@@ -195,7 +196,8 @@ SELECT * FROM 'weather.csv';
 setting spelled out, which you can copy and change.
 
 ```sql
-SELECT Delimiter, Quote, HasHeader, DateFormat, Columns FROM sniff_csv('weather.csv');
+SELECT Delimiter, Quote, HasHeader, DateFormat, Columns
+FROM sniff_csv('weather.csv');
 ```
 
 ```text
@@ -331,7 +333,10 @@ SELECT * FROM read_csv('report.csv', comment = '#', normalize_names = true);
 ```
 
 ```sql
-SELECT * FROM read_csv('items.csv', skip = 1, header = false, names = ['a', 'b', 'c', 'd']);
+SELECT *
+FROM read_csv(
+    'items.csv', skip = 1, header = false, names = ['a', 'b', 'c', 'd']
+);
 ```
 
 ```text
@@ -351,7 +356,8 @@ SELECT * FROM read_csv('items.csv', skip = 1, header = false, names = ['a', 'b',
 for the first columns in order:
 
 ```sql
-SELECT * FROM read_csv('items.csv', types = {'id': 'VARCHAR', 'price': 'DECIMAL(6,2)'});
+SELECT *
+FROM read_csv('items.csv', types = {'id': 'VARCHAR', 'price': 'DECIMAL(6,2)'});
 ```
 
 ```text
@@ -369,8 +375,13 @@ SELECT * FROM read_csv('items.csv', types = {'id': 'VARCHAR', 'price': 'DECIMAL(
 nothing is detected, so give the delimiter and header too:
 
 ```sql
-SELECT * FROM read_csv('items.csv', auto_detect = false, delim = ',', header = true,
-                       columns = {'item': 'INTEGER', 'label': 'VARCHAR', 'cost': 'DOUBLE', 'day': 'DATE'});
+SELECT *
+FROM read_csv(
+    'items.csv', auto_detect = false, delim = ',', header = true,
+    columns = {
+        'item': 'INTEGER', 'label': 'VARCHAR', 'cost': 'DOUBLE', 'day': 'DATE'
+    }
+);
 ```
 
 ```text
@@ -415,7 +426,8 @@ EOF
 ```
 
 ```sql
-SELECT id, note, note IS NULL AS is_null FROM read_csv('notes.csv', nullstr = 'N/A');
+SELECT id, note, note IS NULL AS is_null
+FROM read_csv('notes.csv', nullstr = 'N/A');
 ```
 
 ```text
@@ -432,7 +444,8 @@ SELECT id, note, note IS NULL AS is_null FROM read_csv('notes.csv', nullstr = 'N
 `force_not_null` keeps the empty values of the columns it names as empty strings:
 
 ```sql
-SELECT id, note IS NULL AS is_null FROM read_csv('notes.csv', force_not_null = ['note']);
+SELECT id, note IS NULL AS is_null
+FROM read_csv('notes.csv', force_not_null = ['note']);
 ```
 
 ```text
@@ -503,7 +516,8 @@ SELECT * FROM read_csv('short.csv', null_padding = true);
 A file whose name ends in `.gz` or `.zst` is decompressed as it is read. For other names, set `compression`:
 
 ```sql
-COPY (SELECT * FROM range(3) t(n)) TO 'numbers.dat' (FORMAT csv, COMPRESSION gzip);
+COPY (SELECT * FROM range(3) t(n))
+TO 'numbers.dat' (FORMAT csv, COMPRESSION gzip);
 SELECT sum(n) FROM read_csv('numbers.dat', compression = 'gzip');
 ```
 
@@ -574,7 +588,10 @@ This type was either manually set or derived from an existing table. Select a di
 `ignore_errors = true` skips such rows:
 
 ```sql
-SELECT * FROM read_csv('readings.csv', types = {'sensor': 'INTEGER'}, ignore_errors = true);
+SELECT *
+FROM read_csv(
+    'readings.csv', types = {'sensor': 'INTEGER'}, ignore_errors = true
+);
 ```
 
 ```text
@@ -591,8 +608,13 @@ SELECT * FROM read_csv('readings.csv', types = {'sensor': 'INTEGER'}, ignore_err
 the read in `reject_scans`). `rejects_table` and `rejects_scan` choose other names.
 
 ```sql
-SELECT * FROM read_csv('readings.csv', types = {'sensor': 'INTEGER'}, store_rejects = true);
-SELECT line, column_name, error_type::VARCHAR AS error_type, csv_line, error_message FROM reject_errors;
+SELECT *
+FROM read_csv(
+    'readings.csv', types = {'sensor': 'INTEGER'}, store_rejects = true
+);
+SELECT line, column_name, error_type::VARCHAR AS error_type, csv_line,
+       error_message
+FROM reject_errors;
 ```
 
 ```text
@@ -707,7 +729,10 @@ Options of `COPY ... TO` for CSV:
 
 ```sql
 COPY (SELECT id, name, NULLIF(id, 2) AS maybe, sold FROM items)
-  TO '/dev/stdout' (HEADER false, DELIMITER ';', FORCE_QUOTE (name), NULL 'NA', DATEFORMAT '%d.%m.%Y');
+TO '/dev/stdout' (
+    HEADER false, DELIMITER ';', FORCE_QUOTE (name), NULL 'NA',
+    DATEFORMAT '%d.%m.%Y'
+);
 ```
 
 ```text

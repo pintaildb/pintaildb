@@ -1,0 +1,19 @@
+[package]
+name = "pintaildb-encodings"
+description = "CSV files in Shift-JIS, GBK, Windows code pages and more for PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+include = ["src/**", "data/tables.zst", "tools/generate.py", "LICENSE"]
+
+[dependencies]
+pintaildb-common.workspace = true
+pintaildb-core.workspace = true
+# data/tables.zst
+zstd.workspace = true
+
+[lints]
+workspace = true

@@ -24,7 +24,10 @@ keeps it in memory and reads from there.
 To read several files, pass a list of URLs:
 
 ```sql,no-run
-SELECT * FROM read_parquet(['https://example.com/2024.parquet', 'https://example.com/2025.parquet']);
+SELECT *
+FROM read_parquet(
+    ['https://example.com/2024.parquet', 'https://example.com/2025.parquet']
+);
 ```
 
 A plain web server cannot list a folder, so a glob pattern does not work on `http://` and `https://` URLs:
@@ -145,7 +148,10 @@ number of segments:
 
 ```sql,no-run
 SELECT * FROM read_parquet('s3://my-bucket/sales/*/*.parquet');
-SELECT * FROM read_parquet('s3://my-bucket/sales/**/*.parquet', hive_partitioning = true);
+SELECT *
+FROM read_parquet(
+    's3://my-bucket/sales/**/*.parquet', hive_partitioning = true
+);
 SELECT * FROM glob('s3://my-bucket/sales/*.parquet');
 ```
 
@@ -159,7 +165,8 @@ multipart upload that is completed when the file is closed. Partitioned writes w
 
 ```sql,no-run
 COPY (SELECT * FROM sales) TO 's3://my-bucket/exports/sales.parquet';
-COPY (SELECT * FROM sales) TO 's3://my-bucket/exports/sales' (FORMAT parquet, PARTITION_BY (year));
+COPY (SELECT * FROM sales)
+TO 's3://my-bucket/exports/sales' (FORMAT parquet, PARTITION_BY (year));
 ```
 
 See [COPY](copy.md) for the options.
@@ -383,7 +390,8 @@ back to you: listings replace them with `redacted`.
 ### CREATE SECRET
 
 ```sql,no-run
-CREATE [OR REPLACE] [PERSISTENT | TEMPORARY] SECRET [IF NOT EXISTS] [name] [IN storage] (
+CREATE [OR REPLACE] [PERSISTENT | TEMPORARY] SECRET
+    [IF NOT EXISTS] [name] [IN storage] (
     TYPE type,
     [PROVIDER provider,]
     [SCOPE 'prefix' | SCOPE ['prefix', ...],]
@@ -401,7 +409,8 @@ CREATE SECRET my_s3 (
     SECRET 'example-secret',
     REGION 'eu-west-1'
 );
-SELECT name, type, provider, persistent, storage, scope FROM pintaildb_secrets();
+SELECT name, type, provider, persistent, storage, scope
+FROM pintaildb_secrets();
 ```
 
 ```text
@@ -567,7 +576,7 @@ SELECT name, secret_string FROM pintaildb_secrets() WHERE name = 'logs';
 `true` before the first use of a secret, as at the start of a script:
 
 ```bash,run
-pintail -c "
+pintaildb -c "
 SET allow_unredacted_secrets = true;
 CREATE SECRET s (TYPE s3, KEY_ID 'AKIAEXAMPLE', SECRET 'example-secret');
 SELECT secret_string FROM pintaildb_secrets(redact := false);"
@@ -602,7 +611,7 @@ read only by your user, but the values in it are not encrypted. A new session fi
 
 ```bash,run
 ls ~/.pintaildb/stored_secrets
-pintail -c "SELECT name, persistent, storage FROM pintaildb_secrets()"
+pintaildb -c "SELECT name, persistent, storage FROM pintaildb_secrets()"
 ```
 
 ```text
@@ -628,7 +637,11 @@ statement that uses a secret, or it is an error:
 
 ```sql
 SET secret_directory = 'team_secrets';
-CREATE PERSISTENT SECRET shared (TYPE s3, KEY_ID 'AKIASHARED', SECRET 'shared-secret');
+CREATE PERSISTENT SECRET shared (
+    TYPE s3,
+    KEY_ID 'AKIASHARED',
+    SECRET 'shared-secret'
+);
 SELECT name, persistent, storage FROM pintaildb_secrets() ORDER BY name;
 ```
 

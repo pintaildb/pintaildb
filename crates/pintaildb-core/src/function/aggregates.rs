@@ -1,0 +1,5106 @@
+// Ported from cpp-baseline/src/function/aggregate/distributive/{count,minmax,first_last_any}.cpp and
+// cpp-baseline/extension/core_functions/aggregate/{distributive/sum,algebraic/avg}.cpp
+// @ rust-port-baseline
+//
+//! The aggregate functions: `count`, `count_star`, `sum`, `avg`, `min`, `max`, `first`, `last`
+//! and `any_value`. A function has a state per group; `update` feeds it a chunk's rows and
+//! `finalize` turns the states into a result column.
+
+use super::cast::{int_to_double, uhuge_to_double};
+use super::holistic::{Holistic, finish};
+use super::holistic_states::{Dev, is_deviation};
+use pintaildb_common::comparison::DuckOrd;
+use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
+use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
+use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT, bignum};
+use pintaildb_common::value::{Value, ValueData};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector, VectorType};
+use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use std::cmp::Ordering::{Greater, Less};
+use std::fmt;
+use std::sync::Arc;
+
+/// What an aggregate computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateKind {
+    CountStar,
+    Count,
+    SumInteger,
+    /// `sum_no_overflow` of INTEGER or BIGINT: an `int64_t` accumulator (`IntegerSumOperation`)
+    SumNoOverflow,
+    SumDouble,
+    SumDecimal,
+    SumBignum,
+    List,
+    AvgInteger,
+    AvgDouble,
+    AvgDecimal,
+    Min,
+    Max,
+    First,
+    Last,
+    AnyValue,
+    Holistic(Holistic),
+    /// a user-defined aggregate ([`AggregateFunction::user`])
+    User,
+}
+
+/// What a Parquet scan worked out for the rows of a row group by their groups, rather than giving out the rows
+/// (`docs/PARQUET_DECODER.md`): row `r` of the chunk it comes with has the values of the groups of `rows[r]` rows, and
+/// of each column the aggregates read, the sum of its values in those rows and how many are not NULL. A scan attaches
+/// it to the vectors of such a chunk ([`GroupTotals::of`]), for the aggregate above.
+#[derive(Debug, Default)]
+pub struct GroupTotals {
+    pub rows: Vec<u64>,
+    /// by column read: the sums of each row of the chunk, and the values that are not NULL
+    pub sums: Vec<Vec<i128>>,
+    pub valid: Vec<Vec<u64>>,
+    /// by aggregate: the column it reads, of `sums` and `valid` (none for `count(*)`)
+    pub of_aggregate: Vec<Option<usize>>,
+}
+
+impl GroupTotals {
+    /// The totals attached to a vector of `chunk`, if the chunk is of them.
+    pub fn of(chunk: &pintaildb_common::vector::DataChunk) -> Option<Arc<GroupTotals>> {
+        (0..chunk.column_count()).find_map(|column| {
+            let auxiliary = chunk.column(column).auxiliary()?;
+            Arc::clone(&auxiliary.0).downcast::<GroupTotals>().ok()
+        })
+    }
+}
+
+/// The aggregates [`AggregateFunction::add_totals`] takes totals of.
+pub fn takes_totals(kind: AggregateKind) -> bool {
+    use AggregateKind::*;
+    matches!(
+        kind,
+        CountStar | Count | SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+    )
+}
+
+/// One overload of an aggregate function (`AggregateFunction`).
+#[derive(Debug)]
+pub struct AggregateFunction {
+    pub name: String,
+    pub arguments: Vec<LogicalType>,
+    pub return_type: LogicalType,
+    pub kind: AggregateKind,
+    /// `EXPORT_STATE`: the result is the state, of this type
+    pub export: Option<LogicalType>,
+    /// the callbacks of a user-defined aggregate ([`AggregateKind::User`])
+    pub user: Option<super::udf::UserAggregate>,
+    /// a `sum_no_overflow` that statistics proved fits in an `int64_t` (`SumPropagateStats`): its
+    /// partial sums do too, so it adds in 64 bits and checks nothing
+    pub proven_no_overflow: bool,
+}
+
+impl fmt::Display for AggregateFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let args: Vec<String> = self.arguments.iter().map(|a| a.to_string()).collect();
+        write!(f, "{}({}) -> {}", self.name, args.join(", "), self.return_type)
+    }
+}
+
+impl AggregateFunction {
+    /// The bind callbacks: the return type for an argument of the given type.
+    pub fn resolve_return_type(&self, input: Option<&LogicalType>) -> LogicalType {
+        match (self.kind, input) {
+            (AggregateKind::Min | AggregateKind::Max | AggregateKind::First | AggregateKind::Last, Some(ty))
+            | (AggregateKind::AnyValue, Some(ty)) => ty.clone(),
+            // the sum of a DECIMAL is a DECIMAL(38)
+            (AggregateKind::List, Some(ty)) => LogicalType::list(ty.clone()),
+            (AggregateKind::SumDecimal, Some(ty)) => {
+                let (_, scale) = ty.decimal_properties().expect("a DECIMAL argument");
+                LogicalType::decimal(pintaildb_common::types::decimal::MAX_WIDTH, scale)
+            }
+            _ => self.return_type.clone(),
+        }
+    }
+}
+
+/// All overloads of an aggregate function name (`AggregateFunctionSet`).
+#[derive(Debug)]
+pub struct AggregateFunctionSet {
+    pub name: String,
+    pub functions: Vec<Arc<AggregateFunction>>,
+}
+
+impl AggregateFunctionSet {
+    fn new(name: &str, overloads: Vec<(Vec<LogicalType>, LogicalType, AggregateKind)>) -> Self {
+        let functions = overloads
+            .into_iter()
+            .map(|(arguments, return_type, kind)| {
+                Arc::new(AggregateFunction {
+                    name: name.to_string(),
+                    arguments,
+                    return_type,
+                    kind,
+                    export: None,
+                    user: None,
+                    proven_no_overflow: false,
+                })
+            })
+            .collect();
+        Self {
+            name: name.to_string(),
+            functions,
+        }
+    }
+}
+
+/// The built-in aggregates, with the overloads of `SumFun`, `AvgFun` and friends (the
+/// temporal, INTERVAL and BIGNUM ones come later).
+pub(super) fn aggregate_functions() -> Vec<AggregateFunctionSet> {
+    use AggregateKind::*;
+    let any = || LogicalType::new(LogicalTypeId::Any);
+    let decimal = || LogicalType::new(LogicalTypeId::Decimal);
+    let sum = || {
+        let mut overloads = vec![(vec![decimal()], decimal(), SumDecimal)];
+        for ty in [
+            LogicalType::BOOLEAN,
+            LogicalType::SMALLINT,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+        ] {
+            overloads.push((vec![ty], LogicalType::HUGEINT, SumInteger));
+        }
+        overloads.push((vec![LogicalType::DOUBLE], LogicalType::DOUBLE, SumDouble));
+        let bignum = LogicalType::new(LogicalTypeId::Bignum);
+        overloads.push((vec![bignum.clone()], bignum, SumBignum));
+        overloads
+    };
+    let avg = || {
+        let mut overloads = vec![(vec![decimal()], LogicalType::DOUBLE, AvgDecimal)];
+        for ty in [
+            LogicalType::SMALLINT,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+        ] {
+            overloads.push((vec![ty], LogicalType::DOUBLE, AvgInteger));
+        }
+        overloads.push((vec![LogicalType::DOUBLE], LogicalType::DOUBLE, AvgDouble));
+        overloads.push((
+            vec![LogicalType::INTERVAL],
+            LogicalType::INTERVAL,
+            AggregateKind::Holistic(super::holistic::Holistic::AvgInterval),
+        ));
+        // TIME averages like the timestamps (`DiscreteAverageOperation`), without infinities
+        for ty in [
+            LogicalType::TIMESTAMP,
+            LogicalType::new(LogicalTypeId::TimestampTz),
+            LogicalType::new(LogicalTypeId::TimestampNs),
+            LogicalType::new(LogicalTypeId::TimestampTzNs),
+            LogicalType::TIME,
+        ] {
+            overloads.push((
+                vec![ty.clone()],
+                ty,
+                AggregateKind::Holistic(super::holistic::Holistic::AvgTimestamp),
+            ));
+        }
+        let time_tz = LogicalType::new(LogicalTypeId::TimeTz);
+        overloads.push((
+            vec![time_tz.clone()],
+            time_tz,
+            AggregateKind::Holistic(super::holistic::Holistic::AvgTimeTz),
+        ));
+        overloads
+    };
+    let unary = |kind| vec![(vec![any()], any(), kind)];
+    vec![
+        AggregateFunctionSet::new("count_star", vec![(vec![], LogicalType::BIGINT, CountStar)]),
+        AggregateFunctionSet::new(
+            "count",
+            vec![
+                (vec![any()], LogicalType::BIGINT, Count),
+                (vec![], LogicalType::BIGINT, CountStar),
+            ],
+        ),
+        AggregateFunctionSet::new("sum", sum()),
+        AggregateFunctionSet::new("avg", avg()),
+        AggregateFunctionSet::new("mean", avg()),
+        // `SumNoOverflowFun`: INTEGER, BIGINT and DECIMAL
+        AggregateFunctionSet::new(
+            "sum_no_overflow",
+            vec![
+                (vec![LogicalType::INTEGER], LogicalType::HUGEINT, SumNoOverflow),
+                (vec![LogicalType::BIGINT], LogicalType::HUGEINT, SumNoOverflow),
+                (vec![decimal()], decimal(), SumDecimal),
+            ],
+        ),
+        AggregateFunctionSet::new(
+            "variant_group_object",
+            vec![(
+                vec![LogicalType::VARCHAR, LogicalType::new(LogicalTypeId::Variant)],
+                LogicalType::new(LogicalTypeId::Variant),
+                AggregateKind::Holistic(super::holistic::Holistic::VariantGroupObject),
+            )],
+        ),
+        AggregateFunctionSet::new(
+            "decimal_average",
+            vec![(
+                vec![decimal()],
+                decimal(),
+                AggregateKind::Holistic(super::holistic::Holistic::DecimalAverage),
+            )],
+        ),
+        AggregateFunctionSet::new("min", with_count(unary(Min), super::holistic::Holistic::MinN)),
+        AggregateFunctionSet::new("max", with_count(unary(Max), super::holistic::Holistic::MaxN)),
+        AggregateFunctionSet::new("list", unary(List)),
+        AggregateFunctionSet::new("array_agg", unary(List)),
+        AggregateFunctionSet::new("first", unary(First)),
+        AggregateFunctionSet::new("arbitrary", unary(First)),
+        AggregateFunctionSet::new("last", unary(Last)),
+        AggregateFunctionSet::new("any_value", unary(AnyValue)),
+    ]
+    .into_iter()
+    .chain(holistic_functions())
+    .collect()
+}
+
+/// `min(x, n)`: the overload beside `min(x)`.
+fn with_count(
+    mut overloads: Vec<(Vec<LogicalType>, LogicalType, AggregateKind)>,
+    kind: Holistic,
+) -> Vec<(Vec<LogicalType>, LogicalType, AggregateKind)> {
+    let any = || LogicalType::new(LogicalTypeId::Any);
+    overloads.push((vec![any(), LogicalType::BIGINT], any(), AggregateKind::Holistic(kind)));
+    overloads
+}
+
+fn holistic_functions() -> Vec<AggregateFunctionSet> {
+    use Holistic::*;
+    use LogicalType as L;
+    let any = || LogicalType::new(LogicalTypeId::Any);
+    let (v, d, b) = (L::VARCHAR, L::DOUBLE, L::BOOLEAN);
+    let kind = AggregateKind::Holistic;
+    let of = |names: &[&str], overloads: Vec<(Vec<LogicalType>, LogicalType, AggregateKind)>| {
+        names
+            .iter()
+            .map(|name| AggregateFunctionSet::new(name, overloads.clone()))
+            .collect::<Vec<_>>()
+    };
+    let unary_double = |h| vec![(vec![d.clone()], d.clone(), kind(h))];
+    let binary_double = |h| vec![(vec![d.clone(), d.clone()], d.clone(), kind(h))];
+    let same = |h| vec![(vec![any()], any(), kind(h))];
+    let quantile = |h| vec![(vec![any()], any(), kind(h)), (vec![any(), any()], any(), kind(h))];
+    let groups = vec![
+        of(
+            &["string_agg", "listagg", "group_concat"],
+            vec![
+                (vec![any()], v.clone(), kind(StringAgg)),
+                (vec![any(), v.clone()], v.clone(), kind(StringAgg)),
+            ],
+        ),
+        of(&["bool_and"], vec![(vec![b.clone()], b.clone(), kind(BoolAnd))]),
+        of(&["bool_or"], vec![(vec![b.clone()], b.clone(), kind(BoolOr))]),
+        of(&["bit_and"], same(BitAnd)),
+        of(&["bit_or"], same(BitOr)),
+        of(&["bit_xor"], same(BitXor)),
+        of(&["product"], unary_double(Product)),
+        of(&["mode"], same(Mode)),
+        of(&["median"], same(Median)),
+        of(&["quantile_cont"], quantile(QuantileCont)),
+        of(&["quantile_disc", "quantile"], quantile(QuantileDisc)),
+        of(
+            &["approx_quantile"],
+            vec![(vec![any(), any()], any(), kind(ApproxQuantile))],
+        ),
+        of(
+            &["reservoir_quantile"],
+            vec![(vec![any(), any()], any(), kind(QuantileDisc))],
+        ),
+        of(&["mad"], {
+            // `MadFun::GetFunctions`: the temporal types deviate by an INTERVAL
+            let mut overloads = unary_double(Mad);
+            for ty in [
+                L::DATE,
+                L::TIMESTAMP,
+                L::TIME,
+                LogicalType::new(LogicalTypeId::TimestampTz),
+                LogicalType::new(LogicalTypeId::TimeTz),
+            ] {
+                overloads.push((vec![ty], L::INTERVAL, kind(Mad)));
+            }
+            overloads
+        }),
+        of(&["stddev_samp", "stddev"], unary_double(StddevSamp)),
+        of(&["stddev_pop"], unary_double(StddevPop)),
+        of(&["var_samp", "variance"], unary_double(VarSamp)),
+        of(&["var_pop"], unary_double(VarPop)),
+        of(&["skewness"], unary_double(Skewness)),
+        of(&["kurtosis"], unary_double(Kurtosis)),
+        of(&["kurtosis_pop"], unary_double(KurtosisPop)),
+        of(&["sem"], unary_double(Sem)),
+        of(&["entropy"], vec![(vec![any()], d.clone(), kind(Entropy))]),
+        of(
+            &["arg_min", "argmin", "min_by"],
+            vec![
+                (vec![any(), any()], any(), kind(ArgMin)),
+                (vec![any(), any(), any()], any(), kind(ArgMinN)),
+            ],
+        ),
+        of(
+            &["arg_max", "argmax", "max_by"],
+            vec![
+                (vec![any(), any()], any(), kind(ArgMax)),
+                (vec![any(), any(), any()], any(), kind(ArgMaxN)),
+            ],
+        ),
+        of(&["arg_min_null"], vec![(vec![any(), any()], any(), kind(ArgMinNull))]),
+        of(&["arg_max_null"], vec![(vec![any(), any()], any(), kind(ArgMaxNull))]),
+        of(
+            &["arg_min_nulls_last"],
+            vec![
+                (vec![any(), any()], any(), kind(ArgMinNullsLast)),
+                (vec![any(), any(), any()], any(), kind(ArgMinNullsLastN)),
+            ],
+        ),
+        of(
+            &["arg_max_nulls_last"],
+            vec![
+                (vec![any(), any()], any(), kind(ArgMaxNullsLast)),
+                (vec![any(), any(), any()], any(), kind(ArgMaxNullsLastN)),
+            ],
+        ),
+        of(
+            &["combine_aggr"],
+            vec![
+                (vec![any()], any(), kind(CombineAggr)),
+                (vec![any(), L::BIGINT], any(), kind(CombineAggr)),
+            ],
+        ),
+        of(&["approx_top_k"], vec![(vec![any(), any()], any(), kind(ApproxTopK))]),
+        of(
+            &["bitstring_agg"],
+            vec![
+                (vec![any()], L::new(LogicalTypeId::Bit), kind(BitstringAgg)),
+                (
+                    vec![any(), any(), any()],
+                    L::new(LogicalTypeId::Bit),
+                    kind(BitstringAgg),
+                ),
+            ],
+        ),
+        of(
+            &["count_if", "countif"],
+            vec![(vec![b.clone()], L::HUGEINT, kind(CountIf))],
+        ),
+        of(
+            &["histogram"],
+            vec![
+                (vec![any()], any(), kind(Histogram)),
+                (vec![any(), any()], any(), kind(HistogramBins)),
+            ],
+        ),
+        of(
+            &["histogram_exact"],
+            vec![(vec![any(), any()], any(), kind(HistogramExact))],
+        ),
+        of(
+            &["approx_count_distinct"],
+            vec![(vec![any()], L::BIGINT, kind(ApproxCountDistinct))],
+        ),
+        of(&["fsum", "sumkahan", "kahan_sum"], unary_double(Fsum)),
+        of(&["favg"], unary_double(Favg)),
+        of(&["geomean", "geometric_mean"], unary_double(GeoMean)),
+        of(&["corr"], binary_double(Corr)),
+        of(&["covar_pop"], binary_double(CovarPop)),
+        of(&["covar_samp"], binary_double(CovarSamp)),
+        of(
+            &["regr_count"],
+            vec![(vec![d.clone(), d.clone()], L::UINTEGER, kind(RegrCount))],
+        ),
+        of(&["regr_slope"], binary_double(RegrSlope)),
+        of(&["regr_intercept"], binary_double(RegrIntercept)),
+        of(&["regr_r2"], binary_double(RegrR2)),
+        of(&["regr_avgx"], binary_double(RegrAvgX)),
+        of(&["regr_avgy"], binary_double(RegrAvgY)),
+        of(&["regr_sxx"], binary_double(RegrSxx)),
+        of(&["regr_syy"], binary_double(RegrSyy)),
+        of(&["regr_sxy"], binary_double(RegrSxy)),
+    ];
+    groups.into_iter().flatten().collect()
+}
+
+/// The state of one aggregate in one group.
+#[derive(Debug, Clone)]
+pub enum AggregateState {
+    Count(i64),
+    Integer {
+        sum: i128,
+        count: u64,
+    },
+    Double {
+        sum: f64,
+        count: u64,
+    },
+    /// the sort key of the current minimum or maximum, and its value; behind a pointer, like the
+    /// value below, so that a state is no larger than a sum, which is what most states are
+    Extreme(Option<Box<(Vec<u8>, Value)>>),
+    /// whether a value was taken, and the value
+    Value(Option<Box<Value>>),
+    /// the values, NULLs included; `None` before the first row
+    List(Option<Vec<Value>>),
+    /// what a [`Holistic`] aggregate computes its result from
+    Rows(Vec<Value>),
+    /// the state of the variances and standard deviations, from their first rows on ([`Self::Rows`] until then)
+    Deviation(super::holistic_states::Dev),
+    /// the values of a median of integers, from its first value on ([`Self::Rows`] until then)
+    Integers(Vec<i64>),
+    /// the state of a [`Holistic`] aggregate as C++ keeps it, read from an `AGGREGATE_STATE`
+    /// ([`super::holistic_states`]), as a value of its layout
+    Exported(Box<Value>),
+    /// the state of a user-defined aggregate, `None` until the group's first row
+    User(Option<super::udf::UserAggregateState>),
+}
+
+/// The states of one aggregate in the groups of a hash aggregate, in the order of the groups: the counts of `count`
+/// and `count(*)` as numbers, as C++ keeps them (an `int64_t` per group in its rows), so that a group's count takes
+/// 8 bytes rather than an [`AggregateState`]'s 32; the sums of `sum` and `avg` as sums, without the tag of a state
+/// that each row would check; the states of the others as they are. What has no way of its own to work on counts or
+/// sums takes them as states ([`Self::states_mut`]), and the list stays that way.
+#[derive(Debug, Clone)]
+pub enum StateList {
+    Counts(Vec<i64>),
+    IntegerSums(Vec<IntegerSum>),
+    /// the sums of a `sum` or `avg` of BOOLEANs, SMALLINTs and DECIMALs of a SMALLINT, in 64 bits as C++ keeps them
+    /// (`SumState<int64_t>`, `AvgState<int64_t>`, see [`narrow_sum`]): 16 bytes a group rather than 32
+    NarrowSums(Vec<IntegerSum<i64>>),
+    DoubleSums(Vec<DoubleSum>),
+    States(Vec<AggregateState>),
+}
+
+/// The state of a `sum` or `avg` of integers or decimals in a [`StateList`]: an [`AggregateState::Integer`], whose sum
+/// is kept in 128 bits, or in 64 for the arguments [`narrow_sum`] names.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IntegerSum<S = i128> {
+    pub sum: S,
+    pub count: u64,
+}
+
+/// The state of a `sum` or `avg` of doubles in a [`StateList`]: an [`AggregateState::Double`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DoubleSum {
+    pub sum: f64,
+    pub count: u64,
+}
+
+/// A state a [`StateList`] keeps as it is rather than as an [`AggregateState`]; its default is the initial state.
+trait ListedState: Copy + Default {
+    fn state(self) -> AggregateState;
+    /// `None` for a state of another kind.
+    fn of_state(state: &AggregateState) -> Option<Self>;
+    /// `combine_states` of two of them.
+    fn combine(&mut self, other: Self) -> Result<()>;
+}
+
+fn combine_overflow() -> Error {
+    Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine")
+}
+
+impl ListedState for i64 {
+    fn state(self) -> AggregateState {
+        AggregateState::Count(self)
+    }
+    fn of_state(state: &AggregateState) -> Option<Self> {
+        match state {
+            AggregateState::Count(n) => Some(*n),
+            _ => None,
+        }
+    }
+    fn combine(&mut self, other: Self) -> Result<()> {
+        *self = self.checked_add(other).ok_or_else(combine_overflow)?;
+        Ok(())
+    }
+}
+
+impl ListedState for IntegerSum {
+    fn state(self) -> AggregateState {
+        AggregateState::Integer {
+            sum: self.sum,
+            count: self.count,
+        }
+    }
+    fn of_state(state: &AggregateState) -> Option<Self> {
+        match state {
+            AggregateState::Integer { sum, count } => Some(Self {
+                sum: *sum,
+                count: *count,
+            }),
+            _ => None,
+        }
+    }
+    fn combine(&mut self, other: Self) -> Result<()> {
+        self.sum = self.sum.checked_add(other.sum).ok_or_else(combine_overflow)?;
+        self.count = self.count.checked_add(other.count).ok_or_else(combine_overflow)?;
+        Ok(())
+    }
+}
+
+impl ListedState for IntegerSum<i64> {
+    fn state(self) -> AggregateState {
+        AggregateState::Integer {
+            sum: i128::from(self.sum),
+            count: self.count,
+        }
+    }
+    /// `None` for a sum past 64 bits too: the list then keeps its states as they are.
+    fn of_state(state: &AggregateState) -> Option<Self> {
+        match state {
+            AggregateState::Integer { sum, count } => Some(Self {
+                sum: i64::try_from(*sum).ok()?,
+                count: *count,
+            }),
+            _ => None,
+        }
+    }
+    fn combine(&mut self, other: Self) -> Result<()> {
+        self.sum = self.sum.checked_add(other.sum).ok_or_else(combine_overflow)?;
+        self.count = self.count.checked_add(other.count).ok_or_else(combine_overflow)?;
+        Ok(())
+    }
+}
+
+impl ListedState for DoubleSum {
+    fn state(self) -> AggregateState {
+        AggregateState::Double {
+            sum: self.sum,
+            count: self.count,
+        }
+    }
+    fn of_state(state: &AggregateState) -> Option<Self> {
+        match state {
+            AggregateState::Double { sum, count } => Some(Self {
+                sum: *sum,
+                count: *count,
+            }),
+            _ => None,
+        }
+    }
+    fn combine(&mut self, other: Self) -> Result<()> {
+        self.sum += other.sum;
+        self.count = self.count.checked_add(other.count).ok_or_else(combine_overflow)?;
+        Ok(())
+    }
+}
+
+/// The same expression on the vector of whichever kind of list it is.
+macro_rules! each_list {
+    ($list:expr, $v:ident => $e:expr) => {
+        match $list {
+            StateList::Counts($v) => $e,
+            StateList::IntegerSums($v) => $e,
+            StateList::NarrowSums($v) => $e,
+            StateList::DoubleSums($v) => $e,
+            StateList::States($v) => $e,
+        }
+    };
+}
+
+/// A list of the same kind, of the vector the expression makes of the vector of this one.
+macro_rules! map_list {
+    ($list:expr, $v:ident => $e:expr) => {
+        match $list {
+            StateList::Counts($v) => StateList::Counts($e),
+            StateList::IntegerSums($v) => StateList::IntegerSums($e),
+            StateList::NarrowSums($v) => StateList::NarrowSums($e),
+            StateList::DoubleSums($v) => StateList::DoubleSums($e),
+            StateList::States($v) => StateList::States($e),
+        }
+    };
+}
+
+/// The items of `source` into `counts.len()` vectors, item `i` into vector `to(i)`.
+fn partition_vec<T>(source: Vec<T>, to: &impl Fn(usize) -> usize, counts: &[usize]) -> Vec<Vec<T>> {
+    let mut lists: Vec<Vec<T>> = counts.iter().map(|&count| Vec::with_capacity(count)).collect();
+    for (i, item) in source.into_iter().enumerate() {
+        lists[to(i)].push(item);
+    }
+    lists
+}
+
+/// [`StateList::absorb`] of states kept as they are.
+fn absorb_listed<T: ListedState>(
+    merged: &mut Vec<T>,
+    sourced: Vec<T>,
+    chunks: &[(usize, bool)],
+    targets: &[usize],
+    before: usize,
+    placed: &mut [bool],
+) -> Result<()> {
+    let mut sourced = sourced.into_iter();
+    let mut first = 0;
+    for &(count, whole) in chunks {
+        let targets = &targets[first..first + count];
+        first += count;
+        if whole {
+            placed[merged.len() - before..][..count].fill(true);
+            merged.extend(sourced.by_ref().take(count));
+            continue;
+        }
+        for (&target, source) in targets.iter().zip(sourced.by_ref()) {
+            if target >= merged.len() {
+                merged.resize(target, T::default());
+                placed[target - before] = true;
+                merged.push(source);
+                continue;
+            }
+            let slot = &mut merged[target];
+            if target >= before && !std::mem::replace(&mut placed[target - before], true) {
+                *slot = source;
+                continue;
+            }
+            slot.combine(source)?;
+        }
+    }
+    Ok(())
+}
+
+impl StateList {
+    /// An empty list for the states of `kind`.
+    pub fn new(kind: AggregateKind) -> Self {
+        Self::with_capacity(kind, 0)
+    }
+
+    pub fn with_capacity(kind: AggregateKind, capacity: usize) -> Self {
+        use AggregateKind::*;
+        match kind {
+            CountStar | Count => Self::Counts(Vec::with_capacity(capacity)),
+            SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal => {
+                Self::IntegerSums(Vec::with_capacity(capacity))
+            }
+            SumDouble | AvgDouble => Self::DoubleSums(Vec::with_capacity(capacity)),
+            _ => Self::States(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// An empty list for the states of `function`, with room for `capacity` states: as [`Self::with_capacity`] of its
+    /// kind, with the sums of the arguments [`narrow_sum`] names in 64 bits.
+    pub fn for_function(function: &AggregateFunction, capacity: usize) -> Self {
+        use AggregateKind::*;
+        if function.user.is_none()
+            && matches!(function.kind, SumInteger | SumDecimal | AvgInteger | AvgDecimal)
+            && narrow_sum(function.arguments.first())
+        {
+            return Self::NarrowSums(Vec::with_capacity(capacity));
+        }
+        Self::with_capacity(function.kind, capacity)
+    }
+
+    /// An empty list of the same kind, with room for `capacity` states.
+    pub fn empty_like(&self, capacity: usize) -> Self {
+        map_list!(self, _list => Vec::with_capacity(capacity))
+    }
+
+    pub fn len(&self) -> usize {
+        each_list!(self, list => list.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The bytes its states take, room to grow included, for a list that keeps counts or sums as they are: nothing
+    /// of theirs is elsewhere. `None` for a list of [`AggregateState`]s, which may keep values apart.
+    pub fn listed_bytes(&self) -> Option<usize> {
+        fn bytes<T>(list: &Vec<T>) -> usize {
+            list.capacity() * std::mem::size_of::<T>()
+        }
+        match self {
+            Self::Counts(list) => Some(bytes(list)),
+            Self::IntegerSums(list) => Some(bytes(list)),
+            Self::NarrowSums(list) => Some(bytes(list)),
+            Self::DoubleSums(list) => Some(bytes(list)),
+            Self::States(_) => None,
+        }
+    }
+
+    /// What a state of it takes.
+    pub fn state_size(&self) -> usize {
+        fn size<T>(_: &[T]) -> usize {
+            std::mem::size_of::<T>()
+        }
+        each_list!(self, list => size(list))
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        each_list!(self, list => list.reserve(additional))
+    }
+
+    pub fn reserve_exact(&mut self, additional: usize) {
+        each_list!(self, list => list.reserve_exact(additional))
+    }
+
+    pub fn clear(&mut self) {
+        each_list!(self, list => list.clear())
+    }
+
+    /// The states from `at` on, which leave this list.
+    pub fn split_off(&mut self, at: usize) -> Self {
+        map_list!(self, list => list.split_off(at))
+    }
+
+    /// `len` states, those past the ones it has the initial state of `kind`.
+    pub fn resize(&mut self, len: usize, kind: AggregateKind) {
+        match self {
+            Self::Counts(counts) => counts.resize(len, 0),
+            Self::IntegerSums(sums) => sums.resize(len, IntegerSum::default()),
+            Self::NarrowSums(sums) => sums.resize(len, IntegerSum::default()),
+            Self::DoubleSums(sums) => sums.resize(len, DoubleSum::default()),
+            Self::States(states) => states.resize(len, kind.initial_state()),
+        }
+    }
+
+    pub fn push(&mut self, state: AggregateState) {
+        match &mut *self {
+            Self::Counts(counts) if let Some(n) = i64::of_state(&state) => counts.push(n),
+            Self::IntegerSums(sums) if let Some(sum) = IntegerSum::of_state(&state) => sums.push(sum),
+            Self::NarrowSums(sums) if let Some(sum) = IntegerSum::<i64>::of_state(&state) => sums.push(sum),
+            Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => sums.push(sum),
+            _ => self.states_mut().push(state),
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<AggregateState> {
+        match self {
+            Self::Counts(counts) => counts.pop().map(ListedState::state),
+            Self::IntegerSums(sums) => sums.pop().map(ListedState::state),
+            Self::NarrowSums(sums) => sums.pop().map(ListedState::state),
+            Self::DoubleSums(sums) => sums.pop().map(ListedState::state),
+            Self::States(states) => states.pop(),
+        }
+    }
+
+    /// `state` combined into state `index`.
+    pub fn combine_at(&mut self, index: usize, state: AggregateState, kind: AggregateKind) -> Result<()> {
+        match &mut *self {
+            Self::Counts(counts) if let Some(n) = i64::of_state(&state) => return counts[index].combine(n),
+            Self::IntegerSums(sums) if let Some(sum) = IntegerSum::of_state(&state) => {
+                return sums[index].combine(sum);
+            }
+            Self::NarrowSums(sums) if let Some(sum) = IntegerSum::<i64>::of_state(&state) => {
+                return sums[index].combine(sum);
+            }
+            Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => {
+                return sums[index].combine(sum);
+            }
+            _ => {}
+        }
+        let slot = &mut self.states_mut()[index];
+        let current = std::mem::replace(slot, kind.initial_state());
+        *slot = combine_states(kind, current, state)?;
+        Ok(())
+    }
+
+    /// The states of `other`, of the same groups in the same places, combined into these where `which` says: the
+    /// states of two threads of a perfect hash aggregate (`PerfectAggregateHashTable::Combine`).
+    pub fn combine_each(&mut self, other: StateList, kind: AggregateKind, which: &[bool]) -> Result<()> {
+        fn listed<T: ListedState>(into: &mut [T], from: Vec<T>, which: &[bool]) -> Result<()> {
+            for ((into, from), &which) in into.iter_mut().zip(from).zip(which) {
+                if which {
+                    into.combine(from)?;
+                }
+            }
+            Ok(())
+        }
+        match (&mut *self, other) {
+            (Self::Counts(into), Self::Counts(from)) => listed(into, from, which),
+            (Self::IntegerSums(into), Self::IntegerSums(from)) => listed(into, from, which),
+            (Self::NarrowSums(into), Self::NarrowSums(from)) => listed(into, from, which),
+            (Self::DoubleSums(into), Self::DoubleSums(from)) => listed(into, from, which),
+            (_, other) => {
+                let into = self.states_mut();
+                for ((slot, from), &which) in into.iter_mut().zip(other.into_states()).zip(which) {
+                    if which {
+                        let current = std::mem::replace(slot, kind.initial_state());
+                        *slot = combine_states(kind, current, from)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// What [`AggregateFunction::add_uncounted`] left out: `rows[g]` more rows for the count of state `g`.
+    pub fn add_counts(&mut self, rows: &[u64]) -> Result<()> {
+        let overflow = || Error::new(ErrorKind::OutOfRange, "Overflow in COUNT");
+        match self {
+            Self::Counts(counts) => {
+                for (count, &rows) in counts.iter_mut().zip(rows) {
+                    *count = i64::try_from(rows)
+                        .ok()
+                        .and_then(|rows| count.checked_add(rows))
+                        .ok_or_else(overflow)?;
+                }
+            }
+            Self::IntegerSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
+            Self::NarrowSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
+            Self::DoubleSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
+            Self::States(_) => return Err(Error::new(ErrorKind::Internal, "uncounted rows of a state")),
+        }
+        Ok(())
+    }
+
+    /// Only the states where `keep` is true, in their order.
+    pub fn retain_mask(&mut self, keep: &[bool]) {
+        each_list!(self, list => {
+            let mut keep = keep.iter();
+            list.retain(|_| keep.next().copied().unwrap_or(false));
+        })
+    }
+
+    /// The states, by value.
+    pub fn into_states(self) -> Vec<AggregateState> {
+        match self {
+            Self::Counts(counts) => counts.into_iter().map(ListedState::state).collect(),
+            Self::IntegerSums(sums) => sums.into_iter().map(ListedState::state).collect(),
+            Self::NarrowSums(sums) => sums.into_iter().map(ListedState::state).collect(),
+            Self::DoubleSums(sums) => sums.into_iter().map(ListedState::state).collect(),
+            Self::States(states) => states,
+        }
+    }
+
+    /// The states as [`AggregateState`]s, for what works on those: counts and sums become states, and stay so.
+    pub fn states_mut(&mut self) -> &mut Vec<AggregateState> {
+        if !matches!(self, Self::States(_)) {
+            let list = std::mem::replace(self, Self::States(Vec::new()));
+            *self = Self::States(list.into_states());
+        }
+        match self {
+            Self::States(states) => states,
+            _ => unreachable!("made states above"),
+        }
+    }
+
+    /// States `range` as [`AggregateState`]s, without changing the list.
+    pub fn states_of(&self, range: std::ops::Range<usize>) -> std::borrow::Cow<'_, [AggregateState]> {
+        match self {
+            Self::Counts(counts) => counts[range].iter().map(|&n| n.state()).collect(),
+            Self::IntegerSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
+            Self::NarrowSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
+            Self::DoubleSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
+            Self::States(states) => std::borrow::Cow::Borrowed(&states[range]),
+        }
+    }
+
+    /// The states into `counts.len()` lists, state `i` into list `to(i)`, where `counts` says how many each gets.
+    pub fn partition(self, to: impl Fn(usize) -> usize, counts: &[usize]) -> Vec<StateList> {
+        match self {
+            Self::Counts(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::Counts)
+                .collect(),
+            Self::IntegerSums(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::IntegerSums)
+                .collect(),
+            Self::NarrowSums(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::NarrowSums)
+                .collect(),
+            Self::DoubleSums(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::DoubleSums)
+                .collect(),
+            Self::States(source) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(Self::States)
+                .collect(),
+        }
+    }
+
+    /// `CombineStates` of the states of groups that went into a table: `sourced`, in the order of their groups,
+    /// whose ids in the table are `targets`, a chunk of `chunks` at a time; a chunk whose groups were all new and next
+    /// in order (`true`) gives its states as they are. Groups from `before` on are new to this list: the first state
+    /// of one is its state (`placed` says, per such group, whether it has one), and a gap before a group's id takes
+    /// initial states.
+    pub fn absorb(
+        &mut self,
+        sourced: StateList,
+        chunks: &[(usize, bool)],
+        targets: &[usize],
+        before: usize,
+        placed: &mut [bool],
+        kind: AggregateKind,
+    ) -> Result<()> {
+        let sourced = match (&mut *self, sourced) {
+            (Self::Counts(merged), Self::Counts(sourced)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+            }
+            (Self::IntegerSums(merged), Self::IntegerSums(sourced)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+            }
+            (Self::NarrowSums(merged), Self::NarrowSums(sourced)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+            }
+            (Self::DoubleSums(merged), Self::DoubleSums(sourced)) => {
+                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+            }
+            (_, sourced) => sourced,
+        };
+        let merged = self.states_mut();
+        let mut sourced = sourced.into_states().into_iter();
+        let mut first = 0;
+        for &(count, whole) in chunks {
+            let targets = &targets[first..first + count];
+            first += count;
+            if whole {
+                // the states of the chunk are those of the next groups, as they are
+                debug_assert_eq!(targets.first().copied().unwrap_or(merged.len()), merged.len());
+                placed[merged.len() - before..][..count].fill(true);
+                merged.extend(sourced.by_ref().take(count));
+                continue;
+            }
+            for (&target, source) in targets.iter().zip(sourced.by_ref()) {
+                // groups get their ids in the order they are found, so a new one is mostly the next state; one
+                // found after a later row (its entry had another group's salt) leaves a gap for those between
+                if target >= merged.len() {
+                    merged.resize(target, kind.initial_state());
+                    placed[target - before] = true;
+                    merged.push(source);
+                    continue;
+                }
+                let slot = &mut merged[target];
+                if target >= before && !std::mem::replace(&mut placed[target - before], true) {
+                    // a group new here has no state yet
+                    *slot = source;
+                    continue;
+                }
+                let current = std::mem::replace(slot, kind.initial_state());
+                *slot = combine_states(kind, current, source)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AggregateKind {
+    /// Whether threads gain from seeing the rows in parts: the result can't depend on their order,
+    /// as `first` and `list` do, and the work is done on the way in. The aggregates that keep their
+    /// rows do theirs at the end, so threads would only add merging.
+    pub fn is_order_independent(self) -> bool {
+        use AggregateKind::*;
+        matches!(
+            self,
+            CountStar
+                | Count
+                | SumInteger
+                | SumNoOverflow
+                | SumDouble
+                | SumDecimal
+                | AvgInteger
+                | AvgDouble
+                | AvgDecimal
+                | Min
+                | Max
+        )
+    }
+
+    /// `StateInitialize`.
+    pub fn initial_state(self) -> AggregateState {
+        use AggregateKind::*;
+        match self {
+            Holistic(_) => AggregateState::Rows(Vec::new()),
+            CountStar | Count => AggregateState::Count(0),
+            SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal => {
+                AggregateState::Integer { sum: 0, count: 0 }
+            }
+            SumDouble | AvgDouble => AggregateState::Double { sum: 0.0, count: 0 },
+            Min | Max => AggregateState::Extreme(None),
+            First | Last | AnyValue | SumBignum => AggregateState::Value(None),
+            List => AggregateState::List(None),
+            User => AggregateState::User(None),
+        }
+    }
+}
+
+// The state layouts below are ported from the `STATE_TYPE`s of cpp-baseline/src/function/aggregate/
+// distributive/{count,minmax,first_last_any}.cpp, extension/core_functions/aggregate/
+// {distributive/sum.cpp,algebraic/avg.cpp} and cpp-baseline/src/include/pintaildb/function/aggregate/
+// list_aggregate.hpp, and the field rules of aggregate_state_layout.hpp @ rust-port-baseline
+
+/// Whether `sum` or `avg` of `argument` keeps an `int64_t` (`SumState<int64_t>`,
+/// `AvgState<int64_t>`) rather than a `hugeint_t`: for BOOLEAN and SMALLINT, and DECIMALs of
+/// a SMALLINT.
+fn narrow_sum(argument: Option<&LogicalType>) -> bool {
+    argument.is_some_and(|ty| match ty.id() {
+        LogicalTypeId::Boolean | LogicalTypeId::SmallInt => true,
+        LogicalTypeId::Decimal => ty.physical_type() == pintaildb_common::types::PhysicalType::Int16,
+        _ => false,
+    })
+}
+
+/// `GetStateType`: the type C++ exports the state of the aggregate as, for the aggregates whose
+/// state pintail keeps the way C++ does. The others (BIGNUM sums and the aggregates that keep
+/// their rows) export a state of their own ([`encode_state`]).
+pub fn state_layout(kind: AggregateKind, arguments: &[LogicalType], result: &LogicalType) -> Option<LogicalType> {
+    use AggregateKind::*;
+    let sum_type = || {
+        if narrow_sum(arguments.first()) {
+            LogicalType::BIGINT
+        } else {
+            LogicalType::HUGEINT
+        }
+    };
+    let avg = |value: LogicalType| {
+        LogicalType::struct_type(vec![("count".into(), LogicalType::UBIGINT), ("value".into(), value)])
+    };
+    Some(match kind {
+        // a user-defined state is opaque
+        User => return None,
+        // `int64_t`
+        CountStar | Count => LogicalType::BIGINT,
+        // `OptionalStateType<T>`
+        SumInteger | SumNoOverflow | SumDecimal => sum_type(),
+        SumDouble => LogicalType::DOUBLE,
+        // `StructStateType<uint64_t, T>`
+        AvgInteger | AvgDecimal => avg(sum_type()),
+        AvgDouble => avg(LogicalType::DOUBLE),
+        // `OptionalStateType<StateTypedValue<T, StateReturnType>>`, or a sort key of it
+        Min | Max => result.clone(),
+        // `OptionalStateType<StructStateType<OptionalStateType<...>>>`
+        First | Last | AnyValue => LogicalType::struct_type(vec![("value".into(), result.clone())]),
+        // `StateListType<StateReturnType>`
+        List => result.clone(),
+        Holistic(kind) => return super::holistic_states::layout(kind, arguments, result),
+        SumBignum => return None,
+    })
+}
+
+fn is_avg(kind: AggregateKind) -> bool {
+    matches!(
+        kind,
+        AggregateKind::AvgInteger | AggregateKind::AvgDecimal | AggregateKind::AvgDouble
+    )
+}
+
+/// `AggregateStateSerialization::SerializeStates`: a state as a value of its layout
+/// ([`state_layout`]); an unset optional state is NULL, and so is an empty list.
+fn state_to_value(kind: AggregateKind, state: &AggregateState, ty: &LogicalType) -> Result<Value> {
+    state_to_value_of(kind, state, ty, &ty.state_layout())
+}
+
+/// [`state_to_value`] with the layout of `ty` worked out already, for many states of one type.
+fn state_to_value_of(
+    kind: AggregateKind,
+    state: &AggregateState,
+    ty: &LogicalType,
+    layout: &LogicalType,
+) -> Result<Value> {
+    use AggregateState as S;
+    let value = match state {
+        S::Count(n) => Value::bigint(*n),
+        S::Integer { sum, count } if is_avg(kind) => {
+            let value = layout.struct_children()[1].1.clone();
+            Value::struct_value(vec![
+                ("count".into(), Value::ubigint(*count)),
+                ("value".into(), integer_of(*sum, &value)?),
+            ])
+        }
+        S::Double { sum, count } if is_avg(kind) => Value::struct_value(vec![
+            ("count".into(), Value::ubigint(*count)),
+            ("value".into(), Value::double(*sum)),
+        ]),
+        S::Integer { count: 0, .. } | S::Double { count: 0, .. } => Value::null(layout.clone()),
+        S::Integer { sum, .. } => integer_of(*sum, layout)?,
+        S::Double { sum, .. } => Value::double(*sum),
+        S::Extreme(Some(extreme)) => extreme.1.clone(),
+        // any_value skips NULLs, so its state is still unset after one
+        S::Value(Some(value)) if value.is_null() && kind == AggregateKind::AnyValue => Value::null(layout.clone()),
+        S::Value(Some(value)) => Value::struct_value(vec![("value".into(), Value::clone(value))]),
+        S::List(Some(values)) if !values.is_empty() => Value::new(layout.clone(), ValueData::List(values.clone()))?,
+        S::Extreme(None) | S::Value(None) | S::List(_) => Value::null(layout.clone()),
+        S::Rows(rows) => match kind {
+            // the buffer of an ordered aggregate, in arrival order
+            AggregateKind::Holistic(super::holistic::Holistic::Sorted) if rows.is_empty() => {
+                Value::null(layout.clone())
+            }
+            AggregateKind::Holistic(super::holistic::Holistic::Sorted) => {
+                Value::new(layout.clone(), ValueData::List(rows.clone()))?
+            }
+            AggregateKind::Holistic(holistic) => super::holistic_states::from_rows(holistic, rows, layout)?,
+            _ => return Err(state_failure()),
+        },
+        S::Deviation(dev) => dev.value(),
+        S::Exported(value) => Value::clone(value),
+        S::Integers(_) | S::User(_) => return Err(state_failure()),
+    };
+    if value.is_null() {
+        return Ok(Value::null(ty.clone()));
+    }
+    Value::new(ty.clone(), value.data().clone())
+}
+
+/// What a typed kernel below reads from one state: `None` for a state it does not handle (the
+/// caller then goes a value at a time), else the value to store, `None` for NULL.
+type TypedSlot<T> = Option<Result<Option<T>>>;
+
+/// Stores `read` of each of `states` in the typed data of `column` from its first row on.
+/// `column` is a flat vector of at least `states.len()` valid rows, as `Vector::new` makes. False,
+/// with the validity untouched, when `read` does not handle a state: the per-value path then
+/// writes every row again.
+fn write_states_typed<T: NativeType>(
+    states: &[AggregateState],
+    column: &mut Vector,
+    read: impl Fn(&AggregateState) -> TypedSlot<T>,
+) -> Result<bool> {
+    let mut nulls = Vec::new();
+    {
+        let out = column.data_mut::<T>();
+        if out.len() < states.len() {
+            return Ok(false);
+        }
+        for (row, (slot, state)) in out.iter_mut().zip(states).enumerate() {
+            match read(state) {
+                None => return Ok(false),
+                Some(value) => match value? {
+                    Some(value) => *slot = value,
+                    None => nulls.push(row),
+                },
+            }
+        }
+    }
+    let validity = column.validity_mut();
+    for row in nulls {
+        validity.set_invalid(row);
+    }
+    Ok(true)
+}
+
+/// The state of a variance or a standard deviation: the empty one before its first rows.
+fn deviation(state: &AggregateState) -> Option<Dev> {
+    match state {
+        AggregateState::Deviation(dev) => Some(*dev),
+        AggregateState::Rows(rows) if rows.is_empty() => Some(Dev::default()),
+        _ => None,
+    }
+}
+
+/// [`state_to_value_of`] of each of `states` on the typed data of `column`, for the states whose
+/// layout is a number, a count's (BIGINT) and a sum's (`OptionalStateType<T>`, NULL until a row
+/// was added), or a STRUCT of numbers, an average's and a deviation's. False for the others.
+fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &mut Vector) -> Result<bool> {
+    use AggregateKind::*;
+    use AggregateState as S;
+    let narrow = |sum: i128| {
+        i64::try_from(sum).map_err(|_| {
+            Error::new(
+                ErrorKind::OutOfRange,
+                format!("Overflow in aggregate state: {sum} does not fit in a BIGINT"),
+            )
+        })
+    };
+    if column.physical_type() == PhysicalType::Struct {
+        // the averages' count and value, and the deviations' count, mean and sum of squares
+        return match (kind, column.struct_children_mut()) {
+            (AvgInteger | AvgDecimal, [counts, values]) => {
+                let sums = match values.physical_type() {
+                    PhysicalType::Int128 => write_states_typed::<i128>(states, values, |state| match state {
+                        S::Integer { sum, .. } => Some(Ok(Some(*sum))),
+                        _ => None,
+                    })?,
+                    PhysicalType::Int64 => write_states_typed::<i64>(states, values, |state| match state {
+                        S::Integer { sum, .. } => Some(narrow(*sum).map(Some)),
+                        _ => None,
+                    })?,
+                    _ => false,
+                };
+                Ok(sums
+                    && write_states_typed::<u64>(states, counts, |state| match state {
+                        S::Integer { count, .. } => Some(Ok(Some(*count))),
+                        _ => None,
+                    })?)
+            }
+            (AvgDouble, [counts, values]) => {
+                Ok(write_states_typed::<f64>(states, values, |state| match state {
+                    S::Double { sum, .. } => Some(Ok(Some(*sum))),
+                    _ => None,
+                })? && write_states_typed::<u64>(states, counts, |state| match state {
+                    S::Double { count, .. } => Some(Ok(Some(*count))),
+                    _ => None,
+                })?)
+            }
+            (Holistic(holistic), [counts, means, squares]) if is_deviation(holistic) => {
+                Ok(
+                    write_states_typed::<u64>(states, counts, |state| Some(Ok(Some(deviation(state)?.count))))?
+                        && write_states_typed::<f64>(states, means, |state| Some(Ok(Some(deviation(state)?.mean))))?
+                        && write_states_typed::<f64>(states, squares, |state| {
+                            Some(Ok(Some(deviation(state)?.dsquared)))
+                        })?,
+                )
+            }
+            _ => Ok(false),
+        };
+    }
+    match (kind, column.physical_type()) {
+        (CountStar | Count, PhysicalType::Int64) => write_states_typed::<i64>(states, column, |state| match state {
+            S::Count(n) => Some(Ok(Some(*n))),
+            _ => None,
+        }),
+        (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int128) => {
+            write_states_typed::<i128>(states, column, |state| match state {
+                S::Integer { count: 0, .. } => Some(Ok(None)),
+                S::Integer { sum, .. } => Some(Ok(Some(*sum))),
+                _ => None,
+            })
+        }
+        (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int64) => {
+            write_states_typed::<i64>(states, column, |state| match state {
+                S::Integer { count: 0, .. } => Some(Ok(None)),
+                S::Integer { sum, .. } => Some(narrow(*sum).map(Some)),
+                _ => None,
+            })
+        }
+        (SumDouble, PhysicalType::Double) => write_states_typed::<f64>(states, column, |state| match state {
+            S::Double { count: 0, .. } => Some(Ok(None)),
+            S::Double { sum, .. } => Some(Ok(Some(*sum))),
+            _ => None,
+        }),
+        _ => Ok(false),
+    }
+}
+
+/// [`AggregateFunction::finalize`] of each of `states` on the typed data of `column`, for counts,
+/// sums and averages whose result is of the type `finalize` makes. False for the others.
+fn finalize_states_typed(
+    kind: AggregateKind,
+    states: &[AggregateState],
+    return_type: &LogicalType,
+    input: Option<&LogicalType>,
+    column: &mut Vector,
+) -> Result<bool> {
+    use AggregateKind::*;
+    use AggregateState as S;
+    let max_width = pintaildb_common::types::decimal::MAX_WIDTH;
+    match kind {
+        CountStar | Count if *return_type == LogicalType::BIGINT => {
+            write_states_typed::<i64>(states, column, |state| match state {
+                S::Count(n) => Some(Ok(Some(*n))),
+                _ => None,
+            })
+        }
+        SumInteger | SumNoOverflow if *return_type == LogicalType::HUGEINT => {
+            write_states_typed::<i128>(states, column, |state| match state {
+                S::Integer { count: 0, .. } => Some(Ok(None)),
+                S::Integer { sum, .. } => Some(Ok(Some(*sum))),
+                _ => None,
+            })
+        }
+        SumDecimal => {
+            let Some((_, scale)) = return_type.decimal_properties() else {
+                return Ok(false);
+            };
+            if *return_type != LogicalType::decimal(max_width, scale) || column.physical_type() != PhysicalType::Int128
+            {
+                return Ok(false);
+            }
+            let limit = 10u128.pow(max_width as u32);
+            write_states_typed::<i128>(states, column, |state| match state {
+                S::Integer { count: 0, .. } => Some(Ok(None)),
+                S::Integer { sum, .. } if sum.unsigned_abs() >= limit => Some(Err(Error::new(
+                    ErrorKind::OutOfRange,
+                    format!("Overflow in SUM of DECIMAL: the result does not fit in DECIMAL({max_width})"),
+                ))),
+                S::Integer { sum, .. } => Some(Ok(Some(*sum))),
+                _ => None,
+            })
+        }
+        AvgInteger if *return_type == LogicalType::DOUBLE => {
+            write_states_typed::<f64>(states, column, |state| match state {
+                S::Integer { count: 0, .. } => Some(Ok(None)),
+                S::Integer { sum, count } => Some(Ok(Some(int_to_double(*sum) / *count as f64))),
+                _ => None,
+            })
+        }
+        AvgDecimal if *return_type == LogicalType::DOUBLE => {
+            let Some((_, scale)) = input.and_then(|t| t.decimal_properties()) else {
+                return Ok(false);
+            };
+            let power = uhuge_to_double(10u128.pow(scale as u32));
+            write_states_typed::<f64>(states, column, |state| match state {
+                S::Integer { count: 0, .. } => Some(Ok(None)),
+                S::Integer { sum, count } => Some(Ok(Some(int_to_double(*sum) / (*count as f64 * power)))),
+                _ => None,
+            })
+        }
+        SumDouble | AvgDouble if *return_type == LogicalType::DOUBLE => {
+            let average = kind == AvgDouble;
+            write_states_typed::<f64>(states, column, |state| match state {
+                S::Double { count: 0, .. } => Some(Ok(None)),
+                S::Double { sum, count } if average => Some(Ok(Some(*sum / *count as f64))),
+                S::Double { sum, .. } => Some(Ok(Some(*sum))),
+                _ => None,
+            })
+        }
+        Holistic(holistic) if is_deviation(holistic) && *return_type == LogicalType::DOUBLE => {
+            write_states_typed::<f64>(states, column, |state| Some(Ok(deviation(state)?.result(holistic))))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// [`StateFinalizer::finalize_vector`] of exported counts and sums, whose state is the number they finalize to
+/// (a count of rows, or the sum of at least one: an exported sum of none is NULL): copied from the typed data of the
+/// states into the result, with no state made per row; `None` for the other states and results.
+fn finalize_numbers(
+    kind: AggregateKind,
+    states: &Vector,
+    count: usize,
+    result_type: &LogicalType,
+) -> Result<Option<Vector>> {
+    use AggregateKind::*;
+    fn copy<S: NativeType, T: NativeType>(
+        states: &Vector,
+        count: usize,
+        result_type: &LogicalType,
+        convert: impl Fn(S) -> Result<T>,
+    ) -> Result<Option<Vector>> {
+        let unified = states.to_unified(count);
+        let data = unified.data::<S>();
+        let mut column = Vector::new(result_type.clone(), count.max(1));
+        let mut nulls = Vec::new();
+        let out = column.data_mut::<T>();
+        for (row, out) in out.iter_mut().enumerate().take(count) {
+            let at = unified.sel.get(row);
+            if unified.validity.is_valid(at) {
+                *out = convert(data[at])?;
+            } else {
+                nulls.push(row);
+            }
+        }
+        let validity = column.validity_mut();
+        for row in nulls {
+            validity.set_invalid(row);
+        }
+        Ok(Some(column))
+    }
+    let decimal_limit = || {
+        let max_width = pintaildb_common::types::decimal::MAX_WIDTH;
+        let scale = result_type.decimal_properties()?.1;
+        (*result_type == LogicalType::decimal(max_width, scale)).then(|| (10u128.pow(max_width as u32), max_width))
+    };
+    let overflow = |max_width| {
+        Error::new(
+            ErrorKind::OutOfRange,
+            format!("Overflow in SUM of DECIMAL: the result does not fit in DECIMAL({max_width})"),
+        )
+    };
+    match (kind, states.physical_type(), result_type.physical_type()) {
+        (CountStar | Count, PhysicalType::Int64, _) if *result_type == LogicalType::BIGINT => {
+            copy::<i64, i64>(states, count, result_type, Ok)
+        }
+        (SumInteger | SumNoOverflow, PhysicalType::Int128, _) if *result_type == LogicalType::HUGEINT => {
+            copy::<i128, i128>(states, count, result_type, Ok)
+        }
+        (SumInteger | SumNoOverflow, PhysicalType::Int64, _) if *result_type == LogicalType::HUGEINT => {
+            copy::<i64, i128>(states, count, result_type, |sum| Ok(i128::from(sum)))
+        }
+        (SumDecimal, PhysicalType::Int128, PhysicalType::Int128) => match decimal_limit() {
+            Some((limit, max_width)) => copy::<i128, i128>(states, count, result_type, |sum| {
+                if sum.unsigned_abs() >= limit {
+                    Err(overflow(max_width))
+                } else {
+                    Ok(sum)
+                }
+            }),
+            None => Ok(None),
+        },
+        (SumDecimal, PhysicalType::Int64, PhysicalType::Int128) => match decimal_limit() {
+            Some(_) => copy::<i64, i128>(states, count, result_type, |sum| Ok(i128::from(sum))),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// [`import_states_typed`] of the states that are STRUCTs of numbers: the averages' and the deviations'. A NULL
+/// field leaves what the empty state has, 0.
+fn import_structs_typed(
+    kind: AggregateKind,
+    vector: &Vector,
+    count: usize,
+) -> Option<(Vec<AggregateState>, Vec<usize>)> {
+    use AggregateKind::*;
+    use AggregateState as S;
+    fn field<T: NativeType + Default>(column: &Vector, count: usize) -> Vec<T> {
+        let unified = column.to_unified(count);
+        let data = unified.data::<T>();
+        (0..count)
+            .map(|row| {
+                let at = unified.sel.get(row);
+                if unified.validity.is_valid(at) {
+                    data[at]
+                } else {
+                    T::default()
+                }
+            })
+            .collect()
+    }
+    let known = match kind {
+        AvgInteger | AvgDecimal | AvgDouble => true,
+        Holistic(holistic) => is_deviation(holistic),
+        _ => false,
+    };
+    if !known {
+        return None;
+    }
+    let mut vector = vector.clone();
+    vector.flatten(count);
+    let physical: Vec<PhysicalType> = vector.struct_children().iter().map(Vector::physical_type).collect();
+    let integers = |counts: &Vector, sums: Vec<i128>| -> Vec<AggregateState> {
+        let counts = field::<u64>(counts, count);
+        let states = sums.into_iter().zip(counts);
+        states.map(|(sum, count)| S::Integer { sum, count }).collect()
+    };
+    let mut states = match (kind, vector.struct_children(), physical.as_slice()) {
+        (AvgInteger | AvgDecimal, [counts, sums], [PhysicalType::UInt64, PhysicalType::Int128]) => {
+            integers(counts, field::<i128>(sums, count))
+        }
+        (AvgInteger | AvgDecimal, [counts, sums], [PhysicalType::UInt64, PhysicalType::Int64]) => {
+            let sums = field::<i64>(sums, count).into_iter().map(i128::from);
+            integers(counts, sums.collect())
+        }
+        (AvgDouble, [counts, sums], [PhysicalType::UInt64, PhysicalType::Double]) => {
+            let states = field::<f64>(sums, count).into_iter().zip(field::<u64>(counts, count));
+            states.map(|(sum, count)| S::Double { sum, count }).collect()
+        }
+        (Holistic(_), [counts, means, squares], [PhysicalType::UInt64, PhysicalType::Double, PhysicalType::Double]) => {
+            let counts = field::<u64>(counts, count).into_iter();
+            let states = counts.zip(field::<f64>(means, count)).zip(field::<f64>(squares, count));
+            states
+                .map(|((count, mean), dsquared)| S::Deviation(Dev { count, mean, dsquared }))
+                .collect::<Vec<_>>()
+        }
+        _ => return None,
+    };
+    let validity = vector.validity();
+    let nulls: Vec<usize> = if validity.all_valid() {
+        Vec::new()
+    } else {
+        (0..count).filter(|&row| !validity.is_valid(row)).collect()
+    };
+    for &row in &nulls {
+        states[row] = kind.initial_state();
+    }
+    Some((states, nulls))
+}
+
+/// [`value_to_state_of`] of the first `count` rows of `vector`, a vector of exported states whose
+/// layout is a number or a STRUCT of numbers ([`export_states_typed`]), read from its typed data; and
+/// the rows that are NULL. `None` for the other states.
+fn import_states_typed(
+    kind: AggregateKind,
+    vector: &Vector,
+    count: usize,
+) -> Option<(Vec<AggregateState>, Vec<usize>)> {
+    use AggregateKind::*;
+    use AggregateState as S;
+    if vector.physical_type() == PhysicalType::Struct {
+        return import_structs_typed(kind, vector, count);
+    }
+    let unified = vector.to_unified(count);
+    let mut nulls = Vec::new();
+    let mut read = |make: &dyn Fn(usize) -> AggregateState, initial: AggregateState| -> Vec<AggregateState> {
+        (0..count)
+            .map(|row| {
+                let at = unified.sel.get(row);
+                if unified.validity.is_valid(at) {
+                    make(at)
+                } else {
+                    nulls.push(row);
+                    initial.clone()
+                }
+            })
+            .collect()
+    };
+    let states = match (kind, vector.physical_type()) {
+        (CountStar | Count, PhysicalType::Int64) => {
+            let data = unified.data::<i64>();
+            read(&|at| S::Count(data[at]), S::Count(0))
+        }
+        (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int128) => {
+            let data = unified.data::<i128>();
+            read(
+                &|at| S::Integer {
+                    sum: data[at],
+                    count: 1,
+                },
+                kind.initial_state(),
+            )
+        }
+        (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int64) => {
+            let data = unified.data::<i64>();
+            read(
+                &|at| S::Integer {
+                    sum: i128::from(data[at]),
+                    count: 1,
+                },
+                kind.initial_state(),
+            )
+        }
+        (SumDouble, PhysicalType::Double) => {
+            let data = unified.data::<f64>();
+            read(
+                &|at| S::Double {
+                    sum: data[at],
+                    count: 1,
+                },
+                kind.initial_state(),
+            )
+        }
+        _ => return None,
+    };
+    Some((states, nulls))
+}
+
+/// An integral state field of type `ty` (BIGINT or HUGEINT).
+fn integer_of(value: i128, ty: &LogicalType) -> Result<Value> {
+    if ty.id() == LogicalTypeId::BigInt {
+        let value = i64::try_from(value).map_err(|_| {
+            Error::new(
+                ErrorKind::OutOfRange,
+                format!("Overflow in aggregate state: {value} does not fit in a BIGINT"),
+            )
+        })?;
+        return Ok(Value::bigint(value));
+    }
+    Ok(Value::hugeint(value))
+}
+
+/// `AggregateStateSerialization::DeserializeStates`: the state a value of its layout holds. A
+/// NULL state, and a NULL field, leave the empty state as it is.
+fn value_to_state(kind: AggregateKind, value: &Value, ty: &LogicalType) -> Result<AggregateState> {
+    value_to_state_of(kind, value, &ty.state_layout())
+}
+
+/// [`value_to_state`] with the layout of the state type worked out already, for many values of one type.
+fn value_to_state_of(kind: AggregateKind, value: &Value, layout: &LogicalType) -> Result<AggregateState> {
+    use AggregateKind::*;
+    use AggregateState as S;
+    let mut state = kind.initial_state();
+    if value.is_null() {
+        return Ok(state);
+    }
+    // the value of the state, as a value of its layout rather than of the state type
+    let value = &Value::new(layout.clone(), value.data().clone())?;
+    if let Holistic(_) = kind {
+        return Ok(S::Exported(Box::new(value.clone())));
+    }
+    let integer = |value: &Value| value.as_i128().ok_or_else(state_failure);
+    let double = |value: &Value| match value.data() {
+        ValueData::Double(d) => Ok(*d),
+        _ => Err(state_failure()),
+    };
+    match (&mut state, value.data()) {
+        (S::Count(n), _) => *n = i64::try_from(integer(value)?).map_err(|_| state_failure())?,
+        (S::Integer { .. } | S::Double { .. }, ValueData::Struct(fields)) if is_avg(kind) => {
+            let [seen, total] = fields.as_slice() else {
+                return Err(state_failure());
+            };
+            let seen = if seen.is_null() {
+                0
+            } else {
+                u64::try_from(integer(seen)?).map_err(|_| state_failure())?
+            };
+            match &mut state {
+                S::Integer { sum, count } => {
+                    *count = seen;
+                    if !total.is_null() {
+                        *sum = integer(total)?;
+                    }
+                }
+                S::Double { sum, count } => {
+                    *count = seen;
+                    if !total.is_null() {
+                        *sum = double(total)?;
+                    }
+                }
+                _ => unreachable!("an average state"),
+            }
+        }
+        (S::Integer { sum, count }, _) => {
+            *sum = integer(value)?;
+            *count = 1;
+        }
+        (S::Double { sum, count }, _) => {
+            *sum = double(value)?;
+            *count = 1;
+        }
+        (S::Extreme(current), _) => {
+            let key = value_keys(&Vector::constant(value), 1)?
+                .pop()
+                .ok_or_else(state_failure)?;
+            *current = Some(Box::new((key, value.clone())));
+        }
+        (S::Value(current), ValueData::Struct(fields)) if matches!(kind, First | Last | AnyValue) => {
+            let [inner] = fields.as_slice() else {
+                return Err(state_failure());
+            };
+            *current = Some(Box::new(inner.clone()));
+        }
+        (S::List(current), ValueData::List(items)) => *current = Some(items.clone()),
+        _ => return Err(state_failure()),
+    }
+    Ok(state)
+}
+
+/// A state as bytes, the value of an `AGGREGATE_STATE`: a tag and what the state holds.
+fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
+    let (tag, first, second) = match state {
+        AggregateState::Count(n) => (0, Value::bigint(*n), Value::sql_null()),
+        AggregateState::Integer { sum, count } => (1, Value::hugeint(*sum), Value::ubigint(*count)),
+        AggregateState::Double { sum, count } => (2, Value::double(*sum), Value::ubigint(*count)),
+        AggregateState::Extreme(Some(extreme)) => (3, Value::blob(extreme.0.clone()), extreme.1.clone()),
+        AggregateState::Extreme(None) => (4, Value::sql_null(), Value::sql_null()),
+        AggregateState::Value(Some(value)) => (5, Value::clone(value), Value::sql_null()),
+        AggregateState::Value(None) => (6, Value::sql_null(), Value::sql_null()),
+        AggregateState::List(Some(values)) => (7, values_list(values)?, Value::sql_null()),
+        AggregateState::List(None) => (8, Value::sql_null(), Value::sql_null()),
+        AggregateState::Rows(rows) => (9, values_list(rows)?, Value::sql_null()),
+        AggregateState::Deviation(_)
+        | AggregateState::Integers(_)
+        | AggregateState::Exported(_)
+        | AggregateState::User(_) => {
+            return Err(state_failure());
+        }
+    };
+    let fields = vec![
+        ("tag".to_string(), Value::utinyint(tag)),
+        ("first".to_string(), first),
+        ("second".to_string(), second),
+    ];
+    Ok(BinarySerializer::serialize(
+        &Value::struct_value(fields),
+        SerializationOptions::default(),
+    ))
+}
+
+fn values_list(values: &[Value]) -> Result<Value> {
+    let child = values
+        .first()
+        .map_or(LogicalType::SQLNULL, |v| v.logical_type().clone());
+    Value::list(child, values.to_vec())
+}
+
+fn state_failure() -> Error {
+    Error::new(ErrorKind::InvalidInput, "Invalid aggregate state")
+}
+
+/// The state that [`encode_state`] wrote.
+fn decode_state(bytes: &[u8]) -> Result<AggregateState> {
+    let value: Value = BinaryDeserializer::deserialize(bytes)?;
+    let ValueData::Struct(fields) = value.data() else {
+        return Err(state_failure());
+    };
+    let [tag, first, second] = fields.as_slice() else {
+        return Err(state_failure());
+    };
+    let list = |value: &Value| -> Result<Vec<Value>> {
+        match value.data() {
+            ValueData::List(items) => Ok(items.clone()),
+            _ => Err(state_failure()),
+        }
+    };
+    let count = || second.as_i128().unwrap_or(0) as u64;
+    Ok(match tag.as_i128() {
+        Some(0) => AggregateState::Count(first.as_i128().unwrap_or(0) as i64),
+        Some(1) => AggregateState::Integer {
+            sum: first.as_i128().unwrap_or(0),
+            count: count(),
+        },
+        Some(2) => AggregateState::Double {
+            sum: match first.data() {
+                ValueData::Double(sum) => *sum,
+                _ => return Err(state_failure()),
+            },
+            count: count(),
+        },
+        Some(3) => match first.data() {
+            ValueData::Bytes(key) => AggregateState::Extreme(Some(Box::new((key.clone(), second.clone())))),
+            _ => return Err(state_failure()),
+        },
+        Some(4) => AggregateState::Extreme(None),
+        Some(5) => AggregateState::Value(Some(Box::new(first.clone()))),
+        Some(6) => AggregateState::Value(None),
+        Some(7) => AggregateState::List(Some(list(first)?)),
+        Some(8) => AggregateState::List(None),
+        Some(9) => AggregateState::Rows(list(first)?),
+        _ => return Err(state_failure()),
+    })
+}
+
+/// `StateCombine`
+pub fn combine_states(kind: AggregateKind, left: AggregateState, right: AggregateState) -> Result<AggregateState> {
+    use AggregateState as S;
+    let overflow = || Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine");
+    if kind == AggregateKind::User {
+        return super::udf::combine_user_states(left, right);
+    }
+    Ok(match (left, right) {
+        (S::Count(a), S::Count(b)) => S::Count(a.checked_add(b).ok_or_else(overflow)?),
+        (S::Integer { sum: a, count: x }, S::Integer { sum: b, count: y }) => S::Integer {
+            sum: a.checked_add(b).ok_or_else(overflow)?,
+            count: x.checked_add(y).ok_or_else(overflow)?,
+        },
+        (S::Double { sum: a, count: x }, S::Double { sum: b, count: y }) => S::Double {
+            sum: a + b,
+            count: x.checked_add(y).ok_or_else(overflow)?,
+        },
+        (S::Extreme(None), other) | (other, S::Extreme(None)) => other,
+        (S::Extreme(Some(a)), S::Extreme(Some(b))) => {
+            let keep_left = if kind == AggregateKind::Min {
+                a.0 <= b.0
+            } else {
+                a.0 >= b.0
+            };
+            S::Extreme(Some(if keep_left { a } else { b }))
+        }
+        (S::Value(None), other) | (other, S::Value(None)) => other,
+        (S::Value(Some(a)), S::Value(Some(b))) => match kind {
+            AggregateKind::Last => S::Value(Some(b)),
+            AggregateKind::SumBignum => {
+                return Err(crate::unported("combining states of the sum of BIGNUMs"));
+            }
+            _ => S::Value(Some(a)),
+        },
+        (S::List(None), other) | (other, S::List(None)) => other,
+        (S::List(Some(mut a)), S::List(Some(b))) => {
+            a.extend(b);
+            S::List(Some(a))
+        }
+        (S::Rows(mut a), S::Rows(b)) => {
+            a.extend(b);
+            S::Rows(a)
+        }
+        (S::Deviation(mut a), S::Deviation(b)) => {
+            a.combine(&b)?;
+            S::Deviation(a)
+        }
+        (S::Integers(mut a), S::Integers(b)) => {
+            a.extend(b);
+            S::Integers(a)
+        }
+        // a group before its first rows, of an aggregate whose state is then one of numbers
+        (S::Rows(rows), other) | (other, S::Rows(rows)) if rows.is_empty() => other,
+        _ => return Err(state_failure()),
+    })
+}
+
+/// The aggregate an `AGGREGATE_STATE` type is of.
+fn state_function(ty: &LogicalType) -> Result<Arc<AggregateFunction>> {
+    Ok(resolve_state(ty)?.0)
+}
+
+/// The aggregate an `AGGREGATE_STATE` type is of, and its result. A state read from a database file says only the
+/// function's name and the types it was bound with, so the aggregate is bound again (`BindExportedAggregate`).
+pub fn resolve_state(ty: &LogicalType) -> Result<(Arc<AggregateFunction>, LogicalType)> {
+    use crate::planner::expression::BoundExpr;
+    let (name, overload, arguments, result) = ty.aggregate_state_info().ok_or_else(state_failure)?;
+    let set = super::BuiltinFunctions::get()
+        .aggregate(name)
+        .ok_or_else(state_failure)?;
+    if overload != pintaildb_common::types::UNRESOLVED_OVERLOAD {
+        let function = set
+            .functions
+            .get(overload as usize)
+            .cloned()
+            .ok_or_else(state_failure)?;
+        return Ok((function, result.clone()));
+    }
+    let constants = ty.aggregate_state_constants();
+    let placeholders = arguments
+        .iter()
+        .enumerate()
+        .map(|(at, argument)| match constants.get(at).cloned().flatten() {
+            Some(constant) if argument.id() == LogicalTypeId::Any => BoundExpr::constant(constant),
+            Some(constant) => BoundExpr::constant(constant).cast_to(argument, false),
+            None if argument.id() == LogicalTypeId::Any => BoundExpr::constant(Value::sql_null()),
+            None => BoundExpr::constant(Value::null(argument.clone())),
+        })
+        .collect();
+    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    // an argument kept as ANY binds to NULL: the result of a state that is its result (or holds it) is its layout's
+    let mut result = bound.return_type;
+    if result.id() == LogicalTypeId::SqlNull {
+        let layout = ty.state_layout();
+        result = match bound.function.kind {
+            AggregateKind::Min | AggregateKind::Max | AggregateKind::List => layout,
+            AggregateKind::First | AggregateKind::Last | AggregateKind::AnyValue => layout
+                .struct_children()
+                .first()
+                .map_or(result, |(_, child)| child.clone()),
+            _ => result,
+        };
+    }
+    Ok((bound.function, result))
+}
+
+fn state_bytes(value: &Value) -> Result<&[u8]> {
+    match value.data() {
+        ValueData::Bytes(bytes) => Ok(bytes),
+        _ => Err(state_failure()),
+    }
+}
+
+/// The state a value of the `AGGREGATE_STATE` type `ty` holds, in either form.
+fn read_state(kind: AggregateKind, value: &Value, ty: &LogicalType) -> Result<AggregateState> {
+    if ty.is_aggregate_state() {
+        value_to_state(kind, value, ty)
+    } else {
+        decode_state(state_bytes(value)?)
+    }
+}
+
+/// A state as a value of the `AGGREGATE_STATE` type `ty`, in its form.
+pub fn write_state(kind: AggregateKind, state: &AggregateState, ty: &LogicalType) -> Result<Value> {
+    if ty.is_aggregate_state() {
+        state_to_value(kind, state, ty)
+    } else {
+        Value::new(ty.clone(), ValueData::Bytes(encode_state(state)?))
+    }
+}
+
+/// `finalize`: the result of the aggregate from a state.
+pub fn finalize_state(value: &Value, ty: &LogicalType) -> Result<Value> {
+    StateFinalizer::new(ty).finalize(value)
+}
+
+/// [`finalize_state`] for the values of one state type, as `finalize(state)` takes them a vector at a time: the
+/// aggregate the type names and the layout of its states are found once, when the first value needs them.
+pub struct StateFinalizer<'a> {
+    ty: &'a LogicalType,
+    /// the aggregate, its result type and the layout of its states
+    resolved: std::cell::OnceCell<(Arc<AggregateFunction>, LogicalType, LogicalType)>,
+}
+
+impl<'a> StateFinalizer<'a> {
+    pub fn new(ty: &'a LogicalType) -> Self {
+        Self {
+            ty,
+            resolved: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The aggregate the state type names, its result type and the layout of its states, found once.
+    fn resolved(&self) -> Result<&(Arc<AggregateFunction>, LogicalType, LogicalType)> {
+        Ok(match self.resolved.get() {
+            Some(resolved) => resolved,
+            None => {
+                let (function, result) = resolve_state(self.ty)?;
+                self.resolved.get_or_init(|| (function, result, self.ty.state_layout()))
+            }
+        })
+    }
+
+    /// [`finalize`](Self::finalize) of the first `count` rows of `states` into `result`, on the vectors' typed data,
+    /// for the exported states of counts and sums. False, with `result` untouched, for the other states, which are
+    /// finalized a value at a time.
+    pub fn finalize_vector(&self, states: &Vector, count: usize, result: &mut Vector) -> Result<bool> {
+        let ty = self.ty;
+        if !ty.is_aggregate_state() || !ty.aggregate_state_orders().is_empty() {
+            return Ok(false);
+        }
+        let (.., arguments, _) = ty.aggregate_state_info().ok_or_else(state_failure)?;
+        let (function, result_type, _) = self.resolved()?;
+        if function.user.is_some() || function.export.is_some() || result.logical_type() != result_type {
+            return Ok(false);
+        }
+        if let Some(column) = finalize_numbers(function.kind, states, count, result_type)? {
+            *result = column;
+            return Ok(true);
+        }
+        let Some((imported, nulls)) = import_states_typed(function.kind, states, count) else {
+            return Ok(false);
+        };
+        let mut column = Vector::new(result_type.clone(), count.max(1));
+        if !finalize_states_typed(function.kind, &imported, result_type, arguments.first(), &mut column)? {
+            return Ok(false);
+        }
+        // a NULL state finalizes to NULL, a count's included
+        let validity = column.validity_mut();
+        for row in nulls {
+            validity.set_invalid(row);
+        }
+        *result = column;
+        Ok(true)
+    }
+
+    pub fn finalize(&self, value: &Value) -> Result<Value> {
+        let ty = self.ty;
+        if !ty.aggregate_state_orders().is_empty() {
+            return finalize_sorted(value, ty);
+        }
+        let (.., arguments, _) = ty.aggregate_state_info().ok_or_else(state_failure)?;
+        let (function, result, layout) = self.resolved()?;
+        if value.is_null() {
+            return Ok(Value::null(result.clone()));
+        }
+        // a state of C++'s layout of an aggregate pintail computes from its rows, with what its arguments were bound to
+        if let AggregateKind::Holistic(holistic) = function.kind
+            && ty.is_aggregate_state()
+        {
+            let layout = Value::new(layout.clone(), value.data().clone())?;
+            return super::holistic_states::finalize(holistic, &layout, result, ty.aggregate_state_constants());
+        }
+        let state = if ty.is_aggregate_state() {
+            value_to_state_of(function.kind, value, layout)?
+        } else {
+            read_state(function.kind, value, ty)?
+        };
+        function.finalize(&state, result, arguments.first())
+    }
+}
+
+/// `SortedAggregateFunction::Finalize` of an exported state: the buffered rows sorted by their keys, then given to
+/// the aggregate in that order. The argument columns come first in a row, and are read as the signature's types;
+/// an argument bound to a constant is that constant.
+fn finalize_sorted(value: &Value, ty: &LogicalType) -> Result<Value> {
+    use crate::planner::expression::BoundExpr;
+    let (name, _, arguments, _) = ty.aggregate_state_info().ok_or_else(state_failure)?;
+    let constants = ty.aggregate_state_constants();
+    let set = super::BuiltinFunctions::get()
+        .aggregate(name)
+        .ok_or_else(state_failure)?;
+    // an ANY argument is of the type of its buffered column
+    let columns: Vec<LogicalType> = ty
+        .state_layout()
+        .child_type()
+        .map(|row| row.struct_children().iter().map(|(_, t)| t.clone()).collect())
+        .unwrap_or_default();
+    let arguments: Vec<LogicalType> = arguments
+        .iter()
+        .enumerate()
+        .map(|(at, argument)| match (argument.id(), columns.get(at)) {
+            (LogicalTypeId::Any, Some(column)) => column.clone(),
+            _ => argument.clone(),
+        })
+        .collect();
+    let placeholders = arguments
+        .iter()
+        .enumerate()
+        .map(|(at, argument)| match constants.get(at).cloned().flatten() {
+            Some(constant) => BoundExpr::constant(constant).cast_to(argument, false),
+            None => BoundExpr::constant(Value::null(argument.clone())),
+        })
+        .collect();
+    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false)?;
+    // an empty buffer (NULL) is the aggregate of no rows: count's is 0
+    let empty = Vec::new();
+    let items = match value.data() {
+        ValueData::List(items) => items,
+        _ => &empty,
+    };
+    // `SortedAggregateFunction::SortRows`: stable, by each key in turn
+    let orders = ty.aggregate_state_orders();
+    let column = |item: &Value, at: u32| match item.data() {
+        ValueData::Struct(fields) => fields.get(at as usize).cloned().unwrap_or_else(Value::sql_null),
+        _ => Value::sql_null(),
+    };
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let mut failure = None;
+    order.sort_by(|&a, &b| {
+        for key in orders {
+            let (x, y) = (column(&items[a], key.column), column(&items[b], key.column));
+            let ordering = match (x.is_null(), y.is_null()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => {
+                    if key.nulls_first {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                }
+                (false, true) => {
+                    if key.nulls_first {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    }
+                }
+                (false, false) => {
+                    let ordering = super::holistic::compare(&x, &y, x.logical_type()).unwrap_or_else(|error| {
+                        failure.get_or_insert(error);
+                        std::cmp::Ordering::Equal
+                    });
+                    if key.descending { ordering.reverse() } else { ordering }
+                }
+            };
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    // the arguments of each row, as the aggregate takes them
+    let argument_of = |item: &Value, at: usize, ty: &LogicalType| -> Result<Value> {
+        let value = match constants.get(at).cloned().flatten() {
+            Some(constant) => constant,
+            None => column(item, at as u32),
+        };
+        if value.logical_type() == ty || ty.id() == LogicalTypeId::Any {
+            Ok(value)
+        } else {
+            crate::execution::parquet::cast_value(&value, ty)
+        }
+    };
+    let function = bound.function.clone();
+    let mut states = vec![function.kind.initial_state()];
+    if let Some(child) = bound.children.first() {
+        let input_type = child.return_type.clone();
+        let packed = matches!(function.kind, AggregateKind::Holistic(_)) && arguments.len() > 1;
+        let mut input = Vector::new(input_type.clone(), order.len().max(1));
+        for (row, &at) in order.iter().enumerate() {
+            let value = if packed {
+                let fields = input_type
+                    .struct_children()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, field))| argument_of(&items[at], i, field))
+                    .collect::<Result<Vec<_>>>()?;
+                Value::new(input_type.clone(), ValueData::Struct(fields))?
+            } else {
+                argument_of(&items[at], 0, &input_type)?
+            };
+            input.set_value(row, &value)?;
+        }
+        let rows: Vec<(usize, usize)> = (0..order.len()).map(|row| (row, 0)).collect();
+        function.update(Some(&input), order.len(), &rows, &mut states)?;
+    } else {
+        let rows: Vec<(usize, usize)> = (0..order.len()).map(|row| (row, 0)).collect();
+        function.update(None, order.len(), &rows, &mut states)?;
+    }
+    function.finalize(&states[0], &bound.return_type, arguments.first())
+}
+
+/// `combine` and `combine_aggr`: a state of the rows of two others.
+pub fn combine_state_values(left: &Value, right: &Value, ty: &LogicalType) -> Result<Value> {
+    // `AggregateStateCombine`: a NULL state is an empty one, and two of them stay NULL
+    if left.is_null() && right.is_null() {
+        return Ok(Value::null(ty.clone()));
+    }
+    // the buffers of an ordered aggregate together: they are sorted when finalized, which merges their orders
+    if !ty.aggregate_state_orders().is_empty() {
+        let mut rows = Vec::new();
+        for side in [left, right] {
+            if let ValueData::List(items) = side.data() {
+                rows.extend(items.iter().cloned());
+            }
+        }
+        return Value::new(ty.clone(), ValueData::List(rows));
+    }
+    let function = state_function(ty)?;
+    if !ty.is_aggregate_state() && (left.is_null() || right.is_null()) {
+        return Ok(if left.is_null() { right } else { left }.clone());
+    }
+    let (left_state, right_state) = (
+        read_state(function.kind, left, ty)?,
+        read_state(function.kind, right, ty)?,
+    );
+    // the states C++ keeps for an aggregate pintail computes from its rows, which may need what the arguments
+    // were bound to
+    if let AggregateKind::Holistic(holistic) = function.kind
+        && ty.is_aggregate_state()
+    {
+        let layout = ty.state_layout();
+        let as_layout = |state: AggregateState| match state {
+            AggregateState::Exported(value) => Ok(*value),
+            AggregateState::Rows(rows) => super::holistic_states::from_rows(holistic, &rows, &layout),
+            _ => Err(state_failure()),
+        };
+        let combined = super::holistic_states::combine(
+            holistic,
+            &as_layout(left_state)?,
+            &as_layout(right_state)?,
+            &layout,
+            ty.aggregate_state_constants(),
+        )?;
+        return write_state(function.kind, &AggregateState::Exported(Box::new(combined)), ty);
+    }
+    let combined = combine_states(function.kind, left_state, right_state)?;
+    write_state(function.kind, &combined, ty)
+}
+
+/// The aggregate of the states `combine_aggr` combines, when it adds them up as numbers on the way in
+/// ([`AggregateFunction::add_states`]) rather than keep them to the end: the states of C++'s layout of counts, sums,
+/// averages and deviations. It depends only on the type of the states, so every state of an aggregate is of one form.
+fn added_states(ty: &LogicalType) -> Result<Option<AggregateKind>> {
+    use AggregateKind::*;
+    if !ty.is_aggregate_state() || !ty.aggregate_state_orders().is_empty() {
+        return Ok(None);
+    }
+    let kind = state_function(ty)?.kind;
+    let added = match (kind, ty.physical_type()) {
+        (CountStar | Count, PhysicalType::Int64)
+        | (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int128 | PhysicalType::Int64)
+        | (SumDouble, PhysicalType::Double)
+        | (AvgInteger | AvgDecimal | AvgDouble, PhysicalType::Struct) => true,
+        (Holistic(holistic), PhysicalType::Struct) => is_deviation(holistic),
+        _ => false,
+    };
+    Ok(added.then_some(kind))
+}
+
+/// A state combined with itself `times` times, at least once: [`repeat_state`] of the states [`added_states`] names.
+fn repeat_numbers(kind: AggregateKind, state: AggregateState, times: i64) -> Result<AggregateState> {
+    use AggregateState as S;
+    let overflow = || {
+        let message = if is_avg(kind) {
+            "Overflow in repeated aggregate state combine"
+        } else {
+            "Overflow in aggregate state combine"
+        };
+        Error::new(ErrorKind::OutOfRange, message)
+    };
+    Ok(match state {
+        S::Count(n) => S::Count(n.checked_mul(times).ok_or_else(overflow)?),
+        S::Integer { sum, count } => S::Integer {
+            sum: sum.checked_mul(i128::from(times)).ok_or_else(overflow)?,
+            count: count.checked_mul(times as u64).ok_or_else(overflow)?,
+        },
+        // by doubling, which rounds as `repeat_state` does
+        state => {
+            let (mut result, mut power, mut left) = (None, state, times);
+            loop {
+                if left & 1 == 1 {
+                    result = Some(match result {
+                        None => power.clone(),
+                        Some(result) => combine_states(kind, result, power.clone()).map_err(|_| overflow())?,
+                    });
+                }
+                left >>= 1;
+                if left == 0 {
+                    break result.ok_or_else(state_failure)?;
+                }
+                power = combine_states(kind, power.clone(), power).map_err(|_| overflow())?;
+            }
+        }
+    })
+}
+
+/// `CombineAggrFinalize` of a group no state was combined into: the empty state, which is NULL
+/// for the states of pintail's own form.
+pub fn empty_state_value(ty: &LogicalType) -> Result<Value> {
+    if !ty.is_aggregate_state() || !ty.aggregate_state_orders().is_empty() {
+        return Ok(Value::null(ty.clone()));
+    }
+    let kind = state_function(ty)?.kind;
+    write_state(kind, &kind.initial_state(), ty)
+}
+
+/// A state combined with itself `times` times, by doubling. States that keep their rows can't
+/// hold more than this many.
+const MAX_REPEATED_ROWS: u128 = 100_000_000;
+
+pub fn repeat_state(state: &Value, times: i128, ty: &LogicalType) -> Result<Value> {
+    if times == 0 || state.is_null() {
+        return Ok(Value::null(ty.clone()));
+    }
+    let kind = state_function(ty)?.kind;
+    if let AggregateState::Rows(rows) = read_state(kind, state, ty)?
+        && (rows.len() as u128).saturating_mul(times as u128) > MAX_REPEATED_ROWS
+    {
+        return Err(Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine"));
+    }
+    // a state that buffers its values (a quantile's) grows with every repetition
+    if let ValueData::List(items) = state.data()
+        && ty.is_aggregate_state()
+        && (items.len() as u128).saturating_mul(times as u128) > MAX_REPEATED_ROWS
+    {
+        return Err(Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine"));
+    }
+    // `RepeatedCombine` of the averages that have one: an overflow is one of the repetition
+    let averages = matches!(
+        kind,
+        AggregateKind::AvgInteger
+            | AggregateKind::AvgDouble
+            | AggregateKind::AvgDecimal
+            | AggregateKind::Holistic(super::holistic::Holistic::AvgTimestamp | super::holistic::Holistic::AvgInterval)
+    );
+    let repeated = |error: Error| {
+        if averages && error.message == "Overflow in aggregate state combine" {
+            Error::new(ErrorKind::OutOfRange, "Overflow in repeated aggregate state combine")
+        } else {
+            error
+        }
+    };
+    let mut result = Value::null(ty.clone());
+    let mut power = state.clone();
+    let mut left = times;
+    while left > 0 {
+        if left & 1 == 1 {
+            result = combine_state_values(&result, &power, ty).map_err(repeated)?;
+        }
+        left >>= 1;
+        if left > 0 {
+            power = combine_state_values(&power, &power, ty).map_err(repeated)?;
+        }
+    }
+    Ok(result)
+}
+
+/// A constant parameter of `to_aggregate_state`, as a value of the type of its argument in the signature (what the
+/// argument is bound to: string_agg's separator is a VARCHAR, approx_quantile's fraction a FLOAT).
+fn constant_of(value: Value, argument: Option<&LogicalType>) -> Result<Value> {
+    match argument {
+        Some(ty) if ty.id() != LogicalTypeId::Any && value.logical_type() != ty => {
+            crate::execution::parquet::cast_value(&value, ty)
+        }
+        _ => Ok(value),
+    }
+}
+
+/// `ExportAggregateFunction::Bind`: the aggregate gives its state.
+pub fn export_state(
+    function: &AggregateFunction,
+    return_type: &LogicalType,
+    arguments: &[LogicalType],
+    constants: Vec<Option<Value>>,
+) -> Result<(AggregateFunction, LogicalType)> {
+    let not_exportable = || {
+        Error::new(
+            ErrorKind::Binder,
+            format!("Cannot use EXPORT_STATE for non-combinable function {}", function.name),
+        )
+    };
+    // the aggregates C++ gives no state type (`HasGetStateTypeCallback`)
+    if let AggregateKind::Holistic(
+        super::holistic::Holistic::Histogram
+        | super::holistic::Holistic::HistogramBins
+        | super::holistic::Holistic::HistogramExact
+        | super::holistic::Holistic::Mode
+        | super::holistic::Holistic::Entropy
+        | super::holistic::Holistic::BitstringAgg,
+    ) = function.kind
+    {
+        return Err(Error::new(
+            ErrorKind::NotImplemented,
+            format!(
+                "Aggregate function {} does not have a state type callback defined - cannot export state",
+                function.name
+            ),
+        ));
+    }
+    let set = super::BuiltinFunctions::get()
+        .aggregate(&function.name)
+        .ok_or_else(not_exportable)?;
+    let overload = set
+        .functions
+        .iter()
+        .position(|f| f.kind == function.kind)
+        .ok_or_else(not_exportable)?;
+    let ty = match state_layout(function.kind, arguments, return_type) {
+        // `EncodeStateParameters`: an argument the aggregate takes as ANY stays ANY
+        Some(layout) => {
+            let recorded = arguments
+                .iter()
+                .zip(&function.arguments)
+                .map(|(bound, declared)| {
+                    // the aggregates pintail computes from their rows bind their ANY parameters to the types they get,
+                    // as C++'s binds of them do
+                    let holistic = matches!(function.kind, AggregateKind::Holistic(_))
+                        && function.kind != AggregateKind::Holistic(super::holistic::Holistic::ApproxCountDistinct);
+                    if declared.id() == LogicalTypeId::Any && !holistic {
+                        declared
+                    } else {
+                        bound
+                    }
+                    .clone()
+                })
+                .collect();
+            LogicalType::aggregate_state_of(&layout, &function.name, overload as u32, recorded, return_type.clone())
+                .with_state_constants(constants)
+        }
+        None => LogicalType::aggregate_state(&function.name, overload as u32, arguments.to_vec(), return_type.clone()),
+    };
+    let exported = AggregateFunction {
+        name: function.name.clone(),
+        arguments: function.arguments.clone(),
+        return_type: ty.clone(),
+        kind: function.kind,
+        export: Some(ty.clone()),
+        user: function.user.clone(),
+        proven_no_overflow: false,
+    };
+    Ok((exported, ty))
+}
+
+// Ported from `BindToAggregateState` and `BindExportedAggregate` of
+// cpp-baseline/src/function/scalar/system/aggregate_export.cpp @ rust-port-baseline
+
+/// `to_aggregate_state(data, name, signature[, constant_parameters[, order_by]])`: `data` as a
+/// state of the aggregate `name` bound with the types of `signature`. `resolve_type` reads a
+/// type from its name.
+pub fn bind_to_aggregate_state(
+    mut children: Vec<crate::planner::expression::BoundExpr>,
+    resolve_type: &dyn Fn(&str) -> Result<LogicalType>,
+) -> Result<crate::planner::expression::BoundExpr> {
+    use crate::execution::expression_executor::evaluate_scalar;
+    use crate::planner::expression::BoundExpr;
+    let binder = |message: String| Error::new(ErrorKind::Binder, message);
+    if !(3..=5).contains(&children.len()) {
+        let types: Vec<String> = children.iter().map(|c| c.return_type.to_string()).collect();
+        return Err(binder(format!(
+            "No function matches the given name and argument types 'to_aggregate_state({})'. You might need to add \
+             explicit type casts.",
+            types.join(", ")
+        )));
+    }
+    for child in &children[1..] {
+        if !child.is_foldable() {
+            return Err(binder(
+                "to_aggregate_state: the aggregate name, signature and constant parameters must be constant".into(),
+            ));
+        }
+    }
+    let non_null = |child: &BoundExpr, what: &str| -> Result<Value> {
+        let value = evaluate_scalar(child)?;
+        if value.is_null() {
+            return Err(binder(format!("to_aggregate_state: the {what} cannot be NULL")));
+        }
+        Ok(value)
+    };
+    // the name may come as any type that casts to VARCHAR, a VARIANT among them
+    let name = non_null(
+        &children[1].clone().cast_to(&LogicalType::VARCHAR, false),
+        "aggregate name",
+    )?
+    .try_to_string()?;
+    let signature = non_null(&children[2], "signature")?;
+    let ValueData::List(entries) = signature.data() else {
+        if signature.logical_type().id() == LogicalTypeId::Variant {
+            return Err(binder(
+                "to_aggregate_state: the signature must be a list of types".into(),
+            ));
+        }
+        let types: Vec<String> = children.iter().map(|c| c.return_type.to_string()).collect();
+        return Err(binder(format!(
+            "No function matches the given name and argument types 'to_aggregate_state({})'. You might need to add \
+             explicit type casts.",
+            types.join(", ")
+        )));
+    };
+    // `ParseSignatureType`
+    let mut argument_types = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.is_null() {
+            return Err(binder(
+                "to_aggregate_state: the signature cannot contain NULL values".into(),
+            ));
+        }
+        let ty = match entry.data() {
+            // a type by its name, or a TYPE value (`make_type`)
+            ValueData::Bytes(_)
+                if matches!(entry.logical_type().id(), LogicalTypeId::Varchar | LogicalTypeId::Type) =>
+            {
+                let name = entry.try_to_string()?;
+                if name.eq_ignore_ascii_case("ANY") {
+                    LogicalType::new(LogicalTypeId::Any)
+                } else {
+                    resolve_type(&name)?
+                }
+            }
+            _ => {
+                return Err(binder(
+                    "to_aggregate_state: the signature must be a list of types".into(),
+                ));
+            }
+        };
+        argument_types.push(ty);
+    }
+    // `ParseOrderBys`: the ORDER BY of an ordered aggregate's state, by the columns of its buffered rows
+    let order_value = if children.len() > 4 {
+        evaluate_scalar(&children[4])?
+    } else {
+        Value::sql_null()
+    };
+    let mut orders: Vec<pintaildb_common::types::StateOrder> = Vec::new();
+    if children.len() > 4 {
+        let state_type = &children[0].return_type;
+        let column_count = match state_type.child_type() {
+            Some(row) if state_type.id() == LogicalTypeId::List && row.id() == LogicalTypeId::Struct => {
+                row.struct_children().len()
+            }
+            _ => {
+                return Err(binder(
+                    "to_aggregate_state: an ordered aggregate state value must be a LIST of STRUCTs (the buffer of \
+                     values), e.g. [{'v0': ...}, ...]"
+                        .into(),
+                ));
+            }
+        };
+        if argument_types.is_empty() {
+            return Err(binder(format!(
+                "to_aggregate_state: aggregate \"{name}\" has no arguments and cannot have an ordered aggregate state"
+            )));
+        }
+        if argument_types.len() > column_count {
+            return Err(binder(format!(
+                "to_aggregate_state: argument count {} exceeds the number of state columns ({column_count})",
+                argument_types.len()
+            )));
+        }
+        if order_value.is_null() {
+            return Err(binder(
+                "to_aggregate_state: an ordered aggregate state must have at least one ORDER BY key".into(),
+            ));
+        }
+        let ValueData::List(entries) = order_value.data() else {
+            return Err(binder(
+                "to_aggregate_state: the ORDER BY argument must be a list of {column, order} structs, e.g. \
+                 [{'column': 1, 'order': 'DESC NULLS LAST'}]"
+                    .into(),
+            ));
+        };
+        for entry in entries {
+            let ValueData::Struct(values) = entry.data() else {
+                return Err(binder(
+                    "to_aggregate_state: each ORDER BY entry must be a {column, order} struct".into(),
+                ));
+            };
+            let fields = entry.logical_type().struct_children();
+            let field = |name: &str| {
+                fields
+                    .iter()
+                    .position(|(n, _)| n == name)
+                    .map(|at| values[at].clone())
+                    .unwrap_or_else(Value::sql_null)
+            };
+            let (column, order) = (field("column"), field("order"));
+            if column.is_null() || order.is_null() {
+                return Err(binder(
+                    "to_aggregate_state: each ORDER BY entry must have a non-NULL 'column' and 'order'".into(),
+                ));
+            }
+            if order.logical_type().id() != LogicalTypeId::Varchar {
+                return Err(binder(
+                    "to_aggregate_state: the 'order' of an ORDER BY entry must be a string, e.g. 'DESC NULLS LAST'"
+                        .into(),
+                ));
+            }
+            let column = crate::execution::parquet::cast_value(&column, &LogicalType::UINTEGER)?
+                .as_i128()
+                .unwrap_or(0) as u64;
+            if column >= column_count as u64 {
+                return Err(binder(format!(
+                    "to_aggregate_state: ORDER BY column {column} is out of range (the state has {column_count} \
+                     columns)"
+                )));
+            }
+            let (descending, nulls_first) = pintaildb_common::types::parse_order_modifiers(&order.try_to_string()?)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Parser,
+                        format!(
+                            "Unrecognized order modifier \"{}\"",
+                            order.try_to_string().unwrap_or_default()
+                        ),
+                    )
+                })?;
+            orders.push(pintaildb_common::types::StateOrder {
+                column: column as u32,
+                descending,
+                nulls_first,
+            });
+        }
+        if orders.is_empty() {
+            return Err(binder(
+                "to_aggregate_state: an ordered aggregate state must have at least one ORDER BY key".into(),
+            ));
+        }
+    }
+    // `ParseConstantParameters`: one entry per argument, NULL for one not bound to a constant
+    let mut constants: Vec<Option<Value>> = Vec::new();
+    if children.len() > 3 {
+        let given = evaluate_scalar(&children[3])?;
+        if !given.is_null() {
+            let ValueData::List(items) = given.data() else {
+                return Err(binder(
+                    "to_aggregate_state: the constant parameters must be a list with one entry per argument (use \
+                     NULL for arguments that are not bound to a constant), e.g. [NULL, '|']"
+                        .into(),
+                ));
+            };
+            if items.len() != argument_types.len() {
+                return Err(binder(format!(
+                    "to_aggregate_state: the constant parameters list has {} entries but the aggregate has {} \
+                     arguments - it must have exactly one entry per argument (use NULL for arguments that are not \
+                     bound to a constant)",
+                    items.len(),
+                    argument_types.len()
+                )));
+            }
+            constants = items
+                .iter()
+                .map(|item| (!item.is_null()).then(|| item.clone()))
+                .collect();
+        }
+    }
+    // `BindExportedAggregate`: the aggregate bound with NULLs of the signature's types
+    let set = super::BuiltinFunctions::get()
+        .aggregate(&name.to_lowercase())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Catalog,
+                format!("Aggregate Function with name {name} does not exist!"),
+            )
+        })?;
+    let placeholders = argument_types
+        .iter()
+        .enumerate()
+        .map(|(at, ty)| {
+            if let Some(Some(constant)) = constants.get(at) {
+                return BoundExpr::constant(constant.clone()).cast_to(ty, false);
+            }
+            let ty = if ty.id() == LogicalTypeId::Any {
+                LogicalType::SQLNULL
+            } else {
+                ty.clone()
+            };
+            BoundExpr::constant(Value::null(ty))
+        })
+        .collect();
+    let bound = super::binder::bind_aggregate_function(set, placeholders, None, false).map_err(|error| {
+        binder(format!(
+            "Could not re-bind exported aggregate {name}: {}",
+            error.message
+        ))
+    })?;
+    for (index, (requested, declared)) in argument_types.iter().zip(&bound.function.arguments).enumerate() {
+        if requested.id() == LogicalTypeId::Any && declared.id() != LogicalTypeId::Any {
+            return Err(binder(format!(
+                "Aggregate {name} requires a concrete type for signature argument {}",
+                index + 1
+            )));
+        }
+    }
+    // the arguments of an aggregate that keeps its rows are packed into one STRUCT
+    let packed = matches!(bound.function.kind, AggregateKind::Holistic(_)) && argument_types.len() > 1;
+    let bound_arguments: Vec<LogicalType> = match bound.children.as_slice() {
+        [child] if packed && child.return_type.id() == LogicalTypeId::Struct => child
+            .return_type
+            .struct_children()
+            .iter()
+            .map(|(_, t)| t.clone())
+            .collect(),
+        children => children.iter().map(|c| c.return_type.clone()).collect(),
+    };
+    let matches = bound_arguments.len() == argument_types.len()
+        && bound_arguments
+            .iter()
+            .zip(&argument_types)
+            .all(|(bound, requested)| requested.id() == LogicalTypeId::Any || bound == requested);
+    if !matches {
+        let list = |types: &[LogicalType]| types.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        return Err(binder(format!(
+            "Type mismatch for exported aggregate {name}: bound=[{}] requested=[{}]",
+            list(&bound_arguments),
+            list(&argument_types)
+        )));
+    }
+    if !orders.is_empty() {
+        // `CreateSortedAggregateStateType`: the buffered rows as given, the arguments read as the signature's types
+        let constants = constants
+            .into_iter()
+            .enumerate()
+            .map(|(at, c)| c.map(|v| constant_of(v, argument_types.get(at))).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        let constants = if constants.iter().any(Option::is_some) {
+            constants
+        } else {
+            Vec::new()
+        };
+        let layout = children[0].return_type.clone();
+        let state_type = LogicalType::aggregate_state_of(
+            &layout,
+            &bound.function.name,
+            pintaildb_common::types::UNRESOLVED_OVERLOAD,
+            argument_types.clone(),
+            bound.return_type.clone(),
+        )
+        .with_state_constants(constants)
+        .with_state_orders(orders);
+        let data = children.swap_remove(0);
+        return Ok(super::nested::bound_function(
+            "to_aggregate_state",
+            vec![data],
+            state_type,
+            to_aggregate_state,
+        ));
+    }
+    if state_layout(bound.function.kind, &bound_arguments, &bound.return_type).is_none() {
+        return Err(crate::unported(format!(
+            "to_aggregate_state of {}",
+            bound.function.name
+        )));
+    }
+    let constants = if constants.iter().any(Option::is_some) {
+        constants
+            .into_iter()
+            .enumerate()
+            .map(|(at, c)| c.map(|v| constant_of(v, argument_types.get(at))).transpose())
+            .collect::<Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    let (_, state_type) = export_state(&bound.function, &bound.return_type, &bound_arguments, constants)?;
+    let data = children.swap_remove(0).cast_to(&state_type.state_layout(), false);
+    Ok(super::nested::bound_function(
+        "to_aggregate_state",
+        vec![data],
+        state_type,
+        to_aggregate_state,
+    ))
+}
+
+/// `ToAggregateStateFunction`: the values, as states.
+fn to_aggregate_state(args: &pintaildb_common::vector::DataChunk, result: &mut Vector) -> Result<()> {
+    let ty = result.logical_type().clone();
+    let (function, _) = resolve_state(&ty)?;
+    let (.., arguments, _) = ty.aggregate_state_info().ok_or_else(state_failure)?;
+    let arguments = arguments.to_vec();
+    super::nested::row_wise(args, result, |row| {
+        if row[0].is_null() {
+            return Ok(Value::null(ty.clone()));
+        }
+        // `validate_state`: what the fields of the layout cannot say
+        if let AggregateKind::Holistic(holistic) = function.kind
+            && ty.aggregate_state_orders().is_empty()
+        {
+            super::holistic_states::validate(
+                holistic,
+                &arguments,
+                &Value::new(ty.state_layout(), row[0].data().clone())?,
+            )?;
+        }
+        Value::new(ty.clone(), row[0].data().clone())
+    })
+}
+
+/// Groups up to this many have their sums of a chunk in arrays of their own, which go into their states at once.
+const LOCAL_SUM_GROUPS: usize = 1024;
+
+/// Groups up to this many in a chunk are added together each in banks of its own, row by row (as C++'s scatter into
+/// the states of the rows' groups, there in registers' reach), without putting the rows in the order of their groups.
+const DIRECT_GROUPS: usize = 16;
+
+/// The most entries of a dictionary [`ClusteredRows::of_codes`] adds up by.
+pub const CODE_ENTRIES: usize = DIRECT_GROUPS;
+
+/// How many of `codes` are each of `0..CODE_ENTRIES`, the codes all below it: each code adds one to an 8-bit counter
+/// of one of two words, which are emptied into the counts every 255 codes, so that no count in memory is changed for
+/// each code.
+pub fn count_codes(codes: &[u32]) -> [u32; CODE_ENTRIES] {
+    debug_assert!(codes.iter().all(|&code| (code as usize) < CODE_ENTRIES));
+    let mut counts = [0u32; CODE_ENTRIES];
+    for block in codes.chunks(255) {
+        let (mut low, mut high) = (0u64, 0u64);
+        for &code in block {
+            let one = 1u64 << ((code & 7) * 8);
+            // all ones for the codes below 8
+            let below = u64::from(code & 8 == 0).wrapping_neg();
+            low += one & below;
+            high += one & !below;
+        }
+        for byte in 0..8 {
+            counts[byte] += ((low >> (byte * 8)) & 0xff) as u32;
+            counts[8 + byte] += ((high >> (byte * 8)) & 0xff) as u32;
+        }
+    }
+    counts
+}
+
+/// The banks of each group of [`direct_sums`], rows in turn: a row's addition waits for none of the rows just before.
+const DIRECT_BANKS: usize = 8;
+
+/// `ClusteredAggr`: the rows of a chunk by their group, made once and read by every aggregate, so that an aggregate
+/// adds the values of a group together, not each into the state of its row's group. Of up to [`DIRECT_GROUPS`]
+/// groups, the group of each row; of more, the rows of group `g` are `order[bounds[g]..bounds[g + 1]]`, in their
+/// order in the chunk.
+pub struct ClusteredRows {
+    /// how many rows each group has
+    counts: Vec<u32>,
+    layout: ClusteredLayout,
+}
+
+enum ClusteredLayout {
+    /// the group of each row, shared with what found them
+    Direct(Arc<Vec<u8>>),
+    /// the dictionary index of each row (`codes`, rows `0..rows`) and the group of each of the dictionary's entries
+    /// (fewer than [`DIRECT_GROUPS`]): the values are added up by entry, and the entries' totals into their groups
+    Codes {
+        codes: SelectionVector,
+        rows: usize,
+        groups_of: Vec<u32>,
+    },
+    Sorted {
+        order: Vec<u32>,
+        bounds: Vec<u32>,
+    },
+}
+
+impl ClusteredRows {
+    /// For rows `0..ids.len()` of groups `ids`, where there are few groups for the rows: none where there are more
+    /// than a quarter as many as rows, or more than [`LOCAL_SUM_GROUPS`].
+    pub fn new<G: Copy + Into<usize>>(ids: &[G], groups: usize) -> Option<Self> {
+        if groups == 0 || groups > LOCAL_SUM_GROUPS || groups * 4 > ids.len() {
+            return None;
+        }
+        if groups <= DIRECT_GROUPS {
+            // the group of each row as a byte, counted in banks on the stack
+            let mut banks = [[0u32; DIRECT_GROUPS]; 4];
+            let mut direct = Vec::with_capacity(ids.len());
+            let mut four = ids.chunks_exact(4);
+            for ids in four.by_ref() {
+                for bank in 0..4 {
+                    let group = ids[bank].into() % DIRECT_GROUPS;
+                    banks[bank][group] += 1;
+                    direct.push(group as u8);
+                }
+            }
+            for &group in four.remainder() {
+                let group = group.into() % DIRECT_GROUPS;
+                banks[0][group] += 1;
+                direct.push(group as u8);
+            }
+            let counts = (0..groups)
+                .map(|group| banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group])
+                .collect();
+            return Some(Self {
+                counts,
+                layout: ClusteredLayout::Direct(Arc::new(direct)),
+            });
+        }
+        // counted in turn in one of four banks: rows of a group often come in runs, and an increment would otherwise
+        // wait for the one of the row before
+        let mut banks = [
+            vec![0u32; groups],
+            vec![0u32; groups],
+            vec![0u32; groups],
+            vec![0u32; groups],
+        ];
+        let mut four = ids.chunks_exact(4);
+        for ids in four.by_ref() {
+            for bank in 0..4 {
+                banks[bank][ids[bank].into()] += 1;
+            }
+        }
+        for &group in four.remainder() {
+            banks[0][group.into()] += 1;
+        }
+        let counts: Vec<u32> = (0..groups)
+            .map(|group| banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group])
+            .collect();
+        let mut bounds = Vec::with_capacity(groups + 1);
+        let mut next = vec![0u32; groups];
+        let mut start = 0u32;
+        bounds.push(0);
+        for group in 0..groups {
+            next[group] = start;
+            start += counts[group];
+            bounds.push(start);
+        }
+        let mut order = vec![0u32; ids.len()];
+        for (row, &group) in ids.iter().enumerate() {
+            let group = group.into();
+            order[next[group] as usize] = row as u32;
+            next[group] += 1;
+        }
+        Some(Self {
+            counts,
+            layout: ClusteredLayout::Sorted { order, bounds },
+        })
+    }
+
+    /// [`Self::new`] of groups given as bytes, as a chunk of fewer than 256 groups has them: of up to
+    /// [`DIRECT_GROUPS`], the bytes are the groups of the rows as they are, shared and counted, where [`Self::new`]
+    /// went through them a row at a time to make the same bytes.
+    pub fn of_bytes(ids: &Arc<Vec<u8>>, groups: usize) -> Option<Self> {
+        if groups == 0 || groups > DIRECT_GROUPS || groups * 4 > ids.len() {
+            return Self::new(ids, groups);
+        }
+        let mut banks = [[0u32; DIRECT_GROUPS]; 4];
+        let mut four = ids.chunks_exact(4);
+        for ids in four.by_ref() {
+            for bank in 0..4 {
+                banks[bank][usize::from(ids[bank]) % DIRECT_GROUPS] += 1;
+            }
+        }
+        for &group in four.remainder() {
+            banks[0][usize::from(group) % DIRECT_GROUPS] += 1;
+        }
+        let counts = (0..groups)
+            .map(|group| banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group])
+            .collect();
+        // (every id is below `groups`, so none is changed by the `% DIRECT_GROUPS` of `new`)
+        debug_assert!(ids.iter().all(|&id| usize::from(id) < groups));
+        Some(Self {
+            counts,
+            layout: ClusteredLayout::Direct(Arc::clone(ids)),
+        })
+    }
+
+    /// [`Self::of_bytes`] of rows whose groups are those of their dictionary entries: `codes` (of rows
+    /// `0..rows`) the entry of each row, of fewer than [`DIRECT_GROUPS`] entries, and `groups_of` the group of each
+    /// entry, of `groups`. The rows are counted by entry, and nothing is made with the group of each row.
+    /// `entry_rows` is how many rows each entry has ([`count_codes`]).
+    pub fn of_codes(
+        codes: &SelectionVector,
+        rows: usize,
+        groups_of: &[u32],
+        entry_rows: &[u32; CODE_ENTRIES],
+        groups: usize,
+    ) -> Option<Self> {
+        codes.indices()?.get(..rows)?;
+        if groups_of.is_empty()
+            || groups_of.len() > CODE_ENTRIES
+            || groups == 0
+            || groups > LOCAL_SUM_GROUPS
+            || groups * 4 > rows
+            || groups_of.iter().any(|&group| group as usize >= groups)
+        {
+            return None;
+        }
+        let mut counts = vec![0u32; groups];
+        for (&group, &entry) in groups_of.iter().zip(entry_rows) {
+            counts[group as usize] += entry;
+        }
+        Some(Self {
+            counts,
+            layout: ClusteredLayout::Codes {
+                codes: codes.clone(),
+                rows,
+                groups_of: groups_of.to_vec(),
+            },
+        })
+    }
+
+    fn groups(&self) -> usize {
+        self.counts.len()
+    }
+
+    fn rows_total(&self) -> usize {
+        match &self.layout {
+            ClusteredLayout::Direct(ids) => ids.len(),
+            ClusteredLayout::Codes { rows, .. } => *rows,
+            ClusteredLayout::Sorted { order, .. } => order.len(),
+        }
+    }
+
+    /// The sum of the values of each group's rows, positions in `data` through `sel`.
+    fn sums<T: NativeType + Into<i64>>(&self, data: &[T], sel: &SelectionVector) -> Vec<i128> {
+        match &self.layout {
+            ClusteredLayout::Sorted { order, bounds } => (0..self.groups())
+                .map(|group| clustered_sum(data, sel, &order[bounds[group] as usize..bounds[group + 1] as usize]))
+                .collect(),
+            ClusteredLayout::Direct(ids) => direct_sums(data, sel, ids, self.groups()),
+            ClusteredLayout::Codes { codes, rows, groups_of } => {
+                let indices = &codes.indices().expect("checked as made")[..*rows];
+                let mut sums = vec![0i128; self.groups()];
+                for (&group, sum) in groups_of.iter().zip(direct_sums(data, sel, indices, groups_of.len())) {
+                    sums[group as usize] += sum;
+                }
+                sums
+            }
+        }
+    }
+}
+
+/// The sums of the values of rows `0..ids.len()` by their group `ids` (fewer than [`DIRECT_GROUPS`]), positions in
+/// `data` through `sel`: each row into one of [`DIRECT_BANKS`] banks of its group in turn, so that an addition doesn't wait for
+/// the one of the row before, in 64 bits where every value is small enough that they can't overflow it, and in 128
+/// otherwise.
+pub fn direct_sums<T: NativeType + Into<i64>, I: Copy + Into<u32>>(
+    data: &[T],
+    sel: &SelectionVector,
+    ids: &[I],
+    groups: usize,
+) -> Vec<i128> {
+    let wide = || {
+        let mut sums = vec![0i128; groups];
+        for (row, &group) in ids.iter().enumerate() {
+            sums[group.into() as usize] += i128::from(Into::<i64>::into(data[sel.get(row)]));
+        }
+        sums
+    };
+    if ids.len() > STANDARD_VECTOR_SIZE {
+        return wide();
+    }
+    let mut banks = [[0i64; DIRECT_BANKS]; DIRECT_GROUPS];
+    let mut bits = 0u64;
+    let mut add = |group: I, bank: usize, value: i64| {
+        bits |= (value ^ (value >> 63)) as u64;
+        let slot = &mut banks[group.into() as usize % DIRECT_GROUPS][bank];
+        *slot = slot.wrapping_add(value);
+    };
+    let mut runs = ids.chunks_exact(DIRECT_BANKS);
+    match (sel, sel.indices()) {
+        (SelectionVector::Identity, _) => {
+            for (n, groups) in runs.by_ref().enumerate() {
+                for bank in 0..DIRECT_BANKS {
+                    add(groups[bank], bank, data[n * DIRECT_BANKS + bank].into());
+                }
+            }
+            let base = ids.len() - runs.remainder().len();
+            for (i, &group) in runs.remainder().iter().enumerate() {
+                add(group, 0, data[base + i].into());
+            }
+        }
+        (_, Some(indices)) => {
+            for (n, groups) in runs.by_ref().enumerate() {
+                for bank in 0..DIRECT_BANKS {
+                    add(
+                        groups[bank],
+                        bank,
+                        data[indices[n * DIRECT_BANKS + bank] as usize].into(),
+                    );
+                }
+            }
+            let base = ids.len() - runs.remainder().len();
+            for (i, &group) in runs.remainder().iter().enumerate() {
+                add(group, 0, data[indices[base + i] as usize].into());
+            }
+        }
+        (sel, None) => {
+            for (row, &group) in ids.iter().enumerate() {
+                add(group, 0, data[sel.get(row)].into());
+            }
+        }
+    }
+    if bits & SUM_OVERFLOW_MASK == 0 {
+        // sums of at most `STANDARD_VECTOR_SIZE` values each that fit: their total fits in 128 bits
+        banks[..groups]
+            .iter()
+            .map(|banks| banks.iter().map(|&sum| i128::from(sum)).sum())
+            .collect()
+    } else {
+        wide()
+    }
+}
+
+/// `I64VectorSumSafe`: values whose bits past the lowest `63 - log2(STANDARD_VECTOR_SIZE)` are all the sign's add up,
+/// at most `STANDARD_VECTOR_SIZE` of them, without leaving an `int64_t`.
+const SUM_OVERFLOW_MASK: u64 = !((1u64 << (63 - STANDARD_VECTOR_SIZE.trailing_zeros())) - 1);
+
+/// The sum of the values of `rows`, positions in `data` through `sel`, in 64 bits where every value is small enough
+/// that they can't overflow it, and in 128 otherwise.
+fn clustered_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, rows: &[u32]) -> i128 {
+    let mut sums = [0i64; 4];
+    let mut bits = 0u64;
+    let mut add = |bank: usize, value: i64| {
+        bits |= (value ^ (value >> 63)) as u64;
+        sums[bank] = sums[bank].wrapping_add(value);
+    };
+    let mut four = rows.chunks_exact(4);
+    match (sel, sel.indices()) {
+        (SelectionVector::Identity, _) => {
+            for rows in four.by_ref() {
+                for bank in 0..4 {
+                    add(bank, data[rows[bank] as usize].into());
+                }
+            }
+            for &row in four.remainder() {
+                add(0, data[row as usize].into());
+            }
+        }
+        (_, Some(indices)) => {
+            for rows in four.by_ref() {
+                for bank in 0..4 {
+                    add(bank, data[indices[rows[bank] as usize] as usize].into());
+                }
+            }
+            for &row in four.remainder() {
+                add(0, data[indices[row as usize] as usize].into());
+            }
+        }
+        (sel, None) => {
+            for &row in rows {
+                add(0, data[sel.get(row as usize)].into());
+            }
+        }
+    }
+    if bits & SUM_OVERFLOW_MASK == 0 {
+        // four sums of at most `STANDARD_VECTOR_SIZE` values each that fit: their total fits in 128 bits
+        sums.iter().map(|&sum| i128::from(sum)).sum()
+    } else {
+        rows.iter()
+            .map(|&row| i128::from(Into::<i64>::into(data[sel.get(row as usize)])))
+            .sum()
+    }
+}
+
+/// The sum of the values of rows `0..count`, positions in `data` through `sel`: as [`clustered_sum`], in 64 bits
+/// where every value is small enough that they can't overflow it, and in 128 otherwise.
+fn selected_sum<T: NativeType + Into<i64>>(data: &[T], sel: &SelectionVector, count: usize) -> i128 {
+    let wide = || {
+        (0..count)
+            .map(|row| i128::from(Into::<i64>::into(data[sel.get(row)])))
+            .sum()
+    };
+    if count > STANDARD_VECTOR_SIZE {
+        return wide();
+    }
+    let mut sums = [0i64; 4];
+    let mut bits = 0u64;
+    let mut add = |bank: usize, value: i64| {
+        bits |= (value ^ (value >> 63)) as u64;
+        sums[bank] = sums[bank].wrapping_add(value);
+    };
+    match (sel, sel.indices()) {
+        (SelectionVector::Identity, _) => {
+            let mut four = data[..count].chunks_exact(4);
+            for values in four.by_ref() {
+                for (bank, &value) in values.iter().enumerate() {
+                    add(bank, value.into());
+                }
+            }
+            for &value in four.remainder() {
+                add(0, value.into());
+            }
+        }
+        (_, Some(indices)) => {
+            let mut four = indices[..count].chunks_exact(4);
+            for indices in four.by_ref() {
+                for bank in 0..4 {
+                    add(bank, data[indices[bank] as usize].into());
+                }
+            }
+            for &index in four.remainder() {
+                add(0, data[index as usize].into());
+            }
+        }
+        (sel, None) => {
+            for row in 0..count {
+                add(0, data[sel.get(row)].into());
+            }
+        }
+    }
+    if bits & SUM_OVERFLOW_MASK == 0 {
+        sums.iter().map(|&sum| i128::from(sum)).sum()
+    } else {
+        wide()
+    }
+}
+
+/// Rows of a chunk with their groups: as (row, group) pairs, or ([`EachRow`]) the group of each row in turn.
+pub trait GroupedRows {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_;
+}
+
+impl GroupedRows for [(usize, usize)] {
+    fn len(&self) -> usize {
+        <[(usize, usize)]>::len(self)
+    }
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.iter().copied()
+    }
+}
+
+/// Every row of a chunk, in order, of the group its item says.
+pub struct EachRow<'a>(pub &'a [usize]);
+
+impl GroupedRows for EachRow<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.0.iter().copied().enumerate()
+    }
+}
+
+/// The sum of an integer `sum` or `avg` as a state keeps it: in 128 bits, or in 64 ([`StateList::NarrowSums`]).
+trait SumValue: Copy + fmt::Display {
+    /// `self + value`; `None` past what the sum keeps.
+    fn checked_add_wide(self, value: i128) -> Option<Self>;
+    /// `self + value` of a sum that statistics proved stays in an `int64_t`.
+    fn add_proven(&mut self, value: i64);
+    fn wide(self) -> i128;
+}
+
+impl SumValue for i128 {
+    #[inline]
+    fn checked_add_wide(self, value: i128) -> Option<Self> {
+        self.checked_add(value)
+    }
+    #[inline]
+    fn add_proven(&mut self, value: i64) {
+        *self += i128::from(value);
+    }
+    #[inline]
+    fn wide(self) -> i128 {
+        self
+    }
+}
+
+impl SumValue for i64 {
+    #[inline]
+    fn checked_add_wide(self, value: i128) -> Option<Self> {
+        i64::try_from(value).ok().and_then(|value| self.checked_add(value))
+    }
+    #[inline]
+    fn add_proven(&mut self, value: i64) {
+        *self = self.wrapping_add(value);
+    }
+    #[inline]
+    fn wide(self) -> i128 {
+        i128::from(self)
+    }
+}
+
+/// Where the integer sums of groups are: in [`AggregateState::Integer`]s, or as they are.
+trait IntegerSlots {
+    type Sum: SumValue;
+    fn groups(&self) -> usize;
+    /// The sum and count of `group`; `None` for a state that is not of a sum.
+    fn slot(&mut self, group: usize) -> Option<(&mut Self::Sum, &mut u64)>;
+}
+
+impl IntegerSlots for [AggregateState] {
+    type Sum = i128;
+    fn groups(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn slot(&mut self, group: usize) -> Option<(&mut i128, &mut u64)> {
+        match &mut self[group] {
+            AggregateState::Integer { sum, count } => Some((sum, count)),
+            _ => None,
+        }
+    }
+}
+
+impl<S: SumValue> IntegerSlots for [IntegerSum<S>] {
+    type Sum = S;
+    fn groups(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn slot(&mut self, group: usize) -> Option<(&mut S, &mut u64)> {
+        let state = &mut self[group];
+        Some((&mut state.sum, &mut state.count))
+    }
+}
+
+/// Where the double sums of groups are: in [`AggregateState::Double`]s, or as they are.
+trait DoubleSlots {
+    /// The sum and count of `group`; `None` for a state that is not of a sum.
+    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)>;
+}
+
+impl DoubleSlots for [AggregateState] {
+    #[inline]
+    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)> {
+        match &mut self[group] {
+            AggregateState::Double { sum, count } => Some((sum, count)),
+            _ => None,
+        }
+    }
+}
+
+impl DoubleSlots for [DoubleSum] {
+    #[inline]
+    fn slot(&mut self, group: usize) -> Option<(&mut f64, &mut u64)> {
+        let state = &mut self[group];
+        Some((&mut state.sum, &mut state.count))
+    }
+}
+
+/// `SumOperation` of doubles: the values of `rows` into the sums of their groups.
+fn add_doubles<R: GroupedRows + ?Sized, S: DoubleSlots + ?Sized>(
+    input: &Vector,
+    count: usize,
+    rows: &R,
+    states: &mut S,
+) {
+    let u = input.to_unified(count);
+    let data = u.data::<f64>();
+    // the rows as they lie, none NULL: no lookup of each row's place or validity
+    if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
+        for (row, group) in rows.pairs() {
+            if let Some((sum, seen)) = states.slot(group) {
+                *sum += data[row];
+                *seen += 1;
+            }
+        }
+        return;
+    }
+    for (row, group) in rows.pairs() {
+        let index = u.sel.get(row);
+        if u.validity.is_valid(index)
+            && let Some((sum, seen)) = states.slot(group)
+        {
+            *sum += data[index];
+            *seen += 1;
+        }
+    }
+}
+
+fn add_integers<T: NativeType + Into<i128>, R: GroupedRows + ?Sized, S: IntegerSlots + ?Sized>(
+    input: &Vector,
+    count: usize,
+    rows: &R,
+    states: &mut S,
+) -> Result<()> {
+    let u = input.to_unified(count);
+    let data = u.data::<T>();
+    // few groups: a sum and a count per group in a loop of its own, then into the states; where an addition
+    // overflows, the rows go into the states one by one after all, for the error of the one that does
+    if states.groups() <= LOCAL_SUM_GROUPS && rows.len() >= states.groups() * 4 {
+        let mut sums = vec![0i128; states.groups()];
+        let mut seen = vec![0u64; states.groups()];
+        let mut overflow = false;
+        // a sum of values of 64 bits or fewer can't overflow 128 bits; one of 128-bit values can
+        let narrow = std::mem::size_of::<T>() <= std::mem::size_of::<i64>();
+        if narrow {
+            // rows in turn go to one of `BANKS` sums and counts of their group, so that an addition doesn't wait for
+            // the one of the row before, which is often of the same group
+            const BANKS: usize = 4;
+            let groups = states.groups();
+            let mut bank_sums = vec![0i128; BANKS * groups];
+            let mut bank_seen = vec![0u64; BANKS * groups];
+            let validity = &u.validity;
+            match (&u.sel, validity.all_valid()) {
+                (SelectionVector::Identity, true) => {
+                    for (row, group) in rows.pairs() {
+                        let slot = (row & (BANKS - 1)) * groups + group;
+                        bank_sums[slot] += data[row].into();
+                        bank_seen[slot] += 1;
+                    }
+                }
+                (sel, true) => match sel.indices() {
+                    Some(indices) => {
+                        for (row, group) in rows.pairs() {
+                            let slot = (row & (BANKS - 1)) * groups + group;
+                            bank_sums[slot] += data[indices[row] as usize].into();
+                            bank_seen[slot] += 1;
+                        }
+                    }
+                    None => {
+                        for (row, group) in rows.pairs() {
+                            let slot = (row & (BANKS - 1)) * groups + group;
+                            bank_sums[slot] += data[sel.get(row)].into();
+                            bank_seen[slot] += 1;
+                        }
+                    }
+                },
+                (sel, false) => {
+                    for (row, group) in rows.pairs() {
+                        let index = sel.get(row);
+                        if validity.is_valid(index) {
+                            let slot = (row & (BANKS - 1)) * groups + group;
+                            bank_sums[slot] += data[index].into();
+                            bank_seen[slot] += 1;
+                        }
+                    }
+                }
+            }
+            for group in 0..groups {
+                for bank in 0..BANKS {
+                    sums[group] += bank_sums[bank * groups + group];
+                    seen[group] += bank_seen[bank * groups + group];
+                }
+            }
+        } else {
+            for (row, group) in rows.pairs() {
+                let index = u.sel.get(row);
+                if !u.validity.is_valid(index) {
+                    continue;
+                }
+                let value: i128 = data[index].into();
+                match sums[group].checked_add(value) {
+                    Some(sum) => sums[group] = sum,
+                    None => {
+                        overflow = true;
+                        break;
+                    }
+                }
+                seen[group] += 1;
+            }
+        }
+        let mut totals = Vec::with_capacity(states.groups());
+        if !overflow {
+            for (group, &added) in sums.iter().enumerate() {
+                let Some((sum, _)) = states.slot(group) else {
+                    unreachable!("an integer state");
+                };
+                match sum.checked_add_wide(added) {
+                    Some(total) => totals.push(total),
+                    None => {
+                        overflow = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !overflow {
+            for (group, (total, added)) in totals.into_iter().zip(seen).enumerate() {
+                let Some((sum, rows_seen)) = states.slot(group) else {
+                    unreachable!("an integer state");
+                };
+                *sum = total;
+                *rows_seen += added;
+            }
+            return Ok(());
+        }
+    }
+    let (indices, all_valid) = (u.sel.indices(), u.validity.all_valid());
+    for (row, group) in rows.pairs() {
+        let index = indices.map_or_else(|| u.sel.get(row), |indices| indices[row] as usize);
+        if !all_valid && !u.validity.is_valid(index) {
+            continue;
+        }
+        let Some((sum, seen)) = states.slot(group) else {
+            unreachable!("an integer state");
+        };
+        let value: i128 = data[index].into();
+        *sum = sum.checked_add_wide(value).ok_or_else(|| {
+            Error::new(
+                ErrorKind::OutOfRange,
+                format!("Overflow in HUGEINT addition: {sum} + {value}"),
+            )
+        })?;
+        *seen += 1;
+    }
+    Ok(())
+}
+
+/// `IntegerSumOperation` of a `sum_no_overflow` that statistics proved fits in an `int64_t`: no sum of
+/// some of its values can leave it either, so the sums are of 64 bits and nothing is checked.
+fn add_proven<T: NativeType + Into<i64>, R: GroupedRows + ?Sized, S: IntegerSlots + ?Sized>(
+    input: &Vector,
+    count: usize,
+    rows: &R,
+    states: &mut S,
+) {
+    let u = input.to_unified(count);
+    let data = u.data::<T>();
+    let validity = &u.validity;
+    let groups = states.groups();
+    // rows in turn go to one of `BANKS` sums of their group, so that an addition doesn't wait for the one of the row
+    // before, which is often of the same group. The banks are cleared and added to the states for each chunk: of
+    // more groups than a quarter of the rows, that costs more than the rows do (1000 groups: 64 KiB a chunk)
+    const BANKS: usize = 4;
+    if groups <= LOCAL_SUM_GROUPS && rows.len() >= groups * BANKS {
+        let mut sums = vec![0i64; BANKS * groups];
+        let mut seen = vec![0u64; BANKS * groups];
+        let mut add = |row: usize, group: usize, value: T| {
+            let slot = (row & (BANKS - 1)) * groups + group;
+            sums[slot] += value.into();
+            seen[slot] += 1;
+        };
+        match (&u.sel, validity.all_valid()) {
+            (SelectionVector::Identity, true) => {
+                for (row, group) in rows.pairs() {
+                    add(row, group, data[row]);
+                }
+            }
+            (sel, true) => match sel.indices() {
+                Some(indices) => {
+                    for (row, group) in rows.pairs() {
+                        add(row, group, data[indices[row] as usize]);
+                    }
+                }
+                None => {
+                    for (row, group) in rows.pairs() {
+                        add(row, group, data[sel.get(row)]);
+                    }
+                }
+            },
+            (sel, false) => {
+                for (row, group) in rows.pairs() {
+                    let index = sel.get(row);
+                    if validity.is_valid(index) {
+                        add(row, group, data[index]);
+                    }
+                }
+            }
+        }
+        for group in 0..groups {
+            let Some((sum, count)) = states.slot(group) else {
+                unreachable!("an integer state");
+            };
+            for bank in 0..BANKS {
+                sum.add_proven(sums[bank * groups + group]);
+                *count += seen[bank * groups + group];
+            }
+        }
+        return;
+    }
+    // the rows as they lie, none NULL: no lookup of each row's place or validity
+    if matches!(u.sel, SelectionVector::Identity) && validity.count_valid(count) == count {
+        for (row, group) in rows.pairs() {
+            let Some((sum, count)) = states.slot(group) else {
+                unreachable!("an integer state");
+            };
+            sum.add_proven(data[row].into());
+            *count += 1;
+        }
+        return;
+    }
+    for (row, group) in rows.pairs() {
+        let index = u.sel.get(row);
+        if !validity.is_valid(index) {
+            continue;
+        }
+        let Some((sum, count)) = states.slot(group) else {
+            unreachable!("an integer state");
+        };
+        sum.add_proven(data[index].into());
+        *count += 1;
+    }
+}
+
+/// `BignumOperation`: the running sum of `sum` over BIGNUM.
+fn add_bignums(left: &Value, right: &Value) -> Result<Value> {
+    let (ValueData::Bytes(a), ValueData::Bytes(b)) = (left.data(), right.data()) else {
+        unreachable!("a BIGNUM is stored as bytes");
+    };
+    let sum = bignum::add(a, b).map_err(|message| Error::new(ErrorKind::OutOfRange, message))?;
+    Value::new(left.logical_type().clone(), ValueData::Bytes(sum))
+}
+
+/// Values of `ty` order as the integers they are stored as do, as their sort keys order.
+pub(crate) fn ordered_as_stored(ty: &LogicalType) -> bool {
+    use LogicalTypeId::*;
+    matches!(
+        ty.id(),
+        TinyInt
+            | SmallInt
+            | Integer
+            | BigInt
+            | HugeInt
+            | UTinyInt
+            | USmallInt
+            | UInteger
+            | UBigInt
+            | UHugeInt
+            | Date
+            | Time
+            | TimeNs
+            | TimestampSec
+            | TimestampMs
+            | Timestamp
+            | TimestampNs
+            | TimestampTz
+            | TimestampTzNs
+            | Decimal
+    )
+}
+
+/// The sort key both `min`/`max` and DISTINCT compare values by.
+pub fn value_keys(input: &Vector, count: usize) -> Result<Vec<Vec<u8>>> {
+    let instants = timetz_instants(input, count)?;
+    create_sort_keys(
+        &[(instants.as_ref().unwrap_or(input), OrderModifiers::ASC_NULLS_LAST)],
+        count,
+    )
+}
+
+/// [`value_keys`] in one buffer.
+pub fn value_key_buffer(input: &Vector, count: usize) -> Result<SortKeys> {
+    let instants = timetz_instants(input, count)?;
+    let mut keys = SortKeys::default();
+    keys.append(
+        &[(instants.as_ref().unwrap_or(input), OrderModifiers::ASC_NULLS_LAST)],
+        count,
+    )?;
+    Ok(keys)
+}
+
+/// The instants of a TIMETZ vector, by which its values order (`dtime_tz_t::operator<`); `None` for other types.
+fn timetz_instants(input: &Vector, count: usize) -> Result<Option<Vector>> {
+    if input.logical_type().id() != LogicalTypeId::TimeTz {
+        return Ok(None);
+    }
+    let mut instants = Vector::new(LogicalType::UBIGINT, count.max(1));
+    for row in 0..count {
+        let value = input.get_value(row);
+        let instant = match value.data() {
+            ValueData::Int64(bits) => Value::ubigint(pintaildb_common::types::TimeTz(*bits as u64).sort_key()),
+            _ => Value::null(LogicalType::UBIGINT),
+        };
+        instants.set_value(row, &instant)?;
+    }
+    Ok(Some(instants))
+}
+
+/// Keeps the values of `rows` that are not NULL in the states of a median, as numbers of 8 bytes rather than as
+/// [`Value`]s. False, with `states` untouched, for an `input` that is not of integers an `i64` holds.
+fn keep_integers(input: &Vector, count: usize, rows: &[(usize, usize)], states: &mut [AggregateState]) -> bool {
+    fn keep<T: NativeType + Into<i64>>(
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) {
+        let u = input.to_unified(count);
+        let data = u.data::<T>();
+        for &(row, group) in rows {
+            let index = u.sel.get(row);
+            if !u.validity.is_valid(index) {
+                continue;
+            }
+            let state = &mut states[group];
+            if let AggregateState::Rows(_) = state {
+                *state = AggregateState::Integers(Vec::new());
+            }
+            let AggregateState::Integers(values) = state else {
+                unreachable!("the state of a median of integers");
+            };
+            values.push(data[index].into());
+        }
+    }
+    use LogicalTypeId as L;
+    match input.logical_type().id() {
+        L::TinyInt => keep::<i8>(input, count, rows, states),
+        L::SmallInt => keep::<i16>(input, count, rows, states),
+        L::Integer => keep::<i32>(input, count, rows, states),
+        L::BigInt => keep::<i64>(input, count, rows, states),
+        L::UTinyInt => keep::<u8>(input, count, rows, states),
+        L::USmallInt => keep::<u16>(input, count, rows, states),
+        L::UInteger => keep::<u32>(input, count, rows, states),
+        _ => return false,
+    }
+    true
+}
+
+/// Combines `added` into `state`, which is an empty [`AggregateState::Rows`] before the first.
+fn add_state(kind: AggregateKind, state: &mut AggregateState, added: AggregateState) -> Result<()> {
+    let current = match std::mem::replace(state, AggregateState::Count(0)) {
+        AggregateState::Rows(_) => kind.initial_state(),
+        current => current,
+    };
+    *state = combine_states(kind, current, added)?;
+    Ok(())
+}
+
+impl AggregateFunction {
+    /// [`Self::update`] of a [`StateList`]: counts are counted as numbers.
+    pub fn update_list(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut StateList,
+    ) -> Result<()> {
+        if self.update_listed(input, count, rows, states)? {
+            return Ok(());
+        }
+        self.update(input, count, rows, states.states_mut())
+    }
+
+    /// [`Self::update_list`] of every row of a chunk in turn, `groups[row]` the group of each, where the list keeps
+    /// its states as counts or sums; false, with nothing done, where it takes them as (row, group) pairs.
+    pub fn update_list_each(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        groups: &[usize],
+        states: &mut StateList,
+    ) -> Result<bool> {
+        self.update_listed(input, count, &EachRow(groups), states)
+    }
+
+    /// For the states by slot of a perfect hash aggregate, whose rows per group it keeps apart: adds the values of
+    /// `input` to the sums of groups `groups` (a row each) without counting them, as every value is valid, so that
+    /// each count lags by the rows its group had since ([`StateList::add_counts`]). False, with nothing done, for
+    /// other aggregates and inputs, which are counted as they go.
+    pub fn add_uncounted(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        groups: &[usize],
+        states: &mut StateList,
+    ) -> Result<bool> {
+        use AggregateKind::*;
+        if self.user.is_some() || groups.len() != count {
+            return Ok(false);
+        }
+        if let (StateList::Counts(_), CountStar) = (&*states, self.kind) {
+            return Ok(true);
+        }
+        let Some(input) = input else {
+            return Ok(false);
+        };
+        let u = input.to_unified(count);
+        if !matches!(u.sel, SelectionVector::Identity) || u.validity.count_valid(count) != count {
+            return Ok(false);
+        }
+        match (states, self.kind) {
+            (StateList::Counts(_), Count) => {}
+            // a sum of values of 64 bits or fewer in 128 bits doesn't overflow; an unproven `int64_t` sum checks
+            (StateList::IntegerSums(sums), SumInteger | SumDecimal | AvgInteger | AvgDecimal)
+            | (StateList::IntegerSums(sums), SumNoOverflow)
+                if self.kind != SumNoOverflow || self.proven_no_overflow =>
+            {
+                let sums = sums.as_mut_slice();
+                macro_rules! add {
+                    ($t:ty) => {{
+                        for (&group, &value) in groups.iter().zip(&u.data::<$t>()[..count]) {
+                            sums[group].sum += i128::from(value);
+                        }
+                    }};
+                }
+                match input.physical_type() {
+                    PhysicalType::Int8 => add!(i8),
+                    PhysicalType::Int16 => add!(i16),
+                    PhysicalType::Int32 => add!(i32),
+                    PhysicalType::Int64 => add!(i64),
+                    _ => return Ok(false),
+                }
+            }
+            // 64-bit sums of SMALLINTs: no addition of a chunk's rows can leave them
+            (StateList::NarrowSums(sums), SumInteger | SumDecimal | AvgInteger | AvgDecimal)
+                if input.physical_type() == PhysicalType::Int16 =>
+            {
+                let sums = sums.as_mut_slice();
+                for (&group, &value) in groups.iter().zip(&u.data::<i16>()[..count]) {
+                    sums[group].sum += i64::from(value);
+                }
+            }
+            (StateList::DoubleSums(sums), SumDouble | AvgDouble) => {
+                let sums = sums.as_mut_slice();
+                for (&group, &value) in groups.iter().zip(&u.data::<f64>()[..count]) {
+                    sums[group].sum += value;
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// [`Self::update_list`] of a list that keeps counts or sums as they are: false for the others.
+    fn update_listed<R: GroupedRows + ?Sized>(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &R,
+        states: &mut StateList,
+    ) -> Result<bool> {
+        use AggregateKind::*;
+        match (states, self.kind, input) {
+            (StateList::Counts(counts), CountStar, _) => {
+                for (_, group) in rows.pairs() {
+                    counts[group] += 1;
+                }
+            }
+            (StateList::Counts(counts), Count, Some(input)) => {
+                let u = input.to_unified(count);
+                if u.validity.all_valid() {
+                    for (_, group) in rows.pairs() {
+                        counts[group] += 1;
+                    }
+                } else {
+                    for (row, group) in rows.pairs() {
+                        if u.is_valid(row) {
+                            counts[group] += 1;
+                        }
+                    }
+                }
+            }
+            (StateList::IntegerSums(sums), _, Some(input)) if self.user.is_none() => {
+                self.update_sums(input, count, rows, sums.as_mut_slice())?;
+            }
+            (StateList::NarrowSums(sums), _, Some(input)) if self.user.is_none() => {
+                self.update_sums(input, count, rows, sums.as_mut_slice())?;
+            }
+            (StateList::DoubleSums(sums), SumDouble | AvgDouble, Some(input)) if self.user.is_none() => {
+                add_doubles(input, count, rows, sums.as_mut_slice());
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The integer `sum`s and `avg`s of [`Self::update_keyed`], into sums wherever they are kept.
+    fn update_sums<R: GroupedRows + ?Sized, S: IntegerSlots + ?Sized>(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &R,
+        states: &mut S,
+    ) -> Result<()> {
+        use AggregateKind::*;
+        match self.kind {
+            // statistics proved that every sum fits in an `int64_t`
+            SumNoOverflow | SumDecimal if self.proven_no_overflow => match input.physical_type() {
+                PhysicalType::Int32 => add_proven::<i32, _, _>(input, count, rows, states),
+                _ => add_proven::<i64, _, _>(input, count, rows, states),
+            },
+            // the `int64_t` sum: an addition past it fails as the repeated combine of a constant does
+            SumNoOverflow => {
+                match input.physical_type() {
+                    PhysicalType::Int32 => add_integers::<i32, _, _>(input, count, rows, states)?,
+                    _ => add_integers::<i64, _, _>(input, count, rows, states)?,
+                }
+                for (_, group) in rows.pairs() {
+                    if let Some((sum, _)) = states.slot(group)
+                        && i64::try_from(sum.wide()).is_err()
+                    {
+                        return Err(Error::new(
+                            ErrorKind::OutOfRange,
+                            "Overflow in repeated aggregate state combine",
+                        ));
+                    }
+                }
+            }
+            SumInteger | SumDecimal | AvgInteger | AvgDecimal => match input.physical_type() {
+                PhysicalType::Bool => add_integers::<bool, _, _>(input, count, rows, states)?,
+                PhysicalType::Int16 => add_integers::<i16, _, _>(input, count, rows, states)?,
+                PhysicalType::Int32 => add_integers::<i32, _, _>(input, count, rows, states)?,
+                PhysicalType::Int64 => add_integers::<i64, _, _>(input, count, rows, states)?,
+                PhysicalType::Int128 => add_integers::<i128, _, _>(input, count, rows, states)?,
+                other => unreachable!("integer aggregate over {other}"),
+            },
+            other => unreachable!("{other:?} is not an integer sum"),
+        }
+        Ok(())
+    }
+
+    /// Adds the totals of rows of group `group` into its state: `rows` rows, and of the column the aggregate reads
+    /// (`None` for `count(*)`), the sum of its values in them and how many are not NULL. As [`combine_states`] puts
+    /// together the states of two threads, from a state made of the totals.
+    pub fn add_totals(
+        &self,
+        states: &mut StateList,
+        group: usize,
+        rows: u64,
+        column: Option<(i128, u64)>,
+    ) -> Result<()> {
+        use AggregateKind::*;
+        let count = |n: u64| i64::try_from(n).map_err(|_| Error::new(ErrorKind::OutOfRange, "Overflow in COUNT"));
+        let partial = match (self.kind, column) {
+            (CountStar, _) => AggregateState::Count(count(rows)?),
+            (Count, Some((_, valid))) => AggregateState::Count(count(valid)?),
+            (SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal, Some((sum, valid))) => {
+                AggregateState::Integer { sum, count: valid }
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("{} takes no totals", self.name),
+                ));
+            }
+        };
+        if let (StateList::Counts(counts), AggregateState::Count(n)) = (&mut *states, &partial) {
+            let slot = &mut counts[group];
+            *slot = slot
+                .checked_add(*n)
+                .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Overflow in COUNT"))?;
+            return Ok(());
+        }
+        let sum = match (&mut *states, IntegerSum::of_state(&partial)) {
+            (StateList::IntegerSums(sums), Some(partial)) => {
+                sums[group].combine(partial)?;
+                sums[group].sum
+            }
+            (StateList::NarrowSums(sums), _) if let Some(partial) = IntegerSum::<i64>::of_state(&partial) => {
+                sums[group].combine(partial)?;
+                i128::from(sums[group].sum)
+            }
+            _ => {
+                let slot = &mut states.states_mut()[group];
+                let current = std::mem::replace(slot, self.kind.initial_state());
+                *slot = combine_states(self.kind, current, partial)?;
+                match slot {
+                    AggregateState::Integer { sum, .. } => *sum,
+                    _ => 0,
+                }
+            }
+        };
+        // the `int64_t` sum, as `update` checks it
+        if self.kind == SumNoOverflow && i64::try_from(sum).is_err() {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                "Overflow in repeated aggregate state combine",
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::update_clustered`] of a [`StateList`].
+    pub fn update_clustered_list(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        clustered: &ClusteredRows,
+        states: &mut StateList,
+    ) -> Result<bool> {
+        let counts = match states {
+            StateList::Counts(counts) => counts,
+            StateList::IntegerSums(sums) => {
+                return match input {
+                    Some(input) => self.update_clustered_sums(input, count, clustered, sums.as_mut_slice()),
+                    None => Ok(false),
+                };
+            }
+            StateList::NarrowSums(sums) => {
+                return match input {
+                    Some(input) => self.update_clustered_sums(input, count, clustered, sums.as_mut_slice()),
+                    None => Ok(false),
+                };
+            }
+            StateList::DoubleSums(_) => return Ok(false),
+            StateList::States(states) => return self.update_clustered(input, count, clustered, states),
+        };
+        if self.kind != AggregateKind::CountStar
+            || input.is_some()
+            || counts.len() != clustered.groups()
+            || clustered.rows_total() != count
+        {
+            return Ok(false);
+        }
+        for (n, &rows) in counts.iter_mut().zip(&clustered.counts) {
+            *n += i64::from(rows);
+        }
+        Ok(true)
+    }
+
+    /// [`Self::finalize_into`] of states `range` of a [`StateList`]: counts that are the result go into the column as
+    /// they are.
+    pub fn finalize_list_into(
+        &self,
+        states: &StateList,
+        range: std::ops::Range<usize>,
+        return_type: &LogicalType,
+        input: Option<&LogicalType>,
+        column: &mut Vector,
+    ) -> Result<()> {
+        if let StateList::Counts(counts) = states
+            && self.export.is_none()
+            && self.user.is_none()
+            && return_type.physical_type() == PhysicalType::Int64
+        {
+            column.data_mut::<i64>()[..range.len()].copy_from_slice(&counts[range]);
+            return Ok(());
+        }
+        self.finalize_into(&states.states_of(range), return_type, input, column)
+    }
+
+    /// `update`: adds `rows` (row of `input`, group) to the states of their groups. Rows are
+    /// given explicitly because a FILTER or DISTINCT may skip some.
+    pub fn update(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<()> {
+        self.update_keyed(input, count, rows, states, None)
+    }
+
+    /// [`Self::update`] of one row into one state, for a window whose frame grows by a row at a time: the sums and
+    /// averages of numbers, and counts, which [`Self::update`] sets up more for than one row takes. False, with
+    /// `state` untouched, for the others and for a sum that overflows, which [`Self::update`] has the error of.
+    pub fn update_row(&self, input: &UnifiedFormat, row: usize, state: &mut AggregateState) -> bool {
+        use AggregateKind::*;
+        if self.user.is_some() || self.export.is_some() {
+            return false;
+        }
+        let index = input.sel.get(row);
+        let valid = input.validity.is_valid(index);
+        match (self.kind, state) {
+            (Count, AggregateState::Count(n)) => *n += i64::from(valid),
+            (SumDouble | AvgDouble, AggregateState::Double { sum, count })
+                if input.physical_type() == PhysicalType::Double =>
+            {
+                if valid {
+                    *sum += input.data::<f64>()[index];
+                    *count += 1;
+                }
+            }
+            (
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal,
+                AggregateState::Integer { sum, count },
+            ) => {
+                let value = match input.physical_type() {
+                    _ if !valid => return true,
+                    PhysicalType::Int16 => i128::from(input.data::<i16>()[index]),
+                    PhysicalType::Int32 => i128::from(input.data::<i32>()[index]),
+                    PhysicalType::Int64 => i128::from(input.data::<i64>()[index]),
+                    PhysicalType::Int128 => input.data::<i128>()[index],
+                    _ => return false,
+                };
+                let Some(total) = sum.checked_add(value) else {
+                    return false;
+                };
+                if self.kind == SumNoOverflow && i64::try_from(total).is_err() {
+                    return false;
+                }
+                *sum = total;
+                *count += 1;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// [`Self::update`] of every row of `input` into the one state of an aggregate without groups
+    /// (`UngroupedAggregateState::Sink`): counts, and the sums of integers of 64 bits or fewer, in one loop over the
+    /// vector. False, with `state` untouched, for the others, which take their rows as pairs.
+    pub fn update_all(&self, input: Option<&Vector>, count: usize, state: &mut AggregateState) -> Result<bool> {
+        use AggregateKind::*;
+        if self.user.is_some() {
+            return Ok(false);
+        }
+        match (self.kind, input, state) {
+            (CountStar, None, AggregateState::Count(n)) => {
+                *n += count as i64;
+                Ok(true)
+            }
+            (Count, Some(input), AggregateState::Count(n)) => {
+                let u = input.to_unified(count);
+                let valid = if u.validity.all_valid() {
+                    count
+                } else {
+                    (0..count).filter(|&row| u.is_valid(row)).count()
+                };
+                *n += valid as i64;
+                Ok(true)
+            }
+            (
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal,
+                Some(input),
+                AggregateState::Integer { sum, count: seen },
+            ) => {
+                let kind = self.kind;
+                macro_rules! add {
+                    ($t:ty) => {{
+                        let u = input.to_unified(count);
+                        let data = u.data::<$t>();
+                        let (added, rows) = match (&u.sel, u.validity.all_valid()) {
+                            (sel, true) => (selected_sum(data, sel, count), count as u64),
+                            (sel, false) => {
+                                let mut added = 0i128;
+                                let mut rows = 0u64;
+                                for row in 0..count {
+                                    let index = sel.get(row);
+                                    if u.validity.is_valid(index) {
+                                        added += i128::from(data[index]);
+                                        rows += 1;
+                                    }
+                                }
+                                (added, rows)
+                            }
+                        };
+                        // a sum of values of 64 bits or fewer can't overflow 128 bits within a chunk; the total can
+                        *sum = sum
+                            .checked_add(added)
+                            .ok_or_else(|| Error::new(ErrorKind::OutOfRange, "Overflow in aggregate state combine"))?;
+                        *seen += rows;
+                        // the `int64_t` sum: an addition past it fails as the repeated combine of a constant does
+                        if kind == SumNoOverflow && i64::try_from(*sum).is_err() {
+                            return Err(Error::new(
+                                ErrorKind::OutOfRange,
+                                "Overflow in repeated aggregate state combine",
+                            ));
+                        }
+                        Ok(true)
+                    }};
+                }
+                match input.physical_type() {
+                    PhysicalType::Bool => add!(bool),
+                    PhysicalType::Int16 => add!(i16),
+                    PhysicalType::Int32 => add!(i32),
+                    PhysicalType::Int64 => add!(i64),
+                    _ => Ok(false),
+                }
+            }
+            // added one row after the other into the sum, in the order of the rows, as row by row: the same DOUBLE
+            (SumDouble | AvgDouble, Some(input), AggregateState::Double { sum, count: seen })
+                if input.physical_type() == PhysicalType::Double =>
+            {
+                let u = input.to_unified(count);
+                let data = u.data::<f64>();
+                if matches!(u.sel, SelectionVector::Identity) && u.validity.count_valid(count) == count {
+                    for &value in &data[..count] {
+                        *sum += value;
+                    }
+                    *seen += count as u64;
+                    return Ok(true);
+                }
+                for row in 0..count {
+                    let index = u.sel.get(row);
+                    if u.validity.is_valid(index) {
+                        *sum += data[index];
+                        *seen += 1;
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// `min`/`max` of VARCHARs: the order of their sort keys is the order of their bytes (each byte plus one, then
+    /// a delimiter below them all), so the rows of a chunk are compared by their bytes, the best of each group
+    /// against what the group has, and a key is made only of a row that takes its group's place. Encoding every
+    /// row of every chunk was most of what these aggregates cost.
+    fn update_extreme_strings(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<()> {
+        let least = self.kind == AggregateKind::Min;
+        let better = |candidate: &[u8], current: &[u8]| {
+            if least {
+                candidate < current
+            } else {
+                candidate > current
+            }
+        };
+        let u = input.to_unified(count);
+        let strings = u.data::<StringT>();
+        // the first bytes of a string, which order the strings where they differ (the padding of a short one
+        // is zeros, which no byte orders before), and of an inlined string all of them, and its length for those
+        // that only differ in trailing zeros
+        let order_of = |row: usize| {
+            let header = &strings[u.sel.get(row)];
+            let prefix = u32::from_be_bytes(header.prefix());
+            let inlined = header
+                .inlined_words()
+                .map(|(head, tail)| (head.swap_bytes(), tail.swap_bytes(), header.len()));
+            (prefix, inlined)
+        };
+        let wins = |order: std::cmp::Ordering| order == if least { Less } else { Greater };
+        // the row of the chunk that is the best of its group so far, its order and its bytes; of equal ones the
+        // first, as with keys
+        type Order = (u32, Option<(u64, u32, usize)>);
+        let mut best: Vec<Option<(usize, Order, &[u8])>> = vec![None; states.len()];
+        for &(row, group) in rows {
+            if !u.is_valid(row) {
+                continue;
+            }
+            let order = order_of(row);
+            let take = match best[group] {
+                None => true,
+                Some((_, have, bytes)) => match (order.1, have.1) {
+                    (Some(words), Some(have_words)) => wins(words.cmp(&have_words)),
+                    _ => match order.0.cmp(&have.0) {
+                        std::cmp::Ordering::Equal => better(u.str_at(row), bytes),
+                        other => wins(other),
+                    },
+                },
+            };
+            if take {
+                best[group] = Some((row, order, u.str_at(row)));
+            }
+        }
+        for (group, best) in best.into_iter().enumerate() {
+            let Some((row, _, _)) = best else {
+                continue;
+            };
+            let AggregateState::Extreme(current) = &mut states[group] else {
+                unreachable!("a min/max state");
+            };
+            let text = u.str_at(row);
+            let wins = match current.as_deref() {
+                None => true,
+                Some((_, value)) => match value.data() {
+                    ValueData::Bytes(have) => better(text, have),
+                    // (a state of strings holds a string: this is not reached)
+                    _ => true,
+                },
+            };
+            if wins {
+                let value = input.get_value(row);
+                let mut one = Vector::new(input.logical_type().clone(), 1);
+                one.set_value(0, &value)?;
+                let key = value_keys(&one, 1)?.pop().expect("the key of one row");
+                *current = Some(Box::new((key, value)));
+            }
+        }
+        Ok(())
+    }
+
+    /// `update_extreme_strings` of values that order as they are stored: the best of each group in the chunk is
+    /// found by comparing the values, and only it gets a key, to compare with what the group has.
+    fn update_extreme_native<T: NativeType + DuckOrd>(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<()> {
+        let least = self.kind == AggregateKind::Min;
+        let u = input.to_unified(count);
+        let data = u.data::<T>();
+        // the row of the chunk that is the best of its group so far, and its value; of equal ones the first
+        let mut best: Vec<Option<(usize, T)>> = vec![None; states.len()];
+        for &(row, group) in rows {
+            let index = u.sel.get(row);
+            if !u.validity.is_valid(index) {
+                continue;
+            }
+            let value = data[index];
+            // `DuckOrd` orders as the keys do: a NaN is the greatest, and -0.0 is 0.0
+            let take = best[group].is_none_or(|(_, have)| value.duck_cmp(&have) == if least { Less } else { Greater });
+            if take {
+                best[group] = Some((row, value));
+            }
+        }
+        for (group, best) in best.into_iter().enumerate() {
+            let Some((row, _)) = best else {
+                continue;
+            };
+            let AggregateState::Extreme(current) = &mut states[group] else {
+                unreachable!("a min/max state");
+            };
+            let value = input.get_value(row);
+            let mut one = Vector::new(input.logical_type().clone(), 1);
+            one.set_value(0, &value)?;
+            let key = value_keys(&one, 1)?.pop().expect("the key of one row");
+            let wins = current
+                .as_ref()
+                .is_none_or(|extreme| if least { key < extreme.0 } else { key > extreme.0 });
+            if wins {
+                *current = Some(Box::new((key, value)));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::update`] of every row of `input` into the state of its group, from the rows of the chunk in the
+    /// order of their groups (`UpdateStatesClustered`): counts, and the sums of integers of 64 bits or fewer without
+    /// NULLs. False, with `states` untouched, for the others and where a total would overflow, which then take their
+    /// rows as pairs (and the error of the row that overflows).
+    pub fn update_clustered(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        clustered: &ClusteredRows,
+        states: &mut [AggregateState],
+    ) -> Result<bool> {
+        use AggregateKind::*;
+        if self.user.is_some() || states.len() != clustered.groups() || clustered.rows_total() != count {
+            return Ok(false);
+        }
+        let Some(input) = input else {
+            if self.kind != CountStar {
+                return Ok(false);
+            }
+            for (state, &rows) in states.iter_mut().zip(&clustered.counts) {
+                if let AggregateState::Count(n) = state {
+                    *n += i64::from(rows);
+                }
+            }
+            return Ok(true);
+        };
+        if !states
+            .iter()
+            .all(|state| matches!(state, AggregateState::Integer { .. }))
+        {
+            return Ok(false);
+        }
+        self.update_clustered_sums(input, count, clustered, states)
+    }
+
+    /// The integer sums of [`Self::update_clustered`], into sums wherever they are kept, every one a sum.
+    fn update_clustered_sums<S: IntegerSlots + ?Sized>(
+        &self,
+        input: &Vector,
+        count: usize,
+        clustered: &ClusteredRows,
+        states: &mut S,
+    ) -> Result<bool> {
+        use AggregateKind::*;
+        if self.user.is_some()
+            || states.groups() != clustered.groups()
+            || clustered.rows_total() != count
+            || !matches!(
+                self.kind,
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+            )
+        {
+            return Ok(false);
+        }
+        let u = input.to_unified(count);
+        if !u.validity.all_valid() {
+            return Ok(false);
+        }
+        let added = match input.physical_type() {
+            PhysicalType::Int16 => clustered.sums(u.data::<i16>(), &u.sel),
+            PhysicalType::Int32 => clustered.sums(u.data::<i32>(), &u.sel),
+            PhysicalType::Int64 => clustered.sums(u.data::<i64>(), &u.sel),
+            _ => return Ok(false),
+        };
+        let mut totals = Vec::with_capacity(states.groups());
+        for (group, added) in added.into_iter().enumerate() {
+            let Some((sum, _)) = states.slot(group) else {
+                return Ok(false);
+            };
+            let Some(total) = sum.checked_add_wide(added) else {
+                return Ok(false);
+            };
+            // the `int64_t` sum: the rows in turn give the error of the one past it
+            if self.kind == SumNoOverflow && i64::try_from(total.wide()).is_err() {
+                return Ok(false);
+            }
+            totals.push(total);
+        }
+        for (group, (total, &rows)) in totals.into_iter().zip(&clustered.counts).enumerate() {
+            if let Some((sum, count)) = states.slot(group) {
+                *sum = total;
+                *count += u64::from(rows);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `update`, with the [`value_key_buffer`] of `input` when the caller has them. A window updates one
+    /// state many times from the same input, so `min`/`max` must not encode all of it each time.
+    pub fn update_keyed(
+        &self,
+        input: Option<&Vector>,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+        keys: Option<&SortKeys>,
+    ) -> Result<()> {
+        use AggregateKind::*;
+        if self.kind == User && input.is_none() {
+            let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
+            return user.update(self, None, count, rows, states);
+        }
+        let Some(input) = input else {
+            // count_star counts rows, whatever they hold: for few groups, counted apart and then added to the states
+            if states.len() == 1 {
+                if let AggregateState::Count(n) = &mut states[0] {
+                    *n += rows.len() as i64;
+                }
+                return Ok(());
+            }
+            if states.len() <= LOCAL_SUM_GROUPS && rows.len() >= states.len() {
+                let mut counts = vec![0i64; states.len()];
+                for &(_, group) in rows {
+                    counts[group] += 1;
+                }
+                for (state, added) in states.iter_mut().zip(counts) {
+                    if let AggregateState::Count(n) = state {
+                        *n += added;
+                    }
+                }
+                return Ok(());
+            }
+            for &(_, group) in rows {
+                if let AggregateState::Count(n) = &mut states[group] {
+                    *n += 1;
+                }
+            }
+            return Ok(());
+        };
+        match self.kind {
+            User => {
+                let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
+                return user.update(self, Some(input), count, rows, states);
+            }
+            Holistic(holistic) if is_deviation(holistic) && input.physical_type() == PhysicalType::Double => {
+                let u = input.to_unified(count);
+                let data = u.data::<f64>();
+                for &(row, group) in rows {
+                    let index = u.sel.get(row);
+                    if !u.validity.is_valid(index) {
+                        continue;
+                    }
+                    let state = &mut states[group];
+                    if let AggregateState::Rows(_) = state {
+                        *state = AggregateState::Deviation(Dev::default());
+                    }
+                    let AggregateState::Deviation(dev) = state else {
+                        unreachable!("the state of a deviation");
+                    };
+                    dev.update(data[index]);
+                }
+            }
+            // (an exported state is made from the rows)
+            Holistic(super::holistic::Holistic::Median)
+                if self.export.is_none() && keep_integers(input, count, rows, states) => {}
+            Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
+            Holistic(_) => {
+                for &(row, group) in rows {
+                    let AggregateState::Rows(state) = &mut states[group] else {
+                        unreachable!("a holistic state");
+                    };
+                    state.push(input.get_value(row));
+                }
+            }
+            CountStar => unreachable!("count_star takes no argument"),
+            Count => {
+                let u = input.to_unified(count);
+                for &(row, group) in rows {
+                    if u.is_valid(row)
+                        && let AggregateState::Count(n) = &mut states[group]
+                    {
+                        *n += 1;
+                    }
+                }
+            }
+            SumNoOverflow | SumDecimal | SumInteger | AvgInteger | AvgDecimal => {
+                self.update_sums(input, count, rows, states)?;
+            }
+            List => {
+                for &(row, group) in rows {
+                    let AggregateState::List(state) = &mut states[group] else {
+                        unreachable!("a list state");
+                    };
+                    state.get_or_insert_with(Vec::new).push(input.get_value(row));
+                }
+            }
+            SumBignum => {
+                for &(row, group) in rows {
+                    let value = input.get_value(row);
+                    if value.is_null() {
+                        continue;
+                    }
+                    let AggregateState::Value(state) = &mut states[group] else {
+                        unreachable!("a value state");
+                    };
+                    *state = Some(Box::new(match state.take() {
+                        Some(sum) => add_bignums(&sum, &value)?,
+                        None => value,
+                    }));
+                }
+            }
+            SumDouble | AvgDouble => add_doubles(input, count, rows, states),
+            // of few groups, the strings of a chunk are compared as they are, and only the one that is a group's
+            // new least or greatest gets its key
+            Min | Max
+                if keys.is_none()
+                    && input.logical_type().id() == LogicalTypeId::Varchar
+                    && states.len() <= LOCAL_SUM_GROUPS
+                    && rows.len() >= states.len() =>
+            {
+                self.update_extreme_strings(input, count, rows, states)?;
+            }
+            // so are numbers, dates and times, whose keys order as their values do
+            Min | Max
+                if keys.is_none()
+                    && ordered_as_stored(input.logical_type())
+                    && states.len() <= LOCAL_SUM_GROUPS
+                    && rows.len() >= states.len() =>
+            {
+                match input.logical_type().physical_type() {
+                    PhysicalType::Int8 => self.update_extreme_native::<i8>(input, count, rows, states)?,
+                    PhysicalType::Int16 => self.update_extreme_native::<i16>(input, count, rows, states)?,
+                    PhysicalType::Int32 => self.update_extreme_native::<i32>(input, count, rows, states)?,
+                    PhysicalType::Int64 => self.update_extreme_native::<i64>(input, count, rows, states)?,
+                    PhysicalType::Int128 => self.update_extreme_native::<i128>(input, count, rows, states)?,
+                    PhysicalType::UInt8 => self.update_extreme_native::<u8>(input, count, rows, states)?,
+                    PhysicalType::UInt16 => self.update_extreme_native::<u16>(input, count, rows, states)?,
+                    PhysicalType::UInt32 => self.update_extreme_native::<u32>(input, count, rows, states)?,
+                    PhysicalType::UInt64 => self.update_extreme_native::<u64>(input, count, rows, states)?,
+                    PhysicalType::UInt128 => self.update_extreme_native::<u128>(input, count, rows, states)?,
+                    other => unreachable!("{other:?} is not ordered as stored"),
+                }
+            }
+            // and floating point numbers and booleans, by the order of their keys
+            Min | Max
+                if keys.is_none()
+                    && matches!(
+                        input.logical_type().id(),
+                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean
+                    )
+                    && states.len() <= LOCAL_SUM_GROUPS
+                    && rows.len() >= states.len() =>
+            {
+                match input.logical_type().physical_type() {
+                    PhysicalType::Float => self.update_extreme_native::<f32>(input, count, rows, states)?,
+                    PhysicalType::Double => self.update_extreme_native::<f64>(input, count, rows, states)?,
+                    PhysicalType::Bool => self.update_extreme_native::<bool>(input, count, rows, states)?,
+                    other => unreachable!("{other:?} is not a float or a boolean"),
+                }
+            }
+            Min | Max => {
+                let u = input.to_unified(count);
+                let mut take = |row: usize, group: usize, key: &[u8]| {
+                    let AggregateState::Extreme(current) = &mut states[group] else {
+                        unreachable!("a min/max state");
+                    };
+                    let better = current.as_ref().is_none_or(|extreme| {
+                        if self.kind == Min {
+                            key < extreme.0.as_slice()
+                        } else {
+                            key > extreme.0.as_slice()
+                        }
+                    });
+                    match current {
+                        _ if !better => {}
+                        Some(extreme) => {
+                            extreme.0.clear();
+                            extreme.0.extend_from_slice(key);
+                            extreme.1 = input.get_value(row);
+                        }
+                        None => *current = Some(Box::new((key.to_vec(), input.get_value(row)))),
+                    }
+                };
+                let valid = rows.iter().filter(|&&(row, _)| u.is_valid(row));
+                if let Some(keys) = keys {
+                    valid.for_each(|&(row, group)| take(row, group, &keys[row]));
+                } else {
+                    // the rows of a constant have one key
+                    let constant = input.vector_type() == VectorType::Constant;
+                    let keys = value_key_buffer(input, if constant { count.min(1) } else { count })?;
+                    valid.for_each(|&(row, group)| take(row, group, &keys[if constant { 0 } else { row }]));
+                }
+            }
+            First | Last | AnyValue => {
+                for &(row, group) in rows {
+                    let AggregateState::Value(current) = &mut states[group] else {
+                        unreachable!("a value state");
+                    };
+                    let take = match self.kind {
+                        First => current.is_none(),
+                        Last => true,
+                        // any_value skips NULLs
+                        _ => current.as_ref().is_none_or(|value| value.is_null()),
+                    };
+                    if take {
+                        *current = Some(Box::new(input.get_value(row)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::update`] of `combine_aggr`, for the states [`added_states`] names: each is combined into its group's
+    /// as it comes. `input` is the states, or a STRUCT of them and how often each counts. False, with `states`
+    /// untouched, for the others, which are kept as values.
+    fn add_states(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<bool> {
+        if self.export.is_some() {
+            return Ok(false);
+        }
+        let ty = input.logical_type();
+        if ty.aggregate_state_info().is_some() {
+            let Some(kind) = added_states(ty)? else {
+                return Ok(false);
+            };
+            let Some((added, _)) = import_states_typed(kind, input, count) else {
+                return Ok(false);
+            };
+            for &(row, group) in rows {
+                add_state(kind, &mut states[group], added[row].clone())?;
+            }
+            return Ok(true);
+        }
+        if ty.id() != LogicalTypeId::Struct {
+            return Ok(false);
+        }
+        let mut input = input.clone();
+        input.flatten(count);
+        let [values, times] = input.struct_children() else {
+            return Ok(false);
+        };
+        if times.physical_type() != PhysicalType::Int64 {
+            return Ok(false);
+        }
+        let Some(kind) = added_states(values.logical_type())? else {
+            return Ok(false);
+        };
+        let Some((added, nulls)) = import_states_typed(kind, values, count) else {
+            return Ok(false);
+        };
+        let mut is_null = vec![false; count];
+        nulls.into_iter().for_each(|row| is_null[row] = true);
+        let times = times.to_unified(count);
+        let repeats = times.data::<i64>();
+        for &(row, group) in rows {
+            let at = times.sel.get(row);
+            if !input.validity().is_valid(row) || !times.validity.is_valid(at) {
+                continue;
+            }
+            match repeats[at] {
+                n if n < 0 => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "combine_aggr multiplicity must be non-negative",
+                    ));
+                }
+                0 => {}
+                _ if is_null[row] => {}
+                1 => add_state(kind, &mut states[group], added[row].clone())?,
+                n => add_state(kind, &mut states[group], repeat_numbers(kind, added[row].clone(), n)?)?,
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`finalize`](Self::finalize) of each of `states`, stored in `column` from its first row on. An exported
+    /// state's layout is worked out once for all of them, rather than once for each state.
+    pub fn finalize_into(
+        &self,
+        states: &[AggregateState],
+        return_type: &LogicalType,
+        input: Option<&LogicalType>,
+        column: &mut Vector,
+    ) -> Result<()> {
+        if let Some(user) = &self.user
+            && self.export.is_none()
+        {
+            return user.finalize(states, column);
+        }
+        if self.export.is_some() && return_type.is_aggregate_state() {
+            if export_states_typed(self.kind, states, column)? {
+                return Ok(());
+            }
+            let layout = return_type.state_layout();
+            for (row, state) in states.iter().enumerate() {
+                column.set_value(row, &state_to_value_of(self.kind, state, return_type, &layout)?)?;
+            }
+            return Ok(());
+        }
+        if self.export.is_none()
+            && self.kind == AggregateKind::Holistic(super::holistic::Holistic::CombineAggr)
+            && let Some(kind) = added_states(return_type)?
+        {
+            // the states it added up, and the empty state of a group that had none
+            let combined: Vec<AggregateState> = states
+                .iter()
+                .map(|state| match state {
+                    AggregateState::Rows(_) => kind.initial_state(),
+                    state => state.clone(),
+                })
+                .collect();
+            if export_states_typed(kind, &combined, column)? {
+                return Ok(());
+            }
+        }
+        if self.export.is_none() && finalize_states_typed(self.kind, states, return_type, input, column)? {
+            return Ok(());
+        }
+        for (row, state) in states.iter().enumerate() {
+            column.set_value(row, &self.finalize(state, return_type, input)?)?;
+        }
+        Ok(())
+    }
+
+    /// `finalize`: the result of a state, of the bound `return_type`.
+    pub fn finalize(
+        &self,
+        state: &AggregateState,
+        return_type: &LogicalType,
+        input: Option<&LogicalType>,
+    ) -> Result<Value> {
+        use AggregateKind::*;
+        if let Some(user) = &self.user
+            && self.export.is_none()
+        {
+            return user.finalize_one(state, return_type);
+        }
+        if self.export.is_some() {
+            return write_state(self.kind, state, return_type);
+        }
+        let null = || Value::null(return_type.clone());
+        Ok(match (self.kind, state) {
+            (Holistic(kind), AggregateState::Rows(rows)) => finish(kind, rows, return_type)?,
+            // what `add_states` added up
+            (Holistic(super::holistic::Holistic::CombineAggr), state) => {
+                write_state(state_function(return_type)?.kind, state, return_type)?
+            }
+            (Holistic(kind), AggregateState::Deviation(dev)) => dev.result(kind).map_or_else(null, Value::double),
+            (Holistic(_), AggregateState::Integers(values)) => {
+                super::holistic::median_of_integers(values).map_or_else(null, Value::double)
+            }
+            (Holistic(kind), AggregateState::Exported(value)) => {
+                super::holistic_states::finalize(kind, value, return_type, &[])?
+            }
+            (_, AggregateState::Count(n)) => Value::bigint(*n),
+            (_, AggregateState::List(None)) => null(),
+            (_, AggregateState::List(Some(values))) => {
+                Value::new(return_type.clone(), ValueData::List(values.clone()))?
+            }
+            (_, AggregateState::Integer { count: 0, .. } | AggregateState::Double { count: 0, .. }) => null(),
+            (SumInteger | SumNoOverflow, AggregateState::Integer { sum, .. }) => Value::hugeint(*sum),
+            (SumDecimal, AggregateState::Integer { sum, .. }) => {
+                let max_width = pintaildb_common::types::decimal::MAX_WIDTH;
+                let (_, scale) = return_type.decimal_properties().expect("a DECIMAL result");
+                if sum.unsigned_abs() >= 10u128.pow(max_width as u32) {
+                    return Err(Error::new(
+                        ErrorKind::OutOfRange,
+                        format!("Overflow in SUM of DECIMAL: the result does not fit in DECIMAL({max_width})"),
+                    ));
+                }
+                Value::decimal(*sum, max_width, scale)?
+            }
+            (AvgInteger, AggregateState::Integer { sum, count }) => Value::double(int_to_double(*sum) / *count as f64),
+            (AvgDecimal, AggregateState::Integer { sum, count }) => {
+                let (_, scale) = input.and_then(|t| t.decimal_properties()).expect("a DECIMAL argument");
+                let divisor = *count as f64 * uhuge_to_double(10u128.pow(scale as u32));
+                Value::double(int_to_double(*sum) / divisor)
+            }
+            (SumDouble, AggregateState::Double { sum, .. }) => Value::double(*sum),
+            (AvgDouble, AggregateState::Double { sum, count }) => Value::double(*sum / *count as f64),
+            (_, AggregateState::Extreme(Some(extreme))) => extreme.1.clone(),
+            (_, AggregateState::Value(Some(value))) => Value::clone(value),
+            (_, AggregateState::Extreme(None) | AggregateState::Value(None)) => null(),
+            (kind, state) => unreachable!("{kind:?} with state {state:?}"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The counts of codes in 8-bit counters, emptied every 255 codes, are those of a count of each code, for runs
+    /// of one code longer than 255 and codes of all 16 values.
+    #[test]
+    fn count_codes_counts_each_code() {
+        let mut codes: Vec<u32> = (0..5000u32).map(|i| i.wrapping_mul(2_654_435_761) >> 28).collect();
+        codes.extend(std::iter::repeat_n(3, 700));
+        codes.extend(std::iter::repeat_n(15, 300));
+        for len in [0, 1, 254, 255, 256, 511, codes.len()] {
+            let codes = &codes[..len];
+            let mut expected = [0u32; CODE_ENTRIES];
+            for &code in codes {
+                expected[code as usize] += 1;
+            }
+            assert_eq!(count_codes(codes), expected, "{len} codes");
+        }
+    }
+
+    use super::*;
+
+    /// Counts in a [`StateList`] combine as their states do: the groups new to the list take the counts they come
+    /// with, a group seen again adds its count, and a gap before a group's id gets counts of 0.
+    #[test]
+    fn counts_absorb_as_states_combine() {
+        let chunks = [(3, false)];
+        // the groups 0 and 2 are new, 1 is too but comes after 2, 0 again
+        let targets = [0, 2, 0];
+        let sourced = || {
+            vec![
+                AggregateState::Count(4),
+                AggregateState::Count(5),
+                AggregateState::Count(6),
+            ]
+        };
+        let mut counts = StateList::new(AggregateKind::CountStar);
+        let mut placed = vec![false; 3];
+        let mut source = StateList::new(AggregateKind::CountStar);
+        sourced().into_iter().for_each(|state| source.push(state));
+        counts
+            .absorb(source, &chunks, &targets, 0, &mut placed, AggregateKind::CountStar)
+            .unwrap();
+        let mut states = StateList::States(Vec::new());
+        let mut placed = vec![false; 3];
+        states
+            .absorb(
+                StateList::States(sourced()),
+                &chunks,
+                &targets,
+                0,
+                &mut placed,
+                AggregateKind::CountStar,
+            )
+            .unwrap();
+        assert!(matches!(counts, StateList::Counts(_)));
+        let got: Vec<i64> = counts
+            .into_states()
+            .into_iter()
+            .map(|s| match s {
+                AggregateState::Count(n) => n,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected: Vec<i64> = states
+            .into_states()
+            .into_iter()
+            .map(|s| match s {
+                AggregateState::Count(n) => n,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(got, vec![10, 0, 5]);
+    }
+
+    /// Counts go to their partitions in order, and a count that would overflow fails as a state's combine does.
+    #[test]
+    fn counts_partition_and_overflow() {
+        let mut counts = StateList::new(AggregateKind::Count);
+        counts.resize(5, AggregateKind::Count);
+        if let StateList::Counts(values) = &mut counts {
+            values.copy_from_slice(&[1, 2, 3, 4, 5]);
+        }
+        let lists = counts.partition(|i| i % 2, &[3, 2]);
+        let values: Vec<Vec<AggregateState>> = lists.into_iter().map(StateList::into_states).collect();
+        assert!(matches!(
+            values[0][..],
+            [
+                AggregateState::Count(1),
+                AggregateState::Count(3),
+                AggregateState::Count(5)
+            ]
+        ));
+        assert!(matches!(
+            values[1][..],
+            [AggregateState::Count(2), AggregateState::Count(4)]
+        ));
+        let mut full = StateList::Counts(vec![i64::MAX]);
+        assert!(
+            full.combine_at(0, AggregateState::Count(1), AggregateKind::Count)
+                .is_err()
+        );
+        // what has no way of its own for counts takes them as states
+        full.states_mut();
+        assert!(matches!(full, StateList::States(_)));
+    }
+
+    /// Counts and sums kept as they are ([`StateList::update_list_each`]) end as the states of the same rows do, with
+    /// NULLs, few groups and many, sums proven to fit and not, and the error of a sum past `int64_t`; and they combine
+    /// as states do.
+    #[test]
+    fn listed_sums_are_those_of_states() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let cases = [
+            (AggregateKind::SumNoOverflow, LogicalType::BIGINT, true),
+            (AggregateKind::SumNoOverflow, LogicalType::BIGINT, false),
+            (AggregateKind::SumInteger, LogicalType::BIGINT, false),
+            (AggregateKind::AvgInteger, LogicalType::INTEGER, false),
+            (AggregateKind::SumDouble, LogicalType::DOUBLE, false),
+            (AggregateKind::AvgDouble, LogicalType::DOUBLE, false),
+            (AggregateKind::CountStar, LogicalType::BIGINT, false),
+            (AggregateKind::Count, LogicalType::DOUBLE, false),
+        ];
+        for (kind, argument, proven) in cases {
+            let function = AggregateFunction {
+                name: "listed".to_string(),
+                arguments: vec![argument.clone()],
+                return_type: LogicalType::DOUBLE,
+                kind,
+                export: None,
+                user: None,
+                proven_no_overflow: proven,
+            };
+            for groups in [1usize, 7, 1000, 3000] {
+                let mut listed = StateList::new(kind);
+                listed.resize(groups, kind);
+                let mut states = StateList::States(vec![kind.initial_state(); groups]);
+                for _ in 0..6 {
+                    let count = STANDARD_VECTOR_SIZE - (random() % 3) as usize * 700;
+                    let mut input = Vector::new(argument.clone(), count);
+                    for row in 0..count {
+                        let value = (random() % 2001) as i64 - 1000;
+                        match argument.physical_type() {
+                            PhysicalType::Int64 => input.data_mut::<i64>()[row] = value,
+                            PhysicalType::Int32 => input.data_mut::<i32>()[row] = value as i32,
+                            _ => input.data_mut::<f64>()[row] = value as f64 / 4.0,
+                        }
+                        if !proven && random() % 9 == 0 {
+                            input.set_null(row, true);
+                        }
+                    }
+                    let ids: Vec<usize> = (0..count).map(|_| (random() % groups as u64) as usize).collect();
+                    let input = (kind != AggregateKind::CountStar).then_some(&input);
+                    assert!(
+                        function.update_list_each(input, count, &ids, &mut listed).unwrap(),
+                        "{kind:?}"
+                    );
+                    let rows: Vec<(usize, usize)> = ids.iter().copied().enumerate().collect();
+                    function.update_list(input, count, &rows, &mut states).unwrap();
+                }
+                assert!(!matches!(listed, StateList::States(_)), "{kind:?} kept as states");
+                let (listed, states) = (listed.into_states(), states.into_states());
+                assert_eq!(
+                    format!("{listed:?}"),
+                    format!("{states:?}"),
+                    "{kind:?}, {groups} groups"
+                );
+            }
+        }
+        // a sum past `int64_t` fails as kept either way
+        let function = AggregateFunction {
+            name: "sum_no_overflow".to_string(),
+            arguments: vec![LogicalType::BIGINT],
+            return_type: LogicalType::BIGINT,
+            kind: AggregateKind::SumNoOverflow,
+            export: None,
+            user: None,
+            proven_no_overflow: false,
+        };
+        let mut input = Vector::new(LogicalType::BIGINT, 2);
+        input.data_mut::<i64>()[..2].copy_from_slice(&[i64::MAX, 1]);
+        let mut listed = StateList::new(AggregateKind::SumNoOverflow);
+        listed.resize(1, AggregateKind::SumNoOverflow);
+        assert!(
+            function
+                .update_list_each(Some(&input), 2, &[0, 0], &mut listed)
+                .is_err()
+        );
+        let mut states = StateList::States(vec![AggregateKind::SumNoOverflow.initial_state()]);
+        assert!(
+            function
+                .update_list(Some(&input), 2, &[(0, 0), (1, 0)], &mut states)
+                .is_err()
+        );
+        // sums combine, split and absorb as states do
+        let sums = |values: &[(i128, u64)]| {
+            let mut list = StateList::new(AggregateKind::SumInteger);
+            values
+                .iter()
+                .for_each(|&(sum, count)| list.push(AggregateState::Integer { sum, count }));
+            list
+        };
+        let mut merged = sums(&[(1, 1), (2, 2)]);
+        let mut as_states = StateList::States(merged.clone().into_states());
+        let (chunks, targets) = ([(3, false)], [3, 0, 5]);
+        let mut placed = vec![false; 4];
+        merged
+            .absorb(
+                sums(&[(4, 1), (5, 1), (6, 1)]),
+                &chunks,
+                &targets,
+                2,
+                &mut placed,
+                AggregateKind::SumInteger,
+            )
+            .unwrap();
+        let mut placed = vec![false; 4];
+        as_states
+            .absorb(
+                StateList::States(sums(&[(4, 1), (5, 1), (6, 1)]).into_states()),
+                &chunks,
+                &targets,
+                2,
+                &mut placed,
+                AggregateKind::SumInteger,
+            )
+            .unwrap();
+        assert!(matches!(merged, StateList::IntegerSums(_)));
+        assert_eq!(
+            format!("{:?}", merged.clone().into_states()),
+            format!("{:?}", as_states.into_states())
+        );
+        let parts = merged.partition(|i| i % 2, &[3, 3]);
+        assert!(matches!(parts[0], StateList::IntegerSums(_)));
+        assert_eq!(
+            format!("{:?}", parts[1].clone().into_states()),
+            format!(
+                "{:?}",
+                [(2, 2), (4, 1), (6, 1)].map(|(sum, count)| AggregateState::Integer { sum, count })
+            )
+        );
+        let mut full = sums(&[(i128::MAX, 1)]);
+        assert!(
+            full.combine_at(
+                0,
+                AggregateState::Integer { sum: 1, count: 1 },
+                AggregateKind::SumInteger
+            )
+            .is_err()
+        );
+    }
+
+    /// `min`/`max` of strings give their states the same key and value whether the rows are compared by their bytes
+    /// or by the keys of all of them.
+    #[test]
+    fn string_extremes_by_bytes_are_those_by_keys() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let words = [
+            "",
+            "a",
+            "ab",
+            "b",
+            "ba",
+            "é",
+            "zz",
+            "a longer string than twelve bytes",
+            "A",
+            "\u{1}",
+            "ab\u{0}",
+            // of the same first four bytes, inlined or not, and differing only in trailing zeros
+            "abcd",
+            "abcd\u{0}",
+            "abce",
+            "abcdefghijkl",
+            "abcdefghijk",
+            "abcdefghijkl\u{0}",
+            "abcdefghijkm",
+            "ORD-00010",
+            "ORD-0001",
+            "ORD-00010000000000",
+            "ORD-0001000000000\u{0}",
+        ];
+        for kind in [AggregateKind::Min, AggregateKind::Max] {
+            let function = AggregateFunction {
+                name: "extreme".to_string(),
+                arguments: vec![LogicalType::VARCHAR],
+                return_type: LogicalType::VARCHAR,
+                kind,
+                export: None,
+                user: None,
+                proven_no_overflow: false,
+            };
+            for groups in [1usize, 3, 7] {
+                let mut by_bytes: Vec<AggregateState> = (0..groups).map(|_| kind.initial_state()).collect();
+                let mut by_keys = by_bytes.clone();
+                // several chunks, so that a state meets rows that do and do not take its place
+                for _ in 0..40 {
+                    let count = 1 + (random() % 64) as usize;
+                    let mut input = Vector::new(LogicalType::VARCHAR, count);
+                    for row in 0..count {
+                        if random() % 5 == 0 {
+                            input.set_null(row, true);
+                        } else {
+                            input.set_str(row, words[(random() % words.len() as u64) as usize].as_bytes());
+                        }
+                    }
+                    let mut rows: Vec<(usize, usize)> = Vec::new();
+                    for row in 0..count {
+                        if random() % 4 != 0 {
+                            rows.push((row, (random() % groups as u64) as usize));
+                        }
+                    }
+                    let keys = value_key_buffer(&input, count).expect("keys");
+                    function
+                        .update_keyed(Some(&input), count, &rows, &mut by_bytes, None)
+                        .expect("by bytes");
+                    function
+                        .update_keyed(Some(&input), count, &rows, &mut by_keys, Some(&keys))
+                        .expect("by keys");
+                    assert_eq!(
+                        format!("{by_bytes:?}"),
+                        format!("{by_keys:?}"),
+                        "{kind:?}, {groups} groups"
+                    );
+                }
+            }
+        }
+    }
+
+    /// So do those of floating point numbers and booleans, compared by their values: a NaN is the greatest,
+    /// -0.0 is 0.0, and of equal ones the first is kept.
+    #[test]
+    fn native_extremes_by_values_are_those_by_keys() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let doubles = [
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN,
+        ];
+        let types = [LogicalType::DOUBLE, LogicalType::FLOAT, LogicalType::BOOLEAN];
+        for ty in types {
+            let value = |pick: u64| match ty.id() {
+                LogicalTypeId::Double => Value::double(doubles[pick as usize % doubles.len()]),
+                LogicalTypeId::Float => Value::float(doubles[pick as usize % doubles.len()] as f32),
+                _ => Value::boolean(pick.is_multiple_of(2)),
+            };
+            for kind in [AggregateKind::Min, AggregateKind::Max] {
+                let function = AggregateFunction {
+                    name: "extreme".to_string(),
+                    arguments: vec![ty.clone()],
+                    return_type: ty.clone(),
+                    kind,
+                    export: None,
+                    user: None,
+                    proven_no_overflow: false,
+                };
+                for groups in [1usize, 3] {
+                    let mut by_values: Vec<AggregateState> = (0..groups).map(|_| kind.initial_state()).collect();
+                    let mut by_keys = by_values.clone();
+                    for _ in 0..40 {
+                        let count = 1 + (random() % 64) as usize;
+                        let mut input = Vector::new(ty.clone(), count);
+                        for row in 0..count {
+                            let pick = random();
+                            if pick % 7 == 0 {
+                                input.set_null(row, true);
+                            } else {
+                                input.set_value(row, &value(pick / 7)).expect("a value of the type");
+                            }
+                        }
+                        let mut rows: Vec<(usize, usize)> = Vec::new();
+                        for row in 0..count {
+                            if random() % 4 != 0 {
+                                rows.push((row, (random() % groups as u64) as usize));
+                            }
+                        }
+                        let keys = value_key_buffer(&input, count).expect("keys");
+                        function
+                            .update_keyed(Some(&input), count, &rows, &mut by_values, None)
+                            .expect("by values");
+                        function
+                            .update_keyed(Some(&input), count, &rows, &mut by_keys, Some(&keys))
+                            .expect("by keys");
+                        assert_eq!(
+                            format!("{by_values:?}"),
+                            format!("{by_keys:?}"),
+                            "{ty:?} {kind:?}, {groups} groups"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Groups given as bytes are clustered as the same groups given as indexes are: the same counts, and the same
+    /// sums of each group's values, of few groups (laid out directly) and of more (sorted).
+    #[test]
+    fn groups_as_bytes_cluster_as_indexes_do() {
+        let data: Vec<i64> = (0..2048).map(|i| (i * 37 % 1001) - 500).collect();
+        for groups in [1, 3, 7, 16, 17, 100] {
+            let bytes: Vec<u8> = (0..2048).map(|i| ((i * 13 + i / 7) % groups) as u8).collect();
+            let indexes: Vec<usize> = bytes.iter().map(|&b| usize::from(b)).collect();
+            for rows in [2048, 64, 5] {
+                let from_bytes = ClusteredRows::of_bytes(&Arc::new(bytes[..rows].to_vec()), groups);
+                let from_indexes = ClusteredRows::new(&indexes[..rows], groups);
+                assert_eq!(
+                    from_bytes.is_some(),
+                    from_indexes.is_some(),
+                    "{groups} groups of {rows} rows"
+                );
+                let (Some(a), Some(b)) = (from_bytes, from_indexes) else {
+                    continue;
+                };
+                assert_eq!(a.counts, b.counts, "{groups} groups of {rows} rows");
+                let sel = SelectionVector::Identity;
+                assert_eq!(
+                    a.sums(&data[..rows], &sel),
+                    b.sums(&data[..rows], &sel),
+                    "{groups} groups of {rows} rows"
+                );
+            }
+        }
+    }
+}

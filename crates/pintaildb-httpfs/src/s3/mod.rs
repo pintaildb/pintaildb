@@ -1,0 +1,1017 @@
+// Ported from cpp-baseline-httpfs/src/s3/s3fs.cpp, s3_request.cpp (`S3FileSystem::HeadRequest`, `GetRangeRequest`,
+// `S3RequestExecutor::Run`'s region correction, `S3RequestUtil::GetError`) and s3_list.cpp (`S3GlobResult`,
+// `AWSListObjectV2`), s3_delete.cpp (`RemoveFile`, `RemoveFiles`), at the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+//
+//! [`S3FileSystem`]: `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://` files.
+//! Each request is signed with the credentials of the best secret for the path, or the `s3_*` settings, or the
+//! environment (`AWS_ACCESS_KEY_ID`, ...), and is sent to the endpoint those name. A file is opened with a HEAD request
+//! (a ranged GET where HEAD fails other than with 404) and read with range requests. A glob lists the bucket from the
+//! pattern's prefix up to its first wildcard (`ListObjectsV2`) and matches the keys a path segment at a time, `**`
+//! spanning segments. A request S3 answers with another region (301 or 400 naming it) is sent once more there.
+//! A file opened for writing is uploaded as it is written ([`upload`]): one PUT, or a multipart upload that closing
+//! the file completes and dropping it unclosed aborts. `remove_file` is a DELETE, and `remove_files` bulk deletes
+//! (`POST ?delete`, a bucket and its credentials at a time).
+//!
+//! Object versions are kept as [`version`] says: S3's with `s3_version_id_pinning`, GCS generations always.
+//!
+//! With `s3_enable_deprecated_url_parameters` (off by default, as in C++), a URL's query holds parameters that
+//! override the secret and settings (`?s3_region=...`) or choose a version, and a glob passes it on to what it finds.
+//!
+//! Schemes in `s3_url_scheme_aliases` (`oss://`, ...) are served as plain S3, which [`S3FileSystem`] learns from
+//! [`FileSystem::apply_settings`].
+//!
+//! A glob lists as [`glob`] says: flat, or by directory, several at once, where the first page is dense.
+//!
+//! Differences from C++, for now: S3's retryable error codes in 4xx answers are not retried.
+
+pub mod auth;
+pub mod endpoint;
+mod glob;
+pub mod upload;
+pub mod url;
+mod version;
+pub mod xml;
+
+use crate::client::{self, HttpParams, Method, RequestError, Response};
+use crate::{
+    FileInfo, HttpFileSystem, ReadCheck, file_info_through_cache, open_file_info, opener_flag, status_message,
+};
+use auth::AuthParams;
+use bytes::Bytes;
+use parking_lot::Mutex;
+use pintaildb_common::file_system::metadata_cache::now_micros;
+use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
+use pintaildb_common::{Error, ErrorKind, Result};
+use url::ParsedUrl;
+
+/// `S3RequestTarget`: what a request is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    /// HEAD of an object (`checking`)
+    Head,
+    /// GET of an object (`reading`)
+    Get,
+    /// GET of the bucket (`listing`)
+    List,
+    /// PUT of a whole object
+    Put,
+    /// DELETE of an object
+    Delete,
+    /// POST `?uploads` of an object
+    CreateMultipart,
+    /// PUT of a part
+    UploadPart,
+    /// POST `?uploadId` with the parts
+    CompleteMultipart,
+    /// DELETE `?uploadId`
+    AbortMultipart,
+    /// POST `?delete` of the bucket, with the keys (`DELETE_OBJECTS`)
+    DeleteObjects,
+}
+
+impl Operation {
+    fn method(self) -> Method {
+        match self {
+            Self::Head => Method::Head,
+            Self::Get | Self::List => Method::Get,
+            Self::Put | Self::UploadPart => Method::Put,
+            Self::CreateMultipart | Self::CompleteMultipart | Self::DeleteObjects => Method::Post,
+            Self::Delete | Self::AbortMultipart => Method::Delete,
+        }
+    }
+
+    /// `S3RequestOperationInfo::retry_received_response`.
+    fn retries_received_response(self) -> bool {
+        self == Self::CompleteMultipart
+    }
+
+    /// `S3RequestOperationInfo::description`.
+    fn description(self) -> &'static str {
+        match self {
+            Self::Head => "checking",
+            Self::Get => "reading",
+            Self::List => "listing",
+            Self::Put | Self::UploadPart => "uploading to",
+            Self::Delete => "deleting",
+            Self::CreateMultipart => "initializing multipart upload for",
+            Self::CompleteMultipart => "completing multipart upload for",
+            Self::AbortMultipart => "aborting multipart upload for",
+            Self::DeleteObjects => "bulk-deleting from",
+        }
+    }
+
+    /// `uses_kms_headers`: the requests that create an object.
+    fn uses_kms(self) -> bool {
+        matches!(self, Self::Put | Self::CreateMultipart)
+    }
+
+    /// `uses_sse_customer_headers`: the requests of an object's contents, not listings or deletes.
+    fn uses_sse_customer(self) -> bool {
+        matches!(
+            self,
+            Self::Head | Self::Get | Self::Put | Self::CreateMultipart | Self::UploadPart | Self::CompleteMultipart
+        )
+    }
+}
+
+/// `S3RequestUtil::GetError`: a response whose status is not what the request needed, with what S3 said of it.
+fn status_error(params: &AuthParams, response: &Response, operation: Operation, display_url: &str) -> Error {
+    let mut extra = xml::error_details(&String::from_utf8_lossy(&response.body));
+    if response.status == 400 {
+        extra += &params.bad_request_error();
+    }
+    if response.status == 401 || response.status == 403 {
+        extra += &params.auth_error();
+    }
+    if !params.url_parameters && !params.compatibility_mode && display_url.contains('?') {
+        extra += auth::legacy_url_hint();
+    }
+    let display_url = url::display_url(display_url, params);
+    Error::new(
+        ErrorKind::Http,
+        format!(
+            "HTTP {} error {} '{display_url}' (HTTP {} {}){extra}",
+            operation.method().name(),
+            operation.description(),
+            response.status,
+            status_message(response.status)
+        ),
+    )
+}
+
+/// The error of a request that got no response.
+fn request_error(error: RequestError, method: Method, display_url: &str) -> Error {
+    Error::new(
+        ErrorKind::Io,
+        format!("{} error for HTTP {} to '{display_url}'", error.0, method.name()),
+    )
+}
+
+/// `GetRegionRedirect`: the region a 301 or 400 names (its `x-amz-bucket-region`, or its error body's `Region`), if
+/// it is not the one the request was signed for.
+fn region_redirect(response: &Response, params: &AuthParams) -> Option<String> {
+    if response.status != 301 && response.status != 400 {
+        return None;
+    }
+    let region = match response.header("x-amz-bucket-region") {
+        Some(region) if !region.is_empty() => region.to_string(),
+        _ => xml::parse_error(&String::from_utf8_lossy(&response.body))?.region,
+    };
+    (!region.is_empty() && region != params.region).then_some(region)
+}
+
+/// A client's requests of one S3 path: its parameters, which a region S3 names corrects for the requests after, and
+/// a refresh of its secret corrects after S3 refuses the credentials.
+#[derive(Debug)]
+struct Requester {
+    params: Mutex<AuthParams>,
+    http: HttpParams,
+    refresh: Option<Refresh>,
+    /// `s3_version_id_pinning`
+    pinning: bool,
+}
+
+/// `IsAuthRefreshStatus`: S3 refused the credentials (401 or 403), or answered 400 with an error code that says the
+/// session token is stale (`IsAuthRefreshErrorBody`).
+fn is_auth_refresh_status(response: &client::Response) -> bool {
+    match response.status {
+        401 | 403 => true,
+        400 => xml::parse_error(&String::from_utf8_lossy(&response.body)).is_some_and(|error| {
+            matches!(
+                error.code.as_str(),
+                "ExpiredToken" | "InvalidToken" | "TokenRefreshRequired"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// `TryRefreshS3AuthMaterial`: what refreshes the secret of a requester's path, and the settings the path was resolved
+/// with, which the refreshed secret is read with.
+struct Refresh {
+    refresher: pintaildb_common::file_system::SecretRefresher,
+    settings: Settings,
+}
+
+impl std::fmt::Debug for Refresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refresh").field("settings", &self.settings).finish()
+    }
+}
+
+/// The httpfs settings of a client, as they were.
+#[derive(Debug)]
+struct Settings(Vec<(&'static str, pintaildb_common::value::Value)>);
+
+impl FileOpener for Settings {
+    fn setting(&self, name: &str) -> Option<pintaildb_common::value::Value> {
+        self.0
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+}
+
+/// `S3RequestUtil::IsRetryableReceivedResponse`: a 429 or 5xx, or an error document (even with a 200) whose code says
+/// S3 may do it on another try.
+fn is_retryable_received_response(response: &Response) -> bool {
+    if response.status == 429 || (500..600).contains(&response.status) {
+        return true;
+    }
+    xml::parse_error(&String::from_utf8_lossy(&response.body)).is_some_and(|error| {
+        matches!(
+            error.code.as_str(),
+            "InternalError"
+                | "OperationAborted"
+                | "SlowDown"
+                | "ServiceUnavailable"
+                | "TooManyRequests"
+                | "RequestTimeout"
+        )
+    })
+}
+
+impl Requester {
+    fn new(path: &str, opener: &dyn FileOpener) -> Result<Self> {
+        // `S3RequestExecutor::CredentialRefreshEnabled`
+        let refresh_enabled = !opener
+            .setting("httpfs_enable_credential_refresh")
+            .is_some_and(|value| matches!(value.data(), pintaildb_common::value::ValueData::Bool(false)));
+        let refresh = refresh_enabled
+            .then(|| opener.secret_refresher())
+            .flatten()
+            .map(|refresher| Refresh {
+                refresher,
+                settings: Settings(
+                    crate::SETTINGS
+                        .iter()
+                        .filter_map(|setting| Some((setting.name, opener.setting(setting.name)?)))
+                        .collect(),
+                ),
+            });
+        let params = AuthParams::resolve(path, opener)?;
+        let http = HttpFileSystem::params_for(path, opener, &auth::SECRET_TYPES)?;
+        auth::check_configured_headers(&http.extra_headers, params.route.provider)?;
+        Ok(Self {
+            params: Mutex::new(params),
+            http,
+            refresh,
+            pinning: opener_flag(opener, "s3_version_id_pinning"),
+        })
+    }
+
+    /// `TryRefreshS3AuthMaterial` after S3 refused `params`: the parameters of the refreshed secret, in the region
+    /// `params` has if S3 named it; `None` if nothing was refreshed or nothing changed.
+    fn refreshed_params(&self, url: &str, params: &AuthParams, keep_region: bool) -> Result<Option<AuthParams>> {
+        let Some(refresh) = &self.refresh else {
+            return Ok(None);
+        };
+        let Some(secret) = (refresh.refresher)(url, &auth::SECRET_TYPES)? else {
+            return Ok(None);
+        };
+        let mut refreshed = AuthParams::resolve_with_secret(url, Some(secret), &refresh.settings)?;
+        if keep_region && refreshed.region != params.region {
+            refreshed = refreshed.with_region(&params.region)?;
+        }
+        Ok((refreshed != *params).then_some(refreshed))
+    }
+
+    fn params(&self) -> AuthParams {
+        self.params.lock().clone()
+    }
+
+    /// `S3RequestExecutor::Run`: `operation` of the S3 URL `url`, signed, sent once more in the region S3 names.
+    fn send(
+        &self,
+        url: &str,
+        operation: Operation,
+        query: &[(&str, &str)],
+        extra: &[(String, String)],
+    ) -> Result<Response> {
+        self.try_send(url, operation, query, extra, Bytes::new())?
+            .map_err(|error| {
+                let display = if operation == Operation::List {
+                    url.trim_end_matches('/')
+                } else {
+                    url
+                };
+                request_error(error, operation.method(), display)
+            })
+    }
+
+    /// [`Requester::send`] with a body (PUT and POST, sent as `application/octet-stream`), and a request that got no
+    /// answer kept apart, for uploads to tell what became of it.
+    ///
+    /// An operation that C++ retries on what S3 answered (`retry_received_response`: completing a multipart upload)
+    /// is sent again while the answer is one to retry (`IsRetryableReceivedResponse`), up to `http_retries` times,
+    /// waiting as the client does between tries. Other requests are retried by the client.
+    fn try_send(
+        &self,
+        url: &str,
+        operation: Operation,
+        query: &[(&str, &str)],
+        extra: &[(String, String)],
+        body: Bytes,
+    ) -> Result<std::result::Result<Response, RequestError>> {
+        let mut tries = 0u64;
+        loop {
+            let result = self.try_send_once(url, operation, query, extra, body.clone())?;
+            let retry = operation.retries_received_response()
+                && matches!(&result, Ok(response) if is_retryable_received_response(response));
+            if !retry || tries >= self.http.retries {
+                return Ok(result);
+            }
+            let wait =
+                self.http.retry_wait_ms as f64 * self.http.retry_backoff.powi(i32::try_from(tries).unwrap_or(i32::MAX));
+            tries += 1;
+            if let Some(stats) = &self.http.stats.0 {
+                stats.retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait.min(60_000.0) as u64));
+        }
+    }
+
+    /// [`Requester::try_send`], one try (with the region S3 names, once).
+    fn try_send_once(
+        &self,
+        url: &str,
+        operation: Operation,
+        query: &[(&str, &str)],
+        extra: &[(String, String)],
+        body: Bytes,
+    ) -> Result<std::result::Result<Response, RequestError>> {
+        let method = operation.method();
+        let payload_hash = auth::payload_hash(&body);
+        let (content_type, content_md5) = match operation {
+            Operation::DeleteObjects => ("application/xml", auth::content_md5(&body)),
+            _ if matches!(method, Method::Put | Method::Post) => ("application/octet-stream", String::new()),
+            _ => ("", String::new()),
+        };
+        let mut corrected = false;
+        let mut refreshed = false;
+        loop {
+            let params = self.params();
+            let parsed = ParsedUrl::parse(url, &params)?;
+            // the version the URL chose: its HEAD and GETs ask for it, and nothing else may be done to it
+            let chosen;
+            let query = match &parsed.object_version {
+                Some(version) if matches!(operation, Operation::Head | Operation::Get) => {
+                    chosen = [version::query_parameter(version)];
+                    &chosen[..]
+                }
+                Some(version) => {
+                    return Err(Error::new(
+                        ErrorKind::NotImplemented,
+                        format!("{} is only supported for reading", version::parameter_name(version)),
+                    ));
+                }
+                None => query,
+            };
+            let query = url::query(query);
+            let (http_url, path) = match operation {
+                Operation::List | Operation::DeleteObjects => (parsed.bucket_url(&query), &parsed.encoded_bucket_path),
+                _ => (parsed.object_url(&query), &parsed.encoded_path),
+            };
+            let mut headers = auth::create_headers(
+                &params,
+                &auth::Request {
+                    payload_hash: &payload_hash,
+                    content_type,
+                    content_md5: &content_md5,
+                    kms: operation.uses_kms(),
+                    sse_customer: operation.uses_sse_customer(),
+                    configured: &self.http.extra_headers,
+                    ..auth::Request::new(method.name(), &parsed.host, path, &query)
+                },
+            );
+            headers.extend_from_slice(extra);
+            let response = match client::request_with_body(method, &http_url, &headers, body.clone(), &self.http) {
+                Ok(response) => response,
+                Err(error) => return Ok(Err(error)),
+            };
+            if !corrected && let Some(region) = region_redirect(&response, &params) {
+                *self.params.lock() = params.with_region(&region)?;
+                corrected = true;
+                continue;
+            }
+            if is_auth_refresh_status(&response)
+                && !refreshed
+                && let Some(params) = self.refreshed_params(url, &params, corrected)?
+            {
+                *self.params.lock() = params;
+                refreshed = true;
+                continue;
+            }
+            return Ok(Ok(response));
+        }
+    }
+
+    /// `HTTPFileHandle::RequestFileInfo` and `RetryFileInfoWithRange` of an S3 file: what S3 says of `url`, `None`
+    /// when it has no such object and `missing_is_none`.
+    fn file_info(&self, url: &str, missing_is_none: bool) -> Result<Option<FileInfo>> {
+        let request_time = now_micros();
+        let head = self.send(url, Operation::Head, &[], &[])?;
+        let response_time = now_micros();
+        if head.status == 200 {
+            return Ok(Some(self.with_version(
+                FileInfo::from_response(&head, false, request_time, response_time),
+                &head,
+            )?));
+        }
+        if head.status == 404 && missing_is_none {
+            return Ok(None);
+        }
+        if head.status == 404 || head.status == 301 {
+            return Err(status_error(&self.params(), &head, Operation::Head, url));
+        }
+        let range = [("Range".to_string(), "bytes=0-1".to_string())];
+        let request_time = now_micros();
+        let get = self.send(url, Operation::Get, &[], &range)?;
+        let response_time = now_micros();
+        let info = match get.status {
+            206 | 202 => FileInfo::from_response(&get, false, request_time, response_time),
+            200 => FileInfo::from_response(&get, true, request_time, response_time),
+            404 if missing_is_none => return Ok(None),
+            _ => return Err(status_error(&self.params(), &get, Operation::Get, url)),
+        };
+        Ok(Some(self.with_version(info, &get)?))
+    }
+
+    /// `ReadFileInfo`'s `object_version`: `info` with the version `response` says it is of, where it is kept.
+    fn with_version(&self, mut info: FileInfo, response: &Response) -> Result<FileInfo> {
+        info.object_version = version::handle_version(self.params().route.provider, response, self.pinning)?;
+        Ok(info)
+    }
+
+    /// `HTTPFileSystem::FullDownload` of an S3 object: a GET without a range, of the version `version` reads;
+    /// `None` for a 404 where `missing_is_none`.
+    fn download(&self, url: &str, missing_is_none: bool, version: &version::VersionRead) -> Result<Option<FileInfo>> {
+        let request_time = now_micros();
+        let response = self.send(url, Operation::Get, &version.query(), &version.headers())?;
+        let response_time = now_micros();
+        if response.status == 404 && missing_is_none {
+            return Ok(None);
+        }
+        version.check(url, self.params().route.provider, &response)?;
+        if response.status != 200 {
+            return Err(status_error(&self.params(), &response, Operation::Get, url));
+        }
+        let mut info = self.with_version(
+            FileInfo::from_response(&response, true, request_time, response_time),
+            &response,
+        )?;
+        if info.object_version.is_none() {
+            info.object_version = version.implied_version();
+        }
+        Ok(Some(info))
+    }
+
+    /// `AWSListObjectV2::Request`: a page of the keys under `prefix` (by default the key of `url`), flat or by
+    /// directory (`delimiter=/`, which gives the directories as common prefixes), with how often S3 throttled it. A
+    /// failure keeps the status S3 answered with, if any.
+    fn list_page(
+        &self,
+        url: &str,
+        prefix: Option<&str>,
+        continuation_token: &str,
+        hierarchical: bool,
+    ) -> std::result::Result<(xml::Listing, u32), (Error, Option<u16>)> {
+        let key;
+        let prefix = match prefix {
+            Some(prefix) => prefix,
+            None => {
+                key = ParsedUrl::parse(url, &self.params())
+                    .map_err(|error| (error, None))?
+                    .key;
+                &key
+            }
+        };
+        let mut query = vec![("encoding-type", "url"), ("list-type", "2"), ("prefix", prefix)];
+        if !continuation_token.is_empty() {
+            query.push(("continuation-token", continuation_token));
+        }
+        if hierarchical {
+            query.push(("delimiter", "/"));
+        }
+        let response = self
+            .send(url, Operation::List, &query, &[])
+            .map_err(|error| (error, None))?;
+        if response.status != 200 {
+            let error = status_error(&self.params(), &response, Operation::List, url);
+            return Err((error, Some(response.status)));
+        }
+        let listing = xml::parse_listing(&String::from_utf8_lossy(&response.body)).ok_or_else(|| {
+            (
+                Error::new(ErrorKind::Io, format!("Malformed S3 list response for \"{url}\"")),
+                None,
+            )
+        })?;
+        Ok((listing, response.throttled_retries))
+    }
+}
+
+/// `S3FileHandle`: an open S3 object.
+#[derive(Debug)]
+struct S3File {
+    url: String,
+    requester: Requester,
+    info: FileInfo,
+    check: ReadCheck,
+    /// what reads send and check of the object's version
+    version: version::VersionRead,
+    /// the whole object, once S3 sent it all
+    whole: Mutex<Option<Bytes>>,
+}
+
+fn copy(data: &[u8], buf: &mut [u8], offset: u64) -> usize {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+    let count = buf.len().min(data.len() - start);
+    buf[..count].copy_from_slice(&data[start..start + count]);
+    count
+}
+
+impl FileHandle for S3File {
+    fn path(&self) -> &str {
+        &self.url
+    }
+
+    /// `S3FileSystem::GetRangeRequest`.
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
+        if offset >= self.info.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf
+            .len()
+            .min(usize::try_from(self.info.size - offset).unwrap_or(usize::MAX));
+        if let Some(whole) = &*self.whole.lock() {
+            return Ok(copy(whole, &mut buf[..len], offset));
+        }
+        let end = offset + len as u64 - 1;
+        let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
+        headers.extend(self.check.headers());
+        headers.extend(self.version.headers());
+        let response = self
+            .requester
+            .send(&self.url, Operation::Get, &self.version.query(), &headers)?;
+        let provider = self.requester.params().route.provider;
+        if let Err(error) = self.version.check(&self.url, provider, &response) {
+            self.check.forget(&self.url);
+            return Err(error);
+        }
+        self.check.check(&self.url, &response)?;
+        match response.status {
+            206 | 202 => Ok(copy(&response.body, &mut buf[..len], 0)),
+            200 => {
+                let read = copy(&response.body, &mut buf[..len], offset);
+                *self.whole.lock() = Some(response.body);
+                Ok(read)
+            }
+            _ => Err(status_error(
+                &self.requester.params(),
+                &response,
+                Operation::Get,
+                &self.url,
+            )),
+        }
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> Result<()> {
+        Err(Error::new(
+            ErrorKind::NotImplemented,
+            "Writing to S3 files is not implemented yet",
+        ))
+    }
+
+    fn size(&self) -> Result<u64> {
+        Ok(self.info.size)
+    }
+
+    fn last_modified(&self) -> Result<Option<i64>> {
+        Ok(self.info.last_modified)
+    }
+
+    /// `S3FileSystem::GetVersionTag`.
+    fn version_tag(&self) -> Result<String> {
+        Ok(version::version_tag(self.info.object_version.as_ref(), &self.info.etag))
+    }
+
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn truncate(&self, _len: u64) -> Result<()> {
+        Err(Error::new(
+            ErrorKind::NotImplemented,
+            "S3FileSystem: Truncate is not implemented!",
+        ))
+    }
+
+    fn on_disk(&self) -> bool {
+        false
+    }
+}
+
+/// `S3FileHandle` opened for writing: an object uploaded as it is written ([`upload::Upload`]), complete once the
+/// file is synced, and its multipart upload aborted if it is dropped before.
+#[derive(Debug)]
+struct S3WriteFile {
+    url: String,
+    requester: Requester,
+    upload: upload::Upload,
+}
+
+impl FileHandle for S3WriteFile {
+    fn path(&self) -> &str {
+        &self.url
+    }
+
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> Result<usize> {
+        Err(Error::new(
+            ErrorKind::Internal,
+            "Read called on file not opened in read mode",
+        ))
+    }
+
+    /// `S3FileSystem::Write`.
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.upload.write(&self.requester, buf, offset)
+    }
+
+    fn size(&self) -> Result<u64> {
+        Ok(self.upload.written())
+    }
+
+    fn last_modified(&self) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
+    /// `S3FileSystem::FileSync`: the upload completed.
+    fn sync(&self) -> Result<()> {
+        self.upload.finish(&self.requester)
+    }
+
+    fn truncate(&self, _len: u64) -> Result<()> {
+        Err(Error::new(
+            ErrorKind::NotImplemented,
+            "S3FileSystem: Truncate is not implemented!",
+        ))
+    }
+
+    fn on_disk(&self) -> bool {
+        false
+    }
+}
+
+impl Drop for S3WriteFile {
+    /// `AbortFileWrite`: an upload not completed leaves nothing.
+    fn drop(&mut self) {
+        self.upload.abandon(&self.requester);
+    }
+}
+
+/// `S3UploadConfig::ReadFrom`: the upload sizes of the settings, within what the provider allows.
+fn upload_config(opener: &dyn FileOpener, params: &AuthParams) -> Result<upload::Config> {
+    let max_file_size = match opener
+        .setting("s3_uploader_max_filesize")
+        .filter(|value| !value.is_null())
+    {
+        None => upload::DEFAULT_MAX_FILESIZE,
+        Some(value) => {
+            // `DBConfig::ParseMemoryLimit`: a negative size or none is no limit
+            let text = value.try_to_string()?;
+            let lower = text.trim().to_lowercase();
+            if lower.starts_with('-') || lower == "none" || lower == "null" {
+                u64::MAX
+            } else {
+                match pintaildb_common::string_util::parse_formatted_bytes(&text) {
+                    Ok(bytes) => bytes,
+                    Err(message) if message == "Memory cannot be negative" => u64::MAX,
+                    Err(message) => return Err(Error::new(ErrorKind::Parser, message)),
+                }
+            }
+        }
+    };
+    let max_parts = match opener
+        .setting("s3_uploader_max_parts_per_file")
+        .filter(|value| !value.is_null())
+    {
+        None => upload::DEFAULT_MAX_PARTS_PER_FILE,
+        Some(value) => value.try_to_string()?.parse().map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "s3_uploader_max_parts_per_file must be a number",
+            )
+        })?,
+    };
+    upload::Config::new(
+        max_file_size,
+        max_parts,
+        upload::Policy::for_provider(params.r2_profile),
+    )
+}
+
+/// `S3FileSystem`.
+#[derive(Debug, Default)]
+pub struct S3FileSystem {
+    /// `S3UrlScheme::GetAliasPrefixes` of the database's `s3_url_scheme_aliases` (`oss://`, ...), the schemes it
+    /// serves besides its own
+    alias_prefixes: parking_lot::RwLock<Vec<String>>,
+}
+
+/// What a listing says of an object, in the opener's metadata cache, so that opening it sends no HEAD. C++ hands it
+/// to the handle the glob's caller opens (`ExtendedOpenFileInfo`, which skips the HEAD when it has the size, ETag and
+/// last-modified time), and the handle puts it in the cache; here it goes in at once, for an object with all three.
+fn remember_listed(opener: &dyn FileOpener, path: &str, object: &xml::ListedObject) {
+    let Some(cache) = opener.metadata_cache() else {
+        return;
+    };
+    let (Ok(size), Some(last_modified)) = (object.size.parse::<u64>(), xml::parse_iso8601(&object.last_modified))
+    else {
+        return;
+    };
+    if object.etag.is_empty() {
+        return;
+    }
+    cache.insert(
+        path,
+        pintaildb_common::file_system::CachedMetadata {
+            size,
+            last_modified: Some(last_modified),
+            etag: object.etag.clone(),
+            valid_until: None,
+            object_version: None,
+        },
+    );
+}
+
+impl FileSystem for S3FileSystem {
+    fn name(&self) -> &str {
+        "S3FileSystem"
+    }
+
+    /// `S3FileSystem::CanHandleFile`: the built-in schemes, and the aliases.
+    fn can_handle(&self, path: &str) -> bool {
+        // every path the file systems are asked about comes here: local ones and built-in schemes take no lock
+        if auth::match_scheme(path).is_some() {
+            return true;
+        }
+        if !path.contains("://") {
+            return false;
+        }
+        auth::match_scheme_with_aliases(path, &self.alias_prefixes.read()).is_some()
+    }
+
+    fn apply_settings(&self, opener: &dyn FileOpener) {
+        let prefixes = auth::alias_prefixes(opener.setting("s3_url_scheme_aliases").as_ref());
+        if *self.alias_prefixes.read() != prefixes {
+            *self.alias_prefixes.write() = prefixes;
+        }
+    }
+
+    fn open(&self, path: &str, flags: OpenFlags, opener: &dyn FileOpener) -> Result<Box<dyn FileHandle>> {
+        let writing = flags.write || flags.create || flags.create_new;
+        if flags.read && writing {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                "Cannot open an HTTP file for both reading and writing",
+            ));
+        }
+        if flags.append {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                "Cannot open an HTTP file for appending",
+            ));
+        }
+        let requester = Requester::new(path, opener)?;
+        if writing {
+            // what was known of the object is not what it will be (`Initialize` of a handle open for writing)
+            if let Some(cache) = opener.metadata_cache() {
+                cache.erase(path);
+            }
+            let config = upload_config(opener, &requester.params())?;
+            // the URL must name an object, and no version of it: S3 makes those
+            if let Some(version) = ParsedUrl::parse(path, &requester.params())?.object_version {
+                return Err(Error::new(
+                    ErrorKind::NotImplemented,
+                    format!("{} is only supported for reading", version::parameter_name(&version)),
+                ));
+            }
+            return Ok(Box::new(S3WriteFile {
+                url: path.to_string(),
+                requester,
+                upload: upload::Upload::new(path, config),
+            }));
+        }
+        let etag_checks = !opener_flag(opener, "unsafe_disable_etag_checks");
+        // `requested_version`: what the URL chose
+        let requested = ParsedUrl::parse(path, &requester.params())?.object_version;
+        let version_read = |version: Option<&pintaildb_common::file_system::ObjectVersion>| {
+            version::VersionRead::new(
+                requested.as_ref(),
+                version,
+                requester.pinning,
+                etag_checks,
+                &requester.params(),
+            )
+        };
+        // the version the open saw (or the metadata cache had), for a download after it
+        let seen = std::cell::RefCell::new(None);
+        let (mut info, check) = open_file_info(
+            path,
+            opener,
+            || {
+                let info = file_info_through_cache(path, opener, || requester.file_info(path, false))?;
+                *seen.borrow_mut() = info.as_ref().and_then(|info| info.object_version.clone());
+                Ok(info)
+            },
+            || requester.download(path, false, &version_read(seen.borrow().as_ref())),
+        )?
+        .expect("a missing object is an error here");
+        let whole = info.body.take();
+        let version = version_read(info.object_version.as_ref());
+        let check = if version.replaces_etag_check() {
+            check.without_etag()
+        } else if version.pins() {
+            check.without_condition()
+        } else {
+            check
+        };
+        Ok(Box::new(S3File {
+            url: path.to_string(),
+            requester,
+            check,
+            version,
+            info,
+            whole: Mutex::new(whole),
+        }))
+    }
+
+    /// `S3GlobResult`: the objects whose keys match `pattern`, in key order.
+    fn glob(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Vec<String>> {
+        let requester = Requester::new(pattern, opener)?;
+        let params = requester.params();
+        // in compatibility mode a glob character is part of the key
+        if params.compatibility_mode {
+            return Ok(vec![pattern.to_string()]);
+        }
+        let parsed = ParsedUrl::parse(pattern, &params)?;
+        // the wildcards are those before the URL parameters
+        let display = url::display_url(pattern, &params);
+        let Some(first_wildcard) = display.find(['*', '[', '\\']) else {
+            return Ok(vec![pattern.to_string()]);
+        };
+        if let Some(version) = &parsed.object_version {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                format!(
+                    "The {} parameter cannot be used with glob patterns",
+                    version::parameter_name(version)
+                ),
+            ));
+        }
+        let shared_path = &display[..first_wildcard];
+        glob::Glob::new(&requester, opener, &parsed, shared_path, &parsed.key).expand()
+    }
+
+    /// `HTTPFileSystem::FileExists`: whether S3 has the object.
+    fn file_exists(&self, path: &str, opener: &dyn FileOpener) -> Result<bool> {
+        Ok(self.stats(path, opener)?.is_some())
+    }
+
+    /// `S3FileSystem::DirectoryExists`: object storage has every directory.
+    fn directory_exists(&self, _path: &str, _opener: &dyn FileOpener) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
+        let requester = Requester::new(path, opener)?;
+        let info = open_file_info(
+            path,
+            opener,
+            || file_info_through_cache(path, opener, || requester.file_info(path, true)),
+            || requester.download(path, true, &version::VersionRead::default()),
+        )?;
+        Ok(info.map(|(info, _)| FileStats {
+            size: info.size,
+            last_modified: info.last_modified,
+            is_directory: false,
+        }))
+    }
+
+    /// `S3FileSystem::RemoveFile`: a DELETE of the object.
+    fn remove_file(&self, path: &str, opener: &dyn FileOpener) -> Result<()> {
+        let requester = Requester::new(path, opener)?;
+        let response = requester
+            .try_send(path, Operation::Delete, &[], &[], Bytes::new())?
+            .map_err(|error| {
+                Error::new(
+                    ErrorKind::Io,
+                    format!("S3 delete request for \"{path}\" could not be completed: {}", error.0),
+                )
+            })?;
+        if response.status != 200 && response.status != 204 {
+            return Err(status_error(&requester.params(), &response, Operation::Delete, path));
+        }
+        Ok(())
+    }
+
+    /// `S3FileSystem::RemoveFiles`: the files in bulk deletes (`POST ?delete`), one a bucket and its credentials, of
+    /// at most the provider's keys a request (1000, R2's 700).
+    fn remove_files(&self, paths: &[String], opener: &dyn FileOpener) -> Result<()> {
+        // by bucket and the parameters its requests are signed with: the keys and the path of each
+        /// A bucket's bulk deletes: its URL, the parameters they are signed with, and the key and path of each file.
+        type Batch<'a> = (String, AuthParams, Vec<(String, &'a str)>);
+        let mut batches: Vec<Batch<'_>> = Vec::new();
+        for path in paths {
+            let params = AuthParams::resolve(path, opener)?;
+            let parsed = ParsedUrl::parse(path, &params)?;
+            let bucket = parsed.bucket_url("");
+            let entry = (parsed.key, path.as_str());
+            match batches
+                .iter_mut()
+                .find(|(found_bucket, found_params, _)| *found_bucket == bucket && *found_params == params)
+            {
+                Some((_, _, entries)) => entries.push(entry),
+                None => batches.push((bucket, params, vec![entry])),
+            }
+        }
+        for (_, params, entries) in batches {
+            let maximum = if params.r2_profile { 700 } else { 1000 };
+            let requester = Requester::new(entries[0].1, opener)?;
+            for chunk in entries.chunks(maximum) {
+                let keys: Vec<String> = chunk.iter().map(|(key, _)| key.clone()).collect();
+                let body = Bytes::from(xml::delete_objects(&keys));
+                let url = chunk[0].1;
+                // C++'s display URL: the path the request's secret was looked up by, the first of the batch
+                let display = || url.to_string();
+                let response = requester
+                    .try_send(url, Operation::DeleteObjects, &[("delete", "")], &[], body)?
+                    .map_err(|error| {
+                        Error::new(
+                            ErrorKind::Io,
+                            format!(
+                                "S3 bulk delete request for \"{}\" could not be completed: {}",
+                                display(),
+                                error.0
+                            ),
+                        )
+                    })?;
+                if response.status != 200 {
+                    return Err(status_error(
+                        &requester.params(),
+                        &response,
+                        Operation::DeleteObjects,
+                        &display(),
+                    ));
+                }
+                let errors = xml::parse_delete_objects(&String::from_utf8_lossy(&response.body)).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Io,
+                        format!("Malformed S3 bulk delete response for \"{}\"", display()),
+                    )
+                })?;
+                if !errors.is_empty() {
+                    let described: Vec<String> = errors
+                        .iter()
+                        .map(|error| {
+                            let mut text = format!("\"{}\": {}", error.key, error.code);
+                            if !error.message.is_empty() {
+                                text += &format!(": {}", error.message);
+                            }
+                            text
+                        })
+                        .collect();
+                    return Err(Error::new(
+                        ErrorKind::Io,
+                        format!("S3 bulk delete for \"{}\" failed: {}", display(), described.join("; ")),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_directory(&self, _path: &str, _opener: &dyn FileOpener) -> Result<()> {
+        // `S3FileSystem::CreateDirectory`: nothing to make
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_match_by_segment() {
+        let m = |key: &str, pattern: &str| {
+            glob::segments_match(&glob::split(key), &glob::split(pattern), glob::MatchMode::Complete)
+        };
+        assert!(m("a/b.csv", "a/*.csv"));
+        assert!(!m("a/b/c.csv", "a/*.csv"));
+        assert!(m("a/b/c.csv", "a/**/*.csv"));
+        assert!(m("a/c.csv", "a/**/*.csv"));
+        assert!(m("a/b/c/d", "a/**"));
+        assert!(!m("b/c.csv", "a/**"));
+        assert!(m("x1.parquet", "x[0-9].parquet"));
+    }
+}

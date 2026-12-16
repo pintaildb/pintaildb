@@ -1,0 +1,62 @@
+:root {
+  color-scheme: light dark;
+  /* soft gray and blue: gray cells on a near-white page (charcoal on near-black at night), one blue for what is picked, run or followed */
+  --page: light-dark(#f8f9fb, #111317);
+  --bg: light-dark(#ffffff, #1a1d23);
+  --ink: light-dark(#1c2024, #e6e8eb);
+  --mute: light-dark(#5f6670, #9aa1ab);
+  --line: light-dark(#e3e6ea, #2a2e36);
+  --panel: light-dark(#f7f8fa, #1e2128);
+  --active: light-dark(#eef1f5, #252930);
+  --sel: light-dark(#cddcfb, #284577);
+  /* a picked chip (the chart's Y columns), the open notebook in the sidebar: the blue's soft tint, its dark ink on it */
+  --chip-on: light-dark(#e8effd, #1c2a45);
+  --chip-on-ink: light-dark(#1d4fb8, #a9c4ff);
+  /* the selected cell: a blue border, a stronger bar on its left, and a faint tint behind it */
+  --cell-on-line: light-dark(#9bb8f2, #3b5c99);
+  --cell-on-bar: light-dark(#2f6fed, #5b93ff);
+  --cell-on-tint: light-dark(#e3eaf5, #1b1f28);
+  /* a soft accent tint: the picked item in the sidebar and in Commands, a filter box in focus */
+  --cell-on-cursor-line: light-dark(#e8effd, #1f2a40);
+  /* text on the accent's fill (the run button) */
+  --on-accent: light-dark(#ffffff, #0b1530);
+  --kw: light-dark(#2459c9, #7fadff);
+  --str: light-dark(#1b7146, #7fd1a3);
+  --num: light-dark(#a5490b, #f2a56b);
+  --type: light-dark(#7a3e8f, #d4a8e8);
+  --err: light-dark(#b42318, #ff8a80);
+  --errbg: light-dark(#fdecea, #2c1715);
+  /* needs a look, not broken: amber */
+  --warn: light-dark(#8a5a00, #f0b35a);
+  --warn-dot: light-dark(#d18b00, #ffb02e);
+  --warnbg: light-dark(#fff6e5, #2a2112);
+  --warnline: light-dark(#f0d29a, #5a4520);
+  --ok: light-dark(#1b7146, #4cc38a);
+  /* a link on the toast, whose background is the ink */
+  --toast-link: light-dark(#9cc2ff, #1d4fb8);
+  /* a cell: the same before and after it runs. Its steps, query then result, go darker at night and lighter by day */
+  --cell: light-dark(#e8ecf1, #1a1d23);
+  --cell-line: light-dark(#cfd6df, #2a2e36);
+  /* the query area: a box a step off the cell, the SQL in it */
+  --code: light-dark(#f4f6f9, #14171c);
+  --code-line: light-dark(#d5dbe3, #262a31);
+  /* a result: white by day, near-black at night */
+  --result: light-dark(#ffffff, #0d0d0d);
+  --result-line: light-dark(#e3e6ea, #2a2e36);
+  /* the cells' faint shadow, none at night */
+  --shadow: light-dark(rgb(16 24 40 / 0.07), transparent);
+  --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, monospace;
+}
+
+* { box-sizing: border-box; min-width: 0; }
+html, body, #app { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 Inter, system-ui, sans-serif; }
+code { font-family: var(--mono); font-size: 0.9em; }
+
+/* a result's toolbar buttons (Columns, Copy, Export): quiet, with an icon, a tint on hover or while open */
+.tool { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border: 0; border-radius: 8px; background: none; color: var(--ink); font: 500 13px Inter, system-ui, sans-serif; cursor: pointer; white-space: nowrap; list-style: none; }
+.tool::-webkit-details-marker { display: none; }
+.tool:hover, details[open] > .tool { background: var(--active); }
+.tool:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+.tool > svg { flex: none; }
+.tool .caret { color: var(--mute); }

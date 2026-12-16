@@ -16,10 +16,11 @@
 
 # Interfaces
 
-- [The pintail shell](interfaces/shell.md)
+- [The pintaildb shell](interfaces/shell.md)
 - [Notebook](interfaces/notebook.md)
 - [Python](interfaces/python.md)
 - [Rust](interfaces/rust.md)
+- [Frames (DataFrame API)](interfaces/frames.md)
 - [C API](interfaces/c-api.md)
 - [Server](interfaces/server.md)
 
@@ -29,6 +30,7 @@
 - [JSON](data/json.md)
 - [Parquet](data/parquet.md)
 - [Excel and Avro](data/excel-avro.md)
+- [Iceberg tables](data/iceberg.md)
 - [Remote files and secrets](data/remote.md)
 - [COPY, EXPORT and IMPORT DATABASE](data/copy.md)
 
@@ -88,11 +90,12 @@
 
 # Extensions
 
-- [Built-in extensions]()
-- [Writing an extension]()
+- [Built-in extensions](extensions/built-in.md)
+- [Writing an extension](extensions/writing.md)
+- [Tutorial: a file format extension](extensions/file-format.md)
 
 # More
 
-- [Benchmarks]()
+- [Benchmarks](more/benchmarks.md)
 - [Release notes](more/release-notes.md)
 - [Internals for contributors](more/internals.md)

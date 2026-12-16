@@ -10,7 +10,8 @@ and what happens when a cast fails.
 as in `DATE '2024-03-15'`, casts the string to that type.
 
 ```sql
-SELECT CAST('42' AS INTEGER) AS a, '42'::INTEGER AS b, INTEGER '42' AS c, 42::VARCHAR AS d;
+SELECT CAST('42' AS INTEGER) AS a, '42'::INTEGER AS b, INTEGER '42' AS c,
+       42::VARCHAR AS d;
 ```
 
 ```text
@@ -43,7 +44,8 @@ LINE 1: SELECT CAST('x' AS INTEGER);
 `TRY_CAST` returns NULL instead. In a nested value, only the parts that fail become NULL:
 
 ```sql
-SELECT TRY_CAST('x' AS INTEGER) AS a, TRY_CAST(300 AS TINYINT) AS b, TRY_CAST('2024-13-01' AS DATE) AS c,
+SELECT TRY_CAST('x' AS INTEGER) AS a, TRY_CAST(300 AS TINYINT) AS b,
+       TRY_CAST('2024-13-01' AS DATE) AS c,
        TRY_CAST('[1, x]' AS INTEGER[]) AS d;
 ```
 
@@ -118,7 +120,8 @@ Every type can be read from text. The text is in the form the type is shown in:
 | maps | `{k1=1, k2=2}` |
 
 ```sql
-SELECT ' 42 '::INTEGER AS a, '2.5e3'::DOUBLE AS b, '3 days'::INTERVAL AS c, '[1, 2, 3]'::INTEGER[] AS d;
+SELECT ' 42 '::INTEGER AS a, '2.5e3'::DOUBLE AS b, '3 days'::INTERVAL AS c,
+       '[1, 2, 3]'::INTEGER[] AS d;
 ```
 
 ```text
@@ -131,7 +134,8 @@ SELECT ' 42 '::INTEGER AS a, '2.5e3'::DOUBLE AS b, '3 days'::INTERVAL AS c, '[1,
 ```
 
 ```sql
-SELECT '{a: 1, b: hello}'::STRUCT(a INTEGER, b VARCHAR) AS s, '{k1=1, k2=2}'::MAP(VARCHAR, INTEGER) AS m;
+SELECT '{a: 1, b: hello}'::STRUCT(a INTEGER, b VARCHAR) AS s,
+       '{k1=1, k2=2}'::MAP(VARCHAR, INTEGER) AS m;
 ```
 
 ```text
@@ -163,8 +167,8 @@ Every type casts to `VARCHAR`, giving the text the shell shows for the value. Th
 same value.
 
 ```sql
-SELECT 3.50::VARCHAR AS a, 1e20::VARCHAR AS b, DATE '2024-01-02'::VARCHAR AS c, [1, 2]::VARCHAR AS d,
-       {'a': 1}::VARCHAR AS e, MAP {'k': 1}::VARCHAR AS f;
+SELECT 3.50::VARCHAR AS a, 1e20::VARCHAR AS b, DATE '2024-01-02'::VARCHAR AS c,
+       [1, 2]::VARCHAR AS d, {'a': 1}::VARCHAR AS e, MAP {'k': 1}::VARCHAR AS f;
 ```
 
 ```text
@@ -184,7 +188,8 @@ To format numbers or dates another way, use `format`, `printf` or `strftime` fro
 A `DATE` casts to a `TIMESTAMP` at midnight. A `TIMESTAMP` casts to its `DATE` or its `TIME`.
 
 ```sql
-SELECT DATE '2024-01-02'::TIMESTAMP AS a, TIMESTAMP '2024-01-02 10:11:12'::DATE AS b,
+SELECT DATE '2024-01-02'::TIMESTAMP AS a,
+       TIMESTAMP '2024-01-02 10:11:12'::DATE AS b,
        TIMESTAMP '2024-01-02 10:11:12'::TIME AS c;
 ```
 
@@ -205,7 +210,8 @@ Casts between `TIMESTAMP` and `TIMESTAMPTZ` are described under
 A list or array casts to a list or array of another element type, element by element:
 
 ```sql
-SELECT [1, 2]::BIGINT[] AS a, [1, 2]::VARCHAR[] AS b, ['1', '2']::INTEGER[] AS c, [1, 2]::INTEGER[2] AS d;
+SELECT [1, 2]::BIGINT[] AS a, [1, 2]::VARCHAR[] AS b,
+       ['1', '2']::INTEGER[] AS c, [1, 2]::INTEGER[2] AS d;
 ```
 
 ```text
@@ -262,8 +268,8 @@ one. Integer types widen to larger integer types, integers to `DECIMAL`, `FLOAT`
 to `FLOAT` and `DOUBLE`:
 
 ```sql
-SELECT typeof(1::TINYINT + 1000) AS a, typeof(1::INTEGER + 1::BIGINT) AS b, typeof(1 + 1.5) AS c,
-       typeof(1.5 + 1.5::DOUBLE) AS d;
+SELECT typeof(1::TINYINT + 1000) AS a, typeof(1::INTEGER + 1::BIGINT) AS b,
+       typeof(1 + 1.5) AS c, typeof(1.5 + 1.5::DOUBLE) AS d;
 ```
 
 ```text

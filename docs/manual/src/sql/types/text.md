@@ -123,7 +123,8 @@ By default, text compares by its bytes, which for UTF-8 is the order of the Unic
 letters sort before lower-case ones, and the comparison is case and accent sensitive:
 
 ```sql
-SELECT 'B' < 'a' AS upper_first, 'a' = 'A' AS same_case, 'abc' < 'abd' AS ordered;
+SELECT 'B' < 'a' AS upper_first, 'a' = 'A' AS same_case,
+       'abc' < 'abd' AS ordered;
 ```
 
 ```text
@@ -150,7 +151,8 @@ Combine them with a dot: `NOCASE.NOACCENT`. `PRAGMA collations` lists them.
 Apply a collation to one expression with `COLLATE`:
 
 ```sql
-SELECT 'Hello' COLLATE NOCASE = 'hello' AS nocase, 'café' COLLATE NOACCENT = 'cafe' AS noaccent;
+SELECT 'Hello' COLLATE NOCASE = 'hello' AS nocase,
+       'café' COLLATE NOACCENT = 'cafe' AS noaccent;
 ```
 
 ```text
@@ -248,7 +250,8 @@ LINE 1: SELECT 'é'::BLOB;
 `||` joins them.
 
 ```sql
-SELECT to_hex('AB'::BLOB) AS hex, from_hex('4142') AS blob, 'ab'::BLOB || 'cd'::BLOB AS joined;
+SELECT to_hex('AB'::BLOB) AS hex, from_hex('4142') AS blob,
+       'ab'::BLOB || 'cd'::BLOB AS joined;
 ```
 
 ```text
@@ -266,7 +269,8 @@ SELECT to_hex('AB'::BLOB) AS hex, from_hex('4142') AS blob, 'ab'::BLOB || 'cd'::
 to `BIT`. The bitwise operators `&`, `|` and `~`, and the function `xor`, work on bit strings of the same length.
 
 ```sql
-SELECT '101010'::BIT AS b, bit_count(b) AS ones, b & '110000'::BIT AS masked, ~b AS inverted;
+SELECT '101010'::BIT AS b, bit_count(b) AS ones, b & '110000'::BIT AS masked,
+       ~b AS inverted;
 ```
 
 ```text

@@ -1,0 +1,58 @@
+[package]
+name = "pintaildb-main"
+description = "Databases, connections and settings of PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+
+[dependencies]
+pintaildb-common.workspace = true
+pintaildb-parser.workspace = true
+pintaildb-tpch.workspace = true
+pintaildb-tpcds.workspace = true
+pintaildb-core.workspace = true
+pintaildb-ext-host.workspace = true
+pintaildb-httpfs = { workspace = true, optional = true }
+pintaildb-avro = { workspace = true, optional = true }
+pintaildb-iceberg = { workspace = true, optional = true }
+pintaildb-encodings = { workspace = true, optional = true }
+pintaildb-excel = { workspace = true, optional = true }
+pintaildb-aws = { workspace = true, optional = true }
+pintaildb-azure = { workspace = true, optional = true }
+pintaildb-fts = { workspace = true, optional = true }
+pintaildb-inet = { workspace = true, optional = true }
+parking_lot.workspace = true
+
+[dev-dependencies]
+# the extension the loading tests load: its library is built next to them
+pintaildb-ext-demo = { path = "../../extensions/demo" }
+pintaildb-extension-abi.workspace = true
+
+[features]
+default = ["httpfs", "excel", "aws", "azure", "encodings", "inet", "avro", "iceberg", "fts"]
+# the http(s):// file system (the C++ baseline's httpfs extension, built in)
+httpfs = ["dep:pintaildb-httpfs"]
+# read_xlsx (the C++ baseline's excel extension, built in)
+excel = ["dep:pintaildb-excel"]
+# the credential_chain secret provider and load_aws_credentials (the C++ baseline's aws extension, built in)
+aws = ["httpfs", "dep:pintaildb-aws"]
+# the az://, azure:// and abfss:// file systems and the azure secret (the C++ baseline's azure extension, built in)
+azure = ["dep:pintaildb-azure"]
+# read_csv(encoding := ...) in Shift-JIS, GBK, the Windows code pages and the rest of ICU's tables (the C++ baseline's
+# encodings extension, built in)
+encodings = ["dep:pintaildb-encodings"]
+# the INET type and html_escape/html_unescape (the C++ baseline's inet extension, built in)
+inet = ["dep:pintaildb-inet"]
+# read_avro and COPY TO avro (the C++ baseline's avro extension, built in)
+avro = ["dep:pintaildb-avro"]
+# iceberg_scan and the Iceberg metadata functions (the C++ baseline's iceberg extension, built in); reads its
+# manifests with avro
+iceberg = ["avro", "dep:pintaildb-iceberg"]
+# stem, create_fts_index, drop_fts_index and match_bm25 (the C++ baseline's fts extension, built in)
+fts = ["dep:pintaildb-fts"]
+
+[lints]
+workspace = true

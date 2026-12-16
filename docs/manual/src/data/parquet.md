@@ -87,7 +87,9 @@ position in its file, counted from 0:
 
 ```sql
 SELECT id, filename, file_row_number
-FROM read_parquet(['part1.parquet', 'part2.parquet'], filename = true, file_row_number = true);
+FROM read_parquet(
+    ['part1.parquet', 'part2.parquet'], filename = true, file_row_number = true
+);
 ```
 
 ```text
@@ -181,7 +183,9 @@ VARCHAR:
 
 ```sql
 SELECT id, year, month
-FROM read_parquet('by_month/*/*/*.parquet', hive_types = {year: INTEGER, month: VARCHAR})
+FROM read_parquet(
+    'by_month/*/*/*.parquet', hive_types = {year: INTEGER, month: VARCHAR}
+)
 ORDER BY id
 LIMIT 2;
 ```
@@ -231,7 +235,8 @@ EXPLAIN SELECT id FROM 'by_month/*/*/*.parquet' WHERE month = 2;
 
 ```sql
 COPY (SELECT 'hello'::BLOB AS b) TO 'bin.parquet';
-SELECT b, typeof(b) AS type FROM read_parquet('bin.parquet', binary_as_string = true);
+SELECT b, typeof(b) AS type
+FROM read_parquet('bin.parquet', binary_as_string = true);
 ```
 
 ```text
@@ -280,7 +285,8 @@ A Parquet scan reads as little of the file as it can:
 `EXPLAIN` shows the columns read (`Projections`) and the filters pushed into the scan:
 
 ```sql
-COPY (SELECT range AS n FROM range(10000)) TO 'numbers.parquet' (ROW_GROUP_SIZE 2048);
+COPY (SELECT range AS n FROM range(10000))
+TO 'numbers.parquet' (ROW_GROUP_SIZE 2048);
 EXPLAIN SELECT n FROM 'numbers.parquet' WHERE n BETWEEN 3000 AND 3010;
 ```
 
@@ -334,7 +340,8 @@ list, and returns one or more rows per file.
 `parquet_metadata` shows the statistics that row group skipping uses:
 
 ```sql
-SELECT row_group_id, row_group_num_rows, path_in_schema, type, stats_min, stats_max, compression
+SELECT row_group_id, row_group_num_rows, path_in_schema, type, stats_min,
+       stats_max, compression
 FROM parquet_metadata('sales.parquet');
 ```
 
@@ -353,7 +360,8 @@ FROM parquet_metadata('sales.parquet');
 `parquet_schema` shows how each column is stored and the type it is read as:
 
 ```sql
-SELECT name, type, converted_type, pintaildb_type FROM parquet_schema('sales.parquet');
+SELECT name, type, converted_type, pintaildb_type
+FROM parquet_schema('sales.parquet');
 ```
 
 ```text
@@ -372,7 +380,8 @@ SELECT name, type, converted_type, pintaildb_type FROM parquet_schema('sales.par
 `parquet_file_metadata` gives one row per file:
 
 ```sql
-SELECT file_name, num_rows, num_row_groups, format_version FROM parquet_file_metadata('part*.parquet');
+SELECT file_name, num_rows, num_row_groups, format_version
+FROM parquet_file_metadata('part*.parquet');
 ```
 
 ```text
@@ -389,8 +398,10 @@ SELECT file_name, num_rows, num_row_groups, format_version FROM parquet_file_met
 [`KV_METADATA`](#write-options) option of `COPY` writes them:
 
 ```sql
-COPY sales TO 'tagged.parquet' (KV_METADATA {source: 'crm', owner: 'sales team'});
-SELECT key::VARCHAR AS key, value::VARCHAR AS value FROM parquet_kv_metadata('tagged.parquet');
+COPY sales
+TO 'tagged.parquet' (KV_METADATA {source: 'crm', owner: 'sales team'});
+SELECT key::VARCHAR AS key, value::VARCHAR AS value
+FROM parquet_kv_metadata('tagged.parquet');
 ```
 
 ```text
@@ -427,7 +438,8 @@ extension, or set with `FORMAT parquet`:
 
 ```sql
 COPY sales TO 'sales.parquet';
-COPY (SELECT region, sum(amount) AS total FROM sales GROUP BY region) TO 'totals.data' (FORMAT parquet);
+COPY (SELECT region, sum(amount) AS total FROM sales GROUP BY region)
+TO 'totals.data' (FORMAT parquet);
 SELECT * FROM read_parquet('totals.data') ORDER BY region;
 ```
 
@@ -451,10 +463,13 @@ described in [COPY, EXPORT and IMPORT DATABASE](copy.md). The options below are 
 `lz4` (written as LZ4_RAW), `lz4_raw` or `uncompressed`. `COMPRESSION_LEVEL` sets the level for `zstd`.
 
 ```sql
-COPY sales TO 'sales_zstd.parquet' (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 9);
+COPY sales
+TO 'sales_zstd.parquet' (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 9);
 COPY sales TO 'sales_gzip.parquet' (FORMAT parquet, COMPRESSION gzip);
 COPY sales TO 'sales_plain.parquet' (FORMAT parquet, COMPRESSION uncompressed);
-SELECT DISTINCT file_name, compression FROM parquet_metadata('sales_*.parquet') ORDER BY file_name;
+SELECT DISTINCT file_name, compression
+FROM parquet_metadata('sales_*.parquet')
+ORDER BY file_name;
 ```
 
 ```text
@@ -477,7 +492,8 @@ of 2,048, so the size is in effect rounded up to a multiple of 2,048. Smaller ro
 precisely; larger ones compress better.
 
 ```sql
-COPY (SELECT range AS n FROM range(10000)) TO 'groups.parquet' (ROW_GROUP_SIZE 4096);
+COPY (SELECT range AS n FROM range(10000))
+TO 'groups.parquet' (ROW_GROUP_SIZE 4096);
 SELECT row_group_id, row_group_num_rows FROM parquet_metadata('groups.parquet');
 ```
 
@@ -496,7 +512,8 @@ SELECT row_group_id, row_group_num_rows FROM parquet_metadata('groups.parquet');
 `ROW_GROUPS_PER_FILE` split the output into several files; the target is then a folder:
 
 ```sql
-COPY (SELECT range AS n FROM range(10000)) TO 'split' (FORMAT parquet, ROW_GROUP_SIZE 2048, ROW_GROUPS_PER_FILE 2);
+COPY (SELECT range AS n FROM range(10000))
+TO 'split' (FORMAT parquet, ROW_GROUP_SIZE 2048, ROW_GROUPS_PER_FILE 2);
 SELECT * FROM glob('split/*');
 ```
 
@@ -553,8 +570,11 @@ SELECT * FROM 'by_region/*/*.parquet' WHERE region = 'north';
 names to ids, or `'auto'` to number the columns from 0.
 
 ```sql
-COPY sales TO 'with_ids.parquet' (FIELD_IDS {id: 10, region: 11, day: 12, amount: 13});
-SELECT name, field_id FROM parquet_schema('with_ids.parquet') WHERE field_id IS NOT NULL;
+COPY sales
+TO 'with_ids.parquet' (FIELD_IDS {id: 10, region: 11, day: 12, amount: 13});
+SELECT name, field_id
+FROM parquet_schema('with_ids.parquet')
+WHERE field_id IS NOT NULL;
 ```
 
 ```text
@@ -631,4 +651,4 @@ Each SQL type is written as the matching Parquet type, and read back as the same
 Some types have no Parquet equivalent and are written as another type: HUGEINT and UHUGEINT as DOUBLE, and ENUM
 as VARCHAR. Reading converts the other way too: a file's INT96 timestamps are read as TIMESTAMP.
 
-See [Data types](../sql/types/README.md) for the SQL types.
+See [Data types](../sql/types/index.html) for the SQL types.

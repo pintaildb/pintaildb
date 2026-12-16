@@ -1,4 +1,4 @@
-"""The phase 2 check of pintail-server's Flight SQL with real clients (docs/PINTAIL_SERVER_DESIGN.md §11): the ADBC
+"""The phase 2 check of pintaildb-server's Flight SQL with real clients (docs/PINTAILDB_SERVER_DESIGN.md §11): the ADBC
 Flight SQL driver (arrow-go) and pyarrow.flight (Arrow C++), over TLS, against a server that compresses its results
 (run.sh starts it with [flight] compression = "zstd"), so every result read here was read compressed.
 

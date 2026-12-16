@@ -1,16 +1,16 @@
 [package]
-name = "pintail-ext-excel"
+name = "pintaildb-ext-excel"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "The excel extension (read_xlsx, COPY ... (FORMAT xlsx), text) as a loadable .pintail_extension"
+description = "The excel extension (read_xlsx, COPY ... (FORMAT xlsx), text) as a loadable .pintaildb_extension"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-pintail-excel.workspace = true
-pintail-extension.workspace = true
+pintaildb-excel.workspace = true
+pintaildb-extension.workspace = true
 
 [lints]
 workspace = true

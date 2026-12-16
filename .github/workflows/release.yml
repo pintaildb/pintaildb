@@ -1,84 +1,128 @@
 name: Release
 
-# A tag like v1.0.0 builds the shell (with the notebook's web app in it) and the C library for Linux and macOS and attaches them to a
-# GitHub release of that tag, with the release notes of its section of CHANGELOG.md.
+# Builds the shell `pintaildb` (with the notebook's web app in it) and the C library for Linux, macOS and Windows, and
+# the image of pintaildb-server (with the notebook) for linux/amd64 and linux/arm64. A tag like v0.1.0 attaches the
+# archives to a GitHub release of that tag, with the release notes of its section of CHANGELOG.md, and pushes the image
+# to Docker Hub as <image>:0.1.0 and <image>:latest. Run by hand (workflow_dispatch), it only builds them, keeps the
+# archives as artifacts of the run and smoke tests the images.
+#
+# Docker Hub needs the repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token that may push), and
+# the image is pintaildb/pintaildb-server unless the repository variable DOCKERHUB_IMAGE names another.
+#
+# The macOS and Windows binaries are not signed with a developer certificate: macOS binaries carry the linker's
+# ad-hoc signature, and the notes say how to open them past Gatekeeper and SmartScreen.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
-  # FacetViz (the notebook's charts), as in ci.yml's notebook-e2e job: web/package.json takes it from a checkout
-  # next to this one's folder (file:../../../../../facetviz)
-  FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
+  # No line tables, which Cargo.toml's release profile keeps for profiling: they are most of the static C library, and on
+  # Linux they are in the shell and the shared library too. Backtraces keep their function names.
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
   # the notebook's web app must be in the binary: build.rs fails without it rather than serve the fallback page
-  PINTAIL_NOTEBOOK_REQUIRE_WEB: "1"
-  # The C++ baseline commit whose C API header the C library implements (as in ci.yml).
-  CPP_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
+  PINTAILDB_NOTEBOOK_REQUIRE_WEB: "1"
+  # the server's image on Docker Hub
+  IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'pintaildb/pintaildb-server' }}
 
 permissions:
   contents: write
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
+    name: build ${{ matrix.target }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # 22.04: binaries built on a glibc run on that one and later, so the oldest supported runner reaches the most systems
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            lib: libpintail_capi.so
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
-            lib: libpintail_capi.dylib
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the C++ baseline C API header
-        uses: actions/checkout@v4
-        with:
-          repository: jmishra01/duckdb
-          ref: ${{ env.CPP_BASELINE }}
-          path: cpp-baseline
-          sparse-checkout: src/include/duckdb.h
-          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build FacetViz next to the checkout
-        run: |
-          git clone --quiet https://github.com/facetviz/facetviz.git "$GITHUB_WORKSPACE/../../facetviz"
-          cd "$GITHUB_WORKSPACE/../../facetviz"
-          git checkout --quiet "$FACETVIZ_REF"
-          npm ci --ignore-scripts
-          npm run build
       - name: Build the notebook's web app
-        working-directory: crates/pintail-notebook/web
+        working-directory: crates/pintaildb-notebook/web
         run: |
           npm ci --ignore-scripts
           npm run build
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p pintail-cli -p pintail-capi
+        with:
+          key: release-${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p pintaildb-cli -p pintaildb-capi
       - name: Package
         run: |
-          name="pintail-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "$name/bin" "$name/lib" "$name/include"
-          cp target/release/pintail "$name/bin/"
-          cp "target/release/${{ matrix.lib }}" target/release/libpintail_capi.a "$name/lib/"
-          python3 third_party/cpp-baseline/make_header.py cpp-baseline "$name/include/pintaildb.h"
-          cp README.md CHANGELOG.md LICENSE "$name/"
-          mkdir -p "$name/third_party/cpp-baseline" && cp third_party/cpp-baseline/LICENSE "$name/third_party/cpp-baseline/"
-          mkdir -p "$name/licenses"
-          cp crates/pintail-tpch/LICENSE "$name/licenses/TPC-H-EULA"
-          cp crates/pintail-tpcds/LICENSE-TPC "$name/licenses/TPC-DS-EULA"
-          tar czf "$name.tar.gz" "$name"
-          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+          out="target/${{ matrix.target }}/release"
+          name="pintaildb-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # The static library has an archive of its own, as large as the rest together: few need it
+          static="$name-static"
+          mkdir -p "$name/bin" "$name/lib" "$static/lib"
+          case "${{ matrix.target }}" in
+            *windows*)
+              cp "$out/pintaildb.exe" "$out/pintaildb_capi.dll" "$name/bin/"
+              # pintaildb_capi.dll.lib links against the DLL, pintaildb_capi.lib is the static library
+              cp "$out/pintaildb_capi.dll.lib" "$name/lib/"
+              cp "$out/pintaildb_capi.lib" "$static/lib/" ;;
+            *apple*)
+              cp "$out/pintaildb" "$name/bin/"
+              cp "$out/libpintaildb_capi.dylib" "$name/lib/"
+              cp "$out/libpintaildb_capi.a" "$static/lib/" ;;
+            *)
+              cp "$out/pintaildb" "$name/bin/"
+              cp "$out/libpintaildb_capi.so" "$name/lib/"
+              cp "$out/libpintaildb_capi.a" "$static/lib/" ;;
+          esac
+          for dir in "$name" "$static"; do
+            mkdir -p "$dir/include" "$dir/licenses"
+            cp crates/pintaildb-capi/include/pintaildb.h "$dir/include/"
+            cp README.md CHANGELOG.md LICENSE "$dir/"
+            cp crates/pintaildb-tpch/LICENSE "$dir/licenses/TPC-H-EULA"
+            cp crates/pintaildb-tpcds/LICENSE-TPC "$dir/licenses/TPC-DS-EULA"
+            # Level 9 for its 64 MiB window, which reaches from the shared library back to the same code in the shell:
+            # a third less than level 6. macOS's tar takes the level as an option, GNU tar's xz from XZ_OPT.
+            case "${{ matrix.target }}" in
+              *windows*) 7z a -tzip -bso0 "$dir.zip" "$dir" ;;
+              *apple*)   tar -cJf "$dir.tar.xz" --options xz:compression-level=9 "$dir" ;;
+              *)         XZ_OPT=-9 tar -cJf "$dir.tar.xz" "$dir" ;;
+            esac
+          done
+          ls -l "$name".* "$static".*
+      - name: Smoke test the packaged shell
+        run: |
+          shell="pintaildb-${GITHUB_REF_NAME}-${{ matrix.target }}/bin/pintaildb"
+          result=$(echo "SELECT 40 + 2 AS answer;" | "$shell" -csv)
+          echo "$result"
+          echo "$result" | tr -d '\r' | grep -qx 42
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 1
           name: ${{ matrix.target }}
-          path: ${{ env.ARCHIVE }}
+          path: |
+            pintaildb-*.tar.xz
+            pintaildb-*.zip
+          if-no-files-found: error
 
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -92,7 +136,115 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           awk -v heading="## ${version}" '$0 == heading {on = 1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no section ## ${version}"; exit 1; }
+          cat >> notes.md <<'NOTES'
+
+          ### Installing the binaries
+
+          On Linux and macOS, this installs the shell to `~/.local/bin`:
+
+          ```bash
+          wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash
+          ```
+
+          Or unpack the archive for your system and put `bin/` on your `PATH`. The archives whose names end in `-static`
+          have only the static C library, for linking it into your own program. The macOS and Windows binaries are not
+          signed with a developer certificate yet, so the system warns the first time:
+
+          - **macOS**: remove the quarantine flag the browser set before you run it:
+            `xattr -dr com.apple.quarantine pintaildb-*-apple-darwin`
+          - **Windows**: if SmartScreen stops `pintaildb.exe`, choose *More info*, then *Run anyway*.
+          NOTES
+          cat >> notes.md <<NOTES
+
+          ### The server in Docker
+
+          \`pintaildb-server\`, with the notebook, for linux/amd64 and linux/arm64:
+
+          \`\`\`bash
+          docker pull ${IMAGE}:${version}
+          \`\`\`
+          NOTES
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --title "PintailDB $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.xz dist/*.zip --title "PintailDB $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+
+  # The server's image, one platform per runner: emulating arm64 on an amd64 runner would take hours to compile. Each
+  # image is smoke tested, then pushed by digest only; `docker-publish` names them together once the release is made.
+  docker:
+    name: image ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: pintaildb-server:smoke
+      - name: Smoke test the image
+        run: crates/pintaildb-server/docker/smoke-test.sh pintaildb-server:smoke
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # the same build again, every layer from the builder's cache: only the push is new
+      - name: Push the image by digest
+        if: startsWith(github.ref, 'refs/tags/v')
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=docker.io/${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Keep the digest
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          retention-days: 1
+          name: digest-${{ matrix.os }}
+          path: digests/*
+          if-no-files-found: error
+
+  # After the GitHub release, so that a failed release publishes no image: one tag for both platforms
+  docker-publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [docker, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Tag the image for both platforms
+        working-directory: digests
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tags=(-t "docker.io/$IMAGE:$version")
+          # a pre-release (v0.2.0-rc1) doesn't become latest
+          case "$version" in *-*) ;; *) tags+=(-t "docker.io/$IMAGE:latest") ;; esac
+          docker buildx imagetools create "${tags[@]}" $(printf "docker.io/$IMAGE@sha256:%s " *)
+          docker buildx imagetools inspect "docker.io/$IMAGE:$version"

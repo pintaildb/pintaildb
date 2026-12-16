@@ -7,23 +7,23 @@ Functions on LIST and ARRAY values, including lambda functions. The result of ea
 
 | Function | Description |
 |---|---|
-| [`array_cosine_distance`](#array_cosine_distance) | Computes the cosine distance between two arrays of the same size. |
-| [`array_cosine_similarity`](#array_cosine_similarity) | Computes the cosine similarity between two arrays of the same size. |
-| [`array_cross_product`](#array_cross_product) | Computes the cross product of two arrays of size 3. |
-| [`array_distance`](#array_distance) | Computes the distance between two arrays of the same size. |
-| [`array_extract`](#array_extract) | Extracts a single character from a `string` using a (1-based) `index`. |
-| [`array_inner_product`](#array_inner_product) | Computes the inner product between two arrays of the same size. |
-| [`array_negative_inner_product`](#array_negative_inner_product) | Computes the negative inner product between two arrays of the same size. |
+| [`array_cosine_distance`](#array_cosine_distance) | One minus the cosine similarity of `array1` and `array2`, so identical directions give 0. |
+| [`array_cosine_similarity`](#array_cosine_similarity) | The cosine of the angle between `array1` and `array2`: their dot product divided by the product of their lengths. |
+| [`array_cross_product`](#array_cross_product) | The cross product of two arrays of length 3, returned as another array of length 3. |
+| [`array_distance`](#array_distance) | The Euclidean (straight-line) distance between `array1` and `array2` treated as points. |
+| [`array_extract`](#array_extract) | Returns the character of `string` at the 1-based `index`; a negative `index` counts back from the end. |
+| [`array_inner_product`](#array_inner_product) | The dot product of `array1` and `array2`: the sum of the products of matching elements. |
+| [`array_negative_inner_product`](#array_negative_inner_product) | The dot product of `array1` and `array2` with its sign flipped, useful where a smaller value should mean closer. |
 | [`array_pop_back`](#array_pop_back) | Returns the list `arr` without its last element. |
 | [`array_pop_front`](#array_pop_front) | Returns the list `arr` without its first element. |
 | [`array_push_front`](#array_push_front) | Prepends the element `e` to the start of the list `arr`. |
 | [`array_to_string`](#array_to_string) | Casts the elements of `arr` to VARCHAR and concatenates them, separated by `sep`. |
 | [`array_to_string_comma_default`](#array_to_string_comma_default) | Casts the elements of `arr` to VARCHAR and concatenates them, separated by `sep` (default `','`). |
-| [`array_value`](#array_value) | Creates an `ARRAY` containing the argument values. |
-| [`flatten`](#flatten) | Flattens a nested list by one level. |
-| [`generate_series`](#generate_series) | Creates a list of values between `start` and `stop` - the stop parameter is inclusive. |
+| [`array_value`](#array_value) | Builds a fixed-size `ARRAY` from its arguments, one element per argument. |
+| [`flatten`](#flatten) | Joins the inner lists of `nested_list` into a single list, removing one level of nesting. |
+| [`generate_series`](#generate_series) | Returns a list counting from `start` to `stop`, including `stop` when it is reached, in increments of `step` (default 1). |
 | [`generate_subscripts`](#generate_subscripts) | Returns one row for each subscript (1, 2, ...) of dimension `dim` (default 1) of the list `arr`. |
-| [`list_aggregate`](#list_aggregate) | Executes the aggregate function `function_name` on the elements of `list`. |
+| [`list_aggregate`](#list_aggregate) | Runs the aggregate named by `function_name` over the elements of `list` and returns its result. |
 | [`list_any_value`](#list_any_value) | Returns the first non-NULL element of `l`. |
 | [`list_append`](#list_append) | Appends the element `e` to the end of the list `l`. |
 | [`list_approx_count_distinct`](#list_approx_count_distinct) | Returns the approximate number of distinct non-NULL elements of `l`, using HyperLogLog. |
@@ -32,24 +32,24 @@ Functions on LIST and ARRAY values, including lambda functions. The result of ea
 | [`list_bit_or`](#list_bit_or) | Returns the bitwise OR of the elements of `l`. |
 | [`list_bit_xor`](#list_bit_xor) | Returns the bitwise XOR of the elements of `l`. |
 | [`list_bool_and`](#list_bool_and) | Returns TRUE if every non-NULL element of `l` is TRUE, otherwise FALSE. |
-| [`list_bool_or`](#list_bool_or) | Returns TRUE if any element of `l` is TRUE, otherwise FALSE. |
-| [`list_contains`](#list_contains) | Returns true if the list contains the element. |
-| [`list_cosine_distance`](#list_cosine_distance) | Computes the cosine distance between two same-sized lists. |
-| [`list_cosine_similarity`](#list_cosine_similarity) | Computes the cosine similarity between two same-sized lists. |
+| [`list_bool_or`](#list_bool_or) | Combines the `BOOLEAN` elements of `l` with logical OR: `true` if at least one is `true`, `false` if none is. |
+| [`list_contains`](#list_contains) | Tests whether `list` holds `element`, returning `true` or `false`. |
+| [`list_cosine_distance`](#list_cosine_distance) | One minus the cosine similarity of `list1` and `list2`, so lists pointing the same way give 0. |
+| [`list_cosine_similarity`](#list_cosine_similarity) | The cosine of the angle between `list1` and `list2`: their dot product divided by the product of their lengths. |
 | [`list_count`](#list_count) | Returns the number of non-NULL elements of `l`. |
-| [`list_distance`](#list_distance) | Calculates the Euclidean distance between two points with coordinates given in two inputs lists of equal length. |
-| [`list_distinct`](#list_distinct) | Removes all duplicates and `NULL` values from a list. |
+| [`list_distance`](#list_distance) | The Euclidean (straight-line) distance between the points whose coordinates are `list1` and `list2`. |
+| [`list_distinct`](#list_distinct) | Returns `list` with duplicates and `NULL` elements removed, keeping the first occurrence of each value. |
 | [`list_entropy`](#list_entropy) | Returns the log-2 entropy of the elements of `l`. |
-| [`list_extract`](#list_extract) | Extract the `index`th (1-based) value from the list. |
-| [`list_filter`](#list_filter) | Constructs a list from those elements of the input `list` for which the `lambda` function returns `true`. |
+| [`list_extract`](#list_extract) | Returns the element of `list` at the 1-based `index`; a negative `index` counts back from the end. |
+| [`list_filter`](#list_filter) | Returns the elements of `list` for which `lambda` is `true`, in their original order; elements where it is `false` or `NULL` are dropped. |
 | [`list_first`](#list_first) | Returns the first element of `l`, NULL or not. |
-| [`list_grade_up`](#list_grade_up) | Works like list_sort, but the results are the indexes that correspond to the position in the original list instead of the actual values. |
-| [`list_has_all`](#list_has_all) | Returns true if all elements of list2 are in list1. |
-| [`list_has_any`](#list_has_any) | Returns true if the lists have any element in common. |
+| [`list_grade_up`](#list_grade_up) | Returns the 1-based positions of the elements of `list` in the order a sort would put them, instead of the values themselves. |
+| [`list_has_all`](#list_has_all) | `true` when every element of `list2` also appears in `list1`, ignoring `NULL` elements. |
+| [`list_has_any`](#list_has_any) | `true` when `list1` and `list2` share at least one element, ignoring `NULL` elements. |
 | [`list_histogram`](#list_histogram) | Returns a map from each distinct non-NULL element of `l` to the number of times it occurs. |
-| [`list_inner_product`](#list_inner_product) | Computes the inner product between two same-sized lists. |
-| [`list_intersect`](#list_intersect) | Returns a list containing the distinct elements that are present in both `list1` and `list2`. |
-| [`list_kurtosis`](#list_kurtosis) | Returns the excess kurtosis (Fisher's definition) of the elements of `l`, with a bias correction according to the sample size. |
+| [`list_inner_product`](#list_inner_product) | The dot product of `list1` and `list2`: the sum of the products of matching elements. |
+| [`list_intersect`](#list_intersect) | Returns the elements found in both `list1` and `list2`, each once. |
+| [`list_kurtosis`](#list_kurtosis) | The sample excess kurtosis (Fisher's definition, bias-corrected) of the elements of `l`. |
 | [`list_kurtosis_pop`](#list_kurtosis_pop) | Returns the excess kurtosis (Fisher's definition) of the elements of `l`, without bias correction. |
 | [`list_last`](#list_last) | Returns the last element of `l`, NULL or not. |
 | [`list_mad`](#list_mad) | Returns the median absolute deviation of the elements of `l`. |
@@ -57,32 +57,32 @@ Functions on LIST and ARRAY values, including lambda functions. The result of ea
 | [`list_median`](#list_median) | Returns the median of the elements of `l`. |
 | [`list_min`](#list_min) | Returns the smallest element of `l`. |
 | [`list_mode`](#list_mode) | Returns the most frequent element of `l`. |
-| [`list_negative_inner_product`](#list_negative_inner_product) | Computes the negative inner product between two same-sized lists. |
-| [`list_position`](#list_position) | Returns the index of the `element` if the `list` contains the `element`. |
+| [`list_negative_inner_product`](#list_negative_inner_product) | The dot product of `list1` and `list2` with its sign flipped. |
+| [`list_position`](#list_position) | The 1-based position of the first occurrence of `element` in `list`, or `NULL` when it does not occur. |
 | [`list_prepend`](#list_prepend) | Prepends the element `e` to the start of the list `l`. |
 | [`list_product`](#list_product) | Returns the product of the elements of `l`. |
-| [`list_reduce`](#list_reduce) | Reduces all elements of the input `list` into a single scalar value by executing the `lambda` function on a running result and the next list element. |
-| [`list_resize`](#list_resize) | Resizes the `list` to contain `size` elements. |
+| [`list_reduce`](#list_reduce) | Folds `list` into one value: `lambda` is called with the running result and the next element, and its result becomes the new running result. |
+| [`list_resize`](#list_resize) | Returns `list` cut or padded to exactly `size` elements. |
 | [`list_reverse`](#list_reverse) | Reverses the order of the elements of the list `l`. |
-| [`list_reverse_sort`](#list_reverse_sort) | Sorts the elements of the list in reverse order. |
-| [`list_select`](#list_select) | Returns a list based on the elements selected by the `index_list`. |
+| [`list_reverse_sort`](#list_reverse_sort) | Returns `list` sorted from largest to smallest. |
+| [`list_select`](#list_select) | Picks elements of `value_list` by position: the result holds, in order, the element at each 1-based position given in `index_list`. |
 | [`list_sem`](#list_sem) | Returns the standard error of the mean of the elements of `l`. |
 | [`list_skewness`](#list_skewness) | Returns the skewness of the elements of `l`. |
-| [`list_slice`](#list_slice) | Extracts a sublist or substring using slice conventions. |
-| [`list_sort`](#list_sort) | Sorts the elements of the list. |
+| [`list_slice`](#list_slice) | Returns the part of `list` from position `begin` to position `end`, both included and 1-based; negative positions count from the end. |
+| [`list_sort`](#list_sort) | Returns `list` in sorted order. |
 | [`list_stddev_pop`](#list_stddev_pop) | Returns the population standard deviation of the elements of `l`. |
 | [`list_stddev_samp`](#list_stddev_samp) | Returns the sample standard deviation of the elements of `l`. |
 | [`list_string_agg`](#list_string_agg) | Concatenates the elements of `l` as strings, separated by commas. |
 | [`list_sum`](#list_sum) | Returns the sum of the elements of `l`. |
-| [`list_transform`](#list_transform) | Returns a list that is the result of applying the `lambda` function to each element of the input `list`. |
-| [`list_unique`](#list_unique) | Counts the unique elements of a `list`. |
-| [`list_value`](#list_value) | Creates a LIST containing the argument values. |
+| [`list_transform`](#list_transform) | Applies `lambda` to each element of `list` and returns the list of results, whose element type is the lambda's result type. |
+| [`list_unique`](#list_unique) | The number of distinct non-`NULL` values in `list`. |
+| [`list_value`](#list_value) | Builds a `LIST` from its arguments, one element per argument. |
 | [`list_var_pop`](#list_var_pop) | Returns the population variance of the elements of `l`. |
 | [`list_var_samp`](#list_var_samp) | Returns the sample variance of the elements of `l`. |
-| [`list_where`](#list_where) | Returns a list with the `BOOLEAN`s in `mask_list` applied as a mask to the `value_list`. |
-| [`list_zip`](#list_zip) | Zips n `LIST`s to a new `LIST` whose length will be that of the longest list. |
-| [`range`](#range) | Creates a list of values between `start` and `stop` - the stop parameter is exclusive. |
-| [`unpivot_list`](#unpivot_list) | Identical to list_value, but generated as part of unpivot for better error messages. |
+| [`list_where`](#list_where) | Keeps the elements of `value_list` whose matching entry in `mask_list` is `true`, dropping the rest. |
+| [`list_zip`](#list_zip) | Combines the lists `list_1`, ... |
+| [`range`](#range) | Returns a list counting from `start` up to but not including `stop`, in increments of `step` (default 1). |
+| [`unpivot_list`](#unpivot_list) | Builds a `LIST` from its arguments, like `list_value`. |
 
 ## array_cosine_distance
 
@@ -91,14 +91,14 @@ array_cosine_distance(array1 DOUBLE[ANY], array2 DOUBLE[ANY]) → DOUBLE
 array_cosine_distance(array1 FLOAT[ANY], array2 FLOAT[ANY]) → FLOAT
 ```
 
-Computes the cosine distance between two arrays of the same size. The array elements can not be `NULL`. The arrays can have any size as long as the size is the same for both arguments.
+One minus the cosine similarity of `array1` and `array2`, so identical directions give 0. Both arrays must have the same size, and a `NULL` element is an error.
 
 ```sql
-SELECT array_cosine_distance(array_value(1.0::FLOAT, 2.0::FLOAT, 3.0::FLOAT), array_value(2.0::FLOAT, 3.0::FLOAT, 4.0::FLOAT));
+SELECT array_cosine_distance(array_value(1.0, 1.0), array_value(1.0, 0.0));
 ```
 
 ```text
-0.007416666
+0.29289321881345254
 ```
 
 ## array_cosine_similarity
@@ -108,14 +108,14 @@ array_cosine_similarity(array1 DOUBLE[ANY], array2 DOUBLE[ANY]) → DOUBLE
 array_cosine_similarity(array1 FLOAT[ANY], array2 FLOAT[ANY]) → FLOAT
 ```
 
-Computes the cosine similarity between two arrays of the same size. The array elements can not be `NULL`. The arrays can have any size as long as the size is the same for both arguments.
+The cosine of the angle between `array1` and `array2`: their dot product divided by the product of their lengths. Both arrays must have the same size, and a `NULL` element is an error.
 
 ```sql
-SELECT array_cosine_similarity(array_value(1.0::FLOAT, 2.0::FLOAT, 3.0::FLOAT), array_value(2.0::FLOAT, 3.0::FLOAT, 4.0::FLOAT));
+SELECT array_cosine_similarity(array_value(1.0, 1.0), array_value(1.0, 0.0));
 ```
 
 ```text
-0.99258333
+0.7071067811865475
 ```
 
 ## array_cross_product
@@ -125,14 +125,16 @@ array_cross_product(array1 DOUBLE[3], array2 DOUBLE[3]) → DOUBLE[3]
 array_cross_product(array1 FLOAT[3], array2 FLOAT[3]) → FLOAT[3]
 ```
 
-Computes the cross product of two arrays of size 3. The array elements can not be `NULL`.
+The cross product of two arrays of length 3, returned as another array of length 3. A `NULL` element in either array is an error.
 
 ```sql
-SELECT array_cross_product(array_value(1.0::FLOAT, 2.0::FLOAT, 3.0::FLOAT), array_value(2.0::FLOAT, 3.0::FLOAT, 4.0::FLOAT));
+SELECT array_cross_product(
+    array_value(1.0, 0.0, 0.0), array_value(0.0, 1.0, 0.0)
+);
 ```
 
 ```text
-[-1.0, 2.0, -1.0]
+[0.0, 0.0, 1.0]
 ```
 
 ## array_distance
@@ -142,14 +144,14 @@ array_distance(array1 DOUBLE[ANY], array2 DOUBLE[ANY]) → DOUBLE
 array_distance(array1 FLOAT[ANY], array2 FLOAT[ANY]) → FLOAT
 ```
 
-Computes the distance between two arrays of the same size. The array elements can not be `NULL`. The arrays can have any size as long as the size is the same for both arguments.
+The Euclidean (straight-line) distance between `array1` and `array2` treated as points. Both arrays must have the same size, and a `NULL` element is an error.
 
 ```sql
-SELECT array_distance(array_value(1.0::FLOAT, 2.0::FLOAT, 3.0::FLOAT), array_value(2.0::FLOAT, 3.0::FLOAT, 4.0::FLOAT));
+SELECT array_distance(array_value(1.0, 2.0), array_value(4.0, 6.0));
 ```
 
 ```text
-1.7320508
+5.0
 ```
 
 ## array_extract
@@ -161,14 +163,14 @@ array_extract(struct STRUCT, entry VARCHAR) → ANY
 array_extract(tuple TUPLE, index BIGINT) → ANY
 ```
 
-Extracts a single character from a `string` using a (1-based) `index`.
+Returns the character of `string` at the 1-based `index`; a negative `index` counts back from the end. An index past the end gives an empty string.
 
 ```sql
-SELECT array_extract('PintailDB', 2);
+SELECT array_extract('sunflower', 4);
 ```
 
 ```text
-i
+f
 ```
 
 ## array_inner_product
@@ -178,16 +180,18 @@ array_inner_product(array1 FLOAT[ANY], array2 FLOAT[ANY]) → FLOAT
 array_inner_product(array1 DOUBLE[ANY], array2 DOUBLE[ANY]) → DOUBLE
 ```
 
-Computes the inner product between two arrays of the same size. The array elements can not be `NULL`. The arrays can have any size as long as the size is the same for both arguments.
+The dot product of `array1` and `array2`: the sum of the products of matching elements. Both arrays must have the same size, and a `NULL` element is an error.
 
 Also: `array_dot_product`.
 
 ```sql
-SELECT array_inner_product(array_value(1.0::FLOAT, 2.0::FLOAT, 3.0::FLOAT), array_value(2.0::FLOAT, 3.0::FLOAT, 4.0::FLOAT));
+SELECT array_inner_product(
+    array_value(1.0, 2.0, 3.0), array_value(4.0, 0.5, 2.0)
+);
 ```
 
 ```text
-20.0
+11.0
 ```
 
 ## array_negative_inner_product
@@ -197,16 +201,18 @@ array_negative_inner_product(array1 DOUBLE[ANY], array2 DOUBLE[ANY]) → DOUBLE
 array_negative_inner_product(array1 FLOAT[ANY], array2 FLOAT[ANY]) → FLOAT
 ```
 
-Computes the negative inner product between two arrays of the same size. The array elements can not be `NULL`. The arrays can have any size as long as the size is the same for both arguments.
+The dot product of `array1` and `array2` with its sign flipped, useful where a smaller value should mean closer. Both arrays must have the same size, and a `NULL` element is an error.
 
 Also: `array_negative_dot_product`.
 
 ```sql
-SELECT array_negative_inner_product(array_value(1.0::FLOAT, 2.0::FLOAT, 3.0::FLOAT), array_value(2.0::FLOAT, 3.0::FLOAT, 4.0::FLOAT));
+SELECT array_negative_inner_product(
+    array_value(1.0, 2.0, 3.0), array_value(4.0, 0.5, 2.0)
+);
 ```
 
 ```text
--20.0
+-11.0
 ```
 
 ## array_pop_back
@@ -311,14 +317,14 @@ a | b
 array_value() → ARRAY
 ```
 
-Creates an `ARRAY` containing the argument values.
+Builds a fixed-size `ARRAY` from its arguments, one element per argument.
 
 ```sql
-SELECT array_value(1.0::FLOAT, 2.0::FLOAT, 3.0::FLOAT);
+SELECT array_value(0.5, 1.5);
 ```
 
 ```text
-[1.0, 2.0, 3.0]
+[0.5, 1.5]
 ```
 
 ## flatten
@@ -327,14 +333,14 @@ SELECT array_value(1.0::FLOAT, 2.0::FLOAT, 3.0::FLOAT);
 flatten(nested_list T[][]) → T[]
 ```
 
-Flattens a nested list by one level.
+Joins the inner lists of `nested_list` into a single list, removing one level of nesting. `NULL` inner lists are skipped.
 
 ```sql
-SELECT flatten([[1, 2, 3], [4, 5]]);
+SELECT flatten([['a'], NULL, ['b', 'c']]);
 ```
 
 ```text
-[1, 2, 3, 4, 5]
+[a, b, c]
 ```
 
 ## generate_series
@@ -347,14 +353,14 @@ generate_series(start BIGINT, stop BIGINT) → BIGINT[]
 generate_series(stop BIGINT) → BIGINT[]
 ```
 
-Creates a list of values between `start` and `stop` - the stop parameter is inclusive.
+Returns a list counting from `start` to `stop`, including `stop` when it is reached, in increments of `step` (default 1). With one argument, counts from 0.
 
 ```sql
-SELECT generate_series(2, 5, 3);
+SELECT generate_series(1, 10, 4);
 ```
 
 ```text,no-check
-[2, 5]
+[1, 5, 9]
 ```
 
 ## generate_subscripts
@@ -381,16 +387,16 @@ SELECT generate_subscripts([4, 5, 6], 1);
 list_aggregate(list ANY[], function_name VARCHAR) → ANY
 ```
 
-Executes the aggregate function `function_name` on the elements of `list`.
+Runs the aggregate named by `function_name` over the elements of `list` and returns its result. Extra arguments are passed on to the aggregate.
 
 Also: `array_aggregate`, `list_aggr`, `array_aggr`, `aggregate`.
 
 ```sql
-SELECT list_aggregate([1, 2, NULL], 'min');
+SELECT list_aggregate([4, 9, NULL], 'sum');
 ```
 
 ```text
-1
+13
 ```
 
 ## list_any_value
@@ -529,7 +535,7 @@ false
 list_bool_or(l)
 ```
 
-Returns TRUE if any element of `l` is TRUE, otherwise FALSE.
+Combines the `BOOLEAN` elements of `l` with logical OR: `true` if at least one is `true`, `false` if none is. `NULL` elements are skipped; an empty or all-`NULL` list gives `NULL`.
 
 ```sql
 SELECT list_bool_or([false, NULL, true]);
@@ -545,12 +551,12 @@ true
 list_contains(list T[], element T) → BOOLEAN
 ```
 
-Returns true if the list contains the element.
+Tests whether `list` holds `element`, returning `true` or `false`. Gives `NULL` when `list` or `element` is `NULL`, except that an empty list always gives `false`.
 
 Also: `array_contains`, `list_has`, `array_has`.
 
 ```sql
-SELECT list_contains([1, 2, NULL], 1);
+SELECT list_contains(['tea', 'coffee'], 'coffee');
 ```
 
 ```text
@@ -564,14 +570,14 @@ list_cosine_distance(list1 DOUBLE[], list2 DOUBLE[]) → DOUBLE
 list_cosine_distance(list1 FLOAT[], list2 FLOAT[]) → FLOAT
 ```
 
-Computes the cosine distance between two same-sized lists.
+One minus the cosine similarity of `list1` and `list2`, so lists pointing the same way give 0. Both lists must have the same length.
 
 ```sql
-SELECT list_cosine_distance([1, 2, 3], [1, 2, 3]);
+SELECT list_cosine_distance([1.0, 0.0], [0.0, 1.0]);
 ```
 
 ```text
-0.0
+1.0
 ```
 
 ## list_cosine_similarity
@@ -581,14 +587,14 @@ list_cosine_similarity(list1 DOUBLE[], list2 DOUBLE[]) → DOUBLE
 list_cosine_similarity(list1 FLOAT[], list2 FLOAT[]) → FLOAT
 ```
 
-Computes the cosine similarity between two same-sized lists.
+The cosine of the angle between `list1` and `list2`: their dot product divided by the product of their lengths. Both lists must have the same length.
 
 ```sql
-SELECT list_cosine_similarity([1, 2, 3], [1, 2, 3]);
+SELECT list_cosine_similarity([3, 4], [4, 3]);
 ```
 
 ```text
-1.0
+0.96
 ```
 
 ## list_count
@@ -614,14 +620,14 @@ list_distance(list1 DOUBLE[], list2 DOUBLE[]) → DOUBLE
 list_distance(list1 FLOAT[], list2 FLOAT[]) → FLOAT
 ```
 
-Calculates the Euclidean distance between two points with coordinates given in two inputs lists of equal length.
+The Euclidean (straight-line) distance between the points whose coordinates are `list1` and `list2`. Both lists must have the same length.
 
 ```sql
-SELECT list_distance([1, 2, 3], [1, 2, 5]);
+SELECT list_distance([0, 0], [6, 8]);
 ```
 
 ```text
-2.0
+10.0
 ```
 
 ## list_distinct
@@ -630,16 +636,16 @@ SELECT list_distance([1, 2, 3], [1, 2, 5]);
 list_distinct(list T[]) → T[]
 ```
 
-Removes all duplicates and `NULL` values from a list. Does not preserve the original order.
+Returns `list` with duplicates and `NULL` elements removed, keeping the first occurrence of each value.
 
 Also: `array_distinct`.
 
 ```sql
-SELECT list_distinct([1, 1, NULL, -3, 1, 5]);
+SELECT list_distinct(['b', 'a', NULL, 'b']);
 ```
 
 ```text
-[1, -3, 5]
+[b, a]
 ```
 
 ## list_entropy
@@ -665,16 +671,16 @@ list_extract(string VARCHAR, index BIGINT) → VARCHAR
 list_extract(list T[], index BIGINT) → T
 ```
 
-Extract the `index`th (1-based) value from the list.
+Returns the element of `list` at the 1-based `index`; a negative `index` counts back from the end. An index outside the list gives `NULL`.
 
 Also: `list_element`.
 
 ```sql
-SELECT list_extract([4, 5, 6], 3);
+SELECT list_extract(['x', 'y', 'z'], 2);
 ```
 
 ```text
-6
+y
 ```
 
 ## list_filter
@@ -683,16 +689,16 @@ SELECT list_extract([4, 5, 6], 3);
 list_filter(list ANY[], lambda LAMBDA) → ANY[]
 ```
 
-Constructs a list from those elements of the input `list` for which the `lambda` function returns `true`. PintailDB must be able to cast the `lambda` function's return type to `BOOL`. The return type of `list_filter` is the same as the input list's.
+Returns the elements of `list` for which `lambda` is `true`, in their original order; elements where it is `false` or `NULL` are dropped. A two-parameter lambda also receives the 1-based index.
 
 Also: `array_filter`, `filter`.
 
 ```sql
-SELECT list_filter([3, 4, 5], lambda x : x > 4);
+SELECT list_filter([1, NULL, 5, 8], lambda x: x > 2);
 ```
 
 ```text
-[5]
+[5, 8]
 ```
 
 ## list_first
@@ -727,16 +733,16 @@ list_grade_up(list ANY[], sort_order VARCHAR) → BIGINT[]
 list_grade_up(list ANY[], sort_order VARCHAR, null_order VARCHAR) → BIGINT[]
 ```
 
-Works like list_sort, but the results are the indexes that correspond to the position in the original list instead of the actual values.
+Returns the 1-based positions of the elements of `list` in the order a sort would put them, instead of the values themselves. Takes the same `sort_order` and `null_order` options as `list_sort`.
 
 Also: `array_grade_up`, `grade_up`.
 
 ```sql
-SELECT list_grade_up([3, 6, 1, 2]);
+SELECT list_grade_up([30, 10, 20]);
 ```
 
 ```text
-[3, 4, 1, 2]
+[2, 3, 1]
 ```
 
 ## list_has_all
@@ -745,12 +751,12 @@ SELECT list_grade_up([3, 6, 1, 2]);
 list_has_all(list1 T[], list2 T[]) → BOOLEAN
 ```
 
-Returns true if all elements of list2 are in list1. NULLs are ignored.
+`true` when every element of `list2` also appears in `list1`, ignoring `NULL` elements.
 
 Also: `array_has_all`.
 
 ```sql
-SELECT list_has_all([1, 2, 3], [2, 3]);
+SELECT list_has_all([1, 2, 3], [3, 1]);
 ```
 
 ```text
@@ -763,12 +769,12 @@ true
 list_has_any(list1 T[], list2 T[]) → BOOLEAN
 ```
 
-Returns true if the lists have any element in common. NULLs are ignored.
+`true` when `list1` and `list2` share at least one element, ignoring `NULL` elements.
 
 Also: `array_has_any`.
 
 ```sql
-SELECT list_has_any([1, 2, 3], [2, 3, 4]);
+SELECT list_has_any(['x', 'y'], ['y', 'z']);
 ```
 
 ```text
@@ -798,16 +804,16 @@ list_inner_product(list1 FLOAT[], list2 FLOAT[]) → FLOAT
 list_inner_product(list1 DOUBLE[], list2 DOUBLE[]) → DOUBLE
 ```
 
-Computes the inner product between two same-sized lists.
+The dot product of `list1` and `list2`: the sum of the products of matching elements. Both lists must have the same length.
 
 Also: `list_dot_product`.
 
 ```sql
-SELECT list_inner_product([1, 2, 3], [1, 2, 3]);
+SELECT list_inner_product([2, 3], [4, 5]);
 ```
 
 ```text
-14.0
+23.0
 ```
 
 ## list_intersect
@@ -816,16 +822,16 @@ SELECT list_inner_product([1, 2, 3], [1, 2, 3]);
 list_intersect(list1 T[], list2 T[]) → T[]
 ```
 
-Returns a list containing the distinct elements that are present in both `list1` and `list2`.
+Returns the elements found in both `list1` and `list2`, each once. `NULL` elements are left out.
 
 Also: `array_intersect`.
 
 ```sql
-SELECT list_intersect([1, 2, 3], [2, 3, 4]);
+SELECT list_intersect(['red', 'blue', 'red'], ['blue', 'red', 'green']);
 ```
 
 ```text
-[2, 3]
+[red, blue]
 ```
 
 ## list_kurtosis
@@ -834,7 +840,7 @@ SELECT list_intersect([1, 2, 3], [2, 3, 4]);
 list_kurtosis(l)
 ```
 
-Returns the excess kurtosis (Fisher's definition) of the elements of `l`, with a bias correction according to the sample size.
+The sample excess kurtosis (Fisher's definition, bias-corrected) of the elements of `l`. `NULL` elements are skipped; with fewer than four values, or no spread, the result is `NULL`.
 
 ```sql
 SELECT list_kurtosis([1, 2, 3, 4, 10]);
@@ -971,16 +977,16 @@ list_negative_inner_product(list1 FLOAT[], list2 FLOAT[]) → FLOAT
 list_negative_inner_product(list1 DOUBLE[], list2 DOUBLE[]) → DOUBLE
 ```
 
-Computes the negative inner product between two same-sized lists.
+The dot product of `list1` and `list2` with its sign flipped. Both lists must have the same length.
 
 Also: `list_negative_dot_product`.
 
 ```sql
-SELECT list_negative_inner_product([1, 2, 3], [1, 2, 3]);
+SELECT list_negative_inner_product([2, 3], [4, 5]);
 ```
 
 ```text
--14.0
+-23.0
 ```
 
 ## list_position
@@ -989,16 +995,16 @@ SELECT list_negative_inner_product([1, 2, 3], [1, 2, 3]);
 list_position(list T[], element T) → INTEGER
 ```
 
-Returns the index of the `element` if the `list` contains the `element`. If the `element` is not found, it returns `NULL`.
+The 1-based position of the first occurrence of `element` in `list`, or `NULL` when it does not occur. A `NULL` `element` matches the first `NULL` in the list.
 
 Also: `list_indexof`, `array_position`, `array_indexof`.
 
 ```sql
-SELECT list_position([1, 2, NULL], 2);
+SELECT list_position([5, 7, 5], 5);
 ```
 
 ```text
-2
+1
 ```
 
 ## list_prepend
@@ -1042,16 +1048,16 @@ list_reduce(list ANY[], lambda LAMBDA) → ANY
 list_reduce(list ANY[], lambda LAMBDA, initial_value ANY) → ANY
 ```
 
-Reduces all elements of the input `list` into a single scalar value by executing the `lambda` function on a running result and the next list element. The `lambda` function has an optional `initial_value` argument.
+Folds `list` into one value: `lambda` is called with the running result and the next element, and its result becomes the new running result. The fold starts from `initial_value` when given, otherwise from the first element; an empty list without `initial_value` is an error.
 
 Also: `array_reduce`, `reduce`.
 
 ```sql
-SELECT list_reduce([1, 2, 3], lambda x, y : x + y);
+SELECT list_reduce([2, 3, 4], lambda acc, x: acc * x);
 ```
 
 ```text
-6
+24
 ```
 
 ## list_resize
@@ -1061,16 +1067,16 @@ list_resize(list ANY[], size ANY) → ANY[]
 list_resize(list ANY[], size ANY, value ANY) → ANY[]
 ```
 
-Resizes the `list` to contain `size` elements. Initializes new elements with `value` or `NULL` if `value` is not set.
+Returns `list` cut or padded to exactly `size` elements. Added elements are set to `value`, or to `NULL` when `value` is not given.
 
 Also: `array_resize`.
 
 ```sql
-SELECT list_resize([1, 2, 3], 5, 0);
+SELECT list_resize(['a', 'b'], 4, 'z');
 ```
 
 ```text
-[1, 2, 3, 0, 0]
+[a, b, z, z]
 ```
 
 ## list_reverse
@@ -1098,16 +1104,16 @@ list_reverse_sort(list ANY[]) → ANY[]
 list_reverse_sort(list ANY[], null_order VARCHAR) → ANY[]
 ```
 
-Sorts the elements of the list in reverse order.
+Returns `list` sorted from largest to smallest. `null_order` sets where `NULL`s go.
 
 Also: `array_reverse_sort`.
 
 ```sql
-SELECT list_reverse_sort([3, 6, 1, 2]);
+SELECT list_reverse_sort(['pear', 'apple', 'fig']);
 ```
 
 ```text
-[6, 3, 2, 1]
+[pear, fig, apple]
 ```
 
 ## list_select
@@ -1116,16 +1122,16 @@ SELECT list_reverse_sort([3, 6, 1, 2]);
 list_select(value_list T[], index_list BIGINT[]) → T[]
 ```
 
-Returns a list based on the elements selected by the `index_list`.
+Picks elements of `value_list` by position: the result holds, in order, the element at each 1-based position given in `index_list`. A position past the end gives `NULL`; a `NULL` inside `index_list` is an error.
 
 Also: `array_select`.
 
 ```sql
-SELECT list_select([10, 20, 30, 40], [1, 4]);
+SELECT list_select(['a', 'b', 'c'], [2, 2, 1]);
 ```
 
 ```text
-[10, 40]
+[b, b, a]
 ```
 
 ## list_sem
@@ -1167,8 +1173,8 @@ list_slice(list ANY, begin ANY, end ANY) → ANY
 list_slice(list ANY, begin ANY, end ANY, step BIGINT) → ANY
 ```
 
-- `list_slice(list ANY, begin ANY, end ANY) → ANY`: Extracts a sublist or substring using slice conventions. Negative values are accepted.
-- `list_slice(list ANY, begin ANY, end ANY, step BIGINT) → ANY`: list_slice with added step feature.
+- `list_slice(list ANY, begin ANY, end ANY) → ANY`: Returns the part of `list` from position `begin` to position `end`, both included and 1-based; negative positions count from the end. Also works on strings, returning a substring. A `NULL` `begin` or `end` gives `NULL`; a `begin` of 0 is treated as 1.
+- `list_slice(list ANY, begin ANY, end ANY, step BIGINT) → ANY`: Like the three-argument form, but takes every `step`-th element between `begin` and `end`. A negative `step` walks backwards.
 
 Also: `array_slice`.
 
@@ -1181,11 +1187,11 @@ SELECT list_slice([4, 5, 6], 2, 3);
 ```
 
 ```sql
-SELECT list_slice([4, 5, 6], 1, 3, 2);
+SELECT list_slice([1, 2, 3, 4, 5, 6], 1, 6, 2);
 ```
 
 ```text
-[4, 6]
+[1, 3, 5]
 ```
 
 ## list_sort
@@ -1196,16 +1202,16 @@ list_sort(list ANY[], sort_order VARCHAR) → ANY[]
 list_sort(list ANY[], sort_order VARCHAR, null_order VARCHAR) → ANY[]
 ```
 
-Sorts the elements of the list.
+Returns `list` in sorted order. `sort_order` is `'ASC'` (the default) or `'DESC'`; `null_order` is `'NULLS FIRST'` or `'NULLS LAST'`.
 
 Also: `array_sort`.
 
 ```sql
-SELECT list_sort([3, 6, 1, 2]);
+SELECT list_sort([3, NULL, 1], 'DESC');
 ```
 
 ```text
-[1, 2, 3, 6]
+[3, 1, NULL]
 ```
 
 ## list_stddev_pop
@@ -1294,16 +1300,16 @@ SELECT list_sum([1, NULL, 3]);
 list_transform(list ANY[], lambda LAMBDA) → ANY[]
 ```
 
-Returns a list that is the result of applying the `lambda` function to each element of the input `list`. The return type is defined by the return type of the `lambda` function.
+Applies `lambda` to each element of `list` and returns the list of results, whose element type is the lambda's result type. A two-parameter lambda also receives the 1-based index.
 
 Also: `array_transform`, `list_apply`, `array_apply`, `apply`.
 
 ```sql
-SELECT list_transform([1, 2, 3], lambda x : x + 1);
+SELECT list_transform(['ab', 'c'], lambda s: length(s));
 ```
 
 ```text
-[2, 3, 4]
+[2, 1]
 ```
 
 ## list_unique
@@ -1312,16 +1318,16 @@ SELECT list_transform([1, 2, 3], lambda x : x + 1);
 list_unique(list ANY[]) → UBIGINT
 ```
 
-Counts the unique elements of a `list`.
+The number of distinct non-`NULL` values in `list`.
 
 Also: `array_unique`.
 
 ```sql
-SELECT list_unique([1, 1, NULL, -3, 1, 5]);
+SELECT list_unique(['b', 'a', NULL, 'b']);
 ```
 
 ```text
-3
+2
 ```
 
 ## list_value
@@ -1331,16 +1337,16 @@ list_value() → "NULL"[]
 list_value(value T) → T[]
 ```
 
-Creates a LIST containing the argument values.
+Builds a `LIST` from its arguments, one element per argument.
 
 Also: `list_pack`.
 
 ```sql
-SELECT list_value(4, 5, 6);
+SELECT list_value('north', 'south');
 ```
 
 ```text
-[4, 5, 6]
+[north, south]
 ```
 
 ## list_var_pop
@@ -1381,16 +1387,16 @@ SELECT list_var_samp([1, 2, 3, 4]);
 list_where(value_list T[], mask_list BOOLEAN[]) → T[]
 ```
 
-Returns a list with the `BOOLEAN`s in `mask_list` applied as a mask to the `value_list`.
+Keeps the elements of `value_list` whose matching entry in `mask_list` is `true`, dropping the rest. A `NULL` inside `mask_list` is an error.
 
 Also: `array_where`.
 
 ```sql
-SELECT list_where([10, 20, 30, 40], [true, false, false, true]);
+SELECT list_where(['a', 'b', 'c'], [false, true, true]);
 ```
 
 ```text
-[10, 40]
+[b, c]
 ```
 
 ## list_zip
@@ -1399,7 +1405,7 @@ SELECT list_where([10, 20, 30, 40], [true, false, false, true]);
 list_zip() → STRUCT[]
 ```
 
-Zips n `LIST`s to a new `LIST` whose length will be that of the longest list. Its elements are structs of n elements from each list `list_1`, …, `list_n`, missing elements are replaced with `NULL`. If `truncate` is set, all lists are truncated to the smallest list length.
+Combines the lists `list_1`, ... element by element into one list of unnamed structs, where the i-th struct holds the i-th element of each list. Shorter lists are padded with `NULL` up to the longest one, unless `truncate` is `true`, in which case the result stops at the shortest list.
 
 Also: `array_zip`.
 
@@ -1437,14 +1443,14 @@ range(start BIGINT, stop BIGINT, step BIGINT) → BIGINT[]
 range(start TIMESTAMP, stop TIMESTAMP, step INTERVAL) → TIMESTAMP[]
 ```
 
-Creates a list of values between `start` and `stop` - the stop parameter is exclusive.
+Returns a list counting from `start` up to but not including `stop`, in increments of `step` (default 1). With one argument, counts from 0.
 
 ```sql
-SELECT range(2, 5, 3);
+SELECT range(5, 1, -2);
 ```
 
 ```text,no-check
-[2]
+[5, 3]
 ```
 
 ## unpivot_list
@@ -1453,12 +1459,12 @@ SELECT range(2, 5, 3);
 unpivot_list() → LIST
 ```
 
-Identical to list_value, but generated as part of unpivot for better error messages.
+Builds a `LIST` from its arguments, like `list_value`. It is generated internally by `UNPIVOT` so that errors can point at the unpivoted columns.
 
 ```sql
-SELECT unpivot_list(4, 5, 6);
+SELECT unpivot_list('q1', 'q2');
 ```
 
 ```text
-[4, 5, 6]
+[q1, q2]
 ```

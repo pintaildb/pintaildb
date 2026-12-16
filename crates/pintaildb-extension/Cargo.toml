@@ -1,0 +1,17 @@
+[package]
+name = "pintaildb-extension"
+description = "Write loadable extensions for PintailDB, a Rust port of DuckDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
+license.workspace = true
+
+[dependencies]
+pintaildb-extension-abi.workspace = true
+# PintailDB's types and values, compiled into the extension: they never cross the ABI themselves
+pintaildb-common.workspace = true
+
+[lints]
+workspace = true

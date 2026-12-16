@@ -1,7 +1,7 @@
 #!/bin/zsh
-# The token-login check of pintail-server against a real OIDC provider (docs/PINTAIL_SERVER_DESIGN.md §11, phase 3):
+# The token-login check of pintaildb-server against a real OIDC provider (docs/PINTAILDB_SERVER_DESIGN.md §11, phase 3):
 # Keycloak, in Docker, over HTTPS. It makes a realm with a client `pintail` (password grant, `aud` pintail, a
-# hardcoded claim `pintail_databases` = "sales") and users carol (in [[users]], may open sales and hr) and dave (not
+# hardcoded claim `pintaildb_databases` = "sales") and users carol (in [[users]], may open sales and hr) and dave (not
 # in [[users]]: the claim lets him open sales only), then checks over Postgres (psql) and Flight SQL
 # (tests/real_provider.rs) that:
 #   - tokens log in, keys fetched from jwks_uri, carol to both databases, dave to sales only;
@@ -15,14 +15,14 @@
 #   tools/oidc_acceptance/run.sh [keycloak image, default quay.io/keycloak/keycloak:25.0.5]
 #
 # The image must be there already: the script pulls nothing (docker run --pull never). Needs docker, psql, curl and
-# jq, and builds pintail-server and the test in $CARGO_TARGET_DIR or target/ (debug). It works in a temporary
-# directory with the test certificates of crates/pintail-server/tests/tls, and removes the container at the end.
+# jq, and builds pintaildb-server and the test in $CARGO_TARGET_DIR or target/ (debug). It works in a temporary
+# directory with the test certificates of crates/pintaildb-server/tests/tls, and removes the container at the end.
 set -eu
 here=${0:a:h}
 root=${here:h:h}
 image=${1:-quay.io/keycloak/keycloak:25.0.5}
 target=${CARGO_TARGET_DIR:-$root/target}
-tls=$root/crates/pintail-server/tests/tls
+tls=$root/crates/pintaildb-server/tests/tls
 kc_port=18443
 pg_port=15433
 flight_port=15434
@@ -31,7 +31,7 @@ work=$(mktemp -d)
 container=pintail-oidc-$$
 mkdir -p $work/data
 
-(cd $root && cargo build --offline -q -p pintail-server && cargo test --offline -q -p pintail-server --test real_provider --no-run 2>/dev/null)
+(cd $root && cargo build --offline -q -p pintaildb-server && cargo test --offline -q -p pintaildb-server --test real_provider --no-run 2>/dev/null)
 
 docker run -d --pull never --name $container -p 127.0.0.1:$kc_port:8443 -v $tls:/tls:ro \
 	-e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin $image start-dev \
@@ -61,7 +61,7 @@ kc create clients/$client_id/protocol-mappers/models -r pintail -s name=audience
 	-s protocolMapper=oidc-audience-mapper -s 'config."included.custom.audience"=pintail' \
 	-s 'config."access.token.claim"=true' 2>/dev/null
 kc create clients/$client_id/protocol-mappers/models -r pintail -s name=databases -s protocol=openid-connect \
-	-s protocolMapper=oidc-hardcoded-claim-mapper -s 'config."claim.name"=pintail_databases' \
+	-s protocolMapper=oidc-hardcoded-claim-mapper -s 'config."claim.name"=pintaildb_databases' \
 	-s 'config."claim.value"=sales' -s 'config."jsonType.label"=String' -s 'config."access.token.claim"=true' 2>/dev/null
 for user in carol dave; do
 	kc create users -r pintail -s username=$user -s enabled=true -s email=$user@example.com -s emailVerified=true \
@@ -94,12 +94,12 @@ jwks_uri = "$issuer/protocol/openid-connect/certs"
 jwks_ca_path = "$tls/ca.crt"
 user_claim = "preferred_username"
 leeway_secs = 0
-databases_claim = "pintail_databases"
+databases_claim = "pintaildb_databases"
 [[users]]
 name = "carol"
 databases = ["sales", "hr"]
 TOML
-$target/debug/pintail-server serve -c $work/server.toml 2> $work/server.log &
+$target/debug/pintaildb-server serve -c $work/server.toml 2> $work/server.log &
 server=$!
 for _ in {1..100}; do nc -z 127.0.0.1 $pg_port 2>/dev/null && break; sleep 0.1; done
 # the first fetch of the keys
@@ -141,8 +141,8 @@ check "postgres: carol's token does not log in dave" refused "token authenticati
 forged=${carol%.*}.$( [[ ${carol##*.} == A* ]] && echo B || echo A )${${carol##*.}:1}
 check "postgres: a changed signature is refused" refused "signature" psql_as carol $forged sales "SELECT 1"
 check "flight: tokens of carol and dave, and a changed signature" \
-	env PINTAIL_FLIGHT=localhost:$flight_port PINTAIL_CA=$tls/ca.crt LISTED_TOKEN=$carol CLAIMED_TOKEN=$dave \
-	cargo test --offline -q --manifest-path $root/Cargo.toml -p pintail-server --test real_provider -- --ignored
+	env PINTAILDB_FLIGHT=localhost:$flight_port PINTAILDB_CA=$tls/ca.crt LISTED_TOKEN=$carol CLAIMED_TOKEN=$dave \
+	cargo test --offline -q --manifest-path $root/Cargo.toml -p pintaildb-server --test real_provider -- --ignored
 
 # a new key, which the provider signs with from now on (a higher priority)
 realm_id=$(kc get realms/pintail --fields id --format csv --noquotes)
@@ -161,7 +161,7 @@ sed -i '' -e 's/^databases_claim = .*/&\
 postgres_auth = "oauthbearer"\
 scope = "openid"/' $work/oauth.toml
 mkdir -p $work/data2
-$target/debug/pintail-server serve -c $work/oauth.toml 2> $work/oauth.log &
+$target/debug/pintaildb-server serve -c $work/oauth.toml 2> $work/oauth.log &
 oauth_server=$!
 for _ in {1..100}; do nc -z 127.0.0.1 $oauth_port 2>/dev/null && break; sleep 0.1; done
 for _ in {1..50}; do grep -q "JWKS fetched" $work/oauth.log && break; sleep 0.1; done

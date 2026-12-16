@@ -11,7 +11,8 @@ A list holds any number of values of one type. Its type is written as the elemen
 `INTEGER[]`, `VARCHAR[]`, `INTEGER[][]` for a list of lists. A list literal is written in square brackets:
 
 ```sql
-SELECT [1, 2, 3] AS a, ['x', NULL, 'z'] AS b, [[1, 2], [3]] AS c, typeof(c) AS type;
+SELECT [1, 2, 3] AS a, ['x', NULL, 'z'] AS b, [[1, 2], [3]] AS c,
+       typeof(c) AS type;
 ```
 
 ```text
@@ -117,7 +118,8 @@ column must have exactly that many elements, which suits vectors such as embeddi
 as a list and cast it, or use `array_value`:
 
 ```sql
-SELECT [1, 2, 3]::INTEGER[3] AS a, typeof(a) AS type, array_value(1.0, 2.0) AS b;
+SELECT [1, 2, 3]::INTEGER[3] AS a, typeof(a) AS type,
+       array_value(1.0, 2.0) AS b;
 ```
 
 ```text
@@ -148,7 +150,9 @@ Arrays are indexed like lists. The array functions, such as `array_cosine_simila
 ```sql
 CREATE TABLE embeddings (id INTEGER, v FLOAT[3]);
 INSERT INTO embeddings VALUES (1, [1, 0, 0]), (2, [0.6, 0.8, 0]);
-SELECT id, v[2] AS second, array_cosine_similarity(v, [1, 0, 0]::FLOAT[3]) AS similarity FROM embeddings;
+SELECT id, v[2] AS second,
+       array_cosine_similarity(v, [1, 0, 0]::FLOAT[3]) AS similarity
+FROM embeddings;
 ```
 
 ```text
@@ -188,7 +192,8 @@ Read a field with a dot or with the field name in brackets. `s.*` expands a stru
 
 ```sql
 CREATE TABLE people (p STRUCT(name VARCHAR, age INTEGER));
-INSERT INTO people VALUES ({'name': 'Ann', 'age': 31}), ({'age': 40, 'name': 'Bo'});
+INSERT INTO people VALUES
+    ({'name': 'Ann', 'age': 31}), ({'age': 40, 'name': 'Bo'});
 SELECT p.name, p['age'] AS age FROM people;
 ```
 
@@ -235,7 +240,8 @@ Candidate Entries: "a"
 Read its fields by position:
 
 ```sql
-SELECT r, typeof(r) AS type, r[1] AS first, r[2] AS second FROM (SELECT row(1, 'a') AS r);
+SELECT r, typeof(r) AS type, r[1] AS first, r[2] AS second
+FROM (SELECT row(1, 'a') AS r);
 ```
 
 ```text
@@ -318,7 +324,8 @@ makes one with a given tag.
 
 ```sql
 CREATE TABLE results (v UNION(num INTEGER, err VARCHAR));
-INSERT INTO results VALUES (42), ('timeout'), (union_value(err := 'refused')), (NULL);
+INSERT INTO results VALUES
+    (42), ('timeout'), (union_value(err := 'refused')), (NULL);
 SELECT v, union_tag(v) AS tag, v.num AS num, v.err AS err FROM results;
 ```
 
@@ -373,8 +380,8 @@ A nested value can be NULL as a whole, or hold NULL elements or fields. An empty
 NULL fields are not NULL:
 
 ```sql
-SELECT [] IS NULL AS empty_list, {'a': NULL} IS NULL AS null_field, NULL::INTEGER[] IS NULL AS null_list,
-       len([NULL, NULL]) AS n;
+SELECT [] IS NULL AS empty_list, {'a': NULL} IS NULL AS null_field,
+       NULL::INTEGER[] IS NULL AS null_list, len([NULL, NULL]) AS n;
 ```
 
 ```text
@@ -394,8 +401,8 @@ In these comparisons NULL elements are equal to each other and greater than any 
 values can be sorted and grouped.
 
 ```sql
-SELECT [1, 2] < [1, 3] AS a, [1, 2] < [1, 2, 0] AS b, [1, NULL] = [1, NULL] AS c,
-       {'a': 1, 'b': 2} < {'a': 1, 'b': 3} AS d;
+SELECT [1, 2] < [1, 3] AS a, [1, 2] < [1, 2, 0] AS b,
+       [1, NULL] = [1, NULL] AS c, {'a': 1, 'b': 2} < {'a': 1, 'b': 3} AS d;
 ```
 
 ```text

@@ -128,7 +128,10 @@ printf '{"c": true}\n' > part2.json
 ```
 
 ```sql
-SELECT * FROM read_json(['part1.json', 'part2.json'], union_by_name = true, filename = true);
+SELECT *
+FROM read_json(
+    ['part1.json', 'part2.json'], union_by_name = true, filename = true
+);
 ```
 
 ```text
@@ -182,7 +185,10 @@ codes of [Date and time functions](../functions/date.md).
 `columns` gives the keys to read and their types; other keys are left out:
 
 ```sql
-SELECT * FROM read_json('items.json', columns = {id: 'INTEGER', name: 'VARCHAR', added: 'DATE'});
+SELECT *
+FROM read_json(
+    'items.json', columns = {id: 'INTEGER', name: 'VARCHAR', added: 'DATE'}
+);
 ```
 
 ```text
@@ -269,7 +275,10 @@ SELECT * FROM read_json('scores.json', map_inference_threshold = 0);
 ```
 
 ```sql
-SELECT * FROM read_json('scores.json', columns = {id: 'INTEGER', scores: 'MAP(VARCHAR, INTEGER)'});
+SELECT *
+FROM read_json(
+    'scores.json', columns = {id: 'INTEGER', scores: 'MAP(VARCHAR, INTEGER)'}
+);
 ```
 
 ```text
@@ -450,7 +459,8 @@ COPY (SELECT id, name FROM items) TO '/dev/stdout' (FORMAT json, ARRAY true);
 compresses the file; a name that ends in `.gz` or `.zst` is compressed without it.
 
 ```sql
-COPY (SELECT name, added FROM items) TO '/dev/stdout' (FORMAT json, DATEFORMAT '%d/%m/%Y');
+COPY (SELECT name, added FROM items)
+TO '/dev/stdout' (FORMAT json, DATEFORMAT '%d/%m/%Y');
 COPY items TO 'items.json.gz';
 SELECT count(*) FROM 'items.json.gz';
 ```

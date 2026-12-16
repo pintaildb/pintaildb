@@ -1,12 +1,11 @@
 //! TPC-H and TPC-DS data for the engines that have no `tpch` / `tpcds` extension: `CALL dbgen(sf=N)`
-//! and `CALL dsdgen(sf=N)` in a load query are carried out with the generators of the C++ baseline checkout
-//! (built by `third_party/cpp-baseline/tpch/build_dbgen.sh` and `third_party/cpp-baseline/tpcds/build_dsdgen.sh`), whose `.tbl` files are
-//! then copied into tables of the same columns as the extensions make.
+//! and `CALL dsdgen(sf=N)` in a load query are carried out by pintail's own generators (the crates
+//! `pintaildb-tpch` and `pintaildb-tpcds`), whose tables are written to `.tbl` files and then copied
+//! into tables of the same columns in the engine being timed.
 
 use regex::Regex;
 use sqllogictest::engine::Connection;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The tables of `CALL dbgen` (`extension/tpch/dbgen/dbgen.cpp`), with their columns.
 const TPCH_TABLES: &[(&str, &str)] = &[
@@ -79,32 +78,9 @@ pub fn find_generator_calls(load: &str) -> (Vec<(Generator, String)>, String) {
     (calls, pattern.replace_all(load, "").into_owned())
 }
 
-/// Builds the generator if it is not there yet, and makes the `.tbl` files of scale factor `sf`
-/// (in `data/<tpch|tpcds>_sf<sf>/`), unless they are there already.
+/// The `.tbl` files of scale factor `sf` (in `data/<tpch|tpcds>_sf<sf>/`), made by pintail's own `dbgen` /
+/// `dsdgen` unless they are there already.
 fn generate(generator: Generator, sf: &str, data: &Path) -> Result<PathBuf, String> {
-    let repo = std::env::var("PINTAIL_DIR").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
-        PathBuf::from,
-    );
-    let tool = data.join(format!("bin/{}", generator.name()));
-    if !tool.exists() {
-        std::fs::create_dir_all(data.join("bin")).map_err(|e| e.to_string())?;
-        let script = match generator {
-            Generator::Tpch => repo.join("third_party/cpp-baseline/tpch/build_dbgen.sh"),
-            Generator::Tpcds => repo.join("third_party/cpp-baseline/tpcds/build_dsdgen.sh"),
-        };
-        let root = std::env::current_dir().map_err(|e| e.to_string())?;
-        eprintln!("building {} with {}", generator.name(), script.display());
-        let status = Command::new("sh")
-            .arg(&script)
-            .arg(&root)
-            .arg(&tool)
-            .status()
-            .map_err(|e| format!("could not run {}: {e}", script.display()))?;
-        if !status.success() {
-            return Err(format!("{} failed", script.display()));
-        }
-    }
     let prefix = match generator {
         Generator::Tpch => "tpch",
         Generator::Tpcds => "tpcds",
@@ -118,18 +94,44 @@ fn generate(generator: Generator, sf: &str, data: &Path) -> Result<PathBuf, Stri
             "generating {prefix} data at scale factor {sf} in {}",
             directory.display()
         );
-        let status = Command::new(&tool)
-            .arg(sf)
-            .arg(&directory)
-            .status()
-            .map_err(|e| format!("could not run {}: {e}", tool.display()))?;
-        if !status.success() {
-            return Err(format!("{} {sf} failed", tool.display()));
+        let tables = match generator {
+            Generator::Tpch => TPCH_TABLES.iter().map(|(table, _)| table.to_string()).collect(),
+            Generator::Tpcds => tpcds_schemas()?
+                .iter()
+                .map(|schema| schema.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        };
+        let error = |e: pintaildb::Error| e.to_string();
+        let database = pintaildb::Database::open_in_memory().map_err(error)?;
+        let mut connection = database.connect().map_err(error)?;
+        connection
+            .query(&format!("CALL {}(sf={sf})", generator.name()))
+            .map_err(error)?;
+        for table in tables {
+            let file = directory.join(format!("{table}.tbl"));
+            connection
+                .query(&format!("COPY {table} TO {} {COPY_OPTIONS}", quoted(&file)))
+                .map_err(error)?;
         }
         std::fs::write(&done, "").map_err(|e| e.to_string())?;
     }
     Ok(directory)
 }
+
+/// The `CREATE TABLE` files of TPC-DS in the checkout, one per table, sorted.
+fn tpcds_schemas() -> Result<Vec<PathBuf>, String> {
+    let schemas = Path::new("extension/tpcds/dsdgen/schema");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(schemas)
+        .map_err(|e| format!("{}: {e}", schemas.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "sql"))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// How the `.tbl` files are written and read: pipe-separated, no header, quotes or escapes, NULL as nothing.
+const COPY_OPTIONS: &str = "(DELIMITER '|', HEADER false, QUOTE '', ESCAPE '', NULL '')";
 
 fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
@@ -138,29 +140,21 @@ fn quoted(path: &Path) -> String {
 /// Does what the generator call would: the tables, filled with the generated rows.
 pub fn load(connection: &mut dyn Connection, generator: Generator, sf: &str, data: &Path) -> Result<(), String> {
     let directory = generate(generator, sf, data)?;
-    let copy_options = "(DELIMITER '|', HEADER false, QUOTE '', ESCAPE '', NULL '')";
     match generator {
         Generator::Tpch => {
             for (table, columns) in TPCH_TABLES {
                 connection.query(&format!("CREATE TABLE {table} ({columns})"))?;
                 let file = directory.join(format!("{table}.tbl"));
-                connection.query(&format!("COPY {table} FROM {} {copy_options}", quoted(&file)))?;
+                connection.query(&format!("COPY {table} FROM {} {COPY_OPTIONS}", quoted(&file)))?;
             }
         }
         Generator::Tpcds => {
-            let schemas = std::path::Path::new("extension/tpcds/dsdgen/schema");
-            let mut files: Vec<PathBuf> = std::fs::read_dir(schemas)
-                .map_err(|e| format!("{}: {e}", schemas.display()))?
-                .filter_map(|entry| entry.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|e| e == "sql"))
-                .collect();
-            files.sort();
-            for schema in files {
+            for schema in tpcds_schemas()? {
                 let table = schema.file_stem().unwrap_or_default().to_string_lossy().into_owned();
                 let sql = std::fs::read_to_string(&schema).map_err(|e| e.to_string())?;
                 connection.query(&sql)?;
                 let file = directory.join(format!("{table}.tbl"));
-                connection.query(&format!("COPY {table} FROM {} {copy_options}", quoted(&file)))?;
+                connection.query(&format!("COPY {table} FROM {} {COPY_OPTIONS}", quoted(&file)))?;
             }
         }
     }

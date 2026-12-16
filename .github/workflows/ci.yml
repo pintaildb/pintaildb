@@ -1,9 +1,11 @@
 name: CI
 
+# Runs for a release tag, a pull request or by hand; a push to main runs nothing (Actions minutes).
 on:
   push:
-    branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,7 +23,20 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # reference-api type-checks the reference engine (built with the C++ baseline by benchmarks.yml)
+      # against the C API bindings alone, without compiling the C++ library.
+      - run: cargo clippy --workspace --all-targets --features sqllogictest/reference-api,benchmark/reference-api -- -D warnings
+
+  capi-header:
+    # crates/pintaildb-capi/include/pintaildb.h must be what cbindgen writes from the crate (tools/make_capi_header.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # cbindgen expands the crate's macros with the nightly compiler
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +nightly install cbindgen --version 0.29.4 --locked
+      - run: tools/make_capi_header.sh --check
 
   test:
     runs-on: ubuntu-latest
@@ -29,52 +44,45 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
+      # Without debug info: with it, the test binaries of the whole workspace filled the runner's disk.
       - run: cargo test --workspace
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
 
   notebook-e2e:
     # The notebook web app in a browser (Playwright, Chromium): the server binary with the built app in it.
     runs-on: ubuntu-latest
-    env:
-      # FacetViz (the Chart tab) comes from its repository until a version with what the notebook uses is on npm;
-      # web/package.json takes it from a checkout next to this one's folder (file:../../../../../facetviz)
-      FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build FacetViz next to the checkout
-        run: |
-          git clone --quiet https://github.com/facetviz/facetviz.git "$GITHUB_WORKSPACE/../../facetviz"
-          cd "$GITHUB_WORKSPACE/../../facetviz"
-          git checkout --quiet "$FACETVIZ_REF"
-          npm ci --ignore-scripts
-          npm run build
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - name: Build the web app and check its types
-        working-directory: crates/pintail-notebook/web
+        working-directory: crates/pintaildb-notebook/web
         run: |
           npm ci --ignore-scripts
           npm run check
           npm run build
-      - run: cargo build -p pintail-notebook
+      - run: cargo build -p pintaildb-notebook
       - name: Install Chromium
-        working-directory: crates/pintail-notebook/web
+        working-directory: crates/pintaildb-notebook/web
         run: npx playwright install --with-deps chromium
       - name: End-to-end tests
-        working-directory: crates/pintail-notebook/web
+        working-directory: crates/pintaildb-notebook/web
         run: npm run e2e
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
+          retention-days: 3
           name: notebook-e2e-report
           path: |
-            crates/pintail-notebook/web/playwright-report
-            crates/pintail-notebook/web/test-results
+            crates/pintaildb-notebook/web/playwright-report
+            crates/pintaildb-notebook/web/test-results
 
   miri:
-    # Checks the unsafe code in pintail-common (string_t, vector buffers) for undefined behavior.
+    # Checks the unsafe code in pintaildb-common (string_t, vector buffers) for undefined behavior.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +90,7 @@ jobs:
         with:
           components: miri
       # `+nightly`: rust-toolchain.toml pins the stable toolchain, which has no Miri
-      - run: cargo +nightly miri test -p pintail-common
+      - run: cargo +nightly miri test -p pintaildb-common
         env:
           PROPTEST_CASES: "8"
           MIRIFLAGS: -Zmiri-disable-isolation
@@ -122,13 +130,14 @@ jobs:
           df -h
           sudo dmesg | grep -i -E 'killed process|out of memory' | tail -20 || true
       - name: Parse and transform the corpus (parse rate >= 99.9%, every transformed SELECT round trips)
-        run: cargo run --release -q -p pintail-parser --example corpus -- cpp-baseline --min-parse 99.9 --min-transform 99.99 --min-reject 88
+        run: cargo run --release -q -p pintaildb-parser --example corpus -- cpp-baseline --min-parse 99.9 --min-transform 99.99 --min-reject 88
       - name: Run the user manual's examples (docs/manual; tools/doccheck.py)
         run: |
-          cargo build --release -p pintail-cli
-          python3 tools/doccheck.py --pintail target/release/pintail
+          cargo build --release -p pintaildb-cli
+          python3 tools/doccheck.py --pintail target/release/pintaildb
       - uses: actions/upload-artifact@v4
         with:
+          retention-days: 3
           name: sqllogictest-status
           path: STATUS.md
 

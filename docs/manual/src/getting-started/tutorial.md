@@ -11,7 +11,7 @@ If you have not used the shell before, read the [Quick start](quick-start.md) fi
 Open the shell with a database in memory:
 
 ```bash
-pintail
+pintaildb
 ```
 
 Then generate the data. `sf` is the scale factor: `0.1` gives about 870,000 rows over eight tables and takes a
@@ -146,7 +146,8 @@ LIMIT 5;
 average price:
 
 ```sql
-SELECT o_orderpriority, count(*) AS orders, round(avg(o_totalprice), 2) AS avg_price
+SELECT o_orderpriority, count(*) AS orders,
+       round(avg(o_totalprice), 2) AS avg_price
 FROM orders
 GROUP BY o_orderpriority
 ORDER BY o_orderpriority;
@@ -295,8 +296,8 @@ by every column in `SELECT` that is not an aggregate, and `ORDER BY ALL` sorts b
 right:
 
 ```sql
-SELECT l_returnflag, l_linestatus,
-       count(*) AS items, sum(l_quantity) AS quantity, round(avg(l_discount), 4) AS avg_discount
+SELECT l_returnflag, l_linestatus, count(*) AS items,
+       sum(l_quantity) AS quantity, round(avg(l_discount), 4) AS avg_discount
 FROM lineitem
 GROUP BY ALL
 ORDER BY ALL;
@@ -321,7 +322,8 @@ year:
 
 ```sql
 CREATE TABLE region_revenue AS
-SELECT r.r_name AS region, year(o.o_orderdate) AS year, sum(o.o_totalprice) AS revenue
+SELECT r.r_name AS region, year(o.o_orderdate) AS year,
+       sum(o.o_totalprice) AS revenue
 FROM orders o
 JOIN customer c ON o.o_custkey = c.c_custkey
 JOIN nation n ON c.c_nationkey = n.n_nationkey
@@ -350,7 +352,8 @@ SELECT * FROM region_revenue ORDER BY ALL LIMIT 5;
 the rows first if their order matters, since a table has no fixed order:
 
 ```sql
-COPY (SELECT * FROM region_revenue ORDER BY ALL) TO 'region_revenue.csv' (HEADER, DELIMITER ',');
+COPY (SELECT * FROM region_revenue ORDER BY ALL)
+TO 'region_revenue.csv' (HEADER, DELIMITER ',');
 ```
 
 The file starts like this:
@@ -368,7 +371,8 @@ types. Export the whole `orders` table and query the file:
 ```sql
 COPY orders TO 'orders.parquet' (FORMAT parquet);
 
-SELECT count(*) AS orders, min(o_orderdate) AS first, max(o_orderdate) AS last FROM 'orders.parquet';
+SELECT count(*) AS orders, min(o_orderdate) AS first, max(o_orderdate) AS last
+FROM 'orders.parquet';
 ```
 
 ```text
@@ -414,7 +418,7 @@ DETACH tpch;
 Now quit the shell and open the file. All the tables are there, including `region_revenue`:
 
 ```bash
-pintail tpch.db
+pintaildb tpch.db
 ```
 
 ```sql
@@ -439,7 +443,11 @@ SHOW TABLES;
 ```
 
 ```sql
-SELECT region, sum(revenue) AS revenue FROM region_revenue GROUP BY region ORDER BY revenue DESC LIMIT 3;
+SELECT region, sum(revenue) AS revenue
+FROM region_revenue
+GROUP BY region
+ORDER BY revenue DESC
+LIMIT 3;
 ```
 
 ```text
@@ -453,5 +461,5 @@ SELECT region, sum(revenue) AS revenue FROM region_revenue GROUP BY region ORDER
 └─────────────┴───────────────┘
 ```
 
-Next time, you can skip the copy: start with `pintail tpch.db` and run `CALL dbgen(sf = 0.1);` there, and the
+Next time, you can skip the copy: start with `pintaildb tpch.db` and run `CALL dbgen(sf = 0.1);` there, and the
 data is written to the file as it is generated.

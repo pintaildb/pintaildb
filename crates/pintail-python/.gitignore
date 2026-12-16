@@ -1,6 +1,0 @@
-# what `maturin develop` puts next to the sources
-python/pintail/*.so
-python/pintail/*.pyd
-python/pintail/*.dSYM/
-__pycache__/
-.pytest_cache/

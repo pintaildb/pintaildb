@@ -1,6 +1,6 @@
 [package]
 name = "sqllogictest"
-description = "Runs the C++ baseline's sqllogictest corpus against pintail or the C++ reference engine"
+description = "Runs the C++ baseline's sqllogictest corpus against PintailDB or the C++ reference engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,13 +9,16 @@ publish = false
 
 [features]
 default = ["linked-excel"]
-# excel linked into the engine; without it, PINTAIL_EXTENSION_DIR can name where excel.pintail_extension is
-linked-excel = ["pintail/linked-excel"]
+# excel linked into the engine; without it, PINTAILDB_EXTENSION_DIR can name where excel.pintaildb_extension is
+linked-excel = ["pintaildb/linked-excel"]
 # Link the C++ baseline reference engine (compiles the C++ baseline from source on first build).
-reference = ["dep:libduckdb-sys"]
+reference = ["reference-api", "libduckdb-sys/bundled", "libduckdb-sys/parquet", "libduckdb-sys/json"]
+# The reference engine's code against the C++ baseline's C API bindings, without the library: enough
+# for `cargo check` and clippy (CI's lint job), which do not link; a build with it alone fails to link.
+reference-api = ["dep:libduckdb-sys"]
 
 [dependencies]
-pintail = { path = "../../crates/pintail", default-features = false }
+pintaildb = { path = "../../crates/pintaildb", default-features = false }
 clap.workspace = true
 md-5.workspace = true
 regex.workspace = true

@@ -1,10 +1,9 @@
 name: Benchmarks
 
-# Times pintail against the C++ baseline library on the same .benchmark files every night (item 46 of
+# Times pintail against the C++ baseline library on the same .benchmark files (item 46 of
 # docs/REMAINING_WORK.md). The comparison ends with the v1 gate of item 48.
+# Run by hand only (Actions > Benchmarks > Run workflow): Actions minutes are limited.
 on:
-  schedule:
-    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       pattern:
@@ -48,6 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          retention-days: 3
           name: benchmarks-${{ strategy.job-index }}
           path: |
             timings.tsv

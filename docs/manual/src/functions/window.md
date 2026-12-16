@@ -7,19 +7,19 @@ Functions that only run in a window (`OVER (...)`). The result of each example i
 
 | Function | Description |
 |---|---|
-| [`cume_dist`](#cume_dist) | The number of partition rows preceding or peer with current row / total partition rows. |
-| [`dense_rank`](#dense_rank) | The rank of the current row without gaps |
-| [`fill`](#fill) | Fill in missing values using linear interpolation with ORDER BY as the X-axis. |
-| [`first_value`](#first_value) | The first value of expr in the frame. |
-| [`lag`](#lag) | The value of expr n rows after the current row, or the default. |
-| [`last_value`](#last_value) | The last value of expr in the frame. |
-| [`lead`](#lead) | The value of expr n rows after the current row, or the default. |
-| [`match_recognize`](#match_recognize) | Internal window function implementing row pattern matching for MATCH_RECOGNIZE |
-| [`nth_value`](#nth_value) | The nth value of expr in the frame. |
-| [`ntile`](#ntile) | The row bucket in a window partition for a given bucket count |
-| [`percent_rank`](#percent_rank) | The relative rank of the current row as a fraction |
-| [`rank`](#rank) | The rank of the current row with gaps |
-| [`row_number`](#row_number) | The row number in a window partition |
+| [`cume_dist`](#cume_dist) | The fraction of rows in the partition that come before the current row or tie with it in the window order. |
+| [`dense_rank`](#dense_rank) | The position of the current row in its partition by the window's `ORDER BY`, where tied rows share a rank and no ranks are skipped (1, 2, 2, 3). |
+| [`fill`](#fill) | Replaces `NULL` values of `expr` by linear interpolation between the nearest non-`NULL` values, using the window's `ORDER BY` value as the x axis. |
+| [`first_value`](#first_value) | The value of `expr` on the first row of the window frame. |
+| [`lag`](#lag) | The value of `col` from the row `offset` rows before the current one in the partition (1 by default). |
+| [`last_value`](#last_value) | The value of `expr` on the last row of the window frame; with `IGNORE NULLS`, the last non-`NULL` one. |
+| [`lead`](#lead) | The value of `col` from the row `offset` rows after the current one in the partition (1 by default). |
+| [`match_recognize`](#match_recognize) | Internal window function behind the `MATCH_RECOGNIZE` clause, which finds runs of rows that fit a row pattern. |
+| [`nth_value`](#nth_value) | The value of `expr` on the `n`th row of the window frame (counting from 1), or `NULL` if the frame has fewer rows. |
+| [`ntile`](#ntile) | Splits the ordered rows of each partition into `num_buckets` groups of nearly equal size and returns the group number of the current row, starting at 1; earlier groups get the extra rows. |
+| [`percent_rank`](#percent_rank) | The rank of the current row scaled to a fraction: (`rank` - 1) / (partition rows - 1), from 0 to 1. |
+| [`rank`](#rank) | The position of the current row in its partition by the window's `ORDER BY`, where tied rows share a rank and the following rank is skipped (1, 2, 2, 4). |
+| [`row_number`](#row_number) | Numbers the rows of each partition 1, 2, 3, ... |
 
 ## cume_dist
 
@@ -27,10 +27,22 @@ Functions that only run in a window (`OVER (...)`). The result of each example i
 cume_dist() → DOUBLE
 ```
 
-The number of partition rows preceding or peer with current row / total partition rows.
+The fraction of rows in the partition that come before the current row or tie with it in the window order.
 
-```sql,no-run
-SELECT CUME_DIST() OVER (PARTITION BY event ORDER BY points);
+```sql
+SELECT player, cume_dist() OVER (ORDER BY pts) AS cd
+FROM (
+    VALUES ('Kim', 30), ('Lee', 25), ('Max', 22), ('Ola', 18), ('Pat', 25)
+) t(player, pts)
+ORDER BY cd, player;
+```
+
+```text
+Ola|0.2
+Max|0.4
+Lee|0.8
+Pat|0.8
+Kim|1.0
 ```
 
 ## dense_rank
@@ -39,12 +51,21 @@ SELECT CUME_DIST() OVER (PARTITION BY event ORDER BY points);
 dense_rank() → BIGINT
 ```
 
-The rank of the current row without gaps
+The position of the current row in its partition by the window's `ORDER BY`, where tied rows share a rank and no ranks are skipped (1, 2, 2, 3).
 
 Also: `rank_dense`.
 
-```sql,no-run
-SELECT DENSE_RANK() OVER (PARTITION BY event ORDER BY points);
+```sql
+SELECT player, dense_rank() OVER (ORDER BY pts DESC) AS r
+FROM (VALUES ('Kim', 30), ('Lee', 25), ('Max', 30), ('Ola', 18)) t(player, pts)
+ORDER BY r, player;
+```
+
+```text
+Kim|1
+Max|1
+Lee|2
+Ola|3
 ```
 
 ## fill
@@ -53,10 +74,19 @@ SELECT DENSE_RANK() OVER (PARTITION BY event ORDER BY points);
 fill(expr ANY) → ANY
 ```
 
-Fill in missing values using linear interpolation with ORDER BY as the X-axis.
+Replaces `NULL` values of `expr` by linear interpolation between the nearest non-`NULL` values, using the window's `ORDER BY` value as the x axis. Gaps at either end are extrapolated from the two nearest values, or copied when only one value is known.
 
-```sql,no-run
-SELECT FILL(usage) OVER (PARTITION BY customer ORDER BY date);
+```sql
+SELECT hour, fill(temp) OVER (ORDER BY hour) AS temp
+FROM (VALUES (0, 10.0), (1, NULL), (2, NULL), (3, 16.0)) t(hour, temp)
+ORDER BY hour;
+```
+
+```text
+0|10.0
+1|12.0
+2|14.0
+3|16.0
 ```
 
 ## first_value
@@ -65,10 +95,18 @@ SELECT FILL(usage) OVER (PARTITION BY customer ORDER BY date);
 first_value(expr ANY) → ANY
 ```
 
-The first value of expr in the frame. Can IGNORE or RESPECT NULLS.
+The value of `expr` on the first row of the window frame. With `IGNORE NULLS` it takes the first non-`NULL` value instead.
 
-```sql,no-run
-SELECT FIRST_VALUE(athlete) OVER (PARTITION BY event ORDER BY points) AS gold;
+```sql
+SELECT d, first_value(reading IGNORE NULLS) OVER (ORDER BY d) AS first_seen
+FROM (VALUES (1, NULL), (2, 7.5), (3, 8.1)) t(d, reading)
+ORDER BY d;
+```
+
+```text
+1|NULL
+2|7.5
+3|7.5
 ```
 
 ## lag
@@ -77,10 +115,18 @@ SELECT FIRST_VALUE(athlete) OVER (PARTITION BY event ORDER BY points) AS gold;
 lag(col T, offset BIGINT, default ANY) → T
 ```
 
-The value of expr n rows after the current row, or the default. Can IGNORE or RESPECT NULLS.
+The value of `col` from the row `offset` rows before the current one in the partition (1 by default). When there is no such row it returns `default`, or `NULL`. With `IGNORE NULLS`, rows where `col` is `NULL` are not counted.
 
-```sql,no-run
-SELECT LAG(athlete, 1, NULL) OVER (PARTITION BY event ORDER BY points) AS defeated_by;
+```sql
+SELECT month, sales, lag(sales, 1, 0) OVER (ORDER BY month) AS prev_sales
+FROM (VALUES (1, 120), (2, 135), (3, 128)) t(month, sales)
+ORDER BY month;
+```
+
+```text
+1|120|0
+2|135|120
+3|128|135
 ```
 
 ## last_value
@@ -89,10 +135,21 @@ SELECT LAG(athlete, 1, NULL) OVER (PARTITION BY event ORDER BY points) AS defeat
 last_value(expr ANY) → ANY
 ```
 
-The last value of expr in the frame. Can IGNORE or RESPECT NULLS.
+The value of `expr` on the last row of the window frame; with `IGNORE NULLS`, the last non-`NULL` one. With the default frame that ends at the current row, this is usually the current row's value.
 
-```sql,no-run
-SELECT LAST_VALUE(athlete) OVER (PARTITION BY event ORDER BY points) AS bottom;
+```sql
+SELECT d,
+       last_value(reading) OVER (
+           ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+       ) AS final
+FROM (VALUES (1, 6.2), (2, 7.5), (3, 8.1)) t(d, reading)
+ORDER BY d;
+```
+
+```text
+1|8.1
+2|8.1
+3|8.1
 ```
 
 ## lead
@@ -101,10 +158,18 @@ SELECT LAST_VALUE(athlete) OVER (PARTITION BY event ORDER BY points) AS bottom;
 lead(col T, offset BIGINT, default ANY) → T
 ```
 
-The value of expr n rows after the current row, or the default. Can IGNORE or RESPECT NULLS.
+The value of `col` from the row `offset` rows after the current one in the partition (1 by default). When there is no such row it returns `default`, or `NULL`. With `IGNORE NULLS`, rows where `col` is `NULL` are not counted.
 
-```sql,no-run
-SELECT LEAD(athlete, 1, NULL) OVER (PARTITION BY event ORDER BY points) AS victorious_over;
+```sql
+SELECT month, sales, lead(sales) OVER (ORDER BY month) AS next_sales
+FROM (VALUES (1, 120), (2, 135), (3, 128)) t(month, sales)
+ORDER BY month;
+```
+
+```text
+1|120|135
+2|135|128
+3|128|NULL
 ```
 
 ## match_recognize
@@ -113,10 +178,22 @@ SELECT LEAD(athlete, 1, NULL) OVER (PARTITION BY event ORDER BY points) AS victo
 match_recognize(columns ANY) → STRUCT(classifier VARCHAR, match_number UBIGINT, is_match_start BOOLEAN, is_match_end BOOLEAN, match_start UBIGINT, match_end UBIGINT, is_excluded BOOLEAN, is_empty BOOLEAN, row_index UBIGINT)[]
 ```
 
-Internal window function implementing row pattern matching for MATCH_RECOGNIZE
+Internal window function behind the `MATCH_RECOGNIZE` clause, which finds runs of rows that fit a row pattern. Use the clause rather than calling this directly.
 
-```sql,no-run
-SELECT MATCH_RECOGNIZE(PATTERN (A B) DEFINE A AS x > 0, B AS y > 0);
+```sql
+SELECT *
+FROM (VALUES (1, 20), (2, 18), (3, 15), (4, 21)) t(day, price)
+MATCH_RECOGNIZE (
+    ORDER BY day
+    MEASURES FIRST(A.price) AS top, LAST(D.price) AS bottom
+    ONE ROW PER MATCH
+    PATTERN (A D+)
+    DEFINE D AS D.price < PREV(D.price)
+);
+```
+
+```text
+20|15
 ```
 
 ## nth_value
@@ -125,10 +202,18 @@ SELECT MATCH_RECOGNIZE(PATTERN (A B) DEFINE A AS x > 0, B AS y > 0);
 nth_value(expr ANY, n BIGINT) → ANY
 ```
 
-The nth value of expr in the frame. Can IGNORE or RESPECT NULLS.
+The value of `expr` on the `n`th row of the window frame (counting from 1), or `NULL` if the frame has fewer rows. With `IGNORE NULLS`, only non-`NULL` values are counted.
 
-```sql,no-run
-SELECT NTH_VALUE(athlete, 2) OVER (PARTITION BY event ORDER BY points) AS silver;
+```sql
+SELECT lap, nth_value(secs, 2) OVER (ORDER BY lap) AS second_lap
+FROM (VALUES (1, 61), (2, 58), (3, 60)) t(lap, secs)
+ORDER BY lap;
+```
+
+```text
+1|NULL
+2|58
+3|58
 ```
 
 ## ntile
@@ -137,10 +222,20 @@ SELECT NTH_VALUE(athlete, 2) OVER (PARTITION BY event ORDER BY points) AS silver
 ntile(num_buckets BIGINT) → BIGINT
 ```
 
-The row bucket in a window partition for a given bucket count
+Splits the ordered rows of each partition into `num_buckets` groups of nearly equal size and returns the group number of the current row, starting at 1; earlier groups get the extra rows.
 
-```sql,no-run
-SELECT NTILE(12) OVER (PARTITION BY client ORDER BY month);
+```sql
+SELECT x, ntile(3) OVER (ORDER BY x) AS bucket FROM range(1, 8) t(x) ORDER BY x;
+```
+
+```text
+1|1
+2|1
+3|1
+4|2
+5|2
+6|3
+7|3
 ```
 
 ## percent_rank
@@ -149,10 +244,22 @@ SELECT NTILE(12) OVER (PARTITION BY client ORDER BY month);
 percent_rank() → DOUBLE
 ```
 
-The relative rank of the current row as a fraction
+The rank of the current row scaled to a fraction: (`rank` - 1) / (partition rows - 1), from 0 to 1.
 
-```sql,no-run
-SELECT PERCENT_RANK() OVER (PARTITION BY event ORDER BY points);
+```sql
+SELECT player, percent_rank() OVER (ORDER BY pts) AS pr
+FROM (
+    VALUES ('Kim', 30), ('Lee', 25), ('Max', 22), ('Ola', 18), ('Pat', 25)
+) t(player, pts)
+ORDER BY pr, player;
+```
+
+```text
+Ola|0.0
+Max|0.25
+Lee|0.5
+Pat|0.5
+Kim|1.0
 ```
 
 ## rank
@@ -161,10 +268,19 @@ SELECT PERCENT_RANK() OVER (PARTITION BY event ORDER BY points);
 rank() → BIGINT
 ```
 
-The rank of the current row with gaps
+The position of the current row in its partition by the window's `ORDER BY`, where tied rows share a rank and the following rank is skipped (1, 2, 2, 4).
 
-```sql,no-run
-SELECT RANK() OVER (PARTITION BY event ORDER BY points);
+```sql
+SELECT player, rank() OVER (ORDER BY pts DESC) AS r
+FROM (VALUES ('Kim', 30), ('Lee', 25), ('Max', 30), ('Ola', 18)) t(player, pts)
+ORDER BY r, player;
+```
+
+```text
+Kim|1
+Max|1
+Lee|3
+Ola|4
 ```
 
 ## row_number
@@ -173,8 +289,19 @@ SELECT RANK() OVER (PARTITION BY event ORDER BY points);
 row_number() → BIGINT
 ```
 
-The row number in a window partition
+Numbers the rows of each partition 1, 2, 3, ... in window order; ties get different numbers.
 
-```sql,no-run
-SELECT ROW_NUMBER() OVER (PARTITION BY client ORDER BY date);
+```sql
+SELECT dept, name, row_number() OVER (PARTITION BY dept ORDER BY name) AS n
+FROM (
+    VALUES ('ops', 'Raj'), ('dev', 'Ivy'), ('ops', 'Amy'), ('dev', 'Bo')
+) t(dept, name)
+ORDER BY dept, n;
+```
+
+```text
+dev|Bo|1
+dev|Ivy|2
+ops|Amy|1
+ops|Raj|2
 ```

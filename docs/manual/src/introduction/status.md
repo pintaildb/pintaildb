@@ -1,6 +1,6 @@
 # Status and compatibility
 
-PintailDB is at version **1.0.0**.
+PintailDB is at version **0.1.3**.
 
 ## How it is tested
 
@@ -24,9 +24,9 @@ statement and the error.
 | Platform | Shell and C library | Python wheels |
 |---|---|---|
 | Linux x86_64 | release archives | yes |
-| Linux aarch64 | build from source | yes |
+| Linux aarch64 | release archives | yes |
 | macOS Apple silicon | release archives | yes |
-| macOS Intel | build from source | yes |
-| Windows x64 | build from source | yes |
+| macOS Intel | release archives | yes |
+| Windows x64 | release archives | yes |
 
 Building from source needs Rust 1.95 or later; see [Install](../getting-started/install.md).

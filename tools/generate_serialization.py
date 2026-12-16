@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates crates/pintail-core/src/storage/serialization/generated.rs.
+"""Generates crates/pintaildb-core/src/storage/serialization/generated.rs.
 
 The counterpart of PintailDB's scripts/generate_serialization.py: it reads the same JSON specs, and the
 enums in the C++ headers, and writes readers that follow them field by field, so that the file
@@ -501,7 +501,7 @@ class Generator:
                 for text in ENUM_STRINGS.get(name, {}).get(member, [member])
             )
             enums += "        pub struct Names;\n"
-            enums += "        impl pintail_common::serializer::EnumNames for Names {\n"
+            enums += "        impl pintaildb_common::serializer::EnumNames for Names {\n"
             enums += f'            const NAME: &\'static str = "{name}";\n'
             enums += f"            const NAMES: &'static [(&'static str, u64)] = &[{names}];\n"
             enums += "        }\n"
@@ -518,10 +518,10 @@ HEADER = """\
 
 use super::custom::{CastExpression, FunctionExpression, LambdaExpression, QualifiedName, WindowExpression};
 use super::{not_ported, unknown};
-use pintail_common::Result;
-use pintail_common::serializer::{BinaryDeserializer, BinarySerializer, Deserialize, Enum, Map, MapRef, Serialize, StorageVersion};
-use pintail_common::types::LogicalType;
-use pintail_common::value::Value;
+use pintaildb_common::Result;
+use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, Deserialize, Enum, Map, MapRef, Serialize, StorageVersion};
+use pintaildb_common::types::LogicalType;
+use pintaildb_common::value::Value;
 
 """
 
@@ -536,7 +536,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-root", type=Path, default=tools.parent.parent / "pintaildb")
     args = parser.parse_args()
-    target = tools.parent / "crates/pintail-core/src/storage/serialization/generated.rs"
+    target = tools.parent / "crates/pintaildb-core/src/storage/serialization/generated.rs"
     target.write_text(Generator(args.baseline_root).generate())
     subprocess.run(["rustfmt", "--edition", "2024", str(target)], check=True)
     print(f"wrote {target}")

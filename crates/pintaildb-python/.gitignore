@@ -1,0 +1,6 @@
+# what `maturin develop` puts next to the sources
+python/pintaildb/*.so
+python/pintaildb/*.pyd
+python/pintaildb/*.dSYM/
+__pycache__/
+.pytest_cache/

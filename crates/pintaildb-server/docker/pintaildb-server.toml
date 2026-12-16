@@ -1,0 +1,50 @@
+# pintaildb-server in a container. Mount your copy as /etc/pintaildb/pintaildb-server.toml, with your [[users]].
+
+# Every address of the container; publish the port with `-p 5432:5432`.
+listen = "0.0.0.0:5432"
+
+# The volume: database `sales` is /var/lib/pintaildb/sales.db.
+data_dir = "/var/lib/pintaildb"
+
+# Clients use TLS. Mount the certificate chain and key (PEM) into /etc/pintaildb/tls/.
+[tls]
+cert = "/etc/pintaildb/tls/server.crt"
+key = "/etc/pintaildb/tls/server.key"
+# Without a certificate, remove [tls] and set `plaintext = true` above it, next to `listen`: only where the network
+# between clients and the container is trusted.
+
+[limits]
+# A container's memory limit is not what PintailDB sees as the machine's: give the databases a share of it.
+memory_limit = "1GB"
+# max_connections = 100
+# statement_timeout_ms = 0
+
+# Health checks and metrics. The image's HEALTHCHECK asks /readyz here. Publish 9187 only to the operators' network.
+[http]
+listen = "0.0.0.0:9187"
+
+# Arrow Flight SQL for data tools, with the TLS above. Uncomment and publish the port with `-p 31337:31337`.
+# [flight]
+# listen = "0.0.0.0:31337"
+
+# The notebook in the browser: users log in with their [[users]] name and password, over the TLS above. The notebooks
+# are one folder every user shares, in the volume; each user's own files go to /var/lib/pintaildb/notebook. Publish
+# the port with `-p 8766:8766`; remove the section to turn the notebook off.
+[notebook]
+listen = "0.0.0.0:8766"
+dir = "/var/lib/pintaildb/notebooks"
+
+# Backups of each changed database every interval_minutes, to /var/backups/pintaildb/<name>/<name>-<UTC time>.db; mount
+# a volume there (another disk than the data's, ideally). Uncomment to take them.
+# [backup]
+# dir = "/var/backups/pintaildb"
+# interval_minutes = 60
+# keep = 24
+
+# One entry per user. Make one with:
+#   echo 'the password' | docker run --rm -i pintaildb-server hash-password alice --database sales
+[[users]]
+name = "alice"
+salt = "<from hash-password>"
+salted_password = "<from hash-password>"
+databases = ["sales"]

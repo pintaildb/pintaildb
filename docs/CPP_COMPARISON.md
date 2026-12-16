@@ -32,16 +32,16 @@ literally, and anything about how data is held and changed at runtime was redesi
 
 | Module | Rust | C++ |
 |---|---|---|
-| tpch | `crates/pintail-tpch` | `extension/tpch` |
-| tpcds | `crates/pintail-tpcds` | `extension/tpcds` |
-| parser | `crates/pintail-parser` | `src/parser` |
-| common | `crates/pintail-common` | `src/common` |
-| capi | `crates/pintail-capi` | `src/main/capi` |
-| cli | `crates/pintail-cli` | `tools/shell`, `src/common/box_renderer.cpp` |
-| optimizer | `crates/pintail-core/src/optimizer` | `src/optimizer` |
-| planner | `crates/pintail-core/src/planner` | `src/planner` |
-| function | `crates/pintail-core/src/function` | `src/function`, `extension/core_functions` |
-| main | `crates/pintail-main`, `crates/pintail` | `src/main` |
-| execution | `crates/pintail-core/src/execution` | `src/execution`, `src/parallel` |
-| storage | `crates/pintail-core/src/storage` | `src/storage` |
-| catalog | `crates/pintail-core/src/catalog` | `src/catalog`, `src/transaction` |
+| tpch | `crates/pintaildb-tpch` | `extension/tpch` |
+| tpcds | `crates/pintaildb-tpcds` | `extension/tpcds` |
+| parser | `crates/pintaildb-parser` | `src/parser` |
+| common | `crates/pintaildb-common` | `src/common` |
+| capi | `crates/pintaildb-capi` | `src/main/capi` |
+| cli | `crates/pintaildb-cli` | `tools/shell`, `src/common/box_renderer.cpp` |
+| optimizer | `crates/pintaildb-core/src/optimizer` | `src/optimizer` |
+| planner | `crates/pintaildb-core/src/planner` | `src/planner` |
+| function | `crates/pintaildb-core/src/function` | `src/function`, `extension/core_functions` |
+| main | `crates/pintaildb-main`, `crates/pintaildb` | `src/main` |
+| execution | `crates/pintaildb-core/src/execution` | `src/execution`, `src/parallel` |
+| storage | `crates/pintaildb-core/src/storage` | `src/storage` |
+| catalog | `crates/pintaildb-core/src/catalog` | `src/catalog`, `src/transaction` |

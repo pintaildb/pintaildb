@@ -7,10 +7,10 @@ Functions on binary data (BLOB). The result of each example is shown under it.
 
 | Function | Description |
 |---|---|
-| [`decode`](#decode) | Converts `blob` to `VARCHAR`. |
-| [`encode`](#encode) | Converts the `string` to `BLOB`. |
-| [`from_base64`](#from_base64) | Converts a base64 encoded `string` to a character string (`BLOB`). |
-| [`to_base64`](#to_base64) | Converts a `blob` to a base64 encoded string. |
+| [`decode`](#decode) | Turns the bytes of `blob` into `VARCHAR` text. |
+| [`encode`](#encode) | Returns the bytes of `string` as a `BLOB`, in UTF-8. |
+| [`from_base64`](#from_base64) | Decodes base64 text in `string` and returns the bytes as a `BLOB`. |
+| [`to_base64`](#to_base64) | Encodes the bytes of `blob` as base64 text. |
 
 ## decode
 
@@ -19,7 +19,7 @@ decode(blob BLOB) → VARCHAR
 decode(blob BLOB, error_option VARCHAR) → VARCHAR
 ```
 
-Converts `blob` to `VARCHAR`. Invalid UTF-8 is handled based on the error behavior argument. Can be 'strict' (default, fail), 'replace' to replace invalid characters with '?', or 'ignore' to skip invalid characters.
+Turns the bytes of `blob` into `VARCHAR` text. `error_option` says what to do with bytes that are not valid UTF-8: `'strict'` (the default) raises an error, `'replace'` puts `?` in their place, and `'ignore'` drops them.
 
 ```sql
 SELECT decode('\xC3\xBC'::BLOB);
@@ -51,14 +51,14 @@ SELECT decode('\xA0'::BLOB, 'ignore');
 encode(string VARCHAR) → BLOB
 ```
 
-Converts the `string` to `BLOB`. Converts UTF-8 characters into literal encoding.
+Returns the bytes of `string` as a `BLOB`, in UTF-8. Bytes outside ASCII are shown as `\x` escapes.
 
 ```sql
-SELECT encode('my_string_with_ü');
+SELECT encode('café');
 ```
 
 ```text
-my_string_with_\xC3\xBC
+caf\xC3\xA9
 ```
 
 ## from_base64
@@ -67,14 +67,14 @@ my_string_with_\xC3\xBC
 from_base64(string VARCHAR) → BLOB
 ```
 
-Converts a base64 encoded `string` to a character string (`BLOB`).
+Decodes base64 text in `string` and returns the bytes as a `BLOB`.
 
 ```sql
-SELECT from_base64('QQ==');
+SELECT from_base64('aGkh');
 ```
 
 ```text
-A
+hi!
 ```
 
 ## to_base64
@@ -83,14 +83,14 @@ A
 to_base64(blob BLOB) → VARCHAR
 ```
 
-Converts a `blob` to a base64 encoded string.
+Encodes the bytes of `blob` as base64 text.
 
 Also: `base64`.
 
 ```sql
-SELECT to_base64('A'::BLOB);
+SELECT to_base64('hi!'::BLOB);
 ```
 
 ```text
-QQ==
+aGkh
 ```

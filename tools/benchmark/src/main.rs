@@ -30,7 +30,7 @@ fn print_help() {
     eprintln!("              --timed-runs n         Sets the amount of timed runs per benchmark (default: 5)");
     eprintln!("              --memory_limit=n       Sets the memory limit to use during execution");
     eprintln!("              --out=[file]           Write the timings to file");
-    eprintln!("              --root-dir DIR         The PintailDB checkout to run in (default: ../cpp-baseline)");
+    eprintln!("              --root-dir DIR         The C++ baseline checkout to run in (default: ../cpp-baseline)");
     eprintln!("              --disable-timeout      Never stop a benchmark for taking long (30 seconds by default)");
     eprintln!("              --engine=E             pintail (default), reference or both (needs --features reference)");
     eprintln!("              --no-summary           Do not print the summary at the end");
@@ -42,11 +42,11 @@ fn print_help() {
 
 fn engines(which: &str) -> Result<Vec<Box<dyn Engine>>, String> {
     let reference = || -> Result<Box<dyn Engine>, String> {
-        #[cfg(feature = "reference")]
+        #[cfg(feature = "reference-api")]
         {
             Ok(Box::new(sqllogictest::engine::ReferenceEngine))
         }
-        #[cfg(not(feature = "reference"))]
+        #[cfg(not(feature = "reference-api"))]
         {
             Err("the reference engine needs a build with --features reference".to_string())
         }

@@ -1,6 +1,6 @@
 [package]
 name = "benchmark"
-description = "Runs the C++ baseline's .benchmark files against pintail or the C++ reference engine"
+description = "Runs the C++ baseline's .benchmark files against PintailDB or the C++ reference engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,9 @@ publish = false
 [features]
 default = []
 # Time the C++ baseline library as well (compiles the C++ baseline from source on first build).
-reference = ["sqllogictest/reference"]
+reference = ["reference-api", "sqllogictest/reference"]
+# The reference engine's code without the C++ baseline library, for `cargo check` and clippy (see sqllogictest).
+reference-api = ["sqllogictest/reference-api"]
 
 [[bin]]
 name = "benchmark_runner"
@@ -18,6 +20,8 @@ path = "src/main.rs"
 
 [dependencies]
 sqllogictest = { path = "../sqllogictest" }
+# the TPC-H and TPC-DS generators of datagen.rs
+pintaildb = { path = "../../crates/pintaildb", default-features = false }
 regex.workspace = true
 walkdir.workspace = true
 

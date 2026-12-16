@@ -94,15 +94,20 @@ pub fn status_markdown(engine: &str, baseline: &str, reports: &[FileReport]) -> 
     out
 }
 
+/// Files that pass or fail with the speed of the network, so the known-passing list leaves them out.
+const NETWORK_DEPENDENT: &[&str] = &["test/sql/copy/parquet/parquet_prefetch_cost_model_remote.test"];
+
+/// The known-passing list of this run: the files that passed, but for those that depend on the network.
 pub fn passing_list(reports: &[FileReport]) -> String {
     let mut paths: Vec<&str> = reports
         .iter()
         .filter(|r| r.outcome == Outcome::Pass)
         .map(|r| r.path.as_str())
+        .filter(|p| !NETWORK_DEPENDENT.contains(p))
         .collect();
     paths.sort_unstable();
     let mut out = String::from(
-        "# Test files (relative to the PintailDB checkout) that pintail passes. CI fails if any of these\n\
+        "# Test files (relative to the C++ baseline checkout) that pintail passes. CI fails if any of these\n\
          # stop passing. Regenerate with:\n\
          #   ./target/release/sqllogictest --allow-failures --passing-out tools/sqllogictest/known_passing.txt\n",
     );
@@ -151,6 +156,7 @@ mod tests {
             report("test/sql/select/a.test", Outcome::Pass),
             report("test/sql/select/b.test", Outcome::Skip("require x".into())),
             report("test/sql/join/c.test", Outcome::Error("boom".into())),
+            report(NETWORK_DEPENDENT[0], Outcome::Pass),
         ];
         let md = status_markdown("pintail", "abc", &reports);
         assert!(md.contains("| `test/sql/select` | 2 | 1 | 0 | 1 | 0 | 100.0 |"));
@@ -158,6 +164,7 @@ mod tests {
         assert_eq!(regressions(known, &reports), ["test/sql/join/c.test"]);
         let list = passing_list(&reports);
         assert!(list.ends_with("\ntest/sql/select/a.test\n"));
+        assert!(!list.contains(NETWORK_DEPENDENT[0]));
         assert!(regressions(&list, &reports).is_empty());
     }
 }

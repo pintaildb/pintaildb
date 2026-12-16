@@ -14,7 +14,7 @@ CREATE [OR REPLACE] [TEMPORARY] TABLE [IF NOT EXISTS] name (
 ```
 
 `CREATE TABLE` makes a table from a list of columns, each with a name and a type. The types are described in
-[Data types](types/README.md).
+[Data types](types/index.html).
 
 ```sql
 CREATE TABLE customers (
@@ -50,7 +50,8 @@ CREATE TABLE orders (
 A statement that breaks a constraint fails, and none of its rows are kept:
 
 ```sql
-INSERT INTO customers VALUES (1, 'ann@example.org', 'Ann', DEFAULT), (2, 'bob@example.org', 'Bob', 'BE');
+INSERT INTO customers VALUES
+    (1, 'ann@example.org', 'Ann', DEFAULT), (2, 'bob@example.org', 'Bob', 'BE');
 INSERT INTO customers VALUES (3, 'ann@example.org', 'Ann B', 'NL');
 ```
 
@@ -186,7 +187,9 @@ connection that made them:
 
 ```sql
 CREATE TEMP TABLE scratch AS SELECT 1 AS v;
-SELECT database_name, table_name, temporary FROM pintaildb_tables() WHERE table_name = 'scratch';
+SELECT database_name, table_name, temporary
+FROM pintaildb_tables()
+WHERE table_name = 'scratch';
 ```
 
 ```text
@@ -310,7 +313,9 @@ view.
 `DROP` removes an object. The kind of object must match:
 
 ```sql,no-run
-DROP { TABLE | VIEW | SCHEMA | SEQUENCE | INDEX | TYPE | MACRO | MACRO TABLE | FUNCTION } [IF EXISTS] name [CASCADE]
+DROP { TABLE | VIEW | SCHEMA | SEQUENCE | INDEX | TYPE
+     | MACRO | MACRO TABLE | FUNCTION }
+    [IF EXISTS] name [CASCADE]
 ```
 
 ```sql
@@ -464,7 +469,9 @@ The options set where it starts, the step, the limits, and whether it starts aga
 it reaches one (`CYCLE`). Without `CYCLE`, going past a limit is an error:
 
 ```sql,no-run
-CREATE SEQUENCE name [START [WITH] n] [INCREMENT [BY] n] [MINVALUE n] [MAXVALUE n] [CYCLE]
+CREATE SEQUENCE name
+    [START [WITH] n] [INCREMENT [BY] n]
+    [MINVALUE n] [MAXVALUE n] [CYCLE]
 ```
 
 ```sql
@@ -511,7 +518,8 @@ like a `UNIQUE` constraint:
 
 ```sql
 CREATE TABLE users (id INTEGER, email VARCHAR, city VARCHAR);
-INSERT INTO users VALUES (1, 'ann@example.org', 'Delft'), (2, 'bob@example.org', 'Delft');
+INSERT INTO users VALUES
+    (1, 'ann@example.org', 'Delft'), (2, 'bob@example.org', 'Delft');
 
 CREATE INDEX users_city ON users (city);
 CREATE INDEX users_city_id ON users (city, id);
@@ -721,7 +729,8 @@ ORDER BY constraint_index;
 ```
 
 ```sql
-SELECT sequence_name, start_value, increment_by, last_value FROM pintaildb_sequences();
+SELECT sequence_name, start_value, increment_by, last_value
+FROM pintaildb_sequences();
 ```
 
 ```text

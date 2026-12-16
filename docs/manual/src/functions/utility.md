@@ -7,55 +7,55 @@ Functions about the system, random values, sequences and types, and other utilit
 
 | Function | Description |
 |---|---|
-| [`alias`](#alias) | Returns the name of a given expression |
+| [`alias`](#alias) | The column name that `expr` would get in the result, as a string. |
 | [`assert_true`](#assert_true) | Returns NULL if `condition` is true, and raises an error otherwise (also when it is NULL). |
-| [`can_cast_implicitly`](#can_cast_implicitly) | Whether or not we can implicitly cast from the source type to the other type |
-| [`cast_to_type`](#cast_to_type) | Casts the first argument to the type of the second argument |
+| [`can_cast_implicitly`](#can_cast_implicitly) | Reports whether a value of the type of `source_type` would be cast to the type of `target_type` automatically. |
+| [`cast_to_type`](#cast_to_type) | Casts `param` to whatever type `type` has; the value of `type` itself is ignored. |
 | [`combine`](#combine) |  |
-| [`constant_or_null`](#constant_or_null) | If arg2 is NULL, return NULL. |
-| [`create_sort_key`](#create_sort_key) | Constructs a binary-comparable sort key based on a set of input parameters and sort qualifiers |
-| [`current_connection_id`](#current_connection_id) | Get the current connection_id |
-| [`current_database`](#current_database) | Returns the name of the currently active database |
-| [`current_query`](#current_query) | Returns the current query as a string |
-| [`current_query_id`](#current_query_id) | Get the current query_id |
-| [`current_schema`](#current_schema) | Returns the name of the currently active schema. |
-| [`current_schemas`](#current_schemas) | Returns list of schemas. |
-| [`current_setting`](#current_setting) | Returns the current value of the configuration setting |
-| [`current_transaction_id`](#current_transaction_id) | Get the current global transaction_id |
-| [`currval`](#currval) | Return the current value of the sequence. |
-| [`equi_width_bins`](#equi_width_bins) | Generates bin_count equi-width bins between the min and max. |
-| [`error`](#error) | Throws the given error message |
+| [`constant_or_null`](#constant_or_null) | Returns `NULL` when `arg2` (or any later argument) is `NULL`, and `arg1` otherwise. |
+| [`create_sort_key`](#create_sort_key) | Builds one binary sort key from pairs of arguments: a value followed by its order, one of `'ASC NULLS FIRST'`, `'ASC NULLS LAST'`, `'DESC NULLS FIRST'` or `'DESC NULLS LAST'`. |
+| [`current_connection_id`](#current_connection_id) | The numeric id of the connection running the query. |
+| [`current_database`](#current_database) | The name of the database in use. |
+| [`current_query`](#current_query) | The text of the SQL statement currently running. |
+| [`current_query_id`](#current_query_id) | The numeric id of the query being run. |
+| [`current_schema`](#current_schema) | The name of the schema that unqualified names resolve to, `main` unless changed. |
+| [`current_schemas`](#current_schemas) | The schemas in the search path, as a list. |
+| [`current_setting`](#current_setting) | Looks up the configuration option `setting_name` and returns the value it has now. |
+| [`current_transaction_id`](#current_transaction_id) | The global id of the transaction the query runs in. |
+| [`currval`](#currval) | The value the sequence `sequence_name` handed out most recently in this session. |
+| [`equi_width_bins`](#equi_width_bins) | Splits the range from `min` to `max` into `bin_count` bins of equal width and returns the upper bound of each. |
+| [`error`](#error) | Raises an error whose text is `message`. |
 | [`finalize`](#finalize) |  |
 | [`get_block_size`](#get_block_size) | Returns the block size in bytes of the attached database `db_name`, as `pragma_database_size()` reports it; 0 for an in-memory database and NULL for an unknown name. |
-| [`get_type`](#get_type) | Returns the type of the result of the expression |
+| [`get_type`](#get_type) | The data type of `expression`, returned as a `TYPE` value rather than a string. |
 | [`getvariable`](#getvariable) |  |
-| [`greatest`](#greatest) | Returns the largest value. |
-| [`has_error`](#has_error) | Returns true when evaluating the expression raises an error and false otherwise. |
-| [`hash`](#hash) | Returns a `UBIGINT` with the hash of the `value`. |
+| [`greatest`](#greatest) | Picks the maximum of its arguments, skipping `NULL`s; it is `NULL` only if every argument is. |
+| [`has_error`](#has_error) | Evaluates `expr` and reports whether doing so raised an error: `true` if it failed, `false` if it gave a value. |
+| [`hash`](#hash) | Computes a 64-bit hash of `value` and returns it as a `UBIGINT`. |
 | [`if`](#if) | Returns `b` if `a` is true, and `c` otherwise (also when `a` is NULL). |
-| [`in_search_path`](#in_search_path) | Returns whether or not the database/schema are in the search path |
-| [`invoke`](#invoke) | Invokes a lambda function with the given arguments |
-| [`is_histogram_other_bin`](#is_histogram_other_bin) | Whether or not the provided value is the histogram "other" bin (used for values not belonging to any provided bin) |
-| [`least`](#least) | Returns the smallest value. |
-| [`make_type`](#make_type) | Construct a type from its name and optional parameters |
-| [`nextval`](#nextval) | Return the following value of the sequence. |
+| [`in_search_path`](#in_search_path) | True when schema `schema_name` of database `database_name` is part of the current search path. |
+| [`invoke`](#invoke) | Calls the lambda `lambda` with the remaining arguments as its parameters and returns the result. |
+| [`is_histogram_other_bin`](#is_histogram_other_bin) | True when `val` is the placeholder used for the histogram "other" bin, which collects values that fall outside every given bin. |
+| [`least`](#least) | Picks the minimum of its arguments, skipping `NULL`s; it is `NULL` only if every argument is. |
+| [`make_type`](#make_type) | Builds a `TYPE` value from a type `name` plus any parameters it takes, such as the width and scale of a `DECIMAL`. |
+| [`nextval`](#nextval) | Advances the sequence `sequence_name` and returns its new value. |
 | [`nullif`](#nullif) | Returns NULL if `a` equals `b`, and `a` otherwise. |
-| [`parse_pintaildb_log_message`](#parse_pintaildb_log_message) | Parse the message into the expected logical type |
-| [`random`](#random) | Returns a random number between 0 and 1 |
-| [`replace_type`](#replace_type) | Casts all fields of type1 to type2 |
-| [`setseed`](#setseed) | Sets the seed to be used for the random function |
-| [`setval`](#setval) | Set the value of the sequence to the specified value. |
-| [`stats`](#stats) | Returns a string with statistics about the expression. |
-| [`to_aggregate_state`](#to_aggregate_state) | Converts a value into the aggregate state of the aggregate function with the given name and signature. |
-| [`txid_current`](#txid_current) | Returns the current transaction’s ID (a BIGINT). |
-| [`typeof`](#typeof) | Returns the name of the data type of the result of the expression |
-| [`uuid`](#uuid) | Returns a random UUID v4 similar to this: eeccb8c5-9943-b2bb-bb5e-222f4e14b687 |
-| [`uuid_extract_timestamp`](#uuid_extract_timestamp) | Extract the timestamp for the given UUID v7. |
-| [`uuid_extract_version`](#uuid_extract_version) | Extract a version for the given UUID. |
-| [`uuidv4`](#uuidv4) | Returns a random UUIDv4 similar to this: eeccb8c5-9943-b2bb-bb5e-222f4e14b687 |
-| [`uuidv7`](#uuidv7) | Returns a random UUID v7 similar to this: 019482e4-1441-7aad-8127-eec99573b0a0 |
-| [`version`](#version) | Returns the currently active version of PintailDB in this format: v0.3.2 |
-| [`write_log`](#write_log) | Writes to the logger |
+| [`parse_pintaildb_log_message`](#parse_pintaildb_log_message) | Parses a log `message` of the log type `type` and returns its fields as a `STRUCT` whose shape depends on that type. |
+| [`random`](#random) | A pseudo-random `DOUBLE` from 0 up to, but not including, 1. |
+| [`replace_type`](#replace_type) | Casts `param` so that every part of type `type1`, including fields inside structs and lists, becomes type `type2`. |
+| [`setseed`](#setseed) | Seeds the random number generator so that later calls to `random` give a repeatable sequence. |
+| [`setval`](#setval) | Moves the sequence `sequence_name` to `value` and returns `value`. |
+| [`stats`](#stats) | Describes what the planner knows about `expression` (for example its minimum, maximum and whether it can be `NULL`), returned as a `VARIANT`. |
+| [`to_aggregate_state`](#to_aggregate_state) | Turns `data` into the internal state of the aggregate `name` with argument types `signature`, so it can be combined or finalized like a state the aggregate built itself. |
+| [`txid_current`](#txid_current) | The id of the running transaction as a number, assigning one if the transaction does not have one yet. |
+| [`typeof`](#typeof) | The name of the data type of `expression`, as a `VARCHAR`. |
+| [`uuid`](#uuid) | Generates a new random version 4 `UUID`. |
+| [`uuid_extract_timestamp`](#uuid_extract_timestamp) | The creation time stored in a version 7 `uuid`, as a `TIMESTAMP WITH TIME ZONE`. |
+| [`uuid_extract_version`](#uuid_extract_version) | The version number stored in `uuid`. |
+| [`uuidv4`](#uuidv4) | Generates a new random version 4 `UUID`. |
+| [`uuidv7`](#uuidv7) | Generates a new version 7 `UUID`: it starts with the current time in milliseconds, so values created later sort after earlier ones. |
+| [`version`](#version) | The version string of the running PintailDB build, for example `v0.1.0`. |
+| [`write_log`](#write_log) | Sends `string` to the logger and returns `NULL`. |
 
 ## alias
 
@@ -63,14 +63,14 @@ Functions about the system, random values, sequences and types, and other utilit
 alias(expr ANY) → VARCHAR
 ```
 
-Returns the name of a given expression
+The column name that `expr` would get in the result, as a string.
 
 ```sql
-SELECT alias(42 + 1);
+SELECT alias(upper('x'));
 ```
 
 ```text
-(42 + 1)
+upper('x')
 ```
 
 ## assert_true
@@ -104,10 +104,10 @@ NULL
 can_cast_implicitly(source_type ANY, target_type ANY) → BOOLEAN
 ```
 
-Whether or not we can implicitly cast from the source type to the other type
+Reports whether a value of the type of `source_type` would be cast to the type of `target_type` automatically. Only the argument types matter; the values are ignored.
 
 ```sql
-SELECT can_cast_implicitly(NULL::INTEGER, NULL::BIGINT);
+SELECT can_cast_implicitly(NULL::SMALLINT, NULL::DOUBLE);
 ```
 
 ```text
@@ -120,14 +120,14 @@ true
 cast_to_type(param ANY, type ANY) → ANY
 ```
 
-Casts the first argument to the type of the second argument
+Casts `param` to whatever type `type` has; the value of `type` itself is ignored.
 
 ```sql
-SELECT cast_to_type('42', NULL::INTEGER);
+SELECT cast_to_type(7, NULL::VARCHAR);
 ```
 
 ```text
-42
+7
 ```
 
 ## combine
@@ -146,14 +146,14 @@ constant_or_null(arg1 ANY, arg2 ANY, ANY, ANY) → BOOLEAN
 constant_or_null(arg1 ANY, arg2 ANY, ANY, ANY, ANY) → BOOLEAN
 ```
 
-If arg2 is NULL, return NULL. Otherwise, return arg1.
+Returns `NULL` when `arg2` (or any later argument) is `NULL`, and `arg1` otherwise.
 
 ```sql
-SELECT constant_or_null(42, NULL);
+SELECT constant_or_null('ready', 5);
 ```
 
 ```text
-NULL
+ready
 ```
 
 ## create_sort_key
@@ -162,10 +162,14 @@ NULL
 create_sort_key(key1 ANY) → BLOB
 ```
 
-Constructs a binary-comparable sort key based on a set of input parameters and sort qualifiers
+Builds one binary sort key from pairs of arguments: a value followed by its order, one of `'ASC NULLS FIRST'`, `'ASC NULLS LAST'`, `'DESC NULLS FIRST'` or `'DESC NULLS LAST'`. Comparing keys byte by byte gives the same order as sorting by those values.
 
-```sql,no-run
-SELECT create_sort_key('A', 'DESC');
+```sql
+SELECT create_sort_key('pear', 'DESC NULLS LAST', 7, 'ASC NULLS FIRST');
+```
+
+```text
+\x01\x8E\x99\x9D\x8C\xFF\x02\x80\x00\x00\x07
 ```
 
 ## current_connection_id
@@ -174,7 +178,7 @@ SELECT create_sort_key('A', 'DESC');
 current_connection_id() → UBIGINT
 ```
 
-Get the current connection_id
+The numeric id of the connection running the query.
 
 ```sql
 SELECT current_connection_id();
@@ -190,7 +194,7 @@ SELECT current_connection_id();
 current_database()
 ```
 
-Returns the name of the currently active database
+The name of the database in use.
 
 ```sql
 SELECT current_database();
@@ -206,7 +210,7 @@ memory
 current_query()
 ```
 
-Returns the current query as a string
+The text of the SQL statement currently running.
 
 ```sql
 SELECT current_query();
@@ -222,14 +226,14 @@ SELECT current_query();
 current_query_id() → UBIGINT
 ```
 
-Get the current query_id
+The numeric id of the query being run.
 
 ```sql
 SELECT current_query_id();
 ```
 
 ```text,no-check
-89
+90
 ```
 
 ## current_schema
@@ -238,7 +242,7 @@ SELECT current_query_id();
 current_schema()
 ```
 
-Returns the name of the currently active schema. Default is main
+The name of the schema that unqualified names resolve to, `main` unless changed.
 
 ```sql
 SELECT current_schema();
@@ -254,7 +258,7 @@ main
 current_schemas(include_implicit)
 ```
 
-Returns list of schemas. Pass a parameter of True to include implicit schemas
+The schemas in the search path, as a list. When `include_implicit` is true, schemas that are searched implicitly (such as `pg_catalog`) are listed too.
 
 ```sql
 SELECT current_schemas(true);
@@ -270,14 +274,14 @@ SELECT current_schemas(true);
 current_setting(setting_name VARCHAR) → ANY
 ```
 
-Returns the current value of the configuration setting
+Looks up the configuration option `setting_name` and returns the value it has now.
 
 ```sql
-SELECT current_setting('access_mode');
+SELECT current_setting('default_order');
 ```
 
 ```text,no-check
-NULL
+ASC
 ```
 
 ## current_transaction_id
@@ -286,14 +290,14 @@ NULL
 current_transaction_id() → UBIGINT
 ```
 
-Get the current global transaction_id
+The global id of the transaction the query runs in.
 
 ```sql
 SELECT current_transaction_id();
 ```
 
 ```text,no-check
-94
+95
 ```
 
 ## currval
@@ -302,10 +306,10 @@ SELECT current_transaction_id();
 currval(sequence_name VARCHAR) → BIGINT
 ```
 
-Return the current value of the sequence. Note that nextval must be called at least once prior to calling currval.
+The value the sequence `sequence_name` handed out most recently in this session. `nextval` has to be called on the sequence first.
 
 ```sql,no-run
-SELECT currval('my_sequence_name');
+SELECT currval('order_ids');
 ```
 
 ## equi_width_bins
@@ -317,14 +321,14 @@ equi_width_bins(min ANY, max ANY, bin_count BIGINT, nice_rounding BOOLEAN) → A
 equi_width_bins(min BIGINT, max BIGINT, bin_count BIGINT, nice_rounding BOOLEAN) → ANY[]
 ```
 
-Generates bin_count equi-width bins between the min and max. If enabled nice_rounding makes the numbers more readable/less jagged
+Splits the range from `min` to `max` into `bin_count` bins of equal width and returns the upper bound of each. With `nice_rounding` true the bounds are rounded to tidier numbers, which can change how many bins come back.
 
 ```sql
-SELECT equi_width_bins(0, 10, 2, true);
+SELECT equi_width_bins(0, 100, 4, false);
 ```
 
 ```text
-[5, 10]
+[25, 50, 75, 100]
 ```
 
 ## error
@@ -333,10 +337,14 @@ SELECT equi_width_bins(0, 10, 2, true);
 error(message VARCHAR) → "NULL"
 ```
 
-Throws the given error message
+Raises an error whose text is `message`. Use it to stop a query on purpose, for example in a `CASE` branch that should never be reached.
 
-```sql,no-run
-SELECT error('access_mode');
+```sql
+SELECT CASE WHEN 2 > 1 THEN 'ok' ELSE error('unexpected value') END;
+```
+
+```text
+ok
 ```
 
 ## finalize
@@ -368,14 +376,14 @@ SELECT get_block_size(current_database());
 get_type(expression ANY) → TYPE
 ```
 
-Returns the type of the result of the expression
+The data type of `expression`, returned as a `TYPE` value rather than a string.
 
 ```sql
-SELECT get_type('abc');
+SELECT get_type(DATE '2024-06-01');
 ```
 
 ```text
-VARCHAR
+DATE
 ```
 
 ## getvariable
@@ -391,7 +399,7 @@ getvariable(variable_name VARCHAR) → ANY
 greatest(arg1 ANY) → ANY
 ```
 
-Returns the largest value. For strings lexicographical ordering is used. Note that lowercase characters are considered “larger” than uppercase characters and collations are not supported.
+Picks the maximum of its arguments, skipping `NULL`s; it is `NULL` only if every argument is. Strings are compared byte by byte without collations, so lower-case letters sort after upper-case ones.
 
 ```sql
 SELECT greatest(42, 84);
@@ -415,10 +423,10 @@ cde
 has_error(expr ANY) → BOOLEAN
 ```
 
-Returns true when evaluating the expression raises an error and false otherwise. Errors are captured per row, exactly where try(expr) returns NULL.
+Evaluates `expr` and reports whether doing so raised an error: `true` if it failed, `false` if it gave a value. The check is made row by row, so it is `true` on exactly the rows where `try(expr)` would give `NULL` because of an error.
 
 ```sql
-SELECT has_error(1 // 0);
+SELECT has_error(CAST('twelve' AS INTEGER));
 ```
 
 ```text
@@ -431,14 +439,14 @@ true
 hash(value ANY) → UBIGINT
 ```
 
-Returns a `UBIGINT` with the hash of the `value`. Note that this is not a cryptographic hash.
+Computes a 64-bit hash of `value` and returns it as a `UBIGINT`. Fast but not suitable for cryptography.
 
 ```sql
-SELECT hash('🦆');
+SELECT hash('pintail');
 ```
 
 ```text
-4164431626903154684
+11649606124589676489
 ```
 
 ## if
@@ -471,10 +479,10 @@ no
 in_search_path(database_name VARCHAR, schema_name VARCHAR) → BOOLEAN
 ```
 
-Returns whether or not the database/schema are in the search path
+True when schema `schema_name` of database `database_name` is part of the current search path.
 
 ```sql
-SELECT in_search_path('memory', 'main');
+SELECT in_search_path('system', 'pg_catalog');
 ```
 
 ```text,no-check
@@ -487,14 +495,14 @@ true
 invoke(lambda LAMBDA, arg1 ANY) → ANY
 ```
 
-Invokes a lambda function with the given arguments
+Calls the lambda `lambda` with the remaining arguments as its parameters and returns the result.
 
 ```sql
-SELECT invoke(x -> x + 1, 5);
+SELECT invoke((a, b) -> a * b, 6, 7);
 ```
 
 ```text
-6
+42
 ```
 
 ## is_histogram_other_bin
@@ -503,10 +511,14 @@ SELECT invoke(x -> x + 1, 5);
 is_histogram_other_bin(val ANY) → BOOLEAN
 ```
 
-Whether or not the provided value is the histogram "other" bin (used for values not belonging to any provided bin)
+True when `val` is the placeholder used for the histogram "other" bin, which collects values that fall outside every given bin.
 
-```sql,no-run
-SELECT is_histogram_other_bin(v);
+```sql
+SELECT is_histogram_other_bin('');
+```
+
+```text
+true
 ```
 
 ## least
@@ -515,7 +527,7 @@ SELECT is_histogram_other_bin(v);
 least(arg1 ANY) → ANY
 ```
 
-Returns the smallest value. For strings lexicographical ordering is used. Note that uppercase characters are considered “smaller” than lowercase characters, and collations are not supported.
+Picks the minimum of its arguments, skipping `NULL`s; it is `NULL` only if every argument is. Strings are compared byte by byte without collations, so upper-case letters sort before lower-case ones.
 
 ```sql
 SELECT least(42, 84);
@@ -539,14 +551,14 @@ EFG
 make_type(name VARCHAR) → TYPE
 ```
 
-Construct a type from its name and optional parameters
+Builds a `TYPE` value from a type `name` plus any parameters it takes, such as the width and scale of a `DECIMAL`.
 
 ```sql
-SELECT make_type('DECIMAL', 10, 2);
+SELECT make_type('DECIMAL', 8, 3);
 ```
 
 ```text
-DECIMAL(10,2)
+DECIMAL(8,3)
 ```
 
 ## nextval
@@ -555,10 +567,10 @@ DECIMAL(10,2)
 nextval(sequence_name VARCHAR) → BIGINT
 ```
 
-Return the following value of the sequence.
+Advances the sequence `sequence_name` and returns its new value.
 
 ```sql,no-run
-SELECT nextval('my_sequence_name');
+SELECT nextval('order_ids');
 ```
 
 ## nullif
@@ -591,10 +603,14 @@ SELECT nullif(1, 2);
 parse_pintaildb_log_message(type VARCHAR, message VARCHAR) → ANY
 ```
 
-Parse the message into the expected logical type
+Parses a log `message` of the log type `type` and returns its fields as a `STRUCT` whose shape depends on that type.
 
-```sql,no-run
-SELECT parse_pintaildb_log_message('FileSystem', log_message);
+```sql
+SELECT parse_pintaildb_log_message('QueryLog', 'SELECT 1');
+```
+
+```text
+{'message': SELECT 1}
 ```
 
 ## random
@@ -603,14 +619,14 @@ SELECT parse_pintaildb_log_message('FileSystem', log_message);
 random() → DOUBLE
 ```
 
-Returns a random number between 0 and 1
+A pseudo-random `DOUBLE` from 0 up to, but not including, 1.
 
 ```sql
 SELECT random();
 ```
 
 ```text,no-check
-0.2684610357095187
+0.149081280605621
 ```
 
 ## replace_type
@@ -619,14 +635,14 @@ SELECT random();
 replace_type(param ANY, type1 ANY, type2 ANY) → ANY
 ```
 
-Casts all fields of type1 to type2
+Casts `param` so that every part of type `type1`, including fields inside structs and lists, becomes type `type2`.
 
 ```sql
-SELECT replace_type({duck: 3.141592653589793::DOUBLE}, NULL::DOUBLE, NULL::DECIMAL(15,2));
+SELECT replace_type({a: 1, b: [2, 3]}, NULL::INTEGER, NULL::BIGINT);
 ```
 
 ```text
-{'duck': 3.14}
+{'a': 1, 'b': [2, 3]}
 ```
 
 ## setseed
@@ -635,10 +651,10 @@ SELECT replace_type({duck: 3.141592653589793::DOUBLE}, NULL::DOUBLE, NULL::DECIM
 setseed(seed DOUBLE) → "NULL"
 ```
 
-Sets the seed to be used for the random function
+Seeds the random number generator so that later calls to `random` give a repeatable sequence. Returns `NULL`.
 
 ```sql
-SELECT setseed(0.42);
+SELECT setseed(0.25);
 ```
 
 ```text,no-check
@@ -652,10 +668,10 @@ setval(sequence_name VARCHAR, value BIGINT) → BIGINT
 setval(sequence_name VARCHAR, value BIGINT, is_called BOOLEAN) → BIGINT
 ```
 
-Set the value of the sequence to the specified value. If is_called is true, the sequence is called. If is_called is false, the sequence is not called.
+Moves the sequence `sequence_name` to `value` and returns `value`. With `is_called` true (the default) the next `nextval` returns the value after it; with `is_called` false the next `nextval` returns `value` itself.
 
 ```sql,no-run
-SELECT setval('my_sequence_name', 100, true);
+SELECT setval('order_ids', 500, false);
 ```
 
 ## stats
@@ -664,14 +680,14 @@ SELECT setval('my_sequence_name', 100, true);
 stats(expression ANY) → VARIANT
 ```
 
-Returns a string with statistics about the expression. Expression can be a column, constant, or SQL expression
+Describes what the planner knows about `expression` (for example its minimum, maximum and whether it can be `NULL`), returned as a `VARIANT`. `expression` may be a constant, a column or any other expression.
 
 ```sql
-SELECT stats(5);
+SELECT stats(2024);
 ```
 
 ```text,no-check
-{'has_no_null': true, 'has_null': false, 'max': 5, 'min': 5}
+{'has_no_null': true, 'has_null': false, 'max': 2024, 'min': 2024}
 ```
 
 ## to_aggregate_state
@@ -682,14 +698,14 @@ to_aggregate_state(data ANY, name VARCHAR, signature ANY[], constant_parameters 
 to_aggregate_state(data ANY, name VARCHAR, signature ANY[], constant_parameters ANY, order_by ANY) → ANY
 ```
 
-Converts a value into the aggregate state of the aggregate function with the given name and signature. The type of the value must exactly match the state layout of the aggregate function. An optional fourth argument supplies constant parameter values (e.g. string_agg's separator) as a list with one entry per argument, using NULL for arguments that are not bound to a constant.
+Turns `data` into the internal state of the aggregate `name` with argument types `signature`, so it can be combined or finalized like a state the aggregate built itself. `data` must have exactly the layout of that state. The optional `constant_parameters` list gives values for arguments bound to constants (such as a separator), one entry per argument with `NULL` for the others.
 
 ```sql
-SELECT to_aggregate_state({'count': 1, 'value': 42.0}, 'avg', ['DOUBLE']);
+SELECT to_aggregate_state(7::BIGINT, 'count', ['INTEGER']);
 ```
 
 ```text
-{'count': 1, 'value': 42.0}
+7
 ```
 
 ## txid_current
@@ -698,14 +714,14 @@ SELECT to_aggregate_state({'count': 1, 'value': 42.0}, 'avg', ['DOUBLE']);
 txid_current() → UBIGINT
 ```
 
-Returns the current transaction’s ID (a BIGINT). It will assign a new one if the current transaction does not have one already
+The id of the running transaction as a number, assigning one if the transaction does not have one yet.
 
 ```sql
 SELECT txid_current();
 ```
 
 ```text,no-check
-566
+572
 ```
 
 ## typeof
@@ -714,14 +730,14 @@ SELECT txid_current();
 typeof(expression ANY) → VARCHAR
 ```
 
-Returns the name of the data type of the result of the expression
+The name of the data type of `expression`, as a `VARCHAR`.
 
 ```sql
-SELECT typeof('abc');
+SELECT typeof([1.5, 2.5]);
 ```
 
 ```text
-VARCHAR
+DECIMAL(2,1)[]
 ```
 
 ## uuid
@@ -730,16 +746,16 @@ VARCHAR
 uuid() → UUID
 ```
 
-Returns a random UUID v4 similar to this: eeccb8c5-9943-b2bb-bb5e-222f4e14b687
+Generates a new random version 4 `UUID`.
 
 Also: `gen_random_uuid`.
 
 ```sql
-SELECT uuid();
+SELECT gen_random_uuid();
 ```
 
 ```text,no-check
-100d3e5b-5277-4598-9c31-8dbeffce5ef5
+9b8f5836-2301-4d1d-a985-a9b9a569a500
 ```
 
 ## uuid_extract_timestamp
@@ -748,14 +764,14 @@ SELECT uuid();
 uuid_extract_timestamp(uuid UUID) → TIMESTAMP WITH TIME ZONE
 ```
 
-Extract the timestamp for the given UUID v7.
+The creation time stored in a version 7 `uuid`, as a `TIMESTAMP WITH TIME ZONE`. Any other UUID version is an error.
 
 ```sql
-SELECT uuid_extract_timestamp('019482e4-1441-7aad-8127-eec99573b0a0');
+SELECT uuid_extract_timestamp('01937f6a-2c00-7b3e-8a11-4c5d6e7f8091');
 ```
 
 ```text
-2025-01-20 08:46:13.057+00
+2024-11-30 23:31:24.8+00
 ```
 
 ## uuid_extract_version
@@ -764,14 +780,14 @@ SELECT uuid_extract_timestamp('019482e4-1441-7aad-8127-eec99573b0a0');
 uuid_extract_version(uuid UUID) → UINTEGER
 ```
 
-Extract a version for the given UUID.
+The version number stored in `uuid`.
 
 ```sql
-SELECT uuid_extract_version('019482e4-1441-7aad-8127-eec99573b0a0');
+SELECT uuid_extract_version('3f2a6c1e-8b4d-4e9a-9c3b-1a2b3c4d5e6f');
 ```
 
 ```text
-7
+4
 ```
 
 ## uuidv4
@@ -780,14 +796,14 @@ SELECT uuid_extract_version('019482e4-1441-7aad-8127-eec99573b0a0');
 uuidv4() → UUID
 ```
 
-Returns a random UUIDv4 similar to this: eeccb8c5-9943-b2bb-bb5e-222f4e14b687
+Generates a new random version 4 `UUID`.
 
 ```sql
 SELECT uuidv4();
 ```
 
 ```text,no-check
-e199a409-67d9-42cf-a1d6-83afb20ef15b
+7ee53435-632a-4e4b-817e-3d990cc23d21
 ```
 
 ## uuidv7
@@ -796,14 +812,14 @@ e199a409-67d9-42cf-a1d6-83afb20ef15b
 uuidv7() → UUID
 ```
 
-Returns a random UUID v7 similar to this: 019482e4-1441-7aad-8127-eec99573b0a0
+Generates a new version 7 `UUID`: it starts with the current time in milliseconds, so values created later sort after earlier ones.
 
 ```sql
 SELECT uuidv7();
 ```
 
 ```text,no-check
-01a25903-d796-799a-a5c6-7f27a7c03c3b
+01a25ab2-871f-7781-81d0-e78aec01a1aa
 ```
 
 ## version
@@ -812,14 +828,14 @@ SELECT uuidv7();
 version() → VARCHAR
 ```
 
-Returns the currently active version of PintailDB in this format: v0.3.2	
+The version string of the running PintailDB build, for example `v0.1.0`.
 
 ```sql
 SELECT version();
 ```
 
 ```text
-v1.0.0
+v0.1.3
 ```
 
 ## write_log
@@ -828,10 +844,10 @@ v1.0.0
 write_log(string VARCHAR) → ANY
 ```
 
-Writes to the logger
+Sends `string` to the logger and returns `NULL`.
 
 ```sql
-SELECT write_log('Hello');
+SELECT write_log('checkpoint reached');
 ```
 
 ```text,no-check

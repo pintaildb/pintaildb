@@ -1,0 +1,22 @@
+[package]
+name = "pintaildb-python"
+description = "Python bindings for PintailDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_pintaildb"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pintaildb.workspace = true
+# the notebook web app: pintaildb.notebook(), python -m pintaildb notebook
+pintaildb-notebook.workspace = true
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
+pyo3-arrow = { version = "0.21", default-features = false }
+
+[lints]
+workspace = true

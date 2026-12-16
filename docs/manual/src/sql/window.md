@@ -30,7 +30,8 @@ function(args) OVER (
 it, all rows are one partition. `sum` over the whole partition gives each row its region's total:
 
 ```sql
-SELECT region, day, amount, sum(amount) OVER (PARTITION BY region) AS region_total
+SELECT region, day, amount,
+       sum(amount) OVER (PARTITION BY region) AS region_total
 FROM sales
 ORDER BY region, day;
 ```
@@ -55,7 +56,8 @@ it also changes the default frame to "from the start of the partition up to this
 totals:
 
 ```sql
-SELECT region, day, amount, sum(amount) OVER (PARTITION BY region ORDER BY day) AS running
+SELECT region, day, amount,
+       sum(amount) OVER (PARTITION BY region ORDER BY day) AS running
 FROM sales
 ORDER BY region, day;
 ```
@@ -108,7 +110,9 @@ Without a frame, the default is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT R
 
 ```sql
 SELECT day, amount,
-       avg(amount) OVER (ORDER BY day ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS moving_avg
+       avg(amount) OVER (
+           ORDER BY day ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+       ) AS moving_avg
 FROM sales
 WHERE region = 'east'
 ORDER BY day;
@@ -133,7 +137,9 @@ most 10 less than the current row's. Rows with equal values (peers) are always i
 
 ```sql
 SELECT day, amount,
-       sum(amount) OVER (ORDER BY amount RANGE BETWEEN 10 PRECEDING AND CURRENT ROW) AS near_sum
+       sum(amount) OVER (
+           ORDER BY amount RANGE BETWEEN 10 PRECEDING AND CURRENT ROW
+       ) AS near_sum
 FROM sales
 WHERE region = 'east'
 ORDER BY day;
@@ -158,7 +164,9 @@ before the current row's:
 
 ```sql
 SELECT day, amount,
-       count(*) OVER (ORDER BY amount GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS n
+       count(*) OVER (
+           ORDER BY amount GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW
+       ) AS n
 FROM sales
 WHERE region = 'east'
 ORDER BY day;
@@ -189,12 +197,21 @@ ORDER BY day;
 
 ```sql
 SELECT day, amount,
-       sum(amount) OVER (ORDER BY amount ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-                         EXCLUDE CURRENT ROW) AS others,
-       sum(amount) OVER (ORDER BY amount ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-                         EXCLUDE GROUP) AS not_peers,
-       sum(amount) OVER (ORDER BY amount ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-                         EXCLUDE TIES) AS no_ties
+       sum(amount) OVER (
+           ORDER BY amount
+           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+           EXCLUDE CURRENT ROW
+       ) AS others,
+       sum(amount) OVER (
+           ORDER BY amount
+           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+           EXCLUDE GROUP
+       ) AS not_peers,
+       sum(amount) OVER (
+           ORDER BY amount
+           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+           EXCLUDE TIES
+       ) AS no_ties
 FROM sales
 WHERE region = 'east'
 ORDER BY day;
@@ -240,12 +257,12 @@ A window can build on a named one, adding an `ORDER BY` or a frame, either in an
 `WINDOW` clause or in `OVER`:
 
 ```sql
-SELECT region, day,
-       sum(amount) OVER by_day AS running,
-       sum(amount) OVER (by_region ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS last_two
+SELECT region, day, sum(amount) OVER by_day AS running,
+       sum(amount) OVER (
+           by_region ROWS BETWEEN 1 PRECEDING AND CURRENT ROW
+       ) AS last_two
 FROM sales
-WINDOW by_region AS (PARTITION BY region ORDER BY day),
-       by_day AS (by_region)
+WINDOW by_region AS (PARTITION BY region ORDER BY day), by_day AS (by_region)
 ORDER BY region, day;
 ```
 
@@ -316,9 +333,10 @@ ORDER BY region, day;
 `DISTINCT`, an `ORDER BY` inside the call, and `FILTER (WHERE ...)` work too:
 
 ```sql
-SELECT day, amount,
-       sum(DISTINCT amount) OVER (ORDER BY day) AS distinct_sum,
-       string_agg(amount::VARCHAR, ',' ORDER BY amount DESC) OVER (ORDER BY day) AS so_far,
+SELECT day, amount, sum(DISTINCT amount) OVER (ORDER BY day) AS distinct_sum,
+       string_agg(
+           amount::VARCHAR, ',' ORDER BY amount DESC
+       ) OVER (ORDER BY day) AS so_far,
        count(*) FILTER (WHERE amount > 10) OVER (ORDER BY day) AS big_days
 FROM sales
 WHERE region = 'east'
@@ -418,8 +436,11 @@ To get the last value of the whole partition, widen the frame:
 
 ```sql
 SELECT region, day,
-       last_value(amount) OVER (PARTITION BY region ORDER BY day
-                                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last
+       last_value(amount) OVER (
+           PARTITION BY region
+           ORDER BY day
+           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+       ) AS last
 FROM sales
 ORDER BY region, day;
 ```

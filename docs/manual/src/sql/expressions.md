@@ -2,7 +2,7 @@
 
 This page describes the expressions you can write in a query: operators, `CASE`, casts, pattern matching,
 subqueries and lambdas. The last section explains how NULL behaves in each of them. Functions are described
-in the [function reference](../functions/README.md).
+in the [function reference](../functions/index.html).
 
 The examples use this table:
 
@@ -143,7 +143,8 @@ SELECT 'pen' || 'cil' AS a, 'item ' || 42 AS b, [1, 2] || [3] AS c;
 Bitwise exclusive OR is the function `xor(a, b)`.
 
 ```sql
-SELECT 5 & 3 AS a, 5 | 3 AS b, ~5 AS c, 1 << 3 AS d, 16 >> 2 AS e, xor(5, 3) AS f;
+SELECT 5 & 3 AS a, 5 | 3 AS b, ~5 AS c, 1 << 3 AS d, 16 >> 2 AS e,
+       xor(5, 3) AS f;
 ```
 
 ```text
@@ -242,7 +243,8 @@ is an error. `TRY_CAST(x AS type)` returns NULL instead. [Casting](types/casting
 exist and how they behave.
 
 ```sql
-SELECT CAST('42' AS INTEGER) AS a, '3.5'::DOUBLE AS b, TRY_CAST('abc' AS INTEGER) AS c;
+SELECT CAST('42' AS INTEGER) AS a, '3.5'::DOUBLE AS b,
+       TRY_CAST('abc' AS INTEGER) AS c;
 ```
 
 ```text
@@ -377,7 +379,8 @@ other regular expression functions.
 NULL is distinct from any other value. It is never NULL itself. `IS NOT DISTINCT FROM` is its negation.
 
 ```sql
-SELECT NULL = NULL AS eq, NULL IS NOT DISTINCT FROM NULL AS same, 1 IS DISTINCT FROM NULL AS differ;
+SELECT NULL = NULL AS eq, NULL IS NOT DISTINCT FROM NULL AS same,
+       1 IS DISTINCT FROM NULL AS differ;
 ```
 
 ```text
@@ -398,7 +401,9 @@ and an error when it returns more than one. It can refer to columns of the outer
 subquery).
 
 ```sql
-SELECT name, price, (SELECT round(avg(price), 2) FROM items) AS avg_price FROM items WHERE id <= 2;
+SELECT name, price, (SELECT round(avg(price), 2) FROM items) AS avg_price
+FROM items
+WHERE id <= 2;
 ```
 
 ```text
@@ -497,7 +502,8 @@ can be combined as `NOCASE.NOACCENT`. A collation can be given in an expression,
 when a table is created.
 
 ```sql
-SELECT 'Hello' COLLATE NOCASE = 'hello' AS a, 'café' COLLATE NOACCENT = 'cafe' AS b;
+SELECT 'Hello' COLLATE NOCASE = 'hello' AS a,
+       'café' COLLATE NOACCENT = 'cafe' AS b;
 ```
 
 ```text
@@ -551,7 +557,9 @@ NULL stands for a missing or unknown value. It is not a value of its own type: a
 NULL. Most operators and functions return NULL when an input is NULL.
 
 ```sql
-SELECT qty + 1 AS a, 'qty: ' || qty AS b, qty = qty AS c FROM items WHERE name = 'Paper';
+SELECT qty + 1 AS a, 'qty: ' || qty AS b, qty = qty AS c
+FROM items
+WHERE name = 'Paper';
 ```
 
 ```text
@@ -641,7 +649,9 @@ Aggregate functions skip NULL inputs. `count(*)` counts rows, while `count(x)` c
 NULL. An aggregate over no values, or only NULLs, returns NULL, except `count`, which returns 0.
 
 ```sql
-SELECT count(*) AS all_rows, count(qty) AS with_qty, sum(qty) AS total, round(avg(qty), 2) AS average FROM items;
+SELECT count(*) AS all_rows, count(qty) AS with_qty, sum(qty) AS total,
+       round(avg(qty), 2) AS average
+FROM items;
 ```
 
 ```text
@@ -699,7 +709,9 @@ arguments. `nullif(a, b)` returns NULL when `a = b`, and `a` otherwise, which is
 such as `0` or `''` into NULL. See the [utility functions](../functions/utility.md).
 
 ```sql
-SELECT name, coalesce(qty, 0) AS qty, ifnull(price, 0) AS price, nullif(id, 1) AS id FROM items;
+SELECT name, coalesce(qty, 0) AS qty, ifnull(price, 0) AS price,
+       nullif(id, 1) AS id
+FROM items;
 ```
 
 ```text

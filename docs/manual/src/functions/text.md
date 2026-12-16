@@ -7,87 +7,87 @@ Functions on strings (VARCHAR): searching, slicing, formatting and comparing tex
 
 | Function | Description |
 |---|---|
-| [`array_length`](#array_length) | `array_length` for lists with dimensions other than 1 not implemented |
-| [`ascii`](#ascii) | Returns an integer that represents the Unicode code point of the first character of the `string`. |
-| [`bar`](#bar) | Draws a band whose width is proportional to (`x - min`) and equal to `width` characters when `x` = `max`. |
-| [`bin`](#bin) | Converts the `string` to binary representation. |
-| [`bit_length`](#bit_length) | Number of bits in a `string`. |
-| [`chr`](#chr) | Returns a character which is corresponding the ASCII code value or Unicode code point. |
-| [`concat`](#concat) | Concatenates multiple strings or lists. |
-| [`concat_ws`](#concat_ws) | Concatenates many strings, separated by `separator`. |
-| [`contains`](#contains) | Returns `true` if `search_string` is found within `string`. |
-| [`damerau_levenshtein`](#damerau_levenshtein) | Extension of Levenshtein distance to also include transposition of adjacent characters as an allowed edit operation. |
-| [`format`](#format) | Formats a string using the fmt syntax. |
-| [`format_bytes`](#format_bytes) | Converts `integer` to a human-readable representation using units based on powers of 2 (KiB, MiB, GiB, etc.). |
-| [`hamming`](#hamming) | The Hamming distance between to strings, i.e., the number of positions with different characters for two strings of equal length. |
-| [`hex`](#hex) | Converts the `string` to hexadecimal representation. |
-| [`hive_partition_component`](#hive_partition_component) | Returns the hive partition directory for a partition column and its value, e.g. |
-| [`ilike_escape`](#ilike_escape) | Returns `true` if the `string` matches the `like_specifier` (see Pattern Matching) using case-insensitive matching. |
-| [`instr`](#instr) | Returns location of first occurrence of `search_string` in `string`, counting from 1. |
-| [`jaccard`](#jaccard) | The Jaccard similarity between two strings. |
-| [`jaro_similarity`](#jaro_similarity) | The Jaro similarity between two strings. |
-| [`jaro_winkler_similarity`](#jaro_winkler_similarity) | The Jaro-Winkler similarity between two strings. |
-| [`left`](#left) | Extracts the left-most count characters. |
-| [`left_grapheme`](#left_grapheme) | Extracts the left-most count grapheme clusters. |
-| [`length`](#length) | Number of characters in `string`. |
-| [`length_grapheme`](#length_grapheme) | Number of grapheme clusters in `string`. |
-| [`levenshtein`](#levenshtein) | The minimum number of single-character edits (insertions, deletions or substitutions) required to change one string to the other. |
-| [`like_escape`](#like_escape) | Returns `true` if the `string` matches the `like_specifier` (see Pattern Matching) using case-sensitive matching. |
-| [`list_concat`](#list_concat) | Concatenates lists. |
-| [`lower`](#lower) | Converts `string` to lower case. |
-| [`lpad`](#lpad) | Pads the `string` with the `character` on the left until it has `count` characters. |
-| [`ltrim`](#ltrim) | Removes any occurrences of any of the `characters` from the left side of the `string`. |
-| [`md5`](#md5) | Returns the MD5 hash of the `string` as a `VARCHAR`. |
-| [`md5_number`](#md5_number) | Returns the MD5 hash of the `string` as a `HUGEINT`. |
+| [`array_length`](#array_length) | The number of elements in `list`, given as dimension `1`. |
+| [`ascii`](#ascii) | The Unicode code point of the first character of `string`, as an `INTEGER`. |
+| [`bar`](#bar) | Draws a horizontal bar of block characters for `x` on a scale from `min` to `max`. |
+| [`bin`](#bin) | Writes out the bytes of `string` as a string of `0` and `1` digits, eight per byte. |
+| [`bit_length`](#bit_length) | The size of `string` in bits: its UTF-8 byte count times 8. |
+| [`chr`](#chr) | The one-character string for the Unicode code point `code_point`. |
+| [`concat`](#concat) | Joins all arguments end to end into one string, or into one list when the arguments are lists. |
+| [`concat_ws`](#concat_ws) | Joins the `string` arguments into one string, putting `separator` between each pair. |
+| [`contains`](#contains) | `true` when `search_string` occurs anywhere inside `string`, `false` otherwise. |
+| [`damerau_levenshtein`](#damerau_levenshtein) | Counts the fewest edits that turn `s1` into `s2`, where an edit inserts, deletes or substitutes one character or swaps two neighbouring characters. |
+| [`format`](#format) | Builds a string from the template `format`, replacing each `{}` placeholder with the next argument. |
+| [`format_bytes`](#format_bytes) | Turns a byte count `integer` into readable text with binary units (KiB, MiB, GiB, ...; 1 KiB = 1024 bytes), keeping one decimal. |
+| [`hamming`](#hamming) | The number of positions at which `s1` and `s2` hold different characters. |
+| [`hex`](#hex) | Writes out the bytes of `string` as hexadecimal digits, two per byte, in upper case. |
+| [`hive_partition_component`](#hive_partition_component) | Builds the `name=value` directory name used for one column of a hive-partitioned layout. |
+| [`ilike_escape`](#ilike_escape) | A case-insensitive `ILIKE` test of `string` against the pattern `like_specifier`, where `escape_character` placed before `%` or `_` makes it match that character literally. |
+| [`instr`](#instr) | The 1-based character position at which `search_string` first appears in `string`, or `0` if it does not appear. |
+| [`jaccard`](#jaccard) | A similarity score from 0 to 1 for `s1` and `s2`: the number of distinct characters the two have in common divided by the number of distinct characters in either. |
+| [`jaro_similarity`](#jaro_similarity) | A similarity score from 0 to 1 for `s1` and `s2` based on the Jaro measure (matching characters and transpositions). |
+| [`jaro_winkler_similarity`](#jaro_winkler_similarity) | A similarity score from 0 to 1 for `s1` and `s2`: the Jaro score raised for strings that share a common prefix. |
+| [`left`](#left) | The first `count` characters of `string`. |
+| [`left_grapheme`](#left_grapheme) | The first `count` grapheme clusters (characters as a reader sees them) of `string`. |
+| [`length`](#length) | The number of Unicode characters (code points) in `string`, as a `BIGINT`. |
+| [`length_grapheme`](#length_grapheme) | Counts what a reader sees as separate characters (extended grapheme clusters) in `string`. |
+| [`levenshtein`](#levenshtein) | Counts the fewest single-character insertions, deletions and substitutions that turn `s1` into `s2`. |
+| [`like_escape`](#like_escape) | A case-sensitive `LIKE` test of `string` against the pattern `like_specifier`, where `escape_character` placed before `%` or `_` makes it match that character literally. |
+| [`list_concat`](#list_concat) | Builds one list from the elements of every `list` argument, in order. |
+| [`lower`](#lower) | Returns `string` with every letter changed to its lower-case form. |
+| [`lpad`](#lpad) | Makes `string` exactly `count` characters long: adds copies of `character` in front when it is shorter, and keeps only the first `count` characters when it is longer. |
+| [`ltrim`](#ltrim) | Strips from the start of `string` every leading character that appears in `characters`. |
+| [`md5`](#md5) | Computes the MD5 digest of `string` and gives it as 32 lower-case hexadecimal characters (`VARCHAR`). |
+| [`md5_number`](#md5_number) | Computes the MD5 digest of `string` and gives it as a 128-bit number (`UHUGEINT`). |
 | [`md5_number_lower`](#md5_number_lower) | Returns the last 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the high 64 bits of `md5_number(param)`. |
 | [`md5_number_upper`](#md5_number_upper) | Returns the first 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the low 64 bits of `md5_number(param)`. |
-| [`nfc_normalize`](#nfc_normalize) | Converts `string` to Unicode NFC normalized string. |
-| [`not_ilike_escape`](#not_ilike_escape) | Returns `false` if the `string` matches the `like_specifier` (see Pattern Matching) using case-insensitive matching. |
-| [`not_like_escape`](#not_like_escape) | Returns `false` if the `string` matches the `like_specifier` (see Pattern Matching) using case-sensitive matching. |
-| [`octet_length`](#octet_length) | Returns the number of bytes in the `bitstring`. |
-| [`overlay`](#overlay) | Replaces a substring of `string` starting at character `start` with `replacement`. |
-| [`parse_dirname`](#parse_dirname) | Returns the top-level directory name from the given `path`. |
-| [`parse_dirpath`](#parse_dirpath) | Returns the head of the `path` (the pathname until the last slash) similarly to Python's `os.path.dirname`. |
-| [`parse_filename`](#parse_filename) | Returns the last component of the `path` similarly to Python's `os.path.basename` function. |
-| [`parse_formatted_bytes`](#parse_formatted_bytes) | Parses a human-readable representation of a size in bytes into an integer. |
-| [`parse_path`](#parse_path) | Returns a list of the components (directories and filename) in the `path` similarly to Python's `pathlib.parts` function. |
-| [`path_join`](#path_join) | Joins path components using the platform separator, normalizing duplicate separators and dot segments. |
-| [`prefix`](#prefix) | Returns `true` if `string` starts with `search_string`. |
-| [`printf`](#printf) | Formats a `string` using printf syntax. |
-| [`regexp_escape`](#regexp_escape) | Escapes special patterns to turn `string` into a regular expression similarly to Python's `re.escape` function. |
-| [`regexp_extract`](#regexp_extract) | If `string` contains the `regex` pattern, returns the capturing group specified by optional parameter `group`; otherwise, returns the empty string. |
-| [`regexp_extract_all`](#regexp_extract_all) | Finds non-overlapping occurrences of the `regex` in the `string` and returns the corresponding values of the capturing `group`. |
-| [`regexp_full_match`](#regexp_full_match) | Returns `true` if the entire `string` matches the `regex`. |
-| [`regexp_matches`](#regexp_matches) | Returns `true` if `string` contains the `regex`, `false` otherwise. |
-| [`regexp_replace`](#regexp_replace) | If `string` contains the `regex`, replaces the matching part with `replacement`. |
+| [`nfc_normalize`](#nfc_normalize) | Puts `string` into Unicode Normalization Form C, so that a letter written as base letter plus combining mark becomes the single precomposed character. |
+| [`not_ilike_escape`](#not_ilike_escape) | The negation of `ilike_escape`: `true` when `string` does not match the pattern `like_specifier`, ignoring case. |
+| [`not_like_escape`](#not_like_escape) | The negation of `like_escape`: `true` when `string` does not match the case-sensitive pattern `like_specifier`. |
+| [`octet_length`](#octet_length) | How many bytes are needed to hold the bits of `bitstring`: its bit count divided by 8, rounded up. |
+| [`overlay`](#overlay) | Writes `replacement` into `string` at character position `start` (1-based), taking out `count` characters there. |
+| [`parse_dirname`](#parse_dirname) | The first directory in `path`, using the separator style chosen by `separator`: `'system'`, `'both_slash'` (the default), `'forward_slash'` or `'backslash'`. |
+| [`parse_dirpath`](#parse_dirpath) | Everything in `path` before its last separator, i.e. |
+| [`parse_filename`](#parse_filename) | The final component of the path `string`, such as the file name. |
+| [`parse_formatted_bytes`](#parse_formatted_bytes) | Reads a size such as `'1.5 MiB'` or `'2 MB'` and returns the number of bytes. |
+| [`parse_path`](#parse_path) | Splits `path` into a list of its parts, directories first and the file name last; a leading root separator becomes its own element. |
+| [`path_join`](#path_join) | Builds one path from `path` and the following parts, adding separators between them and removing `.` and `..` segments and repeated separators. |
+| [`prefix`](#prefix) | Tests whether `string` begins with `search_string`. |
+| [`printf`](#printf) | Builds a string from the template `format` in the style of C's `printf`: each `%` specifier such as `%s`, `%d` or `%.2f` is replaced by the next argument. |
+| [`regexp_escape`](#regexp_escape) | Puts a backslash before every ASCII character of `string` other than letters, digits and `_`, so the result can be used as a regular expression that matches `string` literally. |
+| [`regexp_extract`](#regexp_extract) | Returns the first part of `string` matched by `regex`, or an empty string when nothing matches. |
+| [`regexp_extract_all`](#regexp_extract_all) | Collects every non-overlapping match of `regex` in `string` into a list. |
+| [`regexp_full_match`](#regexp_full_match) | Tests whether `regex` matches the whole of `string`, not just part of it. |
+| [`regexp_matches`](#regexp_matches) | Tests whether `regex` matches somewhere in `string`. |
+| [`regexp_replace`](#regexp_replace) | Substitutes `replacement` for the first match of `regex` in `string`; pass `'g'` in `options` to substitute every match. |
 | [`regexp_split_to_table`](#regexp_split_to_table) | Splits `text` at each match of the regular expression `pattern` and returns one row per part. |
-| [`repeat`](#repeat) | Repeats the `string` `count` number of times. |
-| [`replace`](#replace) | Replaces any occurrences of the `source` with `target` in `string`. |
-| [`reverse`](#reverse) | Reverses the `string`. |
-| [`right`](#right) | Extract the right-most `count` characters. |
-| [`right_grapheme`](#right_grapheme) | Extracts the right-most `count` grapheme clusters. |
-| [`rpad`](#rpad) | Pads the `string` with the `character` on the right until it has `count` characters. |
-| [`rtrim`](#rtrim) | Removes any occurrences of any of the `characters` from the right side of the `string`. |
-| [`sha1`](#sha1) | Returns a `VARCHAR` with the SHA-1 hash of the `value`. |
-| [`sha256`](#sha256) | Returns a `VARCHAR` with the SHA-256 hash of the `value` |
+| [`repeat`](#repeat) | Returns `string` written `count` times in a row. |
+| [`replace`](#replace) | Returns `string` with every occurrence of `source` changed to `target`. |
+| [`reverse`](#reverse) | Returns the characters of `string` in the opposite order. |
+| [`right`](#right) | The last `count` characters of `string`. |
+| [`right_grapheme`](#right_grapheme) | The last `count` grapheme clusters (characters as a reader sees them) of `string`. |
+| [`rpad`](#rpad) | Makes `string` exactly `count` characters long: adds copies of `character` at the end when it is shorter, and keeps only the first `count` characters when it is longer. |
+| [`rtrim`](#rtrim) | Strips from the end of `string` every trailing character that appears in `characters`. |
+| [`sha1`](#sha1) | Computes the SHA-1 digest of `value` and gives it as 40 lower-case hexadecimal characters. |
+| [`sha256`](#sha256) | Computes the SHA-256 digest of `value` and gives it as 64 lower-case hexadecimal characters. |
 | [`split_part`](#split_part) | Splits `string` at `delimiter` and returns the part at `position` (1-based; a negative `position` counts from the end). |
-| [`starts_with`](#starts_with) | Returns `true` if `string` begins with `search_string`. |
-| [`string_split`](#string_split) | Splits the `string` along the `separator`. |
-| [`string_split_regex`](#string_split_regex) | Splits the `string` along the `regex`. |
-| [`strip_accents`](#strip_accents) | Strips accents from `string`. |
-| [`strlen`](#strlen) | Number of bytes in `string`. |
-| [`substring`](#substring) | Extracts substring starting from character `start` up to the end of the string. |
-| [`substring_grapheme`](#substring_grapheme) | Extracts substring starting from grapheme clusters `start` up to the end of the string. |
-| [`suffix`](#suffix) | Returns `true` if `string` ends with `search_string`. |
-| [`to_base`](#to_base) | Converts `number` to a string in the given base `radix`, optionally padding with leading zeros to `min_length`. |
-| [`translate`](#translate) | Replaces each character in `string` that matches a character in the `from` set with the corresponding character in the `to` set. |
-| [`trim`](#trim) | Removes any occurrences of any of the `characters` from either side of the `string`. |
-| [`unbin`](#unbin) | Converts a `value` from binary representation to a blob. |
-| [`unhex`](#unhex) | Converts a `value` from hexadecimal representation to a blob. |
-| [`unicode`](#unicode) | Returns an `INTEGER` representing the `unicode` codepoint of the first character in the `string`. |
-| [`upper`](#upper) | Converts `string` to upper case. |
-| [`url_decode`](#url_decode) | Decodes a URL from a representation using Percent-Encoding. |
-| [`url_encode`](#url_encode) | Encodes a URL to a representation using Percent-Encoding. |
+| [`starts_with`](#starts_with) | Operator form of `starts_with`: `true` when `string` begins with `search_string`. |
+| [`string_split`](#string_split) | Cuts `string` at every occurrence of `separator` and returns the pieces as a list of `VARCHAR`. |
+| [`string_split_regex`](#string_split_regex) | Cuts `string` wherever the regular expression `regex` matches and returns the pieces as a list. |
+| [`strip_accents`](#strip_accents) | Removes diacritical marks from the letters in `string`, leaving the base letters, e.g. |
+| [`strlen`](#strlen) | The size of `string` in bytes of UTF-8. |
+| [`substring`](#substring) | Takes the part of `string` that begins at character position `start` (the first character is position 1). |
+| [`substring_grapheme`](#substring_grapheme) | Like `substring`, but positions and `length` count grapheme clusters (characters as a reader sees them) rather than code points. |
+| [`suffix`](#suffix) | Tests whether the last characters of `string` are exactly `search_string`. |
+| [`to_base`](#to_base) | Writes the non-negative integer `number` in base `radix` (2 to 36), with upper-case letters for digits above 9. |
+| [`translate`](#translate) | Maps characters one by one: each character of `string` found at some position in `from` becomes the character at the same position in `to`. |
+| [`trim`](#trim) | Strips characters that appear in `characters` from both ends of `string`. |
+| [`unbin`](#unbin) | Reads `value` as a string of binary digits and returns the bytes it spells as a `BLOB`. |
+| [`unhex`](#unhex) | Reads `value` as hexadecimal digits, two per byte, and returns those bytes as a `BLOB`. |
+| [`unicode`](#unicode) | The Unicode code point of the first character of `string`, as an `INTEGER`. |
+| [`upper`](#upper) | Returns `string` with every letter changed to its upper-case form. |
+| [`url_decode`](#url_decode) | Reverses percent-encoding: each `%XX` sequence in `string` becomes the byte it names, and `+` becomes a space. |
+| [`url_encode`](#url_encode) | Percent-encodes `string` for use in a URL: every byte outside letters, digits and `-`, `_`, `.`, `~` becomes `%` followed by two hex digits. |
 
 ## array_length
 
@@ -96,15 +96,23 @@ array_length(list ANY[], dimension BIGINT) → BIGINT
 array_length(list ANY[]) → BIGINT
 ```
 
-- `array_length(list ANY[], dimension BIGINT) → BIGINT`: `array_length` for lists with dimensions other than 1 not implemented
-- `array_length(list ANY[]) → BIGINT`: Returns the length of the `list`.
+- `array_length(list ANY[], dimension BIGINT) → BIGINT`: The number of elements in `list`, given as dimension `1`. Only dimension `1` is supported; any other `dimension` raises a not-implemented error.
+- `array_length(list ANY[]) → BIGINT`: The number of elements in `list`.
 
 ```sql
-SELECT array_length([1, 2, 3]);
+SELECT array_length([[1, 2], [3, 4, 5]], 1);
 ```
 
 ```text
-3
+2
+```
+
+```sql
+SELECT array_length(['a', 'b', 'c', 'd']);
+```
+
+```text
+4
 ```
 
 ## ascii
@@ -113,14 +121,14 @@ SELECT array_length([1, 2, 3]);
 ascii(string VARCHAR) → INTEGER
 ```
 
-Returns an integer that represents the Unicode code point of the first character of the `string`.
+The Unicode code point of the first character of `string`, as an `INTEGER`. An empty string gives `0`.
 
 ```sql
-SELECT ascii('Ω');
+SELECT ascii('€uro');
 ```
 
 ```text
-937
+8364
 ```
 
 ## bar
@@ -130,14 +138,14 @@ bar(x DOUBLE, min DOUBLE, max DOUBLE) → VARCHAR
 bar(x DOUBLE, min DOUBLE, max DOUBLE, width DOUBLE) → VARCHAR
 ```
 
-Draws a band whose width is proportional to (`x - min`) and equal to `width` characters when `x` = `max`. `width` defaults to 80.
+Draws a horizontal bar of block characters for `x` on a scale from `min` to `max`. The text is always `width` characters wide (80 if omitted), filled in proportion to where `x` lies; values outside the range are clamped.
 
 ```sql
-SELECT bar(5, 0, 20, 10);
+SELECT bar(30, 0, 100, 20);
 ```
 
 ```text
-██▌
+██████
 ```
 
 ## bin
@@ -152,30 +160,30 @@ bin(value UHUGEINT) → VARCHAR
 bin(value BIGNUM) → VARCHAR
 ```
 
-- `bin(string VARCHAR) → VARCHAR`: Converts the `string` to binary representation.
-- `bin(value BLOB) → VARCHAR`: Converts the `value` to binary representation.
-- `bin(value BIGINT) → VARCHAR`: Converts the `value` to binary representation.
-- `bin(value UBIGINT) → VARCHAR`: Converts the `value` to binary representation.
-- `bin(value HUGEINT) → VARCHAR`: Converts the `value` to binary representation.
-- `bin(value UHUGEINT) → VARCHAR`: Converts the `value` to binary representation.
-- `bin(value BIGNUM) → VARCHAR`: Converts the `value` to binary representation.
+- `bin(string VARCHAR) → VARCHAR`: Writes out the bytes of `string` as a string of `0` and `1` digits, eight per byte.
+- `bin(value BLOB) → VARCHAR`: Writes the integer `value` in base 2, without leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `bin(value BIGINT) → VARCHAR`: Writes the integer `value` in base 2, without leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `bin(value UBIGINT) → VARCHAR`: Writes the integer `value` in base 2, without leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `bin(value HUGEINT) → VARCHAR`: Writes the integer `value` in base 2, without leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `bin(value UHUGEINT) → VARCHAR`: Writes the integer `value` in base 2, without leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `bin(value BIGNUM) → VARCHAR`: Writes the integer `value` in base 2, without leading zeros. Negative numbers appear as their 64-bit two's complement.
 
 Also: `to_binary`.
 
 ```sql
-SELECT bin('Aa');
+SELECT bin('Hi');
 ```
 
 ```text
-0100000101100001
+0100100001101001
 ```
 
 ```sql
-SELECT bin(42);
+SELECT bin(10);
 ```
 
 ```text
-101010
+1010
 ```
 
 ## bit_length
@@ -185,11 +193,11 @@ bit_length(string VARCHAR) → BIGINT
 bit_length(bit BIT) → BIGINT
 ```
 
-- `bit_length(string VARCHAR) → BIGINT`: Number of bits in a `string`.
-- `bit_length(bit BIT) → BIGINT`: Returns the bit-length of the `bit` argument.
+- `bit_length(string VARCHAR) → BIGINT`: The size of `string` in bits: its UTF-8 byte count times 8.
+- `bit_length(bit BIT) → BIGINT`: The number of bits in the bitstring `bit`; the same as `length` for a `BIT` value.
 
 ```sql
-SELECT bit_length('abc');
+SELECT bit_length('hi!');
 ```
 
 ```text
@@ -197,11 +205,11 @@ SELECT bit_length('abc');
 ```
 
 ```sql
-SELECT bit_length(42::TINYINT::BIT);
+SELECT bit_length('10110'::BIT);
 ```
 
 ```text
-8
+5
 ```
 
 ## chr
@@ -210,14 +218,14 @@ SELECT bit_length(42::TINYINT::BIT);
 chr(code_point INTEGER) → VARCHAR
 ```
 
-Returns a character which is corresponding the ASCII code value or Unicode code point.
+The one-character string for the Unicode code point `code_point`. Values above the highest valid code point are an error.
 
 ```sql
-SELECT chr(65);
+SELECT chr(8364);
 ```
 
 ```text
-A
+€
 ```
 
 ## concat
@@ -226,7 +234,7 @@ A
 concat(value ANY) → ANY
 ```
 
-Concatenates multiple strings or lists. `NULL` inputs are skipped. See also operator `||`.
+Joins all arguments end to end into one string, or into one list when the arguments are lists. `NULL` arguments are ignored rather than making the result `NULL`; the `||` operator behaves differently there.
 
 ```sql
 SELECT concat('Hello', ' ', 'World');
@@ -250,14 +258,14 @@ SELECT concat([1, 2, 3], NULL, [4, 5, 6]);
 concat_ws(separator VARCHAR, string ANY) → VARCHAR
 ```
 
-Concatenates many strings, separated by `separator`. `NULL` inputs are skipped.
+Joins the `string` arguments into one string, putting `separator` between each pair. `NULL` arguments are left out; a `NULL` `separator` gives `NULL`.
 
 ```sql
-SELECT concat_ws(', ', 'Banana', 'Apple', 'Melon');
+SELECT concat_ws(' / ', 'north', NULL, 'south', 'east');
 ```
 
 ```text
-Banana, Apple, Melon
+north / south / east
 ```
 
 ## contains
@@ -269,10 +277,10 @@ contains(list T[], element T) → BOOLEAN
 contains(struct TUPLE, entry ANY) → BOOLEAN
 ```
 
-Returns `true` if `search_string` is found within `string`.
+`true` when `search_string` occurs anywhere inside `string`, `false` otherwise. An empty `search_string` always matches.
 
 ```sql
-SELECT contains('abc', 'a');
+SELECT contains('sunflower', 'flow');
 ```
 
 ```text
@@ -285,14 +293,14 @@ true
 damerau_levenshtein(s1 VARCHAR, s2 VARCHAR) → BIGINT
 ```
 
-Extension of Levenshtein distance to also include transposition of adjacent characters as an allowed edit operation. In other words, the minimum number of edit operations (insertions, deletions, substitutions or transpositions) required to change one string to another. Characters of different cases (e.g., `a` and `A`) are considered different.
+Counts the fewest edits that turn `s1` into `s2`, where an edit inserts, deletes or substitutes one character or swaps two neighbouring characters. Comparison is case-sensitive.
 
 ```sql
-SELECT damerau_levenshtein('pintaildb', 'udckbd');
+SELECT damerau_levenshtein('receive', 'recieve');
 ```
 
 ```text
-8
+1
 ```
 
 ## format
@@ -301,14 +309,14 @@ SELECT damerau_levenshtein('pintaildb', 'udckbd');
 format(format VARCHAR) → VARCHAR
 ```
 
-Formats a string using the fmt syntax.
+Builds a string from the template `format`, replacing each `{}` placeholder with the next argument. Placeholders can carry a position and format spec, e.g. `{1}` or `{:.2f}`.
 
 ```sql
-SELECT format('Benchmark "{}" took {} seconds', 'CSV', 42);
+SELECT format('{} has {} rows', 'orders', 1500);
 ```
 
 ```text
-Benchmark "CSV" took 42 seconds
+orders has 1500 rows
 ```
 
 ## format_bytes
@@ -317,14 +325,14 @@ Benchmark "CSV" took 42 seconds
 format_bytes(integer BIGINT) → VARCHAR
 ```
 
-Converts `integer` to a human-readable representation using units based on powers of 2 (KiB, MiB, GiB, etc.).
+Turns a byte count `integer` into readable text with binary units (KiB, MiB, GiB, ...; 1 KiB = 1024 bytes), keeping one decimal. Counts under 1 KiB are shown as bytes.
 
 ```sql
-SELECT format_bytes(16_000);
+SELECT format_bytes(1536);
 ```
 
 ```text
-15.6 KiB
+1.5 KiB
 ```
 
 ## hamming
@@ -333,16 +341,16 @@ SELECT format_bytes(16_000);
 hamming(s1 VARCHAR, s2 VARCHAR) → BIGINT
 ```
 
-The Hamming distance between to strings, i.e., the number of positions with different characters for two strings of equal length. Strings must be of equal length. Characters of different cases (e.g., `a` and `A`) are considered different.
+The number of positions at which `s1` and `s2` hold different characters. Both strings must be the same length, otherwise it is an error; comparison is case-sensitive.
 
 Also: `mismatches`.
 
 ```sql
-SELECT hamming('duck', 'luck');
+SELECT hamming('karolin', 'kathrin');
 ```
 
 ```text
-1
+3
 ```
 
 ## hex
@@ -357,38 +365,38 @@ hex(value UHUGEINT) → VARCHAR
 hex(value BIGNUM) → VARCHAR
 ```
 
-- `hex(string VARCHAR) → VARCHAR`: Converts the `string` to hexadecimal representation.
-- `hex(blob BLOB) → VARCHAR`: Converts `blob` to `VARCHAR` using hexadecimal encoding.
-- `hex(value BIGINT) → VARCHAR`: Converts the `value` to `VARCHAR` using hexadecimal representation.
-- `hex(value UBIGINT) → VARCHAR`: Converts the `value` to `VARCHAR` using hexadecimal representation.
-- `hex(value HUGEINT) → VARCHAR`: Converts the `value` to `VARCHAR` using hexadecimal representation.
-- `hex(value UHUGEINT) → VARCHAR`: Converts the `value` to `VARCHAR` using hexadecimal representation.
-- `hex(value BIGNUM) → VARCHAR`: Converts the `value` to `VARCHAR` using hexadecimal representation.
+- `hex(string VARCHAR) → VARCHAR`: Writes out the bytes of `string` as hexadecimal digits, two per byte, in upper case.
+- `hex(blob BLOB) → VARCHAR`: Writes out the bytes of `blob` as a `VARCHAR` of upper-case hexadecimal digits, two per byte.
+- `hex(value BIGINT) → VARCHAR`: Writes the integer `value` in base 16 with upper-case digits and no leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `hex(value UBIGINT) → VARCHAR`: Writes the integer `value` in base 16 with upper-case digits and no leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `hex(value HUGEINT) → VARCHAR`: Writes the integer `value` in base 16 with upper-case digits and no leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `hex(value UHUGEINT) → VARCHAR`: Writes the integer `value` in base 16 with upper-case digits and no leading zeros. Negative numbers appear as their 64-bit two's complement.
+- `hex(value BIGNUM) → VARCHAR`: Writes the integer `value` in base 16 with upper-case digits and no leading zeros. Negative numbers appear as their 64-bit two's complement.
 
 Also: `to_hex`.
 
 ```sql
-SELECT hex('Hello');
+SELECT hex('Hi');
 ```
 
 ```text
-48656C6C6F
+4869
 ```
 
 ```sql
-SELECT hex('\xAA\xBB'::BLOB);
+SELECT hex('\x0A\xFF'::BLOB);
 ```
 
 ```text
-AABB
+0AFF
 ```
 
 ```sql
-SELECT hex(42);
+SELECT hex(255);
 ```
 
 ```text
-2A
+FF
 ```
 
 ## hive_partition_component
@@ -397,14 +405,14 @@ SELECT hex(42);
 hive_partition_component(name VARCHAR, value ANY) → VARCHAR
 ```
 
-Returns the hive partition directory for a partition column and its value, e.g. name=value. The name and the value are escaped like url_encode does, a NULL value becomes __HIVE_DEFAULT_PARTITION__.
+Builds the `name=value` directory name used for one column of a hive-partitioned layout. Both sides are percent-encoded as `url_encode` does; a `NULL` `value` is written as `__HIVE_DEFAULT_PARTITION__`.
 
 ```sql
-SELECT hive_partition_component('year', 2024);
+SELECT hive_partition_component('region', 'EU west');
 ```
 
 ```text
-year=2024
+region=EU%20west
 ```
 
 ## ilike_escape
@@ -413,10 +421,10 @@ year=2024
 ilike_escape(string VARCHAR, like_specifier VARCHAR, escape_character VARCHAR) → BOOLEAN
 ```
 
-Returns `true` if the `string` matches the `like_specifier` (see Pattern Matching) using case-insensitive matching. `escape_character` is used to search for wildcard characters in the `string`.
+A case-insensitive `ILIKE` test of `string` against the pattern `like_specifier`, where `escape_character` placed before `%` or `_` makes it match that character literally.
 
 ```sql
-SELECT ilike_escape('A%c', 'a$%C', '$');
+SELECT ilike_escape('50% OFF', '50!% off', '!');
 ```
 
 ```text
@@ -429,7 +437,7 @@ true
 instr(string VARCHAR, search_string VARCHAR) → BIGINT
 ```
 
-Returns location of first occurrence of `search_string` in `string`, counting from 1. Returns 0 if no match found.
+The 1-based character position at which `search_string` first appears in `string`, or `0` if it does not appear.
 
 Also: `strpos`, `position`.
 
@@ -447,14 +455,14 @@ SELECT instr('test test', 'es');
 jaccard(s1 VARCHAR, s2 VARCHAR) → DOUBLE
 ```
 
-The Jaccard similarity between two strings. Characters of different cases (e.g., `a` and `A`) are considered different. Returns a number between 0 and 1.
+A similarity score from 0 to 1 for `s1` and `s2`: the number of distinct characters the two have in common divided by the number of distinct characters in either. Case-sensitive; character order does not matter.
 
 ```sql
-SELECT jaccard('duck', 'luck');
+SELECT jaccard('night', 'nacht');
 ```
 
 ```text
-0.6
+0.42857142857142855
 ```
 
 ## jaro_similarity
@@ -464,14 +472,14 @@ jaro_similarity(s1 VARCHAR, s2 VARCHAR) → DOUBLE
 jaro_similarity(s1 VARCHAR, s2 VARCHAR, score_cutoff DOUBLE) → DOUBLE
 ```
 
-The Jaro similarity between two strings. Characters of different cases (e.g., `a` and `A`) are considered different. Returns a number between 0 and 1. For similarity < `score_cutoff`, 0 is returned instead. `score_cutoff` defaults to 0.
+A similarity score from 0 to 1 for `s1` and `s2` based on the Jaro measure (matching characters and transpositions). Case-sensitive. A score below `score_cutoff` (default 0) is reported as `0`.
 
 ```sql
-SELECT jaro_similarity('duck', 'pintaildb');
+SELECT jaro_similarity('martha', 'marhta');
 ```
 
 ```text
-0.0
+0.9444444444444445
 ```
 
 ## jaro_winkler_similarity
@@ -481,14 +489,14 @@ jaro_winkler_similarity(s1 VARCHAR, s2 VARCHAR) → DOUBLE
 jaro_winkler_similarity(s1 VARCHAR, s2 VARCHAR, score_cutoff DOUBLE) → DOUBLE
 ```
 
-The Jaro-Winkler similarity between two strings. Characters of different cases (e.g., `a` and `A`) are considered different. Returns a number between 0 and 1. For similarity < `score_cutoff`, 0 is returned instead. `score_cutoff` defaults to 0.
+A similarity score from 0 to 1 for `s1` and `s2`: the Jaro score raised for strings that share a common prefix. Case-sensitive. A score below `score_cutoff` (default 0) is reported as `0`.
 
 ```sql
-SELECT jaro_winkler_similarity('duck', 'pintaildb');
+SELECT jaro_winkler_similarity('martha', 'marhta');
 ```
 
 ```text
-0.0
+0.9611111111111111
 ```
 
 ## left
@@ -497,14 +505,14 @@ SELECT jaro_winkler_similarity('duck', 'pintaildb');
 left(string VARCHAR, count BIGINT) → VARCHAR
 ```
 
-Extracts the left-most count characters.
+The first `count` characters of `string`. A negative `count` drops that many characters from the end instead.
 
 ```sql
-SELECT left('Hello🦆', 2);
+SELECT left('PintailDB', 7);
 ```
 
 ```text
-He
+Pintail
 ```
 
 ## left_grapheme
@@ -513,14 +521,14 @@ He
 left_grapheme(string VARCHAR, count BIGINT) → VARCHAR
 ```
 
-Extracts the left-most count grapheme clusters.
+The first `count` grapheme clusters (characters as a reader sees them) of `string`.
 
 ```sql
-SELECT left_grapheme('🤦🏼‍♂️🤦🏽‍♀️', 1);
+SELECT left_grapheme('👨‍👩‍👧xyz', 2);
 ```
 
 ```text
-🤦🏼‍♂️
+👨‍👩‍👧x
 ```
 
 ## length
@@ -531,30 +539,30 @@ length(bit BIT) → BIGINT
 length(list ANY[]) → BIGINT
 ```
 
-- `length(string VARCHAR) → BIGINT`: Number of characters in `string`.
-- `length(bit BIT) → BIGINT`: Returns the bit-length of the `bit` argument.
-- `length(list ANY[]) → BIGINT`: Returns the length of the `list`.
+- `length(string VARCHAR) → BIGINT`: The number of Unicode characters (code points) in `string`, as a `BIGINT`. Use `strlen` for the size in bytes.
+- `length(bit BIT) → BIGINT`: The number of bits in the bitstring `bit`.
+- `length(list ANY[]) → BIGINT`: The number of elements in `list`. Only the top level is counted; nested lists count as one element each.
 
 Also: `len`, `char_length`, `character_length`.
 
 ```sql
-SELECT length('Hello🦆');
+SELECT length('naïve');
 ```
 
 ```text
-6
+5
 ```
 
 ```sql
-SELECT length(42::TINYINT::BIT);
+SELECT length('10110'::BIT);
 ```
 
 ```text
-8
+5
 ```
 
 ```sql
-SELECT length([1,2,3]);
+SELECT length([[1, 2], [3], []]);
 ```
 
 ```text
@@ -567,10 +575,10 @@ SELECT length([1,2,3]);
 length_grapheme(string VARCHAR) → BIGINT
 ```
 
-Number of grapheme clusters in `string`.
+Counts what a reader sees as separate characters (extended grapheme clusters) in `string`. An emoji built from several code points, such as a family emoji, counts once.
 
 ```sql
-SELECT length_grapheme('🤦🏼‍♂️🤦🏽‍♀️');
+SELECT length_grapheme('👨‍👩‍👧e');
 ```
 
 ```text
@@ -583,12 +591,12 @@ SELECT length_grapheme('🤦🏼‍♂️🤦🏽‍♀️');
 levenshtein(s1 VARCHAR, s2 VARCHAR) → BIGINT
 ```
 
-The minimum number of single-character edits (insertions, deletions or substitutions) required to change one string to the other. Characters of different cases (e.g., `a` and `A`) are considered different.
+Counts the fewest single-character insertions, deletions and substitutions that turn `s1` into `s2`. Comparison is case-sensitive.
 
 Also: `editdist3`.
 
 ```sql
-SELECT levenshtein('duck', 'db');
+SELECT levenshtein('kitten', 'sitting');
 ```
 
 ```text
@@ -601,10 +609,10 @@ SELECT levenshtein('duck', 'db');
 like_escape(string VARCHAR, like_specifier VARCHAR, escape_character VARCHAR) → BOOLEAN
 ```
 
-Returns `true` if the `string` matches the `like_specifier` (see Pattern Matching) using case-sensitive matching. `escape_character` is used to search for wildcard characters in the `string`.
+A case-sensitive `LIKE` test of `string` against the pattern `like_specifier`, where `escape_character` placed before `%` or `_` makes it match that character literally.
 
 ```sql
-SELECT like_escape('a%c', 'a$%c', '$');
+SELECT like_escape('100%', '100!%', '!');
 ```
 
 ```text
@@ -617,16 +625,16 @@ true
 list_concat() → ANY[]
 ```
 
-Concatenates lists. `NULL` inputs are skipped. See also operator `||`.
+Builds one list from the elements of every `list` argument, in order. `NULL` arguments are ignored. The `||` operator does the same for two lists.
 
 Also: `list_cat`, `array_concat`, `array_cat`.
 
 ```sql
-SELECT list_concat([2, 3], [4, 5, 6], [7]);
+SELECT list_concat([10], NULL, [20, 30], []);
 ```
 
 ```text
-[2, 3, 4, 5, 6, 7]
+[10, 20, 30]
 ```
 
 ## lower
@@ -635,16 +643,16 @@ SELECT list_concat([2, 3], [4, 5, 6], [7]);
 lower(string VARCHAR) → VARCHAR
 ```
 
-Converts `string` to lower case.
+Returns `string` with every letter changed to its lower-case form.
 
 Also: `lcase`.
 
 ```sql
-SELECT lower('Hello');
+SELECT lower('PintailDB SQL');
 ```
 
 ```text
-hello
+pintaildb sql
 ```
 
 ## lpad
@@ -653,14 +661,14 @@ hello
 lpad(string VARCHAR, count INTEGER, character VARCHAR) → VARCHAR
 ```
 
-Pads the `string` with the `character` on the left until it has `count` characters. Truncates the `string` on the right if it has more than `count` characters.
+Makes `string` exactly `count` characters long: adds copies of `character` in front when it is shorter, and keeps only the first `count` characters when it is longer.
 
 ```sql
-SELECT lpad('hello', 8, '>');
+SELECT lpad('42', 5, '0');
 ```
 
 ```text
->>>hello
+00042
 ```
 
 ## ltrim
@@ -670,7 +678,7 @@ ltrim(string VARCHAR) → VARCHAR
 ltrim(string VARCHAR, characters VARCHAR) → VARCHAR
 ```
 
-Removes any occurrences of any of the `characters` from the left side of the `string`. `characters` defaults to `space`.
+Strips from the start of `string` every leading character that appears in `characters`. Without `characters`, spaces are stripped.
 
 ```sql
 SELECT ltrim('    test  ');
@@ -695,23 +703,23 @@ md5(string VARCHAR) → VARCHAR
 md5(blob BLOB) → VARCHAR
 ```
 
-- `md5(string VARCHAR) → VARCHAR`: Returns the MD5 hash of the `string` as a `VARCHAR`.
-- `md5(blob BLOB) → VARCHAR`: Returns the MD5 hash of the `blob` as a `VARCHAR`.
+- `md5(string VARCHAR) → VARCHAR`: Computes the MD5 digest of `string` and gives it as 32 lower-case hexadecimal characters (`VARCHAR`).
+- `md5(blob BLOB) → VARCHAR`: Computes the MD5 digest of the bytes in `blob` and gives it as 32 lower-case hexadecimal characters (`VARCHAR`).
 
 ```sql
-SELECT md5('abc');
+SELECT md5('pintail');
 ```
 
 ```text
-900150983cd24fb0d6963f7d28e17f72
+9e540a85fe5efbcd2403edcb7a86e68b
 ```
 
 ```sql
-SELECT md5('\xAA\xBB'::BLOB);
+SELECT md5('\x00\xFF'::BLOB);
 ```
 
 ```text
-58cea1f6b2b06520613e09af90dc1c47
+d07d34efac6328007ad67c7e0a985e00
 ```
 
 ## md5_number
@@ -721,23 +729,23 @@ md5_number(string VARCHAR) → UHUGEINT
 md5_number(blob BLOB) → UHUGEINT
 ```
 
-- `md5_number(string VARCHAR) → UHUGEINT`: Returns the MD5 hash of the `string` as a `HUGEINT`.
-- `md5_number(blob BLOB) → UHUGEINT`: Returns the MD5 hash of the `blob` as a `HUGEINT`.
+- `md5_number(string VARCHAR) → UHUGEINT`: Computes the MD5 digest of `string` and gives it as a 128-bit number (`UHUGEINT`).
+- `md5_number(blob BLOB) → UHUGEINT`: Computes the MD5 digest of the bytes in `blob` and gives it as a 128-bit number (`UHUGEINT`).
 
 ```sql
-SELECT md5_number('abc');
+SELECT md5_number('pintail');
 ```
 
 ```text
-152195979970564155685860391459828531600
+185959647263401020011283703650914555038
 ```
 
 ```sql
-SELECT md5_number('\xAA\xBB'::BLOB);
+SELECT md5_number('\x00\xFF'::BLOB);
 ```
 
 ```text
-94525045605907259200829535064523132504
+491159662389684869692854939675819472
 ```
 
 ## md5_number_lower
@@ -778,14 +786,14 @@ SELECT md5_number_upper('abc');
 nfc_normalize(string VARCHAR) → VARCHAR
 ```
 
-Converts `string` to Unicode NFC normalized string. Useful for comparisons and ordering if text data is mixed between NFC normalized and not.
+Puts `string` into Unicode Normalization Form C, so that a letter written as base letter plus combining mark becomes the single precomposed character. Normalize text from mixed sources before comparing or sorting it.
 
 ```sql
-SELECT nfc_normalize('ardèch');
+SELECT length(nfc_normalize('e' || chr(769)));
 ```
 
 ```text
-ardèch
+1
 ```
 
 ## not_ilike_escape
@@ -794,10 +802,10 @@ ardèch
 not_ilike_escape(string VARCHAR, like_specifier VARCHAR, escape_character VARCHAR) → BOOLEAN
 ```
 
-Returns `false` if the `string` matches the `like_specifier` (see Pattern Matching) using case-insensitive matching. `escape_character` is used to search for wildcard characters in the `string`.
+The negation of `ilike_escape`: `true` when `string` does not match the pattern `like_specifier`, ignoring case. `escape_character` marks a following `%` or `_` as literal.
 
 ```sql
-SELECT not_ilike_escape('A%c', 'a$%C', '$');
+SELECT not_ilike_escape('50% OFF', '50!% off', '!');
 ```
 
 ```text
@@ -810,10 +818,10 @@ false
 not_like_escape(string VARCHAR, like_specifier VARCHAR, escape_character VARCHAR) → BOOLEAN
 ```
 
-Returns `false` if the `string` matches the `like_specifier` (see Pattern Matching) using case-sensitive matching. `escape_character` is used to search for wildcard characters in the `string`.
+The negation of `like_escape`: `true` when `string` does not match the case-sensitive pattern `like_specifier`. `escape_character` marks a following `%` or `_` as literal.
 
 ```sql
-SELECT not_like_escape('a%c', 'a$%c', '$');
+SELECT not_like_escape('100%', '100!%', '!');
 ```
 
 ```text
@@ -827,23 +835,23 @@ octet_length(bitstring BIT) → BIGINT
 octet_length(blob BLOB) → BIGINT
 ```
 
-- `octet_length(bitstring BIT) → BIGINT`: Returns the number of bytes in the `bitstring`.
-- `octet_length(blob BLOB) → BIGINT`: Number of bytes in `blob`.
+- `octet_length(bitstring BIT) → BIGINT`: How many bytes are needed to hold the bits of `bitstring`: its bit count divided by 8, rounded up.
+- `octet_length(blob BLOB) → BIGINT`: The size of `blob` in bytes.
 
 ```sql
-SELECT octet_length('1101011'::BITSTRING);
-```
-
-```text
-1
-```
-
-```sql
-SELECT octet_length('\xAA\xBB'::BLOB);
+SELECT octet_length('1011001110'::BIT);
 ```
 
 ```text
 2
+```
+
+```sql
+SELECT octet_length('\x01\x02\x03'::BLOB);
+```
+
+```text
+3
 ```
 
 ## overlay
@@ -853,7 +861,7 @@ overlay(string VARCHAR, replacement VARCHAR, start BIGINT) → VARCHAR
 overlay(string VARCHAR, replacement VARCHAR, start BIGINT, count BIGINT) → VARCHAR
 ```
 
-Replaces a substring of `string` starting at character `start` with `replacement`. If `count` is not specified, it defaults to the length of `replacement`. Note that a `start` value of `1` refers to the first character of the `string`.
+Writes `replacement` into `string` at character position `start` (1-based), taking out `count` characters there. Without `count`, as many characters are taken out as `replacement` has.
 
 ```sql
 SELECT overlay('hello' placing 'xyz' from 2 for 3);
@@ -878,14 +886,14 @@ parse_dirname(path VARCHAR) → VARCHAR
 parse_dirname(path VARCHAR, separator VARCHAR) → VARCHAR
 ```
 
-Returns the top-level directory name from the given `path`. `separator` options: `system`, `both_slash` (default), `forward_slash`, `backslash`.
+The first directory in `path`, using the separator style chosen by `separator`: `'system'`, `'both_slash'` (the default), `'forward_slash'` or `'backslash'`. For an absolute path this is the root separator.
 
 ```sql
-SELECT parse_dirname('path/to/file.csv', 'system');
+SELECT parse_dirname('logs/2024/app.log');
 ```
 
 ```text
-path
+logs
 ```
 
 ## parse_dirpath
@@ -895,14 +903,14 @@ parse_dirpath(path VARCHAR) → VARCHAR
 parse_dirpath(path VARCHAR, separator VARCHAR) → VARCHAR
 ```
 
-Returns the head of the `path` (the pathname until the last slash) similarly to Python's `os.path.dirname`. `separator` options: `system`, `both_slash` (default), `forward_slash`, `backslash`.
+Everything in `path` before its last separator, i.e. the directory that holds the final component. `separator` picks the style: `'system'`, `'both_slash'` (the default), `'forward_slash'` or `'backslash'`.
 
 ```sql
-SELECT parse_dirpath('path/to/file.csv', 'forward_slash');
+SELECT parse_dirpath('logs/2024/app.log');
 ```
 
 ```text
-path/to
+logs/2024
 ```
 
 ## parse_filename
@@ -914,14 +922,14 @@ parse_filename(string VARCHAR, trim_extension BOOLEAN) → VARCHAR
 parse_filename(string VARCHAR, trim_extension BOOLEAN, separator VARCHAR) → VARCHAR
 ```
 
-Returns the last component of the `path` similarly to Python's `os.path.basename` function. If `trim_extension` is `true`, the file extension will be removed (defaults to `false`). `separator` options: `system`, `both_slash` (default), `forward_slash`, `backslash`.
+The final component of the path `string`, such as the file name. With `trim_extension` set to `true` the last extension is removed (default `false`). `separator` picks the style: `'system'`, `'both_slash'` (the default), `'forward_slash'` or `'backslash'`.
 
 ```sql
-SELECT parse_filename('path/to/file.csv', true, 'forward_slash');
+SELECT parse_filename('logs/2024/app.log', true);
 ```
 
 ```text
-file
+app
 ```
 
 ## parse_formatted_bytes
@@ -930,14 +938,14 @@ file
 parse_formatted_bytes(string VARCHAR) → UBIGINT
 ```
 
-Parses a human-readable representation of a size in bytes into an integer.
+Reads a size such as `'1.5 MiB'` or `'2 MB'` and returns the number of bytes. KiB, MiB, ... are powers of 1024 and KB, MB, ... powers of 1000; a unit is required.
 
 ```sql
-SELECT parse_formatted_bytes('16 KiB');
+SELECT parse_formatted_bytes('1.5 MiB');
 ```
 
 ```text
-16384
+1572864
 ```
 
 ## parse_path
@@ -947,14 +955,14 @@ parse_path(path VARCHAR) → VARCHAR[]
 parse_path(path VARCHAR, separator VARCHAR) → VARCHAR[]
 ```
 
-Returns a list of the components (directories and filename) in the `path` similarly to Python's `pathlib.parts` function. `separator` options: `system`, `both_slash` (default), `forward_slash`, `backslash`.
+Splits `path` into a list of its parts, directories first and the file name last; a leading root separator becomes its own element. `separator` picks the style: `'system'`, `'both_slash'` (the default), `'forward_slash'` or `'backslash'`.
 
 ```sql
-SELECT parse_path('path/to/file.csv', 'system');
+SELECT parse_path('logs/2024/app.log');
 ```
 
 ```text
-[path, to, file.csv]
+[logs, 2024, app.log]
 ```
 
 ## path_join
@@ -963,14 +971,14 @@ SELECT parse_path('path/to/file.csv', 'system');
 path_join(path VARCHAR) → VARCHAR
 ```
 
-Joins path components using the platform separator, normalizing duplicate separators and dot segments. Absolute RHS components must be compatible (same scheme/parent) or raise an error.
+Builds one path from `path` and the following parts, adding separators between them and removing `.` and `..` segments and repeated separators. Joining an absolute part onto a path it cannot belong to is an error.
 
 ```sql
-SELECT path_join('dir', 'subdir', 'file');
+SELECT path_join('data', 'raw', '2024.csv');
 ```
 
 ```text
-dir/subdir/file
+data/raw/2024.csv
 ```
 
 ## prefix
@@ -979,10 +987,10 @@ dir/subdir/file
 prefix(string VARCHAR, search_string VARCHAR) → BOOLEAN
 ```
 
-Returns `true` if `string` starts with `search_string`.
+Tests whether `string` begins with `search_string`. An empty `search_string` always matches.
 
 ```sql
-SELECT prefix('abc', 'ab');
+SELECT prefix('database', 'data');
 ```
 
 ```text
@@ -995,14 +1003,14 @@ true
 printf(format VARCHAR) → VARCHAR
 ```
 
-Formats a `string` using printf syntax.
+Builds a string from the template `format` in the style of C's `printf`: each `%` specifier such as `%s`, `%d` or `%.2f` is replaced by the next argument.
 
 ```sql
-SELECT printf('Benchmark "%s" took %d seconds', 'CSV', 42);
+SELECT printf('%s scored %d points', 'Ada', 97);
 ```
 
 ```text
-Benchmark "CSV" took 42 seconds
+Ada scored 97 points
 ```
 
 ## regexp_escape
@@ -1011,14 +1019,14 @@ Benchmark "CSV" took 42 seconds
 regexp_escape(string VARCHAR) → VARCHAR
 ```
 
-Escapes special patterns to turn `string` into a regular expression similarly to Python's `re.escape` function.
+Puts a backslash before every ASCII character of `string` other than letters, digits and `_`, so the result can be used as a regular expression that matches `string` literally.
 
 ```sql
-SELECT regexp_escape('https://pintaildb.org');
+SELECT regexp_escape('price: $5.00');
 ```
 
 ```text
-https\:\/\/pintaildb\.org
+price\:\ \$5\.00
 ```
 
 ## regexp_extract
@@ -1029,30 +1037,32 @@ regexp_extract(string VARCHAR, regex VARCHAR, group INTEGER) → VARCHAR
 regexp_extract(string VARCHAR, regex VARCHAR, group INTEGER, options VARCHAR) → VARCHAR
 ```
 
-If `string` contains the `regex` pattern, returns the capturing group specified by optional parameter `group`; otherwise, returns the empty string. The `group` must be a constant value. If no `group` is given, it defaults to 0. A set of optional regex `options` can be set.
+- `regexp_extract(string VARCHAR, regex VARCHAR) → VARCHAR`: Returns the first part of `string` matched by `regex`, or an empty string when nothing matches.
+- `regexp_extract(string VARCHAR, regex VARCHAR, group INTEGER) → VARCHAR`: Finds the first match of `regex` in `string` and returns capture group number `group` of it (`0` is the whole match). The result is an empty string when there is no match. `group` must be a constant.
+- `regexp_extract(string VARCHAR, regex VARCHAR, group INTEGER, options VARCHAR) → VARCHAR`: Finds the first match of `regex` in `string`, using the regex flags in `options`, and returns capture group number `group` of it (`0` is the whole match). Empty string when there is no match; `group` must be a constant.
 
 ```sql
-SELECT regexp_extract('abcde', '[a-z]{3}');
+SELECT regexp_extract('item-042-red', '\d+');
 ```
 
 ```text
-abc
+042
 ```
 
 ```sql
-SELECT regexp_extract('abc', '([a-z])(b)', 1);
+SELECT regexp_extract('alice@example.com', '(\w+)@(\w+)', 2);
 ```
 
 ```text
-a
+example
 ```
 
 ```sql
-SELECT regexp_extract('ABC', '([a-z])(b)', 1, 'i');
+SELECT regexp_extract('KEY=Value', '([a-z]+)=([a-z]+)', 2, 'i');
 ```
 
 ```text
-A
+Value
 ```
 
 ## regexp_extract_all
@@ -1063,14 +1073,14 @@ regexp_extract_all(string VARCHAR, regex VARCHAR, group INTEGER) → VARCHAR[]
 regexp_extract_all(string VARCHAR, regex VARCHAR, group INTEGER, options VARCHAR) → VARCHAR[]
 ```
 
-Finds non-overlapping occurrences of the `regex` in the `string` and returns the corresponding values of the capturing `group`. A set of optional regex `options` can be set.
+Collects every non-overlapping match of `regex` in `string` into a list. For each match the list holds capture group `group` (default `0`, the whole match). `options` takes regex flags such as `'i'`.
 
 ```sql
-SELECT regexp_extract_all('Peter: 33, Paul:14', '(\w+):\s*(\d+)', 2);
+SELECT regexp_extract_all('a=1, b=22, c=333', '(\w)=(\d+)', 2);
 ```
 
 ```text
-[33, 14]
+[1, 22, 333]
 ```
 
 ## regexp_full_match
@@ -1080,14 +1090,14 @@ regexp_full_match(string VARCHAR, regex VARCHAR) → BOOLEAN
 regexp_full_match(string VARCHAR, regex VARCHAR, options VARCHAR) → BOOLEAN
 ```
 
-Returns `true` if the entire `string` matches the `regex`. A set of optional regex `options` can be set.
+Tests whether `regex` matches the whole of `string`, not just part of it. `options` takes regex flags such as `'i'`.
 
 ```sql
-SELECT regexp_full_match('anabanana', '(an)*');
+SELECT regexp_full_match('2024-06-30', '\d{4}-\d{2}-\d{2}');
 ```
 
 ```text
-false
+true
 ```
 
 ## regexp_matches
@@ -1097,10 +1107,10 @@ regexp_matches(string VARCHAR, regex VARCHAR) → BOOLEAN
 regexp_matches(string VARCHAR, regex VARCHAR, options VARCHAR) → BOOLEAN
 ```
 
-Returns `true` if `string` contains the `regex`, `false` otherwise. A set of optional regex `options` can be set.
+Tests whether `regex` matches somewhere in `string`. Use `regexp_full_match` to require a match of the whole string. `options` takes regex flags such as `'i'`.
 
 ```sql
-SELECT regexp_matches('anabanana', '(an)*');
+SELECT regexp_matches('order #1234 shipped', '#\d+');
 ```
 
 ```text
@@ -1114,14 +1124,14 @@ regexp_replace(string VARCHAR, regex VARCHAR, replacement VARCHAR) → VARCHAR
 regexp_replace(string VARCHAR, regex VARCHAR, replacement VARCHAR, options VARCHAR) → VARCHAR
 ```
 
-If `string` contains the `regex`, replaces the matching part with `replacement`. A set of optional regex `options` can be set.
+Substitutes `replacement` for the first match of `regex` in `string`; pass `'g'` in `options` to substitute every match. Other flags such as `'i'` can go in `options` too.
 
 ```sql
-SELECT regexp_replace('hello', '[lo]', '-');
+SELECT regexp_replace('2024-06-30', '-', '/', 'g');
 ```
 
 ```text
-he-lo
+2024/06/30
 ```
 
 ## regexp_split_to_table
@@ -1161,23 +1171,23 @@ repeat(blob BLOB, count BIGINT) → BLOB
 repeat(list T[], count BIGINT) → T[]
 ```
 
-- `repeat(string VARCHAR, count BIGINT) → VARCHAR`: Repeats the `string` `count` number of times.
-- `repeat(blob BLOB, count BIGINT) → BLOB`: Repeats the `blob` `count` number of times.
+- `repeat(string VARCHAR, count BIGINT) → VARCHAR`: Returns `string` written `count` times in a row. A `count` of zero or less gives an empty string.
+- `repeat(blob BLOB, count BIGINT) → BLOB`: Returns the bytes of `blob` repeated `count` times in a row.
 
 ```sql
-SELECT repeat('A', 5);
+SELECT repeat('ab', 3);
 ```
 
 ```text
-AAAAA
+ababab
 ```
 
 ```sql
-SELECT repeat('\xAA\xBB'::BLOB, 5);
+SELECT repeat('\x01'::BLOB, 3);
 ```
 
 ```text
-\xAA\xBB\xAA\xBB\xAA\xBB\xAA\xBB\xAA\xBB
+\x01\x01\x01
 ```
 
 ## replace
@@ -1186,14 +1196,14 @@ SELECT repeat('\xAA\xBB'::BLOB, 5);
 replace(string VARCHAR, source VARCHAR, target VARCHAR) → VARCHAR
 ```
 
-Replaces any occurrences of the `source` with `target` in `string`.
+Returns `string` with every occurrence of `source` changed to `target`.
 
 ```sql
-SELECT replace('hello', 'l', '-');
+SELECT replace('2024-06-30', '-', '');
 ```
 
 ```text
-he--o
+20240630
 ```
 
 ## reverse
@@ -1202,14 +1212,14 @@ he--o
 reverse(string VARCHAR) → VARCHAR
 ```
 
-Reverses the `string`.
+Returns the characters of `string` in the opposite order. Grapheme clusters such as composite emoji stay intact.
 
 ```sql
-SELECT reverse('hello');
+SELECT reverse('stressed');
 ```
 
 ```text
-olleh
+desserts
 ```
 
 ## right
@@ -1218,14 +1228,14 @@ olleh
 right(string VARCHAR, count BIGINT) → VARCHAR
 ```
 
-Extract the right-most `count` characters.
+The last `count` characters of `string`. A negative `count` drops that many characters from the start instead.
 
 ```sql
-SELECT right('Hello🦆', 3);
+SELECT right('PintailDB', 2);
 ```
 
 ```text
-lo🦆
+DB
 ```
 
 ## right_grapheme
@@ -1234,14 +1244,14 @@ lo🦆
 right_grapheme(string VARCHAR, count BIGINT) → VARCHAR
 ```
 
-Extracts the right-most `count` grapheme clusters.
+The last `count` grapheme clusters (characters as a reader sees them) of `string`.
 
 ```sql
-SELECT right_grapheme('🤦🏼‍♂️🤦🏽‍♀️', 1);
+SELECT right_grapheme('xyz👨‍👩‍👧', 2);
 ```
 
 ```text
-🤦🏽‍♀️
+z👨‍👩‍👧
 ```
 
 ## rpad
@@ -1250,14 +1260,14 @@ SELECT right_grapheme('🤦🏼‍♂️🤦🏽‍♀️', 1);
 rpad(string VARCHAR, count INTEGER, character VARCHAR) → VARCHAR
 ```
 
-Pads the `string` with the `character` on the right until it has `count` characters. Truncates the `string` on the right if it has more than `count` characters.
+Makes `string` exactly `count` characters long: adds copies of `character` at the end when it is shorter, and keeps only the first `count` characters when it is longer.
 
 ```sql
-SELECT rpad('hello', 10, '<');
+SELECT rpad('id', 6, '.');
 ```
 
 ```text
-hello<<<<<
+id....
 ```
 
 ## rtrim
@@ -1267,7 +1277,7 @@ rtrim(string VARCHAR) → VARCHAR
 rtrim(string VARCHAR, characters VARCHAR) → VARCHAR
 ```
 
-Removes any occurrences of any of the `characters` from the right side of the `string`. `characters` defaults to `space`.
+Strips from the end of `string` every trailing character that appears in `characters`. Without `characters`, spaces are stripped.
 
 ```sql
 SELECT rtrim('    test  ');
@@ -1292,23 +1302,23 @@ sha1(value VARCHAR) → VARCHAR
 sha1(blob BLOB) → VARCHAR
 ```
 
-- `sha1(value VARCHAR) → VARCHAR`: Returns a `VARCHAR` with the SHA-1 hash of the `value`.
-- `sha1(blob BLOB) → VARCHAR`: Returns a `VARCHAR` with the SHA-1 hash of the `blob`.
+- `sha1(value VARCHAR) → VARCHAR`: Computes the SHA-1 digest of `value` and gives it as 40 lower-case hexadecimal characters.
+- `sha1(blob BLOB) → VARCHAR`: Computes the SHA-1 digest of the bytes in `blob` and gives it as 40 lower-case hexadecimal characters.
 
 ```sql
-SELECT sha1('🦆');
+SELECT sha1('pintail');
 ```
 
 ```text
-949bf843dc338be348fb9525d1eb535d31241d76
+f70c3857ab394d8ab6b5f40e67dd7056e80648d7
 ```
 
 ```sql
-SELECT sha1('\xAA\xBB'::BLOB);
+SELECT sha1('\x00\xFF'::BLOB);
 ```
 
 ```text
-65b1e351a6cbfeb41c927222bc9ef53aad3396b0
+aa3e5dcdd77b153f2e59bd0d8794fde33cb4e486
 ```
 
 ## sha256
@@ -1318,23 +1328,23 @@ sha256(value VARCHAR) → VARCHAR
 sha256(blob BLOB) → VARCHAR
 ```
 
-- `sha256(value VARCHAR) → VARCHAR`: Returns a `VARCHAR` with the SHA-256 hash of the `value`
-- `sha256(blob BLOB) → VARCHAR`: Returns a `VARCHAR` with the SHA-256 hash of the `blob`.
+- `sha256(value VARCHAR) → VARCHAR`: Computes the SHA-256 digest of `value` and gives it as 64 lower-case hexadecimal characters.
+- `sha256(blob BLOB) → VARCHAR`: Computes the SHA-256 digest of the bytes in `blob` and gives it as 64 lower-case hexadecimal characters.
 
 ```sql
-SELECT sha256('🦆');
+SELECT sha256('pintail');
 ```
 
 ```text
-d7a5c5e0d1d94c32218539e7e47d4ba9c3c7b77d61332fb60d633dde89e473fb
+49400da1e2c892bdcb2cf806ffe2ef2ec944a3d5b07ef898e653e1befa136742
 ```
 
 ```sql
-SELECT sha256('\xAA\xBB'::BLOB);
+SELECT sha256('\x00\xFF'::BLOB);
 ```
 
 ```text
-d798d1fac6bd4bb1c11f50312760351013379a0ab6f0a8c0af8a506b96b2525a
+06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8
 ```
 
 ## split_part
@@ -1368,10 +1378,10 @@ c
 starts_with(string VARCHAR, search_string VARCHAR) → BOOLEAN
 ```
 
-Returns `true` if `string` begins with `search_string`.
+Operator form of `starts_with`: `true` when `string` begins with `search_string`.
 
 ```sql
-SELECT starts_with('abc', 'a');
+SELECT 'database' ^@ 'data';
 ```
 
 ```text
@@ -1384,16 +1394,16 @@ true
 string_split(string VARCHAR, separator VARCHAR) → VARCHAR[]
 ```
 
-Splits the `string` along the `separator`.
+Cuts `string` at every occurrence of `separator` and returns the pieces as a list of `VARCHAR`. Adjacent separators produce empty strings; an empty `separator` splits into single characters.
 
 Also: `str_split`, `string_to_array`, `split`.
 
 ```sql
-SELECT string_split('hello-world', '-');
+SELECT string_split('2024/06/30', '/');
 ```
 
 ```text
-[hello, world]
+[2024, 06, 30]
 ```
 
 ## string_split_regex
@@ -1403,16 +1413,16 @@ string_split_regex(string VARCHAR, regex VARCHAR) → VARCHAR[]
 string_split_regex(string VARCHAR, regex VARCHAR, options VARCHAR) → VARCHAR[]
 ```
 
-Splits the `string` along the `regex`. A set of optional regex `options` can be set.
+Cuts `string` wherever the regular expression `regex` matches and returns the pieces as a list. `options` takes regex flags such as `'i'` for case-insensitive matching.
 
 Also: `str_split_regex`, `regexp_split_to_array`.
 
 ```sql
-SELECT string_split_regex('hello world; 42', ';? ');
+SELECT string_split_regex('one, two;three', '[,;] ?');
 ```
 
 ```text
-[hello, world, 42]
+[one, two, three]
 ```
 
 ## strip_accents
@@ -1421,14 +1431,14 @@ SELECT string_split_regex('hello world; 42', ';? ');
 strip_accents(string VARCHAR) → VARCHAR
 ```
 
-Strips accents from `string`.
+Removes diacritical marks from the letters in `string`, leaving the base letters, e.g. `é` becomes `e`.
 
 ```sql
-SELECT strip_accents('mühleisen');
+SELECT strip_accents('café crème brûlée');
 ```
 
 ```text
-muhleisen
+cafe creme brulee
 ```
 
 ## strlen
@@ -1437,14 +1447,14 @@ muhleisen
 strlen(string VARCHAR) → BIGINT
 ```
 
-Number of bytes in `string`.
+The size of `string` in bytes of UTF-8. Characters outside ASCII take more than one byte each.
 
 ```sql
-SELECT strlen('🦆');
+SELECT strlen('naïve');
 ```
 
 ```text
-4
+6
 ```
 
 ## substring
@@ -1454,7 +1464,7 @@ substring(string VARCHAR, start BIGINT) → VARCHAR
 substring(string VARCHAR, start BIGINT, length BIGINT) → VARCHAR
 ```
 
-Extracts substring starting from character `start` up to the end of the string. If optional argument `length` is set, extracts a substring of `length` characters instead. Note that a `start` value of `1` refers to the first character of the `string`.
+Takes the part of `string` that begins at character position `start` (the first character is position 1). With `length`, at most that many characters are returned; without it, the rest of the string is.
 
 Also: `substr`.
 
@@ -1481,7 +1491,7 @@ substring_grapheme(string VARCHAR, start BIGINT) → VARCHAR
 substring_grapheme(string VARCHAR, start BIGINT, length BIGINT) → VARCHAR
 ```
 
-Extracts substring starting from grapheme clusters `start` up to the end of the string. If optional argument `length` is set, extracts a substring of `length` grapheme clusters instead. Note that a `start` value of `1` refers to the `first` character of the `string`.
+Like `substring`, but positions and `length` count grapheme clusters (characters as a reader sees them) rather than code points. Position 1 is the first cluster; without `length` the rest of the string is returned.
 
 ```sql
 SELECT substring_grapheme('🦆🤦🏼‍♂️🤦🏽‍♀️🦆', 3);
@@ -1505,12 +1515,12 @@ SELECT substring_grapheme('🦆🤦🏼‍♂️🤦🏽‍♀️🦆', 3, 2);
 suffix(string VARCHAR, search_string VARCHAR) → BOOLEAN
 ```
 
-Returns `true` if `string` ends with `search_string`.
+Tests whether the last characters of `string` are exactly `search_string`.
 
 Also: `ends_with`.
 
 ```sql
-SELECT suffix('abc', 'bc');
+SELECT suffix('report.pdf', '.pdf');
 ```
 
 ```text
@@ -1523,14 +1533,14 @@ true
 to_base(number BIGINT, radix INTEGER, min_length INTEGER) → VARCHAR
 ```
 
-Converts `number` to a string in the given base `radix`, optionally padding with leading zeros to `min_length`.
+Writes the non-negative integer `number` in base `radix` (2 to 36), with upper-case letters for digits above 9. When `min_length` is given, the result is padded with leading zeros to that length.
 
 ```sql
-SELECT to_base(42, 16, 5);
+SELECT to_base(255, 16, 4);
 ```
 
 ```text
-0002A
+00FF
 ```
 
 ## translate
@@ -1539,14 +1549,14 @@ SELECT to_base(42, 16, 5);
 translate(string VARCHAR, from VARCHAR, to VARCHAR) → VARCHAR
 ```
 
-Replaces each character in `string` that matches a character in the `from` set with the corresponding character in the `to` set. If `from` is longer than `to`, occurrences of the extra characters in `from` are deleted.
+Maps characters one by one: each character of `string` found at some position in `from` becomes the character at the same position in `to`. Characters of `from` with no counterpart in `to` are removed.
 
 ```sql
-SELECT translate('12345', '143', 'ax');
+SELECT translate('hello world', 'lo', '01');
 ```
 
 ```text
-a2x5
+he001 w1r0d
 ```
 
 ## trim
@@ -1556,7 +1566,7 @@ trim(string VARCHAR) → VARCHAR
 trim(string VARCHAR, characters VARCHAR) → VARCHAR
 ```
 
-Removes any occurrences of any of the `characters` from either side of the `string`. `characters` defaults to `space`.
+Strips characters that appear in `characters` from both ends of `string`. Without `characters`, spaces are stripped.
 
 ```sql
 SELECT trim('    test  ');
@@ -1580,16 +1590,16 @@ test
 unbin(value VARCHAR) → BLOB
 ```
 
-Converts a `value` from binary representation to a blob.
+Reads `value` as a string of binary digits and returns the bytes it spells as a `BLOB`. Any character other than `0` or `1` is an error.
 
 Also: `from_binary`.
 
 ```sql
-SELECT unbin('0110');
+SELECT unbin('01000001');
 ```
 
 ```text
-\x06
+A
 ```
 
 ## unhex
@@ -1598,16 +1608,16 @@ SELECT unbin('0110');
 unhex(value VARCHAR) → BLOB
 ```
 
-Converts a `value` from hexadecimal representation to a blob.
+Reads `value` as hexadecimal digits, two per byte, and returns those bytes as a `BLOB`. Any non-hex character is an error.
 
 Also: `from_hex`.
 
 ```sql
-SELECT unhex('2A');
+SELECT unhex('48690A');
 ```
 
 ```text
-*
+Hi\x0A
 ```
 
 ## unicode
@@ -1616,16 +1626,16 @@ SELECT unhex('2A');
 unicode(string VARCHAR) → INTEGER
 ```
 
-Returns an `INTEGER` representing the `unicode` codepoint of the first character in the `string`.
+The Unicode code point of the first character of `string`, as an `INTEGER`. An empty string gives `-1` and `NULL` gives `NULL`.
 
 Also: `ord`.
 
 ```sql
-SELECT [unicode('âbcd'), unicode('â'), unicode(''), unicode(NULL)];
+SELECT [unicode('€'), unicode('A'), unicode('')];
 ```
 
 ```text
-[226, 226, -1, NULL]
+[8364, 65, -1]
 ```
 
 ## upper
@@ -1634,16 +1644,16 @@ SELECT [unicode('âbcd'), unicode('â'), unicode(''), unicode(NULL)];
 upper(string VARCHAR) → VARCHAR
 ```
 
-Converts `string` to upper case.
+Returns `string` with every letter changed to its upper-case form. Some characters expand, e.g. `ß` becomes `SS`.
 
 Also: `ucase`.
 
 ```sql
-SELECT upper('Hello');
+SELECT upper('Grüße, world');
 ```
 
 ```text
-HELLO
+GRÜSSE, WORLD
 ```
 
 ## url_decode
@@ -1652,14 +1662,14 @@ HELLO
 url_decode(string VARCHAR) → VARCHAR
 ```
 
-Decodes a URL from a representation using Percent-Encoding.
+Reverses percent-encoding: each `%XX` sequence in `string` becomes the byte it names, and `+` becomes a space.
 
 ```sql
-SELECT url_decode('https%3A%2F%2Fpintaildb.org%2Fwhy_pintaildb%23portable');
+SELECT url_decode('caf%C3%A9%20au%20lait');
 ```
 
 ```text
-https://pintaildb.org/why_pintaildb#portable
+café au lait
 ```
 
 ## url_encode
@@ -1668,12 +1678,12 @@ https://pintaildb.org/why_pintaildb#portable
 url_encode(string VARCHAR) → VARCHAR
 ```
 
-Encodes a URL to a representation using Percent-Encoding.
+Percent-encodes `string` for use in a URL: every byte outside letters, digits and `-`, `_`, `.`, `~` becomes `%` followed by two hex digits.
 
 ```sql
-SELECT url_encode('this string has/ special+ characters>');
+SELECT url_encode('a b&c=d/é');
 ```
 
 ```text
-this%20string%20has%2F%20special%2B%20characters%3E
+a%20b%26c%3Dd%2F%C3%A9
 ```

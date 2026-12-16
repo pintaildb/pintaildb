@@ -1,6 +1,6 @@
 """The manual's function reference (docs/manual/src/functions/), written from pintaildb_functions().
 
-Run through `python3 tools/function_docs.py pages --pintail target/release/pintail`. Every function the
+Run through `python3 tools/function_docs.py pages --pintail target/release/pintaildb`. Every function the
 engine has gets a section: its signatures, description, aliases and examples. Each example is run, and its
 result is written under it, so tools/doccheck.py checks it on every CI run; an example that does not run on
 its own (an aggregate over a column, say) is shown without a result. The page a function goes on is the
@@ -16,6 +16,7 @@ from collections import OrderedDict
 
 from doccheck import ERROR, Session
 from function_docs import DATA, PAGES, ROOT
+from sql_format import format_statement
 
 # group -> (file, title, opening sentence); in the order of the manual
 GROUPS = [
@@ -89,7 +90,7 @@ def run_examples(pintail, functions):
     session.run('.headers off')
     for f in functions.values():
         for e in f['examples']:
-            sql = statement(e) + ';'
+            sql = format_statement(statement(e) + ';')
             output, error = session.run(sql)
             if error:
                 session = Session(pintail, ':memory:', folder, env)

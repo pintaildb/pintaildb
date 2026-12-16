@@ -1,6 +1,6 @@
-# Object storage: design (pintail-server phase 4, "Level 2")
+# Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -41,25 +41,25 @@ read-only), Azure (C++ has it in a separate extension), `hf://`, distributed que
 
 ## 3. What PintailDB has today
 
-- File access is free functions in `pintail-core/src/execution/file_system.rs` (`read_range`, `read_file`,
+- File access is free functions in `pintaildb-core/src/execution/file_system.rs` (`read_range`, `read_file`,
   `glob`, `plain_file_size`, path expansion, `FileAccess`), and about 70 direct `std::fs` calls besides: the
   Parquet reader and its prefetch and page index, CSV, JSON, `COPY`, the block manager, the WAL, the log
   writer, temporary files, checksums and encryption.
-- `pintail-capi/src/file_system.rs` (`pintaildb_file_system`) is the local file system only.
-- The secret manager (`pintail-main/src/secret`) knows the `s3`, `r2` and `gcs` secret types by name, and
+- `pintaildb-capi/src/file_system.rs` (`pintaildb_file_system`) is the local file system only.
+- The secret manager (`pintaildb-main/src/secret`) knows the `s3`, `r2` and `gcs` secret types by name, and
   answers that they need the `httpfs` extension.
-- `pintail-main/src/settings.rs` knows the `s3_*` and `http_*` setting names as settings of an extension that
+- `pintaildb-main/src/settings.rs` knows the `s3_*` and `http_*` setting names as settings of an extension that
   is not loaded; `LOAD` and `INSTALL` succeed for the built-in `parquet`, `json`, `tpch` and `tpcds` only.
 - `storage/external_file_cache.rs` is ported, with `is_remote` and the remote block sizes, so it is ready for
   remote reads.
-- The workspace already has an HTTP client stack, in pintail-server: `hyper` 1 with `tokio-rustls` and the
+- The workspace already has an HTTP client stack, in pintaildb-server: `hyper` 1 with `tokio-rustls` and the
   Mozilla roots (the JWKS fetch). `hmac` and `sha2` (for SigV4) are in `Cargo.lock`.
 
 ## 4. Design
 
-### 4.1 The `FileSystem` trait, in `pintail-common`
+### 4.1 The `FileSystem` trait, in `pintaildb-common`
 
-A module `pintail-common/src/file_system/` with two traits, after C++'s, cut down to what the engine uses:
+A module `pintaildb-common/src/file_system/` with two traits, after C++'s, cut down to what the engine uses:
 
 ```rust
 pub trait FileSystem: Send + Sync {
@@ -88,18 +88,18 @@ pub trait FileHandle: Send + Sync {
 - Reads and writes are positional only: no seek position in the handle, so one handle can be read from many
   threads, as the Parquet reader's row groups and prefetch already do. C++'s sequential `Read` is for pipes
   and compressed streams, which keep their own position in a wrapper.
-- `VirtualFileSystem` (also in `pintail-common`) holds the sub-systems and the local one, and picks one per
+- `VirtualFileSystem` (also in `pintaildb-common`) holds the sub-systems and the local one, and picks one per
   path as C++ does. The database instance owns one; `SET disabled_filesystems` works on it.
-- `LocalFileSystem` (in `pintail-common`, safe code, `std::fs` and `FileExt::read_at`/`write_at`) moves the
+- `LocalFileSystem` (in `pintaildb-common`, safe code, `std::fs` and `FileExt::read_at`/`write_at`) moves the
   local code of `execution/file_system.rs` there; its error messages stay those of C++'s local file system.
 - `FileOpener` is a trait too: `setting(name) -> Option<Value>`, `secret(path, type) -> Option<SecretEntry-like
-  data>`, `http_settings()`, `logger()`. The client context in `pintail-main` implements it. This keeps the
-  crate order of `CLAUDE.md` §1: the file system sits low (`pintail-common`) and the client's state comes
+  data>`, `http_settings()`, `logger()`. The client context in `pintaildb-main` implements it. This keeps the
+  crate order of `CLAUDE.md` §1: the file system sits low (`pintaildb-common`) and the client's state comes
   down through the trait. Nothing low imports the client.
 
-### 4.2 Remote file systems, in a new crate `pintail-httpfs`
+### 4.2 Remote file systems, in a new crate `pintaildb-httpfs`
 
-`crates/pintail-httpfs` depends on `pintail-common` only, and ports `httpfs`:
+`crates/pintaildb-httpfs` depends on `pintaildb-common` only, and ports `httpfs`:
 
 - `HttpFileSystem`: `https://`, `http://`. HEAD for size, ETag and last-modified (kept per query, as C++'s
   `http_metadata_cache`), range GETs, retries with backoff (`http_retries`, `http_retry_wait_ms`,
@@ -118,7 +118,7 @@ pub trait FileHandle: Send + Sync {
   The C++ baseline's, and every setting and error message here has to match C++. Its crate is in the local registry, so
   it can be tried if porting `httpfs` turns out to be the slower road.
 
-`pintail-main` registers the two file systems in each new instance's `VirtualFileSystem`, behind a cargo
+`pintaildb-main` registers the two file systems in each new instance's `VirtualFileSystem`, behind a cargo
 feature `httpfs`, on by default. C++ autoloads `httpfs` on the first remote path; here it is built in, so
 `LOAD httpfs` and `INSTALL httpfs` succeed, and `LOAD` adds its settings (phase 281), as for ICU. The secret
 manager's `s3`, `r2` and `gcs` types (provider `config`) stop answering with the install hint.
@@ -136,7 +136,7 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 4. Database files: the block manager reads blocks with `read_at`. A remote file is opened read-only only;
    `ATTACH` of a remote path without `READ_ONLY` is C++'s error. The WAL, temporary files and the log writer
    stay local (C++ refuses them on remote paths).
-5. `pintail-capi`'s `pintaildb_file_system` becomes the instance's `VirtualFileSystem`.
+5. `pintaildb-capi`'s `pintaildb_file_system` becomes the instance's `VirtualFileSystem`.
 
 `unsafe` is not needed anywhere in this; the code in `storage/` that changes keeps its existing `unsafe` as is.
 
@@ -152,11 +152,11 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
   `[limits] allow_remote_paths` (default true) turns remote reads off for a server that should only serve its
   own databases.
 - Metrics: remote bytes read and written, requests and retries, per database
-  (`pintail_remote_bytes_total{database, direction}`, `pintail_remote_requests_total{database, outcome}`).
+  (`pintaildb_remote_bytes_total{database, direction}`, `pintaildb_remote_requests_total{database, outcome}`).
 
 ## 5. Testing
 
-- **Unit and integration tests need no network.** `pintail-httpfs` gets a fake S3 server for its tests: a hyper
+- **Unit and integration tests need no network.** `pintaildb-httpfs` gets a fake S3 server for its tests: a hyper
   server on localhost that serves HEAD, range GET, `ListObjectsV2` and the multipart calls from a directory,
   and checks each request's SigV4 signature. SigV4 is also checked against the AWS documentation's published
   example signatures.
@@ -174,21 +174,21 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 
 | Phase | What | Done when |
 |---|---|---|
-| 4a | `FileSystem`, `FileHandle`, `FileOpener`, `VirtualFileSystem`, `LocalFileSystem` in `pintail-common`; the free functions of `execution/file_system.rs` go through them | the corpus and all tests pass unchanged |
+| 4a | `FileSystem`, `FileHandle`, `FileOpener`, `VirtualFileSystem`, `LocalFileSystem` in `pintaildb-common`; the free functions of `execution/file_system.rs` go through them | the corpus and all tests pass unchanged |
 | 4b | The readers (Parquet, CSV, JSON, text/blob) and the binder's file checks through the VFS | as 4a; no `std::fs` left in those files |
-| 4c | `pintail-httpfs`: `HttpFileSystem`, the runtime and pool, `http_*` settings; `read_parquet('https://...')` | fake-server tests; C++'s results on the same files |
+| 4c | `pintaildb-httpfs`: `HttpFileSystem`, the runtime and pool, `http_*` settings; `read_parquet('https://...')` | fake-server tests; C++'s results on the same files |
 | 4d | `S3FileSystem` reads, SigV4, secrets `s3`/`r2`/`gcs` (`config`), `s3_*` settings, glob by listing | fake S3 (done, phase 291); MinIO and `httpfs`'s S3 read tests still to run |
 | 4e | Writes: `COPY TO 's3://...'` by multipart upload, partitioned writes | as 4d, plus a failed `COPY` leaves no upload (fake S3 done, phase 309) |
 | 4f | `ATTACH` of a remote database file, read-only; the C API's file system | a database written by C++ read from MinIO (fake S3 and HTTP, phase 312; MinIO, phase 329) |
 | 4g | The server: remote `[[databases]]`, `[s3]`, metrics, `allow_remote_paths`; `tools/s3_acceptance` | the acceptance script passes (fake-S3 tests, phase 319; against MinIO, phase 329) |
 
-**Done, 4a (phase 269):** `pintail-common/src/file_system/` has `FileSystem`, `FileHandle`, `OpenFlags`, `FileOpener`
+**Done, 4a (phase 269):** `pintaildb-common/src/file_system/` has `FileSystem`, `FileHandle`, `OpenFlags`, `FileOpener`
 (settings only so far, and `NoOpener`), `LocalFileSystem` and `VirtualFileSystem` (sub-systems by `can_handle`,
 `set_disabled` with C++'s error). Each `DatabaseInstance` owns one, and the statement's thread is given it
 (`execution::file_system::set_file_system`, next to `home_directory` and `file_search_path`); a thread that runs no
 statement, such as a Parquet worker, gets a local-only one, which is the same while every file is local. Through it
 go `read_range`, `read_file`, `plain_file_size`, `glob` and `is_pipe`; `glob_match` and `has_glob` moved to
-`pintail-common`. Pipes and devices (`/dev/stdin`) are still read as streams, outside it. Left for 4b: the
+`pintaildb-common`. Pipes and devices (`/dev/stdin`) are still read as streams, outside it. Left for 4b: the
 remaining direct `std::fs` calls, the file system on worker threads (as `with_local_delay` is passed today), and
 `disabled_filesystems` given to `set_disabled` (it is checked in a few places by hand today). One message changed:
 "Cannot open file" names the path after `~` and `file:` are expanded, as C++'s does.
@@ -200,11 +200,11 @@ crate's `ChunkReader`); the sizes and times CSV, JSON and Parquet ask for come f
 (`GetStatsIfExists`), which opens nothing, so a pipe is not opened to be measured. The pool's tasks
 (`workers::carried`) and the Parquet scan's file-opening threads carry the statement's file system, as they carry its
 time zone and file-system delay. `disabled_filesystems` is given to `set_disabled` at each statement, so a disabled
-`LocalFileSystem` stops every reader with C++'s error (`crates/pintail/tests/file_systems.rs`). Left on `std::fs`,
+`LocalFileSystem` stops every reader with C++'s error (`crates/pintaildb/tests/file_systems.rs`). Left on `std::fs`,
 for later steps: COPY's writes and its directory checks (4e), the database file, WAL and temporary files (4f, and
 local-only), and the cache key of a Parquet footer (`canonicalize`, local paths only).
 
-**Done, 4c (phase 281):** `crates/pintail-httpfs` (about 1.2k lines) reads `http://` and `https://` files, ported
+**Done, 4c (phase 281):** `crates/pintaildb-httpfs` (about 1.2k lines) reads `http://` and `https://` files, ported
 from `pintaildb-httpfs` (cloned to `../cpp-baseline-httpfs` as the baseline). `client.rs` is the client of §4.2: a tokio
 runtime of two workers, `hyper` 1 over `tokio-rustls` (Mozilla's roots, or `ca_cert_file` in their place), a pool of idle
 keep-alive connections per origin, a timeout per attempt, redirects (up to 10), and C++'s retries
@@ -218,8 +218,8 @@ tasks and the Parquet opening threads carry the instance's file system and a `Fi
 settings (`StatementFiles`), so `SET http_retries` and `disabled_filesystems = 'HTTPFileSystem'` reach every read.
 The `http_*` settings and `force_download`, `auto_fallback_to_full_download`, `allow_asterisks_in_http_paths`,
 `enable_server_cert_verification` and `ca_cert_file` are added by `LOAD httpfs` or by the first `SET`/`RESET` of
-one of them, as C++ autoloads the extension there. `crates/pintail/tests/httpfs.rs` reads Parquet (a selective
-query fetches under a third of the file), CSV and JSON from `pintail_httpfs::test_server`, and checks the errors,
+one of them, as C++ autoloads the extension there. `crates/pintaildb/tests/httpfs.rs` reads Parquet (a selective
+query fetches under a third of the file), CSV and JSON from `pintaildb_httpfs::test_server`, and checks the errors,
 the retries and the disabled file system. Left for later: no metadata cache, so a query sends several HEADs for a
 file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` (done in phase
 365) and `enable_server_cert_verification` exist but do nothing (certificates are always verified) (done in
@@ -228,7 +228,7 @@ phase 370); no extra headers
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
 none and installs none.
 
-**Done, 4d (phase 291):** `crates/pintail-httpfs/src/s3/` (about 1.9k lines with its tests) is `S3FileSystem`, for
+**Done, 4d (phase 291):** `crates/pintaildb-httpfs/src/s3/` (about 1.9k lines with its tests) is `S3FileSystem`, for
 `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://`, read-only. `auth.rs` resolves who a request is from and
 where it goes as `S3AuthResolver` does: the best secret of type `s3`, `r2`, `gcs` or `aws` for the path, then the
 `s3_*` settings, then the environment (`AWS_ACCESS_KEY_ID`, `AWS_REGION`, `PINTAILDB_S3_ENDPOINT`, ...); AWS's regional
@@ -240,10 +240,10 @@ virtual-host style, a dotted bucket over TLS going path-style, C++'s URL encodin
 with range GETs; a glob lists from the prefix before the first wildcard, page by page, and matches keys a segment at
 a time with `**`; a 301 or 400 naming another region is sent once more there. Errors are C++'s: `HTTP GET error
 reading 's3://...' (HTTP 403 Forbidden)` with S3's code and message and the provider's authentication or region hint.
-`pintail-main` registers the file system, the `s3`, `r2`, `gcs` and `aws` secret types with their `config` provider
+`pintaildb-main` registers the file system, the `s3`, `r2`, `gcs` and `aws` secret types with their `config` provider
 (`secret/s3_secrets.rs`; an R2 `ACCOUNT_ID` names its endpoint), and the `s3_*` settings, which start from the
 environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked when set. The `FileOpener` gained
-`secret`, which looks the path up in the connection's secret manager. `crates/pintail/tests/s3.rs` reads Parquet and
+`secret`, which looks the path up in the connection's secret manager. `crates/pintaildb/tests/s3.rs` reads Parquet and
 CSV from the test server's S3, which checks each request's signature by rebuilding it: credentials from a secret and
 from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
 later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well) (done in phase 399),
@@ -254,7 +254,7 @@ not kept across opens (C++ does not keep it either: its request session is the h
 in 4xx answers are not retried (5xx and 429 are, by the client) (done in phase 355).
 Not yet run against MinIO or AWS (§7, question 3). `test/sql/secrets/secret_autoloading_errors.test` left
 `known_passing.txt`: it expects `CREATE SECRET (TYPE S3)` to fail for want of httpfs, which is built in here, as in a
-C++ build that links httpfs statically. `crates/pintail/tests/system_catalog_views.rs` fails on main before this phase
+C++ build that links httpfs statically. `crates/pintaildb/tests/system_catalog_views.rs` fails on main before this phase
 as well.
 
 **Done, 4e (phase 309):** COPY writes through the file system. `execution/file_system.rs` gained `OutputFile`, a file
@@ -264,7 +264,7 @@ JSON writer (`PhysicalCopyToFile`) and the Parquet writer write to it and finish
 of the file system (an S3 status) is the statement's error as it is, not wrapped in "Could not write file". Partition
 directories go through `create_directory_all` (nothing to make on S3), and the binder's `PrepareOutputDirectory` of a
 remote path is C++'s: no file check, the files under it listed, removed with OVERWRITE, an error without it. In
-`pintail-httpfs`, `s3/upload.rs` ports `S3UploadSession` and `S3UploadConfig`: writes must come in order; they fill a
+`pintaildb-httpfs`, `s3/upload.rs` ports `S3UploadSession` and `S3UploadConfig`: writes must come in order; they fill a
 part, a full part starts a multipart upload (`POST ?uploads`) and goes up (`PUT ?partNumber&uploadId`, its ETag
 kept), and closing completes it (`POST ?uploadId` with C++'s XML) or, with no full part, PUTs the object whole. Part
 sizes are C++'s: from 5 MiB, doubling over eleven tiers so that `s3_uploader_max_filesize` (80GB) fits in
@@ -273,7 +273,7 @@ upload's from then on, and when S3 knows its outcome the multipart upload is abo
 "Additionally, Failed to abort ..." added if that fails too; a POST that got no answer is left (C++'s ambiguous
 outcome). Requests sign their body (`x-amz-content-sha256`), send `application/octet-stream`, and `s3_kms_key_id`'s
 KMS headers on uploads; the client gained PUT, POST and DELETE with bodies, and does not retry a POST.
-`remove_file` is a DELETE. `pintail_common::string_util::parse_formatted_bytes` moved down from `temporary.rs` for
+`remove_file` is a DELETE. `pintaildb_common::string_util::parse_formatted_bytes` moved down from `temporary.rs` for
 the size setting. The test server's S3 takes PUT, the multipart calls and DELETE, checks each body's hash against
 its signature and S3's 5 MiB minimum part, and `writes_s3_files_by_upload` checks a one-PUT file, a multipart one, a
 partitioned write with and without OVERWRITE, a refused part and a failing query (no upload left, no object), and the
@@ -288,9 +288,9 @@ a remote file takes no file lock, is never written (its writer errors), and a bl
 remote database is read whole through the file system. The C API's `pintaildb_file_system` is the database's
 `VirtualFileSystem` with the opener of the context's connection (or, while a query runs on it, that of its
 statement), so a handle opens what SQL opens, `disabled_filesystems` and secrets included; a handle keeps its own
-position, and closing a remote file written completes it (`FileSync`, S3's upload). `crates/pintail/tests/s3.rs`
+position, and closing a remote file written completes it (`FileSync`, S3's upload). `crates/pintaildb/tests/s3.rs`
 attaches C++'s `block_size_16kb.db` and a 500,000-row database from the fake S3 and over HTTP;
-`crates/pintail-capi/tests/file_system.rs` covers local files and an S3 file written and read through the C API.
+`crates/pintaildb-capi/tests/file_system.rs` covers local files and an S3 file written and read through the C API.
 Left: no prefetch or cache of remote blocks (C++'s external file cache, §7 question 5), so each block read is a
 request (prefetch done in phase 334); the WAL is read whole; not yet run against MinIO.
 
@@ -300,7 +300,7 @@ database at a path of its own, local or remote, in place of `<data_dir>/<name>.d
 `use_ssl`, `credentials_file`) is how the server reaches S3: the keys come from the credentials file (a TOML of
 `access_key_id`, `secret_access_key`, `session_token`), which is refused when its mode lets others read it, or from
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Unlike §4.4's plan, they do not become a
-secret of the instance: the engine's new `Database::open_remote(path, read_only, settings)` (pintail-main's
+secret of the instance: the engine's new `Database::open_remote(path, read_only, settings)` (pintaildb-main's
 `open_remote_file`) opens the file with a file system and opener of its own, outside any statement, and the file's
 handle keeps those settings for the blocks it reads later, so no statement of a user ever sees the server's keys
 (`Database::open` of a remote path is the same with none, which reads a public `https://` file). A remote
@@ -309,12 +309,12 @@ server does not checkpoint it at shutdown. `[limits] allow_remote_paths = false`
 HTTP and S3 file systems, which statements cannot turn back on; the server's own remote databases read on through
 their open handles. Metrics: `VirtualFileSystem` gained `RemoteStats`, a database's counters, which openers hand to
 httpfs (`HttpParams::stats`) and the request loop adds to as each request ends, so `/metrics` has
-`pintail_remote_bytes_total{database, direction="read"|"written"}` and
-`pintail_remote_requests_total{database, outcome="ok"|"error"|"retried"}` (an error is a status of 400 or more, or
+`pintaildb_remote_bytes_total{database, direction="read"|"written"}` and
+`pintaildb_remote_requests_total{database, outcome="ok"|"error"|"retried"}` (an error is a status of 400 or more, or
 no answer, after retries: the HEAD of an absent WAL counts as one). The C API's `pintaildb_file_system` and statements
-count into the same database's counters. Tests: `crates/pintail/tests/s3.rs` opens a database from the fake S3 with
+count into the same database's counters. Tests: `crates/pintaildb/tests/s3.rs` opens a database from the fake S3 with
 settings only (statements refused by S3 without their own), and over HTTP with `Database::open`;
-`crates/pintail-server/tests/postgres_clients.rs` serves a remote database read-only over Postgres with the keys of
+`crates/pintaildb-server/tests/postgres_clients.rs` serves a remote database read-only over Postgres with the keys of
 a credentials file, checks its metrics and shutdown, `allow_remote_paths = false`, and the start-up checks.
 `tools/s3_acceptance/run.sh` runs the checks of §5 against MinIO (the image must be local; `--pull never`) and C++:
 Parquet and a glob from `s3://`, ATTACH of C++'s file, a multipart COPY that C++ reads back, and the server serving
@@ -326,7 +326,7 @@ database opens, so rotated session tokens need a restart.
 argument). C++ writes a 2,000,000-row database and Parquet files; PintailDB's shell reads the Parquet files from
 `s3://` (one, and a glob) and ATTACHes C++'s database file with C++'s results on the local files; the attached file
 takes no writes; a COPY TO `s3://` of more than 5 MiB goes up by multipart upload and C++ reads it back whole; and
-pintail-server serves C++'s database from the bucket with the keys of a 0600 credentials file, over Postgres, with
+pintaildb-server serves C++'s database from the bucket with the keys of a 0600 credentials file, over Postgres, with
 C++'s results, an INSERT refused, and its remote bytes and requests in `/metrics`. Nothing in the engine or the
 server needed a change: the fixes were the script's own (`-no-agent` for C++'s shell, which `AI_AGENT` puts in
 agent mode; exact DECIMAL amounts, not DOUBLE sums whose last digits depend on the order; zsh's `path`, tied to
@@ -336,7 +336,7 @@ not installed here.
 **Done, phase 331:** `read_text` and `read_blob` (`bind_read_file` in `planner/binder/copy.rs`) read through the
 file system: a file's content with `read_file`, its last-modified time with `file_stats` (for HTTP and S3, the
 `Last-Modified` header), so `http(s)://` and `s3://` files and globs read as local ones do
-(`read_text_and_read_blob_read_remote_files` in `crates/pintail/tests/s3.rs`).
+(`read_text_and_read_blob_read_remote_files` in `crates/pintaildb/tests/s3.rs`).
 
 **Done, remote block prefetch (phase 334):** a scan of a remote database reads runs of adjacent blocks in one range
 request, as C++'s `StandardBufferManager::Prefetch` and `BatchRead` do for `RowGroup::RegisterScanIO`. Before a row
@@ -345,7 +345,7 @@ group's columns are read, `TableData::prefetch` collects the persistent blocks o
 (`MAX_PREFETCH_RUN_SIZE`), and reads each run of two or more blocks with `BlockManager::read_blocks`, one `read_at`
 that is split and checked per block as `read_block` checks one; the blocks go into the pool as cached base-table
 blocks. Like C++ it is best effort: it stops at the first run that fails, or that the memory limit refuses, and the
-scan then reads those blocks one at a time. A local database is untouched. In `crates/pintail/tests/s3.rs` a
+scan then reads those blocks one at a time. A local database is untouched. In `crates/pintaildb/tests/s3.rs` a
 1,000,000-row database of 30 blocks scanned over HTTP takes 21 GETs, where it took 35 before, and a second scan
 none. Left: the setting `storage_block_prefetch` exists but is not consulted (behaviour is always C++'s default,
 `REMOTE_ONLY`) (done in phase 345); no local disk cache of remote blocks (§7 question 5).
@@ -360,7 +360,7 @@ none. Left: the setting `storage_block_prefetch` exists but is not consulted (be
   (`SingleFileCheckpointReader::LoadFromStorage`), counted as metadata.
 - The runs follow C++'s `RegisterPrefetch`: a lone block at the end of adjacent ids joins the run before it, when
   that run is within 32 MiB, rather than being read alone. `DEBUG_FORCE_ALWAYS` reads runs of one block as well.
-- In `crates/pintail/tests/s3.rs`, the 30-block scan over HTTP takes 35 GETs with `NEVER`, 22 by default and 24
+- In `crates/pintaildb/tests/s3.rs`, the 30-block scan over HTTP takes 35 GETs with `NEVER`, 22 by default and 24
   with `DEBUG_FORCE_ALWAYS`. Attaching it takes 5 GETs either way, as its few metadata blocks are not adjacent. A
   local file prefetched with `ALWAYS_PREFETCH` gives the same result.
 
@@ -375,7 +375,7 @@ none. Left: the setting `storage_block_prefetch` exists but is not consulted (be
   threads, each at its own offset, wait for the writes before theirs, cut their parts under the lock and send them
   without it, so their parts go up at once. The first part starts the multipart upload and the others wait for it.
   After a failure the last operation to end aborts the upload, once, unless the failure was ambiguous.
-- Tests in `crates/pintail/tests/s3.rs`: an OVERWRITE is one bulk delete, 1500 files are two (1000 and 500), a
+- Tests in `crates/pintaildb/tests/s3.rs`: an OVERWRITE is one bulk delete, 1500 files are two (1000 and 500), a
   refused key gives C++'s error, and eight threads writing one file have parts in flight together and produce the
   writes in order.
 - Left: none of PintailDB's own writers writes one file from several threads yet, so today the gain is for callers
@@ -383,7 +383,7 @@ none. Left: the setting `storage_block_prefetch` exists but is not consulted (be
 
 **Done, phase 346:** the HTTP metadata cache, as C++'s `HTTPMetadataCache`. Opening a remote file more than once no
 longer sends a HEAD each time.
-- `pintail_common::file_system::MetadataCache` keeps, by path, a file's size, ETag, last-modified time and freshness
+- `pintaildb_common::file_system::MetadataCache` keeps, by path, a file's size, ETag, last-modified time and freshness
   deadline. `FileOpener::metadata_cache` gives the cache to use (`TryGetMetadataCache`). It is the statement's own,
   which goes when the statement ends. With `enable_http_metadata_cache` it is the database's instead, kept across
   queries.
@@ -398,8 +398,8 @@ longer sends a HEAD each time.
   HEAD. C++ hands the listing to the handle instead (`ExtendedOpenFileInfo`), and the handle caches it; the requests
   are the same.
 - Tests:
-  - Unit tests in `pintail-httpfs` cover the freshness rules and opens under each cache.
-  - `the_metadata_cache_spares_head_requests` in `crates/pintail/tests/s3.rs` checks a glob and `read_text` of it
+  - Unit tests in `pintaildb-httpfs` cover the freshness rules and opens under each cache.
+  - `the_metadata_cache_spares_head_requests` in `crates/pintaildb/tests/s3.rs` checks a glob and `read_text` of it
     with no HEAD, one HEAD a query for a file read twice, none across queries with the setting, and a write that
     drops the entry.
 - Left: the ETag check between reads (`If-Match`, `unsafe_disable_etag_checks`) (done in phase 356), and object
@@ -412,7 +412,7 @@ longer sends a HEAD each time.
   document (even with a 200) with the code `InternalError`, `OperationAborted`, `SlowDown`, `ServiceUnavailable`,
   `TooManyRequests` or `RequestTimeout` (`IsRetryableReceivedResponse`). It is retried up to `http_retries` times,
   waiting as the client does. A completion with no answer is still not retried, as it is ambiguous.
-- `retries_what_s3_says_to_retry` in `crates/pintail/tests/s3.rs` covers:
+- `retries_what_s3_says_to_retry` in `crates/pintaildb/tests/s3.rs` covers:
   - a read that times out three times;
   - a read that keeps timing out, with C++'s error;
   - a completion that fails twice and then succeeds;
@@ -428,8 +428,8 @@ longer sends a HEAD each time.
   the new version.
 - `unsafe_disable_etag_checks` (a setting of the extension, added to its list) turns the checks off.
 - Tests:
-  - `reads_check_the_etag_the_open_saw` in `pintail-httpfs` covers both errors, a new open, and the setting.
-  - `a_file_that_changed_since_it_was_opened_is_an_error` in `crates/pintail/tests/s3.rs` changes an object under
+  - `reads_check_the_etag_the_open_saw` in `pintaildb-httpfs` covers both errors, a new open, and the setting.
+  - `a_file_that_changed_since_it_was_opened_is_an_error` in `crates/pintaildb/tests/s3.rs` changes an object under
     a stale cache entry and checks the error, the recovery, and the setting.
 - Left: object versions (`s3_version_id_pinning`, GCS generations) (done in phase 398); a full download's cached
   copy is not checked against the ETag (`ValidateCachedFile`), as it is the handle's own.
@@ -445,15 +445,15 @@ longer sends a HEAD each time.
   query state there, so a size of 0 always downloads.
 - Reads of a download made after a HEAD have no ETag check: the download is the version the handle reads. C++ clears the
   condition there, since servers can give HEAD and GET different ETags.
-- The handles of one statement share a file's download. `pintail_common::file_system::DownloadCache` is C++'s
+- The handles of one statement share a file's download. `pintaildb_common::file_system::DownloadCache` is C++'s
   `HTTPState` file states, and `FileOpener::download_cache` gives the statement's. A handle that opens a file while
   another downloads it waits for that download (`StartCachedFileDownload`). A failed download leaves nothing behind.
   The next statement downloads again (`HTTPState::QueryEnd`).
 - Tests:
   - `download_cache.rs` covers one download for many handles, threads included, and a retry after a failure.
-  - `a_file_without_a_size_or_with_force_download_is_read_whole` in `pintail-httpfs` covers both settings and a file
+  - `a_file_without_a_size_or_with_force_download_is_read_whole` in `pintaildb-httpfs` covers both settings and a file
     of no size.
-  - `force_download_gets_a_file_whole_with_one_request` in `crates/pintail/tests/s3.rs` reads a Parquet file twice in
+  - `force_download_gets_a_file_whole_with_one_request` in `crates/pintaildb/tests/s3.rs` reads a Parquet file twice in
     a query over HTTP and over S3. It checks for no HEAD, one GET of exactly the file's bytes, a new GET for the next
     query, the 404, and the threshold on either side of the file's size.
 - Left: a read answered with 200 instead of a range keeps the file for its own handle only; C++ puts it in the
@@ -474,10 +474,10 @@ longer sends a HEAD each time.
   with verification off is not used for a request that checks (`HTTPFSConnectionConfig::Matches`).
 - `TestServer::start_tls` serves over TLS, with a certificate issued by a test CA (`TEST_CA_PEM`).
 - Tests:
-  - `server_certificates_are_checked_unless_verification_is_off` in `pintail-httpfs` covers the default roots,
+  - `server_certificates_are_checked_unless_verification_is_off` in `pintaildb-httpfs` covers the default roots,
     `ca_cert_file` with the CA and with a file of none, the pool, and either setting.
   - `https_checks_certificates_as_the_settings_and_secrets_say` and `an_s3_secret_s_verify_ssl_reaches_its_requests`
-    in `crates/pintail/tests/httpfs.rs` cover the same through SQL: `SET ca_cert_file` (NULL, a relative path, the
+    in `crates/pintaildb/tests/httpfs.rs` cover the same through SQL: `SET ca_cert_file` (NULL, a relative path, the
     CA), the setting, and an `http` and an S3 secret's `verify_ssl` either way.
 - Left: C++ reads `ca_cert_file` through the database's file system, so `allowed_paths` applies to it; here the
   client reads it directly. C++ with no `ca_cert_file` uses the first system bundle it finds (`/etc/ssl/...`); here
@@ -499,22 +499,22 @@ longer sends a HEAD each time.
   `content-md5`), with its runs of blanks made one space in the canonical request (`NormalizeHeaderValue`). The test
   server now checks signatures that way too, and records each request's headers.
 - Tests:
-  - `extra_headers_go_over_a_request_s_own` in `pintail-httpfs` covers the merge, the override and `Range`.
+  - `extra_headers_go_over_a_request_s_own` in `pintaildb-httpfs` covers the merge, the override and `Range`.
   - `configured_headers_are_checked_sent_and_signed` in `s3/auth.rs` covers the checks and the signed headers.
   - `extra_http_headers_go_with_every_request` and `extra_http_headers_on_s3_are_signed_and_may_not_take_httpfs_s_own`
-    in `crates/pintail/tests/httpfs.rs` cover SQL: the default `{}`, the database scope, a secret's override,
+    in `crates/pintaildb/tests/httpfs.rs` cover SQL: the default `{}`, the database scope, a secret's override,
     `map_concat`, the NULL errors, a signed S3 header, both S3 errors, and no request sent for them.
 - Left: C++ also sends its `User-Agent` (`SetUserAgent`); this client sends its own.
 
-**Done, phase 375:** the C++ aws extension, built in as `crates/pintail-aws` behind the default `aws` feature
-of `pintail-main`.
+**Done, phase 375:** the C++ aws extension, built in as `crates/pintaildb-aws` behind the default `aws` feature
+of `pintaildb-main`.
 - Why not `aws-config`: it locks 189 crates, among them `aws-lc-sys` (C and CMake) and the generated STS, SSO and
-  SSO-OIDC SDKs. `pintail-aws` instead reuses the `pintail-httpfs` HTTP client and signs its STS calls with its own
+  SSO-OIDC SDKs. `pintaildb-aws` instead reuses the `pintaildb-httpfs` HTTP client and signs its STS calls with its own
   SigV4 (checked against the AWS documentation's example).
-- `pintail-aws` resolves credentials and the region. The providers are the environment, the config and credentials
+- `pintaildb-aws` resolves credentials and the region. The providers are the environment, the config and credentials
   files, `credential_process`, SSO (from the token cache), STS assume-role, web identity, ECS container
   credentials and instance metadata (IMDSv2). The default chain and the `CHAIN` values follow C++.
-- `secret/aws_secrets.rs` in `pintail-main` builds the secret, as `s3_secrets.rs` does for `config`:
+- `secret/aws_secrets.rs` in `pintaildb-main` builds the secret, as `s3_secrets.rs` does for `config`:
   `credential_chain` for `s3`, `r2`, `gcs`, `aws` and `rds`, and `none`. It also holds the `aws_default` storage
   with its lazy `__aws_default` and `__aws_default_s3` secrets, added on `LOAD aws`, and writes the region
   warning to the log.
@@ -522,9 +522,9 @@ of `pintail-main`.
   the secret from its `refresh_info` once and retries, unless `httpfs_enable_credential_refresh` is off.
   `load_aws_credentials()` gives C++'s "no longer supported" error.
 - Tests:
-  - `crates/pintail-aws/tests/chain.rs` covers each provider against fake files, a fixed environment and a local
+  - `crates/pintaildb-aws/tests/chain.rs` covers each provider against fake files, a fixed environment and a local
     mock of the metadata, container, STS and SSO endpoints;
-  - `crates/pintail/tests/aws.rs` covers the secret strings, the errors, the default secrets and a refresh.
+  - `crates/pintaildb/tests/aws.rs` covers the secret strings, the errors, the default secrets and a refresh.
 - The extension's own SQL tests, run through the runner with a fake HOME and the C++ system function names changed to
   `pintaildb_*` (22 files):
   - 5 pass: `aws_credential_chain_external_access`, `aws_default_secret_external_access`,
@@ -552,37 +552,37 @@ of `pintail-main`.
   - The `aws_default` storage is listed after the other storages.
 
 **Done, phase 376:** Azure Blob Storage and ADLS Gen2, ported from the C++ baseline's azure extension into the
-crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs and excel are).
+crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpfs and excel are).
 - File systems: `AzureBlobStorageFileSystem` (`az://`, `azure://`) and `AzureDfsStorageFileSystem` (`abfss://`,
   `abfs://`). They read in concurrent range GETs, glob over paged listings a path segment at a time (`**` only at
   the end for abfss, as in C++), and write: block blobs by Put Block and Put Block List (committed every
   `azure_write_staged_blocks_per_commit` blocks), DFS files by append and flush. They answer `file_exists`,
   `directory_exists`, stats and `remove_file`, and fill the metadata cache from listings.
 - The Blob and DFS REST calls, Shared Key signing, SAS tokens and Entra ID bearer tokens are written in the crate,
-  on `pintail-httpfs`'s HTTP client (no Azure SDK). Tokens: a service principal's secret or certificate (RS256
+  on `pintaildb-httpfs`'s HTTP client (no Azure SDK). Tokens: a service principal's secret or certificate (RS256
   JWT), workload identity, managed identity (IMDS and App Service), the Azure CLI, the environment, and
   `DefaultAzureCredential`'s chain; cached and refreshed five minutes before they expire.
 - `CREATE SECRET (TYPE azure)` with the providers `config` (connection string or account name),
   `credential_chain`, `managed_identity`, `service_principal` and `access_token`; their parameters, redaction
   and `secret_string` match C++'s. The 18 `azure_*` settings, with C++'s defaults.
-- Shared hooks changed: `pintail-httpfs`'s client has `PATCH` and a response's reason phrase; `SecretValues`
+- Shared hooks changed: `pintaildb-httpfs`'s client has `PATCH` and a response's reason phrase; `SecretValues`
   carries the secret's provider.
 - Core, to match C++: a remote path that is no file and has no glob is read as a directory (`FALLBACK_GLOB`, as
   local paths already were); `glob()` and `read_text`/`read_blob` raise a remote file system's errors instead of
   finding nothing; a quoted table name with a remote scheme asks that file system whether the file exists, so
   `FROM 'az://x'` gives the URL error.
 - Tests:
-  - `crates/pintail/tests/azure.rs` against `pintail_azure::test_server`, a mock account that checks every Shared
+  - `crates/pintaildb/tests/azure.rs` against `pintaildb_azure::test_server`, a mock account that checks every Shared
     Key signature and bearer token: reads, globs over paged listings, secrets and their output, block writes,
     ADLS Gen2, tokens of a service principal and a managed identity, and C++'s errors.
   - `tools/azurite/run.sh <azure extension checkout>` runs the extension's sqllogictest files against Azurite
     (3.35.0, on 127.0.0.1:28000). `azure_secret`, `azure_glob`, `azure_writes` and `azure_scope_and_full_path`
     pass; `azure`, `azure_etag`, `azure_vfs_ops` and `http` fail on one statement each, for the reasons below.
-  - The same queries in the pintail shell and in the C++ baseline's 2.0.1 CLI with the azure extension, against
+  - The same queries in the pintaildb shell and in the C++ baseline's 2.0.1 CLI with the azure extension, against
     Azurite, give the same output.
 - What differs from C++, and why:
   - No HTTP proxy: an `azure_http_proxy` setting or a secret's `http_proxy` is a "not supported yet" error.
-    `pintail-httpfs`'s client has no proxy support to reuse. The `test/sql/proxy` files need squid besides.
+    `pintaildb-httpfs`'s client has no proxy support to reuse. The `test/sql/proxy` files need squid besides.
   - No `Azure HTTP Stats` in EXPLAIN ANALYZE, and no HTTP logging: pintail's profiler and log have no hook for a
     file system's requests yet (`azure.test:51`, `azure_etag.test`, `http.test`, `fs_logs.test`,
     `http_log_redaction.test`).
@@ -612,7 +612,7 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
   (407), and keeps each connection's first request. The test server takes absolute-form targets.
 - Tests:
   - `proxies_parse_as_cpp_parses_them` in `client.rs` covers the parsing, its errors and the Basic credentials.
-  - `requests_go_through_the_http_proxy` in `crates/pintail/tests/httpfs.rs` covers SQL: plain HTTP in absolute
+  - `requests_go_through_the_http_proxy` in `crates/pintaildb/tests/httpfs.rs` covers SQL: plain HTTP in absolute
     form, a 407 then the settings' credentials, HTTPS through `CONNECT`, a secret's proxy and credentials, none
     after it is dropped, and the parse error.
   - `s3_requests_go_through_a_secret_s_proxy` covers an S3 secret's proxy.
@@ -629,12 +629,12 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
   - header values outside C++'s allow lists of request and response headers;
   - the URL's user info, and its query string or fragment.
   - `x-amz-server-side-encryption-customer-key` is redacted even when it is off, as `HTTPFSUtil::LogRequest` does.
-- How it reaches the client: `pintail-httpfs` cannot name the log manager, so `FileOpener::http_logger` gives it a
-  `pintail_common::file_system::HttpLogger`. `pintail_core::logging::HttpLog` implements it with the connection's
+- How it reaches the client: `pintaildb-httpfs` cannot name the log manager, so `FileOpener::http_logger` gives it a
+  `pintaildb_common::file_system::HttpLogger`. `pintaildb_core::logging::HttpLog` implements it with the connection's
   `LogTarget`, and `HttpParams.logger` carries it.
 - Tests:
-  - `crates/pintail-httpfs/src/log.rs` covers the URL redaction, the status names and the header redaction.
-  - `requests_are_logged_with_their_headers_redacted` in `crates/pintail/tests/httpfs.rs` covers SQL: timings, a
+  - `crates/pintaildb-httpfs/src/log.rs` covers the URL redaction, the status names and the header redaction.
+  - `requests_are_logged_with_their_headers_redacted` in `crates/pintaildb/tests/httpfs.rs` covers SQL: timings, a
     HEAD and the statuses, the redacted and plain values of a header, the URL, and `INVALID` once per attempt.
 - Left: a redirect is one attempt, logged with the URL first asked for, as curl follows it inside one request.
 
@@ -644,11 +644,11 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
   each time with all its retries. C++ opens it once.
 - `try_plain_file_size` now opens a remote file once for its size and returns the open's error, which is the error
   the read would fail with. Local files are unchanged, and the scan's own callers keep `streamed_size`.
-- `a_csv_file_is_asked_for_once` in `crates/pintail/tests/httpfs.rs` counts one HEAD for a missing file and one
+- `a_csv_file_is_asked_for_once` in `crates/pintaildb/tests/httpfs.rs` counts one HEAD for a missing file and one
   for a file that is there. The HTTP logging test now expects exactly three attempts with `http_retries = 2`, as
   C++'s `http_log_timing.test` does.
 
-**Done, phase 398:** object versions, as C++'s `HTTPObjectVersion` keeps them (`crates/pintail-httpfs/src/s3/version.rs`).
+**Done, phase 398:** object versions, as C++'s `HTTPObjectVersion` keeps them (`crates/pintaildb-httpfs/src/s3/version.rs`).
 - The metadata cache keeps the version a store served (`CachedMetadata.object_version`), so the database's cache
   carries it across queries.
 - S3 answers with `x-amz-version-id`. With `s3_version_id_pinning` (a new setting, off by default), a handle keeps
@@ -666,7 +666,7 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
 - Tests:
   - `version.rs` covers parsing, the provider rules and the version tag.
   - `s3_version_id_pinning_reads_the_version_a_file_was_opened_at` and `gcs_reads_check_the_generation_they_opened`
-    in `crates/pintail/tests/s3.rs` cover SQL.
+    in `crates/pintaildb/tests/s3.rs` cover SQL.
 - Left: choosing a version in the URL (`?s3_version_id=`, `?gcs_generation=`), which is one of C++'s URL parameters
   (`s3_enable_deprecated_url_parameters`), not taken here (done in phase 399). A cached copy of a whole file is not
   checked against the version (`ValidateCachedFile`).
@@ -688,7 +688,7 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
   (`LegacyURLBehaviorHint`).
 - Tests:
   - `auth.rs` and `url.rs` cover parsing, overrides and errors.
-  - `url_parameters_override_secrets_and_choose_versions` in `crates/pintail/tests/s3.rs` covers SQL: the hint,
+  - `url_parameters_override_secrets_and_choose_versions` in `crates/pintaildb/tests/s3.rs` covers SQL: the hint,
     a URL's key over a wrong secret, a chosen version, globs, the write and glob refusals, and the lock.
 - Left: SSE-C (`s3_sse_c_key`) (done in phase 401); `endpoint_from_url` does not exempt the request from
   `allowed_paths` checks, as remote paths are not checked against them here.
@@ -709,13 +709,14 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
 - Tests:
   - `sse_c_keys_are_checked_and_sent_with_object_requests` in `auth.rs` covers C++'s test keys and digests, the bad
     keys, the URL parameter, the checks and the signed headers.
-  - `sse_c_keys_go_with_object_requests_only` in `crates/pintail/tests/s3.rs` covers SQL over TLS: the secret's
+  - `sse_c_keys_go_with_object_requests_only` in `crates/pintaildb/tests/s3.rs` covers SQL over TLS: the secret's
     display and refusals, reads, a PUT, a multipart upload, a glob and an overwrite with the key on exactly the
     object requests, the log, the checks with no request sent, and the URL's key over none, over a secret's, and
     cleared.
 - Left: credential refresh, which would rebuild these headers with a refreshed key, is not ported for the S3 secrets
   that take a key (`REFRESH` is refused; phase 375 refreshes `credential_chain` secrets, which take none, and a URL's
-  key is read again with the refreshed secret); a secret's key is not tried against a real S3 or MinIO.
+  key is read again with the refreshed secret) (done in phase 444); a secret's key is not tried against a real S3 or
+  MinIO.
 
 **Done, phase 414:** `s3_url_scheme_aliases`, schemes served as plain S3 (`S3UrlScheme`'s aliases).
 - The setting is a `VARCHAR[]` of the database, `[]` by default. A SET is checked as C++'s `NormalizeAliases` does:
@@ -735,7 +736,7 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
 - Tests:
   - `scheme_aliases_are_checked_matched_and_need_an_endpoint` in `auth.rs` covers normalising, the refusals, the
     filter, matching and the endpoint rule.
-  - `url_scheme_aliases_are_served_as_s3` in `crates/pintail/tests/s3.rs` covers SQL: no routing before the setting,
+  - `url_scheme_aliases_are_served_as_s3` in `crates/pintaildb/tests/s3.rs` covers SQL: no routing before the setting,
     reads, a glob and a write signed with the alias's secret, the default scope, `which_secret`, every refusal, the
     scope, another connection and another database, the endpoint errors, and RESET and `[]`.
 - Left: an S3 secret for an alias needs `SCOPE`, as in C++; scopes compare case-sensitively, so `OSS://` routes but
@@ -756,7 +757,7 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
   no longer matches the file `a`).
 - Tests:
   - `keys_match_as_cpp_matches_them` in `glob.rs` covers both modes of `Match`.
-  - `globs_list_by_directory_when_directories_are_dense` in `crates/pintail/tests/s3.rs` covers SQL against the test
+  - `globs_list_by_directory_when_directories_are_dense` in `crates/pintaildb/tests/s3.rs` covers SQL against the test
     server, which now answers `delimiter=/` with common prefixes: the listing by directory, a directory the pattern
     cannot match left alone, listings at once, the same files flat with `s3_list_concurrency = 4` and with
     `s3_allow_recursive_globbing = false`, the setting's refusals, and a throttled directory listed once more, or
@@ -765,9 +766,31 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
   here, only the HTTP log); C++ gives the files a glob found the region S3 redirected it to (`s3_region`), which
   opening each one learns again here; C++ expands a glob lazily, a page at a time, where this lists it whole.
 
+**Done, phase 444:** refresh of the `config` secrets, which hold a key (`S3SecretBuilder::SetRefresh` and
+`SetRefreshInfo` of `create_secret_functions.cpp`).
+- `REFRESH` (any value) keeps the options the secret was made with as its `refresh_info`, and sets `refresh=auto`;
+  `REFRESH_INFO MAP {...}` keeps others. Both at once is C++'s "Can not set `refresh` and `refresh_info` at the
+  same time" (`REFRESH` only counts when it is `auto`). A `refresh_info` with `SSE_C_KEY` in it is redacted.
+- When S3 refuses the key, phase 375's refresh makes the secret again from `refresh_info`, now without binding the
+  options, as C++'s `SecretManager::CreateSecret` does not: they reach the provider as given, so an unknown one is
+  the provider's error inside the refresh's. The refreshed secret replaces the old one where it is stored, a
+  persistent one in its file.
+- A refresh that changed a key of `CredentialMaterialKeys` is logged at INFO: `Successfully refreshed secret: "s1",
+  new key_id: ...`. The secret's name is quoted in that and in the refresh's error, as C++ prints an `Identifier`.
+- A 400 whose S3 error code is `ExpiredToken`, `InvalidToken` or `TokenRefreshRequired` refreshes too
+  (`IsAuthRefreshStatus`), as a 401 or 403 does; any other 400 does not.
+- Tests: `config_secrets_refresh_when_s3_refuses_their_key` in `crates/pintaildb/tests/s3.rs`, after C++'s
+  `secret_refresh.test` and `secret_refresh_persistent.test` (their S3 server is the test server here): a secret
+  wrong at first and right once refreshed, with its log; `REFRESH 1`, refused again and not logged; a
+  `REFRESH_INFO` the provider refuses; the conflict; a redacted `refresh_info`; the 400 codes on a read and a glob's
+  listing, and a 400 that is not one of them; a persistent secret refreshed in its file and read again by a new
+  database. The test server can answer a stale key with a 400 and a chosen code.
+- Left: C++'s unit tests of a refresh racing a region correction, a refreshed endpoint's bulk delete limits, and one
+  refresh shared by stale handles, which need its mock server's hooks; `RemoveFiles` grouping by refresh identity.
+
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not
-needed first: the trait sits in `pintail-common`, below every module that uses it.
+needed first: the trait sits in `pintaildb-common`, below every module that uses it.
 
 ## 7. Open questions
 

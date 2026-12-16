@@ -35,7 +35,11 @@ Catalog Error: Pragma Function with name no_such_pragma does not exist!
 The examples on this page use this table:
 
 ```sql
-CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, price DECIMAL(8, 2) DEFAULT 0);
+CREATE TABLE items (
+    id INTEGER PRIMARY KEY,
+    name VARCHAR NOT NULL,
+    price DECIMAL(8, 2) DEFAULT 0
+);
 INSERT INTO items VALUES (1, 'pen', 1.50), (2, 'book', 12.00);
 ```
 
@@ -151,7 +155,7 @@ SELECT database_name, internal, readonly FROM pintaildb_databases();
 
 `PRAGMA functions` lists every scalar and aggregate function with its parameter types, return type and whether it
 has side effects, one row per signature. It is long; `pintaildb_functions()` has the same and more, and can be
-filtered. See the [function reference](../functions/README.md).
+filtered. See the [function reference](../functions/index.html).
 
 ```sql,no-run
 PRAGMA functions;
@@ -211,7 +215,8 @@ used, free), the size of its write-ahead log, the memory in use and the memory l
 file, so its sizes are 0. The table function is `pragma_database_size`.
 
 ```sql
-SELECT database_name, database_size, block_size, wal_size FROM pragma_database_size();
+SELECT database_name, database_size, block_size, wal_size
+FROM pragma_database_size();
 ```
 
 ```text
@@ -303,7 +308,7 @@ PRAGMA version;
 │ library_version │ source_id │    codename     │
 │     varchar     │  varchar  │     varchar     │
 ├─────────────────┼───────────┼─────────────────┤
-│ v1.0.0          │ pintail   │ Unknown Version │
+│ v0.1.3          │ pintaildb │ Unknown Version │
 └─────────────────┴───────────┴─────────────────┘
 ```
 
@@ -329,7 +334,7 @@ PRAGMA user_agent;
 │         user_agent          │
 │           varchar           │
 ├─────────────────────────────┤
-│ pintaildb/v1.0.0(osx_arm64) │
+│ pintaildb/v0.1.3(osx_arm64) │
 └─────────────────────────────┘
 ```
 
@@ -379,7 +384,7 @@ PRAGMA disable_profiling;
 ## Benchmark queries
 
 `PRAGMA tpch(n)` runs query `n` (1 to 22) of the TPC-H benchmark on the tables `CALL dbgen(sf = ...)` made.
-`tpch_queries()` lists the text of the queries.
+`tpch_queries()` lists the text of the queries. See [Benchmarks](../more/benchmarks.md) for more.
 
 ```sql,no-run
 CALL dbgen(sf = 0.01);

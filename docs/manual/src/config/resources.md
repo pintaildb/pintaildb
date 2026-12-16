@@ -114,7 +114,9 @@ This GROUP BY has 300,000 groups, more than 10 MB of memory holds, and still run
 ```sql
 SET memory_limit = '10MB';
 SELECT count(*) AS groups, sum(total) AS total
-FROM (SELECT i % 300000 AS g, sum(i) AS total FROM range(1000000) t(i) GROUP BY g);
+FROM (
+    SELECT i % 300000 AS g, sum(i) AS total FROM range(1000000) t(i) GROUP BY g
+);
 ```
 
 ```text
@@ -157,7 +159,9 @@ value turns spilling off: a query that does not fit in memory then fails.
 ```sql
 SET temp_directory = '';
 SELECT count(*) AS groups, sum(total) AS total
-FROM (SELECT i % 300000 AS g, sum(i) AS total FROM range(1000000) t(i) GROUP BY g);
+FROM (
+    SELECT i % 300000 AS g, sum(i) AS total FROM range(1000000) t(i) GROUP BY g
+);
 ```
 
 ```text,no-check
@@ -184,7 +188,9 @@ would pass the cap fails:
 ```sql
 SET max_temp_directory_size = '1KB';
 SELECT count(*) AS groups, sum(total) AS total
-FROM (SELECT i % 300000 AS g, sum(i) AS total FROM range(1000000) t(i) GROUP BY g);
+FROM (
+    SELECT i % 300000 AS g, sum(i) AS total FROM range(1000000) t(i) GROUP BY g
+);
 ```
 
 ```text,no-check
@@ -211,7 +217,9 @@ blocks it can read again from the file, and the operators then spill.
 `pragma_database_size()` (see [PRAGMA statements](pragmas.md)) shows the memory in use and the limit.
 
 ```sql
-SELECT tag, memory_usage_bytes, temporary_storage_bytes FROM pintaildb_memory() LIMIT 4;
+SELECT tag, memory_usage_bytes, temporary_storage_bytes
+FROM pintaildb_memory()
+LIMIT 4;
 ```
 
 ```text,no-check
@@ -256,4 +264,4 @@ for queries with a LIMIT. Use ORDER BY when the order matters.
 - For data larger than memory, make sure `temp_directory` is on a disk with room, and set `max_temp_directory_size` if
   that disk is shared.
 - To set these for every session of the shell, put the `SET` statements in `~/.pintaildbrc` (see
-  [The pintail shell](../interfaces/shell.md)).
+  [The pintaildb shell](../interfaces/shell.md)).

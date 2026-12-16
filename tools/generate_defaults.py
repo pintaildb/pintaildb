@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates crates/pintail-core/src/catalog/defaults_table.rs from the PintailDB checkout.
+"""Generates crates/pintaildb-core/src/catalog/defaults_table.rs from the PintailDB checkout.
 
 The default views, macros and table macros are SQL in the initializer arrays of
 cpp-baseline/src/catalog/default/default_{views,functions,table_functions}.cpp; this reads those
@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PINTAILDB = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT.parent / "pintaildb")
-OUTPUT = ROOT / "crates/pintail-core/src/catalog/defaults_table.rs"
+OUTPUT = ROOT / "crates/pintaildb-core/src/catalog/defaults_table.rs"
 
 ESCAPES = {"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\", "r": "\r", "0": "\0"}
 

@@ -7,18 +7,18 @@ Functions on STRUCT values. The result of each example is shown under it.
 
 | Function | Description |
 |---|---|
-| [`remap_struct`](#remap_struct) | Map a struct to another struct type, potentially re-ordering, renaming and casting members and filling in defaults for missing values |
-| [`row`](#row) | Create an unnamed STRUCT (tuple) containing the argument values. |
-| [`struct_concat`](#struct_concat) | Merge the multiple STRUCTs into a single STRUCT. |
-| [`struct_contains`](#struct_contains) | Check if an unnamed STRUCT contains the value. |
-| [`struct_extract`](#struct_extract) | Extract the named entry from the STRUCT. |
-| [`struct_extract_at`](#struct_extract_at) | Extract the entry from the STRUCT by position (starts at 1!). |
-| [`struct_insert`](#struct_insert) | Adds field(s)/value(s) to an existing STRUCT with the argument values. |
-| [`struct_keys`](#struct_keys) | Returns the field names of a STRUCT as a list |
-| [`struct_pack`](#struct_pack) | Create a STRUCT containing the argument values. |
-| [`struct_position`](#struct_position) | Get the position of the entry in an unnamed STRUCT, starting at 1. |
-| [`struct_update`](#struct_update) | Changes field(s)/value(s) to an existing STRUCT with the argument values. |
-| [`struct_values`](#struct_values) | Returns the field values of a STRUCT as an UnnamedStruct |
+| [`remap_struct`](#remap_struct) | Converts `input` to the `STRUCT` type of `target_type`. |
+| [`row`](#row) | Builds an unnamed `STRUCT` (a tuple) with one field per argument. |
+| [`struct_concat`](#struct_concat) | Joins the fields of all the given `STRUCT`s into one `STRUCT`, in argument order. |
+| [`struct_contains`](#struct_contains) | `true` when one of the fields of the unnamed `STRUCT` `struct` equals `entry`. |
+| [`struct_extract`](#struct_extract) | Returns the field called `entry` from `struct`. |
+| [`struct_extract_at`](#struct_extract_at) | Returns the field of `struct` at the 1-based position `index`. |
+| [`struct_insert`](#struct_insert) | Returns `struct` with new fields appended, given as `name := value` arguments. |
+| [`struct_keys`](#struct_keys) | The field names of `struct`, as a list of `VARCHAR`. |
+| [`struct_pack`](#struct_pack) | Builds a `STRUCT` from `name := value` arguments; each name becomes a field holding its value. |
+| [`struct_position`](#struct_position) | The 1-based position of the first field of the unnamed `STRUCT` `struct` that equals `entry`, or `NULL` if none does. |
+| [`struct_update`](#struct_update) | Returns `struct` with fields set from `name := value` arguments: existing fields get the new value, and names not yet present are added at the end. |
+| [`struct_values`](#struct_values) | The field values of `struct`, as an unnamed `STRUCT` (a tuple) with the names dropped. |
 
 ## remap_struct
 
@@ -26,14 +26,17 @@ Functions on STRUCT values. The result of each example is shown under it.
 remap_struct(input ANY, target_type ANY, mapping ANY, defaults ANY) → ANY
 ```
 
-Map a struct to another struct type, potentially re-ordering, renaming and casting members and filling in defaults for missing values
+Converts `input` to the `STRUCT` type of `target_type`. `mapping` says which source field fills each target field (fields can be renamed, reordered and cast), and `defaults` gives values for target fields that have no source; every target field must be covered by one or the other.
 
 ```sql
-SELECT remap_struct({'i': 1, 'j': 2}, NULL::ROW(v1 INT, v2 INT, v3 INT), {'v1': 'j', 'v3': 'i'}, {'v2': NULL::INTEGER});
+SELECT remap_struct(
+    {'x': 1, 'y': 2}, NULL::STRUCT(b INTEGER, a BIGINT, c VARCHAR),
+    {'a': 'x', 'b': 'y'}, {'c': 'none'}
+);
 ```
 
 ```text
-{'v1': 2, 'v2': NULL, 'v3': 1}
+{'b': 2, 'a': 1, 'c': none}
 ```
 
 ## row
@@ -42,10 +45,14 @@ SELECT remap_struct({'i': 1, 'j': 2}, NULL::ROW(v1 INT, v2 INT, v3 INT), {'v1': 
 row() → TUPLE
 ```
 
-Create an unnamed STRUCT (tuple) containing the argument values.
+Builds an unnamed `STRUCT` (a tuple) with one field per argument.
 
-```sql,no-run
-SELECT row(i, i % 4, i / 4);
+```sql
+SELECT row('a', 2, true);
+```
+
+```text
+(a, 2, true)
 ```
 
 ## struct_concat
@@ -54,14 +61,14 @@ SELECT row(i, i % 4, i / 4);
 struct_concat() → STRUCT
 ```
 
-Merge the multiple STRUCTs into a single STRUCT.
+Joins the fields of all the given `STRUCT`s into one `STRUCT`, in argument order. A field name that appears twice is an error.
 
 ```sql
-SELECT struct_concat(struct_pack(i := 4), struct_pack(s := 'string'));
+SELECT struct_concat({'a': 1}, {'b': 'two'}, {'c': 3.5});
 ```
 
 ```text
-{'i': 4, 's': string}
+{'a': 1, 'b': two, 'c': 3.5}
 ```
 
 ## struct_contains
@@ -70,12 +77,12 @@ SELECT struct_concat(struct_pack(i := 4), struct_pack(s := 'string'));
 struct_contains(struct TUPLE, entry ANY) → BOOLEAN
 ```
 
-Check if an unnamed STRUCT contains the value.
+`true` when one of the fields of the unnamed `STRUCT` `struct` equals `entry`. Named structs are rejected.
 
 Also: `struct_has`.
 
 ```sql
-SELECT struct_contains(ROW(3, 3, 0), 3);
+SELECT struct_contains(row(1, 2, 3), 2);
 ```
 
 ```text
@@ -89,14 +96,14 @@ struct_extract(struct STRUCT, entry VARCHAR) → ANY
 struct_extract(tuple TUPLE, index BIGINT) → ANY
 ```
 
-Extract the named entry from the STRUCT.
+Returns the field called `entry` from `struct`. Field names are matched without regard to case; an unknown name is a binder error.
 
 ```sql
-SELECT struct_extract({'i': 3, 'v2': 3, 'v3': 0}, 'i');
+SELECT struct_extract({'name': 'ann', 'age': 31}, 'age');
 ```
 
 ```text
-3
+31
 ```
 
 ## struct_extract_at
@@ -105,14 +112,14 @@ SELECT struct_extract({'i': 3, 'v2': 3, 'v3': 0}, 'i');
 struct_extract_at(struct STRUCT, index BIGINT) → ANY
 ```
 
-Extract the entry from the STRUCT by position (starts at 1!).
+Returns the field of `struct` at the 1-based position `index`. A position out of range is a binder error.
 
 ```sql
-SELECT struct_extract_at({'i': 3, 'v2': 3, 'v3': 0}, 2);
+SELECT struct_extract_at({'name': 'ann', 'age': 31}, 2);
 ```
 
 ```text
-3
+31
 ```
 
 ## struct_insert
@@ -121,14 +128,14 @@ SELECT struct_extract_at({'i': 3, 'v2': 3, 'v3': 0}, 2);
 struct_insert(struct ANY) → STRUCT
 ```
 
-Adds field(s)/value(s) to an existing STRUCT with the argument values. The entry name(s) will be the bound variable name(s)
+Returns `struct` with new fields appended, given as `name := value` arguments. A name the struct already has is an error.
 
 ```sql
-SELECT struct_insert({'a': 1}, b := 2);
+SELECT struct_insert({'id': 7}, tag := 'new', score := 9.5);
 ```
 
 ```text
-{'a': 1, 'b': 2}
+{'id': 7, 'tag': new, 'score': 9.5}
 ```
 
 ## struct_keys
@@ -137,14 +144,14 @@ SELECT struct_insert({'a': 1}, b := 2);
 struct_keys(struct ANY) → VARCHAR[]
 ```
 
-Returns the field names of a STRUCT as a list
+The field names of `struct`, as a list of `VARCHAR`.
 
 ```sql
-SELECT struct_keys({'a': 1, 'b': 2});
+SELECT struct_keys({'id': 7, 'note': 'a'});
 ```
 
 ```text
-[a, b]
+[id, note]
 ```
 
 ## struct_pack
@@ -153,14 +160,14 @@ SELECT struct_keys({'a': 1, 'b': 2});
 struct_pack() → STRUCT
 ```
 
-Create a STRUCT containing the argument values. The entry name will be the bound variable name.
+Builds a `STRUCT` from `name := value` arguments; each name becomes a field holding its value.
 
 ```sql
-SELECT struct_pack(i := 4, s := 'string');
+SELECT struct_pack(city := 'Oslo', zip := '0150');
 ```
 
 ```text
-{'i': 4, 's': string}
+{'city': Oslo, 'zip': 0150}
 ```
 
 ## struct_position
@@ -169,16 +176,16 @@ SELECT struct_pack(i := 4, s := 'string');
 struct_position(struct TUPLE, entry ANY) → INTEGER
 ```
 
-Get the position of the entry in an unnamed STRUCT, starting at 1.
+The 1-based position of the first field of the unnamed `STRUCT` `struct` that equals `entry`, or `NULL` if none does.
 
 Also: `struct_indexof`.
 
 ```sql
-SELECT struct_position(ROW(3, 3, 0), 3);
+SELECT struct_position(row('x', 'y', 'x'), 'y');
 ```
 
 ```text
-1
+2
 ```
 
 ## struct_update
@@ -187,14 +194,14 @@ SELECT struct_position(ROW(3, 3, 0), 3);
 struct_update(struct ANY) → STRUCT
 ```
 
-Changes field(s)/value(s) to an existing STRUCT with the argument values. The entry name(s) will be the bound variable name(s)
+Returns `struct` with fields set from `name := value` arguments: existing fields get the new value, and names not yet present are added at the end.
 
 ```sql
-SELECT struct_update({'a': 1}, a := 2);
+SELECT struct_update({'id': 7, 'n': 'a'}, n := 'b');
 ```
 
 ```text
-{'a': 2}
+{'id': 7, 'n': b}
 ```
 
 ## struct_values
@@ -203,12 +210,12 @@ SELECT struct_update({'a': 1}, a := 2);
 struct_values(struct STRUCT) → TUPLE
 ```
 
-Returns the field values of a STRUCT as an UnnamedStruct
+The field values of `struct`, as an unnamed `STRUCT` (a tuple) with the names dropped.
 
 ```sql
-SELECT struct_values({'a': 1, 'b': 'world'});
+SELECT struct_values({'id': 7, 'note': 'a'});
 ```
 
 ```text
-(1, world)
+(7, a)
 ```

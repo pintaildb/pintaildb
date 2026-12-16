@@ -7,70 +7,70 @@ Aggregate functions: they combine the values of many rows into one, with GROUP B
 
 | Function | Description |
 |---|---|
-| [`any_value`](#any_value) | Returns the first non-NULL value from arg. |
-| [`approx_count_distinct`](#approx_count_distinct) | Computes the approximate count of distinct elements using HyperLogLog. |
-| [`approx_quantile`](#approx_quantile) | Computes the approximate quantile using T-Digest. |
-| [`approx_top_k`](#approx_top_k) | Finds the k approximately most occurring values in the data set |
-| [`arg_max`](#arg_max) | Finds the row with the maximum val. |
-| [`arg_max_null`](#arg_max_null) | Finds the row with the maximum val. |
-| [`arg_max_nulls_last`](#arg_max_nulls_last) | Finds the rows with N maximum vals, including nulls. |
-| [`arg_min`](#arg_min) | Finds the row with the minimum val. |
-| [`arg_min_null`](#arg_min_null) | Finds the row with the minimum val. |
-| [`arg_min_nulls_last`](#arg_min_nulls_last) | Finds the rows with N minimum vals, including nulls. |
-| [`avg`](#avg) | Calculates the average value for all tuples in x. |
-| [`bit_and`](#bit_and) | Returns the bitwise AND of all bits in a given expression. |
-| [`bit_or`](#bit_or) | Returns the bitwise OR of all bits in a given expression. |
-| [`bit_xor`](#bit_xor) | Returns the bitwise XOR of all bits in a given expression. |
-| [`bitstring_agg`](#bitstring_agg) | Returns a bitstring with bits set for each distinct value. |
-| [`bool_and`](#bool_and) | Returns TRUE if every input value is TRUE, otherwise FALSE. |
-| [`bool_or`](#bool_or) | Returns TRUE if any input value is TRUE, otherwise FALSE. |
-| [`combine_aggr`](#combine_aggr) | Combines exported aggregate states |
-| [`corr`](#corr) | Returns the correlation coefficient for non-NULL pairs in a group. |
-| [`count`](#count) | Returns the number of non-NULL values in arg. |
-| [`count_if`](#count_if) | Counts the total number of TRUE values for a boolean column |
+| [`any_value`](#any_value) | Picks a value of `arg` from the group, skipping `NULL`s: the first non-`NULL` value in input order, or in the order given by an `ORDER BY` inside the call. |
+| [`approx_count_distinct`](#approx_count_distinct) | Estimates how many distinct non-`NULL` values the input has, using a HyperLogLog sketch. |
+| [`approx_quantile`](#approx_quantile) | Estimates the `pos` quantile of `x` with a T-Digest sketch; `pos` is between 0 and 1. |
+| [`approx_top_k`](#approx_top_k) | Returns a `LIST` of the `k` values of `val` that appear most often, most frequent first. |
+| [`arg_max`](#arg_max) | Returns `arg` from the row where `val` is largest. |
+| [`arg_max_null`](#arg_max_null) | Returns `arg` from the row where `val` is largest. |
+| [`arg_max_nulls_last`](#arg_max_nulls_last) | Returns `arg` from the row with the largest `val`, keeping rows whose `arg` is `NULL` and sorting `NULL` values of `val` after all others. |
+| [`arg_min`](#arg_min) | Returns `arg` from the row where `val` is smallest. |
+| [`arg_min_null`](#arg_min_null) | Returns `arg` from the row where `val` is smallest. |
+| [`arg_min_nulls_last`](#arg_min_nulls_last) | Returns `arg` from the row with the smallest `val`, keeping rows whose `arg` is `NULL` and sorting `NULL` values of `val` after all others. |
+| [`avg`](#avg) | The arithmetic mean of the non-`NULL` values of `x`. |
+| [`bit_and`](#bit_and) | Combines all non-`NULL` values of `arg` with bitwise AND, so a bit is set in the result only when it is set in every value. |
+| [`bit_or`](#bit_or) | Combines all non-`NULL` values of `arg` with bitwise OR, so a bit is set in the result when it is set in any value. |
+| [`bit_xor`](#bit_xor) | Combines all non-`NULL` values of `arg` with bitwise exclusive OR. |
+| [`bitstring_agg`](#bitstring_agg) | Builds a `BIT` string with one bit per possible integer value, setting the bits of the values that occur in `arg`. |
+| [`bool_and`](#bool_and) | `TRUE` when every non-`NULL` value of `arg` is `TRUE`, `FALSE` when at least one is `FALSE`, and `NULL` when there are no non-`NULL` values. |
+| [`bool_or`](#bool_or) | `TRUE` when at least one value of `arg` is `TRUE`, `FALSE` when all non-`NULL` values are `FALSE`, and `NULL` when there are no non-`NULL` values. |
+| [`combine_aggr`](#combine_aggr) | Merges aggregate states (as produced with `EXPORT_STATE`) into one state of the same aggregate. |
+| [`corr`](#corr) | Pearson's correlation coefficient of `y` and `x`, from -1 to 1, computed over the rows where both are non-`NULL`. |
+| [`count`](#count) | The number of rows in which `arg` is not `NULL`. |
+| [`count_if`](#count_if) | The number of rows where the `BOOLEAN` `arg` is `TRUE`; `FALSE` and `NULL` are not counted. |
 | [`count_star`](#count_star) |  |
-| [`covar_pop`](#covar_pop) | Returns the population covariance of input values. |
-| [`covar_samp`](#covar_samp) | Returns the sample covariance for non-NULL pairs in a group. |
-| [`decimal_average`](#decimal_average) | Computes the average of a DECIMAL column using exact integer arithmetic with banker's rounding. |
-| [`entropy`](#entropy) | Returns the log-2 entropy of count input-values. |
-| [`favg`](#favg) | Calculates the average using a more accurate floating point summation (Kahan Sum) |
-| [`first`](#first) | Returns the first value (NULL or non-NULL) from arg. |
+| [`covar_pop`](#covar_pop) | The population covariance of `y` and `x` (divides by the number of pairs). |
+| [`covar_samp`](#covar_samp) | The sample covariance of `y` and `x` (divides by the number of pairs minus one). |
+| [`decimal_average`](#decimal_average) | Averages a `DECIMAL` input exactly, with integer arithmetic, rounding half to even. |
+| [`entropy`](#entropy) | The Shannon entropy, in bits (log base 2), of how often each distinct value of `x` occurs. |
+| [`favg`](#favg) | The mean of `x`, summed with Kahan compensated summation so that rounding errors in floating-point input do not build up. |
+| [`first`](#first) | Returns `arg` from the first row of the group, even when that value is `NULL`. |
 | [`geomean`](#geomean) | Calculates the geometric mean of the values in `x`: the n-th root of their product. |
-| [`histogram`](#histogram) | Returns a LIST of STRUCTs with the fields bucket and count. |
-| [`histogram_exact`](#histogram_exact) | Returns a LIST of STRUCTs with the fields bucket and count matching the buckets exactly. |
-| [`kahan_sum`](#kahan_sum) | Calculates the sum using a more accurate floating point summation (Kahan Sum). |
-| [`kurtosis`](#kurtosis) | Returns the excess kurtosis (Fisher’s definition) of all input values, with a bias correction according to the sample size |
-| [`kurtosis_pop`](#kurtosis_pop) | Returns the excess kurtosis (Fisher’s definition) of all input values, without bias correction |
-| [`last`](#last) | Returns the last value of a column. |
-| [`list`](#list) | Returns a LIST containing all the values of a column. |
-| [`mad`](#mad) | Returns the median absolute deviation for the values within x. |
-| [`max`](#max) | Returns the maximum value present in arg. |
-| [`median`](#median) | Returns the middle value of the set. |
-| [`min`](#min) | Returns the minimum value present in arg. |
-| [`mode`](#mode) | Returns the most frequent value for the values within x. |
-| [`product`](#product) | Calculates the product of all tuples in arg. |
-| [`quantile_cont`](#quantile_cont) | Returns the interpolated quantile number between 0 and 1 . |
-| [`quantile_disc`](#quantile_disc) | Returns the exact quantile number between 0 and 1 . |
-| [`regr_avgx`](#regr_avgx) | Returns the average of the independent variable for non-NULL pairs in a group, where x is the independent variable and y is the dependent variable. |
-| [`regr_avgy`](#regr_avgy) | Returns the average of the dependent variable for non-NULL pairs in a group, where x is the independent variable and y is the dependent variable. |
-| [`regr_count`](#regr_count) | Returns the number of non-NULL number pairs in a group. |
-| [`regr_intercept`](#regr_intercept) | Returns the intercept of the univariate linear regression line for non-NULL pairs in a group. |
-| [`regr_r2`](#regr_r2) | Returns the coefficient of determination for non-NULL pairs in a group. |
-| [`regr_slope`](#regr_slope) | Returns the slope of the linear regression line for non-NULL pairs in a group. |
+| [`histogram`](#histogram) | Counts how often each value of `arg` occurs and returns a `MAP` from value to count. |
+| [`histogram_exact`](#histogram_exact) | Counts the values of `arg` that equal each entry of `bins` and returns a `MAP` from bin to count. |
+| [`kahan_sum`](#kahan_sum) | The sum of `arg` as a `DOUBLE`, computed with Kahan compensated summation to limit floating-point rounding error. |
+| [`kurtosis`](#kurtosis) | The sample excess kurtosis of `x` (Fisher's definition, so a normal distribution gives 0), with a correction for sample size. |
+| [`kurtosis_pop`](#kurtosis_pop) | The population excess kurtosis of `x` (Fisher's definition, normal distribution = 0), with no sample-size correction. |
+| [`last`](#last) | Returns `arg` from the last row of the group, `NULL` included. |
+| [`list`](#list) | Gathers every value of `arg`, `NULL`s included, into a `LIST`. |
+| [`mad`](#mad) | The median absolute deviation of `x`: the median of each value's distance from the median. |
+| [`max`](#max) | The largest value of `arg` in the group, ignoring `NULL`s. |
+| [`median`](#median) | The middle value of `x`, ignoring `NULL`s. |
+| [`min`](#min) | The smallest value of `arg` in the group, ignoring `NULL`s. |
+| [`mode`](#mode) | The value of `x` that occurs most often, ignoring `NULL`s. |
+| [`product`](#product) | Multiplies all non-`NULL` values of `arg` together and returns the result as a `DOUBLE`. |
+| [`quantile_cont`](#quantile_cont) | The `quantile` of `x` (a fraction from 0 to 1), interpolated linearly between the two nearest input values. |
+| [`quantile_disc`](#quantile_disc) | The exact `quantile` of `x` (a fraction from 0 to 1), taken as an actual input value without interpolation. |
+| [`regr_avgx`](#regr_avgx) | The mean of `x` over the rows where both `y` and `x` are non-`NULL`. |
+| [`regr_avgy`](#regr_avgy) | The mean of `y` over the rows where both `y` and `x` are non-`NULL`. |
+| [`regr_count`](#regr_count) | How many rows have both `y` and `x` non-`NULL`. |
+| [`regr_intercept`](#regr_intercept) | The point where the least-squares line fitted to (`x`, `y`) crosses the y axis, using only rows where both are non-`NULL`. |
+| [`regr_r2`](#regr_r2) | The coefficient of determination (R squared) of the least-squares line fitted to (`x`, `y`), using only rows where both are non-`NULL`. |
+| [`regr_slope`](#regr_slope) | The slope of the least-squares line fitted to (`x`, `y`), using only rows where both are non-`NULL`. |
 | [`regr_sxx`](#regr_sxx) |  |
-| [`regr_sxy`](#regr_sxy) | Returns the population covariance of input values |
+| [`regr_sxy`](#regr_sxy) | The sum of products of the deviations of `x` and `y` from their means, over rows where both are non-`NULL` (`regr_count` times `covar_pop`). |
 | [`regr_syy`](#regr_syy) |  |
-| [`reservoir_quantile`](#reservoir_quantile) | Gives the approximate quantile using reservoir sampling, the sample size is optional and uses 8192 as a default size. |
-| [`sem`](#sem) | Returns the standard error of the mean |
-| [`skewness`](#skewness) | Returns the skewness of all input values. |
-| [`stddev_pop`](#stddev_pop) | Returns the population standard deviation. |
-| [`stddev_samp`](#stddev_samp) | Returns the sample standard deviation |
-| [`string_agg`](#string_agg) | Concatenates the column string values with an optional separator. |
-| [`sum`](#sum) | Calculates the sum value for all tuples in arg. |
-| [`sum_no_overflow`](#sum_no_overflow) | Internal only. |
-| [`var_pop`](#var_pop) | Returns the population variance. |
-| [`var_samp`](#var_samp) | Returns the sample variance of all input values. |
-| [`variant_group_object`](#variant_group_object) | Returns a VARIANT object containing all key, value pairs in the aggregation. |
+| [`reservoir_quantile`](#reservoir_quantile) | Estimates the `quantile` of `x` from a reservoir sample of the input. |
+| [`sem`](#sem) | The standard error of the mean of `x`: the population standard deviation divided by the square root of the number of values. |
+| [`skewness`](#skewness) | The sample skewness of `x`: how lopsided the distribution is around its mean. |
+| [`stddev_pop`](#stddev_pop) | The population standard deviation of `x`, i.e. |
+| [`stddev_samp`](#stddev_samp) | The sample standard deviation of `x` (the square root of `var_samp(x)`). |
+| [`string_agg`](#string_agg) | Joins the non-`NULL` strings of `str` into one `VARCHAR`, putting `arg` between them; the separator defaults to a comma. |
+| [`sum`](#sum) | Adds up the non-`NULL` values of `arg`. |
+| [`sum_no_overflow`](#sum_no_overflow) | Internal. |
+| [`var_pop`](#var_pop) | The population variance of `x`: the mean squared distance from the mean. |
+| [`var_samp`](#var_samp) | The sample variance of `x`, dividing the summed squared deviations by the count minus one. |
+| [`variant_group_object`](#variant_group_object) | Builds one `VARIANT` object from the group, using each row's `key` as a field name and its `VARIANT` `value` as the field's value. |
 | [`weighted_avg`](#weighted_avg) | Calculates the average of `value` weighted by `weight`: `sum(value * weight)` divided by the sum of the weights of the rows where `value` is not NULL. |
 
 ## any_value
@@ -79,7 +79,7 @@ Aggregate functions: they combine the values of many rows into one, with GROUP B
 any_value(arg ANY) → ANY
 ```
 
-Returns the first non-NULL value from arg. This function is affected by ordering.
+Picks a value of `arg` from the group, skipping `NULL`s: the first non-`NULL` value in input order, or in the order given by an `ORDER BY` inside the call.
 
 ## approx_count_distinct
 
@@ -87,10 +87,15 @@ Returns the first non-NULL value from arg. This function is affected by ordering
 approx_count_distinct(any ANY) → BIGINT
 ```
 
-Computes the approximate count of distinct elements using HyperLogLog.
+Estimates how many distinct non-`NULL` values the input has, using a HyperLogLog sketch. Fast and memory-light, but not exact on large inputs.
 
-```sql,no-run
-SELECT approx_count_distinct(A);
+```sql
+SELECT approx_count_distinct(color)
+FROM (VALUES ('red'), ('blue'), ('red'), ('green'), (NULL)) t(color);
+```
+
+```text
+3
 ```
 
 ## approx_quantile
@@ -99,10 +104,15 @@ SELECT approx_count_distinct(A);
 approx_quantile(x ANY, pos ANY) → ANY
 ```
 
-Computes the approximate quantile using T-Digest.
+Estimates the `pos` quantile of `x` with a T-Digest sketch; `pos` is between 0 and 1. A `LIST` of positions gives a `LIST` of estimates.
 
-```sql,no-run
-SELECT approx_quantile(x, 0.5);
+```sql
+SELECT approx_quantile(x, 0.9), approx_quantile(x, [0.1, 0.5])
+FROM range(1, 201) t(x);
+```
+
+```text
+180|[21, 100]
 ```
 
 ## approx_top_k
@@ -111,10 +121,15 @@ SELECT approx_quantile(x, 0.5);
 approx_top_k(val ANY, k ANY) → ANY
 ```
 
-Finds the k approximately most occurring values in the data set
+Returns a `LIST` of the `k` values of `val` that appear most often, most frequent first. The counts are estimated, so on large inputs the list may be approximate.
 
-```sql,no-run
-SELECT approx_top_k(x, 5);
+```sql
+SELECT approx_top_k(lang, 2)
+FROM (VALUES ('go'), ('rust'), ('go'), ('c'), ('rust'), ('go')) t(lang);
+```
+
+```text
+[go, rust]
 ```
 
 ## arg_max
@@ -124,12 +139,17 @@ arg_max(arg ANY, val ANY) → ANY
 arg_max(arg ANY, val ANY, N ANY) → ANY
 ```
 
-Finds the row with the maximum val. Calculates the non-NULL arg expression at that row.
+Returns `arg` from the row where `val` is largest. Rows where `val` is `NULL` are skipped, and so, in the two-argument form, are rows where `arg` is `NULL`; with `N`, a `NULL` `arg` is kept in the list. With `N`, returns a `LIST` of `arg` from the `N` rows with the largest `val`, biggest first.
 
 Also: `argmax`, `max_by`.
 
-```sql,no-run
-SELECT arg_max(A, B);
+```sql
+SELECT arg_max(city, pop), arg_max(city, pop, 2)
+FROM (VALUES ('Oslo', 709), ('Bergen', 291), ('Trondheim', 212)) c(city, pop);
+```
+
+```text
+Oslo|[Oslo, Bergen]
 ```
 
 ## arg_max_null
@@ -138,10 +158,15 @@ SELECT arg_max(A, B);
 arg_max_null(arg ANY, val ANY) → ANY
 ```
 
-Finds the row with the maximum val. Calculates the arg expression at that row.
+Returns `arg` from the row where `val` is largest. Unlike `arg_max`, a `NULL` `arg` on that row is returned as `NULL` rather than skipped.
 
-```sql,no-run
-SELECT arg_max_null(A, B);
+```sql
+SELECT arg_max_null(tag, hits)
+FROM (VALUES ('home', 40), (NULL, 95), ('faq', 12)) pages(tag, hits);
+```
+
+```text
+NULL
 ```
 
 ## arg_max_nulls_last
@@ -151,10 +176,15 @@ arg_max_nulls_last(arg ANY, val ANY) → ANY
 arg_max_nulls_last(arg ANY, val ANY, N ANY) → ANY
 ```
 
-Finds the rows with N maximum vals, including nulls. Calculates the arg expression at that row.
+Returns `arg` from the row with the largest `val`, keeping rows whose `arg` is `NULL` and sorting `NULL` values of `val` after all others. With `N`, returns a `LIST` of `arg` from the `N` highest rows in that order.
 
-```sql,no-run
-SELECT arg_min_null_val(A, B, N);
+```sql
+SELECT arg_max_nulls_last(item, rank, 3)
+FROM (VALUES ('tea', 2), ('jam', NULL), (NULL, 1), ('oats', 3)) t(item, rank);
+```
+
+```text
+[oats, tea, NULL]
 ```
 
 ## arg_min
@@ -164,12 +194,17 @@ arg_min(arg ANY, val ANY) → ANY
 arg_min(arg ANY, val ANY, N ANY) → ANY
 ```
 
-Finds the row with the minimum val. Calculates the non-NULL arg expression at that row.
+Returns `arg` from the row where `val` is smallest. Rows where `val` is `NULL` are skipped, and so, in the two-argument form, are rows where `arg` is `NULL`; with `N`, a `NULL` `arg` is kept in the list. With `N`, returns a `LIST` of `arg` from the `N` rows with the smallest `val`, in ascending order of `val`.
 
 Also: `argmin`, `min_by`.
 
-```sql,no-run
-SELECT arg_min(A, B);
+```sql
+SELECT arg_min(runner, seconds), arg_min(runner, seconds, 2)
+FROM (VALUES ('Ana', 251), ('Ben', 238), ('Cy', 262)) race(runner, seconds);
+```
+
+```text
+Ben|[Ben, Ana]
 ```
 
 ## arg_min_null
@@ -178,10 +213,15 @@ SELECT arg_min(A, B);
 arg_min_null(arg ANY, val ANY) → ANY
 ```
 
-Finds the row with the minimum val. Calculates the arg expression at that row.
+Returns `arg` from the row where `val` is smallest. Unlike `arg_min`, a `NULL` `arg` on that row is returned as `NULL` rather than skipped.
 
-```sql,no-run
-SELECT arg_min_null(A, B);
+```sql
+SELECT arg_min_null(note, qty)
+FROM (VALUES ('restock', 2), (NULL, 0), ('ok', 9)) inv(note, qty);
+```
+
+```text
+NULL
 ```
 
 ## arg_min_nulls_last
@@ -191,10 +231,15 @@ arg_min_nulls_last(arg ANY, val ANY) → ANY
 arg_min_nulls_last(arg ANY, val ANY, N ANY) → ANY
 ```
 
-Finds the rows with N minimum vals, including nulls. Calculates the arg expression at that row.
+Returns `arg` from the row with the smallest `val`, keeping rows whose `arg` is `NULL` and sorting `NULL` values of `val` after all others. With `N`, returns a `LIST` of `arg` from the `N` lowest rows in that order.
 
-```sql,no-run
-SELECT arg_min_null_val(A, B, N);
+```sql
+SELECT arg_min_nulls_last(item, rank, 3)
+FROM (VALUES ('tea', 2), ('jam', NULL), (NULL, 1), ('oats', 3)) t(item, rank);
+```
+
+```text
+[NULL, tea, oats]
 ```
 
 ## avg
@@ -215,12 +260,16 @@ avg(x TIME) → TIME
 avg(x TIME WITH TIME ZONE) → TIME WITH TIME ZONE
 ```
 
-Calculates the average value for all tuples in x.
+The arithmetic mean of the non-`NULL` values of `x`.
 
 Also: `mean`.
 
-```sql,no-run
-SELECT SUM(x) / COUNT(*);
+```sql
+SELECT avg(minutes) FROM (VALUES (25), (40), (NULL), (31)) calls(minutes);
+```
+
+```text
+32.0
 ```
 
 ## bit_and
@@ -229,10 +278,14 @@ SELECT SUM(x) / COUNT(*);
 bit_and(arg ANY) → ANY
 ```
 
-Returns the bitwise AND of all bits in a given expression.
+Combines all non-`NULL` values of `arg` with bitwise AND, so a bit is set in the result only when it is set in every value.
 
-```sql,no-run
-SELECT bit_and(A);
+```sql
+SELECT bit_and(flags) FROM (VALUES (7), (5), (13)) t(flags);
+```
+
+```text
+5
 ```
 
 ## bit_or
@@ -241,10 +294,14 @@ SELECT bit_and(A);
 bit_or(arg ANY) → ANY
 ```
 
-Returns the bitwise OR of all bits in a given expression.
+Combines all non-`NULL` values of `arg` with bitwise OR, so a bit is set in the result when it is set in any value.
 
-```sql,no-run
-SELECT bit_or(A);
+```sql
+SELECT bit_or(flags) FROM (VALUES (1), (4), (8)) t(flags);
+```
+
+```text
+13
 ```
 
 ## bit_xor
@@ -253,10 +310,14 @@ SELECT bit_or(A);
 bit_xor(arg ANY) → ANY
 ```
 
-Returns the bitwise XOR of all bits in a given expression.
+Combines all non-`NULL` values of `arg` with bitwise exclusive OR.
 
-```sql,no-run
-SELECT bit_xor(A);
+```sql
+SELECT bit_xor(flags) FROM (VALUES (9), (3), (6)) t(flags);
+```
+
+```text
+12
 ```
 
 ## bitstring_agg
@@ -266,10 +327,15 @@ bitstring_agg(arg ANY) → BIT
 bitstring_agg(arg ANY, min ANY, max ANY) → BIT
 ```
 
-Returns a bitstring with bits set for each distinct value.
+Builds a `BIT` string with one bit per possible integer value, setting the bits of the values that occur in `arg`. The range runs from `min` to `max`; without them it is the smallest to the largest value seen.
 
-```sql,no-run
-SELECT bitstring_agg(A);
+```sql
+SELECT bitstring_agg(day), bitstring_agg(day, 0, 7)
+FROM (VALUES (3), (1), (4)) t(day);
+```
+
+```text
+1011|01011000
 ```
 
 ## bool_and
@@ -278,10 +344,14 @@ SELECT bitstring_agg(A);
 bool_and(arg BOOLEAN) → BOOLEAN
 ```
 
-Returns TRUE if every input value is TRUE, otherwise FALSE.
+`TRUE` when every non-`NULL` value of `arg` is `TRUE`, `FALSE` when at least one is `FALSE`, and `NULL` when there are no non-`NULL` values.
 
-```sql,no-run
-SELECT bool_and(A);
+```sql
+SELECT bool_and(passed) FROM (VALUES (true), (true), (false)) tests(passed);
+```
+
+```text
+false
 ```
 
 ## bool_or
@@ -290,10 +360,14 @@ SELECT bool_and(A);
 bool_or(arg BOOLEAN) → BOOLEAN
 ```
 
-Returns TRUE if any input value is TRUE, otherwise FALSE.
+`TRUE` when at least one value of `arg` is `TRUE`, `FALSE` when all non-`NULL` values are `FALSE`, and `NULL` when there are no non-`NULL` values.
 
-```sql,no-run
-SELECT bool_or(A);
+```sql
+SELECT bool_or(late) FROM (VALUES (false), (NULL), (true)) orders(late);
+```
+
+```text
+true
 ```
 
 ## combine_aggr
@@ -303,10 +377,21 @@ combine_aggr(arg ANY) → ANY
 combine_aggr(arg ANY, multiplicities BIGINT) → ANY
 ```
 
-Combines exported aggregate states
+Merges aggregate states (as produced with `EXPORT_STATE`) into one state of the same aggregate. When `multiplicities` is given, each state is counted that many times. Apply `finalize` to the result to get the plain value.
 
-```sql,no-run
-SELECT combine_aggr(state_column);
+```sql
+SELECT finalize(combine_aggr(st))
+FROM (
+    SELECT sum(x) EXPORT_STATE AS st
+    FROM range(4) t(x)
+    UNION ALL
+    SELECT sum(x) EXPORT_STATE
+    FROM range(10, 12) t(x)
+) parts;
+```
+
+```text
+27
 ```
 
 ## corr
@@ -315,10 +400,15 @@ SELECT combine_aggr(state_column);
 corr(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the correlation coefficient for non-NULL pairs in a group.
+Pearson's correlation coefficient of `y` and `x`, from -1 to 1, computed over the rows where both are non-`NULL`.
 
-```sql,no-run
-SELECT COVAR_POP(y, x) / (STDDEV_POP(x) * STDDEV_POP(y));
+```sql
+SELECT corr(sales, ads)
+FROM (VALUES (10, 1), (19, 2), (32, 3), (38, 4)) t(sales, ads);
+```
+
+```text
+0.9912936927967361
 ```
 
 ## count
@@ -328,10 +418,15 @@ count(arg ANY) → BIGINT
 count() → BIGINT
 ```
 
-Returns the number of non-NULL values in arg.
+The number of rows in which `arg` is not `NULL`. Use `count(*)` to count every row.
 
-```sql,no-run
-SELECT count(A);
+```sql
+SELECT count(amount)
+FROM (VALUES ('mon', 12), ('tue', NULL), ('wed', 30)) sales(day, amount);
+```
+
+```text
+2
 ```
 
 ## count_if
@@ -340,12 +435,17 @@ SELECT count(A);
 count_if(arg BOOLEAN) → HUGEINT
 ```
 
-Counts the total number of TRUE values for a boolean column
+The number of rows where the `BOOLEAN` `arg` is `TRUE`; `FALSE` and `NULL` are not counted.
 
 Also: `countif`.
 
-```sql,no-run
-SELECT count_if(A);
+```sql
+SELECT count_if(amount > 100)
+FROM (VALUES (40), (150), (220), (NULL)) t(amount);
+```
+
+```text
+2
 ```
 
 ## count_star
@@ -361,10 +461,14 @@ count_star() → BIGINT
 covar_pop(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the population covariance of input values.
+The population covariance of `y` and `x` (divides by the number of pairs). Rows where either value is `NULL` are skipped.
 
-```sql,no-run
-SELECT (SUM(x*y) - SUM(x) * SUM(y) / COUNT(*)) / COUNT(*);
+```sql
+SELECT covar_pop(y, x) FROM (VALUES (1, 4), (3, 5), (5, 9)) t(x, y);
+```
+
+```text
+3.3333333333333335
 ```
 
 ## covar_samp
@@ -373,10 +477,14 @@ SELECT (SUM(x*y) - SUM(x) * SUM(y) / COUNT(*)) / COUNT(*);
 covar_samp(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the sample covariance for non-NULL pairs in a group.
+The sample covariance of `y` and `x` (divides by the number of pairs minus one). Rows where either value is `NULL` are skipped.
 
-```sql,no-run
-SELECT (SUM(x*y) - SUM(x) * SUM(y) / COUNT(*)) / (COUNT(*) - 1);
+```sql
+SELECT covar_samp(y, x) FROM (VALUES (1, 4), (3, 5), (5, 9)) t(x, y);
+```
+
+```text
+5.0
 ```
 
 ## decimal_average
@@ -385,10 +493,15 @@ SELECT (SUM(x*y) - SUM(x) * SUM(y) / COUNT(*)) / (COUNT(*) - 1);
 decimal_average(arg DECIMAL) → DECIMAL
 ```
 
-Computes the average of a DECIMAL column using exact integer arithmetic with banker's rounding. Returns a DECIMAL with the same width and scale as the input.
+Averages a `DECIMAL` input exactly, with integer arithmetic, rounding half to even. The result keeps the input's width and scale.
 
-```sql,no-run
-SELECT decimal_average(col::DECIMAL(18,2));
+```sql
+SELECT decimal_average(price)
+FROM (VALUES (4.25::DECIMAL(10,2)), (3.50), (2.00)) p(price);
+```
+
+```text
+3.25
 ```
 
 ## entropy
@@ -397,7 +510,7 @@ SELECT decimal_average(col::DECIMAL(18,2));
 entropy(x ANY) → DOUBLE
 ```
 
-Returns the log-2 entropy of count input-values.
+The Shannon entropy, in bits (log base 2), of how often each distinct value of `x` occurs.
 
 ## favg
 
@@ -405,10 +518,14 @@ Returns the log-2 entropy of count input-values.
 favg(x DOUBLE) → DOUBLE
 ```
 
-Calculates the average using a more accurate floating point summation (Kahan Sum)
+The mean of `x`, summed with Kahan compensated summation so that rounding errors in floating-point input do not build up.
 
-```sql,no-run
-SELECT favg(A);
+```sql
+SELECT favg(r) FROM (VALUES (1.25::DOUBLE), (2.5), (3.75)) t(r);
+```
+
+```text
+2.5
 ```
 
 ## first
@@ -417,12 +534,19 @@ SELECT favg(A);
 first(arg ANY) → ANY
 ```
 
-Returns the first value (NULL or non-NULL) from arg. This function is affected by ordering.
+Returns `arg` from the first row of the group, even when that value is `NULL`. Which row is first depends on the input order, so add `ORDER BY` inside the call for a stable result.
 
 Also: `arbitrary`.
 
-```sql,no-run
-SELECT first(A);
+```sql
+SELECT first(city ORDER BY visited)
+FROM (
+    VALUES (DATE '2024-03-02', 'Lyon'), (DATE '2024-01-15', 'Porto')
+) trips(visited, city);
+```
+
+```text
+Porto
 ```
 
 ## geomean
@@ -459,10 +583,14 @@ histogram(arg ANY) → ANY
 histogram(arg ANY, bins ANY) → ANY
 ```
 
-Returns a LIST of STRUCTs with the fields bucket and count.
+Counts how often each value of `arg` occurs and returns a `MAP` from value to count. With a `LIST` of `bins`, each value is counted in the first bin boundary that is greater than or equal to it, and values above the last boundary go to an extra bucket keyed by the type's maximum.
 
-```sql,no-run
-SELECT histogram(A);
+```sql
+SELECT histogram(grade) FROM (VALUES ('B'), ('A'), ('B'), ('C')) t(grade);
+```
+
+```text
+{A=1, B=2, C=1}
 ```
 
 ## histogram_exact
@@ -471,10 +599,15 @@ SELECT histogram(A);
 histogram_exact(arg ANY, bins ANY) → ANY
 ```
 
-Returns a LIST of STRUCTs with the fields bucket and count matching the buckets exactly.
+Counts the values of `arg` that equal each entry of `bins` and returns a `MAP` from bin to count. Values matching no bin are counted in an extra bucket keyed by the type's maximum value.
 
-```sql,no-run
-SELECT histogram_exact(A, [0, 1, 2]);
+```sql
+SELECT histogram_exact(code, [200, 404])
+FROM (VALUES (200), (404), (200), (500)) t(code);
+```
+
+```text
+{200=2, 404=1, 2147483647=1}
 ```
 
 ## kahan_sum
@@ -483,12 +616,16 @@ SELECT histogram_exact(A, [0, 1, 2]);
 kahan_sum(arg DOUBLE) → DOUBLE
 ```
 
-Calculates the sum using a more accurate floating point summation (Kahan Sum).
+The sum of `arg` as a `DOUBLE`, computed with Kahan compensated summation to limit floating-point rounding error.
 
 Also: `fsum`, `sumkahan`.
 
-```sql,no-run
-SELECT kahan_sum(A);
+```sql
+SELECT kahan_sum(r) FROM (VALUES (0.1::DOUBLE), (0.7), (0.2)) t(r);
+```
+
+```text
+1.0
 ```
 
 ## kurtosis
@@ -497,7 +634,7 @@ SELECT kahan_sum(A);
 kurtosis(x DOUBLE) → DOUBLE
 ```
 
-Returns the excess kurtosis (Fisher’s definition) of all input values, with a bias correction according to the sample size
+The sample excess kurtosis of `x` (Fisher's definition, so a normal distribution gives 0), with a correction for sample size. Needs at least four values, otherwise `NULL`.
 
 ## kurtosis_pop
 
@@ -505,7 +642,7 @@ Returns the excess kurtosis (Fisher’s definition) of all input values, with a 
 kurtosis_pop(x DOUBLE) → DOUBLE
 ```
 
-Returns the excess kurtosis (Fisher’s definition) of all input values, without bias correction
+The population excess kurtosis of `x` (Fisher's definition, normal distribution = 0), with no sample-size correction.
 
 ## last
 
@@ -513,10 +650,15 @@ Returns the excess kurtosis (Fisher’s definition) of all input values, without
 last(arg ANY) → ANY
 ```
 
-Returns the last value of a column. This function is affected by ordering.
+Returns `arg` from the last row of the group, `NULL` included. The row order is not fixed unless the call has its own `ORDER BY`.
 
-```sql,no-run
-SELECT last(A);
+```sql
+SELECT last(status ORDER BY step)
+FROM (VALUES (1, 'queued'), (2, 'running'), (3, 'done')) jobs(step, status);
+```
+
+```text
+done
 ```
 
 ## list
@@ -525,12 +667,17 @@ SELECT last(A);
 list(arg ANY) → ANY
 ```
 
-Returns a LIST containing all the values of a column.
+Gathers every value of `arg`, `NULL`s included, into a `LIST`. Add `ORDER BY` inside the call to fix the order.
 
 Also: `array_agg`.
 
-```sql,no-run
-SELECT list(A);
+```sql
+SELECT list(fruit ORDER BY fruit)
+FROM (VALUES ('plum'), ('fig'), ('pear')) t(fruit);
+```
+
+```text
+[fig, pear, plum]
 ```
 
 ## mad
@@ -544,10 +691,14 @@ mad(x TIMESTAMP WITH TIME ZONE) → INTERVAL
 mad(x TIME WITH TIME ZONE) → INTERVAL
 ```
 
-Returns the median absolute deviation for the values within x. NULL values are ignored. Temporal types return a positive INTERVAL.	
+The median absolute deviation of `x`: the median of each value's distance from the median. `NULL`s are skipped; for dates and times the result is an `INTERVAL`.
 
-```sql,no-run
-SELECT mad(x);
+```sql
+SELECT mad(load) FROM (VALUES (3), (5), (6), (8), (40)) t(load);
+```
+
+```text
+2.0
 ```
 
 ## max
@@ -557,10 +708,15 @@ max(arg ANY) → ANY
 max(arg ANY, n BIGINT) → ANY
 ```
 
-Returns the maximum value present in arg.
+The largest value of `arg` in the group, ignoring `NULL`s. With `n`, returns a `LIST` of the `n` largest values, biggest first.
 
-```sql,no-run
-SELECT max(A);
+```sql
+SELECT max(score), max(score, 2)
+FROM (VALUES (64), (91), (NULL), (78)) r(score);
+```
+
+```text
+91|[91, 78]
 ```
 
 ## median
@@ -569,10 +725,14 @@ SELECT max(A);
 median(x ANY) → ANY
 ```
 
-Returns the middle value of the set. NULL values are ignored. For even value counts, interpolate-able types (numeric, date/time) return the average of the two middle values. Non-interpolate-able types (everything else) return the lower of the two middle values.
+The middle value of `x`, ignoring `NULL`s. With an even count, numeric and temporal values give the midpoint of the two middle values; other types give the lower of the two.
 
-```sql,no-run
-SELECT median(x);
+```sql
+SELECT median(age) FROM (VALUES (31), (24), (57), (40)) t(age);
+```
+
+```text
+35.5
 ```
 
 ## min
@@ -582,10 +742,15 @@ min(arg ANY) → ANY
 min(arg ANY, n BIGINT) → ANY
 ```
 
-Returns the minimum value present in arg.
+The smallest value of `arg` in the group, ignoring `NULL`s. With `n`, returns a `LIST` of the `n` smallest values in ascending order.
 
-```sql,no-run
-SELECT min(A);
+```sql
+SELECT min(temp), min(temp, 2)
+FROM (VALUES (18.5), (11.0), (NULL), (23.2)) w(temp);
+```
+
+```text
+11.0|[11.0, 18.5]
 ```
 
 ## mode
@@ -594,7 +759,7 @@ SELECT min(A);
 mode(x ANY) → ANY
 ```
 
-Returns the most frequent value for the values within x. NULL values are ignored.
+The value of `x` that occurs most often, ignoring `NULL`s.
 
 ## product
 
@@ -602,10 +767,14 @@ Returns the most frequent value for the values within x. NULL values are ignored
 product(arg DOUBLE) → DOUBLE
 ```
 
-Calculates the product of all tuples in arg.
+Multiplies all non-`NULL` values of `arg` together and returns the result as a `DOUBLE`.
 
-```sql,no-run
-SELECT product(A);
+```sql
+SELECT product(f) FROM (VALUES (1.5), (4), (NULL), (2)) t(f);
+```
+
+```text
+12.0
 ```
 
 ## quantile_cont
@@ -615,10 +784,15 @@ quantile_cont(x ANY) → ANY
 quantile_cont(x ANY, quantile ANY) → ANY
 ```
 
-Returns the interpolated quantile number between 0 and 1 . If pos is a LIST of FLOATs, then the result is a LIST of the corresponding interpolated quantiles.	
+The `quantile` of `x` (a fraction from 0 to 1), interpolated linearly between the two nearest input values. Pass a `LIST` of fractions to get a `LIST` of results.
 
-```sql,no-run
-SELECT quantile_cont(x, 0.5);
+```sql
+SELECT quantile_cont(wait, 0.75), quantile_cont(wait, [0.25, 0.5])
+FROM (VALUES (4), (9), (2), (15)) t(wait);
+```
+
+```text
+10.5|[3.5, 6.5]
 ```
 
 ## quantile_disc
@@ -628,12 +802,17 @@ quantile_disc(x ANY) → ANY
 quantile_disc(x ANY, quantile ANY) → ANY
 ```
 
-Returns the exact quantile number between 0 and 1 . If pos is a LIST of FLOATs, then the result is a LIST of the corresponding exact quantiles.
+The exact `quantile` of `x` (a fraction from 0 to 1), taken as an actual input value without interpolation. Pass a `LIST` of fractions to get a `LIST` of results.
 
 Also: `quantile`.
 
-```sql,no-run
-SELECT quantile_disc(x, 0.5);
+```sql
+SELECT quantile_disc(wait, 0.75), quantile_disc(wait, [0.2, 0.8])
+FROM (VALUES (4), (9), (2), (15), (7)) t(wait);
+```
+
+```text
+9|[2, 9]
 ```
 
 ## regr_avgx
@@ -642,7 +821,7 @@ SELECT quantile_disc(x, 0.5);
 regr_avgx(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the average of the independent variable for non-NULL pairs in a group, where x is the independent variable and y is the dependent variable.
+The mean of `x` over the rows where both `y` and `x` are non-`NULL`.
 
 ## regr_avgy
 
@@ -650,7 +829,7 @@ Returns the average of the independent variable for non-NULL pairs in a group, w
 regr_avgy(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the average of the dependent variable for non-NULL pairs in a group, where x is the independent variable and y is the dependent variable.
+The mean of `y` over the rows where both `y` and `x` are non-`NULL`.
 
 ## regr_count
 
@@ -658,10 +837,15 @@ Returns the average of the dependent variable for non-NULL pairs in a group, whe
 regr_count(y DOUBLE, x DOUBLE) → UINTEGER
 ```
 
-Returns the number of non-NULL number pairs in a group.
+How many rows have both `y` and `x` non-`NULL`.
 
-```sql,no-run
-SELECT (SUM(x*y) - SUM(x) * SUM(y) / COUNT(*)) / COUNT(*);
+```sql
+SELECT regr_count(y, x)
+FROM (VALUES (1, 10), (2, NULL), (NULL, 30), (4, 40)) t(x, y);
+```
+
+```text
+2
 ```
 
 ## regr_intercept
@@ -670,10 +854,15 @@ SELECT (SUM(x*y) - SUM(x) * SUM(y) / COUNT(*)) / COUNT(*);
 regr_intercept(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the intercept of the univariate linear regression line for non-NULL pairs in a group.
+The point where the least-squares line fitted to (`x`, `y`) crosses the y axis, using only rows where both are non-`NULL`.
 
-```sql,no-run
-SELECT AVG(y)-REGR_SLOPE(y, x)*AVG(x);
+```sql
+SELECT regr_intercept(y, x)
+FROM (VALUES (0, 3), (1, 5), (2, 7), (3, 9)) t(x, y);
+```
+
+```text
+3.0
 ```
 
 ## regr_r2
@@ -682,7 +871,7 @@ SELECT AVG(y)-REGR_SLOPE(y, x)*AVG(x);
 regr_r2(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the coefficient of determination for non-NULL pairs in a group.
+The coefficient of determination (R squared) of the least-squares line fitted to (`x`, `y`), using only rows where both are non-`NULL`.
 
 ## regr_slope
 
@@ -690,10 +879,14 @@ Returns the coefficient of determination for non-NULL pairs in a group.
 regr_slope(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the slope of the linear regression line for non-NULL pairs in a group.
+The slope of the least-squares line fitted to (`x`, `y`), using only rows where both are non-`NULL`.
 
-```sql,no-run
-SELECT COVAR_POP(x, y) / VAR_POP(x);
+```sql
+SELECT regr_slope(y, x) FROM (VALUES (0, 3), (1, 5), (2, 7), (3, 9)) t(x, y);
+```
+
+```text
+2.0
 ```
 
 ## regr_sxx
@@ -703,8 +896,12 @@ regr_sxx(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
 
-```sql,no-run
-SELECT REGR_COUNT(y, x) * VAR_POP(x);
+```sql
+SELECT regr_sxx(y, x) FROM (VALUES (1, 2), (3, 7), (5, 9)) t(x, y);
+```
+
+```text
+8.0
 ```
 
 ## regr_sxy
@@ -713,10 +910,14 @@ SELECT REGR_COUNT(y, x) * VAR_POP(x);
 regr_sxy(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
-Returns the population covariance of input values
+The sum of products of the deviations of `x` and `y` from their means, over rows where both are non-`NULL` (`regr_count` times `covar_pop`).
 
-```sql,no-run
-SELECT REGR_COUNT(y, x) * COVAR_POP(y, x);
+```sql
+SELECT regr_sxy(y, x) FROM (VALUES (1, 2), (3, 7), (5, 9)) t(x, y);
+```
+
+```text
+14.0
 ```
 
 ## regr_syy
@@ -726,8 +927,12 @@ regr_syy(y DOUBLE, x DOUBLE) → DOUBLE
 ```
 
 
-```sql,no-run
-SELECT REGR_COUNT(y, x) * VAR_POP(y);
+```sql
+SELECT regr_syy(y, x) FROM (VALUES (1, 2), (3, 7), (5, 9)) t(x, y);
+```
+
+```text
+26.0
 ```
 
 ## reservoir_quantile
@@ -736,10 +941,14 @@ SELECT REGR_COUNT(y, x) * VAR_POP(y);
 reservoir_quantile(x ANY, quantile ANY) → ANY
 ```
 
-Gives the approximate quantile using reservoir sampling, the sample size is optional and uses 8192 as a default size.
+Estimates the `quantile` of `x` from a reservoir sample of the input. `sample_size` sets how many values are kept (8192 when omitted); inputs smaller than that give an exact answer.
 
-```sql,no-run
-SELECT reservoir_quantile(A, 0.5, 1024);
+```sql
+SELECT reservoir_quantile(x, 0.25, 500) FROM range(21) t(x);
+```
+
+```text
+5
 ```
 
 ## sem
@@ -748,7 +957,7 @@ SELECT reservoir_quantile(A, 0.5, 1024);
 sem(x DOUBLE) → DOUBLE
 ```
 
-Returns the standard error of the mean
+The standard error of the mean of `x`: the population standard deviation divided by the square root of the number of values.
 
 ## skewness
 
@@ -756,10 +965,14 @@ Returns the standard error of the mean
 skewness(x DOUBLE) → DOUBLE
 ```
 
-Returns the skewness of all input values.
+The sample skewness of `x`: how lopsided the distribution is around its mean. Needs at least three values, otherwise `NULL`.
 
-```sql,no-run
-SELECT skewness(A);
+```sql
+SELECT skewness(ms) FROM (VALUES (12), (14), (13), (15), (48)) t(ms);
+```
+
+```text
+2.2069207864557687
 ```
 
 ## stddev_pop
@@ -768,10 +981,14 @@ SELECT skewness(A);
 stddev_pop(x DOUBLE) → DOUBLE
 ```
 
-Returns the population standard deviation.
+The population standard deviation of `x`, i.e. the square root of `var_pop(x)`.
 
-```sql,no-run
-SELECT sqrt(var_pop(x));
+```sql
+SELECT stddev_pop(h) FROM (VALUES (170), (180), (175), (165)) people(h);
+```
+
+```text
+5.5901699437494745
 ```
 
 ## stddev_samp
@@ -780,12 +997,16 @@ SELECT sqrt(var_pop(x));
 stddev_samp(x DOUBLE) → DOUBLE
 ```
 
-Returns the sample standard deviation
+The sample standard deviation of `x` (the square root of `var_samp(x)`). `NULL` when there are fewer than two values.
 
 Also: `stddev`.
 
-```sql,no-run
-SELECT sqrt(var_samp(x));
+```sql
+SELECT stddev_samp(h) FROM (VALUES (170), (180), (175), (165)) people(h);
+```
+
+```text
+6.454972243679028
 ```
 
 ## string_agg
@@ -795,12 +1016,17 @@ string_agg(str ANY) → VARCHAR
 string_agg(str ANY, arg VARCHAR) → VARCHAR
 ```
 
-Concatenates the column string values with an optional separator.
+Joins the non-`NULL` strings of `str` into one `VARCHAR`, putting `arg` between them; the separator defaults to a comma. Add `ORDER BY` inside the call to fix the order.
 
 Also: `group_concat`, `listagg`.
 
-```sql,no-run
-SELECT string_agg(A, '-');
+```sql
+SELECT string_agg(tag, '; ' ORDER BY tag)
+FROM (VALUES ('sql'), ('rust'), (NULL), ('db')) t(tag);
+```
+
+```text
+db; rust; sql
 ```
 
 ## sum
@@ -816,10 +1042,14 @@ sum(arg DOUBLE) → DOUBLE
 sum(arg BIGNUM) → BIGNUM
 ```
 
-Calculates the sum value for all tuples in arg.
+Adds up the non-`NULL` values of `arg`. Returns `NULL` when there are none.
 
-```sql,no-run
-SELECT sum(A);
+```sql
+SELECT sum(qty) FROM (VALUES (3), (NULL), (8), (5)) t(qty);
+```
+
+```text
+16
 ```
 
 ## sum_no_overflow
@@ -830,10 +1060,14 @@ sum_no_overflow(arg BIGINT) → HUGEINT
 sum_no_overflow(arg DECIMAL) → DECIMAL
 ```
 
-Internal only. Calculates the sum value for all tuples in arg without overflow checks.
+Internal. A sum of `arg` used by the optimizer where the result is known to fit, so overflow is not checked.
 
-```sql,no-run
-SELECT sum_no_overflow(A);
+```sql
+SELECT sum_no_overflow(qty) FROM (VALUES (3), (8), (5)) t(qty);
+```
+
+```text
+16
 ```
 
 ## var_pop
@@ -842,7 +1076,7 @@ SELECT sum_no_overflow(A);
 var_pop(x DOUBLE) → DOUBLE
 ```
 
-Returns the population variance.
+The population variance of `x`: the mean squared distance from the mean.
 
 ## var_samp
 
@@ -850,12 +1084,16 @@ Returns the population variance.
 var_samp(x DOUBLE) → DOUBLE
 ```
 
-Returns the sample variance of all input values.
+The sample variance of `x`, dividing the summed squared deviations by the count minus one. `NULL` when there are fewer than two values.
 
 Also: `variance`.
 
-```sql,no-run
-SELECT (SUM(x^2) - SUM(x)^2 / COUNT(x)) / (COUNT(x) - 1);
+```sql
+SELECT var_samp(h) FROM (VALUES (170), (180), (175), (165)) people(h);
+```
+
+```text
+41.666666666666664
 ```
 
 ## variant_group_object
@@ -864,10 +1102,15 @@ SELECT (SUM(x^2) - SUM(x)^2 / COUNT(x)) / (COUNT(x) - 1);
 variant_group_object(key VARCHAR, value VARIANT) → VARIANT
 ```
 
-Returns a VARIANT object containing all key, value pairs in the aggregation.
+Builds one `VARIANT` object from the group, using each row's `key` as a field name and its `VARIANT` `value` as the field's value.
 
-```sql,no-run
-SELECT variant_group_object(key, value);
+```sql
+SELECT variant_group_object(k, v::VARIANT)
+FROM (VALUES ('lang', 'en'), ('tz', 'UTC')) t(k, v);
+```
+
+```text
+{'lang': en, 'tz': UTC}
 ```
 
 ## weighted_avg

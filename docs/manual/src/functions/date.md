@@ -7,76 +7,76 @@ Functions on DATE, TIME, TIMESTAMP and INTERVAL values. The result of each examp
 
 | Function | Description |
 |---|---|
-| [`age`](#age) | Subtract arguments, resulting in the time difference between the two timestamps |
+| [`age`](#age) | Returns the `INTERVAL` from `timestamp2` to `timestamp1`, in years, months and days. |
 | [`ago`](#ago) | Returns the current timestamp minus the interval `i`. |
-| [`century`](#century) | Extract the century component from a date or timestamp |
+| [`century`](#century) | The century of `ts`. |
 | [`current_date`](#current_date) | Returns the current date, in the time zone of the session. |
 | [`current_timestamp`](#current_timestamp) | Returns the current timestamp with time zone; the same as `get_current_timestamp()`. |
 | [`date_add`](#date_add) | Adds `interval` to `date`, the same as `date + interval`. |
-| [`date_diff`](#date_diff) | The number of partition boundaries between the timestamps |
-| [`date_part`](#date_part) | Get subfield (equivalent to extract) |
-| [`date_sub`](#date_sub) | The number of complete partitions between the timestamps |
-| [`date_trunc`](#date_trunc) | Truncate to specified precision |
-| [`day`](#day) | Extract the day component from a date or timestamp |
-| [`dayname`](#dayname) | The (English) name of the weekday |
-| [`dayofmonth`](#dayofmonth) | Extract the dayofmonth component from a date or timestamp |
-| [`dayofweek`](#dayofweek) | Extract the dayofweek component from a date or timestamp |
-| [`dayofyear`](#dayofyear) | Extract the dayofyear component from a date or timestamp |
+| [`date_diff`](#date_diff) | Counts how many `part` boundaries (e.g. |
+| [`date_part`](#date_part) | Returns the field named by `part` (such as `'year'`, `'month'` or `'dow'`) from `ts` as a number. |
+| [`date_sub`](#date_sub) | Counts the whole `part` units that fit between `startdate` and `enddate`. |
+| [`date_trunc`](#date_trunc) | Rounds `timestamp` down to the start of the unit named by `part`, such as `'hour'`, `'day'` or `'month'`. |
+| [`day`](#day) | The day of the month (1 to 31) of `ts`. |
+| [`dayname`](#dayname) | Returns the weekday of `ts` spelled out in English, e.g. |
+| [`dayofmonth`](#dayofmonth) | The day of the month (1 to 31) of `ts`; the same as `day`. |
+| [`dayofweek`](#dayofweek) | The day of the week of `ts` as a number, from 0 for Sunday to 6 for Saturday. |
+| [`dayofyear`](#dayofyear) | The day of the year of `ts`, counting 1 January as day 1. |
 | [`days_in_month`](#days_in_month) | Returns the number of days in the month of `date`. |
-| [`decade`](#decade) | Extract the decade component from a date or timestamp |
-| [`epoch`](#epoch) | Extract the epoch component from a temporal type |
-| [`epoch_ms`](#epoch_ms) | Extract the epoch component in milliseconds from a temporal type |
-| [`epoch_ns`](#epoch_ns) | Extract the epoch component in nanoseconds from a temporal type |
-| [`epoch_us`](#epoch_us) | Extract the epoch component in microseconds from a temporal type |
-| [`era`](#era) | Extract the era component from a date or timestamp |
-| [`get_current_timestamp`](#get_current_timestamp) | Returns the current timestamp |
-| [`hour`](#hour) | Extract the hour component from a date or timestamp |
-| [`isodow`](#isodow) | Extract the isodow component from a date or timestamp |
-| [`isoyear`](#isoyear) | Extract the isoyear component from a date or timestamp |
-| [`julian`](#julian) | Extract the Julian Day number from a date or timestamp |
-| [`last_day`](#last_day) | Returns the last day of the month |
-| [`make_date`](#make_date) | The date for the given parts. |
-| [`make_time`](#make_time) | The time for the given parts |
-| [`make_timestamp`](#make_timestamp) | The timestamp for the given parts |
-| [`make_timestamp_ms`](#make_timestamp_ms) | The timestamp for the given microseconds since the epoch |
-| [`make_timestamp_ns`](#make_timestamp_ns) | The timestamp for the given nanoseconds since epoch |
-| [`microsecond`](#microsecond) | Extract the microsecond component from a date or timestamp |
-| [`millennium`](#millennium) | Extract the millennium component from a date or timestamp |
-| [`millisecond`](#millisecond) | Extract the millisecond component from a date or timestamp |
-| [`minute`](#minute) | Extract the minute component from a date or timestamp |
-| [`month`](#month) | Extract the month component from a date or timestamp |
-| [`monthname`](#monthname) | The (English) name of the month |
-| [`nanosecond`](#nanosecond) | Extract the nanosecond component from a date or timestamp |
-| [`normalized_interval`](#normalized_interval) | Normalizes an INTERVAL to an equivalent interval |
-| [`quarter`](#quarter) | Extract the quarter component from a date or timestamp |
-| [`second`](#second) | Extract the second component from a date or timestamp |
-| [`strftime`](#strftime) | Converts a `date` to a string according to the format string. |
-| [`strptime`](#strptime) | Converts the `string` text to timestamp according to the format string. |
-| [`time_bucket`](#time_bucket) | Truncate TIMESTAMPTZ by the specified interval bucket_width. |
-| [`timetz_byte_comparable`](#timetz_byte_comparable) | Converts a TIME WITH TIME ZONE to an integer sort key |
-| [`timezone`](#timezone) | Extract the timezone component from a date or timestamp |
-| [`timezone_hour`](#timezone_hour) | Extract the timezone_hour component from a date or timestamp |
-| [`timezone_minute`](#timezone_minute) | Extract the timezone_minute component from a date or timestamp |
-| [`to_centuries`](#to_centuries) | Construct a century interval |
-| [`to_days`](#to_days) | Construct a day interval |
-| [`to_decades`](#to_decades) | Construct a decade interval |
-| [`to_hours`](#to_hours) | Construct a hour interval |
-| [`to_microseconds`](#to_microseconds) | Construct a microsecond interval |
-| [`to_millennia`](#to_millennia) | Construct a millenium interval |
-| [`to_milliseconds`](#to_milliseconds) | Construct a millisecond interval |
-| [`to_minutes`](#to_minutes) | Construct a minute interval |
-| [`to_months`](#to_months) | Construct a month interval |
-| [`to_quarters`](#to_quarters) | Construct a quarter interval |
-| [`to_seconds`](#to_seconds) | Construct a second interval |
-| [`to_timestamp`](#to_timestamp) | Converts secs since epoch to a timestamp with time zone |
-| [`to_weeks`](#to_weeks) | Construct a week interval |
-| [`to_years`](#to_years) | Construct a year interval |
-| [`try_strptime`](#try_strptime) | Converts the `string` text to timestamp according to the format string. |
-| [`week`](#week) | Extract the week component from a date or timestamp |
-| [`weekday`](#weekday) | Extract the weekday component from a date or timestamp |
-| [`weekofyear`](#weekofyear) | Extract the weekofyear component from a date or timestamp |
-| [`year`](#year) | Extract the year component from a date or timestamp |
-| [`yearweek`](#yearweek) | Extract the yearweek component from a date or timestamp |
+| [`decade`](#decade) | The decade of `ts`: the year divided by 10, rounded down (1987 gives 198). |
+| [`epoch`](#epoch) | Returns `temporal` as seconds since 1970-01-01 00:00:00 UTC, including any fraction. |
+| [`epoch_ms`](#epoch_ms) | Returns `temporal` as whole milliseconds since 1970-01-01 00:00:00 UTC. |
+| [`epoch_ns`](#epoch_ns) | Returns `temporal` as whole nanoseconds since 1970-01-01 00:00:00 UTC. |
+| [`epoch_us`](#epoch_us) | Returns `temporal` as whole microseconds since 1970-01-01 00:00:00 UTC. |
+| [`era`](#era) | The era of `ts`: 1 for dates in the Common Era (AD), 0 for dates before it (BC). |
+| [`get_current_timestamp`](#get_current_timestamp) | Returns the start time of the current transaction as a `TIMESTAMP WITH TIME ZONE`. |
+| [`hour`](#hour) | The hour (0 to 23) of `ts`. |
+| [`isodow`](#isodow) | The ISO day of the week of `ts`, from 1 for Monday to 7 for Sunday. |
+| [`isoyear`](#isoyear) | The ISO 8601 week-numbering year of `ts`. |
+| [`julian`](#julian) | Returns the Julian Day number of `ts` as a `DOUBLE`, with the time of day as a fraction. |
+| [`last_day`](#last_day) | Returns the date of the final day of the month that `ts` falls in. |
+| [`make_date`](#make_date) | Builds a `DATE` from the numbers `year`, `month` and `day`. |
+| [`make_time`](#make_time) | Builds a `TIME` from `hour`, `minute` and `seconds`; `seconds` may have a fractional part. |
+| [`make_timestamp`](#make_timestamp) | Builds a `TIMESTAMP` from its six parts; `seconds` may have a fractional part. |
+| [`make_timestamp_ms`](#make_timestamp_ms) | Returns the `TIMESTAMP` that is the given number of milliseconds after 1970-01-01 00:00:00. |
+| [`make_timestamp_ns`](#make_timestamp_ns) | Returns the `TIMESTAMP_NS` that is `nanos` nanoseconds after 1970-01-01 00:00:00. |
+| [`microsecond`](#microsecond) | The seconds of `ts` in microseconds, including the whole seconds: 12.345678 seconds gives 12345678. |
+| [`millennium`](#millennium) | The millennium of `ts`. |
+| [`millisecond`](#millisecond) | The seconds of `ts` in milliseconds, including the whole seconds: 12.345 seconds gives 12345. |
+| [`minute`](#minute) | The minute (0 to 59) of `ts`. |
+| [`month`](#month) | The month (1 to 12) of `ts`. |
+| [`monthname`](#monthname) | Returns the month of `ts` spelled out in English, e.g. |
+| [`nanosecond`](#nanosecond) | The seconds of `tsns` in nanoseconds, including the whole seconds: 12.5 seconds gives 12500000000. |
+| [`normalized_interval`](#normalized_interval) | Rewrites `interval` so that excess hours carry into days and excess days into months (30 days to a month), giving an equal but tidier `INTERVAL`. |
+| [`quarter`](#quarter) | The quarter (1 to 4) of the year that `ts` falls in. |
+| [`second`](#second) | The seconds (0 to 59) of `ts`, without the fraction. |
+| [`strftime`](#strftime) | Formats `data` (a date or timestamp) as text, following the `%` specifiers in `format`. |
+| [`strptime`](#strptime) | Parses `text` into a `TIMESTAMP` using the `%` specifiers in `format`. |
+| [`time_bucket`](#time_bucket) | Rounds `timestamp` down to the start of the bucket of size `bucket_width` that holds it. |
+| [`timetz_byte_comparable`](#timetz_byte_comparable) | Turns `time_tz` into a `UBIGINT` key whose order is the order of the UTC instant the value stands for, so keys can be compared as plain integers. |
+| [`timezone`](#timezone) | The time zone offset of `ts` in seconds east of UTC. |
+| [`timezone_hour`](#timezone_hour) | The hours part of the time zone offset of `ts`. |
+| [`timezone_minute`](#timezone_minute) | The minutes part of the time zone offset of `ts`; negative for offsets west of UTC. |
+| [`to_centuries`](#to_centuries) | Returns an `INTERVAL` of `integer` centuries (100 years each). |
+| [`to_days`](#to_days) | Returns an `INTERVAL` of `integer` days. |
+| [`to_decades`](#to_decades) | Returns an `INTERVAL` of `integer` decades (10 years each). |
+| [`to_hours`](#to_hours) | Returns an `INTERVAL` of `integer` hours. |
+| [`to_microseconds`](#to_microseconds) | Returns an `INTERVAL` of `integer` microseconds. |
+| [`to_millennia`](#to_millennia) | Returns an `INTERVAL` of `integer` millennia (1000 years each). |
+| [`to_milliseconds`](#to_milliseconds) | Returns an `INTERVAL` of `double` milliseconds; fractions are kept to the microsecond. |
+| [`to_minutes`](#to_minutes) | Returns an `INTERVAL` of `integer` minutes. |
+| [`to_months`](#to_months) | Returns an `INTERVAL` of `integer` months. |
+| [`to_quarters`](#to_quarters) | Returns an `INTERVAL` of `integer` quarters (3 months each). |
+| [`to_seconds`](#to_seconds) | Returns an `INTERVAL` of `double` seconds; fractions are kept to the microsecond. |
+| [`to_timestamp`](#to_timestamp) | Returns the `TIMESTAMP WITH TIME ZONE` that is `sec` seconds (fractions allowed) after 1970-01-01 00:00:00 UTC. |
+| [`to_weeks`](#to_weeks) | Returns an `INTERVAL` of `integer` weeks (7 days each). |
+| [`to_years`](#to_years) | Returns an `INTERVAL` of `integer` years. |
+| [`try_strptime`](#try_strptime) | Like `strptime`, parses `text` into a `TIMESTAMP` using `format`, but gives `NULL` when the text does not match instead of raising an error. |
+| [`week`](#week) | The ISO 8601 week number (1 to 53) of `ts`. |
+| [`weekday`](#weekday) | The day of the week of `ts`, from 0 for Sunday to 6 for Saturday; the same as `dayofweek`. |
+| [`weekofyear`](#weekofyear) | The ISO 8601 week number of `ts`; the same as `week`. |
+| [`year`](#year) | The year of `ts`. |
+| [`yearweek`](#yearweek) | The ISO year and ISO week of `ts` as one number, `year * 100 + week`. |
 
 ## age
 
@@ -86,14 +86,14 @@ age(timestamp1 TIMESTAMP) → INTERVAL
 age(timestamp1 TIMESTAMP WITH TIME ZONE, timestamp2 TIMESTAMP WITH TIME ZONE) → INTERVAL
 ```
 
-Subtract arguments, resulting in the time difference between the two timestamps
+Returns the `INTERVAL` from `timestamp2` to `timestamp1`, in years, months and days. The result is negative when `timestamp1` is the earlier one.
 
 ```sql
-SELECT age(TIMESTAMP '2001-04-10', TIMESTAMP '1992-09-20');
+SELECT age(TIMESTAMP '2024-06-15', TIMESTAMP '2020-02-01');
 ```
 
 ```text
-8 years 6 months 20 days
+4 years 4 months 14 days
 ```
 
 ## ago
@@ -109,7 +109,7 @@ SELECT ago(INTERVAL '1 hour');
 ```
 
 ```text,no-check
-2026-12-09 03:15:42.80329+00
+2026-12-09 11:06:10.117283+00
 ```
 
 ```sql
@@ -117,7 +117,7 @@ SELECT ago('2 days');
 ```
 
 ```text,no-check
-2026-12-07 04:15:42.810844+00
+2026-12-07 12:06:10.12133+00
 ```
 
 ## century
@@ -129,10 +129,10 @@ century(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 century(ts INTERVAL) → BIGINT
 ```
 
-Extract the century component from a date or timestamp
+The century of `ts`. Centuries start in years ending in 01, so 2000 is in the 20th century and 2001 in the 21st.
 
 ```sql
-SELECT century(timestamp '2021-08-03 11:59:44.123456');
+SELECT century(DATE '2001-01-01');
 ```
 
 ```text
@@ -170,7 +170,7 @@ SELECT current_timestamp;
 ```
 
 ```text,no-check
-2026-12-09 04:15:44.245825+00
+2026-12-09 12:06:11.034244+00
 ```
 
 ## date_add
@@ -206,16 +206,18 @@ date_diff(part VARCHAR, startdate TIMESTAMP WITH TIME ZONE, enddate TIMESTAMP WI
 date_diff(part VARCHAR, startdate TIME, enddate TIME) → BIGINT
 ```
 
-The number of partition boundaries between the timestamps
+Counts how many `part` boundaries (e.g. midnights for `'day'`, hour marks for `'hour'`) are crossed going from `startdate` to `enddate`. Compare `date_sub`, which counts only whole units.
 
 Also: `datediff`.
 
 ```sql
-SELECT date_diff('hour', TIMESTAMPTZ '1992-09-30 23:59:59', TIMESTAMPTZ '1992-10-01 01:58:00');
+SELECT date_diff(
+    'hour', TIMESTAMP '2024-01-01 10:59', TIMESTAMP '2024-01-01 11:01'
+);
 ```
 
 ```text
-2
+1
 ```
 
 ## date_part
@@ -241,16 +243,16 @@ date_part(part_list VARCHAR[], ts TIME WITH TIME ZONE) → STRUCT
 date_part(part_list VARCHAR[], ts TIMESTAMP_NS) → STRUCT
 ```
 
-Get subfield (equivalent to extract)
+Returns the field named by `part` (such as `'year'`, `'month'` or `'dow'`) from `ts` as a number. The same as `EXTRACT(part FROM ts)`.
 
 Also: `datepart`.
 
 ```sql
-SELECT date_part('minute', TIMESTAMP '1992-09-20 20:38:40');
+SELECT date_part('month', DATE '2024-11-05');
 ```
 
 ```text,no-check
-38
+11
 ```
 
 ## date_sub
@@ -262,12 +264,12 @@ date_sub(part VARCHAR, startdate TIMESTAMP WITH TIME ZONE, enddate TIMESTAMP WIT
 date_sub(part VARCHAR, startdate TIME, enddate TIME) → BIGINT
 ```
 
-The number of complete partitions between the timestamps
+Counts the whole `part` units that fit between `startdate` and `enddate`. Unlike `date_diff`, a partial unit at the end is not counted.
 
 Also: `datesub`.
 
 ```sql
-SELECT date_sub('hour', TIMESTAMPTZ '1992-09-30 23:59:59', TIMESTAMPTZ '1992-10-01 01:58:00');
+SELECT date_sub('month', DATE '2024-01-31', DATE '2024-03-30');
 ```
 
 ```text
@@ -284,16 +286,16 @@ date_trunc(part VARCHAR, timestamp TIMESTAMP) → TIMESTAMP
 date_trunc(part VARCHAR, timestamp TIMESTAMPTZ_NS) → TIMESTAMP WITH TIME ZONE
 ```
 
-Truncate to specified precision
+Rounds `timestamp` down to the start of the unit named by `part`, such as `'hour'`, `'day'` or `'month'`.
 
 Also: `datetrunc`.
 
 ```sql
-SELECT date_trunc('hour', TIMESTAMPTZ '1992-09-20 20:38:40');
+SELECT date_trunc('month', TIMESTAMP '2024-11-05 14:22:10');
 ```
 
 ```text,no-check
-1992-09-20 20:00:00+00
+2024-11-01 00:00:00
 ```
 
 ## day
@@ -305,14 +307,14 @@ day(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 day(ts INTERVAL) → BIGINT
 ```
 
-Extract the day component from a date or timestamp
+The day of the month (1 to 31) of `ts`.
 
 ```sql
-SELECT day(timestamp '2021-08-03 11:59:44.123456');
+SELECT day(DATE '2024-11-05');
 ```
 
 ```text
-3
+5
 ```
 
 ## dayname
@@ -323,14 +325,14 @@ dayname(ts TIMESTAMP) → VARCHAR
 dayname(ts TIMESTAMP WITH TIME ZONE) → VARCHAR
 ```
 
-The (English) name of the weekday
+Returns the weekday of `ts` spelled out in English, e.g. `Monday`.
 
 ```sql
-SELECT dayname(TIMESTAMP '1992-03-22');
+SELECT dayname(DATE '2024-11-05');
 ```
 
 ```text
-Sunday
+Tuesday
 ```
 
 ## dayofmonth
@@ -342,14 +344,14 @@ dayofmonth(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 dayofmonth(ts INTERVAL) → BIGINT
 ```
 
-Extract the dayofmonth component from a date or timestamp
+The day of the month (1 to 31) of `ts`; the same as `day`.
 
 ```sql
-SELECT dayofmonth(timestamp '2021-08-03 11:59:44.123456');
+SELECT dayofmonth(DATE '2024-02-29');
 ```
 
 ```text
-3
+29
 ```
 
 ## dayofweek
@@ -361,14 +363,14 @@ dayofweek(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 dayofweek(ts INTERVAL) → BIGINT
 ```
 
-Extract the dayofweek component from a date or timestamp
+The day of the week of `ts` as a number, from 0 for Sunday to 6 for Saturday.
 
 ```sql
-SELECT dayofweek(timestamp '2021-08-03 11:59:44.123456');
+SELECT dayofweek(DATE '2024-11-09');
 ```
 
 ```text
-2
+6
 ```
 
 ## dayofyear
@@ -380,14 +382,14 @@ dayofyear(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 dayofyear(ts INTERVAL) → BIGINT
 ```
 
-Extract the dayofyear component from a date or timestamp
+The day of the year of `ts`, counting 1 January as day 1.
 
 ```sql
-SELECT dayofyear(timestamp '2021-08-03 11:59:44.123456');
+SELECT dayofyear(DATE '2024-12-31');
 ```
 
 ```text
-215
+366
 ```
 
 ## days_in_month
@@ -423,14 +425,14 @@ decade(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 decade(ts INTERVAL) → BIGINT
 ```
 
-Extract the decade component from a date or timestamp
+The decade of `ts`: the year divided by 10, rounded down (1987 gives 198).
 
 ```sql
-SELECT decade(timestamp '2021-08-03 11:59:44.123456');
+SELECT decade(DATE '1987-06-01');
 ```
 
 ```text
-202
+198
 ```
 
 ## epoch
@@ -446,14 +448,14 @@ epoch(temporal TIMESTAMP_NS) → DOUBLE
 epoch(temporal TIME_NS) → DOUBLE
 ```
 
-Extract the epoch component from a temporal type
+Returns `temporal` as seconds since 1970-01-01 00:00:00 UTC, including any fraction. For an `INTERVAL`, the total length in seconds.
 
 ```sql
-SELECT epoch(timestamp '2021-08-03 11:59:44.123456');
+SELECT epoch(TIMESTAMP '1970-01-02 00:00:01.5');
 ```
 
 ```text
-1627991984.123456
+86401.5
 ```
 
 ## epoch_ms
@@ -470,14 +472,14 @@ epoch_ms(temporal TIME_NS) → BIGINT
 epoch_ms(temporal TIME WITH TIME ZONE) → BIGINT
 ```
 
-Extract the epoch component in milliseconds from a temporal type
+Returns `temporal` as whole milliseconds since 1970-01-01 00:00:00 UTC.
 
 ```sql
-SELECT epoch_ms(timestamp '2021-08-03 11:59:44.123456');
+SELECT epoch_ms(TIMESTAMP '1970-01-01 00:00:02.25');
 ```
 
 ```text
-1627991984123
+2250
 ```
 
 ## epoch_ns
@@ -494,14 +496,14 @@ epoch_ns(temporal TIME_NS) → BIGINT
 epoch_ns(temporal TIME WITH TIME ZONE) → BIGINT
 ```
 
-Extract the epoch component in nanoseconds from a temporal type
+Returns `temporal` as whole nanoseconds since 1970-01-01 00:00:00 UTC.
 
 ```sql
-SELECT epoch_ns(timestamp '2021-08-03 11:59:44.123456');
+SELECT epoch_ns(TIMESTAMP '1970-01-01 00:00:01');
 ```
 
 ```text
-1627991984123456000
+1000000000
 ```
 
 ## epoch_us
@@ -517,14 +519,14 @@ epoch_us(temporal TIME_NS) → BIGINT
 epoch_us(temporal TIME WITH TIME ZONE) → BIGINT
 ```
 
-Extract the epoch component in microseconds from a temporal type
+Returns `temporal` as whole microseconds since 1970-01-01 00:00:00 UTC.
 
 ```sql
-SELECT epoch_us(timestamp '2021-08-03 11:59:44.123456');
+SELECT epoch_us(TIMESTAMP '1970-01-01 00:00:01');
 ```
 
 ```text
-1627991984123456
+1000000
 ```
 
 ## era
@@ -536,10 +538,10 @@ era(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 era(ts INTERVAL) → BIGINT
 ```
 
-Extract the era component from a date or timestamp
+The era of `ts`: 1 for dates in the Common Era (AD), 0 for dates before it (BC).
 
 ```sql
-SELECT era(timestamp '2021-08-03 11:59:44.123456');
+SELECT era(DATE '2024-01-01');
 ```
 
 ```text
@@ -552,16 +554,16 @@ SELECT era(timestamp '2021-08-03 11:59:44.123456');
 get_current_timestamp() → TIMESTAMP WITH TIME ZONE
 ```
 
-Returns the current timestamp
+Returns the start time of the current transaction as a `TIMESTAMP WITH TIME ZONE`. Every call in the same transaction gives the same value.
 
 Also: `now`, `transaction_timestamp`.
 
 ```sql
-SELECT get_current_timestamp();
+SELECT get_current_timestamp() = transaction_timestamp();
 ```
 
 ```text,no-check
-2026-12-09 04:15:46.785406+00
+true
 ```
 
 ## hour
@@ -577,14 +579,14 @@ hour(ts TIMESTAMP_NS) → BIGINT
 hour(ts TIME_NS) → BIGINT
 ```
 
-Extract the hour component from a date or timestamp
+The hour (0 to 23) of `ts`.
 
 ```sql
-SELECT hour(timestamp '2021-08-03 11:59:44.123456');
+SELECT hour(TIMESTAMP '2024-05-01 07:45:00');
 ```
 
 ```text
-11
+7
 ```
 
 ## isodow
@@ -596,14 +598,14 @@ isodow(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 isodow(ts INTERVAL) → BIGINT
 ```
 
-Extract the isodow component from a date or timestamp
+The ISO day of the week of `ts`, from 1 for Monday to 7 for Sunday.
 
 ```sql
-SELECT isodow(timestamp '2021-08-03 11:59:44.123456');
+SELECT isodow(DATE '2024-11-03');
 ```
 
 ```text
-2
+7
 ```
 
 ## isoyear
@@ -615,14 +617,14 @@ isoyear(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 isoyear(ts INTERVAL) → BIGINT
 ```
 
-Extract the isoyear component from a date or timestamp
+The ISO 8601 week-numbering year of `ts`. Near New Year it can differ from the calendar year: 2021-01-01 belongs to ISO year 2020.
 
 ```sql
-SELECT isoyear(timestamp '2021-08-03 11:59:44.123456');
+SELECT isoyear(DATE '2021-01-01');
 ```
 
 ```text
-2021
+2020
 ```
 
 ## julian
@@ -634,14 +636,14 @@ julian(ts TIMESTAMP WITH TIME ZONE) → DOUBLE
 julian(ts INTERVAL) → DOUBLE
 ```
 
-Extract the Julian Day number from a date or timestamp
+Returns the Julian Day number of `ts` as a `DOUBLE`, with the time of day as a fraction.
 
 ```sql
-SELECT julian(timestamp '2006-01-01 12:00');
+SELECT julian(DATE '2000-01-01');
 ```
 
 ```text
-2453737.5
+2451545.0
 ```
 
 ## last_day
@@ -652,14 +654,14 @@ last_day(ts TIMESTAMP) → DATE
 last_day(ts TIMESTAMP WITH TIME ZONE) → DATE
 ```
 
-Returns the last day of the month
+Returns the date of the final day of the month that `ts` falls in.
 
 ```sql
-SELECT last_day(TIMESTAMP '1992-03-22 01:02:03.1234');
+SELECT last_day(DATE '2024-02-10');
 ```
 
 ```text
-1992-03-31
+2024-02-29
 ```
 
 ## make_date
@@ -670,23 +672,23 @@ make_date(INTEGER) → DATE
 make_date(date-struct STRUCT("year" BIGINT, "month" BIGINT, "day" BIGINT)) → DATE
 ```
 
-- `make_date(year BIGINT, month BIGINT, day BIGINT) → DATE`: The date for the given parts.
-- `make_date(date-struct STRUCT("year" BIGINT, "month" BIGINT, "day" BIGINT)) → DATE`: The date for the given struct.
+- `make_date(year BIGINT, month BIGINT, day BIGINT) → DATE`: Builds a `DATE` from the numbers `year`, `month` and `day`.
+- `make_date(date-struct STRUCT("year" BIGINT, "month" BIGINT, "day" BIGINT)) → DATE`: Builds a `DATE` from a struct with the fields `year`, `month` and `day`.
 
 ```sql
-SELECT make_date(1992, 9, 20);
+SELECT make_date(2025, 2, 28);
 ```
 
 ```text
-1992-09-20
+2025-02-28
 ```
 
 ```sql
-SELECT make_date({'year': 2024, 'month': 11, 'day': 14});
+SELECT make_date({'year': 2023, 'month': 6, 'day': 1});
 ```
 
 ```text
-2024-11-14
+2023-06-01
 ```
 
 ## make_time
@@ -695,14 +697,14 @@ SELECT make_date({'year': 2024, 'month': 11, 'day': 14});
 make_time(hour BIGINT, minute BIGINT, seconds DOUBLE) → TIME
 ```
 
-The time for the given parts
+Builds a `TIME` from `hour`, `minute` and `seconds`; `seconds` may have a fractional part.
 
 ```sql
-SELECT make_time(13, 34, 27.123456);
+SELECT make_time(8, 15, 30.5);
 ```
 
 ```text
-13:34:27.123456
+08:15:30.5
 ```
 
 ## make_timestamp
@@ -712,14 +714,14 @@ make_timestamp(year BIGINT, month BIGINT, day BIGINT, hour BIGINT, minute BIGINT
 make_timestamp(year BIGINT) → TIMESTAMP
 ```
 
-The timestamp for the given parts
+Builds a `TIMESTAMP` from its six parts; `seconds` may have a fractional part.
 
 ```sql
-SELECT make_timestamp(1992, 9, 20, 13, 34, 27.123456);
+SELECT make_timestamp(2025, 2, 28, 23, 59, 59.75);
 ```
 
 ```text
-1992-09-20 13:34:27.123456
+2025-02-28 23:59:59.75
 ```
 
 ## make_timestamp_ms
@@ -728,14 +730,14 @@ SELECT make_timestamp(1992, 9, 20, 13, 34, 27.123456);
 make_timestamp_ms(nanos BIGINT) → TIMESTAMP
 ```
 
-The timestamp for the given microseconds since the epoch
+Returns the `TIMESTAMP` that is the given number of milliseconds after 1970-01-01 00:00:00.
 
 ```sql
-SELECT make_timestamp_ms(1732117793000000);
+SELECT make_timestamp_ms(1700000000000);
 ```
 
 ```text
-56858-08-17 15:23:20
+2023-11-14 22:13:20
 ```
 
 ## make_timestamp_ns
@@ -744,14 +746,14 @@ SELECT make_timestamp_ms(1732117793000000);
 make_timestamp_ns(nanos BIGINT) → TIMESTAMP_NS
 ```
 
-The timestamp for the given nanoseconds since epoch
+Returns the `TIMESTAMP_NS` that is `nanos` nanoseconds after 1970-01-01 00:00:00.
 
 ```sql
-SELECT make_timestamp_ns(1732117793000000000);
+SELECT make_timestamp_ns(1700000000123456789);
 ```
 
 ```text
-2024-11-20 15:49:53
+2023-11-14 22:13:20.123456789
 ```
 
 ## microsecond
@@ -767,14 +769,14 @@ microsecond(ts TIMESTAMP_NS) → BIGINT
 microsecond(ts TIME_NS) → BIGINT
 ```
 
-Extract the microsecond component from a date or timestamp
+The seconds of `ts` in microseconds, including the whole seconds: 12.345678 seconds gives 12345678.
 
 ```sql
-SELECT microsecond(timestamp '2021-08-03 11:59:44.123456');
+SELECT microsecond(TIMESTAMP '2024-05-01 07:45:12.345678');
 ```
 
 ```text
-44123456
+12345678
 ```
 
 ## millennium
@@ -786,10 +788,10 @@ millennium(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 millennium(ts INTERVAL) → BIGINT
 ```
 
-Extract the millennium component from a date or timestamp
+The millennium of `ts`. Millennia start in years ending in 001, so 2000 is in the 2nd and 2001 in the 3rd.
 
 ```sql
-SELECT millennium(timestamp '2021-08-03 11:59:44.123456');
+SELECT millennium(DATE '2001-01-01');
 ```
 
 ```text
@@ -809,14 +811,14 @@ millisecond(ts TIMESTAMP_NS) → BIGINT
 millisecond(ts TIME_NS) → BIGINT
 ```
 
-Extract the millisecond component from a date or timestamp
+The seconds of `ts` in milliseconds, including the whole seconds: 12.345 seconds gives 12345.
 
 ```sql
-SELECT millisecond(timestamp '2021-08-03 11:59:44.123456');
+SELECT millisecond(TIMESTAMP '2024-05-01 07:45:12.345678');
 ```
 
 ```text
-44123
+12345
 ```
 
 ## minute
@@ -832,14 +834,14 @@ minute(ts TIMESTAMP_NS) → BIGINT
 minute(ts TIME_NS) → BIGINT
 ```
 
-Extract the minute component from a date or timestamp
+The minute (0 to 59) of `ts`.
 
 ```sql
-SELECT minute(timestamp '2021-08-03 11:59:44.123456');
+SELECT minute(TIMESTAMP '2024-05-01 07:45:12');
 ```
 
 ```text
-59
+45
 ```
 
 ## month
@@ -851,14 +853,14 @@ month(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 month(ts INTERVAL) → BIGINT
 ```
 
-Extract the month component from a date or timestamp
+The month (1 to 12) of `ts`.
 
 ```sql
-SELECT month(timestamp '2021-08-03 11:59:44.123456');
+SELECT month(DATE '2024-05-01');
 ```
 
 ```text
-8
+5
 ```
 
 ## monthname
@@ -869,14 +871,14 @@ monthname(ts TIMESTAMP) → VARCHAR
 monthname(ts TIMESTAMP WITH TIME ZONE) → VARCHAR
 ```
 
-The (English) name of the month
+Returns the month of `ts` spelled out in English, e.g. `January`.
 
 ```sql
-SELECT monthname(TIMESTAMP '1992-09-20');
+SELECT monthname(DATE '2024-05-01');
 ```
 
 ```text
-September
+May
 ```
 
 ## nanosecond
@@ -892,14 +894,14 @@ nanosecond(tsns TIMESTAMP_NS) → BIGINT
 nanosecond(tsns TIME_NS) → BIGINT
 ```
 
-Extract the nanosecond component from a date or timestamp
+The seconds of `tsns` in nanoseconds, including the whole seconds: 12.5 seconds gives 12500000000.
 
 ```sql
-SELECT nanosecond(timestamp_ns '2021-08-03 11:59:44.123456789');
+SELECT nanosecond(TIMESTAMP_NS '2024-05-01 07:45:12.123456789');
 ```
 
 ```text
-44123456789
+12123456789
 ```
 
 ## normalized_interval
@@ -908,14 +910,14 @@ SELECT nanosecond(timestamp_ns '2021-08-03 11:59:44.123456789');
 normalized_interval(interval INTERVAL) → INTERVAL
 ```
 
-Normalizes an INTERVAL to an equivalent interval
+Rewrites `interval` so that excess hours carry into days and excess days into months (30 days to a month), giving an equal but tidier `INTERVAL`.
 
 ```sql
-SELECT normalized_interval(INTERVAL '30 days');
+SELECT normalized_interval(INTERVAL '50 hours');
 ```
 
 ```text
-1 month
+2 days 02:00:00
 ```
 
 ## quarter
@@ -927,10 +929,10 @@ quarter(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 quarter(ts INTERVAL) → BIGINT
 ```
 
-Extract the quarter component from a date or timestamp
+The quarter (1 to 4) of the year that `ts` falls in.
 
 ```sql
-SELECT quarter(timestamp '2021-08-03 11:59:44.123456');
+SELECT quarter(DATE '2024-08-15');
 ```
 
 ```text
@@ -950,14 +952,14 @@ second(ts TIMESTAMP_NS) → BIGINT
 second(ts TIME_NS) → BIGINT
 ```
 
-Extract the second component from a date or timestamp
+The seconds (0 to 59) of `ts`, without the fraction.
 
 ```sql
-SELECT second(timestamp '2021-08-03 11:59:44.123456');
+SELECT second(TIMESTAMP '2024-05-01 07:45:12.345678');
 ```
 
 ```text
-44
+12
 ```
 
 ## strftime
@@ -973,14 +975,22 @@ strftime(data TIMESTAMP WITH TIME ZONE, format VARCHAR) → VARCHAR
 strftime(data VARCHAR, format TIMESTAMP WITH TIME ZONE) → VARCHAR
 ```
 
-Converts a `date` to a string according to the format string.
+Formats `data` (a date or timestamp) as text, following the `%` specifiers in `format`.
 
 ```sql
-SELECT strftime(date '1992-01-01', '%a, %-d %B %Y');
+SELECT strftime(DATE '2023-07-04', '%A %d/%m/%Y');
 ```
 
 ```text
-Wed, 1 January 1992
+Tuesday 04/07/2023
+```
+
+```sql
+SELECT strftime(TIMESTAMP '2023-07-04 18:05:00', '%H:%M on %b %-d');
+```
+
+```text
+18:05 on Jul 4
 ```
 
 ## strptime
@@ -990,23 +1000,23 @@ strptime(text VARCHAR, format VARCHAR) → TIMESTAMP
 strptime(text VARCHAR, format-list VARCHAR[]) → TIMESTAMP
 ```
 
-- `strptime(text VARCHAR, format VARCHAR) → TIMESTAMP`: Converts the `string` text to timestamp according to the format string. Throws an error on failure. To return `NULL` on failure, use try_strptime.
-- `strptime(text VARCHAR, format-list VARCHAR[]) → TIMESTAMP`: Converts the `string` text to timestamp applying the format strings in the list until one succeeds. Throws an error on failure. To return `NULL` on failure, use try_strptime.
+- `strptime(text VARCHAR, format VARCHAR) → TIMESTAMP`: Parses `text` into a `TIMESTAMP` using the `%` specifiers in `format`. Text that does not match is an error; `try_strptime` gives `NULL` instead.
+- `strptime(text VARCHAR, format-list VARCHAR[]) → TIMESTAMP`: Parses `text` into a `TIMESTAMP`, trying each format in `format-list` in turn and using the first that matches. If none match it is an error; `try_strptime` gives `NULL` instead.
 
 ```sql
-SELECT strptime('Wed, 1 January 1992 - 08:38:40 PM', '%a, %-d %B %Y - %I:%M:%S %p');
+SELECT strptime('2024-03-15 09:30', '%Y-%m-%d %H:%M');
 ```
 
 ```text
-1992-01-01 20:38:40
+2024-03-15 09:30:00
 ```
 
 ```sql
-SELECT strptime('4/15/2023 10:56:00', ['%d/%m/%Y %H:%M:%S', '%m/%d/%Y %H:%M:%S']);
+SELECT strptime('15.03.2024', ['%Y-%m-%d', '%d.%m.%Y']);
 ```
 
 ```text
-2023-04-15 10:56:00
+2024-03-15 00:00:00
 ```
 
 ## time_bucket
@@ -1031,14 +1041,17 @@ time_bucket(bucket_width INTERVAL, timestamp TIMESTAMPTZ_NS, origin TIMESTAMP WI
 time_bucket(bucket_width INTERVAL, timestamp TIMESTAMP WITH TIME ZONE) → TIMESTAMP WITH TIME ZONE
 ```
 
-Truncate TIMESTAMPTZ by the specified interval bucket_width. Buckets are aligned relative to origin TIMESTAMPTZ. The origin defaults to 2000-01-03 00:00:00+00 for buckets that do not include a month or year interval, and to 2000-01-01 00:00:00+00 for month and year buckets
+Rounds `timestamp` down to the start of the bucket of size `bucket_width` that holds it. Buckets are counted from `origin`; when it is left out, they start at 2000-01-03 (a Monday), or at 2000-01-01 when `bucket_width` is in months or years.
 
 ```sql
-SELECT time_bucket(INTERVAL '2 weeks', TIMESTAMP '1992-04-20 15:26:00-07', TIMESTAMP '1992-04-01 00:00:00-07');
+SELECT time_bucket(
+    INTERVAL '1 hour', TIMESTAMP '2024-05-01 07:52:00',
+    TIMESTAMP '2024-05-01 00:30:00'
+);
 ```
 
 ```text,no-check
-1992-04-15 00:00:00
+2024-05-01 07:30:00
 ```
 
 ## timetz_byte_comparable
@@ -1047,14 +1060,15 @@ SELECT time_bucket(INTERVAL '2 weeks', TIMESTAMP '1992-04-20 15:26:00-07', TIMES
 timetz_byte_comparable(time_tz TIME WITH TIME ZONE) → UBIGINT
 ```
 
-Converts a TIME WITH TIME ZONE to an integer sort key
+Turns `time_tz` into a `UBIGINT` key whose order is the order of the UTC instant the value stands for, so keys can be compared as plain integers.
 
 ```sql
-SELECT timetz_byte_comparable('18:18:16.21-07:00'::TIMETZ);
+SELECT timetz_byte_comparable(TIMETZ '07:00:00+00:00')
+    < timetz_byte_comparable(TIMETZ '10:00:00+02:00');
 ```
 
 ```text
-2494691656335442799
+true
 ```
 
 ## timezone
@@ -1071,14 +1085,14 @@ timezone(ts TIME_NS) → BIGINT
 timezone(ts INTERVAL, TIME WITH TIME ZONE) → TIME WITH TIME ZONE
 ```
 
-Extract the timezone component from a date or timestamp
+The time zone offset of `ts` in seconds east of UTC. A plain `TIMESTAMP` gives 0.
 
 ```sql
-SELECT timezone(timestamp '2021-08-03 11:59:44.123456');
+SELECT timezone(TIMETZ '10:00:00+05:30');
 ```
 
 ```text
-0
+19800
 ```
 
 ## timezone_hour
@@ -1094,14 +1108,14 @@ timezone_hour(ts TIMESTAMP_NS) → BIGINT
 timezone_hour(ts TIME_NS) → BIGINT
 ```
 
-Extract the timezone_hour component from a date or timestamp
+The hours part of the time zone offset of `ts`.
 
 ```sql
-SELECT timezone_hour(timestamp '2021-08-03 11:59:44.123456');
+SELECT timezone_hour(TIMETZ '10:00:00+05:30');
 ```
 
 ```text
-0
+5
 ```
 
 ## timezone_minute
@@ -1117,14 +1131,14 @@ timezone_minute(ts TIMESTAMP_NS) → BIGINT
 timezone_minute(ts TIME_NS) → BIGINT
 ```
 
-Extract the timezone_minute component from a date or timestamp
+The minutes part of the time zone offset of `ts`; negative for offsets west of UTC.
 
 ```sql
-SELECT timezone_minute(timestamp '2021-08-03 11:59:44.123456');
+SELECT timezone_minute(TIMETZ '10:00:00-03:45');
 ```
 
 ```text
-0
+-45
 ```
 
 ## to_centuries
@@ -1134,14 +1148,14 @@ to_centuries(integer INTEGER) → INTERVAL
 to_centuries(integer BIGINT) → INTERVAL
 ```
 
-Construct a century interval
+Returns an `INTERVAL` of `integer` centuries (100 years each).
 
 ```sql
-SELECT to_centuries(5);
+SELECT to_centuries(2);
 ```
 
 ```text
-500 years
+200 years
 ```
 
 ## to_days
@@ -1151,14 +1165,14 @@ to_days(integer INTEGER) → INTERVAL
 to_days(integer BIGINT) → INTERVAL
 ```
 
-Construct a day interval
+Returns an `INTERVAL` of `integer` days.
 
 ```sql
-SELECT to_days(5);
+SELECT to_days(10);
 ```
 
 ```text
-5 days
+10 days
 ```
 
 ## to_decades
@@ -1168,14 +1182,14 @@ to_decades(integer INTEGER) → INTERVAL
 to_decades(integer BIGINT) → INTERVAL
 ```
 
-Construct a decade interval
+Returns an `INTERVAL` of `integer` decades (10 years each).
 
 ```sql
-SELECT to_decades(5);
+SELECT to_decades(3);
 ```
 
 ```text
-50 years
+30 years
 ```
 
 ## to_hours
@@ -1184,14 +1198,14 @@ SELECT to_decades(5);
 to_hours(integer BIGINT) → INTERVAL
 ```
 
-Construct a hour interval
+Returns an `INTERVAL` of `integer` hours.
 
 ```sql
-SELECT to_hours(5);
+SELECT to_hours(36);
 ```
 
 ```text
-05:00:00
+36:00:00
 ```
 
 ## to_microseconds
@@ -1200,14 +1214,14 @@ SELECT to_hours(5);
 to_microseconds(integer BIGINT) → INTERVAL
 ```
 
-Construct a microsecond interval
+Returns an `INTERVAL` of `integer` microseconds.
 
 ```sql
-SELECT to_microseconds(5);
+SELECT to_microseconds(1500);
 ```
 
 ```text
-00:00:00.000005
+00:00:00.0015
 ```
 
 ## to_millennia
@@ -1217,14 +1231,14 @@ to_millennia(integer INTEGER) → INTERVAL
 to_millennia(integer BIGINT) → INTERVAL
 ```
 
-Construct a millenium interval
+Returns an `INTERVAL` of `integer` millennia (1000 years each).
 
 ```sql
-SELECT to_millennia(1);
+SELECT to_millennia(2);
 ```
 
 ```text
-1000 years
+2000 years
 ```
 
 ## to_milliseconds
@@ -1233,14 +1247,14 @@ SELECT to_millennia(1);
 to_milliseconds(double DOUBLE) → INTERVAL
 ```
 
-Construct a millisecond interval
+Returns an `INTERVAL` of `double` milliseconds; fractions are kept to the microsecond.
 
 ```sql
-SELECT to_milliseconds(5.5);
+SELECT to_milliseconds(2500.5);
 ```
 
 ```text
-00:00:00.0055
+00:00:02.5005
 ```
 
 ## to_minutes
@@ -1249,14 +1263,14 @@ SELECT to_milliseconds(5.5);
 to_minutes(integer BIGINT) → INTERVAL
 ```
 
-Construct a minute interval
+Returns an `INTERVAL` of `integer` minutes.
 
 ```sql
-SELECT to_minutes(5);
+SELECT to_minutes(90);
 ```
 
 ```text
-00:05:00
+01:30:00
 ```
 
 ## to_months
@@ -1266,14 +1280,14 @@ to_months(integer INTEGER) → INTERVAL
 to_months(integer BIGINT) → INTERVAL
 ```
 
-Construct a month interval
+Returns an `INTERVAL` of `integer` months.
 
 ```sql
-SELECT to_months(5);
+SELECT to_months(18);
 ```
 
 ```text
-5 months
+1 year 6 months
 ```
 
 ## to_quarters
@@ -1283,14 +1297,14 @@ to_quarters(integer INTEGER) → INTERVAL
 to_quarters(integer BIGINT) → INTERVAL
 ```
 
-Construct a quarter interval
+Returns an `INTERVAL` of `integer` quarters (3 months each).
 
 ```sql
-SELECT to_quarters(5);
+SELECT to_quarters(3);
 ```
 
 ```text
-1 year 3 months
+9 months
 ```
 
 ## to_seconds
@@ -1299,14 +1313,14 @@ SELECT to_quarters(5);
 to_seconds(double DOUBLE) → INTERVAL
 ```
 
-Construct a second interval
+Returns an `INTERVAL` of `double` seconds; fractions are kept to the microsecond.
 
 ```sql
-SELECT to_seconds(5.5);
+SELECT to_seconds(90.25);
 ```
 
 ```text
-00:00:05.5
+00:01:30.25
 ```
 
 ## to_timestamp
@@ -1315,14 +1329,14 @@ SELECT to_seconds(5.5);
 to_timestamp(sec DOUBLE) → TIMESTAMP WITH TIME ZONE
 ```
 
-Converts secs since epoch to a timestamp with time zone
+Returns the `TIMESTAMP WITH TIME ZONE` that is `sec` seconds (fractions allowed) after 1970-01-01 00:00:00 UTC.
 
 ```sql
-SELECT to_timestamp(1284352323.5);
+SELECT to_timestamp(1700000000.25);
 ```
 
 ```text
-2010-09-13 04:32:03.5+00
+2023-11-14 22:13:20.25+00
 ```
 
 ## to_weeks
@@ -1332,14 +1346,14 @@ to_weeks(integer INTEGER) → INTERVAL
 to_weeks(integer BIGINT) → INTERVAL
 ```
 
-Construct a week interval
+Returns an `INTERVAL` of `integer` weeks (7 days each).
 
 ```sql
-SELECT to_weeks(5);
+SELECT to_weeks(3);
 ```
 
 ```text
-35 days
+21 days
 ```
 
 ## to_years
@@ -1349,14 +1363,14 @@ to_years(integer INTEGER) → INTERVAL
 to_years(integer BIGINT) → INTERVAL
 ```
 
-Construct a year interval
+Returns an `INTERVAL` of `integer` years.
 
 ```sql
-SELECT to_years(5);
+SELECT to_years(2);
 ```
 
 ```text
-5 years
+2 years
 ```
 
 ## try_strptime
@@ -1366,14 +1380,22 @@ try_strptime(text VARCHAR, format VARCHAR) → TIMESTAMP
 try_strptime(text VARCHAR, format VARCHAR[]) → TIMESTAMP
 ```
 
-Converts the `string` text to timestamp according to the format string. Returns `NULL` on failure.
+Like `strptime`, parses `text` into a `TIMESTAMP` using `format`, but gives `NULL` when the text does not match instead of raising an error.
 
 ```sql
-SELECT try_strptime('Wed, 1 January 1992 - 08:38:40 PM', '%a, %-d %B %Y - %I:%M:%S %p');
+SELECT try_strptime('2024/12/25', '%Y/%m/%d');
 ```
 
 ```text
-1992-01-01 20:38:40
+2024-12-25 00:00:00
+```
+
+```sql
+SELECT try_strptime('not a date', '%Y-%m-%d');
+```
+
+```text
+NULL
 ```
 
 ## week
@@ -1385,14 +1407,14 @@ week(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 week(ts INTERVAL) → BIGINT
 ```
 
-Extract the week component from a date or timestamp
+The ISO 8601 week number (1 to 53) of `ts`. Weeks start on Monday, and the first days of January can fall in the last week of the previous year (and late December in week 1).
 
 ```sql
-SELECT week(timestamp '2021-08-03 11:59:44.123456');
+SELECT week(DATE '2024-12-30');
 ```
 
 ```text
-31
+1
 ```
 
 ## weekday
@@ -1404,14 +1426,14 @@ weekday(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 weekday(ts INTERVAL) → BIGINT
 ```
 
-Extract the weekday component from a date or timestamp
+The day of the week of `ts`, from 0 for Sunday to 6 for Saturday; the same as `dayofweek`.
 
 ```sql
-SELECT weekday(timestamp '2021-08-03 11:59:44.123456');
+SELECT weekday(DATE '2024-11-03');
 ```
 
 ```text
-2
+0
 ```
 
 ## weekofyear
@@ -1423,14 +1445,14 @@ weekofyear(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 weekofyear(ts INTERVAL) → BIGINT
 ```
 
-Extract the weekofyear component from a date or timestamp
+The ISO 8601 week number of `ts`; the same as `week`.
 
 ```sql
-SELECT weekofyear(timestamp '2021-08-03 11:59:44.123456');
+SELECT weekofyear(DATE '2024-01-01');
 ```
 
 ```text
-31
+1
 ```
 
 ## year
@@ -1442,14 +1464,14 @@ year(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 year(ts INTERVAL) → BIGINT
 ```
 
-Extract the year component from a date or timestamp
+The year of `ts`.
 
 ```sql
-SELECT year(timestamp '2021-08-03 11:59:44.123456');
+SELECT year(DATE '2024-01-01');
 ```
 
 ```text
-2021
+2024
 ```
 
 ## yearweek
@@ -1461,12 +1483,12 @@ yearweek(ts TIMESTAMP WITH TIME ZONE) → BIGINT
 yearweek(ts INTERVAL) → BIGINT
 ```
 
-Extract the yearweek component from a date or timestamp
+The ISO year and ISO week of `ts` as one number, `year * 100 + week`.
 
 ```sql
-SELECT yearweek(timestamp '2021-08-03 11:59:44.123456');
+SELECT yearweek(DATE '2024-12-30');
 ```
 
 ```text
-202131
+202501
 ```

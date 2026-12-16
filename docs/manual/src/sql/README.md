@@ -191,7 +191,8 @@ number with a decimal point is a `DECIMAL`, and a number with an exponent is a `
 separate groups of digits:
 
 ```sql
-SELECT 42 AS a, 1_000_000 AS b, 1.25 AS c, 1.5e3 AS d, 12345678901234567890 AS e;
+SELECT 42 AS a, 1_000_000 AS b, 1.25 AS c, 1.5e3 AS d,
+       12345678901234567890 AS e;
 ```
 
 ```text
@@ -382,7 +383,8 @@ end can be left out, and a negative position counts from the end. Lists are slic
 [Text functions](../functions/text.md) and [List functions](../functions/list.md).
 
 ```sql
-SELECT 'pintail'[1:3] AS a, 'pintail'[2] AS b, 'pintail'[-4:] AS c, [10, 20, 30][2:] AS d;
+SELECT 'pintail'[1:3] AS a, 'pintail'[2] AS b, 'pintail'[-4:] AS c,
+       [10, 20, 30][2:] AS d;
 ```
 
 ```text
@@ -399,7 +401,8 @@ SELECT 'pintail'[1:3] AS a, 'pintail'[2] AS b, 'pintail'[-4:] AS c, [10, 20, 30]
 `x.f(args)` is the same as `f(x, args)`, so calls can be chained left to right:
 
 ```sql
-SELECT 'Pintail'.upper().reverse() AS a, [3, 1, 2].list_sort().list_transform(lambda x: x * 10) AS b;
+SELECT 'Pintail'.upper().reverse() AS a,
+       [3, 1, 2].list_sort().list_transform(lambda x: x * 10) AS b;
 ```
 
 ```text
@@ -507,7 +510,7 @@ The pages on [CSV](../data/csv.md), [JSON](../data/json.md), [Parquet](../data/p
 
 | Page | What it covers |
 |---|---|
-| [Data types](types/README.md) | The types a column or value can have |
+| [Data types](types/index.html) | The types a column or value can have |
 | [Numbers](types/numeric.md) | Integers, decimals and floating-point numbers |
 | [Text and binary](types/text.md) | `VARCHAR`, `BLOB` and bit strings |
 | [Dates and times](types/datetime.md) | `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL` and time zones |
