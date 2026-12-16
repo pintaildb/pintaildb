@@ -351,8 +351,11 @@ In `crates/pintaildb-core/src/execution/exchange/`:
   `PhysicalExchangeSource` (`operators.rs`).
 - `run_fragments`: fragments on threads of their own, carrying the query's memory, interrupt state, file
   system, time zone and profiler (`FragmentContext`).
-- Forced exchanges (`forced.rs`), the test mode of §9: with `PINTAILDB_FORCE_EXCHANGE=N`, every hash aggregate
-  that groups by columns runs as N copies over a hash exchange on its groups, and every hash join as N copies
+- Forced exchanges (`forced.rs`), the test mode of §9: with `PINTAILDB_FORCE_EXCHANGE=N`, a hash aggregate whose
+  aggregates give the same in any order runs in two phases (phase 651: N partial copies over a round-robin
+  exchange export their states, N final copies over a hash exchange on the groups combine and finalize them, or one
+  final copy when there are no groups); any other that groups by columns runs as N copies over a hash exchange on
+  its groups, and every hash join as N copies
   over hash exchanges of both sides on its keys; `PhysicalFragmentGather` (`Fragment Gather` in EXPLAIN) hands
   on their rows as they come, through a gather exchange that the copies write into, while the fragments run on a
   thread of their own (phase 636). A query that stops reading fails the exchanges, so the fragments stop. Mark joins and keys of different types are not partitioned, and join filters into scans are
@@ -572,8 +575,10 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   Results must match. MotherDuck reused the C++ baseline's test suite the same way, with a fake network in one
   process. This runs in the normal test suite, before any networking exists.
 
-  Built so far (phase 409): mode 3 without forced spill and without two-phase aggregates, as
-  `sqllogictest --force-exchange N` (it sets `PINTAILDB_FORCE_EXCHANGE` in each test process, so it needs
+  Built so far (phases 409 and 651): mode 3 as `sqllogictest --force-exchange N --force-spill`, with two-phase
+  aggregates where results don't depend on row order, and spilling forced by `PINTAILDB_FORCE_SPILL=1` (or
+  `debug_force_external`), which leaves each operator that can spill 64 KiB of memory; mode 3 does not yet lower the
+  memory limit itself. `--force-exchange N` (it sets `PINTAILDB_FORCE_EXCHANGE` in each test process, so it needs
   `--isolate`). Forced exchanges change plans and the order of rows, so in that mode the runner doesn't check
   results that show the plan (EXPLAIN, profiles, logs, scan counters) or a LIMIT without ORDER BY, and compares
   the rows of a query without a top-level ORDER BY in any order. `tools/sqllogictest/forced_exchange_differences.txt`
@@ -838,6 +843,28 @@ bytes than Arrow IPC, encodes 1.3 times and decodes 3.6 times as fast. LZ4 pays 
 rate at 1 Gbit, but from 10 Gbit up one core of LZ4 is the limit (0.79 GB/s against 1.25), as §5.4 expected. At
 25 Gbit and above one stream is bound by its encoding core, so a fast link needs several streams per peer (§5.3).
 
+**Phase 651: two-phase aggregates and forced spill.** In forced mode an aggregate runs as a distributed query
+would run it: partial aggregates over a `Partitioning::RoundRobin` split of their input (new: rows dealt out in
+turn, whatever they hold, as scan splits would give them) export their states (`EXPORT_STATE`), a hash exchange on
+the groups brings each group's states together, and final aggregates `combine_aggr` and `finalize` them; with no
+groups, one final aggregate reads the partial states as they are gathered. Only aggregates whose result doesn't depend
+on the order of rows go this way (`count`, `min`, `max`, `bool_*`, `bit_*`, `approx_count_distinct`, and `sum` and
+`avg` of integers and decimals), without DISTINCT, ORDER BY, volatile arguments or aliased types; the others keep the
+one-phase plan, as `first`, `string_agg`, `list`, floating sums and the sampling quantiles give other results when
+their rows are split, which is a difference and not a bug, and exact quantiles keep every row.
+
+Forced spill: `QueryMemory::set_force_spill` makes `OperatorMemory::try_grow` refuse past 64 KiB, so the hash join,
+aggregate, sort and result collection take their spill paths, while memory that can't spill is held as before.
+`debug_force_external` (accepted until now, doing nothing) and `PINTAILDB_FORCE_SPILL=1` turn it on;
+`sqllogictest --force-spill` runs the corpus with it (`forced_spill_differences.txt`, empty so far). Neither applies
+without a temporary directory or with `max_temp_directory_size` 0.
+
+The corpus found three bugs on the way: an exported state that lost the constant argument of a quantile (the
+constants go into the state now), and two that were already there: a DELIM join never read the rows its join spilled
+to files, so a correlated subquery under memory pressure returned half its rows (`array_join_gather.test`), and
+forced spill without room for files could only fail. Five files joined the forced-exchange differences (a HUGEINT
+overflow now found when states combine, with the combine's message; page-index byte counts that depend on the plan).
+
 **What was not checked.**
 
 - `range_timestamp.test` failed in the corpus at times, in either mode: an `EXPLAIN` of a range of hours over the
@@ -855,8 +882,9 @@ rate at 1 Gbit, but from 10 Gbit up one core of LZ4 is the limit (0.79 GB/s agai
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
 4. Finish phase 2 (the streaming gather is phase 636, the slow-consumer test phase 639, range partitioning
-   phase 641, the chunk codec and frames phase 642): two-phase aggregates and forced spill in forced mode; LZ4
-   chosen per stream from its measured ratio and link speed.
+   phase 641, the chunk codec and frames phase 642, two-phase aggregates and forced spill phase 651): LZ4 chosen per
+   stream from its measured ratio and link speed; a lower memory limit in forced mode; CI jobs for
+   `--force-spill`.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 
