@@ -27,6 +27,13 @@
 
 - A materialized CTE of at least 65,536 rows that its threads sank puts their morsels together on all threads, where
   one thread copied them after each other. TPC-DS SF1 at 8 threads: Q67 187 to 144 ms, Q70 41 to 33, Q14 124 to 109.
+- A scan of a few columns of a wide Parquet file makes chunks of only the columns the query reads; it put a
+  placeholder in every chunk for each of the others, which was a third of a scan of one column of ClickBench's
+  105. A `count(*)` with a filter emits one column, not every column of the file as NULLs. `min` and `max` without
+  GROUP BY take each vector in one pass over its values. On one thread, `min(EventDate)` over `hits.parquet` uses
+  0.27 → 0.10 s of CPU and `count(*) WHERE AdvEngineID <> 0` 0.29 → 0.12 s; with all threads ClickBench Q2 takes
+  62 → 38 ms, Q7 83 → 41 ms and Q43 128 → 65 ms.
+
 - A query on a Parquet file parses the file's footer once, at bind, and planning and reading use it from there; it
   was parsed again up to six more times (for statistics, cardinality, partitions and each reader). On ClickBench's
   `hits.parquet` (a 2.4 MB footer) small queries take about 30 ms less: `count(*) WHERE CounterID = 62` 53 → 19 ms,
