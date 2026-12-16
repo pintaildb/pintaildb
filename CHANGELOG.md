@@ -25,6 +25,9 @@
 
 ### Performance
 
+- A window over partitions of strings, ordered by a key of a few bytes, sorts its rows as pairs of numbers, as one
+  over keys of integers does since phase 613: the place of a row's partition among the partitions and its order key
+  make its whole key. TPC-DS SF1 at 8 threads: Q67 144 to 137 ms, with 8% fewer cycles.
 - Each ALP and ALP_RD vector a scan reads no longer allocates for its exceptions or the text of an error it might
   raise. A grouped sum and average over 30 million rows of a file, 1 thread: about 1% faster.
 - When threads' groups are put together after a `GROUP BY`, a group whose hash no other thread's group has goes
