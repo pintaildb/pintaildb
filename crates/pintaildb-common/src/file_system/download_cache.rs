@@ -79,6 +79,7 @@ mod tests {
                 etag: String::new(),
                 valid_until: None,
                 object_version: None,
+                region: None,
             },
         }
     }

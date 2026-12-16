@@ -1560,13 +1560,137 @@ fn globs_list_by_directory_when_directories_are_dense() {
         let message = error(&mut connection, &format!("SET s3_list_concurrency = {value}"));
         assert!(message.contains("s3_list_concurrency must be at least 1"), "{message}");
     }
-    // a directory S3 throttles past its retries is listed once more, alone; twice is the glob's error
-    connection.query("SET http_retries = 0").unwrap();
+    // a directory S3 throttles past its retries is listed once more, alone, with C++'s warning that fewer
+    // directories are listed at once; twice is the glob's error
+    connection
+        .query("SET http_retries = 0; SET enable_logging = true")
+        .unwrap();
     *b.throttle_prefix.lock().unwrap() = Some(("data/y=2/".into(), 1));
     glob(&mut connection);
+    let warning = text(
+        &mut connection,
+        "SELECT string_agg(message, '|') FROM pintaildb_logs() WHERE log_level = 'WARNING'",
+    );
+    assert!(
+        warning.starts_with(
+            "S3 throttled listing requests for glob \"s3://bucket/data/y=*/*.csv\" - reducing concurrent list \
+             requests from "
+        ),
+        "{warning}"
+    );
     *b.throttle_prefix.lock().unwrap() = Some(("data/y=2/".into(), 2));
     let message = error(&mut connection, &format!("SELECT file FROM {files}"));
     assert!(message.contains("SlowDown") || message.contains("503"), "{message}");
+}
+
+/// A request S3 answers with the bucket's region (`GetRegionRedirect`) is sent again there, with C++'s warning for a
+/// file's reads and a glob's listings; the files a glob found start in that region (`AppendMatchingFiles`'
+/// `s3_region`), and so does a file the database's metadata cache knows S3 redirected (`InitializeFromCacheEntry`).
+#[test]
+fn globs_and_reads_pass_on_the_region_s3_names() {
+    let server = TestServer::start();
+    for file in 0..5 {
+        server.put(&format!("bucket/dir/f{file}.csv"), format!("i\n{file}\n").into_bytes());
+    }
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let wrong_region = || server.behaviour.wrong_region_answers.swap(0, Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); SET enable_logging = true",
+            server.port
+        ))
+        .unwrap();
+    let warnings = |connection: &mut pintaildb::Connection| {
+        let result = connection
+            .query("SELECT message FROM pintaildb_logs() WHERE log_level = 'WARNING' ORDER BY timestamp")
+            .unwrap();
+        let messages: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        connection.query("CALL truncate_pintaildb_logs()").unwrap();
+        messages
+    };
+    let advice = "Consider setting the S3 region to this explicitly to avoid extra round-trips.";
+
+    // the glob's first listing goes to the secret's region and is sent again in the bucket's; the files it found are
+    // read in that region at once
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM read_csv('s3://bucket/dir/*.csv')"),
+        "10"
+    );
+    assert_eq!(wrong_region(), 1);
+    assert_eq!(
+        warnings(&mut connection),
+        [format!(
+            "Ran S3 glob \"s3://bucket/dir/\" from incorrect region \"us-east-1\" - retrying with updated region \
+             \"eu-west-1\".\n{advice}"
+        )]
+    );
+
+    // a file read alone: its HEAD goes to the secret's region, once, and the reads after it do not
+    assert_eq!(text(&mut connection, "SELECT i FROM 's3://bucket/dir/f3.csv'"), "3");
+    assert_eq!(wrong_region(), 1);
+    assert_eq!(
+        warnings(&mut connection),
+        [format!(
+            "Read S3 file \"s3://bucket/dir/f3.csv\" from incorrect region \"us-east-1\" - retrying with updated \
+             region \"eu-west-1\".\n{advice}"
+        )]
+    );
+
+    // the database's metadata cache keeps the region of what it knows: a later query starts in it
+    connection.query("SET enable_http_metadata_cache = true").unwrap();
+    assert_eq!(text(&mut connection, "SELECT i FROM 's3://bucket/dir/f4.csv'"), "4");
+    assert_eq!(wrong_region(), 1);
+    assert_eq!(text(&mut connection, "SELECT i FROM 's3://bucket/dir/f4.csv'"), "4");
+    assert_eq!(wrong_region(), 0);
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/dir/*.csv'"),
+        "10"
+    );
+    assert_eq!(wrong_region(), 1);
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/dir/*.csv'"),
+        "10"
+    );
+    // the listing is sent to the secret's region again (C++ keeps no region of a glob), the files are not
+    assert_eq!(wrong_region(), 1);
+    warnings(&mut connection);
+
+    // with the bucket's region set, nothing is corrected and nothing is said
+    connection.query("SET enable_http_metadata_cache = false").unwrap();
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM read_csv('s3://bucket/dir/*.csv')"),
+        "10"
+    );
+    assert_eq!(wrong_region(), 0);
+    assert!(warnings(&mut connection).is_empty());
+
+    // a warning is an error where warnings are errors
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    connection.query("SET warnings_as_errors = true").unwrap();
+    let message = error(&mut connection, "SELECT i FROM 's3://bucket/dir/f1.csv'");
+    assert!(message.contains("Read S3 file"), "{message}");
 }
 
 /// A `config` secret's refresh (`S3SecretBuilder::SetRefresh` and `SetRefreshInfo`, `TryRefreshS3Secret`), after
