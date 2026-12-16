@@ -4726,6 +4726,12 @@ impl SlotState {
     }
 }
 
+/// An empty list for the states of `aggregate` ([`StateList::for_function`]).
+fn state_list(aggregate: &BoundAggregate) -> StateList {
+    let argument = aggregate.children.first().map(|child| &child.return_type);
+    StateList::for_function(&aggregate.function, argument, &aggregate.return_type, 0)
+}
+
 impl AggregateSinkState {
     fn new(group_types: Vec<LogicalType>, aggregates: &[BoundAggregate]) -> Self {
         // a set without groups has its one group from the start, so it has a row for no input
@@ -4739,7 +4745,7 @@ impl AggregateSinkState {
             states: aggregates
                 .iter()
                 .map(|a| match group_count {
-                    0 => StateList::for_function(&a.function, 0),
+                    0 => state_list(a),
                     _ => StateList::States(vec![a.function.kind.initial_state(); group_count]),
                 })
                 .collect(),
@@ -4936,13 +4942,15 @@ impl PhysicalAggregate {
     /// Of [`Self::state_bytes_per_group`], what the state of `aggregate` takes: its list has room to grow, and a state
     /// that holds a value has it behind a pointer, with its sort key for a minimum.
     fn state_bytes_of(&self, aggregate: &BoundAggregate) -> usize {
+        let list = state_list(aggregate);
         let apart = match aggregate.function.kind.initial_state() {
+            _ if list.listed_bytes().is_some() => 0,
             AggregateState::Extreme(_) | AggregateState::Value(_) => {
                 2 * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<u8>>())
             }
             _ => 0,
         };
-        2 * StateList::for_function(&aggregate.function, 0).state_size() + 32 + apart
+        2 * list.state_size() + 32 + apart
     }
 
     /// Roughly what the states hold for each input row, besides the groups: rows that an

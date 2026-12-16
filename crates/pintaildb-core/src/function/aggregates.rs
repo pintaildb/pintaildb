@@ -473,7 +473,184 @@ pub enum StateList {
     /// (`SumState<int64_t>`, `AvgState<int64_t>`, see [`narrow_sum`]): 16 bytes a group rather than 32
     NarrowSums(Vec<IntegerSum<i64>>),
     DoubleSums(Vec<DoubleSum>),
+    /// the least or greatest values of a `min` or `max` of numbers, dates, times and timestamps, as the order keys of
+    /// their values ([`ExtremeKey`]), `None` before a group's first value: C++'s `MinMaxState<T>`, compared as it
+    /// is, rather than an [`AggregateState::Extreme`] behind a pointer with a sort key of bytes
+    Extremes(Vec<Option<u128>>, ExtremeOf),
     States(Vec<AggregateState>),
+}
+
+/// What the states of a [`StateList::Extremes`] are of: the type of the values, and whether they are the least.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtremeOf {
+    pub ty: LogicalType,
+    pub least: bool,
+}
+
+/// A value of a type that orders as it is stored ([`ordered_as_stored`]), as a number that orders as the values do.
+trait ExtremeKey: NativeType {
+    fn key(self) -> u128;
+    fn of_key(key: u128) -> Self;
+}
+
+macro_rules! signed_extreme_key {
+    ($($t:ty),*) => {$(
+        impl ExtremeKey for $t {
+            fn key(self) -> u128 {
+                // the sign bit flipped: the negative ones first, in order
+                (self as i128 as u128) ^ (1 << 127)
+            }
+            fn of_key(key: u128) -> Self {
+                (key ^ (1 << 127)) as i128 as $t
+            }
+        }
+    )*};
+}
+
+macro_rules! unsigned_extreme_key {
+    ($($t:ty),*) => {$(
+        impl ExtremeKey for $t {
+            fn key(self) -> u128 {
+                self as u128
+            }
+            fn of_key(key: u128) -> Self {
+                key as $t
+            }
+        }
+    )*};
+}
+
+signed_extreme_key!(i8, i16, i32, i64, i128);
+unsigned_extreme_key!(u8, u16, u32, u64, u128);
+
+/// `$e` with `$t` the [`ExtremeKey`] type of physical type `$physical`, or `$other` for a type that has none.
+macro_rules! by_extreme_type {
+    ($physical:expr, $t:ident => $e:expr, $other:expr) => {
+        match $physical {
+            PhysicalType::Int8 => {
+                type $t = i8;
+                $e
+            }
+            PhysicalType::Int16 => {
+                type $t = i16;
+                $e
+            }
+            PhysicalType::Int32 => {
+                type $t = i32;
+                $e
+            }
+            PhysicalType::Int64 => {
+                type $t = i64;
+                $e
+            }
+            PhysicalType::Int128 => {
+                type $t = i128;
+                $e
+            }
+            PhysicalType::UInt8 => {
+                type $t = u8;
+                $e
+            }
+            PhysicalType::UInt16 => {
+                type $t = u16;
+                $e
+            }
+            PhysicalType::UInt32 => {
+                type $t = u32;
+                $e
+            }
+            PhysicalType::UInt64 => {
+                type $t = u64;
+                $e
+            }
+            PhysicalType::UInt128 => {
+                type $t = u128;
+                $e
+            }
+            _ => $other,
+        }
+    };
+}
+
+/// `combine_states` of two states of a [`StateList::Extremes`].
+fn combine_extreme(least: bool, into: &mut Option<u128>, other: Option<u128>) {
+    if let Some(other) = other
+        && into.is_none_or(|have| if least { other < have } else { other > have })
+    {
+        *into = Some(other);
+    }
+}
+
+impl ExtremeOf {
+    /// For the states of `function` of an argument of type `argument` and a result of type `return_type`: a `min`
+    /// or `max` of one argument that orders as it is stored, and is its result.
+    fn of_function(
+        function: &AggregateFunction,
+        argument: Option<&LogicalType>,
+        return_type: &LogicalType,
+    ) -> Option<Self> {
+        let ty = argument?;
+        let least = match function.kind {
+            AggregateKind::Min => true,
+            AggregateKind::Max => false,
+            _ => return None,
+        };
+        // (each of those is stored as an integer of a type with keys)
+        (function.user.is_none() && function.arguments.len() == 1 && ordered_as_stored(ty) && return_type == ty)
+            .then(|| Self { ty: ty.clone(), least })
+    }
+
+    /// The values of `keys`, `None` NULL, in a vector of their type.
+    fn vector(&self, keys: &[Option<u128>]) -> Vector {
+        let mut vector = Vector::new(self.ty.clone(), keys.len());
+        by_extreme_type!(self.ty.physical_type(), T => {
+            let data = vector.data_mut::<T>();
+            for (slot, key) in data.iter_mut().zip(keys) {
+                if let Some(key) = key {
+                    *slot = T::of_key(*key);
+                }
+            }
+        }, unreachable!("a type with extreme keys"));
+        let validity = vector.validity_mut();
+        for (row, key) in keys.iter().enumerate() {
+            if key.is_none() {
+                validity.set_invalid(row);
+            }
+        }
+        vector
+    }
+
+    /// The states of `keys` as [`AggregateState::Extreme`]s.
+    fn states(&self, keys: &[Option<u128>]) -> Vec<AggregateState> {
+        let mut states = Vec::with_capacity(keys.len());
+        for keys in keys.chunks(STANDARD_VECTOR_SIZE) {
+            let vector = self.vector(keys);
+            let sort_keys = value_keys(&vector, keys.len()).expect("the sort keys of numbers");
+            for (row, (key, sort_key)) in keys.iter().zip(sort_keys).enumerate() {
+                states.push(AggregateState::Extreme(
+                    key.map(|_| Box::new((sort_key, vector.get_value(row)))),
+                ));
+            }
+        }
+        states
+    }
+
+    /// The key of an [`AggregateState::Extreme`] of a value of this type; `None` for another state.
+    fn of_state(&self, state: &AggregateState) -> Option<Option<u128>> {
+        let AggregateState::Extreme(extreme) = state else {
+            return None;
+        };
+        let Some(extreme) = extreme else {
+            return Some(None);
+        };
+        let value = &extreme.1;
+        if value.is_null() || *value.logical_type() != self.ty {
+            return None;
+        }
+        let mut one = Vector::new(self.ty.clone(), 1);
+        one.set_value(0, value).ok()?;
+        by_extreme_type!(self.ty.physical_type(), T => Some(Some(one.data::<T>()[0].key())), None)
+    }
 }
 
 /// The state of a `sum` or `avg` of integers or decimals in a [`StateList`]: an [`AggregateState::Integer`], whose sum
@@ -606,6 +783,7 @@ macro_rules! each_list {
             StateList::IntegerSums($v) => $e,
             StateList::NarrowSums($v) => $e,
             StateList::DoubleSums($v) => $e,
+            StateList::Extremes($v, _) => $e,
             StateList::States($v) => $e,
         }
     };
@@ -619,6 +797,7 @@ macro_rules! map_list {
             StateList::IntegerSums($v) => StateList::IntegerSums($e),
             StateList::NarrowSums($v) => StateList::NarrowSums($e),
             StateList::DoubleSums($v) => StateList::DoubleSums($e),
+            StateList::Extremes($v, of) => StateList::Extremes($e, of.clone()),
             StateList::States($v) => StateList::States($e),
         }
     };
@@ -634,13 +813,14 @@ fn partition_vec<T>(source: Vec<T>, to: &impl Fn(usize) -> usize, counts: &[usiz
 }
 
 /// [`StateList::absorb`] of states kept as they are.
-fn absorb_listed<T: ListedState>(
+fn absorb_listed<T: Copy + Default>(
     merged: &mut Vec<T>,
     sourced: Vec<T>,
     chunks: &[(usize, bool)],
     targets: &[usize],
     before: usize,
     placed: &mut [bool],
+    combine: impl Fn(&mut T, T) -> Result<()>,
 ) -> Result<()> {
     let mut sourced = sourced.into_iter();
     let mut first = 0;
@@ -664,7 +844,7 @@ fn absorb_listed<T: ListedState>(
                 *slot = source;
                 continue;
             }
-            slot.combine(source)?;
+            combine(slot, source)?;
         }
     }
     Ok(())
@@ -688,15 +868,25 @@ impl StateList {
         }
     }
 
-    /// An empty list for the states of `function`, with room for `capacity` states: as [`Self::with_capacity`] of its
-    /// kind, with the sums of the arguments [`narrow_sum`] names in 64 bits.
-    pub fn for_function(function: &AggregateFunction, capacity: usize) -> Self {
+    /// An empty list for the states of `function`, of an argument of type `argument` and a result of type
+    /// `return_type` (the bound ones: `min` and `max` are declared of any type), with room for `capacity` states: as
+    /// [`Self::with_capacity`] of its kind, with the sums of the arguments [`narrow_sum`] names in 64 bits, and the
+    /// `min`s and `max`es of numbers, dates and times as keys ([`Self::Extremes`]).
+    pub fn for_function(
+        function: &AggregateFunction,
+        argument: Option<&LogicalType>,
+        return_type: &LogicalType,
+        capacity: usize,
+    ) -> Self {
         use AggregateKind::*;
         if function.user.is_none()
             && matches!(function.kind, SumInteger | SumDecimal | AvgInteger | AvgDecimal)
             && narrow_sum(function.arguments.first())
         {
             return Self::NarrowSums(Vec::with_capacity(capacity));
+        }
+        if let Some(of) = ExtremeOf::of_function(function, argument, return_type) {
+            return Self::Extremes(Vec::with_capacity(capacity), of);
         }
         Self::with_capacity(function.kind, capacity)
     }
@@ -725,6 +915,7 @@ impl StateList {
             Self::IntegerSums(list) => Some(bytes(list)),
             Self::NarrowSums(list) => Some(bytes(list)),
             Self::DoubleSums(list) => Some(bytes(list)),
+            Self::Extremes(list, _) => Some(bytes(list)),
             Self::States(_) => None,
         }
     }
@@ -761,6 +952,7 @@ impl StateList {
             Self::IntegerSums(sums) => sums.resize(len, IntegerSum::default()),
             Self::NarrowSums(sums) => sums.resize(len, IntegerSum::default()),
             Self::DoubleSums(sums) => sums.resize(len, DoubleSum::default()),
+            Self::Extremes(keys, _) => keys.resize(len, None),
             Self::States(states) => states.resize(len, kind.initial_state()),
         }
     }
@@ -771,6 +963,7 @@ impl StateList {
             Self::IntegerSums(sums) if let Some(sum) = IntegerSum::of_state(&state) => sums.push(sum),
             Self::NarrowSums(sums) if let Some(sum) = IntegerSum::<i64>::of_state(&state) => sums.push(sum),
             Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => sums.push(sum),
+            Self::Extremes(keys, of) if let Some(key) = of.of_state(&state) => keys.push(key),
             _ => self.states_mut().push(state),
         }
     }
@@ -781,6 +974,7 @@ impl StateList {
             Self::IntegerSums(sums) => sums.pop().map(ListedState::state),
             Self::NarrowSums(sums) => sums.pop().map(ListedState::state),
             Self::DoubleSums(sums) => sums.pop().map(ListedState::state),
+            Self::Extremes(keys, of) => keys.pop().map(|key| of.states(&[key]).remove(0)),
             Self::States(states) => states.pop(),
         }
     }
@@ -797,6 +991,10 @@ impl StateList {
             }
             Self::DoubleSums(sums) if let Some(sum) = DoubleSum::of_state(&state) => {
                 return sums[index].combine(sum);
+            }
+            Self::Extremes(keys, of) if let Some(key) = of.of_state(&state) => {
+                combine_extreme(of.least, &mut keys[index], key);
+                return Ok(());
             }
             _ => {}
         }
@@ -822,6 +1020,14 @@ impl StateList {
             (Self::IntegerSums(into), Self::IntegerSums(from)) => listed(into, from, which),
             (Self::NarrowSums(into), Self::NarrowSums(from)) => listed(into, from, which),
             (Self::DoubleSums(into), Self::DoubleSums(from)) => listed(into, from, which),
+            (Self::Extremes(into, of), Self::Extremes(from, _)) => {
+                for ((into, from), &which) in into.iter_mut().zip(from).zip(which) {
+                    if which {
+                        combine_extreme(of.least, into, from);
+                    }
+                }
+                Ok(())
+            }
             (_, other) => {
                 let into = self.states_mut();
                 for ((slot, from), &which) in into.iter_mut().zip(other.into_states()).zip(which) {
@@ -850,7 +1056,9 @@ impl StateList {
             Self::IntegerSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
             Self::NarrowSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
             Self::DoubleSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
-            Self::States(_) => return Err(Error::new(ErrorKind::Internal, "uncounted rows of a state")),
+            Self::Extremes(..) | Self::States(_) => {
+                return Err(Error::new(ErrorKind::Internal, "uncounted rows of a state"));
+            }
         }
         Ok(())
     }
@@ -870,6 +1078,7 @@ impl StateList {
             Self::IntegerSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::NarrowSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::DoubleSums(sums) => sums.into_iter().map(ListedState::state).collect(),
+            Self::Extremes(keys, of) => of.states(&keys),
             Self::States(states) => states,
         }
     }
@@ -893,6 +1102,7 @@ impl StateList {
             Self::IntegerSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::NarrowSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::DoubleSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
+            Self::Extremes(keys, of) => std::borrow::Cow::Owned(of.states(&keys[range])),
             Self::States(states) => std::borrow::Cow::Borrowed(&states[range]),
         }
     }
@@ -915,6 +1125,10 @@ impl StateList {
             Self::DoubleSums(source) => partition_vec(source, &to, counts)
                 .into_iter()
                 .map(Self::DoubleSums)
+                .collect(),
+            Self::Extremes(source, of) => partition_vec(source, &to, counts)
+                .into_iter()
+                .map(|keys| Self::Extremes(keys, of.clone()))
                 .collect(),
             Self::States(source) => partition_vec(source, &to, counts)
                 .into_iter()
@@ -939,16 +1153,23 @@ impl StateList {
     ) -> Result<()> {
         let sourced = match (&mut *self, sourced) {
             (Self::Counts(merged), Self::Counts(sourced)) => {
-                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+                return absorb_listed(merged, sourced, chunks, targets, before, placed, ListedState::combine);
             }
             (Self::IntegerSums(merged), Self::IntegerSums(sourced)) => {
-                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+                return absorb_listed(merged, sourced, chunks, targets, before, placed, ListedState::combine);
             }
             (Self::NarrowSums(merged), Self::NarrowSums(sourced)) => {
-                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+                return absorb_listed(merged, sourced, chunks, targets, before, placed, ListedState::combine);
             }
             (Self::DoubleSums(merged), Self::DoubleSums(sourced)) => {
-                return absorb_listed(merged, sourced, chunks, targets, before, placed);
+                return absorb_listed(merged, sourced, chunks, targets, before, placed, ListedState::combine);
+            }
+            (Self::Extremes(merged, of), Self::Extremes(sourced, _)) => {
+                let least = of.least;
+                return absorb_listed(merged, sourced, chunks, targets, before, placed, |into, other| {
+                    combine_extreme(least, into, other);
+                    Ok(())
+                });
             }
             (_, sourced) => sourced,
         };
@@ -3594,6 +3815,40 @@ fn add_state(kind: AggregateKind, state: &mut AggregateState, added: AggregateSt
     Ok(())
 }
 
+/// The values of `input` into the least (`least`) or greatest of the groups of their rows, as keys
+/// ([`StateList::Extremes`]): `MinMaxState<T>` of the C++ baseline, one compare a row.
+fn update_extremes<T: ExtremeKey, R: GroupedRows + ?Sized>(
+    input: &Vector,
+    count: usize,
+    rows: &R,
+    keys: &mut [Option<u128>],
+    least: bool,
+) {
+    let u = input.to_unified(count);
+    let data = u.data::<T>();
+    let mut take = |index: usize, group: usize| {
+        let key = data[index].key();
+        let slot = &mut keys[group];
+        match slot {
+            None => *slot = Some(key),
+            Some(have) if (least && key < *have) || (!least && key > *have) => *have = key,
+            Some(_) => {}
+        }
+    };
+    if u.validity.all_valid() {
+        for (row, group) in rows.pairs() {
+            take(u.sel.get(row), group);
+        }
+    } else {
+        for (row, group) in rows.pairs() {
+            let index = u.sel.get(row);
+            if u.validity.is_valid(index) {
+                take(index, group);
+            }
+        }
+    }
+}
+
 impl AggregateFunction {
     /// [`Self::update`] of a [`StateList`]: counts are counted as numbers.
     pub fn update_list(
@@ -3770,6 +4025,15 @@ impl AggregateFunction {
             (StateList::DoubleSums(sums), SumDouble | AvgDouble, Some(input)) if self.user.is_none() => {
                 add_doubles(input, count, rows, sums.as_mut_slice());
             }
+            (StateList::Extremes(keys, of), Min | Max, Some(input))
+                if self.user.is_none() && *input.logical_type() == of.ty =>
+            {
+                by_extreme_type!(
+                    of.ty.physical_type(),
+                    T => update_extremes::<T, R>(input, count, rows, keys, of.least),
+                    return Ok(false)
+                );
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -3903,7 +4167,7 @@ impl AggregateFunction {
                     None => Ok(false),
                 };
             }
-            StateList::DoubleSums(_) => return Ok(false),
+            StateList::DoubleSums(_) | StateList::Extremes(..) => return Ok(false),
             StateList::States(states) => return self.update_clustered(input, count, clustered, states),
         };
         if self.kind != AggregateKind::CountStar
@@ -3935,6 +4199,29 @@ impl AggregateFunction {
             && return_type.physical_type() == PhysicalType::Int64
         {
             column.data_mut::<i64>()[..range.len()].copy_from_slice(&counts[range]);
+            return Ok(());
+        }
+        if let StateList::Extremes(keys, of) = states
+            && self.export.is_none()
+            && self.user.is_none()
+            && *return_type == of.ty
+            && column.logical_type() == return_type
+        {
+            let keys = &keys[range];
+            by_extreme_type!(of.ty.physical_type(), T => {
+                let data = column.data_mut::<T>();
+                for (slot, key) in data.iter_mut().zip(keys) {
+                    if let Some(key) = key {
+                        *slot = T::of_key(*key);
+                    }
+                }
+            }, unreachable!("a type with extreme keys"));
+            let validity = column.validity_mut();
+            for (row, key) in keys.iter().enumerate() {
+                if key.is_none() {
+                    validity.set_invalid(row);
+                }
+            }
             return Ok(());
         }
         self.finalize_into(&states.states_of(range), return_type, input, column)
@@ -4884,6 +5171,118 @@ mod tests {
         // what has no way of its own for counts takes them as states
         full.states_mut();
         assert!(matches!(full, StateList::States(_)));
+    }
+
+    /// `min`s and `max`es kept as keys ([`StateList::Extremes`]) end as the states of the same rows do, of integers
+    /// of each width, signed and not, dates and DECIMALs, with NULLs and few groups and many; they combine, are taken
+    /// back from states, and are finalized as states are.
+    #[test]
+    fn listed_extremes_are_those_of_states() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let types = [
+            LogicalType::TINYINT,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+            LogicalType::UTINYINT,
+            LogicalType::UBIGINT,
+            LogicalType::UHUGEINT,
+            LogicalType::DATE,
+            LogicalType::decimal(9, 2),
+            LogicalType::decimal(38, 2),
+        ];
+        for ty in types {
+            // numbers of the whole range, and of dates and DECIMALs a few days or cents either side of zero
+            let small = matches!(ty.id(), LogicalTypeId::Date | LogicalTypeId::Decimal);
+            for kind in [AggregateKind::Min, AggregateKind::Max] {
+                let function = AggregateFunction {
+                    name: "extreme".to_string(),
+                    arguments: vec![ty.clone()],
+                    return_type: ty.clone(),
+                    kind,
+                    export: None,
+                    user: None,
+                    proven_no_overflow: false,
+                };
+                for groups in [1usize, 7, 3000] {
+                    let fresh = || {
+                        let mut list = StateList::for_function(&function, Some(&ty), &ty, 0);
+                        list.resize(groups, kind);
+                        list
+                    };
+                    let (mut listed, mut other) = (fresh(), fresh());
+                    assert!(matches!(listed, StateList::Extremes(..)), "{ty} kept as states");
+                    let mut states = StateList::States(vec![kind.initial_state(); groups]);
+                    let mut other_states = states.clone();
+                    for chunk in 0..6 {
+                        let count = STANDARD_VECTOR_SIZE - (random() % 3) as usize * 700;
+                        let mut input = Vector::new(ty.clone(), count);
+                        by_extreme_type!(ty.physical_type(), T => {
+                            let data = input.data_mut::<T>();
+                            for value in data.iter_mut().take(count) {
+                                let key = if small {
+                                    (((random() % 2001) as i128 - 1000) as u128) ^ (1 << 127)
+                                } else {
+                                    (u128::from(random()) << 64) | u128::from(random())
+                                };
+                                *value = T::of_key(key);
+                            }
+                        }, unreachable!());
+                        for row in 0..count {
+                            if random() % 9 == 0 {
+                                input.set_null(row, true);
+                            }
+                        }
+                        let ids: Vec<usize> = (0..count).map(|_| (random() % groups as u64) as usize).collect();
+                        let (into, into_states) = if chunk % 2 == 0 {
+                            (&mut listed, &mut states)
+                        } else {
+                            (&mut other, &mut other_states)
+                        };
+                        assert!(function.update_list_each(Some(&input), count, &ids, into).unwrap());
+                        let rows: Vec<(usize, usize)> = ids.iter().copied().enumerate().collect();
+                        function.update_list(Some(&input), count, &rows, into_states).unwrap();
+                    }
+                    let describe = |list: &StateList| format!("{:?}", list.clone().into_states());
+                    assert_eq!(describe(&listed), describe(&states), "{ty} {kind:?}, {groups} groups");
+                    // taken back from their states, they are the same keys
+                    let mut back = fresh();
+                    back.clear();
+                    for state in listed.clone().into_states() {
+                        back.push(state);
+                    }
+                    assert!(matches!(back, StateList::Extremes(..)), "{ty} taken back as states");
+                    assert_eq!(describe(&back), describe(&listed));
+                    // combined, as states are
+                    let which: Vec<bool> = (0..groups).map(|group| group % 3 != 1).collect();
+                    listed.combine_each(other.clone(), kind, &which).unwrap();
+                    states.combine_each(other_states, kind, &which).unwrap();
+                    assert!(matches!(listed, StateList::Extremes(..)));
+                    assert_eq!(describe(&listed), describe(&states), "{ty} {kind:?} combined");
+                    for group in 0..groups.min(5) {
+                        let state = other.states_of(group..group + 1)[0].clone();
+                        listed.combine_at(group, state.clone(), kind).unwrap();
+                        states.combine_at(group, state, kind).unwrap();
+                    }
+                    assert_eq!(describe(&listed), describe(&states), "{ty} {kind:?} combined at");
+                    // and finalized as states are
+                    let finalized = |list: &StateList| {
+                        let mut column = Vector::new(ty.clone(), groups);
+                        function
+                            .finalize_list_into(list, 0..groups, &ty, Some(&ty), &mut column)
+                            .unwrap();
+                        (0..groups).map(|row| column.get_value(row)).collect::<Vec<_>>()
+                    };
+                    assert_eq!(finalized(&listed), finalized(&states), "{ty} {kind:?} finalized");
+                }
+            }
+        }
     }
 
     /// Counts and sums kept as they are ([`StateList::update_list_each`]) end as the states of the same rows do, with

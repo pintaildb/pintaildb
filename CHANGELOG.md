@@ -25,6 +25,10 @@
 
 ### Performance
 
+- A grouped `min` or `max` of integers, DECIMALs, dates, times or timestamps keeps each group's value as a number
+  that orders as the values do, compared once a row, rather than a sort key of bytes and a value behind a pointer:
+  a grouped `max` over 3 million rows at 1 thread 52 to 20 ms with 10,000 groups and 37 to 12 ms with 100 (2.0.1:
+  22 and 10 ms); TPC-DS Q23 390 to 340 ms at 1 thread and 114 to 102 ms at 8 (phase 650).
 - Projections compute their columns from the chunk they are given instead of a copy of it, and a projection's casts
   write into the buffer they gave last once nothing holds it, rather than a new zeroed one each chunk. A perfect
   hash aggregate keeps its slot numbers from chunk to chunk instead of zeroing them. A grouped sum and average over
