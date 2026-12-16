@@ -284,6 +284,15 @@
   none of them: the Top-N of 10 rows went from 24 ms to 13 ms. Bounds of FLOAT and DOUBLE compare without
   evaluating an expression.
 
+- `arg_min`, `arg_max` (`min_by`, `max_by`) and their `_null` and `_nulls_last` forms keep one row of each group,
+  the one that decides the result, rather than every row until the end, and run on threads with GROUP BY; packing
+  the arguments of an aggregate of several (and `struct_pack`, `{...}`, `row(...)`) no longer copies each row. The
+  ORDER BY of `first`, `last` and `any_value` is rewritten to them, so those got faster too. TPC-H SF1, 8 threads:
+  `arg_min` over lineitem in 4 groups 1.55 s and 1.3 GB to 30 ms and 66 MB; `arg_max` of a string 4.5 s and 2.6 GB
+  to 80 ms and 180 MB; with no GROUP BY 3.0 s and 2.5 GB to 190 ms and 65 MB; `first(x ORDER BY y)` 2.8 s and 1.7 GB
+  to 110 ms and 68 MB; over 100,000 groups 1.5 s to 330 ms. Of rows that tie for the least or greatest value, a
+  grouped one may now give any, as 2.0.1 does (phase 662).
+
 ### Fixes
 
 - Spill files of a process that was killed (by the system when it ran out of memory, say) stayed in the temporary
