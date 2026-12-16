@@ -406,6 +406,20 @@ pub fn try_glob_or_directory(pattern: &str, extension: &str) -> Result<Vec<Strin
     try_glob(&join(&join(pattern, "**"), &format!("*.{extension}")))
 }
 
+/// The files of `pattern`, or the file itself when it is taken as it is (`GlobMultiFileList::ExpandNextPath`).
+pub fn expand_file(pattern: &str, literal: bool, extension: &str) -> Result<Vec<String>> {
+    if !literal {
+        return try_glob_or_directory(pattern, extension);
+    }
+    if pintaildb_common::file_system::is_remote(pattern) || std::path::Path::new(pattern).is_file() {
+        return Ok(vec![pattern.to_string()]);
+    }
+    Err(Error::new(
+        ErrorKind::Io,
+        format!("Cannot open file \"{pattern}\": No such file or directory"),
+    ))
+}
+
 /// `FileCompressionType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {

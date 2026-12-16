@@ -277,14 +277,41 @@ impl TupleDataCollection {
     /// The addresses of rows `range`, in insertion order.
     fn row_pointers_in(&self, range: std::ops::Range<usize>) -> Vec<RowPtr> {
         assert!(range.end <= self.count, "rows past the end of the collection");
-        let width = self.layout.row_width();
-        range
-            .map(|row| {
-                let block = &self.blocks[row / self.rows_per_block];
-                // every block but the last used is full, so the row lies within its block
-                RowPtr(NonNull::new(block.at(row % self.rows_per_block * width)).expect("block pointers are non-null"))
-            })
-            .collect()
+        range.map(|row| self.row_pointer(row)).collect()
+    }
+
+    /// Where row `row` of the collection is, in insertion order.
+    fn row_pointer(&self, row: usize) -> RowPtr {
+        assert!(row < self.count, "a row past the end of the collection");
+        let block = &self.blocks[row / self.rows_per_block];
+        // every block but the last used is full, so the row lies within its block
+        RowPtr(
+            NonNull::new(block.at(row % self.rows_per_block * self.layout.row_width()))
+                .expect("block pointers are non-null"),
+        )
+    }
+
+    /// The values of rows `ids` of the collection (by their place in it, in insertion order) into `target` from
+    /// its row `at` on: a flat chunk of the collection's types, with room for them, whose rows from `at` on are not
+    /// NULL yet (as [`DataChunk::with_capacity`] makes them). Its strings are those of the collection, which `target`
+    /// keeps alive. For a layout without nested values, as [`PartitionedRows`] has.
+    pub fn gather_rows_into(&self, ids: &[u32], target: &mut DataChunk, at: usize) {
+        assert!(!has_nested(&self.layout), "rows of nested values gathered at an offset");
+        let rows: Vec<RowPtr> = ids.iter().map(|&id| self.row_pointer(id as usize)).collect();
+        for column in 0..self.layout.types().len() {
+            // SAFETY: the rows are rows of this collection, which `row_pointer` checked, of a layout without nested
+            // values.
+            unsafe {
+                gather_flat(
+                    &self.layout,
+                    column,
+                    &rows,
+                    target.column_mut(column),
+                    at,
+                    &self.strings,
+                )
+            };
+        }
     }
 
     /// The values of rows `range`, in insertion order, as one chunk; its strings are those of the collection, which
@@ -381,13 +408,7 @@ impl PartitionedRows {
 
     /// `partitions` partitions of rows of `layout`; `None` for a layout with nested columns.
     pub fn new(layout: &TupleDataLayout, partitions: usize) -> Result<Option<Self>> {
-        let nested = layout.types().iter().any(|ty| {
-            matches!(
-                ty.physical_type(),
-                PhysicalType::List | PhysicalType::Array | PhysicalType::Struct
-            )
-        });
-        if nested || partitions == 0 {
+        if has_nested(layout) || partitions == 0 {
             return Ok(None);
         }
         let strings = Arc::<StringBuffer>::default();
@@ -693,14 +714,14 @@ unsafe fn gather(
         }
         return;
     }
-    for (i, row) in rows.iter().enumerate() {
-        // SAFETY: forwarded to the caller.
-        let valid = !layout.can_have_null() || unsafe { row_is_valid(row.as_ptr(), column) };
-        if !valid {
-            target.set_null(i, true);
-        }
-    }
     if ty.physical_type() == PhysicalType::Struct {
+        for (i, row) in rows.iter().enumerate() {
+            // SAFETY: forwarded to the caller.
+            let valid = !layout.can_have_null() || unsafe { row_is_valid(row.as_ptr(), column) };
+            if !valid {
+                target.set_null(i, true);
+            }
+        }
         let child_layout = layout.struct_layout(column);
         // SAFETY: the struct occupies child_layout.row_width() bytes at `offset` in each row.
         let child_rows = unsafe { nested_rows(rows, offset) };
@@ -720,12 +741,50 @@ unsafe fn gather(
         }
         return;
     }
+    // SAFETY: forwarded to the caller; the column is neither a list, an array nor a struct.
+    unsafe { gather_flat(layout, column, rows, target, 0, strings) };
+}
+
+/// Whether `layout` has a column of lists, arrays or structs, whose values are kept apart from the rows.
+fn has_nested(layout: &TupleDataLayout) -> bool {
+    layout.types().iter().any(|ty| {
+        matches!(
+            ty.physical_type(),
+            PhysicalType::List | PhysicalType::Array | PhysicalType::Struct
+        )
+    })
+}
+
+/// Reads column `column` of `rows`, of no list, array or struct, into the flat vector `target` from its row `at` on,
+/// which has room for them and whose rows from there are not NULL.
+///
+/// # Safety
+///
+/// Every row must be alive and laid out with `layout`; its long strings must live in `strings`.
+unsafe fn gather_flat(
+    layout: &TupleDataLayout,
+    column: usize,
+    rows: &[RowPtr],
+    target: &mut Vector,
+    at: usize,
+    strings: &Arc<StringBuffer>,
+) {
+    let offset = layout.offsets()[column];
+    let ty = layout.types()[column].clone();
+    if layout.can_have_null() {
+        for (i, row) in rows.iter().enumerate() {
+            // SAFETY: forwarded to the caller.
+            if !unsafe { row_is_valid(row.as_ptr(), column) } {
+                target.set_null(at + i, true);
+            }
+        }
+    }
     macro_rules! read {
         ($t:ty) => {{
-            let out = target.data_mut::<$t>();
-            for (i, row) in rows.iter().enumerate() {
+            let out = &mut target.data_mut::<$t>()[at..at + rows.len()];
+            for (slot, row) in out.iter_mut().zip(rows) {
                 // SAFETY: in-bounds unaligned read of a value the scatter wrote (or zeroes).
-                out[i] = unsafe { row.as_ptr().add(offset).cast::<$t>().read_unaligned() };
+                *slot = unsafe { row.as_ptr().add(offset).cast::<$t>().read_unaligned() };
             }
         }};
     }
@@ -747,10 +806,10 @@ unsafe fn gather(
         PhysicalType::Varchar => {
             target.keep_buffer_alive(strings);
             // SAFETY: the strings are inlined or point into `strings`, now kept alive by target.
-            let out = unsafe { target.string_data_mut() };
-            for (i, row) in rows.iter().enumerate() {
+            let out = unsafe { &mut target.string_data_mut()[at..at + rows.len()] };
+            for (slot, row) in out.iter_mut().zip(rows) {
                 // SAFETY: in-bounds unaligned read; zeroed bytes are a valid empty string.
-                out[i] = unsafe { row.as_ptr().add(offset).cast::<StringT>().read_unaligned() };
+                *slot = unsafe { row.as_ptr().add(offset).cast::<StringT>().read_unaligned() };
             }
         }
         other => unreachable!("{other} vectors hold no values"),
