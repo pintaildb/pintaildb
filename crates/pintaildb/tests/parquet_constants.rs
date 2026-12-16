@@ -166,3 +166,48 @@ fn row_numbers_follow_the_row_groups_read() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn functions_of_constant_columns_run_once_per_chunk() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    let files = Files::write(&mut conn, "functions", 20_001);
+    let scan = format!(
+        "read_parquet('{}/**/*.parquet', filename = true, hive_partitioning = false)",
+        files.0.display()
+    );
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads = {threads}")).unwrap();
+        // the name of each file, for all its rows
+        let sql = format!(
+            "SELECT parse_filename(filename) = parse_filename(filename, false, 'system'), \
+             parse_dirname(filename) = parse_dirname(filename), count(*) FROM {scan} GROUP BY ALL ORDER BY ALL"
+        );
+        assert_eq!(rows(&mut conn, &sql), [["true", "true", "20001"]]);
+        let sql = format!("SELECT parse_filename(filename, true), count(*) FROM {scan} GROUP BY 1 ORDER BY 1");
+        assert_eq!(
+            rows(&mut conn, &format!("SELECT count(DISTINCT filename) FROM {scan}")),
+            [["2"]]
+        );
+        let names = rows(&mut conn, &sql);
+        // both partitions' files have the same name
+        assert_eq!(names.len(), 1);
+        assert!(
+            names
+                .iter()
+                .all(|row| !row[0].contains('/') && !row[0].ends_with(".parquet"))
+        );
+        assert_eq!(
+            names.iter().map(|row| row[1].parse::<usize>().unwrap()).sum::<usize>(),
+            20_001
+        );
+        // the result of a function of constants is a constant
+        let sql = format!("SELECT DISTINCT vector_type(parse_filename(filename)) FROM {scan}");
+        assert_eq!(rows(&mut conn, &sql), [["CONSTANT_VECTOR"]]);
+        // a function of a constant and a column still runs on every row
+        let sql = format!("SELECT count(DISTINCT concat(parse_filename(filename), i)) FROM {scan}");
+        assert_eq!(rows(&mut conn, &sql), [["20001"]]);
+        // a volatile function of a constant does too
+        let sql = format!("SELECT count(DISTINCT gen_random_uuid()::VARCHAR || filename) > 20000 FROM {scan}");
+        assert_eq!(rows(&mut conn, &sql), [["true"]]);
+    }
+}

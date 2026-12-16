@@ -1370,26 +1370,51 @@ pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
                 }
                 return Ok(result);
             }
-            if let Some(result) = function_of_joined_rows(expr, function, &arguments)? {
-                return Ok(result);
-            }
             let callback = |arguments: &DataChunk, result: &mut Vector| match &function.bound {
                 Some(bound) => bound(arguments, result),
                 None => (function.function)(arguments, result),
             };
-            callback(&arguments, &mut result).map_err(|error| {
-                if error.message == DIVISION_BY_ZERO {
-                    let message = format!(
-                        "Division by zero in expression {expr}. Use TRY(...) to return NULL for this expression, or \
-                         SET error_on_division_by_zero=false to return NULL for all divisions by zero."
-                    );
-                    Error::new(ErrorKind::InvalidInput, message)
-                } else {
-                    error
+            // Constant arguments (the `filename` of a file scan, a literal): every row gives the same, so the
+            // function runs on one row and the result is a constant. Functions written row by row (`row_wise`) would
+            // otherwise do the same work on every row; `parse_filename(filename)` over 189 M rows took 3.5 s. Not for
+            // a call that can give something else each time (`random`, `uuid`, `vector_type`, a volatile user
+            // function), and not for one without arguments.
+            if count > 1
+                && arguments.column_count() > 0
+                && arguments
+                    .columns()
+                    .iter()
+                    .all(|v| v.vector_type() == VectorType::Constant)
+                && !expr.is_volatile()
+            {
+                let one = DataChunk::from_columns(arguments.columns().to_vec(), 1);
+                let mut value = Vector::new(expr.return_type.clone(), 1);
+                callback(&one, &mut value).map_err(|error| division_error(expr, error))?;
+                if value.vector_type() != VectorType::Constant {
+                    value.flatten(1);
+                    value.set_constant();
                 }
-            })?;
+                return Ok(value);
+            }
+            if let Some(result) = function_of_joined_rows(expr, function, &arguments)? {
+                return Ok(result);
+            }
+            callback(&arguments, &mut result).map_err(|error| division_error(expr, error))?;
             Ok(result)
         }
+    }
+}
+
+/// A function's error, with the expression named when it is a division by zero.
+fn division_error(expr: &BoundExpr, error: Error) -> Error {
+    if error.message == DIVISION_BY_ZERO {
+        let message = format!(
+            "Division by zero in expression {expr}. Use TRY(...) to return NULL for this expression, or SET \
+             error_on_division_by_zero=false to return NULL for all divisions by zero."
+        );
+        Error::new(ErrorKind::InvalidInput, message)
+    } else {
+        error
     }
 }
 
