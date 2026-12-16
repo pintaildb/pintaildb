@@ -25,6 +25,10 @@
 
 ### Performance
 
+- A Top-N over a Parquet scan (`ORDER BY ... LIMIT`) reads the row groups on all threads; it read them on one. Each
+  row group still checks the Top-N's boundary as it starts, and is skipped when its statistics rule it out.
+  ClickBench on 16 threads: Q26 (`ORDER BY SearchPhrase LIMIT 10`) 1.83 to 0.26 s, Q24 (`SELECT * ... ORDER BY
+  EventTime LIMIT 10`) 1.61 to 0.73 s, Q25 and Q27 0.41 to 0.13 s.
 - Scans of database files decode ALP-compressed DOUBLE and FLOAT columns one vector of 1,024 values at a time,
   straight into the scan's vectors, instead of a whole segment at a time read back through a selection; aggregates
   over them take their fast path again. Bit-packed groups of a constant or of a constant step are written where they
