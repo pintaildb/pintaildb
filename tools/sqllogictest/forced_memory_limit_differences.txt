@@ -15,6 +15,7 @@ test/sql/copy/parquet/page_index/page_index_cache.test
 # at times, in mode 3 only (with --force-exchange 3 --force-spill): a join loads each spilled partition back whole
 # (`load_partition` in execution/join.rs), and the three fragments' joins sometimes load theirs at once into the one
 # 16 MiB pool the test's tables mostly fill; one runs out of memory. Pass alone and in most runs. To fix: load a
-# partition only when there is room for it, or split it further, as docs/DISTRIBUTED.md §14 notes.
+# partition only when there is room for it, or split it further, as docs/DISTRIBUTED.md §14 notes. Seen in
+# load_partition for right_match_scan; external_join_runtime_filter's message wasn't caught, likely the same.
 test/sql/join/external/external_join_runtime_filter.test
 test/sql/join/semianti/right_match_scan.test

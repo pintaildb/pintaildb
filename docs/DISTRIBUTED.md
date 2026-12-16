@@ -902,7 +902,8 @@ parts, but a full pool did it without them too. Such a build now spills when the
   whole TIMESTAMP span took 4.7 GB. Phase 635 on main fixed that (32 MB).
 - Mode 3 at 16 MiB sometimes runs out of memory in two join files (`external_join_runtime_filter.test`,
   `right_match_scan.test`, in about one run in three): a join loads each spilled partition back whole
-  (`load_partition`), and the joins of three fragments can do it at once in one pool. The C++ baseline has the same
+  (`load_partition`, caught for `right_match_scan`; the other is likely the same), and the joins of three fragments
+  can do it at once in one pool. The C++ baseline has the same
   limit for one partition too large for memory; with fragments it comes sooner. Both files are in
   `forced_memory_limit_differences.txt` until partitions load only when there is room, or split further.
 - The CI job `sqllogictest-forced` (forced exchanges, and mode 3) has never run: CI runs only for `v*` tags, pull
