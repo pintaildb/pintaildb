@@ -6096,7 +6096,15 @@ fn cache_metadata(path: &str, metadata: Arc<ParquetMetaData>) {
 /// `ParquetReader::ReadStatistics` over the files of a scan: what the footers say of each column from the
 /// files, `None` where they don't say it.
 pub fn scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::ColumnStatistics>> {
-    let mut result = file_scan_statistics(scan);
+    scan_statistics_of(scan, None)
+}
+
+/// [`scan_statistics`] of the columns `wanted` says (all without it): the others are `None`, unknown.
+pub fn scan_statistics_of(
+    scan: &ParquetScanData,
+    wanted: Option<&[bool]>,
+) -> Vec<Option<crate::catalog::ColumnStatistics>> {
+    let mut result = file_scan_statistics(scan, wanted);
     // `MultiFileOptions::GetColumnStatistics`: what is given is claimed, of the target domain, the rest unknown
     for (column, statistics) in &scan.explicit_statistics {
         if *column >= result.len() {
@@ -6107,7 +6115,10 @@ pub fn scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::Col
     result
 }
 
-fn file_scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::ColumnStatistics>> {
+fn file_scan_statistics(
+    scan: &ParquetScanData,
+    wanted: Option<&[bool]>,
+) -> Vec<Option<crate::catalog::ColumnStatistics>> {
     let unknown = vec![None; scan.names.len()];
     if scan.initial_reader_pruned || !all_files_opened(scan) {
         return unknown;
@@ -6128,6 +6139,10 @@ fn file_scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::Co
         let mut file_stats = Vec::with_capacity(scan.names.len());
         let top = TopLeaves::of(&metadata);
         for column in 0..scan.names.len() {
+            if wanted.is_some_and(|wanted| !wanted.get(column).copied().unwrap_or(true)) {
+                file_stats.push(None);
+                continue;
+            }
             if scan.types[column].id() == LogicalTypeId::Variant {
                 file_stats.push(variant_stats::variant_statistics(&metadata, &scan.names[column], None));
                 continue;

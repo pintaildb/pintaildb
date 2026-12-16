@@ -131,6 +131,82 @@ fn has_repeated_projection(plan: &LogicalOperator) -> bool {
     visit(plan, &mut HashSet::new())
 }
 
+/// Whether the operator `kind`, whose own output is read by position where `by_position` says so, has its children's
+/// output read by position, and not through bindings.
+fn children_by_position(kind: &K, by_position: bool) -> bool {
+    match kind {
+        K::Projection { .. } | K::Aggregate { .. } => false,
+        K::Filter { .. }
+        | K::Order { .. }
+        | K::TopN { .. }
+        | K::Limit { .. }
+        | K::Distinct { .. }
+        | K::CrossProduct
+        | K::Join { .. }
+        | K::DelimJoin { .. }
+        | K::MarkJoin { .. }
+        | K::Window { .. }
+        | K::Unnest { .. }
+        | K::SecureView { .. }
+        | K::ColumnSelect { .. } => by_position,
+        // `RemoveUnusedColumns` of LOGICAL_DELETE keeps everything its source binds, which are the columns its
+        // expressions read: here the source's columns all get bound, so those it reads are what stay
+        K::Delete { .. } => false,
+        _ => true,
+    }
+}
+
+/// The columns of the Parquet scans of `plan` that something reads: an expression of an operator (of a projection,
+/// one whose column something above reads), a scan's own filters, or an operator that reads a scan's output by
+/// position, which reads all of it (C++ binds a table
+/// function to the columns the query names, and only those get statistics). `None` for a plan with a subquery or a
+/// lateral join, whose plans of their own may read the scans' columns.
+pub(super) fn read_parquet_columns(plan: &mut LogicalOperator) -> Option<HashSet<ColumnBinding>> {
+    fn walk(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnBinding>) {
+        if let K::ParquetScan { table_index, scan } = &op.kind
+            && by_position
+        {
+            used.extend((0..scan.output_types().len()).map(|column| ColumnBinding::new(*table_index, column)));
+        }
+        if let K::Join { conditions, .. } | K::DelimJoin { conditions, .. } | K::MarkJoin { conditions, .. } = &op.kind
+        {
+            for condition in conditions {
+                collect_columns(&condition.left, used);
+                collect_columns(&condition.right, used);
+            }
+        }
+        match &op.kind {
+            // the plan is walked from the top, so what reads a projection's columns is known: those nothing reads
+            // don't read theirs (a view of `SELECT *` has every column of a file)
+            K::Projection {
+                table_index,
+                expressions,
+            } if !by_position => {
+                for (at, expr) in expressions.iter().enumerate() {
+                    if used.contains(&ColumnBinding::new(*table_index, at)) {
+                        collect_columns(expr, used);
+                    }
+                }
+            }
+            _ => super::common_subplan::visit_bindings(&mut op.kind, &mut |binding: &mut ColumnBinding, depth| {
+                if depth == 0 {
+                    used.insert(*binding);
+                }
+            }),
+        }
+        let by_position = children_by_position(&op.kind, by_position);
+        for child in &mut op.children {
+            walk(child, by_position, used);
+        }
+    }
+    if has_nested_plan(plan) {
+        return None;
+    }
+    let mut used = HashSet::new();
+    walk(plan, true, &mut used);
+    Some(used)
+}
+
 /// Whether a subquery or lateral join below `op` has a plan of its own.
 fn has_nested_plan(op: &mut LogicalOperator) -> bool {
     if matches!(op.kind, K::LateralJoin { .. }) {
@@ -515,26 +591,7 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
             collect_columns(&condition.right, used);
         }
     }
-    let by_position = match op.kind {
-        K::Projection { .. } | K::Aggregate { .. } => false,
-        K::Filter { .. }
-        | K::Order { .. }
-        | K::TopN { .. }
-        | K::Limit { .. }
-        | K::Distinct { .. }
-        | K::CrossProduct
-        | K::Join { .. }
-        | K::DelimJoin { .. }
-        | K::MarkJoin { .. }
-        | K::Window { .. }
-        | K::Unnest { .. }
-        | K::SecureView { .. }
-        | K::ColumnSelect { .. } => by_position,
-        // `RemoveUnusedColumns` of LOGICAL_DELETE keeps everything its source binds, which are the columns its
-        // expressions read: here the source's columns all get bound, so those it reads are what stay
-        K::Delete { .. } => false,
-        _ => true,
-    };
+    let by_position = children_by_position(&op.kind, by_position);
     // `ColumnLifetimeAnalyzer`: the operators with projection maps, which copy the rows of their children:
     // joins with an equality (hash joins) and ORDER BY
     let copies = match &op.kind {

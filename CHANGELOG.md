@@ -25,6 +25,11 @@
 
 ### Performance
 
+- The optimizer works out the statistics of a Parquet scan's columns from the footers only for the columns the
+  query reads, through views of all of a file's columns too; it did every column of every row group, in each of its
+  three passes that use them. On ClickBench's `hits.parquet` (105 columns, 226 row groups) every query takes about
+  10 ms less: Q1 22 → 14 ms, Q2 46 → 35 ms, Q7 51 → 38 ms, Q43 24 → 14 ms.
+
 - A scan of a few columns of a wide Parquet file makes chunks of only the columns the query reads; it put a
   placeholder in every chunk for each of the others, which was a third of a scan of one column of ClickBench's
   105. A `count(*)` with a filter emits one column, not every column of the file as NULLs. `min` and `max` without
