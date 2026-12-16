@@ -866,6 +866,14 @@ const PARALLEL_KEYS: usize = 1 << 16;
 /// bits of the same few lines wait on each other.
 const LOCAL_FILL_WORDS: usize = 1 << 13;
 
+/// Larger filters are set by each thread in words of its own where all threads' words are at most this many a key:
+/// an atomic `or` into shared words took twice the time of one thread (TPC-DS Q14, 860,000 keys over 140,860
+/// words). Sparser filters, where zeroing and joining the words would take longer than the keys, share them.
+const THREAD_FILL_WORDS_PER_KEY: usize = 2;
+
+/// How many words of the threads' own a thread joins at a time.
+const JOIN_FILL_WORDS: usize = 1 << 14;
+
 /// The keys of a flat vector of a [`supported`] type, as they are stored, and the words of its validity where some
 /// are NULL.
 #[derive(Clone, Copy)]
@@ -1028,11 +1036,45 @@ impl<'a> ParallelKeys<'a> {
                 all
             });
         }
+        let parts = self.keys.parts();
+        let threads = self.threads.min(parts);
+        if words.saturating_mul(threads) <= THREAD_FILL_WORDS_PER_KEY.saturating_mul(self.keys.len()) {
+            // each thread sets the parts `thread`, `thread + threads`, ... in words of its own, and the threads then
+            // join them a range of words each
+            let own = super::workers::parts(threads, threads, |thread| {
+                let mut bits = vec![0u64; words];
+                for part in (thread..parts).step_by(threads) {
+                    self.keys.each(part, |_, key| {
+                        let (word, set) = bit(key);
+                        bits[word] |= set;
+                    });
+                }
+                Ok(bits)
+            })
+            .ok()?;
+            let joined = super::workers::parts(self.threads, words.div_ceil(JOIN_FILL_WORDS), |range| {
+                let start = range * JOIN_FILL_WORDS;
+                let end = (start + JOIN_FILL_WORDS).min(words);
+                let mut joined = own[0][start..end].to_vec();
+                for bits in &own[1..] {
+                    joined
+                        .iter_mut()
+                        .zip(&bits[start..end])
+                        .for_each(|(word, bits)| *word |= bits);
+                }
+                Ok(joined)
+            })
+            .ok()?;
+            return Some(joined.concat());
+        }
         let shared: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
-        super::workers::parts(self.threads, self.keys.parts(), |part| {
+        super::workers::parts(self.threads, parts, |part| {
             self.keys.each(part, |_, key| {
                 let (word, set) = bit(key);
-                shared[word].fetch_or(set, Ordering::Relaxed);
+                // a key seen before needs no write, which would take the line from the other threads
+                if shared[word].load(Ordering::Relaxed) & set == 0 {
+                    shared[word].fetch_or(set, Ordering::Relaxed);
+                }
             });
             Ok(())
         })
@@ -2115,6 +2157,52 @@ mod tests {
         let spread_keys = ParallelKeys::new(FlatKeys::of(&unified, &LogicalType::BIGINT, n).expect("flat"), 4);
         let bloom = Keys::build(&bigints(&spread), n, false, spread_keys);
         assert!(bloom.exact.is_none() && !bloom.blocks.is_empty());
+    }
+
+    /// The words set on several threads are those of one pass, whether each part, each thread or all threads at once
+    /// have them (few words, about as many as the keys, many more), with NULLs and without.
+    #[test]
+    fn words_set_on_threads_are_those_of_one_pass() {
+        let n = 5 * PARALLEL_KEYS + 123;
+        let keys: Vec<i64> = (0..n as i64)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64))
+            .collect();
+        let mut with_nulls = bigints(&keys);
+        for row in (0..n).step_by(11) {
+            with_nulls.set_null(row, true);
+        }
+        for vector in [bigints(&keys), with_nulls] {
+            let unified = vector.to_unified(n);
+            for words in [LOCAL_FILL_WORDS / 2, n / 3, 4 * n] {
+                let threads = 4;
+                // the per-part, per-thread and shared ways, in that order
+                assert_eq!(
+                    (
+                        words <= LOCAL_FILL_WORDS,
+                        words * threads <= THREAD_FILL_WORDS_PER_KEY * n
+                    ),
+                    match words {
+                        w if w == LOCAL_FILL_WORDS / 2 => (true, true),
+                        w if w == n / 3 => (false, true),
+                        _ => (false, false),
+                    }
+                );
+                let bit = |key: i64| {
+                    let at = (key as u64) % (words as u64 * 64);
+                    ((at / 64) as usize, 1u64 << (at % 64))
+                };
+                let flat = FlatKeys::of(&unified, &LogicalType::BIGINT, n).expect("flat");
+                let parallel = ParallelKeys::new(flat, threads).expect("enough keys");
+                let mut one = vec![0u64; words];
+                for (row, &key) in keys.iter().enumerate() {
+                    if unified.is_valid(row) {
+                        let (word, set) = bit(key);
+                        one[word] |= set;
+                    }
+                }
+                assert_eq!(parallel.fill(words, bit), Some(one), "{words} words");
+            }
+        }
     }
 
     /// Rows tested 64 at a time are those tested alone, of a flat vector and of rows of one, with NULLs and without.

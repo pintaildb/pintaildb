@@ -25,6 +25,10 @@
 
 ### Performance
 
+- A join filter of many keys over a wide range of values is set by each thread in words of its own, joined after,
+  rather than by atomic writes into shared words, where there are at most 2 words a key for all threads; sparser
+  filters still share their words but skip the write for a bit already set. TPC-DS Q14 at 8 threads: 120 to 110 ms,
+  9% fewer cycles (phase 646).
 - A GROUP BY of several small integer columns whose first rows have at most 16 groups keeps its groups in tables
   again, which add each group's values together, rather than a state for every possible combination: TPC-H Q1 back
   from 145 to 64 ms on one thread and from 26 to 13 ms on 8, as before the states by slot of phase 599 (phase 644).
