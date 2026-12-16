@@ -66,6 +66,16 @@ pub struct EncodedFrame {
     pub rows: u64,
 }
 
+impl EncodedFrame {
+    /// How its body is stored, from its header.
+    pub fn compression(&self) -> Compression {
+        match self.bytes.get(4) {
+            Some(flags) if flags & FLAG_LZ4 != 0 => Compression::Lz4,
+            _ => Compression::None,
+        }
+    }
+}
+
 /// Packs chunks into a frame.
 #[derive(Debug, Default)]
 pub struct FrameWriter {
@@ -97,6 +107,15 @@ impl FrameWriter {
         self.rows += count as u64;
         self.chunks += 1;
         Ok(())
+    }
+
+    /// How the next frame's body is stored: a stream may choose frame by frame.
+    pub fn set_compression(&mut self, compression: Compression) {
+        self.compression = compression;
+    }
+
+    pub fn compression(&self) -> Compression {
+        self.compression
     }
 
     /// The bytes of the chunks added so far, before compression.
@@ -740,6 +759,28 @@ mod tests {
             plain.bytes.len() < flat.bytes.len() / 2,
             "a dictionary of 5 values is smaller than 50 rows"
         );
+    }
+
+    #[test]
+    fn a_writer_changes_compression_between_frames() {
+        let chunk = mixed(500);
+        let mut writer = FrameWriter::new(Compression::None);
+        let mut frames = Vec::new();
+        for compression in [Compression::Lz4, Compression::None, Compression::Lz4] {
+            writer.set_compression(compression);
+            writer.append(&chunk).unwrap();
+            let frame = writer.finish().unwrap();
+            assert_eq!(frame.compression(), compression);
+            frames.push(frame);
+        }
+        assert!(
+            frames[0].bytes.len() < frames[1].bytes.len(),
+            "LZ4 makes the frame smaller"
+        );
+        for frame in &frames {
+            let decoded = decode_frame(&frame.bytes, &chunk.types()).unwrap();
+            assert_eq!(rows(&decoded[0]), rows(&chunk));
+        }
     }
 
     #[test]

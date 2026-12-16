@@ -1,7 +1,10 @@
 //! The operators at the ends of a fragment: [`PhysicalExchangeSink`] writes into an exchange,
 //! [`PhysicalExchangeSource`] reads a partition of one.
 
-use super::{ExchangeId, ExchangeTransport, Fetch, Frame, FrameEncoding, Partitioning, WAIT_SLICE, wait_writable};
+use super::{
+    Compression, CompressionChoice, ExchangeId, ExchangeTransport, Fetch, Frame, FrameEncoding, Partitioning,
+    StreamCompression, WAIT_SLICE, wait_writable,
+};
 use crate::execution::interrupt;
 use crate::execution::physical::{LocalSinkState, PhysicalOperator, SourceState};
 use parking_lot::Mutex;
@@ -14,6 +17,7 @@ use pintaildb_common::vector::{DataChunk, SelectionVector};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// Writes the rows of its child into an exchange, split into partitions by [`Partitioning`]. It is one producer of
 /// the exchange: it tells the transport it is done when it finalizes.
@@ -44,6 +48,8 @@ struct LocalExchange {
 struct Output {
     encoding: Option<FrameEncoding>,
     writers: Vec<FrameWriter>,
+    /// whether each writer's next frame is compressed: each is a stream of its own
+    choices: Vec<CompressionChoice>,
 }
 
 impl PhysicalExchangeSink {
@@ -73,11 +79,11 @@ impl PhysicalExchangeSink {
             (Some(_), Partitioning::Broadcast | Partitioning::Gather) => 1,
             (Some(_), Partitioning::Hash(_) | Partitioning::Range(_) | Partitioning::RoundRobin) => self.partitions,
         };
+        let policy = encoding.map_or(StreamCompression::None, |e| e.compression);
         Output {
             encoding,
-            writers: (0..writers)
-                .map(|_| FrameWriter::new(encoding.map(|e| e.compression).unwrap_or_default()))
-                .collect(),
+            writers: (0..writers).map(|_| FrameWriter::new(Compression::None)).collect(),
+            choices: (0..writers).map(|_| CompressionChoice::new(policy)).collect(),
         }
     }
 
@@ -97,7 +103,13 @@ impl PhysicalExchangeSink {
 
     /// Sends the frame of writer `writer`: to every partition for a broadcast.
     fn flush_one(&self, out: &mut Output, writer: usize) -> Result<bool> {
-        let frame = Frame::Encoded(Arc::new(out.writers[writer].finish()?));
+        let compression = out.choices[writer].next();
+        let plain = out.writers[writer].len();
+        out.writers[writer].set_compression(compression);
+        let started = Instant::now();
+        let encoded = out.writers[writer].finish()?;
+        out.choices[writer].sent(compression, plain, encoded.bytes.len(), started.elapsed());
+        let frame = Frame::Encoded(Arc::new(encoded));
         if matches!(self.partitioning, Partitioning::Broadcast) {
             let mut writable = true;
             for partition in 0..self.partitions {

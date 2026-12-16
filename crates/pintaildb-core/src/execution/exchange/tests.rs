@@ -644,7 +644,7 @@ fn a_round_robin_exchange_deals_rows_out_evenly() {
 }
 
 /// A transport whose producers encode frames of about `target_bytes`.
-fn encoded(target_bytes: usize, compression: Compression) -> Arc<InMemoryTransport> {
+fn encoded(target_bytes: usize, compression: StreamCompression) -> Arc<InMemoryTransport> {
     Arc::new(InMemoryTransport::encoded(FrameEncoding {
         target_bytes,
         compression,
@@ -653,7 +653,13 @@ fn encoded(target_bytes: usize, compression: Compression) -> Arc<InMemoryTranspo
 
 #[test]
 fn encoded_frames_carry_every_partitioning() {
-    for compression in [Compression::None, Compression::Lz4] {
+    for compression in [
+        StreamCompression::None,
+        StreamCompression::Lz4,
+        StreamCompression::Adaptive {
+            link_bytes_per_second: compression::gigabits(1.0),
+        },
+    ] {
         for threads in [1, 4] {
             let source = || -> Box<dyn PhysicalOperator> {
                 Box::new(Morsels {
@@ -716,7 +722,7 @@ fn encoded_frames_carry_every_partitioning() {
 
 #[test]
 fn encoded_frames_pack_chunks_and_count_their_exact_bytes() {
-    let transport = encoded(4_000, Compression::None);
+    let transport = encoded(4_000, StreamCompression::None);
     let dyn_transport: Arc<dyn ExchangeTransport> = transport.clone();
     transport.open(ID, spec(1, 1, DEFAULT_BYTE_CAP)).unwrap();
     let source = PhysicalChunkScan {
@@ -751,4 +757,53 @@ fn encoded_frames_pack_chunks_and_count_their_exact_bytes() {
     assert_eq!(read, 10_000);
     assert_eq!(bytes, statistics.bytes, "the cap counts the frames' own bytes");
     transport.close(ID);
+}
+
+#[test]
+fn a_stream_compresses_only_when_the_link_is_the_limit() {
+    // how many frames of a gather exchange of about 400,000 BIGINTs (3.2 MB) went compressed, of how many, over a
+    // link of `gbit`: a few values over and over, which LZ4 shrinks several times, or a sequence, which it hardly does
+    let compressed = |gbit: f64, repeating: bool| -> (u64, u64) {
+        let transport = encoded(
+            64 << 10,
+            StreamCompression::Adaptive {
+                link_bytes_per_second: compression::gigabits(gbit),
+            },
+        );
+        let dyn_transport: Arc<dyn ExchangeTransport> = transport.clone();
+        transport.open(ID, spec(1, 1, DEFAULT_BYTE_CAP)).unwrap();
+        let source = PhysicalChunkScan {
+            types: vec![LogicalType::BIGINT],
+            chunks: Arc::new(
+                (0..400_000i64)
+                    .step_by(2_048)
+                    .map(|start| chunk((start..start + 2_048).map(|v| if repeating { v % 16 } else { v })))
+                    .collect(),
+            ),
+        };
+        let sink = PhysicalExchangeSink::new(Box::new(source), dyn_transport, ID, Partitioning::Gather, 1);
+        execute_plan_with(&sink, 1).unwrap();
+        let frames = transport.statistics(ID).unwrap()[0].frames;
+        let lz4 = (0..frames)
+            .filter(|&sequence| {
+                let Fetch::Frame(Frame::Encoded(frame)) = transport.fetch(ID, 0, sequence).unwrap() else {
+                    panic!("an encoded frame")
+                };
+                frame.compression() == Compression::Lz4
+            })
+            .count() as u64;
+        transport.close(ID);
+        (lz4, frames)
+    };
+    // the first frame, and one after every SAMPLE_EVERY plain ones, measure
+    let sampled = |frames: u64| 1 + (frames - 1) / (u64::from(compression::SAMPLE_EVERY) + 1);
+    let (lz4, frames) = compressed(0.1, true);
+    assert!(frames >= 40, "{frames} frames");
+    assert_eq!(lz4, frames, "every frame compressed over 100 Mbit");
+    // no core compresses 1 TB/s
+    let (lz4, frames) = compressed(8_000.0, true);
+    assert_eq!(lz4, sampled(frames), "of {frames} frames");
+    // data that hardly compresses doesn't pay even over 100 Mbit
+    let (lz4, frames) = compressed(0.1, false);
+    assert_eq!(lz4, sampled(frames), "of {frames} frames");
 }
