@@ -862,6 +862,107 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A server that answers a range with the whole file (`ReadAtWithFallback`): for `http(s)://` the file goes in the
+/// query's downloads, which every handle of it shares, with C++'s warning; an S3 handle does not fall back.
+#[test]
+fn a_server_that_ignores_ranges_is_downloaded_once_a_query() {
+    let dir = std::env::temp_dir().join(format!("pintail-ignored-ranges-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("t.parquet");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i, range::VARCHAR AS s FROM range(20000)) TO '{}' (ROW_GROUP_SIZE 5000)",
+            local.display()
+        ))
+        .unwrap();
+    let data = std::fs::read(&local).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let http = TestServer::start();
+    http.put("t.parquet", data.clone());
+    http.put("bucket/t.parquet", data.clone());
+    let b = http.behaviour.clone();
+    b.ignore_ranges.store(true, Ordering::SeqCst);
+    let counts = || (b.heads.swap(0, Ordering::SeqCst), b.gets.swap(0, Ordering::SeqCst));
+    let warnings = |connection: &mut pintaildb::Connection| {
+        let result = connection
+            .query("SELECT message FROM pintaildb_logs() WHERE log_level = 'WARNING'")
+            .unwrap();
+        let messages: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        connection.query("CALL truncate_pintaildb_logs()").unwrap();
+        messages
+    };
+    connection.query("SET enable_logging = true").unwrap();
+    let url = http.url("t.parquet");
+    // the query opens the file twice: the first read gets it whole, and the rest of the query reads that
+    let query = format!("SELECT (SELECT sum(i) FROM '{url}') + (SELECT count(*) FROM '{url}')");
+    let expected = ((0..20000u64).sum::<u64>() + 20000).to_string();
+    assert_eq!(text(&mut connection, &query), expected);
+    assert_eq!(counts(), (1, 1));
+    assert_eq!(
+        warnings(&mut connection),
+        [format!(
+            "Falling back to full file download for file '{url}': the server does not support HTTP range requests. \
+             Performance and memory usage are potentially degraded."
+        )]
+    );
+    // the next query gets it again
+    assert_eq!(text(&mut connection, &query), expected);
+    assert_eq!(counts(), (1, 1));
+    warnings(&mut connection);
+
+    // without the fallback, C++'s error
+    connection.query("SET auto_fallback_to_full_download = false").unwrap();
+    let range_error = "Content-Length from server mismatches requested range, server may not support range \
+                       requests. You can try to resolve this by enabling `SET force_download=true`";
+    let message = error(&mut connection, &query);
+    assert!(message.contains(range_error), "{message}");
+    connection.query("RESET auto_fallback_to_full_download").unwrap();
+    counts();
+
+    // a whole file of another size than the HEAD said (the database's metadata cache knows the file as it was)
+    connection
+        .query("SET enable_http_metadata_cache = true; SET unsafe_disable_etag_checks = true")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), expected);
+    let mut longer = data.clone();
+    longer.extend_from_slice(b"more");
+    http.put("t.parquet", longer.clone());
+    let message = error(&mut connection, &query);
+    assert!(
+        message.contains(&format!(
+            "The size reported by HEAD for '{url}' was {} bytes, but the full GET downloaded {} bytes. You can try \
+             to resolve this by enabling `SET force_download=true`",
+            data.len(),
+            longer.len()
+        )),
+        "{message}"
+    );
+    connection
+        .query("RESET enable_http_metadata_cache; RESET unsafe_disable_etag_checks")
+        .unwrap();
+
+    // an S3 handle does not fall back: C++'s error
+    connection
+        .query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'",
+            http.port
+        ))
+        .unwrap();
+    let message = error(&mut connection, "SELECT count(*) FROM 's3://bucket/t.parquet'");
+    assert!(message.contains(range_error), "{message}");
+    // with `force_download` it is read whole, as a download needs no range
+    connection.query("SET force_download = true").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM 's3://bucket/t.parquet'"),
+        "20000"
+    );
+}
+
 #[test]
 fn force_download_gets_a_file_whole_with_one_request() {
     let dir = std::env::temp_dir().join(format!("pintail-force-download-{}", std::process::id()));
