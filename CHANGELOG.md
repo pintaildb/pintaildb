@@ -25,6 +25,23 @@
 
 ### Performance
 
+- A materialized CTE that puts its threads' rows together keeps their long strings where they are, rather than
+  copying their bytes again: TPC-DS Q67 at 8 threads 150 to 140 ms (7% fewer cycles), Q70 16% fewer cycles
+  (phase 647).
+- A join filter of many keys over a wide range of values is set by each thread in words of its own, joined after,
+  rather than by atomic writes into shared words, where there are at most 2 words a key for all threads; sparser
+  filters still share their words but skip the write for a bit already set. TPC-DS Q14 at 8 threads: 120 to 110 ms,
+  9% fewer cycles (phase 646).
+- A GROUP BY of several small integer columns whose first rows have at most 16 groups keeps its groups in tables
+  again, which add each group's values together, rather than a state for every possible combination: TPC-H Q1 back
+  from 145 to 64 ms on one thread and from 26 to 13 ms on 8, as before the states by slot of phase 599 (phase 644).
+- On ARM, bit-packed DELTA_FOR integers whose frame is small (within 2^25 either way) add it to each value before
+  the running sum, in 32 bits, and ALP doubles whose factor is 1 skip that product. A grouped sum and average over
+  30 million rows of a file: about 2% less CPU at 1 and at 8 threads.
+- ALP columns of doubles are decoded in one pass on ARM: each run of 32 integers is unpacked, its frame added and
+  turned into doubles in registers, never written out as integers first. Integer casts to a narrower type check
+  that the values fit with half the work. A grouped sum and average over 30 million rows of a file: about 4%
+  faster at 8 threads (16.7 to 16.0 ms) and at 1 (102 to 98 ms).
 - A `GROUP BY` that spilled to disk aggregates its spilled partitions on all threads, each partition on one thread,
   instead of one after another on one. While threads spill, a thread writes out the rows it gathered without holding
   up the others adding to that partition, and spill files close between writes when the open ones pass a quarter of
@@ -216,6 +233,10 @@
   evaluating an expression.
 
 ### Fixes
+
+- A query that runs past `max_execution_time` fails even when the time runs out while its threads' rows are put
+  together into the result, after the last chunk: a `SELECT DISTINCT` of 50 million rows could return them at 57 ms
+  with a limit of 50 ms (phase 648).
 
 - A GROUP BY of many groups stays within `memory_limit`. The groups that threads' tables put into partitions
   weren't counted against the limit, and once some spilled, every thread's groups went into one more table, which
