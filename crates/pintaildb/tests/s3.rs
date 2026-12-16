@@ -1725,9 +1725,8 @@ fn read_parquet_lists_and_opens_only_the_files_a_query_needs() {
     let (rows, lists, _) = run("SELECT k::VARCHAR FROM read_parquet('s3://bucket/hive/*/*.parquet') LIMIT 1");
     assert_eq!((rows, lists), (vec!["0".to_string()], 3));
     // and union_by_name reads the schema of every file
-    let (rows, lists, _) = run(&format!(
-        "SELECT i::VARCHAR FROM read_parquet('s3://bucket/flat/*.parquet', union_by_name = true) LIMIT 1"
-    ));
+    let (rows, lists, _) =
+        run("SELECT i::VARCHAR FROM read_parquet('s3://bucket/flat/*.parquet', union_by_name = true) LIMIT 1");
     assert_eq!((rows, lists), (vec!["0".to_string()], 12));
     // a pattern that finds nothing is the bind's error; a later one, the scan's
     let message = connection
@@ -1739,9 +1738,7 @@ fn read_parquet_lists_and_opens_only_the_files_a_query_needs() {
         "{message}"
     );
     let message = connection
-        .query(&format!(
-            "SELECT count(*) FROM read_parquet(['s3://bucket/flat/f000*.parquet', 's3://bucket/none/*.parquet'])"
-        ))
+        .query("SELECT count(*) FROM read_parquet(['s3://bucket/flat/f000*.parquet', 's3://bucket/none/*.parquet'])")
         .unwrap_err()
         .to_string();
     assert!(
