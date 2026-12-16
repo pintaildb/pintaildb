@@ -384,3 +384,116 @@ fn a_failing_producer_stops_the_consumers() {
 fn chunk_bytes_counts_fixed_width_per_row() {
     assert_eq!(chunk_bytes(&chunk(0..10)), 80);
 }
+
+/// A consumer that reads nothing until it is let go, then reads slowly.
+#[derive(Debug)]
+struct SlowCollect {
+    types: Vec<LogicalType>,
+    children: Vec<Box<dyn PhysicalOperator>>,
+    values: Mutex<Vec<i64>>,
+    /// set once the consumer may read
+    go: Arc<(Mutex<bool>, parking_lot::Condvar)>,
+}
+
+impl PhysicalOperator for SlowCollect {
+    fn name(&self) -> &'static str {
+        "SLOW_COLLECT"
+    }
+    fn types(&self) -> &[LogicalType] {
+        &self.types
+    }
+    fn children(&self) -> &[Box<dyn PhysicalOperator>] {
+        &self.children
+    }
+    fn is_sink(&self) -> bool {
+        true
+    }
+    fn sink(&self, chunk: &DataChunk) -> pintaildb_common::Result<()> {
+        let (go, changed) = &*self.go;
+        let mut go = go.lock();
+        while !*go {
+            changed.wait(&mut go);
+        }
+        drop(go);
+        std::thread::sleep(Duration::from_micros(200));
+        self.values.lock().extend(values(chunk));
+        Ok(())
+    }
+}
+
+/// Whether `count` tasks run on the worker threads all at once, within `timeout`: each waits for the others.
+fn all_workers_free(count: usize, timeout: Duration) -> bool {
+    let arrived = AtomicUsize::new(0);
+    let deadline = std::time::Instant::now() + timeout;
+    let arrived = &arrived;
+    crate::execution::workers::scoped(count, |_| {
+        arrived.fetch_add(1, Ordering::SeqCst);
+        while arrived.load(Ordering::SeqCst) < count {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    })
+    .into_iter()
+    .all(|ok| ok)
+}
+
+#[test]
+fn a_slow_consumer_bounds_memory_and_leaves_the_workers_free() {
+    const MORSEL_ROWS: i64 = 250;
+    const MORSEL_BYTES: usize = MORSEL_ROWS as usize * 8;
+    const CAP: usize = 8 * MORSEL_BYTES;
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let source = Morsels {
+        types: vec![LogicalType::BIGINT],
+        chunks: Arc::new(input(200_000, MORSEL_ROWS)),
+    };
+    let transport = Arc::new(InMemoryTransport::new());
+    let dyn_transport: Arc<dyn ExchangeTransport> = transport.clone();
+    transport.open(ID, spec(1, 1, CAP)).unwrap();
+    // as many producer threads as there are workers: were a paused one to hold its worker, none would be left
+    let sink = PhysicalExchangeSink::new(
+        Box::new(source),
+        Arc::clone(&dyn_transport),
+        ID,
+        Partitioning::Gather,
+        1,
+    );
+    let go = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+    let consumer = SlowCollect {
+        types: vec![LogicalType::BIGINT],
+        children: vec![Box::new(PhysicalExchangeSource {
+            types: vec![LogicalType::BIGINT],
+            transport: Arc::clone(&dyn_transport),
+            id: ID,
+            partition: 0,
+        })],
+        values: Mutex::new(Vec::new()),
+        go: Arc::clone(&go),
+    };
+    let probe = || {
+        // the producer fills the exchange and pauses; meanwhile every worker must be free for other work
+        let free = all_workers_free(workers, Duration::from_secs(20));
+        let (flag, changed) = &*go;
+        *flag.lock() = true;
+        changed.notify_all();
+        assert!(free, "a producer waiting for a slow consumer held a worker thread");
+        Ok(())
+    };
+    let fragments: Vec<Fragment<'_>> = vec![
+        Box::new(|| execute_plan_with(&sink, workers)),
+        Box::new(|| execute_plan_with(&consumer, 1)),
+        Box::new(probe),
+    ];
+    run_fragments(dyn_transport.as_ref(), &[ID], fragments).unwrap();
+    assert_eq!(sorted(consumer.values.into_inner()), (0..200_000).collect::<Vec<_>>());
+    // a producer thread stops at the end of its morsel, so each may send up to one morsel past the cap
+    let peak = transport.peak_bytes(ID).unwrap();
+    assert!(
+        peak <= CAP + workers * MORSEL_BYTES,
+        "held {peak} bytes, past the cap of {CAP} and one morsel for each of {workers} threads"
+    );
+    transport.close(ID);
+}
