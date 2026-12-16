@@ -25,6 +25,8 @@
 
 ### Performance
 
+- Each ALP and ALP_RD vector a scan reads no longer allocates for its exceptions or the text of an error it might
+  raise. A grouped sum and average over 30 million rows of a file, 1 thread: about 1% faster.
 - A perfect hash aggregate of one integer group column whose sums and counts need no NULL handling finds each
   row's slot, counts it and adds its values to every sum in one loop, without a list of slots for the chunk. A
   grouped sum and average over 30 million rows of a file: 1 thread 116 → 103 ms; 8 threads 138 → 124 ms of CPU.

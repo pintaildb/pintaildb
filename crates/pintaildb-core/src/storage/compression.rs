@@ -2210,33 +2210,32 @@ fn advance<'a>(data: &mut &'a [u8], size: usize, context: &str) -> Result<&'a [u
     Ok(head)
 }
 
-/// The exceptions at the end of a vector: their values and where they go.
+/// The exceptions at the end of a vector: their values, and where they go as an iterator over the positions that
+/// sit after them, each checked to be in the vector. Nothing is allocated: a vector has these on every read.
 fn alp_exceptions<'a>(
     vector: &mut &'a [u8],
     count: usize,
     width: usize,
     rows: usize,
     codec: &str,
-) -> Result<(&'a [u8], Vec<usize>)> {
+    context: &str,
+) -> Result<(&'a [u8], impl Iterator<Item = usize> + 'a)> {
     if count > rows {
         return Err(alp_corrupt(
             codec,
             &format!("exception count {count} exceeds vector size {rows}"),
         ));
     }
-    let context = format!("{codec} vector");
-    let values = advance(vector, count * width, &context)?;
-    let positions = advance(vector, count * 2, &context)?
-        .chunks_exact(2)
-        .map(|b| usize::from(u16::from_le_bytes(b.try_into().expect("2 bytes"))))
-        .collect::<Vec<_>>();
-    if let Some(position) = positions.iter().find(|&&position| position >= rows) {
+    let values = advance(vector, count * width, context)?;
+    let positions = advance(vector, count * 2, context)?;
+    let read = |b: &[u8]| usize::from(u16::from_le_bytes([b[0], b[1]]));
+    if let Some(position) = positions.chunks_exact(2).map(read).find(|&position| position >= rows) {
         return Err(alp_corrupt(
             codec,
             &format!("exception position {position} is outside vector size {rows}"),
         ));
     }
-    Ok((values, positions))
+    Ok((values, positions.chunks_exact(2).map(read)))
 }
 
 /// `AlpTypedConstants<double>::FRAC_ARR`.
@@ -2420,7 +2419,7 @@ fn decode_alp_vector_runs<F: AlpFloat>(
     // unpacked with the frame added in one pass, where they go
     let after = vector;
     let packed = advance(&mut vector, packed_size(rows, bit_width), VECTOR)?;
-    let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), width, rows, CODEC)?;
+    let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), width, rows, CODEC, VECTOR)?;
 
     let encoded = &mut encoded[..rows * 8];
     let direct = if runs {
@@ -2508,7 +2507,7 @@ pub fn scan_alprd(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>)
         let left = unpack(left, rows, left_width, what)?;
         let right = advance(&mut vector, packed_size(rows, right_width), VECTOR)?;
         let right = unpack(right, rows, right_width, what)?;
-        let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), 2, rows, CODEC)?;
+        let (values, positions) = alp_exceptions(&mut vector, usize::from(exceptions), 2, rows, CODEC, VECTOR)?;
 
         let mut decoded: Vec<u64> = left
             .iter()
