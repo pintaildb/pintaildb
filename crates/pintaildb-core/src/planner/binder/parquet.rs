@@ -9,7 +9,7 @@ use super::table_functions::{named_argument, parse_select};
 use super::{Binder, Binding, BoundStatement, binder_error};
 use crate::execution::file_system;
 use crate::execution::parquet::{
-    ParquetScanData, ParquetWriteOptions, file_metadata_row, file_schema, key_value_rows, metadata_rows,
+    ParquetScanData, ParquetWriteOptions, file_metadata_row, file_schema_of, key_value_rows, metadata_rows,
     parse_compression, schema_table_rows,
 };
 use crate::execution::parquet_writer::{Codec, FieldIds, MAX_UNCOMPRESSED_DICT_PAGE_SIZE, MAX_UNCOMPRESSED_PAGE_SIZE};
@@ -329,6 +329,8 @@ impl Binder<'_> {
         if name_mapping.is_some() && schema.is_none() && !empty {
             return Err(binder_error("'name_mapping' requires a 'schema' keyed by field id"));
         }
+        // the footers this bind parses, which the scan reads from rather than parse them again
+        let footers = crate::execution::parquet::Footers::default();
         let (mut names, mut types) = match &schema {
             // `BindOptions`: the declared columns that are no generated or Hive column are the file's, read by name;
             // the first file is not asked for its schema
@@ -350,11 +352,11 @@ impl Binder<'_> {
                 columns.iter().map(|c| c.name.clone()).collect(),
                 columns.iter().map(|c| c.ty.clone()).collect(),
             ),
-            None => file_schema(&files[0], binary_as_string, int96_as, geoparquet)?,
+            None => file_schema_of(&footers, &files[0], binary_as_string, int96_as, geoparquet)?,
         };
         if union_by_name && !empty {
             for path in &files[1..] {
-                let (file_names, file_types) = file_schema(path, binary_as_string, int96_as, geoparquet)?;
+                let (file_names, file_types) = file_schema_of(&footers, path, binary_as_string, int96_as, geoparquet)?;
                 for (column, ty) in file_names.iter().zip(&file_types) {
                     match names.iter().position(|n| n.eq_ignore_ascii_case(column)) {
                         Some(i) => types[i] = force_max_logical_type(&types[i], ty),
@@ -525,6 +527,7 @@ impl Binder<'_> {
         let scan = ParquetScanData {
             initial_reader_pruned: false,
             files,
+            footers,
             names,
             types,
             binary_as_string,
