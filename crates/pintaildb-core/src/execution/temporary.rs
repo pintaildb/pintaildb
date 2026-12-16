@@ -1084,6 +1084,28 @@ mod tests {
     }
 
     #[test]
+    fn forced_spilling_keeps_little_in_memory_but_holds_what_cannot_spill() {
+        let directory = std::env::temp_dir().join(format!("pintail-force-spill-{}", std::process::id()));
+        let memory = QueryMemory::new(BufferPool::new(64 << 20), Some(directory), None);
+        memory.set_force_spill(true);
+        with_memory(memory.clone(), || {
+            let operator = OperatorMemory::new(MemoryTag::HashTable);
+            assert!(operator.try_grow(FORCED_SPILL_BYTES / 2));
+            // past the forced amount: the operator is told to spill, though the pool has room
+            assert!(!operator.try_grow(FORCED_SPILL_BYTES));
+            assert_eq!(operator.try_grow_ahead(1 << 10, FORCED_SPILL_BYTES), Some(1 << 10));
+            // what it must hold, it holds
+            operator.grow(1 << 20).unwrap();
+            assert_eq!(operator.held(), FORCED_SPILL_BYTES / 2 + (1 << 10) + (1 << 20));
+            operator.finish();
+        });
+        // without a directory to spill to, nothing is forced
+        let memory = QueryMemory::new(BufferPool::new(64 << 20), None, None);
+        memory.set_force_spill(true);
+        assert!(!memory.forces_spill());
+    }
+
+    #[test]
     fn memory_taken_ahead_is_only_what_there_is_room_for() {
         let memory = QueryMemory::new(BufferPool::new(1 << 20), None, None);
         with_memory(memory.clone(), || {

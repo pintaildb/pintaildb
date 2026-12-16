@@ -144,8 +144,19 @@ pub fn two_phase(
             return None;
         }
         let arguments: Vec<LogicalType> = aggregate.children.iter().map(|c| c.return_type.clone()).collect();
+        // the constants after the first argument (a quantile's fraction, a separator) go into the state, which
+        // `finalize` reads them from
+        let constants = aggregate
+            .children
+            .iter()
+            .enumerate()
+            .map(|(at, child)| match &child.kind {
+                BoundExprKind::Constant(value) if at > 0 => Some(value.clone()),
+                _ => None,
+            })
+            .collect();
         let (function, state_type) =
-            export_state(&aggregate.function, &aggregate.return_type, &arguments, Vec::new()).ok()?;
+            export_state(&aggregate.function, &aggregate.return_type, &arguments, constants).ok()?;
         if !state_type.is_aggregate_state() {
             return None;
         }
