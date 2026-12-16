@@ -65,9 +65,9 @@ pub fn configure() {
 /// top of each thread's heap back to the system as the heap shrinks, and grows it again a little at a time, and the
 /// next query's blocks fault their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run
 /// (DuckDB 2.0.1: 1,700). Setting any of these parameters turns glibc's own raising off, so this sets the threshold to
-/// the most glibc raises it to, and [`GLIBC_TOP_PAD`]. Q18 then takes about 5,100 faults and 8% less time, ClickBench
-/// Q14 and Q18 12-14% less, for 2-10% more peak memory. With a fixed threshold of 1 MiB instead (phase 654), every
-/// block above it was mapped anew each time and ClickBench Q29 went from 5.7 to 7.5 s. A `GLIBC_TUNABLES` in the
+/// the most glibc raises it to, and [`GLIBC_TOP_PAD`]. Q18 then takes about 1,600 faults and 13% less time, ClickBench
+/// Q14 and Q18 10-20% less, for 2-10% more peak memory (up to a fifth more under a tight `memory_limit`). With a
+/// fixed threshold of 1 MiB instead (phase 654), every block above it was mapped anew each time and ClickBench Q29 went from 5.7 to 7.5 s. A `GLIBC_TUNABLES` in the
 /// environment stays in place of both.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
 const GLIBC_MMAP_THRESHOLD: std::ffi::c_int = 32 << 20;
