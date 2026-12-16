@@ -804,8 +804,8 @@ was not timed again: nothing outside forced mode runs the changed code.
    forced corpus:
    `./target/release/sqllogictest -j 4 --isolate --timeout 60 --allow-failures --force-exchange 3 --known-passing tools/sqllogictest/known_passing.txt`
 3. Compare single-mode TPC-H timings with main, then land the branch. Done on 2026-12-16.
-4. Finish phase 2, in this order (the streaming gather is done, phase 636): the slow-consumer test; range partitioning; the chunk codec with exact sizes and
-   256 KB–1 MB frames, and its benchmark against Arrow IPC; two-phase aggregates and forced spill in forced mode.
+4. Finish phase 2, in this order (the streaming gather is done, phase 636): the slow-consumer test; range
+   partitioning; the chunk codec with exact sizes and 256 KB–1 MB frames, and its benchmark against Arrow IPC; two-phase aggregates and forced spill in forced mode.
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 
