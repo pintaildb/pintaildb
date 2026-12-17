@@ -545,12 +545,18 @@ impl Keys {
     /// for it, and a Bloom filter otherwise.
     #[cfg(test)]
     fn new(vector: &Vector, count: usize, prefix_range: bool) -> Self {
-        Self::build(vector, count, prefix_range, None)
+        Self::build(vector, count, prefix_range, None, None)
     }
 
     /// [`Self::new`], of keys that `parallel` has the smallest and largest of already and whose bits it sets on its
-    /// threads, a part of the keys on each.
-    fn build(vector: &Vector, count: usize, prefix_range: bool, parallel: Option<ParallelKeys<'_>>) -> Self {
+    /// threads, a part of the keys on each; or, without it, of keys without NULLs whose `extremes` were found.
+    fn build(
+        vector: &Vector,
+        count: usize,
+        prefix_range: bool,
+        parallel: Option<ParallelKeys<'_>>,
+        extremes: Option<Extremes>,
+    ) -> Self {
         let mut keys = Self {
             min: i64::MAX,
             max: i64::MIN,
@@ -560,12 +566,13 @@ impl Keys {
             exact: None,
         };
         let (mut min, mut max) = (i64::MAX, i64::MIN);
-        match &parallel {
-            Some(parallel) => {
+        match (&parallel, extremes) {
+            (Some(parallel), _) => {
                 (min, max) = (parallel.extremes.min, parallel.extremes.max);
                 keys.has_null = parallel.keys.has_null();
             }
-            None => {
+            (None, Some(extremes)) => (min, max) = (extremes.min, extremes.max),
+            (None, None) => {
                 keys.has_null = for_each_key(vector, count, |value| {
                     min = min.min(value);
                     max = max.max(value);
@@ -960,6 +967,33 @@ impl<'a> FlatKeys<'a> {
     }
 }
 
+/// The [`Extremes`] of `count` keys of `vector`, of a type that is [`supported`], where they are flat and none is
+/// NULL: the smallest and largest in a pass that runs on vectors, then a row of each, looked for from the end where
+/// keys in order have it (the row of a key is only read for its value).
+fn flat_extremes(vector: &Vector, count: usize) -> Option<Extremes> {
+    fn of<T: Copy + Ord + Into<i64>>(keys: &[T]) -> Option<Extremes> {
+        let (&first, _) = keys.split_first()?;
+        let (min, max) = keys
+            .iter()
+            .fold((first, first), |(min, max), &key| (min.min(key), max.max(key)));
+        Some(Extremes {
+            min: min.into(),
+            low: keys.iter().position(|&key| key == min)?,
+            max: max.into(),
+            high: keys.iter().rposition(|&key| key == max)?,
+        })
+    }
+    let unified = vector.to_unified(count);
+    if !matches!(unified.sel, SelectionVector::Identity) || !unified.validity.all_valid() {
+        return None;
+    }
+    match vector.logical_type().id() {
+        LogicalTypeId::BigInt => of(unified.data::<i64>().get(..count)?),
+        LogicalTypeId::Integer | LogicalTypeId::Date => of(unified.data::<i32>().get(..count)?),
+        _ => None,
+    }
+}
+
 /// The smallest and largest key, and the first row of each, as [`extreme_rows`] finds them.
 #[derive(Clone, Copy)]
 struct Extremes {
@@ -1115,14 +1149,23 @@ impl JoinFilter {
             .as_ref()
             .and_then(|unified| FlatKeys::of(unified, keys.logical_type(), count))
             .and_then(|flat| ParallelKeys::new(flat, threads));
-        let extremes = parallel.map(|parallel| (parallel.extremes.low, parallel.extremes.high));
+        // on one thread, of keys without NULLs, their extremes in one pass, for both the published filter and the bits
+        let flat = match parallel {
+            None if usable => flat_extremes(keys, count),
+            _ => None,
+        };
+        let extremes = parallel
+            .map(|parallel| parallel.extremes)
+            .or(flat)
+            .map(|extremes| (extremes.low, extremes.high));
         let published = complete.then(|| self.finalize_filters(keys, count, extremes)).flatten();
         let runtime = match &published {
             Some(Published::In(values)) => self.runtime_filter(values.first(), values.last(), count),
             Some(Published::Range(min, max)) => self.runtime_filter(Some(min), Some(max), count),
             _ => None,
         };
-        let value = usable.then(|| Keys::build(keys, count, runtime == Some(RuntimeFilter::PrefixRange), parallel));
+        let value =
+            usable.then(|| Keys::build(keys, count, runtime == Some(RuntimeFilter::PrefixRange), parallel, flat));
         // of strings, the prefix-range filter has a bit per prefix of the keys
         let prefixes = (runtime == Some(RuntimeFilter::PrefixRange)
             && complete
@@ -2094,6 +2137,20 @@ mod tests {
         vector
     }
 
+    /// The extremes of flat keys found in one pass are those [`extreme_rows`] finds, at rows that hold them.
+    #[test]
+    fn flat_extremes_are_those_of_extreme_rows() {
+        let spread: Vec<i64> = (0..5000).map(|i| (i * 7919) % 1013 - 500).collect();
+        let sorted: Vec<i64> = (0..5000).collect();
+        for keys in [vec![5], vec![3, -7, 9, 9, -7, 0], spread, sorted] {
+            let vector = bigints(&keys);
+            let flat = flat_extremes(&vector, keys.len()).expect("flat keys without NULLs");
+            let (low, high) = extreme_rows(&vector, keys.len()).expect("keys");
+            assert_eq!((flat.min, flat.max), (keys[low], keys[high]));
+            assert_eq!((keys[flat.low], keys[flat.high]), (flat.min, flat.max));
+        }
+    }
+
     /// The rows a block at a time are those a value at a time, for the filter of `keys`.
     fn check(keys: &[i64], values: &[i64], exact: bool) {
         let filter = Keys::new(&bigints(keys), keys.len(), false);
@@ -2145,7 +2202,7 @@ mod tests {
             assert_eq!(Some((extremes.low, extremes.high)), extreme_rows(&vector, n));
             for prefix_range in [false, true] {
                 let one = Keys::new(&vector, n, prefix_range);
-                let many = Keys::build(&vector, n, prefix_range, Some(parallel));
+                let many = Keys::build(&vector, n, prefix_range, Some(parallel), None);
                 assert_eq!(
                     (one.min, one.max, one.shift, one.has_null),
                     (many.min, many.max, many.shift, many.has_null)
@@ -2157,7 +2214,7 @@ mod tests {
         // the spread keys take a Bloom filter, the others a bit per value
         let unified = bigints(&spread).to_unified(n);
         let spread_keys = ParallelKeys::new(FlatKeys::of(&unified, &LogicalType::BIGINT, n).expect("flat"), 4);
-        let bloom = Keys::build(&bigints(&spread), n, false, spread_keys);
+        let bloom = Keys::build(&bigints(&spread), n, false, spread_keys, None);
         assert!(bloom.exact.is_none() && !bloom.blocks.is_empty());
     }
 
