@@ -120,6 +120,7 @@ fn unique_keys_of_a_large_build_match_hashed_keys() {
         "SET threads = 1",
         "SET threads = 4",
         "SET threads = 4; SET debug_force_external = true",
+        "SET threads = 1; SET debug_force_external = true",
     ] {
         for setting in settings.split("; ") {
             connection.query(setting).unwrap();
