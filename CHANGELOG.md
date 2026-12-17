@@ -61,6 +61,10 @@
 
 ### Performance
 
+- An INNER join on one integer key whose build rows each have their own key (a primary key) finds each row's match
+  with one read of an array however large the build side is, where only builds of up to 65,536 keys did before.
+  SF1, one thread: `lineitem` with `orders` 114 to 60 ms (DuckDB 2.0.1: 124), `partsupp` with `part` 13.4 to 6.6 ms,
+  `orders` with `customer` 21.4 to 7.5 ms (phase 708).
 - The parts of a TIMESTAMP's date (`year`, `month`, `dayofweek`, `week`, …) and its truncation to a year, month,
   week or day keep the last result with the days it holds for, so the rows of the same year, month or day take it
   without working out their date again. Over 26 M taxi trips at one thread, `year(ts)` went from 472 ms to 246 ms,
