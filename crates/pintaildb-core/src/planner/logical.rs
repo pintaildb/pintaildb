@@ -64,6 +64,8 @@ pub enum ExchangePartitioning {
     RoundRobin,
     /// all into one, for what needs them together
     Gather,
+    /// every row into every partition: the build side of a broadcast join
+    Broadcast,
 }
 
 /// A placeholder exchange (Ballista's `UnresolvedShuffleExec`, `docs/DISTRIBUTED.md` §4.4): where a fragment reads

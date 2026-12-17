@@ -275,7 +275,7 @@ Every source file, by module.
 | `optimizer/cte_filter_pusher.rs` | `push`: the OR of the filters on every scan of a CTE goes onto its definition. |
 | `optimizer/cte_inlining.rs` | `inline`: inlines materialized CTEs read once or cheap to recompute. |
 | `optimizer/deliminator.rs` | `deliminate`: removes the redundant join with `DelimGet` from flattened subqueries. |
-| `optimizer/distribute.rs` | The distributed planner's pass: a distribution property on every operator and exchanges placed where an input lacks what its operator needs (split scans, two-phase aggregates, partitioned hash joins, gathers); for now in forced-exchange mode only. |
+| `optimizer/distribute.rs` | The distributed planner's pass: a distribution property on every operator and exchanges placed where an input lacks what its operator needs (split scans, two-phase aggregates, partitioned or broadcast joins, gathers); for now in forced-exchange mode only, which chooses how each join runs at random (`PINTAILDB_FORCE_JOIN`). |
 | `optimizer/disjunctive_join.rs` | `rewrite`: a join on an OR of equalities as one hash join per equality over CTEs. |
 | `optimizer/distinct_statistics.rs` | `DistinctState`, `table_column_distinct`: HyperLogLog distinct-count estimates of table columns for join ordering. |
 | `optimizer/duplicate_groups.rs` | `remove`: drops duplicate or derivable GROUP BY expressions. |
