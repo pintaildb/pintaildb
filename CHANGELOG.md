@@ -48,6 +48,16 @@
   `SELECT * FROM read_parquet('s3://bucket/**/*.parquet') LIMIT 10` lists the first page of the bucket, where it
   listed the whole bucket before the first row. A hive-partitioned glob,
   `union_by_name`, and a scan on several threads still list every file.
+- `read_csv` and `read_json` of a glob find their files the same way: the bind reads the first file and the few more
+  it samples for the schema (`files_to_sniff`, `maximum_sample_files`), and `SELECT * FROM
+  read_csv('s3://bucket/**/*.csv') LIMIT 10` lists only the first page. `read_json` takes a file as GeoJSON when the
+  first file's name says so, as C++ does, where any file's name did.
+- A `read_parquet` scan of an S3 glob on several threads reads files while the glob is still listed, as C++
+  does. Before, it listed the whole glob and read every file's footer before its first row.
+- `read_csv` of several files reads them on several threads, a file each, as C++ does; before, it read them one
+  after the other on one thread. Rows come in the order of the files, and an error is that of the first bad file, as
+  on one thread. A CSV or JSON scan of an S3 glob on threads reads files while the glob is still listed; a JSON scan
+  of such a glob no longer reads every file into memory first.
 
 ### Performance
 
@@ -55,6 +65,29 @@
   room for their text once, sized from the first segment's codes, rather than growing the buffer and copying what it
   decoded as it goes. TPC-H SF1 Q13 at 8 threads on Linux: 26.9 to 25.6 ms and 4% less CPU (DuckDB 2.0.1: 25.2 ms); on
   macOS the threads also stop waiting on the allocator's lock for large blocks (phase 680).
+- The Parquet reader passes over a run of NULL rows in one step, as it does a run of rows that all have values, and
+  marks NULL rows 64 at a time. A column that is NULL in every row of 26 M (`SR_Flag` of the NYC FHV trips) reads
+  in 32 ms rather than 224, and one that is NULL in three rows of four in 86 ms rather than 236.
+- A SEMI, ANTI or MARK hash join on equalities keeps one build row of each key that each thread sends: its probe only
+  asks whether a key is there. A thread stops looking once a sample of its rows is mostly distinct keys, or it has
+  seen 65,536 keys; rows with a NULL key are all kept, as a multi-column MARK join compares them column by column.
+  TPC-DS Q14, whose INTERSECT builds from 860,000 rows of about 3,800 keys: 257 -> 220 ms at 1 thread, 103 -> 97 at 8
+  (cycles 0.91); its semi join takes 19 ms of the threads' time instead of 63 (phase 690).
+- `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
+  checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
+  a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file
+  of ClickBench's `SearchPhrase` (8 threads), CPU: `sum(length(...))` 2.15 → 1.4 s (the C++ baseline: 2.0 s),
+  `count(*) WHERE SearchPhrase = 'zzz'` 0.82 → 0.56 s (0.86 s) (phase 687).
+- `round`, `floor`, `ceil` and `trunc` of a DOUBLE, and `round_even` and `trunc` to a number of digits, work on the
+  column's numbers rather than a value at a time. A sum of `round(trip_distance)` over 47 M taxi trips went from
+  219 ms to 49 ms.
+- `date_diff('…', a, b)` with a constant part and `a - b` of two TIMESTAMP columns work on the columns' numbers
+  rather than a value at a time, and `date_diff` reads the part's name once per chunk. A sum of
+  `date_diff('second', pickup, dropoff)` over 47 M taxi trips went from 1.98 s to 0.55 s on a loaded machine.
+- A `strlen` or `octet_length` the Parquet scan reads in place of a column's strings reads only the lengths before
+  each value and of each dictionary entry, as C++'s `ByteArrayLengthColumnReader` does, without copying the strings
+  or checking them for UTF-8. ClickBench's `sum(strlen(SearchPhrase))` (16 threads): 2.0 → 0.95 s of CPU, as the
+  C++ baseline takes (phase 683).
 - On Linux, the shell sets glibc's malloc to grow and trim each thread's heap 32 MiB at a time, and to map blocks of
   their own from 32 MiB. With glibc's defaults, a query gave the free tops of its threads' heaps back to the system
   and the next one faulted their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run,
@@ -327,9 +360,24 @@
   timestamps by such a value keep each group's row as two numbers, as the C++ baseline does, rather than as a value
   and a sort key behind a pointer. TPC-H SF1, 8 threads: two of them over orders in 100,000 groups 310 ms and 541 MB
   to 50 ms and 210 MB; over lineitem in 1.5 million groups 460 ms and 467 MB to 30 ms and 214 MB (phase 674).
+- `arg_min` and `arg_max` (and their `_null` and `_nulls_last` forms) of a VARCHAR or BLOB by an integer, DECIMAL,
+  date, time or timestamp keep each group's row as the key's number and a copy of the string, made only when a row
+  wins. Their states also stay so where a merge combines the groups of its parts, which had undone most of phase 674's
+  gain. TPC-H SF1, 8 threads: `arg_min(o_comment, o_totalprice)` and an `arg_max` over orders in 100,000 groups 320 ms
+  and 486 MB to 80 ms and 336 MB; two string ones 470 ms and 657 MB to 120 ms and 362 MB; `arg_max(l_comment, ...)`
+  over lineitem in 1.5 million groups 580 ms and 606 MB to 120 ms and 353 MB; two of integers in 100,000 groups
+  210 ms to 50 ms (phase 678).
 
 ### Fixes
 
+- A hash join, aggregate or sort gives the memory it holds back when it is done with, not only at the end of the
+  query. The recursive part of a recursive CTE is planned again each round, so a recursive CTE with joins in it kept
+  the builds of every round counted against `memory_limit`: a query of a few hundred rows (issue 15483's) ran out of
+  8 MiB, and now runs in 1 MiB (phase 686).
+- A deep query plan overflowed the stack of a thread with Rust's default 2 MiB when its physical operators were made:
+  each level of the plan took 8 KB there, and a chain of 48 EXCEPTs (237 levels) crashed the process, as the corpus
+  file `join_order_deep_setop_chain.test` did. A level now takes about a third of that: 64 EXCEPTs plan on 2 MiB, and
+  200 on the 8 MiB of a main thread (phase 684).
 - `dynamic_or_filter_threshold` and `join_filter_pushdown` in `disabled_optimizers` were kept for the whole process,
   whichever connection had planned last: a connection's setting could change the join filters of another
   connection, or of another database, planning at the same time. Each connection now plans with its own threshold, and

@@ -9,7 +9,14 @@
 //!   input, then a shuffle by the groups and one final aggregate for each partition (or a gather and one final
 //!   aggregate, without groups). Otherwise, when it groups by columns, one aggregate for each partition of a shuffle
 //!   by them. Otherwise it runs in one place.
-//! - A hash join with equality keys ([`join_keys`]) runs once for each partition of a shuffle of both sides by them.
+//! - A join runs either partitioned or broadcast ([`JoinStrategy`] chooses). Partitioned: a hash join with equality
+//!   keys ([`join_keys`]) runs once for each partition of a shuffle of both sides by them. Broadcast: a join that keeps
+//!   no unmatched rows of its right side ([`broadcastable`]), or a cross product, runs once for each partition of its
+//!   left side, and every copy reads all of its right side, which a broadcast exchange copies to each. A join that can
+//!   do neither runs in one place.
+//! - A Top-N, and a LIMIT of a constant number of rows, over split rows runs in each partition, keeping as many rows as
+//!   it gives and skips, and again over their gather. A LIMIT with only filters and projections between it and its
+//!   scans reads them whole instead, which gives the first rows of the scan, as without exchanges.
 //! - Every other operator runs in one place: its inputs are gathered.
 //! - A scan of a table, of Parquet files or of a range is split ([`K::ScanSplit`]): each partition reads a share of
 //!   its row groups or morsels, so the operators above it run once for each partition with no exchange below them.
@@ -19,8 +26,9 @@
 //!
 //! The pass runs on a plan whose column bindings are resolved, as the physical planner gets it, so the keys of
 //! exchanges are positions. For now only the test mode of forced exchanges turns it on (`PINTAILDB_FORCE_EXCHANGE=N`,
-//! §9): it splits every operator it can into `N` partitions. The cost model that decides whether to distribute, and on
-//! how many partitions, comes later in phase 3.
+//! §9): it splits every operator it can into `N` partitions, and chooses how joins run at random by default
+//! (`PINTAILDB_FORCE_JOIN`), so the corpus checks that both ways give the same rows. The cost model that decides whether
+//! to distribute, and on how many partitions, comes later in phase 3.
 
 use super::common_subplan::max_table_index;
 use crate::function::BuiltinFunctions;
@@ -64,6 +72,109 @@ pub fn with_forced_partitions<T>(partitions: Option<usize>, f: impl FnOnce() -> 
     let result = f();
     OVERRIDE.with(|o| o.set(before));
     result
+}
+
+/// The environment variable that chooses how joins run in the mode: [`JoinStrategy::parse`].
+pub const FORCE_JOIN_VARIABLE: &str = "PINTAILDB_FORCE_JOIN";
+
+/// What a broadcast join's right side may take, estimated, under [`JoinStrategy::Cap`] without a size: 100 MB, as
+/// Trino's default (`docs/DISTRIBUTED.md` §4.3).
+pub const BROADCAST_CAP_BYTES: u64 = 100 << 20;
+
+/// How the pass runs a join that can run partitioned or broadcast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinStrategy {
+    /// partitioned where it can, else in one place: never broadcast
+    Partitioned,
+    /// broadcast wherever it can
+    Broadcast,
+    /// one or the other, at random for each join from this seed: both must give the same rows (§9)
+    Random(u64),
+    /// broadcast where the right side's estimated size is at most this many bytes, as a cluster plans
+    Cap(u64),
+}
+
+impl JoinStrategy {
+    /// `partitioned`, `broadcast`, `random` or `random:SEED`, `cap` or `cap:BYTES`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let (name, value) = match text.split_once(':') {
+            Some((name, value)) => (name, Some(value.trim().parse::<u64>().ok()?)),
+            None => (text, None),
+        };
+        match (name, value) {
+            ("partitioned", None) => Some(Self::Partitioned),
+            ("broadcast", None) => Some(Self::Broadcast),
+            ("random", seed) => Some(Self::Random(seed.unwrap_or(0))),
+            ("cap", bytes) => Some(Self::Cap(bytes.unwrap_or(BROADCAST_CAP_BYTES))),
+            _ => None,
+        }
+    }
+}
+
+thread_local! {
+    /// what a test sets in place of [`FORCE_JOIN_VARIABLE`]
+    static JOIN_OVERRIDE: Cell<Option<JoinStrategy>> = const { Cell::new(None) };
+}
+
+/// How joins run in the mode: what [`FORCE_JOIN_VARIABLE`] says, else at random from seed 0.
+pub fn forced_join_strategy() -> JoinStrategy {
+    static FROM_ENVIRONMENT: OnceLock<JoinStrategy> = OnceLock::new();
+    JOIN_OVERRIDE.with(Cell::get).unwrap_or_else(|| {
+        *FROM_ENVIRONMENT.get_or_init(|| {
+            std::env::var(FORCE_JOIN_VARIABLE)
+                .ok()
+                .and_then(|text| JoinStrategy::parse(&text))
+                .unwrap_or(JoinStrategy::Random(0))
+        })
+    })
+}
+
+/// Runs `f` with joins run as `strategy` on this thread, whatever the environment says.
+pub fn with_forced_join_strategy<T>(strategy: JoinStrategy, f: impl FnOnce() -> T) -> T {
+    let before = JOIN_OVERRIDE.with(|o| o.replace(Some(strategy)));
+    let result = f();
+    JOIN_OVERRIDE.with(|o| o.set(before));
+    result
+}
+
+/// Whether a copy of `op`, a join, over a share of its left side and all of its right side gives that share's rows of
+/// the join: a cross product, or a join that keeps no unmatched rows of its right side (so not RIGHT, FULL, nor the
+/// right semi and anti joins), whose conditions tell no scan below about its keys (a join filter or a bound, which the
+/// scan would read before every copy has set it).
+pub fn broadcastable(op: &LogicalOperator) -> bool {
+    match &op.kind {
+        K::CrossProduct => true,
+        K::Join {
+            join_type, conditions, ..
+        } => {
+            matches!(
+                join_type,
+                JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti | JoinType::Mark | JoinType::Single
+            ) && conditions.iter().all(|c| c.filter.is_none() && c.bound.is_none())
+        }
+        _ => false,
+    }
+}
+
+/// The estimated bytes of the rows of `op`: its estimated rows times the width of a row in vectors.
+fn estimated_bytes(op: &LogicalOperator) -> u64 {
+    let width: u64 = op
+        .types()
+        .iter()
+        .map(|ty| ty.physical_type().size().max(1) as u64)
+        .sum();
+    let rows = op
+        .estimate
+        .unwrap_or_else(|| super::join_order::estimated_cardinality(op));
+    rows.saturating_mul(width.max(1))
+}
+
+/// A well-mixed 64 bits of `value` (SplitMix64's finalizer).
+fn mix(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
 }
 
 /// The columns a hash aggregate's rows can be partitioned on: its groups, when each is a column of its input and it
@@ -298,23 +409,60 @@ pub fn distribute(plan: LogicalOperator, partitions: usize) -> LogicalOperator {
         partitions,
         next_table_index: max_table_index(&plan) + 1,
         split_scans: !writes(&plan),
+        strategy: forced_join_strategy(),
+        joins: 0,
     };
+    let estimated = plan.estimate.is_some();
     let (plan, distribution, _) = pass.visit(plan);
-    pass.single(plan, distribution)
+    let mut plan = pass.single(plan, distribution);
+    if estimated {
+        estimate_added(&mut plan, partitions as u64);
+    }
+    plan
+}
+
+/// Gives what the pass added to a plan with estimates ([`LogicalOperator::estimate`]) estimates of its own: the rows of
+/// all of an operator's copies, as a profile shows them. An exchange or a split scan gives the rows it reads, and the
+/// Top-N or limit in each partition at most its rows in each.
+fn estimate_added(op: &mut LogicalOperator, partitions: u64) {
+    for child in &mut op.children {
+        estimate_added(child, partitions);
+    }
+    if op.estimate.is_some() {
+        return;
+    }
+    let child = op.children.first().and_then(|child| child.estimate).unwrap_or(0);
+    op.estimate = Some(match &op.kind {
+        K::TopN { limit, .. } => child.min(limit.saturating_mul(partitions)),
+        K::Limit { limit: Some(limit), .. } => child.min(limit.saturating_mul(partitions)),
+        _ => child,
+    });
 }
 
 struct Distribute {
     partitions: usize,
     next_table_index: usize,
-    /// whether scans may be split: not in a plan that writes
+    /// whether scans may be split and joins broadcast: not in a plan that writes, where each copy of a scan would see
+    /// the table as it is when that copy starts, and dealing rows out would change the order they are written in
     split_scans: bool,
+    /// how joins run
+    strategy: JoinStrategy,
+    /// the joins chosen for so far, which numbers them for [`JoinStrategy::Random`]
+    joins: u64,
 }
 
-/// Whether `plan` changes a table.
+/// Whether `plan` changes a table or writes its rows out (a new table, a file), where they keep the order they come in.
 fn writes(plan: &LogicalOperator) -> bool {
     matches!(
         plan.kind,
-        K::Insert { .. } | K::Delete { .. } | K::Update { .. } | K::MergeInto { .. }
+        K::Insert { .. }
+            | K::Delete { .. }
+            | K::Update { .. }
+            | K::MergeInto { .. }
+            | K::CreateTableAs { .. }
+            | K::CopyToParquet { .. }
+            | K::UserCopyTo { .. }
+            | K::CopyToFile { .. }
     ) || plan.children.iter().any(writes)
 }
 
@@ -334,6 +482,31 @@ fn join_scan_splits(op: &mut LogicalOperator) {
         return;
     }
     op.children.iter_mut().for_each(join_scan_splits);
+}
+
+/// Whether copies of `op` may run at once, each over a share of its rows, as the threads of a pipeline may run it
+/// (`parallel_expression` of `execution/physical.rs`): not when an expression of it is volatile, whose results depend
+/// on the order of the rows, nor when it has a correlated subquery, which runs a plan for each row, and plans that run
+/// at once share their recursive CTEs' working tables.
+fn parallel(op: &LogicalOperator) -> bool {
+    fn serial(expr: &BoundExpr) -> bool {
+        let correlated = match &expr.kind {
+            BoundExprKind::Subquery {
+                subquery, correlated, ..
+            } => subquery.volatile || !correlated.is_empty() || !subquery.correlated.is_empty(),
+            _ => false,
+        };
+        correlated || expr.is_volatile() || expr.children().into_iter().any(serial)
+    }
+    let mut expressions = op.expressions();
+    if let K::Join { conditions, .. }
+    | K::DelimJoin { conditions, .. }
+    | K::MarkJoin { conditions, .. }
+    | K::AsOfJoin { conditions, .. } = &op.kind
+    {
+        expressions.extend(conditions.iter().flat_map(|c| [&c.left, &c.right]));
+    }
+    !expressions.into_iter().any(serial)
 }
 
 /// Whether `op` is a scan that can be split: one that gives the same chunks each time it runs, whatever runs beside it.
@@ -411,6 +584,21 @@ impl Distribute {
     }
 
     fn visit(&mut self, mut op: LogicalOperator) -> (LogicalOperator, Distribution, Replacements) {
+        let broadcast = broadcastable(&op);
+        let partition_keys = match &op.kind {
+            K::Join {
+                join_type,
+                conditions,
+                algorithm: JoinAlgorithm::Hash,
+                ..
+            } => join_keys(*join_type, conditions),
+            _ => None,
+        };
+        // the size of the right side, estimated before the pass changes it
+        let build_bytes = match self.strategy {
+            JoinStrategy::Cap(_) if broadcast => Some(estimated_bytes(&op.children[1])),
+            _ => None,
+        };
         let mut replaced = Replacements::new();
         let mut children = Vec::with_capacity(op.children.len());
         for child in std::mem::take(&mut op.children) {
@@ -426,6 +614,11 @@ impl Distribute {
             }
         }
         let (op, distribution) = match &op.kind {
+            // in one place, as it runs on one thread without exchanges
+            _ if !parallel(&op) => {
+                op.children = children.into_iter().map(|(c, d)| self.single(c, d)).collect();
+                (op, Distribution::Single)
+            }
             _ if self.split_scans && splittable(&op) => {
                 let split = LogicalOperator::new(
                     K::ScanSplit {
@@ -461,22 +654,64 @@ impl Distribute {
                 let (child, distribution) = children.pop().expect("an aggregate has a child");
                 self.aggregate(op, child, distribution, &mut replaced)
             }
-            K::Join {
-                join_type,
-                conditions,
-                algorithm: JoinAlgorithm::Hash,
-                ..
-            } if let Some(keys) = join_keys(*join_type, conditions) => {
-                let join_type = *join_type;
+            _ if broadcast || partition_keys.is_some() => {
                 let (right, right_distribution) = children.pop().expect("a join has two children");
                 let (left, left_distribution) = children.pop().expect("a join has two children");
-                self.join(
-                    op,
-                    join_type,
-                    keys,
-                    (left, left_distribution),
-                    (right, right_distribution),
-                )
+                if self.broadcasts(broadcast, partition_keys.is_some(), &left_distribution, build_bytes) {
+                    self.broadcast_join(op, (left, left_distribution), right)
+                } else if let Some(keys) = partition_keys {
+                    let K::Join { join_type, .. } = op.kind else {
+                        unreachable!("only a join has keys")
+                    };
+                    self.join(
+                        op,
+                        join_type,
+                        keys,
+                        (left, left_distribution),
+                        (right, right_distribution),
+                    )
+                } else {
+                    op.children = vec![
+                        self.single(left, left_distribution),
+                        self.single(right, right_distribution),
+                    ];
+                    (op, Distribution::Single)
+                }
+            }
+            // over split rows: the first rows of each partition, then the first of those at the gather
+            K::TopN {
+                orders, limit, offset, ..
+            } if matches!(children[0].1, Distribution::Split(_)) => {
+                let (child, _) = children.pop().expect("a Top-N has a child");
+                let local = LogicalOperator::new(
+                    K::TopN {
+                        orders: orders.clone(),
+                        limit: limit.saturating_add(*offset),
+                        offset: 0,
+                        // the Top-N at the gather sets the scans' filter: what it keeps is the first rows of all
+                        dynamic: None,
+                    },
+                    vec![child],
+                );
+                op.children = vec![self.exchange(local, ExchangePartitioning::Gather)];
+                (op, Distribution::Single)
+            }
+            K::Limit {
+                limit: Some(limit),
+                offset,
+                failure: None,
+            } if matches!(children[0].1, Distribution::Split(_)) && !only_scans(&children[0].0) => {
+                let (child, _) = children.pop().expect("a limit has a child");
+                let local = LogicalOperator::new(
+                    K::Limit {
+                        limit: Some(limit.saturating_add(*offset)),
+                        offset: 0,
+                        failure: None,
+                    },
+                    vec![child],
+                );
+                op.children = vec![self.exchange(local, ExchangePartitioning::Gather)];
+                (op, Distribution::Single)
             }
             _ => {
                 op.children = children.into_iter().map(|(c, d)| self.single(c, d)).collect();
@@ -533,7 +768,13 @@ impl Distribute {
                     unreachable!("the caller checked")
                 };
                 *aggregates = steps.partial.clone();
-                LogicalOperator::new(op.kind.clone(), vec![input])
+                let mut partial = LogicalOperator::new(op.kind.clone(), vec![input]);
+                // each partition has some of the groups, at most all of them
+                partial.estimate = op.estimate.map(|groups| {
+                    let rows = partial.children[0].estimate.unwrap_or(u64::MAX);
+                    rows.min(groups.saturating_mul(self.partitions as u64))
+                });
+                partial
             };
             let (partial, distribution) = if group_count == 0 {
                 (
@@ -550,7 +791,7 @@ impl Distribute {
             let K::Aggregate { groupings_index, .. } = &op.kind else {
                 unreachable!("the caller checked")
             };
-            let combine = LogicalOperator::new(
+            let mut combine = LogicalOperator::new(
                 K::Aggregate {
                     group_index,
                     aggregate_index,
@@ -564,15 +805,17 @@ impl Distribute {
                 },
                 vec![partial],
             );
+            combine.estimate = op.estimate;
             let table_index = self.next_table_index;
             self.next_table_index += 1;
-            let finalize = LogicalOperator::new(
+            let mut finalize = LogicalOperator::new(
                 K::Projection {
                     table_index,
                     expressions: steps.finalize,
                 },
                 vec![combine],
             );
+            finalize.estimate = op.estimate;
             // the columns of the aggregate are those of the projection now
             for (at, binding) in finalize.children[0].column_bindings().into_iter().enumerate() {
                 replaced.insert(binding, ColumnBinding::new(table_index, at));
@@ -599,6 +842,49 @@ impl Distribute {
         }
         op.children = vec![self.single(child, distribution)];
         (op, Distribution::Single)
+    }
+
+    /// Whether a join runs broadcast: whether it can, `partitioned` whether it could run partitioned instead, and
+    /// `build_bytes` the estimated size of its right side under [`JoinStrategy::Cap`].
+    fn broadcasts(
+        &mut self,
+        broadcast: bool,
+        partitioned: bool,
+        left: &Distribution,
+        build_bytes: Option<u64>,
+    ) -> bool {
+        // a plan that writes keeps the order of its rows, which a round-robin left side would lose
+        if !broadcast || !self.split_scans {
+            return false;
+        }
+        let ordinal = self.joins;
+        self.joins += 1;
+        match self.strategy {
+            JoinStrategy::Partitioned => false,
+            JoinStrategy::Broadcast => true,
+            JoinStrategy::Random(seed) => mix(seed ^ mix(ordinal)) & 1 == 1,
+            // a left side in one place would have to be dealt out first, for nothing when the join could run there
+            JoinStrategy::Cap(cap) => {
+                build_bytes.is_some_and(|bytes| bytes <= cap) && (partitioned || matches!(left, Distribution::Split(_)))
+            }
+        }
+    }
+
+    /// The join `op` run once for each partition of its left side, split however, each copy with all of `right`.
+    fn broadcast_join(
+        &self,
+        mut op: LogicalOperator,
+        (left, left_distribution): (LogicalOperator, Distribution),
+        right: LogicalOperator,
+    ) -> (LogicalOperator, Distribution) {
+        let left = self.split(left, &left_distribution);
+        let distribution = match left_distribution {
+            Distribution::Single => Distribution::Split(None),
+            // the left side's columns come first, and its rows stay where they are
+            split => split,
+        };
+        op.children = vec![left, self.exchange(right, ExchangePartitioning::Broadcast)];
+        (op, distribution)
     }
 
     fn join(

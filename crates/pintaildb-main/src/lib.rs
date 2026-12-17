@@ -672,9 +672,11 @@ impl DatabaseInstance {
         use pintaildb_core::execution::file_system::{StatementFiles, current_file_system};
         current_file_system()
             .filter(|files| Arc::ptr_eq(&files.file_system, &self.file_system))
-            .unwrap_or_else(|| StatementFiles {
-                file_system: self.file_system.clone(),
-                opener: Arc::new(pintaildb_common::file_system::NoOpener),
+            .unwrap_or_else(|| {
+                StatementFiles::new(
+                    self.file_system.clone(),
+                    Arc::new(pintaildb_common::file_system::NoOpener),
+                )
             })
     }
 
@@ -770,7 +772,7 @@ impl DatabaseInstance {
             file_system: Some(file_system.clone()),
             ..AttachOptions::default()
         };
-        with_file_system(Some(StatementFiles { file_system, opener }), || {
+        with_file_system(Some(StatementFiles::new(file_system, opener)), || {
             Self::open_with(path, &options)
         })
     }
@@ -2683,10 +2685,18 @@ impl ClientContext {
     /// `FileSystem::GetFileSystem(context)`: the database's file system, and this connection's opener, as a statement
     /// starting now would have them.
     pub fn statement_files(&self) -> pintaildb_core::execution::file_system::StatementFiles {
-        pintaildb_core::execution::file_system::StatementFiles {
-            file_system: self.db.file_system.clone(),
-            opener: Arc::new(self.file_opener()),
-        }
+        self.statement_files_with(Arc::new(self.file_opener()))
+    }
+
+    /// The database's file system with `opener`, and this connection's `home_directory` and `file_search_path`.
+    fn statement_files_with(
+        &self,
+        opener: Arc<dyn pintaildb_common::file_system::FileOpener + Send + Sync>,
+    ) -> pintaildb_core::execution::file_system::StatementFiles {
+        pintaildb_core::execution::file_system::StatementFiles::new(self.db.file_system.clone(), opener).with_paths(
+            &self.setting_text("home_directory"),
+            &self.setting_text("file_search_path"),
+        )
     }
 
     /// `ClientContextFileOpener`: what the file systems read of this connection's settings, as they are when its
@@ -4990,9 +5000,6 @@ impl ClientContext {
     }
 
     fn run_statement_inner(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
-        // `FileSystem::GetHomeDirectory` of this connection
-        pintaildb_core::execution::file_system::set_home_directory(Some(self.setting_text("home_directory")));
-        pintaildb_core::execution::file_system::set_file_search_path(&self.setting_text("file_search_path"));
         // `VirtualFileSystem::SetDisabledFileSystems`: the setting only ever grows, so this takes what it says now
         self.db.file_system.set_disabled(
             self.setting_text("disabled_filesystems")
@@ -5003,12 +5010,8 @@ impl ClientContext {
         // what the file systems route by (`s3_url_scheme_aliases`), as the database's settings say now
         let opener = Arc::new(self.file_opener());
         pintaildb_common::file_system::FileSystem::apply_settings(&*self.db.file_system, &*opener);
-        pintaildb_core::execution::file_system::set_file_system(Some(
-            pintaildb_core::execution::file_system::StatementFiles {
-                file_system: self.db.file_system.clone(),
-                opener,
-            },
-        ));
+        // with `FileSystem::GetHomeDirectory` and `file_search_path` of this connection
+        pintaildb_core::execution::file_system::set_file_system(Some(self.statement_files_with(opener)));
         // secrets live in the secret manager of the database, not in a catalog
         match statement {
             // a pragma function an extension registered is the statements it gives
@@ -6806,13 +6809,22 @@ impl ClientContext {
         pintaildb_core::optimizer::join_order::take_error()?;
         let optimized = plan.clone();
         let estimate = estimate_plan(&plan);
-        let logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
+        let mut logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
         pintaildb_core::execution::join_filter::note_probe_estimates(&plan);
         let asof_plans = self.asof_plans(&plan);
+        let forced = pintaildb_core::execution::exchange::forced::forced_partitions().is_some();
+        if forced {
+            pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
+        }
         resolve_column_bindings(&mut plan)?;
         pintaildb_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;
         pintaildb_core::execution::check_plan(&plan)?;
-        let physical_plan = create_plan(plan);
+        let plan = pintaildb_core::execution::prepare_plan(plan);
+        // with forced exchanges the optimized plan shows the exchanges and split scans the distributed planner placed
+        if forced {
+            logical_optimized = explain::logical_tree(&plan, Some(&explain::stamped_estimate(&plan)), true);
+        }
+        let physical_plan = pintaildb_core::execution::create_prepared_plan(plan);
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
         Ok(([logical, logical_optimized, physical], names, types))
     }
@@ -7989,6 +8001,10 @@ impl ClientContext {
         pintaildb_core::execution::join_filter::note_probe_estimates(&plan);
         let asof_plans = self.asof_plans(&plan);
         let binding_start = profiling.map(|_| std::time::Instant::now());
+        // the distributed planner's pass plans after the bindings are resolved, from the estimates of before
+        if pintaildb_core::execution::exchange::forced::forced_partitions().is_some() {
+            pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
+        }
         resolve_column_bindings(&mut plan)?;
         let bound_columns = profiling.map(|_| std::time::Instant::now());
         pintaildb_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;

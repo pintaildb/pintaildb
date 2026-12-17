@@ -2803,8 +2803,25 @@ fn open_file(
                 .iter()
                 .map(|&root| read_type(schema.field(root), int96, root, scan.binary_as_string, scan.int96_as))
                 .collect::<Result<Vec<_>>>()?;
+            // the columns of which only the lengths of the values are read: those no column but a pushed-down
+            // `strlen` reads
+            let mut lengths = vec![false; roots.len()];
+            for (own, at) in mapping.iter().enumerate() {
+                if let Some(at) = at.filter(|&at| at < lengths.len())
+                    && scan.byte_lengths.contains(&own)
+                {
+                    lengths[at] = true;
+                }
+            }
+            for (own, at) in mapping.iter().enumerate() {
+                if let Some(at) = at.filter(|&at| at < lengths.len())
+                    && !scan.byte_lengths.contains(&own)
+                {
+                    lengths[at] = false;
+                }
+            }
             plain
-                .then(|| native::native_columns(&metadata, &roots, &types, &groups))
+                .then(|| native::native_columns(&metadata, &roots, &types, &lengths, &groups))
                 .flatten()
         }
         false => None,
@@ -3293,7 +3310,12 @@ fn batch_chunk(
         };
         let mut vector = vector;
         if scan.byte_lengths.contains(&index) {
-            columns.push(byte_lengths(&vector, count)?);
+            // the native reader reads the lengths themselves
+            if matches!(batch, ScanBatch::Native(_)) && vector.logical_type().id() == LogicalTypeId::BigInt {
+                columns.push(vector);
+            } else {
+                columns.push(byte_lengths(&vector, count)?);
+            }
             continue;
         }
         if shredded {
@@ -3851,15 +3873,16 @@ impl PhysicalParquetScan {
     }
 
     /// Morsel `index` of a parallel scan: the chunks of its row group, in order.
+    /// The chunks of morsel `index`, and whether it was there.
     fn read_morsel(
         &self,
         shared: &ParallelParquetScan,
         index: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(read_ahead) = &shared.read_ahead {
             let Some(mut job) = self.acquire(read_ahead, index)? else {
-                return Ok(());
+                return Ok(false);
             };
             let result = (|| {
                 if !self.start_job(read_ahead, &mut job)? {
@@ -3882,12 +3905,14 @@ impl PhysicalParquetScan {
                 }
             })();
             self.finish_job(read_ahead, job);
-            return result;
+            return result.map(|()| true);
         }
-        let (file, group) = shared.morsels[index];
+        let Some((file, group)) = self.morsel(&shared.morsels, index)? else {
+            return Ok(false);
+        };
         let path = &self.scan.files.path(file);
         if join_filters_rule_out(&self.scan, self.filter.as_ref(), path)? {
-            return Ok(());
+            return Ok(true);
         }
         // the boundary of a Top-N above, as the rows of the morsels before tightened it, rules the row group out
         if let Some(group) = group
@@ -3897,7 +3922,7 @@ impl PhysicalParquetScan {
             self.top_n_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let info = [("file", path.to_string()), ("row_group_id", group.to_string())];
             crate::logging::log_physical_operator(shared.logger.as_ref(), "ParquetReader", "SkipRowGroup", &info);
-            return Ok(());
+            return Ok(true);
         }
         // a reader of the one row group, as a Top-N filter has them: the rows it gives are numbered as they are in
         // the file
@@ -3955,7 +3980,31 @@ impl PhysicalParquetScan {
             }
             shared_prefetch.cost_model = state.prefetch.cost_model.clone();
         }
-        result
+        result.map(|()| true)
+    }
+
+    /// Morsel `index` of a parallel scan: of the files found so far, the row groups of the next files made morsels
+    /// as it takes (`ParquetScanParallelStateNext`, which lists them as it comes to them); none past the last.
+    fn morsel(&self, morsels: &Morsels, index: usize) -> Result<Option<(usize, Option<usize>)>> {
+        let found = match morsels {
+            Morsels::All(morsels) => return Ok(morsels.get(index).copied()),
+            Morsels::Found(found) => found,
+        };
+        let mut found = found.lock();
+        while found.morsels.len() <= index && !found.done {
+            let file = found.file;
+            let Some(path) = self.scan.files.get(file)? else {
+                found.done = true;
+                break;
+            };
+            let (metadata, _) = self.scan.footers.metadata(&path)?;
+            match metadata.num_row_groups() {
+                0 => found.morsels.push((file, None)),
+                groups => found.morsels.extend((0..groups).map(|group| (file, Some(group)))),
+            }
+            found.file += 1;
+        }
+        Ok(found.morsels.get(index).copied())
     }
 
     /// `RegisterRowGroupReads` and `ScheduleRowGroupReads`: once [`open_file`] made a reader of a row group,
@@ -4845,11 +4894,27 @@ impl PhysicalParquetScan {
     }
 }
 
+/// The morsels of a parallel scan: of every file, or of the files found so far, which threads find more of as they
+/// claim them (`MultiFileGlobalState`), while a remote glob is listed.
+enum Morsels {
+    All(Vec<(usize, Option<usize>)>),
+    Found(Mutex<FoundMorsels>),
+}
+
+#[derive(Default)]
+struct FoundMorsels {
+    morsels: Vec<(usize, Option<usize>)>,
+    /// the next file whose row groups are not morsels yet
+    file: usize,
+    /// every file's are
+    done: bool,
+}
+
 /// What the threads of a parallel scan share: its morsels, in the order of their rows.
 struct ParallelParquetScan {
     /// a file and a row group of it, or the whole of a file without row groups, which is opened for what opening
     /// it checks
-    morsels: Vec<(usize, Option<usize>)>,
+    morsels: Morsels,
     /// the logger of the scan's row groups: the statement's, which the threads that read have no other way to
     logger: Option<Arc<crate::logging::LogTarget>>,
     /// the logger of the files the thread that started the scan opens, for the threads that open them
@@ -4923,6 +4988,25 @@ impl PhysicalOperator for PhysicalParquetScan {
         if !self.filter.as_ref().is_none_or(super::physical::parallel_expression) {
             return None;
         }
+        let file_logger = crate::logging::current_file_logger();
+        let logger = self.logger.clone().or_else(|| file_logger.clone());
+        // files still listed from a remote glob: the threads find them, and their row groups, as they claim them,
+        // rather than all of them first
+        if self.scan.files.listing() {
+            let read_ahead = self.read_ahead_scan(Cursor::Files {
+                file: 0,
+                pending: None,
+                next_batch: 0,
+            });
+            let shared = ParallelParquetScan {
+                morsels: Morsels::Found(Mutex::new(FoundMorsels::default())),
+                logger,
+                file_logger,
+                prefetch: Mutex::new(ScanPrefetch::default()),
+                read_ahead,
+            };
+            return Some((Box::new(shared), 0));
+        }
         let mut morsels = Vec::new();
         // the files at once: every one is listed (an error is the scan's, read in order)
         let files = self.scan.files.all().ok()?;
@@ -4938,14 +5022,12 @@ impl PhysicalOperator for PhysicalParquetScan {
             return None;
         }
         let count = morsels.len();
-        let file_logger = crate::logging::current_file_logger();
-        let logger = self.logger.clone().or_else(|| file_logger.clone());
         let read_ahead = self.read_ahead_scan(Cursor::Morsels {
             morsels: morsels.clone(),
             next: 0,
         });
         let shared = ParallelParquetScan {
-            morsels,
+            morsels: Morsels::All(morsels),
             logger,
             file_logger,
             prefetch: Mutex::new(ScanPrefetch::default()),
@@ -4956,7 +5038,23 @@ impl PhysicalOperator for PhysicalParquetScan {
     /// A morsel is a row group, unless files are read ahead: then each morsel claims the next job.
     fn morsel_unit(&self, state: &super::physical::SharedSourceState) -> Option<usize> {
         let shared: &ParallelParquetScan = state.downcast_ref().expect("parallel parquet scan state");
-        shared.read_ahead.is_none().then_some(1)
+        (shared.read_ahead.is_none() && matches!(shared.morsels, Morsels::All(_))).then_some(1)
+    }
+    fn open_ended(&self, state: &super::physical::SharedSourceState) -> bool {
+        let shared: &ParallelParquetScan = state.downcast_ref().expect("parallel parquet scan state");
+        matches!(shared.morsels, Morsels::Found(_))
+    }
+    fn parallel_morsel(
+        &self,
+        state: &super::physical::SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<bool> {
+        let shared: &ParallelParquetScan = state.downcast_ref().expect("parallel parquet scan state");
+        match &shared.file_logger {
+            Some(target) => crate::logging::with_file_logging(target, || self.read_morsel(shared, index, emit)),
+            None => self.read_morsel(shared, index, emit),
+        }
     }
     fn parallel_chunks(
         &self,
@@ -4969,6 +5067,7 @@ impl PhysicalOperator for PhysicalParquetScan {
             Some(target) => crate::logging::with_file_logging(target, || self.read_morsel(shared, index, emit)),
             None => self.read_morsel(shared, index, emit),
         }
+        .map(|_| ())
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let state: &mut ParquetScanState = state.downcast_mut().expect("parquet scan state");

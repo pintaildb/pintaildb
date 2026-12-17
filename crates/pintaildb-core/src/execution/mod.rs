@@ -174,13 +174,25 @@ fn order_plan(
 }
 
 /// `PhysicalPlanGenerator::CreatePlan`.
-pub fn create_plan(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+pub fn create_plan(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+    create_physical(prepare_plan(op))
+}
+
+/// The last steps on the logical plan `op`, whose column bindings are resolved, before its physical plan is made: the
+/// filters joins give their probe sides, or with forced exchanges the distributed planner's pass. What
+/// [`create_plan`] plans, and what `EXPLAIN` shows of the optimized plan with forced exchanges.
+pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
     // with forced exchanges each copy of a join would set the filter from its own partition: they go without
     match exchange::forced::forced_partitions() {
         None => join_filter::push_join_filters(&mut op),
         // the test mode of forced exchanges: the distributed planner's pass splits all it can
         Some(partitions) => op = crate::optimizer::distribute::distribute(op, partitions),
     }
+    op
+}
+
+/// The physical plan of `op`, as [`prepare_plan`] left it.
+pub fn create_prepared_plan(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     create_physical(op)
 }
 
@@ -571,15 +583,60 @@ fn materialization_size(definition: &LogicalOperator) -> u64 {
     base_cardinality(definition).saturating_mul(width)
 }
 
+/// What [`create_physical`] does with an operator, as [`prepare`] finds it.
+enum Prepared {
+    /// planned whole, children and all
+    Planned(Box<dyn PhysicalOperator>),
+    /// a projection that is left out: its child takes its place
+    Child(Box<LogicalOperator>),
+    /// planned by [`physical_of`] once its children are
+    Build(Box<Build>),
+}
+
+struct Build {
+    kind: LogicalOperatorKind,
+    types: Vec<pintaildb_common::types::LogicalType>,
+    children: Vec<LogicalOperator>,
+    partitioned: bool,
+    child_cardinality: u64,
+    cte_fanout: Option<(bool, bool, u64)>,
+}
+
+/// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
+/// before and after the children is in [`prepare`] and [`physical_of`], which are not inlined, as their locals take
+/// kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
 fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+    loop {
+        match prepare(op) {
+            Prepared::Planned(plan) => return plan,
+            Prepared::Child(child) => op = *child,
+            Prepared::Build(build) => {
+                let Build {
+                    kind,
+                    types,
+                    children,
+                    partitioned,
+                    child_cardinality,
+                    cte_fanout,
+                } = *build;
+                let children = children.into_iter().map(create_physical).collect();
+                return physical_of(kind, types, children, partitioned, child_cardinality, cte_fanout);
+            }
+        }
+    }
+}
+
+/// What [`create_physical`] does with `op` before it plans the children.
+#[inline(never)]
+fn prepare(mut op: LogicalOperator) -> Prepared {
     if matches!(op.kind, LogicalOperatorKind::ColumnSelect { .. }) {
-        return create_column_select(op);
+        return Prepared::Planned(create_column_select(op));
     }
     if matches!(op.kind, LogicalOperatorKind::Exchange { .. }) {
-        return exchange::plan::create_exchange(op, create_physical);
+        return Prepared::Planned(exchange::plan::create_exchange(op, create_physical));
     }
     if matches!(op.kind, LogicalOperatorKind::ScanSplit { .. }) {
-        return exchange::plan::create_scan_split(op, create_physical);
+        return Prepared::Planned(exchange::plan::create_scan_split(op, create_physical));
     }
     // `CreatePlan(LogicalMaterializedCTE &)`: what decides how the CTE hands out its rows
     let cte_fanout = matches!(op.kind, LogicalOperatorKind::MaterializedCte { .. }).then(|| {
@@ -597,7 +654,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
         renew_cte_scans(&mut op.children[1], old, &fresh);
     }
     if let Some(child) = omitted_projection(&mut op) {
-        return create_physical(child);
+        return Prepared::Child(Box::new(child));
     }
     let types = op.types();
     let partitioned = partitioned_aggregate(&op);
@@ -612,8 +669,27 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
         LogicalOperatorKind::Sample { .. } => op.children.first().map_or(0, base_cardinality),
         _ => 0,
     };
-    let mut children: Vec<Box<dyn PhysicalOperator>> = op.children.into_iter().map(create_physical).collect();
-    match op.kind {
+    Prepared::Build(Box::new(Build {
+        kind: op.kind,
+        types,
+        children: op.children,
+        partitioned,
+        child_cardinality,
+        cte_fanout,
+    }))
+}
+
+/// The physical operator of `kind`, over its planned `children`.
+#[inline(never)]
+fn physical_of(
+    kind: LogicalOperatorKind,
+    types: Vec<pintaildb_common::types::LogicalType>,
+    mut children: Vec<Box<dyn PhysicalOperator>>,
+    partitioned: bool,
+    child_cardinality: u64,
+    cte_fanout: Option<(bool, bool, u64)>,
+) -> Box<dyn PhysicalOperator> {
+    match kind {
         LogicalOperatorKind::Get {
             table,
             column_ids,
@@ -1423,6 +1499,10 @@ impl Pipeline<'_> {
         me: usize,
     ) -> Result<()> {
         let base = me << 40;
+        // an open-ended source has morsels until one is not there
+        let open_ended = self.source.open_ended(&shared);
+        let morsels = if open_ended { usize::MAX } else { morsels };
+        let exhausted = AtomicBool::new(false);
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let error = Mutex::new(None);
@@ -1440,7 +1520,7 @@ impl Pipeline<'_> {
             let mut consumer_states: Vec<OperatorStates> = direct.iter().map(|d| d.operator_states(false)).collect();
             while !failed.load(Ordering::Relaxed) && !self.unconsumed(direct) && !self.sink.sink_paused() {
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= morsels {
+                if index >= morsels || exhausted.load(Ordering::Relaxed) {
                     break;
                 }
                 let profiler = profiler::current();
@@ -1452,7 +1532,7 @@ impl Pipeline<'_> {
                             .sink_local_input(d.input, &mut consumer_locals[position], base + index, chunk)
                     })
                 };
-                self.source.parallel_chunks(&shared, index, &mut |chunk| {
+                let mut emit = |chunk: DataChunk| -> Result<()> {
                     if let (Some(profiler), Some(started)) = (&profiler, started) {
                         profiler.record(self.source, started.elapsed(), &chunk, profiler::is_scan(self.source));
                     }
@@ -1461,7 +1541,15 @@ impl Pipeline<'_> {
                         started = Some(std::time::Instant::now());
                     }
                     Ok(())
-                })?;
+                };
+                if open_ended {
+                    if !self.source.parallel_morsel(&shared, index, &mut emit)? {
+                        exhausted.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                } else {
+                    self.source.parallel_chunks(&shared, index, &mut emit)?;
+                }
                 // the rows held back are of this batch (`PARTITIONED`: a cache spans no two of them)
                 self.flush_caches(&mut states, &mut sink)?;
                 self.sink.batch_done_local(&mut local, index)?;
@@ -1479,8 +1567,14 @@ impl Pipeline<'_> {
                 // another thread failed, or the query was stopped: what this one sank goes with the query, unmerged
                 return Ok(());
             }
-            // what the consumers' operators hold back, as a batch after all others of this thread
-            let last = base + morsels;
+            // what the consumers' operators hold back, as a batch after all others of this thread (of an open-ended
+            // source, after every morsel claimed so far, which are all the morsels there are)
+            let last = base
+                + if open_ended {
+                    next.load(Ordering::Relaxed)
+                } else {
+                    morsels
+                };
             for ((d, mut consumer_local), mut consumer_states) in
                 direct.iter().zip(consumer_locals).zip(consumer_states)
             {
@@ -1526,7 +1620,7 @@ impl Pipeline<'_> {
                 round = waiting.into_iter().map(Some).collect();
                 continue;
             }
-            if next.load(Ordering::Relaxed) >= morsels || self.unconsumed(direct) {
+            if next.load(Ordering::Relaxed) >= morsels || exhausted.load(Ordering::Relaxed) || self.unconsumed(direct) {
                 break;
             }
             // the threads stopped for the reader of a streaming result (`BlockSink`): this thread waits for it, so

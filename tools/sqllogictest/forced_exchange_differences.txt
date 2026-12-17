@@ -22,6 +22,10 @@ test/sql/sql_export/composition_results.test
 test/sql/copy/parquet/page_index/page_index_cache.test
 test/sql/copy/parquet/page_index/page_index_cache_disabled.test
 test/sql/copy/parquet/page_index/page_index_prefetch.test
-# reads query.total_bytes_scanned back from a profile file: a split scan runs as several copies in fragments, and the
-# profile shows the first copy of each fragment only (EXPLAIN and profiles of fragments come later in phase 3)
+# reads query.total_bytes_scanned back from a profile file. Profiles sum the copies of a fragment since phase 694, and
+# one file passes; a glob of several Parquet files still differs
 test/sql/pragma/profiling/test_profiling_bytes_scanned.test
+# the same for CSV and JSON scans: one file and a list of files pass since phase 694; the same scalar subquery twice,
+# which the optimizer reads once, still counts once
+test/sql/pragma/profiling/test_profiling_bytes_scanned_csv.test
+test/sql/pragma/profiling/test_profiling_bytes_scanned_json.test

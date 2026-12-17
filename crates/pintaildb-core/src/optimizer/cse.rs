@@ -153,13 +153,13 @@ fn extract(op: &mut LogicalOperator, next_index: &mut usize) {
         _ => unreachable!("only projections and aggregates have common subexpressions extracted"),
     }
     let child = op.children.pop().expect("one child");
-    let projection = LogicalOperator {
-        kind: K::Projection {
+    let projection = LogicalOperator::new(
+        K::Projection {
             table_index: state.projection_index,
             expressions: state.expressions,
         },
-        children: vec![child],
-    };
+        vec![child],
+    );
     op.children.push(projection);
 }
 

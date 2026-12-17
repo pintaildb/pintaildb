@@ -8,7 +8,10 @@ use super::FrameEncoding;
 use super::compression::{StreamCompression, gigabits};
 use std::sync::OnceLock;
 
-pub use crate::optimizer::distribute::{FORCE_EXCHANGE_VARIABLE, forced_partitions, with_forced_partitions};
+pub use crate::optimizer::distribute::{
+    FORCE_EXCHANGE_VARIABLE, FORCE_JOIN_VARIABLE, JoinStrategy, forced_join_strategy, forced_partitions,
+    with_forced_join_strategy, with_forced_partitions,
+};
 
 /// What a forced exchange holds before its producer pauses: small, so that the corpus exercises backpressure, but
 /// not so small that pausing dominates: at 64 KiB a join of 100 million rows (pg_lateral.test) took 20 times as long

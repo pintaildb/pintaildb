@@ -64,6 +64,8 @@ pub enum ExchangePartitioning {
     RoundRobin,
     /// all into one, for what needs them together
     Gather,
+    /// every row into every partition: the build side of a broadcast join
+    Broadcast,
 }
 
 /// A placeholder exchange (Ballista's `UnresolvedShuffleExec`, `docs/DISTRIBUTED.md` §4.4): where a fragment reads
@@ -626,6 +628,11 @@ pub struct BoundOrderByNode {
 pub struct LogicalOperator {
     pub kind: LogicalOperatorKind,
     pub children: Vec<LogicalOperator>,
+    /// the rows the optimizer estimates it gives, written before the column bindings are resolved
+    /// (`join_order::stamp_estimates`), for what plans after that: the estimates no longer find their statistics
+    /// there. Only plans the distributed planner's pass runs on have them, and what it adds (exchanges, split scans,
+    /// the steps of a split aggregate) gets one of its own.
+    pub estimate: Option<u64>,
 }
 
 impl LogicalOperator {
@@ -703,7 +710,11 @@ impl LogicalOperator {
     }
 
     pub fn new(kind: LogicalOperatorKind, children: Vec<LogicalOperator>) -> Self {
-        Self { kind, children }
+        Self {
+            kind,
+            children,
+            estimate: None,
+        }
     }
 
     /// `LogicalOperator::types` after `ResolveOperatorTypes`.

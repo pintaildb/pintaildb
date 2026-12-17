@@ -333,6 +333,13 @@ fn no_files(pattern: &str) -> pintaildb_common::Error {
     )
 }
 
+impl Default for FileList {
+    /// No file.
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
 impl FileList {
     /// The files given, all known.
     pub fn new(files: Vec<String>) -> Self {
@@ -425,6 +432,17 @@ impl FileList {
     /// The files found so far, without listing more.
     pub fn known(&self) -> Vec<String> {
         self.0.lock().files.clone()
+    }
+
+    /// Whether finding the rest of the files lists a remote glob, a page at a time; the rest is found at once.
+    pub fn listing(&self) -> bool {
+        let state = self.0.lock();
+        state.current.is_some()
+            || state.patterns.iter().any(|(pattern, literal)| {
+                !literal
+                    && pintaildb_common::file_system::is_remote(pattern)
+                    && pintaildb_common::file_system::has_glob(pattern)
+            })
     }
 
     /// Whether every file is found.

@@ -44,6 +44,8 @@ enum Kind {
     Double,
     Boolean,
     String,
+    /// the lengths in bytes of BYTE_ARRAY values, read as BIGINT in place of the values (`ByteArrayLengthColumnReader`)
+    ByteLength,
 }
 
 /// A column the native reader reads: its leaf, the type of its vectors and how its values are stored.
@@ -65,16 +67,20 @@ fn supported_encoding(encoding: Encoding) -> bool {
 }
 
 /// The columns `roots` of the file (in the order a batch has them) as the native reader reads them, each read as
-/// `types[i]`; `None` where one is not a column it reads, or a chunk of one in `groups` has an encoding it does not.
+/// `types[i]`, or as the BIGINT lengths of its values where `lengths[i]`; `None` where one is not a column it reads,
+/// or a chunk of one in `groups` has an encoding it does not.
 pub(super) fn native_columns(
     metadata: &ParquetMetaData,
     roots: &[usize],
     types: &[LogicalType],
+    lengths: &[bool],
     groups: &[usize],
 ) -> Option<Vec<NativeColumn>> {
     let descriptor = metadata.file_metadata().schema_descr();
     let mut columns = Vec::with_capacity(roots.len());
-    for (&root, ty) in roots.iter().zip(types) {
+    for (at, (&root, ty)) in roots.iter().zip(types).enumerate() {
+        let length = lengths.get(at).copied().unwrap_or(false);
+        let ty = if length { &LogicalType::BIGINT } else { ty };
         let mut leaves = (0..descriptor.num_columns()).filter(|&leaf| descriptor.get_column_root_idx(leaf) == root);
         let leaf = leaves.next()?;
         if leaves.next().is_some() {
@@ -100,6 +106,8 @@ pub(super) fn native_columns(
             )
         };
         let kind = match (column.physical_type(), ty.id()) {
+            (Physical::BYTE_ARRAY, _) if length => Kind::ByteLength,
+            _ if length => return None,
             (Physical::INT32, id) if integer(id) || id == LogicalTypeId::Date => Kind::Int32(physical),
             (Physical::INT64, id) if integer(id) && id != LogicalTypeId::Date => Kind::Int64(physical),
             (Physical::FLOAT, LogicalTypeId::Float) => Kind::Float,
@@ -1014,18 +1022,30 @@ impl ColumnReader {
                 Some(levels) => levels.skip_run_of(1, take)?,
                 None => true,
             };
+            // rows that are all NULL, as one run of level 0 holds them: nothing to read but that
+            let all_unset = match &mut page.levels {
+                Some(levels) if !all_set && !is_string => levels.skip_run_of(0, take)?,
+                _ => false,
+            };
+            if all_unset {
+                vector.validity_mut().set_range(done, take, |_| false);
+                // the rows gathered as dictionary indices so far, written out as below
+                if let (Some(indices), Some(Dictionary::Values(values, _))) = (entries.as_ref(), &self.dictionary) {
+                    gather(values, indices, &mut vector, 0, indices.len(), true, &[]);
+                }
+                entries = None;
+                page.rows -= take;
+                done += take;
+                continue;
+            }
             let valid = match &mut page.levels {
                 _ if all_set => take,
                 Some(levels) => {
                     self.levels.resize(take, 0);
                     levels.read(&mut self.levels)?;
                     if !is_string {
-                        let validity = vector.validity_mut();
-                        for (row, &level) in self.levels.iter().enumerate() {
-                            if level == 0 {
-                                validity.set_invalid(done + row);
-                            }
-                        }
+                        let levels = &self.levels;
+                        vector.validity_mut().set_range(done, take, |row| levels[row] != 0);
                     }
                     self.levels.iter().filter(|&&level| level != 0).count()
                 }
@@ -1104,7 +1124,7 @@ impl ColumnReader {
                     }
                 }
                 (Values::Plain { pos }, kind) => {
-                    if all_valid {
+                    let read = if all_valid {
                         write_plain(
                             kind,
                             &page.buf[..page.end],
@@ -1113,15 +1133,15 @@ impl ColumnReader {
                             done,
                             take,
                             &mut page.bit,
-                        )?;
+                        )?
                     } else {
                         let mut scratch = Vector::new(self.column.ty.clone(), valid.max(1));
-                        write_plain(kind, &page.buf[..page.end], *pos, &mut scratch, 0, valid, &mut page.bit)?;
+                        let read =
+                            write_plain(kind, &page.buf[..page.end], *pos, &mut scratch, 0, valid, &mut page.bit)?;
                         spread(&scratch, &mut vector, done, &self.levels);
-                    }
-                    if kind != Kind::Boolean {
-                        *pos += valid * width(kind);
-                    }
+                        read
+                    };
+                    *pos += read;
                 }
                 (Values::Booleans(runs), _) => {
                     self.indices.resize(valid, 0);
@@ -1370,12 +1390,7 @@ fn is_continuation(byte: u8) -> bool {
     byte & 0xC0 == 0x80
 }
 
-/// [`not_utf8`] for a string that is not UTF-8.
-fn check_utf8(string: &[u8]) -> Result<()> {
-    if valid_utf8(string) { Ok(()) } else { Err(not_utf8()) }
-}
-
-/// [`check_utf8`] of strings end to end in `bytes`, each ending at its end of `ends`: they are UTF-8 together, and
+/// [`not_utf8`] for strings end to end in `bytes`, each ending at its end of `ends`: they are UTF-8 together, and
 /// none ends within a character, exactly when each is.
 fn check_joined_utf8(bytes: &[u8], ends: &[usize]) -> Result<()> {
     if valid_utf8(bytes) && !ends.iter().any(|&end| end < bytes.len() && is_continuation(bytes[end])) {
@@ -1385,22 +1400,28 @@ fn check_joined_utf8(bytes: &[u8], ends: &[usize]) -> Result<()> {
     }
 }
 
-/// [`check_utf8`] of the PLAIN strings of `buf[from..to]`, each after its length. They are checked as one: where
-/// every byte of their lengths is ASCII, as it is for any length whose four bytes are below 128 (all the lengths
-/// below 128 among them), the lengths part the strings at characters' edges, so the whole is UTF-8 exactly when each
-/// string is. Where it is not, the strings are checked one at a time, to tell a length from a string that is not
-/// UTF-8.
+/// [`not_utf8`] for the PLAIN strings of `buf[from..to]`, each after its length, checked a run at a time. A length
+/// whose four bytes are ASCII, as are those of every length below 128, parts the strings around it at characters'
+/// edges, so a run of strings and such lengths is UTF-8 exactly when each string is; a length with a byte of 128 or
+/// more (a string of 128 bytes or more) ends a run, and the next starts after it.
 fn check_plain_utf8(buf: &[u8], from: usize, to: usize) -> Result<()> {
-    if valid_utf8(&buf[from..to]) {
-        return Ok(());
-    }
+    let mut run = from;
     let mut pos = from;
     while pos < to {
-        let (string, next) = plain_string(buf, pos)?;
-        check_utf8(string)?;
+        let (_, next) = plain_string(buf, pos)?;
+        if !buf[pos..pos + 4].is_ascii() {
+            if !valid_utf8(&buf[run..pos]) {
+                return Err(not_utf8());
+            }
+            run = pos + 4;
+        }
         pos = next;
     }
-    Ok(())
+    if valid_utf8(&buf[run..to]) {
+        Ok(())
+    } else {
+        Err(not_utf8())
+    }
 }
 
 /// The bytes a PLAIN value of `kind` takes.
@@ -1408,11 +1429,12 @@ fn width(kind: Kind) -> usize {
     match kind {
         Kind::Int32(_) | Kind::Float => 4,
         Kind::Int64(_) | Kind::Double => 8,
-        Kind::Boolean | Kind::String => 0,
+        Kind::Boolean | Kind::String | Kind::ByteLength => 0,
     }
 }
 
-/// Writes `count` PLAIN values of `kind` from `buf[pos..]` to rows `at..` of `out`. Booleans are bits, from `*bit`.
+/// Writes `count` PLAIN values of `kind` from `buf[pos..]` to rows `at..` of `out`, and gives the bytes they took.
+/// Booleans are bits, from `*bit`, and take none of `pos`.
 fn write_plain(
     kind: Kind,
     buf: &[u8],
@@ -1421,7 +1443,7 @@ fn write_plain(
     at: usize,
     count: usize,
     bit: &mut usize,
-) -> Result<()> {
+) -> Result<usize> {
     macro_rules! convert {
         ($n:literal, $from:ty, $physical:expr) => {{
             let values = plain::<$n>(buf, pos, count)?;
@@ -1473,9 +1495,21 @@ fn write_plain(
                 *bit += 1;
             }
         }
+        Kind::ByteLength => {
+            let mut next = pos;
+            for slot in &mut out.data_mut::<i64>()[at..at + count] {
+                let (string, after) = plain_string(buf, next)?;
+                *slot = string.len() as i64;
+                next = after;
+            }
+            return Ok(next - pos);
+        }
         Kind::String => unreachable!("strings are read as strings"),
     }
-    Ok(())
+    Ok(match kind {
+        Kind::Boolean => 0,
+        kind => count * width(kind),
+    })
 }
 
 /// Copies the values of `values`, those of the rows that are not NULL in order, to the rows `at..` of `out` whose
@@ -2215,8 +2249,13 @@ mod tests {
             check_plain_utf8(&buf, 0, buf.len()).is_ok()
         };
         assert!(ok(&[b"", b"abc", cyrillic, b""]));
-        // a length whose bytes are not all ASCII: checked a string at a time
+        // a length whose bytes are not all ASCII ends a run of strings checked as one
         assert!(ok(&[cyrillic, long.as_bytes(), b"x"]));
+        assert!(ok(&[long.as_bytes(), long.as_bytes(), cyrillic, long.as_bytes()]));
+        // a string cut within a character, just before such a length, and one that starts within one just after
+        assert!(!ok(&[b"ab\xC3", long.as_bytes()]));
+        assert!(!ok(&[long.as_bytes(), b"\xA0", b"x"]));
+        assert!(!ok(&[cyrillic, long.as_bytes(), b"\xF0\x9F"]));
         assert!(!ok(&[b"abc", b"\xFF", cyrillic]));
         assert!(!ok(&[long.as_bytes(), b"ab\xC3"]));
         // the two halves of a character in strings side by side: neither is UTF-8

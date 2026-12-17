@@ -181,9 +181,38 @@ producers interleaves them. Where only filters and projections
 sit between split scans and a gather, the scans are read whole instead: the fragments would only add work, and change
 the order of rows that a seeded sample or a window without an order depends on. Not split: a scan with a Top-N's or a
 join's filter, whose chunks depend on what runs beside it, and any scan of a plan that writes, as each copy sees the
-table as it is when that copy starts. Only forced-exchange mode turns the pass on so far; broadcast joins, the cost
-model and the other rows of the table come next. Splits are fixed per copy for now: lazy enumeration and handing
-splits out as workers ask (§7.1) need the coordinator.
+table as it is when that copy starts. Phase 686 adds broadcast joins: a join that keeps no unmatched rows of its
+right side (inner, left, semi, anti, mark, single) or a cross product runs once for each partition of its left side,
+split however (dealt out in turn where it is in one place), and a broadcast exchange copies all of its right side to
+each copy. So joins without equality keys (comparisons, cross products), which ran in one place, run split too. Which
+way a join that could run either way goes is the `JoinStrategy` (`PINTAILDB_FORCE_JOIN`): partitioned, broadcast, at
+random per join from a seed, or broadcast where the right side's estimated size (rows times row width) is under a cap,
+100 MB by default as Trino's. Forced mode chooses at random from seed 0, so the corpus runs both kinds. The cap is
+checked on estimates only; checking it again against the build's actual bytes (§4.3) needs the coordinator's phased
+scheduling (phase 4). An operator whose expressions the engine never runs on several threads at once (volatile ones, and
+correlated subqueries, which run a plan for each row and would share the working tables of their recursive CTEs) runs
+in one place, as a scan with such a filter is read whole; and a plan that writes (an insert, `CREATE TABLE AS`, a
+`COPY TO`) neither splits scans nor broadcasts joins, as dealing rows out would change the order they are written in.
+Broadcast also found a leak that single mode had: an operator's memory (`OperatorMemory`) went back only when the query
+ended, so the joins planned again in each round of a recursive CTE kept every round's build counted; it goes back when
+the operator is dropped now. Phase 691 runs a Top-N over split rows in each partition, keeping
+`limit + offset` rows, and again over their gather; a LIMIT of a constant number of rows the same way (where only
+filters and projections lie between it and its scans, it still reads them whole and gives the scan's first rows).
+Splits handed out in min/max order, so that later ones are skipped, need the coordinator (§4.1). A full ORDER BY still
+sorts in one place: range repartitioning from a sample is phase 5. Only forced-exchange mode turns the pass on so far;
+the cost model and the other rows of the table come next. Splits are fixed per copy for now: lazy enumeration and
+handing splits out as workers ask (§7.1) need the coordinator.
+
+Phase 694 made the plans show what the pass did. The pass plans after the column bindings are resolved, where the
+optimizer's estimates no longer find their statistics (a join came out as a cross product, ~18 billion rows), so each
+operator's estimate is written into the plan before (`LogicalOperator::estimate`, `join_order::stamp_estimates`); the
+pass reads it (the broadcast cap had used the wrong one) and gives what it adds its own: an exchange or a split scan
+its input's, a partial aggregate at most its groups in each partition, a Top-N or LIMIT in each partition at most its
+rows in each. With forced exchanges the optimized logical plan (`explain_output = 'all'` or `'optimized_only'`) is the
+plan after the pass, with its exchanges (`Partitioning`, `Partitions`) and split scans (`Splits`). `EXPLAIN ANALYZE`
+and profiles show the sum over all copies of a fragment: the gather registers each copy with the profiler as a copy of
+the fragment it shows, and the profiler adds them up (before, a scan showed one split's rows). An exchange sink shows
+the rows it sent and the bytes of its encoded frames (`Bytes Sent`, once for each partition of a broadcast).
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -610,7 +639,9 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   to pruning by design). The corpus has no regressions at N = 1, 3 and 4, and CI runs it at N = 3 and in
   mode 3 (the matrix job `sqllogictest-forced`, phase 659). Mode 2 needs the planner of phase 3; since phase 671 the forced modes split scans as mode 2 will (§4, "Built so
   far"), so a round-robin exchange is left only over inputs that can't be split.
-- **Random strategy forcing:** broadcast vs partitioned join chosen at random gives identical results.
+- **Random strategy forcing:** broadcast vs partitioned join chosen at random gives identical results. Built in phase
+  686: forced mode chooses each join's way at random (`PINTAILDB_FORCE_JOIN=random:SEED`, seed 0 by default), and
+  `sqllogictest --force-join` runs the corpus with `partitioned`, `broadcast`, `random:SEED` or `cap:BYTES`.
 - **Differential runner** in CI: MD5 of sorted results, single vs distributed, over the corpus and TPC-H.
   SQLancer-style oracles (TLP, NoREC, differential query plans) later.
 - **Deterministic simulation** of the control plane (madsim or turmoil, as RisingWave does), with injected
@@ -949,8 +980,10 @@ parts, but a full pool did it without them too. Such a build now spills when the
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 6. Phase 3 started with phase 669: the distribution property and enforcers (§4, "Built so far"), with forced mode
-   moved onto the pass. Phase 671 split scans. Next slices: broadcast joins with a cap and random strategy forcing,
-   top-N and LIMIT at the gather, `EXPLAIN` of the logical exchanges, then the cost model.
+   moved onto the pass. Phase 671 split scans, phase 686 added broadcast joins with a cap and random strategy forcing,
+   phase 691 Top-N and LIMIT in each partition and at the gather, phase 694 `EXPLAIN` of the exchanges, estimates for
+   the pass, and profiles summed over copies. Next: the cost model (distribute or not, and N), with estimated against
+   actual rows of each exchange logged.
 
 **Learned on the way.**
 
@@ -962,3 +995,6 @@ parts, but a full pool did it without them too. Such a build now spills when the
 - A sum that overflows partway depends on the order of the rows, so partitioning can make it fail.
 - Anything a scan attaches to a chunk by row (the Parquet scan's group totals) breaks when an exchange splits the
   chunk.
+- Copies of a region run at once, so whatever the engine keeps on one thread must keep the region in one place:
+  volatile expressions and correlated subqueries (`parallel_expression`). Concurrent runs of one correlated recursive
+  subquery share its plan's working tables (phase 686).

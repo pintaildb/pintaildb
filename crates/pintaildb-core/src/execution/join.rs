@@ -1070,6 +1070,8 @@ pub struct JoinBuild {
     /// at and its rows: threads hand their chunks over while they hold the build, and the copying waits for
     /// [`Self::materialize`], which does it a column per thread
     pending: Vec<Vec<(Vector, usize, usize)>>,
+    /// the keys sent by [`PhysicalJoin::sink`], the build of one thread, as [`LocalBuild::distinct`]
+    distinct: Option<DistinctKeys>,
 }
 
 impl JoinBuild {
@@ -1088,6 +1090,7 @@ impl JoinBuild {
             spilled_rows: 0,
             reserved: 0,
             pending: types.iter().map(|_| Vec::new()).collect(),
+            distinct: None,
         }
     }
 
@@ -1637,6 +1640,9 @@ struct LocalBuild {
     charged: usize,
     keys: Vec<KeyRows>,
     has_null_key: bool,
+    /// the keys this thread sent, for a join whose build rows only say that their key is there
+    /// ([`PhysicalJoin::keys_only`]): a row of a key it sent before is left out
+    distinct: Option<DistinctKeys>,
 }
 
 impl LocalBuild {
@@ -1649,6 +1655,7 @@ impl LocalBuild {
             charged: 0,
             keys: (0..PARTITIONS).map(|_| KeyRows::default()).collect(),
             has_null_key: false,
+            distinct: None,
         }
     }
 
@@ -1708,6 +1715,59 @@ impl LocalBuild {
                 (chunk, keys)
             })
             .collect()
+    }
+}
+
+/// The keys a thread sent to the build of a SEMI, ANTI or MARK join on equalities, whose probe only asks whether a
+/// key is there: a row of a key that was sent adds nothing but the copy of its row and its key. Q14's INTERSECT builds
+/// from 860,000 rows of a few thousand keys. Keys that repeat little would only cost the lookups: it stops once a
+/// sample of rows has more than half of them distinct, or there are many keys.
+#[derive(Debug, Default)]
+struct DistinctKeys {
+    table: hashbrown::HashTable<JoinKey>,
+    /// the rows looked at
+    rows: usize,
+    off: bool,
+}
+
+impl DistinctKeys {
+    /// The rows looked at before it may stop for keys that repeat little.
+    const SAMPLE: usize = 4 * STANDARD_VECTOR_SIZE;
+    /// The most keys it keeps.
+    const MAX_KEYS: usize = 1 << 16;
+
+    /// The rows of `keys` whose key was not sent before, which then counts as sent; `None` for all of them.
+    fn new_rows(&mut self, keys: &[BuildKey]) -> Option<Vec<u32>> {
+        if self.off {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(keys.len());
+        for (row, key) in keys.iter().enumerate() {
+            let new = match key {
+                // all of them: a multi-column MARK join compares each with the probe rows it found no match for, a
+                // column at a time (`refine_marks`), and rows with a NULL key differ in their other columns
+                None => true,
+                Some((_, key)) => {
+                    let hash = key_hash(key);
+                    match self.table.entry(hash, |sent| sent == key, key_hash) {
+                        hashbrown::hash_table::Entry::Occupied(_) => false,
+                        hashbrown::hash_table::Entry::Vacant(slot) => {
+                            slot.insert(key.clone());
+                            true
+                        }
+                    }
+                }
+            };
+            if new {
+                rows.push(row as u32);
+            }
+        }
+        self.rows += keys.len();
+        if self.table.len() > Self::MAX_KEYS || (self.rows >= Self::SAMPLE && self.table.len() * 2 > self.rows) {
+            self.off = true;
+            self.table = hashbrown::HashTable::new();
+        }
+        (rows.len() < keys.len()).then_some(rows)
     }
 }
 
@@ -1983,6 +2043,17 @@ impl PhysicalJoin {
 
     fn finished(&self) -> &FinishedBuild {
         self.finished.get().expect("the build side is finished")
+    }
+
+    /// Whether a build row only says that its key is there: the join emits no build rows, and its conditions are all
+    /// equalities that make its key, with nothing else to compare a probe row with.
+    fn keys_only(&self) -> bool {
+        matches!(self.join_type, JoinType::Semi | JoinType::Anti | JoinType::Mark)
+            && !self.conditions.is_empty()
+            && self.conditions.iter().all(JoinCondition::is_equality)
+            && self.range.is_empty()
+            && self.predicate.is_none()
+            && !self.error_on_multiple_rows
     }
 
     /// The keys of the build rows of `chunk`.
@@ -3189,8 +3260,20 @@ impl PhysicalOperator for PhysicalJoin {
         1
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        let keys = self.build_keys(chunk, false)?;
-        self.append(&mut self.build.lock(), chunk, keys, false)
+        let mut keys = self.build_keys(chunk, false)?;
+        let mut build = self.build.lock();
+        let distinct = if self.keys_only() {
+            build.distinct.get_or_insert_with(DistinctKeys::default).new_rows(&keys)
+        } else {
+            None
+        };
+        match distinct {
+            Some(rows) => {
+                keys = rows.iter().map(|&row| keys[row as usize].take()).collect();
+                self.append(&mut build, &Self::rows_of(chunk, rows), keys, false)
+            }
+            None => self.append(&mut build, chunk, keys, false),
+        }
     }
     fn parallel_sink(&self) -> bool {
         self.conditions
@@ -3200,11 +3283,24 @@ impl PhysicalOperator for PhysicalJoin {
     }
     fn local_sink_state(&self) -> LocalSinkState {
         self.build.lock().partitioned = true;
-        Box::new(LocalBuild::new())
+        let mut local = LocalBuild::new();
+        if self.keys_only() {
+            local.distinct = Some(DistinctKeys::default());
+        }
+        Box::new(local)
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
-        let keys = self.build_keys(chunk, true)?;
+        let mut keys = self.build_keys(chunk, true)?;
         let local: &mut LocalBuild = local.downcast_mut().expect("join local state");
+        let kept;
+        let chunk = match local.distinct.as_mut().and_then(|distinct| distinct.new_rows(&keys)) {
+            Some(rows) => {
+                keys = rows.iter().map(|&row| keys[row as usize].take()).collect();
+                kept = Self::rows_of(chunk, rows);
+                &kept
+            }
+            None => chunk,
+        };
         let before = local.bytes;
         local.push(chunk, keys);
         let bytes = local.bytes - before;
@@ -3221,8 +3317,9 @@ impl PhysicalOperator for PhysicalJoin {
             local.charged += bytes;
         }
         if self.spill.is_some() && (full || local.chunks >= LOCAL_BUILD_CHUNKS) {
-            let local = std::mem::replace(local, LocalBuild::new());
-            self.hand_over(&mut self.build.lock(), local)?;
+            let mut handed = std::mem::replace(local, LocalBuild::new());
+            local.distinct = handed.distinct.take();
+            self.hand_over(&mut self.build.lock(), handed)?;
         }
         Ok(())
     }

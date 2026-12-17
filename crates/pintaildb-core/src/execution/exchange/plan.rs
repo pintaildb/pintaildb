@@ -1,11 +1,11 @@
 //! The physical plan of the exchanges the distributed planner placed (`optimizer/distribute.rs`), in one process.
 //!
 //! A gather exchange is the root of a set of fragments. Below it, the operators down to the split exchanges (hash,
-//! round robin) at its frontier make a region, which runs once for each partition of those exchanges: each copy reads
-//! its partition through a placeholder exchange ([`ExchangeSource`]), bound here to the fragments' transport. What
-//! each split exchange splits is planned the same way, as a region of its own, so a plan of several stages (partial
-//! aggregates over a split, a shuffle by the groups, final aggregates) makes one set of fragments, every one of which
-//! writes one exchange: [`PhysicalFragmentGather`] runs them all at once and reads the gather.
+//! round robin, broadcast) at its frontier make a region, which runs once for each partition of those exchanges: each
+//! copy reads its partition through a placeholder exchange ([`ExchangeSource`]), bound here to the fragments'
+//! transport. What each split exchange splits is planned the same way, as a region of its own, so a plan of several
+//! stages (partial aggregates over a split, a shuffle by the groups, final aggregates) makes one set of fragments, every
+//! one of which writes one exchange: [`PhysicalFragmentGather`] runs them all at once and reads the gather.
 //!
 //! A scan the planner split ([`LogicalOperatorKind::ScanSplit`]) makes its region run once for each partition too,
 //! each copy reading its share of the scan ([`PhysicalScanSplit`]).
@@ -66,6 +66,14 @@ pub(crate) fn create_exchange(
     fragments.write(consumers, gather, Partitioning::Gather, 1, true);
     let types = fragments.shown[0].types().to_vec();
     let shown = fragments.shown.len();
+    let copy_of = fragments
+        .rest_writes
+        .iter()
+        .map(|exchange| {
+            let at = fragments.shown_writes.iter().position(|shown| shown == exchange);
+            at.expect("every exchange has a shown fragment")
+        })
+        .collect();
     let mut all = fragments.shown;
     all.extend(fragments.rest);
     Box::new(PhysicalFragmentGather {
@@ -79,6 +87,7 @@ pub(crate) fn create_exchange(
         transport: fragments.transport,
         exchanges: fragments.exchanges,
         shown,
+        copy_of,
         fragments: Arc::new(all),
         running: Arc::new(AtomicBool::new(false)),
     })
@@ -94,6 +103,9 @@ struct Fragments {
     /// one fragment that writes each exchange, the gather's first: what `EXPLAIN` shows
     shown: Vec<Box<dyn PhysicalOperator>>,
     rest: Vec<Box<dyn PhysicalOperator>>,
+    /// the exchange each fragment of `shown` and of `rest` writes
+    shown_writes: Vec<u32>,
+    rest_writes: Vec<u32>,
 }
 
 impl Fragments {
@@ -106,6 +118,8 @@ impl Fragments {
             exchanges: Vec::new(),
             shown: Vec::new(),
             rest: Vec::new(),
+            shown_writes: Vec::new(),
+            rest_writes: Vec::new(),
         }
     }
 
@@ -141,9 +155,18 @@ impl Fragments {
                 partitions,
             ));
             match at {
-                0 if first => self.shown.insert(0, sink),
-                0 => self.shown.push(sink),
-                _ => self.rest.push(sink),
+                0 if first => {
+                    self.shown.insert(0, sink);
+                    self.shown_writes.insert(0, id.exchange);
+                }
+                0 => {
+                    self.shown.push(sink);
+                    self.shown_writes.push(id.exchange);
+                }
+                _ => {
+                    self.rest.push(sink);
+                    self.rest_writes.push(id.exchange);
+                }
             }
         }
     }
@@ -189,6 +212,7 @@ impl Fragments {
             ExchangePartitioning::Gather => return,
             ExchangePartitioning::Hash(keys) => Partitioning::Hash(keys.clone()),
             ExchangePartitioning::RoundRobin => Partitioning::RoundRobin,
+            ExchangePartitioning::Broadcast => Partitioning::Broadcast,
         };
         let partitions = *partitions;
         debug_assert!(region_partitions.is_none_or(|p| p == partitions));
@@ -264,7 +288,8 @@ impl PhysicalOperator for PhysicalScanSplit {
     }
     fn explain_details(&self) -> Vec<String> {
         let mut details = self.scan.explain_details();
-        details.push(format!("Split: {} of {}", self.partition + 1, self.partitions));
+        // what a profile shows of it is what all splits read: each copy of the region reads one
+        details.push(format!("Splits: {}", self.partitions));
         details
     }
     fn types(&self) -> &[LogicalType] {
@@ -349,6 +374,9 @@ pub struct PhysicalFragmentGather {
     /// every fragment; the first `shown` write one exchange each
     fragments: Arc<Vec<Box<dyn PhysicalOperator>>>,
     shown: usize,
+    /// of each fragment after the first `shown`, the one of those it is a copy of: a profile shows the shown one with
+    /// what all of its copies did
+    copy_of: Vec<usize>,
     /// reads the gather exchange
     reader: PhysicalExchangeSource,
     /// whether a run has the exchanges open: they are opened by one at a time
@@ -408,6 +436,11 @@ impl PhysicalFragmentGather {
             ));
         }
         let exchanges: Vec<ExchangeId> = self.exchanges.iter().map(|(id, _)| *id).collect();
+        if let Some(profiler) = crate::execution::profiler::current() {
+            for (copy, &of) in self.fragments[self.shown..].iter().zip(&self.copy_of) {
+                profiler.add_copy(self.fragments[of].as_ref(), copy.as_ref());
+            }
+        }
         let mut run = GatherRun {
             handle: None,
             transport: Arc::clone(&self.transport),

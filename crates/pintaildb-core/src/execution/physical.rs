@@ -103,6 +103,22 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         None
     }
+    /// Whether the source finds its morsels as threads claim them, so that it has as many as
+    /// [`Self::parallel_morsel`] finds rather than the count [`Self::parallel_source`] gave (the row groups of files
+    /// still being listed, `MultiFileGlobalState`): threads claim morsels in turn until one is not there.
+    fn open_ended(&self, _state: &SharedSourceState) -> bool {
+        false
+    }
+    /// The chunks of morsel `index` of an [open-ended](Self::open_ended) source, in order, and whether it was there;
+    /// none after the first that is not.
+    fn parallel_morsel(
+        &self,
+        state: &SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<bool> {
+        self.parallel_chunks(state, index, emit).map(|()| true)
+    }
     /// Whether morsel `index` of [`Self::parallel_source`] is always the same rows, whichever thread reads it when:
     /// then a copy of the source can read some of the morsels and leave the rest to other copies (a scan split by
     /// the distributed planner, `execution/exchange/plan.rs`). `Some(n)` says so, for runs of `n` morsels that go
@@ -2189,6 +2205,11 @@ impl PhysicalOperator for PhysicalEmptyResult {
     }
 }
 
+/// The files of a CSV scan whose threads read a file each: all of them counted, or found as threads claim them.
+struct CsvFileMorsels {
+    open_ended: bool,
+}
+
 /// The `read_csv` table function.
 #[derive(Debug)]
 pub struct PhysicalCsvScan {
@@ -2223,10 +2244,38 @@ impl PhysicalOperator for PhysicalCsvScan {
         }
         chunk
     }
+    /// One file in parts, or the files a file each: files still being listed are found as threads claim them.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
-        let morsels = super::csv::parallel_morsels(&self.scan)?;
-        let count = morsels.len();
-        Some((Box::new(morsels), count))
+        if let Some(morsels) = super::csv::parallel_morsels(&self.scan) {
+            let count = morsels.len();
+            return Some((Box::new(morsels), count));
+        }
+        match super::csv::parallel_files(&self.scan)? {
+            Some(count) => Some((Box::new(CsvFileMorsels { open_ended: false }), count)),
+            None => Some((Box::new(CsvFileMorsels { open_ended: true }), 0)),
+        }
+    }
+    fn open_ended(&self, state: &SharedSourceState) -> bool {
+        state
+            .downcast_ref::<CsvFileMorsels>()
+            .is_some_and(|files| files.open_ended)
+    }
+    fn parallel_morsel(
+        &self,
+        state: &SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<bool> {
+        if state.downcast_ref::<CsvFileMorsels>().is_none() {
+            return self.parallel_chunks(state, index, emit).map(|()| true);
+        }
+        super::csv::scan_file(&self.scan, index, emit, &mut |bytes| {
+            if bytes > 0
+                && let Some(profiler) = super::profiler::current()
+            {
+                profiler.add_bytes_scanned(self, bytes);
+            }
+        })
     }
     fn parallel_chunks(
         &self,
@@ -2234,6 +2283,9 @@ impl PhysicalOperator for PhysicalCsvScan {
         index: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
+        if state.downcast_ref::<CsvFileMorsels>().is_some() {
+            return self.parallel_morsel(state, index, emit).map(|_| ());
+        }
         let morsels: &super::csv::CsvMorsels = state.downcast_ref().expect("csv morsels");
         let bytes = super::csv::morsel_bytes(&self.scan, morsels, index);
         if bytes > 0

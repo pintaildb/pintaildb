@@ -1,12 +1,13 @@
 //! Forced exchanges (`PINTAILDB_FORCE_EXCHANGE`): scans split into their row groups or morsels, one share for each
 //! partition; a hash aggregate that runs in two phases (partial copies over a split of its input, final copies over
-//! a hash exchange of their states on the groups) or, when it can't,
-//! as one copy for each partition of its groups, in fragments over the in-memory transport, gives the rows it gives
-//! without them, at 1, 3 and 4 partitions; with the table in memory and read from a file by several threads, with
-//! small exchange buffers that pause the producer, when the producer fails, and with forced spilling.
+//! a hash exchange of their states on the groups) or, when it can't, as one copy for each partition of its groups;
+//! joins partitioned, broadcast and each way at random; all in fragments over the in-memory transport, give the rows
+//! they give without them, at 1, 3 and 4 partitions; with the table in memory and read from a file by several threads,
+//! with small exchange buffers that pause the producer, when the producer fails, and with forced spilling.
 
 use pintaildb::{Connection, Database};
-use pintaildb_core::execution::exchange::forced::with_forced_partitions;
+use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
+use std::collections::BTreeSet;
 
 fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -140,21 +141,81 @@ const QUERIES: &[(&str, bool)] = &[
            ON a.brand IS NOT DISTINCT FROM b.brand AND a.size = b.size GROUP BY a.brand",
         false,
     ),
+    // joins that can only be broadcast: a cross product, comparisons, a mark join, and a left join without keys
+    (
+        "SELECT count(*), sum(a.id * b.size) FROM (SELECT * FROM t WHERE id < 700) a, (SELECT * FROM t WHERE id < 300) b",
+        true,
+    ),
+    (
+        "SELECT a.id, b.id FROM (SELECT * FROM t WHERE id < 400) a JOIN (SELECT * FROM t WHERE id < 300) b \
+           ON a.size < b.size AND a.supplier > b.supplier",
+        false,
+    ),
+    (
+        "SELECT a.id, b.id FROM (SELECT * FROM t WHERE id < 400) a JOIN (SELECT * FROM t WHERE id < 300) b \
+           ON a.size <> b.size OR a.id = b.id",
+        false,
+    ),
+    (
+        "SELECT id, supplier IN (SELECT id FROM t WHERE size = 3), brand IN (SELECT brand FROM t WHERE id < 40) \
+           FROM t WHERE id < 5000",
+        false,
+    ),
+    (
+        "SELECT a.id, b.id FROM (SELECT * FROM t WHERE id < 2000) a LEFT JOIN (SELECT * FROM t WHERE id < 100) b \
+           ON a.size < b.size - 45",
+        false,
+    ),
+    // a Top-N and a LIMIT over split rows: each partition keeps its first rows, the gather the first of those
+    (
+        "SELECT supplier, count(*) AS c, sum(id) FROM t GROUP BY supplier ORDER BY c DESC, supplier LIMIT 5 OFFSET 3",
+        true,
+    ),
+    (
+        "SELECT a.id, b.size FROM t a JOIN t b ON a.supplier = b.id ORDER BY b.size DESC, a.id LIMIT 11",
+        true,
+    ),
+    (
+        "SELECT count(*), count(DISTINCT x) FROM (SELECT a.id AS x FROM t a JOIN t b ON a.supplier = b.id \
+           LIMIT 1000 OFFSET 50)",
+        true,
+    ),
+    (
+        "SELECT count(*) FROM (SELECT brand FROM t GROUP BY brand LIMIT 100 OFFSET 20)",
+        true,
+    ),
+    // a correlated subquery runs a plan for each row, on one thread: plans that run at once would share the working
+    // table of their recursive CTE. So the filter runs in one place, not in each copy of a broadcast join.
+    (
+        "WITH p AS MATERIALIZED (SELECT * FROM t WHERE id < 60), s AS MATERIALIZED (SELECT 7 AS x) \
+           SELECT count(*) FROM p, s WHERE p.size <> s.x AND NOT EXISTS ( \
+             WITH RECURSIVE w(n) AS (SELECT 1 UNION SELECT n + 1 FROM w WHERE n < p.size % 9) \
+             SELECT 1 FROM w WHERE n > 3)",
+        true,
+    ),
+];
+
+/// The ways joins run that every query is checked with, and at how many partitions.
+const STRATEGIES: &[(JoinStrategy, &[usize])] = &[
+    (JoinStrategy::Random(0), &[1, 3, 4]),
+    (JoinStrategy::Partitioned, &[3]),
+    (JoinStrategy::Broadcast, &[3]),
 ];
 
 fn check(connection: &mut Connection) {
     for &(sql, ordered) in QUERIES {
         let expected = with_forced_partitions(None, || rows(connection, sql));
-        for partitions in [1, 3, 4] {
-            let actual = with_forced_partitions(Some(partitions), || rows(connection, sql));
-            if ordered {
-                assert_eq!(actual, expected, "{sql} with {partitions} partitions");
-            } else {
-                assert_eq!(
-                    sorted(actual),
-                    sorted(expected.clone()),
-                    "{sql} with {partitions} partitions"
-                );
+        for &(strategy, counts) in STRATEGIES {
+            for &partitions in counts {
+                let actual = with_forced_join_strategy(strategy, || {
+                    with_forced_partitions(Some(partitions), || rows(connection, sql))
+                });
+                let what = format!("{sql} with {partitions} partitions, joins {strategy:?}");
+                if ordered {
+                    assert_eq!(actual, expected, "{what}");
+                } else {
+                    assert_eq!(sorted(actual), sorted(expected.clone()), "{what}");
+                }
             }
         }
     }
@@ -174,7 +235,7 @@ fn forced_exchanges_give_the_same_rows() {
     let plan = plan.concat().join("\n");
     assert!(plan.contains("Fragment Gather"), "the plan has the fragments:\n{plan}");
     assert!(
-        plan.contains("Split: 1 of 3") && !plan.contains("Round robin") && plan.contains("Hash: #0"),
+        plan.contains("Splits: 3") && !plan.contains("Round robin") && plan.contains("Hash: #0"),
         "partial aggregates over a split scan, final ones over a hash exchange of the groups:\n{plan}"
     );
     // a plan that writes splits no scan, as each copy of a scan would see the rows when it starts
@@ -189,11 +250,73 @@ fn forced_exchanges_give_the_same_rows() {
         );
     });
     connection.query("DROP TABLE u").unwrap();
-    let plan = with_forced_partitions(Some(3), || {
-        rows(
-            &mut connection,
-            "EXPLAIN SELECT a.id FROM t a JOIN t b ON a.supplier = b.id",
-        )
+    // a volatile join condition runs in one place: each copy of a broadcast join would call nextval for every row of
+    // the right side
+    connection.query("CREATE SEQUENCE seq").unwrap();
+    let count = with_forced_join_strategy(JoinStrategy::Broadcast, || {
+        with_forced_partitions(Some(3), || {
+            rows(
+                &mut connection,
+                "SELECT count(*) FROM (SELECT 2 AS i) l SEMI JOIN (SELECT 1 AS i) r ON l.i = r.i + nextval('seq')",
+            )
+        })
+    });
+    assert_eq!(count, vec![vec!["1".to_string()]]);
+    assert_eq!(
+        rows(&mut connection, "SELECT currval('seq')"),
+        vec![vec!["1".to_string()]]
+    );
+    connection.query("DROP SEQUENCE seq").unwrap();
+    let explain = |connection: &mut Connection, strategy: JoinStrategy, sql: &str| -> String {
+        with_forced_join_strategy(strategy, || with_forced_partitions(Some(3), || rows(connection, sql)))
+            .concat()
+            .join("\n")
+    };
+    // a broadcast join: its right side goes to every copy, its left side is the split scan as it is
+    let join = "EXPLAIN SELECT a.id FROM t a JOIN t b ON a.supplier = b.id";
+    for strategy in [JoinStrategy::Broadcast, JoinStrategy::Cap(1 << 30)] {
+        let plan = explain(&mut connection, strategy, join);
+        assert!(
+            plan.matches("Broadcast").count() == 1 && !plan.contains("Hash: #") && !plan.contains("Round robin"),
+            "{strategy:?}:\n{plan}"
+        );
+    }
+    // over the cap, the join runs partitioned; a join that can't, in one place
+    let plan = explain(&mut connection, JoinStrategy::Cap(1000), join);
+    assert!(
+        !plan.contains("Broadcast") && plan.matches("Hash: #").count() == 2,
+        "{plan}"
+    );
+    let plan = explain(
+        &mut connection,
+        JoinStrategy::Cap(1000),
+        "EXPLAIN SELECT count(*) FROM t a, t b WHERE a.size < b.size",
+    );
+    assert!(!plan.contains("Broadcast") && !plan.contains("Hash: #"), "{plan}");
+    // random: each join of a plan chooses for itself, some each way
+    let many = "EXPLAIN SELECT count(*) FROM t a JOIN t b ON a.id = b.supplier JOIN t c ON b.id = c.supplier \
+                JOIN t d ON c.id = d.supplier JOIN t e ON d.id = e.supplier JOIN t f ON e.id = f.supplier";
+    let ways: BTreeSet<(usize, usize)> = (0..8)
+        .map(|seed| {
+            let plan = explain(&mut connection, JoinStrategy::Random(seed), many);
+            (plan.matches("Broadcast").count(), plan.matches("Hash: #").count())
+        })
+        .collect();
+    assert!(ways.len() > 1, "seeds choose differently: {ways:?}");
+    // a Top-N over an aggregate's groups: one in each partition below the gather, one above it
+    let plan = explain(
+        &mut connection,
+        JoinStrategy::Partitioned,
+        "EXPLAIN SELECT supplier, count(*) AS c FROM t GROUP BY supplier ORDER BY c DESC LIMIT 5",
+    );
+    assert_eq!(
+        plan.matches("Top N").count() + plan.matches("TOP_N").count(),
+        2,
+        "{plan}"
+    );
+    assert!(plan.contains("Gather"), "{plan}");
+    let plan = with_forced_join_strategy(JoinStrategy::Partitioned, || {
+        with_forced_partitions(Some(3), || rows(&mut connection, join))
     });
     let plan = plan.concat().join("\n");
     assert_eq!(
@@ -218,12 +341,44 @@ fn forced_exchanges_give_the_same_rows() {
             2,
         ),
     ] {
-        let plan = with_forced_partitions(Some(3), || rows(&mut connection, sql));
-        let plan = plan.concat().join("\n");
+        let plan = explain(&mut connection, JoinStrategy::Partitioned, sql);
         assert_eq!(plan.matches("Hash: #").count(), hashes, "{sql}:\n{plan}");
         assert_eq!(plan.matches("Fragment Gather").count(), 1, "{sql}:\n{plan}");
     }
     connection.query("RESET disabled_optimizers").unwrap();
+}
+
+/// `EXPLAIN ANALYZE` shows what all copies of a fragment did, and the optimized plan the exchanges and split scans the
+/// pass placed, with estimates.
+#[test]
+fn explain_shows_all_copies_and_the_exchanges() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET threads = 4").unwrap();
+    connection.query(FILL).unwrap();
+    let sql = "SELECT brand, count(*) FROM t GROUP BY brand";
+    let analyzed = with_forced_partitions(Some(3), || rows(&mut connection, &format!("EXPLAIN ANALYZE {sql}")));
+    let analyzed = analyzed.concat().join("\n");
+    // the scan's three splits read all of the table; each sink's copies sent their rows, in frames
+    assert!(
+        analyzed.contains("Splits: 3") && analyzed.contains("200,000 rows"),
+        "{analyzed}"
+    );
+    assert!(analyzed.contains("Bytes Sent: "), "{analyzed}");
+    assert!(!analyzed.contains("Partition: 0"), "{analyzed}");
+
+    connection.query("SET explain_output = 'optimized_only'").unwrap();
+    let plan = with_forced_partitions(Some(3), || rows(&mut connection, &format!("EXPLAIN {sql}")));
+    let plan = plan.concat().join("\n");
+    assert!(
+        plan.contains("Partitioning: Gather") && plan.contains("Partitioning: Hash: #0"),
+        "{plan}"
+    );
+    assert!(plan.contains("Scan Split") && plan.contains("~200,000 rows"), "{plan}");
+    // what the pass added has estimates too
+    assert!(!plan.contains("~0 rows"), "{plan}");
+    let plain = rows(&mut connection, &format!("EXPLAIN {sql}")).concat().join("\n");
+    assert!(!plain.contains("Exchange"), "{plain}");
 }
 
 #[test]
@@ -243,6 +398,33 @@ fn forced_exchanges_over_a_file_read_in_parallel() {
         .query(&format!("CREATE VIEW t AS SELECT * FROM '{}'", file.display()))
         .unwrap();
     check(&mut connection);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn fragments_see_the_connections_file_search_path() {
+    let directory = std::env::temp_dir().join(format!("pintail-forced-search-path-{}", std::process::id()));
+    for (sub, rows) in [("a", 3), ("b", 4)] {
+        std::fs::create_dir_all(directory.join(sub)).unwrap();
+        let lines: String = (0..rows).map(|i| format!("{i}\n")).collect();
+        std::fs::write(directory.join(sub).join(format!("{sub}.csv")), format!("x\n{lines}")).unwrap();
+    }
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!("SET file_search_path = '{}'", directory.display()))
+        .unwrap();
+    for partitions in [None, Some(3)] {
+        // the glob and the read run in a fragment on a thread of its own, which has the setting too
+        let (files, lines) = with_forced_partitions(partitions, || {
+            (
+                rows(&mut connection, "SELECT count(*) FROM glob('*/*.csv')"),
+                rows(&mut connection, "SELECT count(*) FROM read_csv('*/*.csv')"),
+            )
+        });
+        assert_eq!(files, vec![vec!["2".to_string()]], "{partitions:?}");
+        assert_eq!(lines, vec![vec!["7".to_string()]], "{partitions:?}");
+    }
     let _ = std::fs::remove_dir_all(&directory);
 }
 
