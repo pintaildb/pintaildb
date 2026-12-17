@@ -6258,8 +6258,12 @@ fn mark_footer_checked(path: &str) {
     }
 }
 
-/// The size and modification time of the file at `path`, which tell whether a kept footer is still its.
+/// The size and modification time of the file at `path`, which tell whether a kept footer is still its: of a
+/// remote file the cache holds and does not validate, those it was cached at (the file is not opened).
 fn file_version(path: &str) -> Option<(u64, Option<i64>)> {
+    if let Some(cached) = crate::execution::file_system::cached_file_stats(path) {
+        return Some(cached);
+    }
     let stats = crate::execution::file_system::file_stats(path)?;
     Some((stats.size, stats.last_modified))
 }

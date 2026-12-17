@@ -25,6 +25,14 @@
 
 ### Object storage
 
+- Remote files read by `read_parquet`, `read_csv`, `read_json`, `read_text` and `read_blob` are kept in the
+  external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
+  unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
+  `enable_external_file_cache = false` turns it off.
+- With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
+  is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
+  those it was cached at, and a change on the server is not seen until the blocks leave the cache.
+
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
   version captured when it was opened`), checking the ETag, and for GCS the generation. The full download after a
