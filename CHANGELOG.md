@@ -79,6 +79,9 @@
 
 ### Performance
 
+- A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
+  dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
+  TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
 - A join on one integer key whose build keys are each unique (a foreign key probing its primary key) takes less
   time again. A vector of a scan's chunk reads its part's values where they are, not a copy of them, until something
   writes to it. The join filter's bits for keys in order are set a word at a time, not a key at a time. The probe
