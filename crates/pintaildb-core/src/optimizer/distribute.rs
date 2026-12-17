@@ -25,10 +25,10 @@
 //!   each copy of the scan would see the table as it is when that copy starts.
 //!
 //! The pass runs on a plan whose column bindings are resolved, as the physical planner gets it, so the keys of
-//! exchanges are positions. For now only the test mode of forced exchanges turns it on (`PINTAILDB_FORCE_EXCHANGE=N`,
-//! §9): it splits every operator it can into `N` partitions, and chooses how joins run at random by default
-//! (`PINTAILDB_FORCE_JOIN`), so the corpus checks that both ways give the same rows. The cost model that decides whether
-//! to distribute, and on how many partitions, comes later in phase 3.
+//! exchanges are positions. Two things turn it on. The test mode of forced exchanges (`PINTAILDB_FORCE_EXCHANGE=N`, §9)
+//! splits every operator it can into `N` partitions, and chooses how joins run at random by default
+//! (`PINTAILDB_FORCE_JOIN`), so the corpus checks that both ways give the same rows. The cost model
+//! ([`super::distribute_cost`], `PINTAILDB_COST_MODEL`) decides whether to distribute, and on how many partitions.
 
 use super::common_subplan::max_table_index;
 use crate::function::BuiltinFunctions;
@@ -158,7 +158,7 @@ pub fn broadcastable(op: &LogicalOperator) -> bool {
 }
 
 /// The estimated bytes of the rows of `op`: its estimated rows times the width of a row in vectors.
-fn estimated_bytes(op: &LogicalOperator) -> u64 {
+pub(crate) fn estimated_bytes(op: &LogicalOperator) -> u64 {
     let width: u64 = op
         .types()
         .iter()
@@ -403,13 +403,19 @@ enum Column {
     Distinct(usize),
 }
 
-/// `plan` with exchanges placed for `partitions` partitions, its rows gathered at the top.
+/// `plan` with exchanges placed for `partitions` partitions, its rows gathered at the top, its joins run as forced
+/// mode says ([`forced_join_strategy`]).
 pub fn distribute(plan: LogicalOperator, partitions: usize) -> LogicalOperator {
+    distribute_with(plan, partitions, forced_join_strategy())
+}
+
+/// [`distribute`], its joins run as `strategy` says.
+pub fn distribute_with(plan: LogicalOperator, partitions: usize, strategy: JoinStrategy) -> LogicalOperator {
     let mut pass = Distribute {
         partitions,
         next_table_index: max_table_index(&plan) + 1,
         split_scans: !writes(&plan),
-        strategy: forced_join_strategy(),
+        strategy,
         joins: 0,
     };
     let estimated = plan.estimate.is_some();

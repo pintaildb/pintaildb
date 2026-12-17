@@ -1,0 +1,385 @@
+//! The cost model of the distributed planner (`docs/DISTRIBUTED.md` §1.1): whether a query runs on one node or is
+//! distributed, and on how many.
+//!
+//! For each N up to the profile's `nodes` it estimates the time of the plan, from the estimates the optimizer wrote
+//! into it ([`LogicalOperator::estimate`]) and the plan the pass makes for N:
+//!
+//! `time(N) = scan ÷ scan rate + rows ÷ CPU rate + exchanged bytes ÷ (N × network rate) + overhead`
+//!
+//! where what runs split (below a split scan or a hash, round-robin or broadcast exchange) takes `1 ÷ N` of its scan
+//! and `1 ÷ (N × 0.95)` of its rows, and what runs in one place all of it. A hash, round-robin or gather exchange sends
+//! `(N − 1) ÷ N` of its bytes over the network, a broadcast `N − 1` copies. `cost(N) = N × price × time(N)`.
+//!
+//! A query stays on one node when that meets the latency target and its largest hash table or sort fits in a node's
+//! memory. Otherwise it takes the smallest N that meets both; failing that, from the smallest N where the memory fits
+//! it adds nodes while each one still speeds it up by at least `alpha`.
+//!
+//! The default rates are guesses, not measurements: no cluster runs yet (phase 4). Until then it is on only where a
+//! test or `PINTAILDB_COST_MODEL` asks for it, and "nodes" are the copies of each fragment in one process.
+
+use super::distribute::{BROADCAST_CAP_BYTES, JoinStrategy, distribute_with, estimated_bytes};
+use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind as K};
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
+/// The environment variable that turns the cost model on, with the profile of the nodes as `key=value` pairs
+/// separated by commas ([`ClusterProfile::parse`]); an empty value takes the defaults.
+pub const COST_MODEL_VARIABLE: &str = "PINTAILDB_COST_MODEL";
+
+/// The share of a node's CPU rate a split part of the plan gets on each node (Amdahl's losses, §1.1).
+const PARALLEL_EFFICIENCY: f64 = 0.95;
+
+/// What the nodes a query may run on are like. The defaults are guesses until a cluster runs (phase 4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClusterProfile {
+    /// the most nodes a query may take (`nodes`)
+    pub nodes: usize,
+    /// the bytes a node scans in a second, on all its cores (`scan_mbps`, in MB/s)
+    pub scan_bytes_per_second: f64,
+    /// the rows a node's operators take in, in a second (`cpu_mrows`, in millions)
+    pub rows_per_second: f64,
+    /// the bytes a node sends or receives in a second (`net_mbps`, in MB/s)
+    pub network_bytes_per_second: f64,
+    /// the memory of a node for hash tables and sorts (`memory_mb`, in MB)
+    pub memory_bytes: f64,
+    /// the time a distributed run takes more, for starting the fragments (`overhead_ms`)
+    pub overhead_seconds: f64,
+    /// the time a query should take at most (`target_ms`)
+    pub target_seconds: f64,
+    /// the least speedup of one more node worth its price, once the target is out of reach (`alpha`)
+    pub alpha: f64,
+    /// the price of a node for an hour (`price`)
+    pub price_per_hour: f64,
+}
+
+impl Default for ClusterProfile {
+    fn default() -> Self {
+        Self {
+            nodes: 8,
+            scan_bytes_per_second: 4e9,
+            rows_per_second: 200e6,
+            // 10 Gbit/s
+            network_bytes_per_second: 1.25e9,
+            memory_bytes: 16e9,
+            overhead_seconds: 0.01,
+            target_seconds: 1.0,
+            alpha: 0.1,
+            price_per_hour: 1.0,
+        }
+    }
+}
+
+impl ClusterProfile {
+    /// `nodes=8,target_ms=1000,...`: the defaults, with the values given. `None` for an unknown key or a value that
+    /// isn't a number.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut profile = Self::default();
+        for pair in text.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=')?;
+            let value: f64 = value.trim().parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0)?;
+            match key.trim() {
+                "nodes" if value >= 1.0 => profile.nodes = value as usize,
+                "scan_mbps" if value > 0.0 => profile.scan_bytes_per_second = value * 1e6,
+                "cpu_mrows" if value > 0.0 => profile.rows_per_second = value * 1e6,
+                "net_mbps" if value > 0.0 => profile.network_bytes_per_second = value * 1e6,
+                "memory_mb" => profile.memory_bytes = value * 1e6,
+                "overhead_ms" => profile.overhead_seconds = value / 1e3,
+                "target_ms" => profile.target_seconds = value / 1e3,
+                "alpha" => profile.alpha = value,
+                "price" => profile.price_per_hour = value,
+                _ => return None,
+            }
+        }
+        Some(profile)
+    }
+}
+
+thread_local! {
+    /// a test's profile, which wins over the environment's: `Some(None)` turns the cost model off
+    static OVERRIDE: RefCell<Option<Option<ClusterProfile>>> = const { RefCell::new(None) };
+    /// the last choice made on this thread, which `EXPLAIN` shows
+    static LAST: RefCell<Option<Choice>> = const { RefCell::new(None) };
+}
+
+/// The profile the cost model plans with, if it is on: a test's ([`with_cluster_profile`]), or the environment's
+/// ([`COST_MODEL_VARIABLE`]).
+pub fn cluster_profile() -> Option<ClusterProfile> {
+    static FROM_ENVIRONMENT: OnceLock<Option<ClusterProfile>> = OnceLock::new();
+    OVERRIDE.with(|o| *o.borrow()).unwrap_or_else(|| {
+        *FROM_ENVIRONMENT.get_or_init(|| {
+            std::env::var(COST_MODEL_VARIABLE)
+                .ok()
+                .and_then(|text| ClusterProfile::parse(&text))
+        })
+    })
+}
+
+/// Runs `f` with the cost model planning with `profile` on this thread (off with `None`), whatever the environment
+/// says.
+pub fn with_cluster_profile<T>(profile: Option<ClusterProfile>, f: impl FnOnce() -> T) -> T {
+    let before = OVERRIDE.with(|o| o.borrow_mut().replace(profile));
+    let result = f();
+    OVERRIDE.with(|o| *o.borrow_mut() = before);
+    result
+}
+
+/// Why a query runs on the nodes it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// one node meets the target, and its memory holds the query
+    OneNode,
+    /// the fewest nodes that meet the target and hold the query
+    Target,
+    /// no number of nodes meets the target: as many as still pay for themselves
+    BestEffort,
+}
+
+impl Reason {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::OneNode => "one node meets the target",
+            Self::Target => "fewest nodes that meet the target",
+            Self::BestEffort => "target out of reach: nodes while each pays",
+        }
+    }
+}
+
+/// What the plan takes on N nodes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Estimate {
+    pub nodes: usize,
+    pub seconds: f64,
+    /// in the profile's price
+    pub cost: f64,
+    /// the largest hash table or sort on one node
+    pub memory_bytes: f64,
+    /// the bytes the exchanges send over the network
+    pub exchanged_bytes: f64,
+}
+
+/// The cost model's choice for a plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub nodes: usize,
+    pub reason: Reason,
+    /// the estimates of each N it looked at, from 1
+    pub estimates: Vec<Estimate>,
+}
+
+/// The last choice the cost model made on this thread, which it forgets.
+pub fn take_last_choice() -> Option<Choice> {
+    LAST.with(|last| last.borrow_mut().take())
+}
+
+/// The nodes `plan` runs on, with `profile`, and `plan` with the exchanges for them: as it is on one node. Its
+/// operators should have estimates ([`crate::optimizer::join_order::stamp_estimates`]).
+pub fn plan_nodes(plan: LogicalOperator, profile: &ClusterProfile) -> (LogicalOperator, Choice) {
+    let strategy = JoinStrategy::Cap(BROADCAST_CAP_BYTES);
+    let one = estimate(&plan, 1, profile);
+    let mut estimates = vec![one];
+    let fits = |e: &Estimate| e.memory_bytes <= profile.memory_bytes;
+    let meets = |e: &Estimate| e.seconds <= profile.target_seconds && fits(e);
+    let mut plans = vec![None];
+    if !meets(&one) {
+        for nodes in 2..=profile.nodes {
+            let distributed = distribute_with(plan.clone(), nodes, strategy);
+            estimates.push(estimate(&distributed, nodes, profile));
+            plans.push(Some(distributed));
+            if meets(estimates.last().expect("pushed")) {
+                break;
+            }
+        }
+    }
+    let (at, reason) = choose(&estimates, profile);
+    let choice = Choice {
+        nodes: estimates[at].nodes,
+        reason,
+        estimates,
+    };
+    LAST.with(|last| *last.borrow_mut() = Some(choice.clone()));
+    let plan = plans.swap_remove(at).unwrap_or(plan);
+    (plan, choice)
+}
+
+/// Which of `estimates` (for 1, 2, ... nodes) to take, and why.
+pub fn choose(estimates: &[Estimate], profile: &ClusterProfile) -> (usize, Reason) {
+    let fits = |e: &Estimate| e.memory_bytes <= profile.memory_bytes;
+    let meets = |e: &Estimate| e.seconds <= profile.target_seconds && fits(e);
+    if meets(&estimates[0]) {
+        return (0, Reason::OneNode);
+    }
+    if let Some(at) = estimates.iter().position(meets) {
+        return (at, Reason::Target);
+    }
+    // from the fewest nodes that hold the query, more while one more is worth it
+    let mut at = estimates.iter().position(fits).unwrap_or(estimates.len() - 1);
+    while let Some(next) = estimates.get(at + 1) {
+        let speedup = estimates[at].seconds / next.seconds - 1.0;
+        if speedup < profile.alpha {
+            break;
+        }
+        at += 1;
+    }
+    (at, Reason::BestEffort)
+}
+
+/// What `plan`, with the exchanges for `nodes` nodes (none for one), takes.
+pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) -> Estimate {
+    let mut work = Work::default();
+    walk(plan, nodes as f64, false, &mut work);
+    let n = nodes as f64;
+    let mut seconds = work.serial_scan / profile.scan_bytes_per_second
+        + work.split_scan / (n * profile.scan_bytes_per_second)
+        + work.serial_rows / profile.rows_per_second
+        + work.split_rows / (n * profile.rows_per_second * if nodes > 1 { PARALLEL_EFFICIENCY } else { 1.0 });
+    if nodes > 1 {
+        seconds += work.exchanged / (n * profile.network_bytes_per_second) + profile.overhead_seconds;
+    }
+    Estimate {
+        nodes,
+        seconds,
+        cost: n * profile.price_per_hour * seconds / 3600.0,
+        memory_bytes: work.memory,
+        exchanged_bytes: work.exchanged,
+    }
+}
+
+#[derive(Debug, Default)]
+struct Work {
+    serial_scan: f64,
+    split_scan: f64,
+    serial_rows: f64,
+    split_rows: f64,
+    exchanged: f64,
+    memory: f64,
+}
+
+fn rows(op: &LogicalOperator) -> f64 {
+    op.estimate.unwrap_or(0) as f64
+}
+
+/// Adds what `op` and the operators below it take to `work`, and returns whether `op` runs split, one copy on each of
+/// `nodes` nodes; `split_scan` says that `op` is the scan of a split scan.
+fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> bool {
+    let children: Vec<bool> = op
+        .children
+        .iter()
+        .map(|child| walk(child, nodes, matches!(op.kind, K::ScanSplit { .. }), work))
+        .collect();
+    let split = match &op.kind {
+        K::ScanSplit { .. } => return true,
+        K::Exchange { partitioning, .. } => {
+            let bytes = op.children.first().map_or(0, estimated_bytes) as f64;
+            let (sent, split) = match partitioning {
+                ExchangePartitioning::Broadcast => (bytes * (nodes - 1.0), true),
+                ExchangePartitioning::Gather => (bytes * (nodes - 1.0) / nodes, false),
+                ExchangePartitioning::Hash(_) | ExchangePartitioning::RoundRobin => {
+                    (bytes * (nodes - 1.0) / nodes, true)
+                }
+            };
+            work.exchanged += sent;
+            return split;
+        }
+        _ if op.children.is_empty() => {
+            let bytes = estimated_bytes(op) as f64;
+            if split_scan {
+                work.split_scan += bytes;
+            } else {
+                work.serial_scan += bytes;
+            }
+            split_scan
+        }
+        _ => children.iter().any(|&split| split),
+    };
+    if split {
+        work.split_rows += rows(op);
+    } else {
+        work.serial_rows += rows(op);
+    }
+    // what a node holds at once: a hash join's build side, an aggregate's groups, a sort's rows; split, each node
+    // holds its share, but every node holds all of a broadcast build side
+    let share = |at: usize| {
+        if children.get(at).copied().unwrap_or(false) {
+            nodes
+        } else {
+            1.0
+        }
+    };
+    let held = match &op.kind {
+        K::Join { .. } | K::MarkJoin { .. } if op.children.len() == 2 => {
+            let right = &op.children[1];
+            let broadcast = matches!(
+                right.kind,
+                K::Exchange {
+                    partitioning: ExchangePartitioning::Broadcast,
+                    ..
+                }
+            );
+            let bytes = estimated_bytes(right) as f64;
+            if broadcast { bytes } else { bytes / share(1) }
+        }
+        K::Aggregate { .. } => estimated_bytes(op) as f64 / share(0),
+        K::Order { .. } => estimated_bytes(op) as f64 / share(0),
+        _ => 0.0,
+    };
+    work.memory = work.memory.max(held);
+    split
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(nodes: usize, seconds: f64, memory_bytes: f64) -> Estimate {
+        Estimate {
+            nodes,
+            seconds,
+            cost: 0.0,
+            memory_bytes,
+            exchanged_bytes: 0.0,
+        }
+    }
+
+    #[test]
+    fn parses_a_profile() {
+        let profile = ClusterProfile::parse("nodes=4, target_ms=250,net_mbps=3000").unwrap();
+        assert_eq!(profile.nodes, 4);
+        assert_eq!(profile.target_seconds, 0.25);
+        assert_eq!(profile.network_bytes_per_second, 3e9);
+        assert_eq!(profile.rows_per_second, ClusterProfile::default().rows_per_second);
+        assert_eq!(ClusterProfile::parse(""), Some(ClusterProfile::default()));
+        assert_eq!(ClusterProfile::parse("nodes=0"), None);
+        assert_eq!(ClusterProfile::parse("speed=3"), None);
+        assert_eq!(ClusterProfile::parse("nodes=x"), None);
+    }
+
+    #[test]
+    fn chooses_the_fewest_nodes_that_meet_the_target() {
+        let profile = ClusterProfile {
+            target_seconds: 1.0,
+            memory_bytes: 100.0,
+            alpha: 0.1,
+            ..ClusterProfile::default()
+        };
+        assert_eq!(choose(&[at(1, 0.5, 10.0)], &profile), (0, Reason::OneNode));
+        // one node is fast enough, but can't hold it
+        assert_eq!(
+            choose(&[at(1, 0.5, 150.0), at(2, 0.6, 75.0)], &profile),
+            (1, Reason::Target)
+        );
+        assert_eq!(
+            choose(&[at(1, 4.0, 10.0), at(2, 2.1, 5.0), at(3, 0.9, 4.0)], &profile),
+            (2, Reason::Target)
+        );
+        // out of reach: 2 is 25% faster than 1, 3 only 5% faster than 2
+        assert_eq!(
+            choose(&[at(1, 5.0, 10.0), at(2, 4.0, 5.0), at(3, 3.8, 4.0)], &profile),
+            (1, Reason::BestEffort)
+        );
+        // out of reach, and only 3 nodes hold it
+        assert_eq!(
+            choose(&[at(1, 5.0, 300.0), at(2, 4.0, 150.0), at(3, 3.9, 90.0)], &profile),
+            (2, Reason::BestEffort)
+        );
+    }
+}
