@@ -48,9 +48,20 @@
   `SELECT * FROM read_parquet('s3://bucket/**/*.parquet') LIMIT 10` lists the first page of the bucket, where it
   listed the whole bucket before the first row. A hive-partitioned glob,
   `union_by_name`, and a scan on several threads still list every file.
+- `read_csv` and `read_json` of a glob find their files the same way: the bind reads the first file and the few more
+  it samples for the schema (`files_to_sniff`, `maximum_sample_files`), and `SELECT * FROM
+  read_csv('s3://bucket/**/*.csv') LIMIT 10` lists only the first page. `read_json` takes a file as GeoJSON when the
+  first file's name says so, as C++ does, where any file's name did.
 
 ### Performance
 
+- `date_diff('…', a, b)` with a constant part and `a - b` of two TIMESTAMP columns work on the columns' numbers
+  rather than a value at a time, and `date_diff` reads the part's name once per chunk. A sum of
+  `date_diff('second', pickup, dropoff)` over 47 M taxi trips went from 1.98 s to 0.55 s on a loaded machine.
+- A `strlen` or `octet_length` the Parquet scan reads in place of a column's strings reads only the lengths before
+  each value and of each dictionary entry, as C++'s `ByteArrayLengthColumnReader` does, without copying the strings
+  or checking them for UTF-8. ClickBench's `sum(strlen(SearchPhrase))` (16 threads): 2.0 → 0.95 s of CPU, as the
+  C++ baseline takes (phase 683).
 - On Linux, the shell sets glibc's malloc to grow and trim each thread's heap 32 MiB at a time, and to map blocks of
   their own from 32 MiB. With glibc's defaults, a query gave the free tops of its threads' heaps back to the system
   and the next one faulted their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run,
