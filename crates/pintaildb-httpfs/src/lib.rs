@@ -1630,6 +1630,74 @@ mod tests {
     }
 
     #[test]
+    fn the_full_get_a_read_falls_back_to_asks_for_the_version_the_handle_opened() {
+        let server = TestServer::start();
+        server.put("f.bin", data());
+        let url = server.url("f.bin");
+        let fs = HttpFileSystem;
+        let b = server.behaviour.clone();
+        let open = || {
+            let query = Query(
+                vec![],
+                std::sync::Arc::new(pintaildb_common::file_system::DownloadCache::new()),
+            );
+            fs.open(&url, OpenFlags::READ, &query).unwrap()
+        };
+        let mut buf = vec![0u8; 10];
+        // a range answered short: the handle downloads the file whole (`ReadAtWithFallback`), asking for the ETag it
+        // opened (`RunGetRequest`), and reads from the download
+        let unchanged = open();
+        b.short_ranges.store(true, Ordering::SeqCst);
+        b.requests.lock().unwrap().clear();
+        assert_eq!(unchanged.read_at(&mut buf, 5).unwrap(), 10);
+        assert_eq!(buf, data()[5..15]);
+        let requests = b.requests.lock().unwrap().clone();
+        let full: Vec<_> = requests
+            .iter()
+            .filter(|(method, headers)| method == "GET" && !headers.iter().any(|(name, _)| name == "range"))
+            .collect();
+        assert_eq!(full.len(), 1, "{requests:?}");
+        assert!(
+            full[0]
+                .1
+                .iter()
+                .any(|(name, value)| name == "if-match" && value == "\"v1\""),
+            "{full:?}"
+        );
+        // the file changed after the open: the server refuses the full GET (412)
+        b.short_ranges.store(false, Ordering::SeqCst);
+        let opened = open();
+        b.short_ranges.store(true, Ordering::SeqCst);
+        b.etags
+            .lock()
+            .unwrap()
+            .insert("/f.bin".to_string(), "\"v2\"".to_string());
+        assert_eq!(
+            opened.read_at(&mut buf, 5).unwrap_err().to_string(),
+            format!(
+                "HTTP Error: ETag on reading file \"{url}\" changed after it was opened: the server rejected \"v1\""
+            )
+        );
+        // a server that does not check If-Match sends the new version, whose ETag is C++'s error
+        b.etags.lock().unwrap().remove("/f.bin");
+        b.short_ranges.store(false, Ordering::SeqCst);
+        let opened = open();
+        b.short_ranges.store(true, Ordering::SeqCst);
+        b.ignore_if_match.store(true, Ordering::SeqCst);
+        b.etags
+            .lock()
+            .unwrap()
+            .insert("/f.bin".to_string(), "\"v2\"".to_string());
+        let error = opened.read_at(&mut buf, 5).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!(
+                "HTTP Error: ETag on reading file \"{url}\" was initially \"v1\" and now it returned \"v2\""
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn only_strong_etags_are_sent_as_if_match() {
         assert!(is_strong_etag("\"abc\""));
         assert!(is_strong_etag(" \"abc-1\" "));
