@@ -32,6 +32,11 @@
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
+- The external file cache follows what HTTP and S3 servers say of caching (`Cache-Control`, `Expires`), as C++ does:
+  a file without an ETag or `Last-Modified` is kept while the server says it is fresh (before, every query read it
+  again), and an answer marked `no-store`, `no-cache` or `private`, or one that varies by a header in
+  `extra_http_headers`, is not kept. Setting `enable_external_file_cache = true`, or `validate_external_file_cache =
+  'NO_VALIDATION'`, ignores what servers say.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -74,6 +79,9 @@
 
 ### Performance
 
+- A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
+  dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
+  TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
 - A join on one integer key whose build keys are each unique (a foreign key probing its primary key) takes less
   time again. A vector of a scan's chunk reads its part's values where they are, not a copy of them, until something
   writes to it. The join filter's bits for keys in order are set a word at a time, not a key at a time. The probe

@@ -20,6 +20,7 @@ pub mod memory_tag;
 pub mod path;
 pub mod render_width;
 pub mod row;
+pub mod serde_impls;
 pub mod serializer;
 pub mod sort_key;
 pub mod storage_version;

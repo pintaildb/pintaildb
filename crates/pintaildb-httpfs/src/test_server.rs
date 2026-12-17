@@ -96,6 +96,9 @@ pub struct Behaviour {
     pub refuse_head: AtomicBool,
     /// a GET with a range gets the whole file, as 200
     pub ignore_ranges: AtomicBool,
+    /// a GET with a range gets a 206 with the first half of what it asked for, with no ETag and its conditions
+    /// (`If-Match`) not checked, as a proxy that mangles ranges sends it; a GET without a range is answered as ever
+    pub short_ranges: AtomicBool,
     /// the next this many requests get 503
     pub fail_next: AtomicUsize,
     /// requests by method
@@ -124,6 +127,8 @@ pub struct Behaviour {
     pub refuse_delete: Mutex<Option<String>>,
     /// a `Cache-Control` header for the answers to HEAD and GET of files
     pub cache_control: Mutex<Option<String>>,
+    /// the answers to HEAD and GET of files have neither an ETag nor a `Last-Modified`
+    pub no_validators: AtomicBool,
     /// the ETags of files by path (`/name`), `"v1"` where none is set
     pub etags: Mutex<HashMap<String, String>>,
     /// `If-Match` is not checked (the answer has the file's ETag, whatever was asked)
@@ -738,7 +743,8 @@ impl TestServer {
         {
             return status_only("412 Precondition Failed");
         }
-        let if_match = conditions.if_match;
+        let short = range.is_some() && b.short_ranges.load(Ordering::SeqCst);
+        let if_match = conditions.if_match.filter(|_| !short);
         let etag = b
             .etags
             .lock()
@@ -752,9 +758,15 @@ impl TestServer {
         {
             return status_only("412 Precondition Failed");
         }
+        let validators = if short {
+            "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n".to_string()
+        } else if b.no_validators.load(Ordering::SeqCst) {
+            String::new()
+        } else {
+            format!("ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n")
+        };
         let mut common = format!(
-            "ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n\
-             x-amz-version-id: v{version}\r\nx-goog-generation: {version}\r\n"
+            "{validators}Accept-Ranges: bytes\r\nx-amz-version-id: v{version}\r\nx-goog-generation: {version}\r\n"
         );
         if let Some(cache_control) = &*b.cache_control.lock().unwrap() {
             common += &format!("Cache-Control: {cache_control}\r\n");
@@ -762,6 +774,24 @@ impl TestServer {
         let (status, body, extra) = match range {
             Some((start, end)) if !b.ignore_ranges.load(Ordering::SeqCst) && start < data.len() => {
                 let end = end.min(data.len() - 1);
+                if short {
+                    let half = start + (end - start).div_ceil(2);
+                    return {
+                        let mut response = format!(
+                            "HTTP/1.1 206 Partial Content\r\n{common}Content-Range: bytes {start}-{}/{}\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            half.max(start + 1) - 1,
+                            data.len(),
+                            half - start
+                        )
+                        .into_bytes();
+                        if !head {
+                            b.body_bytes.fetch_add(half - start, Ordering::SeqCst);
+                            response.extend_from_slice(&data[start..half]);
+                        }
+                        response
+                    };
+                }
                 (
                     "206 Partial Content",
                     &data[start..=end],

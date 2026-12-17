@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// An append-only, chunked, columnar buffer of rows (`ColumnDataCollection`). Results, CTEs and
 /// in-memory tables are materialized into one. Appended data is copied, so the collection owns
 /// everything it holds; scans borrow chunks without copying.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ColumnDataCollection {
     types: Vec<LogicalType>,
     chunks: Vec<DataChunk>,
