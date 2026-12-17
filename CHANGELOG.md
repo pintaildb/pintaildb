@@ -66,6 +66,12 @@
 
 ### Performance
 
+- A join on one integer key whose build keys are each unique (a foreign key probing its primary key) takes less
+  time again. A vector of a scan's chunk reads its part's values where they are, not a copy of them, until something
+  writes to it. The join filter's bits for keys in order are set a word at a time, not a key at a time. The probe
+  looks up a block of keys at once and no longer writes the probe rows where every row matches. SF1, one thread:
+  `orders` with `customer` 5.5 to 4.4 ms, level with DuckDB 2.0.1 (4.4); `partsupp` with `part` 3.9 to 3.3 ms
+  (4.4); `lineitem` with `orders` 48 to 43 ms (152); TPC-H unchanged (phase 712).
 - The build side of a join on one integer key takes less time. Its keys go straight into a list of integers, with
   no key or partition made for each row. A build whose keys are all different (a primary key) skips the step that
   puts the rows of each key together. The join filter finds the smallest and largest key in one pass, not three. A

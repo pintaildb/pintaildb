@@ -901,39 +901,44 @@ fn words_of(vector: &Vector, count: usize) -> Vec<Option<u64>> {
 }
 
 /// The rows of an integer `vector` whose values are in an array of build rows plus one by value from `min` on
-/// ([`DenseKeys::rows`]), and the build row of each.
-fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -> (Vec<u32>, Vec<u32>) {
+/// ([`DenseKeys::rows`]), and the build row of each: `None` for the rows where every row has one, in order (a
+/// foreign key probing its primary key), as a probe chunk may be large and its rows need not be written then.
+fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -> (Option<Vec<u32>>, Vec<u32>) {
     let format = vector.to_unified(count);
     let all_valid = format.validity.all_valid();
-    let (mut left, mut right) = (vec![0u32; count], vec![0u32; count]);
-    let mut matched = 0;
+    // the build row of each row, or `u32::MAX` where it has none: the array holds rows plus one, and 0 for none
+    let mut right: Vec<u32> = Vec::with_capacity(count);
     macro_rules! find {
         ($t:ty) => {{
             let data = format.data::<$t>();
+            let build_row = |value: $t| {
+                let at = (value as u64 as i64).wrapping_sub(min) as u64 as usize;
+                build_rows.get(at).copied().unwrap_or(0).wrapping_sub(1)
+            };
             if all_valid && matches!(format.sel, SelectionVector::Identity) {
                 // flat keys without NULLs, the usual probe: no selection or validity to look at per row
-                for (row, &value) in data[..count].iter().enumerate() {
-                    let at = (value as u64 as i64).wrapping_sub(min) as u64 as usize;
-                    let build_row = build_rows.get(at).copied().unwrap_or(0);
-                    left[matched] = row as u32;
-                    right[matched] = build_row.wrapping_sub(1);
-                    matched += usize::from(build_row != 0);
+                // a block's places first, then its reads, which go out together
+                for block in data[..count].chunks(16) {
+                    let places: [usize; 16] = std::array::from_fn(|i| {
+                        block.get(i).map_or(usize::MAX, |&value| {
+                            (value as u64 as i64).wrapping_sub(min) as u64 as usize
+                        })
+                    });
+                    right.extend(
+                        places[..block.len()]
+                            .iter()
+                            .map(|&at| build_rows.get(at).copied().unwrap_or(0).wrapping_sub(1)),
+                    );
                 }
-                left.truncate(matched);
-                right.truncate(matched);
-                return (left, right);
-            }
-            for row in 0..count {
-                let index = format.sel.get(row);
-                let at = (data[index] as u64 as i64).wrapping_sub(min) as u64 as usize;
-                let mut build_row = build_rows.get(at).copied().unwrap_or(0);
-                if !all_valid && !format.validity.is_valid(index) {
-                    build_row = 0;
-                }
-                // written for every row, and kept for those that match
-                left[matched] = row as u32;
-                right[matched] = build_row.wrapping_sub(1);
-                matched += usize::from(build_row != 0);
+            } else {
+                right.extend((0..count).map(|row| {
+                    let index = format.sel.get(row);
+                    if format.validity.is_valid(index) {
+                        build_row(data[index])
+                    } else {
+                        u32::MAX
+                    }
+                }));
             }
         }};
     }
@@ -949,9 +954,14 @@ fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -
         PhysicalType::UInt64 => find!(u64),
         other => unreachable!("{other} keys are not words"),
     }
-    left.truncate(matched);
-    right.truncate(matched);
-    (left, right)
+    if !right.contains(&u32::MAX) {
+        return (None, right);
+    }
+    let left: Vec<u32> = (0..count as u32)
+        .filter(|&row| right[row as usize] != u32::MAX)
+        .collect();
+    right.retain(|&build_row| build_row != u32::MAX);
+    (Some(left), right)
 }
 
 /// The key of the bytes of each string of `vector`, or `None` for a NULL. For one column, the bytes alone tell the
@@ -2723,14 +2733,13 @@ impl PhysicalJoin {
         {
             let keys = execute(&self.conditions[0].left, input)?;
             let (left, right) = unique_matches(&keys, input.len(), dense.min, build_rows);
-            let count = left.len();
+            let count = right.len();
             if count == 0 {
                 return Ok((empty_chunk(), OperatorResult::NeedMoreInput));
             }
-            let mut columns = if count == input.len() {
-                input.columns().to_vec()
-            } else {
-                Self::rows_of(input, left).columns().to_vec()
+            let mut columns = match left {
+                None => input.columns().to_vec(),
+                Some(left) => Self::rows_of(input, left).columns().to_vec(),
             };
             columns.extend_from_slice(build.build_rows(right).columns());
             return Ok((DataChunk::from_columns(columns, count), OperatorResult::NeedMoreInput));
