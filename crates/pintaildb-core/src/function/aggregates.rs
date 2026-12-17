@@ -1289,6 +1289,11 @@ impl StateList {
         each_list!(self, list => list.reserve(additional))
     }
 
+    /// How many states it has room for.
+    pub fn capacity(&self) -> usize {
+        each_list!(self, list => list.capacity())
+    }
+
     pub fn reserve_exact(&mut self, additional: usize) {
         each_list!(self, list => list.reserve_exact(additional))
     }

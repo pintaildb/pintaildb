@@ -71,6 +71,10 @@
 
 ### Performance
 
+- A grouped aggregate on several threads copies its sums less. A thread's table whose groups pass 8,192 gives
+  each list of states room for all the groups the table holds before it goes out, where the lists grew by
+  doubling and were copied each time. TPC-DS Q78 at 8 threads: 10% less time, 7% fewer cycles and 60% fewer page
+  faults; Q4 unchanged (phase 715).
 - An INNER join on one integer key whose build rows each have their own key (a primary key) finds each row's match
   with one read of an array however large the build side is, where only builds of up to 65,536 keys did before.
   SF1, one thread: `lineitem` with `orders` 114 to 60 ms (DuckDB 2.0.1: 124), `partsupp` with `part` 13.4 to 6.6 ms,
