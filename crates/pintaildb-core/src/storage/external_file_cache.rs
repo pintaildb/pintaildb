@@ -256,6 +256,15 @@ impl CachedFile {
     pub fn size(&self) -> u64 {
         self.state.lock().version.as_ref().map_or(0, |version| version.size)
     }
+
+    /// The modification time of the file the cache reads, in microseconds since 1970 (`GetLastModifiedTime`).
+    pub fn last_modified(&self) -> Option<i64> {
+        self.state
+            .lock()
+            .version
+            .as_ref()
+            .and_then(|version| version.last_modified)
+    }
 }
 
 impl Drop for CachedFile {
@@ -356,6 +365,24 @@ impl ExternalFileCache {
             Validation::Remote => is_remote(path),
             Validation::None => false,
         }
+    }
+
+    /// The `CachingFileHandle` constructor's case where the file is not opened: the cache keeps `path`, does not
+    /// validate it and holds blocks of it, so the cached file is read as it was cached, with its size, and the file
+    /// is opened only when a read misses the cache. `None` where the file has to be opened ([`Self::open`]).
+    pub fn open_cached(&self, path: &str) -> Option<(Arc<CachedFile>, u64)> {
+        if !self.should_cache(path) || self.validates(path) {
+            return None;
+        }
+        let file = Arc::clone(self.files.lock().get(path)?);
+        let size = {
+            let state = file.state.lock();
+            if state.blocks.is_empty() {
+                return None;
+            }
+            state.version.as_ref()?.size
+        };
+        Some((file, size))
     }
 
     /// `CachingFileHandle` of `path`, whose version is `current` now: the cached file, with its blocks dropped
