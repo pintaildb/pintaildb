@@ -57,6 +57,14 @@
 
 ### Performance
 
+- `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
+  checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
+  a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file
+  of ClickBench's `SearchPhrase` (8 threads), CPU: `sum(length(...))` 2.15 → 1.4 s (the C++ baseline: 2.0 s),
+  `count(*) WHERE SearchPhrase = 'zzz'` 0.82 → 0.56 s (0.86 s) (phase 687).
+- `round`, `floor`, `ceil` and `trunc` of a DOUBLE, and `round_even` and `trunc` to a number of digits, work on the
+  column's numbers rather than a value at a time. A sum of `round(trip_distance)` over 47 M taxi trips went from
+  219 ms to 49 ms.
 - `date_diff('…', a, b)` with a constant part and `a - b` of two TIMESTAMP columns work on the columns' numbers
   rather than a value at a time, and `date_diff` reads the part's name once per chunk. A sum of
   `date_diff('second', pickup, dropoff)` over 47 M taxi trips went from 1.98 s to 0.55 s on a loaded machine.

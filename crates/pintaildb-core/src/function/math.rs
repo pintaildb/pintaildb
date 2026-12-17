@@ -230,12 +230,17 @@ fn round_half_even(value: f64) -> f64 {
     value.round_ties_even()
 }
 
-fn round_precision(args: &DataChunk, result: &mut Vector) -> Result<()> {
+/// The DOUBLE and INTEGER vectors of a rounding to a precision into DOUBLE, which then works typed.
+fn double_and_precision<'a>(args: &'a DataChunk, result: &Vector) -> Option<(&'a Vector, &'a Vector)> {
     let (input, precision) = (args.column(0), args.column(1));
-    if input.physical_type() == PhysicalType::Double
+    (input.physical_type() == PhysicalType::Double
         && precision.physical_type() == PhysicalType::Int32
-        && result.physical_type() == PhysicalType::Double
-    {
+        && result.physical_type() == PhysicalType::Double)
+        .then_some((input, precision))
+}
+
+fn round_precision(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some((input, precision)) = double_and_precision(args, result) {
         executor::binary::<f64, i32, f64>(input, precision, result, args.len(), |input, precision| {
             round_double(input, precision.into(), f64::round, true)
         });
@@ -248,6 +253,12 @@ fn round_precision(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn round_even_precision(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some((input, precision)) = double_and_precision(args, result) {
+        executor::binary::<f64, i32, f64>(input, precision, result, args.len(), |input, precision| {
+            round_double(input, precision.into(), round_half_even, true)
+        });
+        return Ok(());
+    }
     strict_rows(args, result, |row| {
         let precision = row[1].as_i128().expect("an INTEGER");
         Ok(Value::double(round_double(
@@ -260,6 +271,12 @@ fn round_even_precision(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn trunc_precision(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if let Some((input, precision)) = double_and_precision(args, result) {
+        executor::binary::<f64, i32, f64>(input, precision, result, args.len(), |input, precision| {
+            round_double(input, precision.into(), f64::trunc, false)
+        });
+        return Ok(());
+    }
     strict_rows(args, result, |row| {
         let precision = row[1].as_i128().expect("an INTEGER");
         Ok(Value::double(round_double(

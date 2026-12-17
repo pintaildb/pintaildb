@@ -1378,12 +1378,7 @@ fn is_continuation(byte: u8) -> bool {
     byte & 0xC0 == 0x80
 }
 
-/// [`not_utf8`] for a string that is not UTF-8.
-fn check_utf8(string: &[u8]) -> Result<()> {
-    if valid_utf8(string) { Ok(()) } else { Err(not_utf8()) }
-}
-
-/// [`check_utf8`] of strings end to end in `bytes`, each ending at its end of `ends`: they are UTF-8 together, and
+/// [`not_utf8`] for strings end to end in `bytes`, each ending at its end of `ends`: they are UTF-8 together, and
 /// none ends within a character, exactly when each is.
 fn check_joined_utf8(bytes: &[u8], ends: &[usize]) -> Result<()> {
     if valid_utf8(bytes) && !ends.iter().any(|&end| end < bytes.len() && is_continuation(bytes[end])) {
@@ -1393,22 +1388,28 @@ fn check_joined_utf8(bytes: &[u8], ends: &[usize]) -> Result<()> {
     }
 }
 
-/// [`check_utf8`] of the PLAIN strings of `buf[from..to]`, each after its length. They are checked as one: where
-/// every byte of their lengths is ASCII, as it is for any length whose four bytes are below 128 (all the lengths
-/// below 128 among them), the lengths part the strings at characters' edges, so the whole is UTF-8 exactly when each
-/// string is. Where it is not, the strings are checked one at a time, to tell a length from a string that is not
-/// UTF-8.
+/// [`not_utf8`] for the PLAIN strings of `buf[from..to]`, each after its length, checked a run at a time. A length
+/// whose four bytes are ASCII, as are those of every length below 128, parts the strings around it at characters'
+/// edges, so a run of strings and such lengths is UTF-8 exactly when each string is; a length with a byte of 128 or
+/// more (a string of 128 bytes or more) ends a run, and the next starts after it.
 fn check_plain_utf8(buf: &[u8], from: usize, to: usize) -> Result<()> {
-    if valid_utf8(&buf[from..to]) {
-        return Ok(());
-    }
+    let mut run = from;
     let mut pos = from;
     while pos < to {
-        let (string, next) = plain_string(buf, pos)?;
-        check_utf8(string)?;
+        let (_, next) = plain_string(buf, pos)?;
+        if !buf[pos..pos + 4].is_ascii() {
+            if !valid_utf8(&buf[run..pos]) {
+                return Err(not_utf8());
+            }
+            run = pos + 4;
+        }
         pos = next;
     }
-    Ok(())
+    if valid_utf8(&buf[run..to]) {
+        Ok(())
+    } else {
+        Err(not_utf8())
+    }
 }
 
 /// The bytes a PLAIN value of `kind` takes.
@@ -2236,8 +2237,13 @@ mod tests {
             check_plain_utf8(&buf, 0, buf.len()).is_ok()
         };
         assert!(ok(&[b"", b"abc", cyrillic, b""]));
-        // a length whose bytes are not all ASCII: checked a string at a time
+        // a length whose bytes are not all ASCII ends a run of strings checked as one
         assert!(ok(&[cyrillic, long.as_bytes(), b"x"]));
+        assert!(ok(&[long.as_bytes(), long.as_bytes(), cyrillic, long.as_bytes()]));
+        // a string cut within a character, just before such a length, and one that starts within one just after
+        assert!(!ok(&[b"ab\xC3", long.as_bytes()]));
+        assert!(!ok(&[long.as_bytes(), b"\xA0", b"x"]));
+        assert!(!ok(&[cyrillic, long.as_bytes(), b"\xF0\x9F"]));
         assert!(!ok(&[b"abc", b"\xFF", cyrillic]));
         assert!(!ok(&[long.as_bytes(), b"ab\xC3"]));
         // the two halves of a character in strings side by side: neither is UTF-8

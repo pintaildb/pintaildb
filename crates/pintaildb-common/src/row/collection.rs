@@ -85,6 +85,22 @@ pub(crate) struct NestedStores {
     pub(crate) structs: HashMap<usize, NestedStores>,
 }
 
+/// Sets the `width` bytes of validity flags at `flags` to all valid. A row's flags are a byte for up to eight
+/// columns, which is written as one: a call of `write_bytes` for each row was a tenth of appending rows.
+///
+/// # Safety
+/// `flags` must be valid for writes of `width` bytes.
+#[inline]
+unsafe fn set_valid(flags: *mut u8, width: usize) {
+    if width == 1 {
+        // SAFETY: the caller's `flags` is valid for a write of `width`, here one, byte.
+        unsafe { flags.write(0xFF) };
+    } else {
+        // SAFETY: as above, for `width` bytes.
+        unsafe { std::ptr::write_bytes(flags, 0xFF, width) };
+    }
+}
+
 /// One block of rows, zeroed, 8-byte aligned, held by the pointer its allocation gave. Row pointers into it are
 /// all taken from that pointer, and the block is never reached through a `&` or `&mut` of all of it: one would end
 /// (or make read-only) the row pointers given before it, under Stacked Borrows, which Miri checks.
@@ -236,7 +252,7 @@ impl TupleDataCollection {
         let strings = self.strings.clone();
         for row in &rows {
             // SAFETY: freshly allocated rows of this layout.
-            unsafe { std::ptr::write_bytes(row.as_ptr(), 0xFF, self.layout.flag_width()) };
+            unsafe { set_valid(row.as_ptr(), self.layout.flag_width()) };
         }
         for (column, vector) in chunk.columns().iter().enumerate() {
             // SAFETY: the rows were just allocated with this collection's layout.
@@ -482,7 +498,7 @@ impl PartitionedRows {
             .collect();
         for row in &rows {
             // SAFETY: freshly allocated rows of this layout.
-            unsafe { std::ptr::write_bytes(row.as_ptr(), 0xFF, layout.flag_width()) };
+            unsafe { set_valid(row.as_ptr(), layout.flag_width()) };
         }
         // no column is nested, so no value goes to a collection's own stores
         let mut nested = NestedStores::default();
@@ -561,7 +577,7 @@ unsafe fn scatter(
         for (i, row) in rows.iter().enumerate() {
             // SAFETY: rows are alive (caller) and the bytes are in bounds.
             unsafe {
-                std::ptr::write_bytes(child_rows[i].as_ptr(), 0xFF, child_layout.flag_width());
+                set_valid(child_rows[i].as_ptr(), child_layout.flag_width());
                 if !flat.is_valid(i) {
                     set_invalid(row.as_ptr(), column);
                 }
