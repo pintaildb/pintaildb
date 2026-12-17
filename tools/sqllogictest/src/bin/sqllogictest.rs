@@ -84,6 +84,12 @@ struct Args {
     #[arg(long, value_name = "STRATEGY", requires = "force_exchange")]
     force_join: Option<String>,
 
+    /// Run pintail with the distributed planner's cost model on (`PINTAILDB_COST_MODEL`), with this profile of the
+    /// nodes, such as `cpu_mrows=0.001,target_ms=1,nodes=4` to distribute whatever gains from it. Checks results as
+    /// --force-exchange does, with its list of differences; needs --isolate.
+    #[arg(long, value_name = "PROFILE", conflicts_with = "force_exchange")]
+    cost_model: Option<String>,
+
     /// Run pintail with forced spilling (`PINTAILDB_FORCE_SPILL=1`): operators that can spill hold little in memory
     /// and spill the rest. Checks results as --force-exchange does; needs --isolate.
     #[arg(long)]
@@ -119,7 +125,10 @@ struct Args {
 impl Args {
     /// Whether a forced test mode is on: results that show the plan aren't checked, rows may come in any order.
     fn forced(&self) -> bool {
-        self.force_exchange.is_some() || self.force_spill || self.force_memory_limit.is_some()
+        self.force_exchange.is_some()
+            || self.cost_model.is_some()
+            || self.force_spill
+            || self.force_memory_limit.is_some()
     }
 }
 
@@ -178,6 +187,30 @@ fn baseline(root: &std::path::Path) -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|| "unknown".into())
+}
+
+/// Whether `text` is a profile `PINTAILDB_COST_MODEL` takes (`ClusterProfile::parse` of
+/// `optimizer/distribute_cost.rs`): `key=value` pairs of its keys, with numbers that are not negative.
+fn valid_cost_profile(text: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "nodes",
+        "scan_mbps",
+        "cpu_mrows",
+        "net_mbps",
+        "memory_mb",
+        "overhead_ms",
+        "target_ms",
+        "alpha",
+        "price",
+    ];
+    text.split(',')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .all(|pair| {
+            pair.split_once('=').is_some_and(|(key, value)| {
+                KEYS.contains(&key.trim()) && value.trim().parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0)
+            })
+        })
 }
 
 /// Whether `text` is a strategy `PINTAILDB_FORCE_JOIN` takes (`JoinStrategy::parse` of `optimizer/distribute.rs`).
@@ -267,13 +300,19 @@ fn main() -> ExitCode {
     };
     if args.forced() && !args.isolate {
         // the engine reads the setting once per process, from its environment
-        eprintln!("error: --force-exchange, --force-spill and --force-memory-limit need --isolate");
+        eprintln!("error: --force-exchange, --cost-model, --force-spill and --force-memory-limit need --isolate");
         return ExitCode::from(2);
     }
     if let Some(strategy) = &args.force_join
         && !valid_join_strategy(strategy)
     {
         eprintln!("error: --force-join takes partitioned, broadcast, random[:SEED] or cap[:BYTES], not {strategy:?}");
+        return ExitCode::from(2);
+    }
+    if let Some(profile) = &args.cost_model
+        && !valid_cost_profile(profile)
+    {
+        eprintln!("error: --cost-model takes key=value pairs of the cost model's profile, not {profile:?}");
         return ExitCode::from(2);
     }
     let jobs = args
@@ -360,7 +399,10 @@ fn main() -> ExitCode {
             // what differs with forced exchanges, spilling or memory limits for a reason that isn't a bug
             let mut differences = String::new();
             for (forced, name) in [
-                (args.force_exchange.is_some(), "forced_exchange_differences.txt"),
+                (
+                    args.force_exchange.is_some() || args.cost_model.is_some(),
+                    "forced_exchange_differences.txt",
+                ),
                 (args.force_spill, "forced_spill_differences.txt"),
                 (args.force_memory_limit.is_some(), "forced_memory_limit_differences.txt"),
             ] {
@@ -504,6 +546,12 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
             .arg("--force-exchange")
             .arg(partitions.to_string())
             .env("PINTAILDB_FORCE_EXCHANGE", partitions.to_string());
+    }
+    if let Some(profile) = &args.cost_model {
+        command
+            .arg("--cost-model")
+            .arg(profile)
+            .env("PINTAILDB_COST_MODEL", profile);
     }
     if let Some(strategy) = &args.force_join {
         command
