@@ -183,12 +183,29 @@ pub fn create_plan(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
 /// [`create_plan`] plans, and what `EXPLAIN` shows of the optimized plan with forced exchanges.
 pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
     // with forced exchanges each copy of a join would set the filter from its own partition: they go without
+    use crate::optimizer::distribute_cost::{cluster_profile, plan_nodes};
     match exchange::forced::forced_partitions() {
-        None => join_filter::push_join_filters(&mut op),
         // the test mode of forced exchanges: the distributed planner's pass splits all it can
         Some(partitions) => op = crate::optimizer::distribute::distribute(op, partitions),
+        None => match cluster_profile() {
+            // the cost model says on how many nodes, here copies of each fragment in this process
+            Some(profile) if op.estimate.is_some() => {
+                let (plan, choice) = plan_nodes(op, &profile);
+                op = plan;
+                if choice.nodes == 1 {
+                    join_filter::push_join_filters(&mut op);
+                }
+            }
+            _ => join_filter::push_join_filters(&mut op),
+        },
     }
     op
+}
+
+/// Whether plans are made for the distributed planner's pass, which needs their estimates written into them before
+/// the column bindings are resolved: with forced exchanges, or when the cost model is on.
+pub fn distributed_planning() -> bool {
+    exchange::forced::forced_partitions().is_some() || crate::optimizer::distribute_cost::cluster_profile().is_some()
 }
 
 /// The physical plan of `op`, as [`prepare_plan`] left it.

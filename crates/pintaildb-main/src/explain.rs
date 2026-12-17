@@ -898,6 +898,35 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
 
 /// The tree of a logical plan. C++ renders the optimized plan after `ColumnBindingResolver`, so there a column
 /// without a name shows by its position (`#0`), and in the plan before optimization by its binding (`#[0.0]`).
+/// `plan` under a node that shows the cost model's choice of nodes, and what it estimated for each number it tried.
+pub(super) fn cost_model_node(
+    choice: &pintaildb_core::optimizer::distribute_cost::Choice,
+    plan: ExplainNode,
+) -> ExplainNode {
+    let mut info = vec![
+        ("Nodes".to_string(), choice.nodes.to_string()),
+        ("Reason".to_string(), choice.reason.text().to_string()),
+    ];
+    for estimate in &choice.estimates {
+        info.push((
+            format!("On {}", estimate.nodes),
+            format!(
+                "{:.3} s, {:.1} MB held, {:.1} MB sent",
+                estimate.seconds,
+                estimate.memory_bytes / 1e6,
+                estimate.exchanged_bytes / 1e6
+            ),
+        ));
+    }
+    ExplainNode {
+        name: "COST_MODEL".to_string(),
+        info,
+        estimate: None,
+        rows: None,
+        children: vec![plan],
+    }
+}
+
 /// The estimates written into `op` ([`LogicalOperator::estimate`]), as [`logical_tree`] takes them.
 pub(super) fn stamped_estimate(op: &LogicalOperator) -> PlanEstimate {
     PlanEstimate {
