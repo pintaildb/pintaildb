@@ -117,31 +117,31 @@ impl SelectionVector {
 }
 
 /// The largest of `indices`, 0 for none: how many entries of a dictionary a selection reaches, less one. The x86 builds
-/// are for any x86-64, whose SSE2 has no `u32` maximum; where the processor has AVX2 a copy compiled for it takes
+/// are for any x86-64, whose SSE2 has no `u32` maximum; where the processor has x86-64-v3 a copy compiled for it takes
 /// eight at once (TPC-H Q1 at one thread spent ~4 ms of 54 here without it).
 pub fn max_index(indices: &[u32]) -> u32 {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if crate::has_avx512() {
+    if crate::simd::has_avx512() {
         // SAFETY: the processor has the AVX-512 features `max_index_avx512` is compiled for (`has_avx512`).
         return unsafe { max_index_avx512(indices) };
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, the one feature `max_index_avx2` is compiled for.
-        return unsafe { max_index_avx2(indices) };
+    if crate::simd::has_x86_64_v3() {
+        // SAFETY: the processor has x86-64-v3, all that `max_index_v3` is compiled for.
+        return unsafe { max_index_v3(indices) };
     }
     max_index_any(indices)
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "avx2")]
-fn max_index_avx2(indices: &[u32]) -> u32 {
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
+fn max_index_v3(indices: &[u32]) -> u32 {
     max_index_any(indices)
 }
 
 /// [`max_index`] compiled for AVX-512 (x86-64-v4): sixteen at once.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl")]
 fn max_index_avx512(indices: &[u32]) -> u32 {
     max_index_any(indices)
 }
@@ -211,11 +211,11 @@ mod tests {
         for len in [0, 1, 15, 16, 17, 63, 2048, 2051] {
             let indices: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761) >> 3).collect();
             let expected = max_index_any(&indices);
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: the processor has AVX2.
-                assert_eq!(unsafe { max_index_avx2(&indices) }, expected, "{len}");
+            if crate::simd::has_x86_64_v3() {
+                // SAFETY: the processor has x86-64-v3.
+                assert_eq!(unsafe { max_index_v3(&indices) }, expected, "{len}");
             }
-            if crate::has_avx512() {
+            if crate::simd::has_avx512() {
                 // SAFETY: the processor has the features `max_index_avx512` is compiled for.
                 assert_eq!(unsafe { max_index_avx512(&indices) }, expected, "{len}");
             }

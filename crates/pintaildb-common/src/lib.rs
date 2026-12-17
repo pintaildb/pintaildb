@@ -21,6 +21,7 @@ pub mod path;
 pub mod render_width;
 pub mod row;
 pub mod serializer;
+pub mod simd;
 pub mod sort_key;
 pub mod storage_version;
 pub mod string_cast;
@@ -40,18 +41,6 @@ pub const STANDARD_VECTOR_SIZE: usize = 2048;
 /// How the names of the temporary files that spilled data goes to start (`pintaildb_temp_storage` in C++):
 /// what `pintaildb_temporary_files()` lists.
 pub const SPILL_FILE_PREFIX: &str = "pintail_temp_storage_";
-
-/// Whether the processor has AVX-512 as x86-64-v4 has it (F, BW, DQ and VL): the hot loops that have an AVX2 copy have
-/// one compiled for these too, which takes 512-bit vectors and multiplies 64-bit lanes in one instruction (AVX2 needs
-/// three). The standard library keeps what it found, so a check is a few loads.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub fn has_avx512() -> bool {
-    std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("avx512dq")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-}
 
 /// Asks for the memory of `value` to be brought into the cache, without waiting for it (a prefetch never faults).
 #[inline(always)]

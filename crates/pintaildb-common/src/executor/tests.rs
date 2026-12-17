@@ -390,13 +390,13 @@ fn fill_binary_copies_agree() {
         for (x, y) in operands {
             let mut expected = vec![values[0]; n];
             fill_binary(&mut expected, x, y, &f);
-            if std::arch::is_x86_feature_detected!("avx2") {
+            if crate::simd::has_x86_64_v3() {
                 let mut out = vec![values[0]; n];
-                // SAFETY: the processor has AVX2.
-                unsafe { fill_binary_avx2(&mut out, x, y, &f) };
+                // SAFETY: the processor has x86-64-v3.
+                unsafe { fill_binary_v3(&mut out, x, y, &f) };
                 assert_eq!(out, expected);
             }
-            if crate::has_avx512() {
+            if crate::simd::has_avx512() {
                 let mut out = vec![values[0]; n];
                 // SAFETY: the processor has the features `fill_binary_avx512` is compiled for.
                 unsafe { fill_binary_avx512(&mut out, x, y, &f) };
