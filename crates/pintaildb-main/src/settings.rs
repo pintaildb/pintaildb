@@ -1155,6 +1155,16 @@ pub fn lookup_setting(
     database_default(index, setting?, global).map(|value| (value, SettingLookupScope::Global))
 }
 
+/// `UserSettings::TryGetSetting`: the value `SET` gave a setting, of the session or else the database; `None` where
+/// it has its default.
+pub fn user_setting(name: &str, global: &SettingValues, session: &SettingValues) -> Option<Value> {
+    let index = match find_setting(name) {
+        Some((index, _)) => index,
+        None => find_extension_option(name, global)?.0,
+    };
+    session.0.get(&index).or_else(|| global.0.get(&index)).cloned()
+}
+
 /// `PhysicalSet::GetSettingScope`: the scope `SET` without a scope uses, and the checks of an
 /// explicit one. `true` means global.
 fn resolve_scope(setting: &SettingDefinition, scope: SetScope) -> Result<bool> {

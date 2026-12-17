@@ -137,11 +137,14 @@ impl FileReader {
         if !pintaildb_common::file_system::is_remote(path) {
             return crate::storage::external_file_cache::file_version(path);
         }
-        Some(crate::storage::external_file_cache::FileVersion::of(
-            self.size,
-            self.handle.version_tag().unwrap_or_default(),
-            self.last_modified(),
-        ))
+        Some(
+            crate::storage::external_file_cache::FileVersion::of(
+                self.size,
+                self.handle.version_tag().unwrap_or_default(),
+                self.last_modified(),
+            )
+            .with_valid_until(self.handle.cache_valid_until()),
+        )
     }
 
     /// Fills `buffer` from `offset`; a file that ends first is the error of `read_exact`.
@@ -610,6 +613,22 @@ pub(crate) fn external_file_cache() -> Arc<crate::storage::external_file_cache::
         .unwrap_or_else(|| crate::execution::temporary::current().pool().external_file_cache())
 }
 
+/// `ReconcileCacheAfterRead` of a read of `entry` through `cache` by a handle whose file is `file` (`None` where it was
+/// not opened: the read was all cached). Only a remote file's handle learns anything from its reads (a deadline the
+/// server's answer made earlier); a local one's version is what its open found.
+pub(crate) fn reconcile_after_read(
+    cache: &crate::storage::external_file_cache::ExternalFileCache,
+    entry: &crate::storage::external_file_cache::CachedFile,
+    file: Option<&FileReader>,
+) {
+    if let Some(file) = file
+        && pintaildb_common::file_system::is_remote(file.path())
+        && let Some(current) = file.version()
+    {
+        cache.reconcile(entry, &current);
+    }
+}
+
 /// `CachingFileHandle::GetFileSize` and `GetLastModifiedTime` of a remote file that the external file cache holds
 /// and does not validate: the size and modification time it was cached at, without opening the file. `None` where
 /// the file has to be opened to know them.
@@ -685,6 +704,7 @@ impl CachingFile {
             block.truncate(read);
             Ok(bytes::Bytes::from(block))
         })?;
+        reconcile_after_read(cache, entry, self.file.get());
         buffer[..data.len()].copy_from_slice(&data);
         Ok(data.len())
     }
