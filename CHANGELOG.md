@@ -61,6 +61,14 @@
 
 ### Performance
 
+- The Parquet reader passes over a run of NULL rows in one step, as it does a run of rows that all have values, and
+  marks NULL rows 64 at a time. A column that is NULL in every row of 26 M (`SR_Flag` of the NYC FHV trips) reads
+  in 32 ms rather than 224, and one that is NULL in three rows of four in 86 ms rather than 236.
+- A SEMI, ANTI or MARK hash join on equalities keeps one build row of each key that each thread sends: its probe only
+  asks whether a key is there. A thread stops looking once a sample of its rows is mostly distinct keys, or it has
+  seen 65,536 keys; rows with a NULL key are all kept, as a multi-column MARK join compares them column by column.
+  TPC-DS Q14, whose INTERSECT builds from 860,000 rows of about 3,800 keys: 257 -> 220 ms at 1 thread, 103 -> 97 at 8
+  (cycles 0.91); its semi join takes 19 ms of the threads' time instead of 63 (phase 690).
 - `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
   checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
   a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file
