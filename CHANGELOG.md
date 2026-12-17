@@ -79,6 +79,9 @@
 
 ### Performance
 
+- A grouped aggregate copies its sums less as they grow. Past a megabyte, the list of a thread's sums or counts moves
+  to a block of its own of 32 MiB, which Linux grows in place rather than copying, and whose pages take memory only
+  once written. TPC-DS SF1 Q78 at 1 thread: 11% fewer cycles; all 99 queries within 1% (phase 714).
 - A hash join builds faster on keys that are mostly distinct, as those of a key column. A build on one thread of keys
   other than one integer column puts its keys in the 64 partitions of their hash, as a parallel build does, so that
   each partition's table fits in the caches; a partition whose keys all differ takes its rows in the order they came,
