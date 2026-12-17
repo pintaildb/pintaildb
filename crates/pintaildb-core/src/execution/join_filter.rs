@@ -600,10 +600,9 @@ impl Keys {
                 return keys;
             }
             let mut bits = vec![0u64; words];
-            for_each_key(vector, count, |value| {
-                let (word, set) = bit(value);
-                bits[word] |= set;
-            });
+            let mut set = gathered(&mut bits, &bit);
+            for_each_key(vector, count, |value| set(0, value));
+            drop(set);
             keys.exact = Some(bits);
             return keys;
         }
@@ -967,6 +966,37 @@ impl<'a> FlatKeys<'a> {
     }
 }
 
+/// A function that sets the bit of each key it is given (its word and the bit in it, by `bit`) in `bits`, the bits of
+/// a word gathered while the keys stay in it (keys in order, as a primary key's often are) so that a key does not wait
+/// for the store of the one before; the last word's go in when the function is dropped.
+fn gathered<'a>(bits: &'a mut [u64], bit: &'a (impl Fn(i64) -> (usize, u64) + ?Sized)) -> impl FnMut(usize, i64) + 'a {
+    struct Gather<'a> {
+        bits: &'a mut [u64],
+        current: usize,
+        gathered: u64,
+    }
+    impl Drop for Gather<'_> {
+        fn drop(&mut self) {
+            if let Some(word) = self.bits.get_mut(self.current) {
+                *word |= self.gathered;
+            }
+        }
+    }
+    let mut state = Gather {
+        bits,
+        current: 0,
+        gathered: 0,
+    };
+    move |_, key| {
+        let (word, set) = bit(key);
+        if word != state.current {
+            state.bits[state.current] |= state.gathered;
+            (state.current, state.gathered) = (word, 0);
+        }
+        state.gathered |= set;
+    }
+}
+
 /// The [`Extremes`] of `count` keys of `vector`, of a type that is [`supported`], where they are flat and none is
 /// NULL: the smallest and largest in a pass that runs on vectors, then a row of each, looked for from the end where
 /// keys in order have it (the row of a key is only read for its value).
@@ -1060,10 +1090,7 @@ impl<'a> ParallelKeys<'a> {
             // few words, which the threads would all write: each part sets its own, and they are joined after
             let parts = super::workers::parts(self.threads, self.keys.parts(), |part| {
                 let mut bits = vec![0u64; words];
-                self.keys.each(part, |_, key| {
-                    let (word, set) = bit(key);
-                    bits[word] |= set;
-                });
+                self.keys.each(part, gathered(&mut bits, &bit));
                 Ok(bits)
             })
             .ok()?;
@@ -1080,10 +1107,7 @@ impl<'a> ParallelKeys<'a> {
             let own = super::workers::parts(threads, threads, |thread| {
                 let mut bits = vec![0u64; words];
                 for part in (thread..parts).step_by(threads) {
-                    self.keys.each(part, |_, key| {
-                        let (word, set) = bit(key);
-                        bits[word] |= set;
-                    });
+                    self.keys.each(part, gathered(&mut bits, &bit));
                 }
                 Ok(bits)
             })
