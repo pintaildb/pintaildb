@@ -1,0 +1,134 @@
+//! The serde form of the types a plan fragment carries (`docs/DISTRIBUTED.md` §3), for the native fragment format of
+//! the planner: a type and a value as their storage encoding ([`crate::serializer`]), which keeps all of them, and a
+//! chunk as its types and a frame of the exchanges' codec ([`crate::vector::codec`]).
+
+use crate::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
+use crate::types::LogicalType;
+use crate::value::Value;
+use crate::vector::DataChunk;
+use crate::vector::codec::{Compression, FrameWriter, decode_frame};
+use serde::de::Error as _;
+use serde::ser::Error as _;
+
+/// The storage encoding of `value`.
+fn stored<T: crate::serializer::Serialize>(value: &T) -> Vec<u8> {
+    let mut s = BinarySerializer::new(SerializationOptions::default());
+    value.write_value(&mut s);
+    s.into_bytes()
+}
+
+/// What [`stored`] wrote.
+fn from_stored<T: crate::serializer::Deserialize>(bytes: &[u8]) -> crate::Result<T> {
+    T::read_value(&mut BinaryDeserializer::new(bytes))
+}
+
+impl serde::Serialize for LogicalType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&stored(self))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LogicalType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = <serde_bytes_buf::Bytes>::deserialize(deserializer)?;
+        from_stored(&bytes.0).map_err(D::Error::custom)
+    }
+}
+
+impl serde::Serialize for Value {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&stored(self))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Value {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bytes = <serde_bytes_buf::Bytes>::deserialize(deserializer)?;
+        from_stored(&bytes.0).map_err(D::Error::custom)
+    }
+}
+
+impl serde::Serialize for DataChunk {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut writer = FrameWriter::new(Compression::None);
+        writer.append(self).map_err(S::Error::custom)?;
+        let frame = writer.finish().map_err(S::Error::custom)?;
+        serde::Serialize::serialize(&(self.types(), serde_bytes_buf::Bytes(frame.bytes)), serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DataChunk {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (types, frame) = <(Vec<LogicalType>, serde_bytes_buf::Bytes)>::deserialize(deserializer)?;
+        let mut chunks = decode_frame(&frame.0, &types).map_err(D::Error::custom)?;
+        match chunks.len() {
+            0 => Ok(DataChunk::new(&types)),
+            1 => Ok(chunks.pop().expect("one")),
+            n => Err(D::Error::custom(format!("a chunk's frame holds {n} chunks"))),
+        }
+    }
+}
+
+/// Bytes that serde writes as bytes, not as a sequence of numbers.
+mod serde_bytes_buf {
+    pub struct Bytes(pub Vec<u8>);
+
+    impl serde::Serialize for Bytes {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Bytes {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Bytes;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("bytes")
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Bytes, E> {
+                    Ok(Bytes(v.to_vec()))
+                }
+                fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Bytes, E> {
+                    Ok(Bytes(v))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Bytes, A::Error> {
+                    let mut bytes = Vec::new();
+                    while let Some(byte) = seq.next_element()? {
+                        bytes.push(byte);
+                    }
+                    Ok(Bytes(bytes))
+                }
+            }
+            deserializer.deserialize_byte_buf(Visitor)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+        let bytes = postcard::to_allocvec(value).unwrap();
+        postcard::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn types_values_and_chunks_round_trip() {
+        let ty = LogicalType::decimal(18, 3);
+        assert_eq!(round_trip(&ty), ty);
+        let value = Value::varchar("pintail".to_string());
+        assert_eq!(round_trip(&value), value);
+        let list = Value::list(LogicalType::INTEGER, vec![Value::integer(1), Value::integer(2)]).unwrap();
+        assert_eq!(round_trip(&list), list);
+        let mut chunk = DataChunk::new(&[LogicalType::INTEGER, LogicalType::VARCHAR]);
+        chunk
+            .append_row(&[Value::integer(7), Value::varchar("x".to_string())])
+            .unwrap();
+        let back = round_trip(&chunk);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back.get_value(1, 0), Value::varchar("x".to_string()));
+    }
+}

@@ -124,6 +124,8 @@ pub struct Behaviour {
     pub refuse_delete: Mutex<Option<String>>,
     /// a `Cache-Control` header for the answers to HEAD and GET of files
     pub cache_control: Mutex<Option<String>>,
+    /// the answers to HEAD and GET of files have neither an ETag nor a `Last-Modified`
+    pub no_validators: AtomicBool,
     /// the ETags of files by path (`/name`), `"v1"` where none is set
     pub etags: Mutex<HashMap<String, String>>,
     /// `If-Match` is not checked (the answer has the file's ETag, whatever was asked)
@@ -752,9 +754,13 @@ impl TestServer {
         {
             return status_only("412 Precondition Failed");
         }
+        let validators = if b.no_validators.load(Ordering::SeqCst) {
+            String::new()
+        } else {
+            format!("ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n")
+        };
         let mut common = format!(
-            "ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n\
-             x-amz-version-id: v{version}\r\nx-goog-generation: {version}\r\n"
+            "{validators}Accept-Ranges: bytes\r\nx-amz-version-id: v{version}\r\nx-goog-generation: {version}\r\n"
         );
         if let Some(cache_control) = &*b.cache_control.lock().unwrap() {
             common += &format!("Cache-Control: {cache_control}\r\n");

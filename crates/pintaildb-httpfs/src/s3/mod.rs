@@ -476,7 +476,7 @@ impl Requester {
         let response_time = now_micros();
         if head.status == 200 {
             return Ok(Some(self.with_version(
-                FileInfo::from_response(&head, false, request_time, response_time),
+                FileInfo::from_response(&head, false, request_time, response_time, &self.http),
                 &head,
             )?));
         }
@@ -491,8 +491,8 @@ impl Requester {
         let get = self.send(url, Operation::Get, &[], &range)?;
         let response_time = now_micros();
         let info = match get.status {
-            206 | 202 => FileInfo::from_response(&get, false, request_time, response_time),
-            200 => FileInfo::from_response(&get, true, request_time, response_time),
+            206 | 202 => FileInfo::from_response(&get, false, request_time, response_time, &self.http),
+            200 => FileInfo::from_response(&get, true, request_time, response_time, &self.http),
             404 if missing_is_none => return Ok(None),
             _ => return Err(status_error(&self.params(), &get, Operation::Get, url)),
         };
@@ -521,7 +521,7 @@ impl Requester {
             return Err(status_error(&self.params(), &response, Operation::Get, url));
         }
         let mut info = self.with_version(
-            FileInfo::from_response(&response, true, request_time, response_time),
+            FileInfo::from_response(&response, true, request_time, response_time, &self.http),
             &response,
         )?;
         if info.object_version.is_none() {
@@ -585,6 +585,7 @@ struct S3File {
     version: version::VersionRead,
     /// the whole object, once S3 sent it all, or another handle of the query downloaded it
     whole: crate::WholeFile,
+    freshness: crate::Freshness,
 }
 
 fn copy(data: &[u8], buf: &mut [u8], offset: u64) -> usize {
@@ -614,6 +615,7 @@ impl FileHandle for S3File {
         let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
         headers.extend(self.check.headers());
         headers.extend(self.version.headers());
+        let request_time = now_micros();
         let response = self
             .requester
             .send(&self.url, Operation::Get, &self.version.query(), &headers)?;
@@ -623,14 +625,15 @@ impl FileHandle for S3File {
             return Err(error);
         }
         self.check.check(&self.url, &response)?;
+        self.freshness.apply(&response, request_time);
         match response.status {
             // an S3 handle does not fall back to a whole download (`auto_fallback_to_full_file_download`): C++'s error
             200 | 206 | 202 if crate::ignored_range(&response, len) => {
-                let whole =
-                    self.whole
-                        .fall_back(&self.url, response, self.info.size, &self.requester.http.logger, || {
-                            self.requester.download(&self.url, false, &self.version)
-                        })?;
+                let whole = self
+                    .whole
+                    .fall_back(&self.url, response, self.info.size, &self.requester.http, || {
+                        self.requester.download(&self.url, false, &self.version)
+                    })?;
                 Ok(copy(&whole, &mut buf[..len], offset))
             }
             200 | 206 | 202 => Ok(copy(&response.body, &mut buf[..len], 0)),
@@ -661,6 +664,10 @@ impl FileHandle for S3File {
     /// `S3FileSystem::GetVersionTag`.
     fn version_tag(&self) -> Result<String> {
         Ok(version::version_tag(self.info.object_version.as_ref(), &self.info.etag))
+    }
+
+    fn cache_valid_until(&self) -> Option<i64> {
+        self.freshness.get()
     }
 
     fn sync(&self) -> Result<()> {
@@ -960,6 +967,7 @@ impl FileSystem for S3FileSystem {
             check
         };
         let expect = crate::CachedCheck::new(&check).with_generation(version.cached_generation());
+        let freshness = crate::Freshness::new(&info, &requester.http);
         Ok(Box::new(S3File {
             url: path.to_string(),
             requester,
@@ -967,6 +975,7 @@ impl FileSystem for S3FileSystem {
             version,
             info,
             whole: crate::WholeFile::new(whole, opener, false, expect),
+            freshness,
         }))
     }
 

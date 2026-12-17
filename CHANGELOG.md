@@ -29,6 +29,14 @@
   external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
   unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
   `enable_external_file_cache = false` turns it off.
+- With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
+  is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
+  those it was cached at, and a change on the server is not seen until the blocks leave the cache.
+- The external file cache follows what HTTP and S3 servers say of caching (`Cache-Control`, `Expires`), as C++ does:
+  a file without an ETag or `Last-Modified` is kept while the server says it is fresh (before, every query read it
+  again), and an answer marked `no-store`, `no-cache` or `private`, or one that varies by a header in
+  `extra_http_headers`, is not kept. Setting `enable_external_file_cache = true`, or `validate_external_file_cache =
+  'NO_VALIDATION'`, ignores what servers say.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -74,6 +82,18 @@
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
+- A join on one integer key whose build keys are each unique (a foreign key probing its primary key) takes less
+  time again. A vector of a scan's chunk reads its part's values where they are, not a copy of them, until something
+  writes to it. The join filter's bits for keys in order are set a word at a time, not a key at a time. The probe
+  looks up a block of keys at once and no longer writes the probe rows where every row matches. SF1, one thread:
+  `orders` with `customer` 5.5 to 4.4 ms, level with DuckDB 2.0.1 (4.4); `partsupp` with `part` 3.9 to 3.3 ms
+  (4.4); `lineitem` with `orders` 48 to 43 ms (152); TPC-H unchanged (phase 712).
+- The build side of a join on one integer key takes less time. Its keys go straight into a list of integers, with
+  no key or partition made for each row. A build whose keys are all different (a primary key) skips the step that
+  puts the rows of each key together. The join filter finds the smallest and largest key in one pass, not three. A
+  probe on such a key reads flat keys without NULLs with no per-row checks. SF1, one thread: `partsupp` with `part`
+  6.9 to 4.3 ms (DuckDB 2.0.1: 4.4), `orders` with `customer` 8.1 to 5.5 ms (4.5), `lineitem` with `orders` 70 to
+  47 ms (152); TPC-H Q14 −19%, Q3 −8%, all 22 queries −2% (phase 711).
 - An INNER join on one integer key whose build rows each have their own key (a primary key) finds each row's match
   with one read of an array however large the build side is, where only builds of up to 65,536 keys did before.
   SF1, one thread: `lineitem` with `orders` 114 to 60 ms (DuckDB 2.0.1: 124), `partsupp` with `part` 13.4 to 6.6 ms,

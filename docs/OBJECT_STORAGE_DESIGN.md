@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -418,6 +418,67 @@ longer sends a HEAD each time.
   - a completion that fails twice and then succeeds;
   - a completion that keeps failing, with C++'s error and the upload aborted.
 
+**Done, phase 716:** the external file cache follows what servers say of caching their answers (`Cache-Control`,
+`Expires`), as C++'s `CacheValidationInfo::cache_valid_until` does.
+- `FileHandle::cache_valid_until` (`GetCacheValidUntil`) gives the deadline of a handle's reads, in microseconds;
+  `i64::MIN` where they may not be reused (`no-cache`, `no-store`, `private`, a `Vary` on `*` or on one of the
+  request's `extra_http_headers`, or a lifetime already over). The HTTP and S3 handles keep it in `Freshness`
+  (`pintaildb-httpfs/src/lib.rs`): it starts from the open's answer (`InitializeFromCacheEntry`) and each read's
+  answer can make it earlier (`ApplyCachePolicy`). Phase 346's `response_valid_until` computes it, now with the
+  request's params, for the `Vary` check and the override.
+- `override_response_cache_policy` (`HttpParams`): a client that set `enable_external_file_cache` to true (`SET`,
+  `FileOpener::user_setting`, C++'s `TryGetCurrentUserSetting`) or does not validate the cache gets no deadline at
+  all, so servers' caching headers are ignored. The connection's opener reports the settings httpfs names in
+  `USER_SETTINGS` that the client set, and `validate_external_file_cache` joins `DATABASE_SETTINGS`.
+- `FileVersion` carries the deadline. `ExternalFileCache` follows C++:
+  - `is_valid` (`IsValid`): never where either side prohibits reuse; always without validation; by the validators
+    where either side has one; else while the size is the same and the cached deadline holds.
+  - `open` (`GetFileHandle`): a validated cache, a first open, or an unvalidated entry whose deadline passed
+    (`refresh_expired_cache`) checks the cached version. A check that passes without validators keeps the old
+    deadline, so an open cannot renew it.
+  - `can_use` (`CanUseCache`): without validation, while the deadline holds; with it, while the deadline holds, or,
+    with no deadline, where the file has validators. Otherwise `read` reads the file and keeps nothing
+    (`ReadUncached`), and `is_cached` says no.
+  - `reconcile` (`ReconcileCacheAfterRead`): after a cached read, the handle's version now (its deadline perhaps
+    made earlier by the read's answer) is checked against the cached one: the earlier deadline is kept, or the
+    blocks go. `reconcile_after_read` (`execution/file_system.rs`) calls it for remote files from `CachingFile` and
+    the Parquet reader's three cached reads.
+  - `open_cached` (phase 713) declines an entry whose deadline passed, so the file is opened and checked.
+- So a file without an ETag or `Last-Modified` is now cached while its server grants freshness, where before it was
+  read again by every query; and an answer marked `no-store` or `private` is no longer kept.
+- Differences: C++ keeps a block from a read whose answer prohibits reuse out of the cache as it is read
+  (`share_block`); here it is kept and dropped right after by `reconcile`, which ends the same. A whole download a
+  read falls back to (`ReadAtWithFallback`) does not tighten the handle's deadline here.
+- Tests: unit tests in `storage/external_file_cache.rs` (`is_valid`, deadlines kept and tightened, prohibited
+  answers, an expired unvalidated entry) and `pintaildb-httpfs` (`Vary` on an extra header, the override);
+  `what_a_server_says_of_caching_decides_what_the_external_file_cache_keeps` (`s3.rs`): a file without validators
+  fresh for an hour is read once, one with no deadline every time, `no-store` every time even with an ETag, `SET
+  enable_external_file_cache = true` keeps it, and a `Vary` on an extra header reads it every time. The test server
+  can leave out ETag and `Last-Modified` (`no_validators`).
+
+**Done, phase 713:** a remote file that the external file cache holds and does not validate is not opened, as in
+C++'s `CachingFileHandle` constructor: with `validate_external_file_cache = NO_VALIDATION` (or a local file with
+`VALIDATE_REMOTE`) and blocks of the file in the cache, the reader neither sends a HEAD nor opens the file, and
+opens it only when a read misses the cache (`GetFileHandle`).
+- `ExternalFileCache::open_cached` gives the cached file and the size it was cached at, without a version, where
+  the cache keeps the path, does not validate it and holds blocks of it; `ExternalFileCache::open` is unchanged for
+  the rest.
+- `CachingFile` (`execution/file_system.rs`, the CSV and JSON readers, `read_text` and `read_blob`) and the Parquet
+  reader's `ScanHandle` (`parquet_prefetch.rs`) keep their file in a `OnceLock`, opened on the first read the cache
+  misses. `ScanHandle` lost its `Deref` to the file for a `file()` that can fail; it logs `OPEN` and `CLOSE` only
+  where the file was opened.
+- What the readers asked of the file besides its bytes comes from the cache, as C++'s `GetFileSize` and
+  `GetLastModifiedTime` do when not validating: `cached_file_stats` answers `file_size`, `try_plain_file_size` (the
+  lazy CSV reader), Parquet's `file_version` (its footer and metadata caches) and `read_blob`'s `last_modified`.
+- So a file that changed on the server is read as it was cached until its blocks leave the cache, as in C++.
+- Left: C++ also lets a server's freshness (`cache_valid_until`, `IsExpired`) end an unvalidated entry; the handles
+  here give none, so an entry lasts until it is evicted or the cache is turned off. Done in phase 716 (where a file
+  system gives a deadline: httpfs gives none under `NO_VALIDATION`, as in C++).
+- Tests: `a_cache_that_does_not_validate_reads_cached_files_without_opening_them` (`s3.rs`): with `NO_VALIDATION`,
+  the second read of a remote Parquet, CSV, JSON and blob file sends neither a HEAD nor a GET, a file changed on the
+  server is read as cached, and with `VALIDATE_REMOTE` the file is opened again (a HEAD) and re-read when its ETag
+  changed, while the Parquet file's blocks still serve its bytes.
+
 **Done, phase 710:** remote files are read through the instance's external file cache, as C++'s
 `CachingFileSystemWrapper` with `CACHE_REMOTE_ONLY` and the Parquet reader's `CachingFileSystem` keep them.
 - Before, the cache knew local files only (`file_version` reads the local metadata), so a remote file had no
@@ -426,7 +487,7 @@ longer sends a HEAD each time.
   a remote file's from its open (`GetValidationInfo`): the ETag, or `gcs-generation:N`. Blocks are kept while
   `ExternalFileCache::IsValid` holds: a tag on either side decides; else equal modification times more than ten
   seconds ago. A file with neither is read again (C++ also takes a server's freshness, `cache_valid_until`; the
-  handles here do not give it).
+  handles here do not give it). Done in phase 716.
 - The Parquet reader takes the version from its handle, so remote Parquet files are cached. The CSV and JSON
   readers, `read_text` and `read_blob` read through `read_file_cached` and `read_range_cached`
   (`execution/file_system.rs`, `CachingFile`), as C++'s CSV file handle, JSON reader and direct file reader open
@@ -434,6 +495,7 @@ longer sends a HEAD each time.
   extensions) are not cached, as in C++.
 - Left: C++ opens no handle at all for a file whose blocks are cached when validation is off
   (`validate_external_file_cache = NO_VALIDATION`); here the open still asks the server (or the metadata cache).
+  Done in phase 713.
 - Tests: `remote_files_are_read_through_the_external_file_cache` (`s3.rs`): the second read of a remote Parquet,
   CSV, JSON and blob file sends no GET, the files are listed by `pintaildb_external_file_cache()`, a file of a new
   ETag is read again, and `enable_external_file_cache = false` reads the server. Tests that count requests to a

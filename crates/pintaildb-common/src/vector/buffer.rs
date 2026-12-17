@@ -9,11 +9,48 @@ use std::sync::Arc;
 const _: () = assert!(align_of::<u128>() == 16);
 
 /// Zero-initialized storage for a flat vector's values, aligned to 16 bytes so it can be viewed
-/// as a slice of any [`NativeType`].
-#[derive(Clone, Default)]
+/// as a slice of any [`NativeType`]. Its words may be those of a larger buffer it is a [`Self::range`] of, read where
+/// they are: they are copied, its own only, before anything writes to them.
 pub(crate) struct DataBuffer {
-    words: Vec<u128>,
+    words: Words,
+    /// the first word of the bytes, every slice of them is made from: the `as_mut_ptr` of [`Words::Own`]'s vector,
+    /// taken again whenever the vector is made or moves, or a word of the [`Words::Of`] buffer's
+    start: *mut u128,
     bytes: usize,
+}
+
+/// The words of a [`DataBuffer`].
+enum Words {
+    /// its own, `bytes.div_ceil(16)` of them at least
+    Own(Vec<u128>),
+    /// those of a buffer with its own words, which nothing writes while this one holds it, from the word given on
+    Of(Arc<DataBuffer>, usize),
+}
+
+// SAFETY: `start` points into the vector the buffer owns, or into the words of the `Arc<DataBuffer>` it holds, which
+// nothing writes while it is shared (writing takes `&mut`, which `Arc::make_mut` gets only by copying a shared
+// buffer); so the buffer is as safe to send and share as the `Vec<u128>` and `Arc<DataBuffer>` it holds.
+unsafe impl Send for DataBuffer {}
+// SAFETY: as for `Send`: shared, the buffer is only read.
+unsafe impl Sync for DataBuffer {}
+
+impl Clone for DataBuffer {
+    fn clone(&self) -> Self {
+        match &self.words {
+            Words::Own(words) => Self::own(words.clone(), self.bytes),
+            Words::Of(whole, first) => Self {
+                words: Words::Of(Arc::clone(whole), *first),
+                start: self.start,
+                bytes: self.bytes,
+            },
+        }
+    }
+}
+
+impl Default for DataBuffer {
+    fn default() -> Self {
+        Self::own(Vec::new(), 0)
+    }
 }
 
 impl fmt::Debug for DataBuffer {
@@ -23,11 +60,18 @@ impl fmt::Debug for DataBuffer {
 }
 
 impl DataBuffer {
-    pub(crate) fn zeroed(bytes: usize) -> Self {
+    /// A buffer of `words`, which hold at least `bytes` initialized bytes.
+    fn own(mut words: Vec<u128>, bytes: usize) -> Self {
+        debug_assert!(words.len() * 16 >= bytes);
         Self {
-            words: vec![0; bytes.div_ceil(16)],
+            start: words.as_mut_ptr(),
+            words: Words::Own(words),
             bytes,
         }
+    }
+
+    pub(crate) fn zeroed(bytes: usize) -> Self {
+        Self::own(vec![0; bytes.div_ceil(16)], bytes)
     }
 
     /// `count` values of `T`, value `i` being `value(i)`, written into new memory without zeroing it first: of a
@@ -50,39 +94,71 @@ impl DataBuffer {
         // SAFETY: the words `0..len` are initialized: bytes `0..bytes` by the values just written, and the rest of
         // the last word by the zero written before them.
         unsafe { words.set_len(len) };
-        Self { words, bytes }
+        Self::own(words, bytes)
     }
 
     pub(crate) fn as_slice<T: NativeType>(&self) -> &[T] {
         let len = self.bytes.checked_div(size_of::<T>()).unwrap_or(0);
-        // SAFETY: `words` is 16-byte aligned (align_of::<u128>() == 16 on all supported
-        // targets) and holds at least `bytes` initialized bytes. NativeType guarantees T is POD
-        // with alignment <= 16 and that every bit pattern written through `as_mut_slice::<T>`
-        // or zeroing is a valid T.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<T>(), len) }
+        // SAFETY: `start` is 16-byte aligned (align_of::<u128>() == 16 on all supported targets) and at least
+        // `bytes` initialized bytes follow it: of the vector this buffer owns, or of its whole buffer's, past the
+        // word it starts at (`range` checks they are within). Nothing writes them while `&self` borrows this buffer,
+        // or while a range holds the whole one. NativeType guarantees T is POD with alignment <= 16 and that every
+        // bit pattern written through `as_mut_slice::<T>` or zeroing is a valid T.
+        unsafe { std::slice::from_raw_parts(self.start.cast_const().cast::<T>(), len) }
     }
 
     pub(crate) fn as_mut_slice<T: NativeType>(&mut self) -> &mut [T] {
         let len = self.bytes.checked_div(size_of::<T>()).unwrap_or(0);
-        // SAFETY: as for `as_slice`; `&mut self` guarantees exclusive access.
-        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<T>(), len) }
+        self.unshare();
+        // SAFETY: as for `as_slice`; the words are this buffer's own vector's, which `start` was taken from with
+        // `as_mut_ptr`, and `&mut self` guarantees exclusive access to them.
+        unsafe { std::slice::from_raw_parts_mut(self.start.cast::<T>(), len) }
     }
 
-    /// Bytes `from..from + bytes` as a buffer of their own, copied by whole words with no zeroing first, when `from`
-    /// starts a word; `None` otherwise.
-    pub(crate) fn range(&self, from: usize, bytes: usize) -> Option<Self> {
-        if !from.is_multiple_of(16) || from + bytes > self.bytes {
+    /// Makes the words this buffer's own: those of a range copied, with the bytes of the last one past the values
+    /// zero, as every other buffer's.
+    fn unshare(&mut self) {
+        if let Words::Of(..) = self.words {
+            let mut words = self.as_slice::<u128>().to_vec();
+            let tail = self.bytes % 16;
+            if tail != 0 {
+                let mut last = [0u8; 16];
+                last[..tail].copy_from_slice(&self.as_slice::<u8>()[self.bytes - tail..]);
+                words.push(u128::from_ne_bytes(last));
+            }
+            *self = Self::own(words, self.bytes);
+        }
+    }
+
+    /// Bytes `from..from + bytes` of `this` as a buffer that reads them where they are, with no copy, when `from`
+    /// starts a word; `None` otherwise. They are copied once something writes to it ([`Self::as_mut_slice`]), and
+    /// `this`, shared, is copied before anything writes to it.
+    pub(crate) fn range(this: &Arc<Self>, from: usize, bytes: usize) -> Option<Self> {
+        if !from.is_multiple_of(16) || from + bytes > this.bytes {
             return None;
         }
-        let first = from / 16;
-        let words = self.words.get(first..first + bytes.div_ceil(16))?.to_vec();
-        Some(Self { words, bytes })
+        let (whole, first) = match &this.words {
+            Words::Own(_) => (Arc::clone(this), from / 16),
+            Words::Of(whole, first) => (Arc::clone(whole), first + from / 16),
+        };
+        // SAFETY: the word `first` is within the whole buffer's words: `from + bytes` bytes are within `this`, whose
+        // own are within the whole buffer's from the word it starts at.
+        let start = unsafe { whole.start.add(first) };
+        Some(Self {
+            words: Words::Of(whole, first),
+            start,
+            bytes,
+        })
     }
 
     /// Grows to `bytes`, zero-filling the new space.
     pub(crate) fn grow(&mut self, bytes: usize) {
         if bytes > self.bytes {
-            self.words.resize(bytes.div_ceil(16), 0);
+            self.unshare();
+            if let Words::Own(words) = &mut self.words {
+                words.resize(bytes.div_ceil(16), 0);
+                self.start = words.as_mut_ptr();
+            }
             self.bytes = bytes;
         }
     }
@@ -160,6 +236,7 @@ impl StringBuffer {
 #[cfg(test)]
 mod tests {
     use super::DataBuffer;
+    use std::sync::Arc;
 
     #[test]
     fn a_buffer_from_values_holds_them_and_zeroes_the_rest() {
@@ -174,5 +251,39 @@ mod tests {
         }
         let wide = DataBuffer::from_fn::<u128>(3, |i| u128::MAX - i as u128);
         assert_eq!(wide.as_slice::<u128>(), &[u128::MAX, u128::MAX - 1, u128::MAX - 2]);
+    }
+
+    /// A range reads its buffer's words where they are until it is written, and then neither sees the other's writes;
+    /// a range that grows reads zeros past its values, not the values that came after them.
+    #[test]
+    fn a_range_shares_words_until_written() {
+        let whole = Arc::new(DataBuffer::from_fn::<i32>(40, |i| i as i32 + 1));
+        let mut part = DataBuffer::range(&whole, 16, 6 * 4).expect("a range that starts a word");
+        assert_eq!(part.as_slice::<i32>(), &[5, 6, 7, 8, 9, 10]);
+        assert!(std::ptr::eq(
+            part.as_slice::<i32>().as_ptr(),
+            whole.as_slice::<i32>()[4..].as_ptr()
+        ));
+        let shared = Arc::new(part.clone());
+        let mut inner = DataBuffer::range(&shared, 16, 2 * 4).expect("a range of a range");
+        assert_eq!(inner.as_slice::<i32>(), &[9, 10]);
+        part.as_mut_slice::<i32>()[0] = -5;
+        assert_eq!(part.as_slice::<i32>(), &[-5, 6, 7, 8, 9, 10]);
+        assert_eq!(whole.as_slice::<i32>()[4], 5);
+        assert_eq!(inner.as_slice::<i32>(), &[9, 10]);
+        let copy = inner.clone();
+        inner.grow(4 * 4);
+        assert_eq!(inner.as_slice::<i32>(), &[9, 10, 0, 0]);
+        assert_eq!(copy.as_slice::<i32>(), &[9, 10]);
+        drop((shared, copy));
+        assert!(DataBuffer::range(&whole, 4, 4).is_none());
+        assert!(DataBuffer::range(&whole, 16, 40 * 4).is_none());
+        let mut whole = Arc::unwrap_or_clone(whole);
+        whole.as_mut_slice::<i32>()[0] = 100;
+        assert_eq!(whole.as_slice::<i32>()[..2], [100, 2]);
+        let mut grown = whole.clone();
+        grown.grow(64 * 4);
+        assert_eq!(grown.as_slice::<i32>()[38..42], [39, 40, 0, 0]);
+        assert_eq!(whole.as_slice::<i32>().len(), 40);
     }
 }

@@ -1,0 +1,95 @@
+//! The native format of plan fragments (`planner/fragment.rs`): with verification on, each plan is written, read back
+//! (its tables found in the catalog, its functions in the registry), written again to the same bytes, and the plan
+//! read back is what runs, with the same rows as the plan itself; a plan the format cannot hold yet runs as it is.
+
+use pintaildb::{Connection, Database};
+use pintaildb_core::planner::fragment::{take_counts, with_verification};
+
+fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
+    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut rows: Vec<Vec<String>> = (0..result.row_count())
+        .map(|row| {
+            (0..result.column_count())
+                .map(|column| {
+                    result
+                        .value(column, row)
+                        .try_to_string()
+                        .unwrap_or_else(|_| "NULL".into())
+                })
+                .collect()
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The rows of `sql` with and without verification, which must be the same, and whether its plan was read back.
+fn check(connection: &mut Connection, sql: &str) -> bool {
+    let expected = rows(connection, sql);
+    take_counts();
+    let read = with_verification(|| rows(connection, sql));
+    let (ok, unsupported) = take_counts();
+    assert_eq!(read, expected, "{sql}");
+    assert_eq!(ok + unsupported, 1, "{sql}: one plan");
+    ok == 1
+}
+
+const READ_BACK: &[&str] = &[
+    "SELECT * FROM t",
+    "SELECT id, v * 2 + 1, upper(s) FROM t WHERE v > 3 AND s LIKE 'a%'",
+    "SELECT g, count(*), sum(v), avg(v), min(s), max(d) FROM t GROUP BY g",
+    "SELECT g, count(DISTINCT v) FILTER (WHERE v > 2) FROM t GROUP BY ALL",
+    "SELECT * FROM t ORDER BY v DESC, id LIMIT 5 OFFSET 2",
+    "SELECT DISTINCT g FROM t",
+    "SELECT a.id, b.s FROM t a JOIN t b ON a.id = b.g WHERE a.v BETWEEN 2 AND 8",
+    "SELECT a.id FROM t a LEFT JOIN t b ON a.id = b.v AND a.g < b.g",
+    "SELECT id FROM t WHERE g IN (SELECT v FROM t WHERE v < 3)",
+    "SELECT id, CASE WHEN v < 3 THEN 'low' WHEN v < 7 THEN 'mid' ELSE 'high' END FROM t",
+    "SELECT CAST(v AS VARCHAR) || s, d + INTERVAL 1 DAY FROM t",
+    "SELECT g FROM t UNION SELECT v FROM t",
+    "SELECT g FROM t EXCEPT SELECT v FROM t",
+    "SELECT 42, 'x'",
+    "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) v(x, y)",
+    "SELECT * FROM range(10) r(i) WHERE i % 3 = 0",
+    "SELECT id, sum(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+    "WITH c AS MATERIALIZED (SELECT g, sum(v) s FROM t GROUP BY g) SELECT * FROM c a JOIN c b USING (g)",
+    "SELECT id, (SELECT max(v) FROM t b WHERE b.g = a.g) FROM t a",
+    "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5) SELECT * FROM r",
+];
+
+#[test]
+fn plans_read_back_from_their_fragments_give_the_same_rows() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i AS id, i % 4 AS g, i % 10 AS v, chr(97 + i % 5) || i AS s, \
+             DATE '2026-01-01' + i::INTEGER AS d FROM range(200) r(i)",
+        )
+        .unwrap();
+    let not_read: Vec<&str> = READ_BACK
+        .iter()
+        .copied()
+        .filter(|sql| !check(&mut connection, sql))
+        .collect();
+    assert!(not_read.is_empty(), "plans the format could not hold: {not_read:#?}");
+}
+
+#[test]
+fn a_plan_the_format_cannot_hold_runs_as_it_is() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("CREATE SEQUENCE seq").unwrap();
+    connection.query("CREATE TABLE t AS SELECT 1 AS x").unwrap();
+    // a sequence is state of the process: the plan is not written, and runs
+    take_counts();
+    with_verification(|| connection.query("SELECT nextval('seq') FROM t").unwrap());
+    assert_eq!(take_counts(), (0, 1));
+    // so are writes
+    with_verification(|| connection.query("INSERT INTO t VALUES (2)").unwrap());
+    assert_eq!(take_counts(), (0, 1));
+    assert_eq!(
+        rows(&mut connection, "SELECT count(*) FROM t"),
+        vec![vec!["2".to_string()]]
+    );
+}
