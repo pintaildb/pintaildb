@@ -35,7 +35,7 @@ defaults:
 
 jobs:
   build:
-    name: build ${{ matrix.target }}
+    name: build ${{ matrix.archive || matrix.target }}
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +43,13 @@ jobs:
           # 22.04: binaries built on a glibc run on that one and later, so the oldest supported runner reaches the most systems
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+          # The same for x86-64-v3 processors (AVX2, BMI2, FMA: Intel since 2013, AMD since 2015), for every loop rather
+          # than for the few that pick an AVX2 copy at run time. It stops at once on an older processor; install.sh
+          # takes it only where /proc/cpuinfo has all of v3.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: x86_64-v3-unknown-linux-gnu
+            rustflags: -C target-cpu=x86-64-v3
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
           - os: macos-latest
@@ -67,12 +74,15 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.archive || matrix.target }}
+      # RUSTFLAGS reaches only the code built for --target, not the build scripts that run on the runner
       - run: cargo build --release --locked --target ${{ matrix.target }} -p pintaildb-cli -p pintaildb-capi
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
       - name: Package
         run: |
           out="target/${{ matrix.target }}/release"
-          name="pintaildb-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="pintaildb-${GITHUB_REF_NAME}-${{ matrix.archive || matrix.target }}"
           # The static library has an archive of its own, as large as the rest together: few need it
           static="$name-static"
           mkdir -p "$name/bin" "$name/lib" "$static/lib"
@@ -108,14 +118,14 @@ jobs:
           ls -l "$name".* "$static".*
       - name: Smoke test the packaged shell
         run: |
-          shell="pintaildb-${GITHUB_REF_NAME}-${{ matrix.target }}/bin/pintaildb"
+          shell="pintaildb-${GITHUB_REF_NAME}-${{ matrix.archive || matrix.target }}/bin/pintaildb"
           result=$(echo "SELECT 40 + 2 AS answer;" | "$shell" -csv)
           echo "$result"
           echo "$result" | tr -d '\r' | grep -qx 42
       - uses: actions/upload-artifact@v4
         with:
           retention-days: 1
-          name: ${{ matrix.target }}
+          name: ${{ matrix.archive || matrix.target }}
           path: |
             pintaildb-*.tar.xz
             pintaildb-*.zip
@@ -147,8 +157,11 @@ jobs:
           ```
 
           Or unpack the archive for your system and put `bin/` on your `PATH`. The archives whose names end in `-static`
-          have only the static C library, for linking it into your own program. The macOS and Windows binaries are not
-          signed with a developer certificate yet, so the system warns the first time:
+          have only the static C library, for linking it into your own program. On Linux, the archives named
+          `x86_64-v3` are built for x86-64 processors with AVX2 (Intel since 2013, AMD since 2015) and are faster on
+          them; the plain `x86_64` ones run on any x86-64, and `install.sh` picks the one your processor runs. The
+          macOS and Windows binaries are not signed with a developer certificate yet, so the system warns the first
+          time:
 
           - **macOS**: remove the quarantine flag the browser set before you run it:
             `xattr -dr com.apple.quarantine pintaildb-*-apple-darwin`
