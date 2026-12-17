@@ -57,6 +57,11 @@
 
 ### Performance
 
+- A SEMI, ANTI or MARK hash join on equalities keeps one build row of each key that each thread sends: its probe only
+  asks whether a key is there. A thread stops looking once a sample of its rows is mostly distinct keys, or it has
+  seen 65,536 keys; rows with a NULL key are all kept, as a multi-column MARK join compares them column by column.
+  TPC-DS Q14, whose INTERSECT builds from 860,000 rows of about 3,800 keys: 257 -> 220 ms at 1 thread, 103 -> 97 at 8
+  (cycles 0.91); its semi join takes 19 ms of the threads' time instead of 63 (phase 690).
 - `round`, `floor`, `ceil` and `trunc` of a DOUBLE, and `round_even` and `trunc` to a number of digits, work on the
   column's numbers rather than a value at a time. A sum of `round(trip_distance)` over 47 M taxi trips went from
   219 ms to 49 ms.
