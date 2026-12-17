@@ -79,6 +79,10 @@
 
 ### Performance
 
+- A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
+  table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
+  the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a
+  million groups on an M1 Pro: 1.05 s → 0.37 s, and system time 1.7 s → 0.2 s, as fewer rows reach the merge (phase 724).
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
