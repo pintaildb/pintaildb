@@ -61,6 +61,12 @@
 
 ### Performance
 
+- A hash join builds faster on keys that are mostly distinct, as those of a key column. A build on one thread puts
+  its keys in the 64 partitions of their hash, as a parallel build does, so that each partition's table fits in the
+  caches; a partition whose keys all differ takes its rows in the order they came, without counting and placing them
+  again; and each key is hashed once, when it is made, and keeps its hash to the partition's table. A join of
+  600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread; TPC-DS Q78 about 15% fewer
+  cycles at 1 thread (phase 696).
 - A SEMI, ANTI or MARK hash join on equalities keeps one build row of each key that each thread sends: its probe only
   asks whether a key is there. A thread stops looking once a sample of its rows is mostly distinct keys, or it has
   seen 65,536 keys; rows with a NULL key are all kept, as a multi-column MARK join compares them column by column.
