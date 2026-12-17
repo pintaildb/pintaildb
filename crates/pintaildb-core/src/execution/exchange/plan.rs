@@ -1,11 +1,11 @@
 //! The physical plan of the exchanges the distributed planner placed (`optimizer/distribute.rs`), in one process.
 //!
 //! A gather exchange is the root of a set of fragments. Below it, the operators down to the split exchanges (hash,
-//! round robin) at its frontier make a region, which runs once for each partition of those exchanges: each copy reads
-//! its partition through a placeholder exchange ([`ExchangeSource`]), bound here to the fragments' transport. What
-//! each split exchange splits is planned the same way, as a region of its own, so a plan of several stages (partial
-//! aggregates over a split, a shuffle by the groups, final aggregates) makes one set of fragments, every one of which
-//! writes one exchange: [`PhysicalFragmentGather`] runs them all at once and reads the gather.
+//! round robin, broadcast) at its frontier make a region, which runs once for each partition of those exchanges: each
+//! copy reads its partition through a placeholder exchange ([`ExchangeSource`]), bound here to the fragments'
+//! transport. What each split exchange splits is planned the same way, as a region of its own, so a plan of several
+//! stages (partial aggregates over a split, a shuffle by the groups, final aggregates) makes one set of fragments, every
+//! one of which writes one exchange: [`PhysicalFragmentGather`] runs them all at once and reads the gather.
 //!
 //! A scan the planner split ([`LogicalOperatorKind::ScanSplit`]) makes its region run once for each partition too,
 //! each copy reading its share of the scan ([`PhysicalScanSplit`]).
@@ -189,6 +189,7 @@ impl Fragments {
             ExchangePartitioning::Gather => return,
             ExchangePartitioning::Hash(keys) => Partitioning::Hash(keys.clone()),
             ExchangePartitioning::RoundRobin => Partitioning::RoundRobin,
+            ExchangePartitioning::Broadcast => Partitioning::Broadcast,
         };
         let partitions = *partitions;
         debug_assert!(region_partitions.is_none_or(|p| p == partitions));
