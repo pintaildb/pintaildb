@@ -354,6 +354,8 @@ struct OpenTransactions {
 /// `ClientContextFileOpener`: the settings of a connection the file systems read, by name, and its secrets.
 struct SettingsOpener {
     settings: Vec<(String, Value)>,
+    /// those of the settings the file systems ask about that the connection set (`TryGetCurrentUserSetting`)
+    user_settings: Vec<(String, Value)>,
     /// the database whose secrets the connection sees; weak, as the opener lives in the statement's thread-locals and
     /// must not keep a closed database alive, nor drop one when the thread ends
     db: std::sync::Weak<DatabaseInstance>,
@@ -370,6 +372,13 @@ struct SettingsOpener {
 impl pintaildb_common::file_system::FileOpener for SettingsOpener {
     fn setting(&self, name: &str) -> Option<Value> {
         self.settings
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+
+    fn user_setting(&self, name: &str) -> Option<Value> {
+        self.user_settings
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
@@ -641,6 +650,7 @@ impl DatabaseInstance {
 
     pub fn new() -> Arc<Self> {
         pintaildb_core::function::json::register_projjson_parser();
+        register_fragment_functions();
         Arc::new(Self::with_file_access(None))
     }
 
@@ -866,6 +876,7 @@ impl DatabaseInstance {
     /// `open_file` with what `ATTACH` can ask for.
     pub fn open_with(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
         pintaildb_core::function::json::register_projjson_parser();
+        register_fragment_functions();
         let read_only = options.read_only;
         if !options.pintaildb_type && storage::is_open_file(path) {
             return Self::open_data_file(path, options);
@@ -1590,6 +1601,11 @@ fn unknown_pragma(name: &str) -> Option<Error> {
         ErrorKind::Catalog,
         format!("Pragma Function with name {name} does not exist!"),
     ))
+}
+
+/// Lets plan fragments name the functions the optimizer makes (`planner::fragment::register_functions`).
+fn register_fragment_functions() {
+    pintaildb_core::planner::fragment::register_functions(pintaildb_core::optimizer::internal_function);
 }
 
 const NO_OP_PRAGMAS: &[&str] = &[
@@ -2711,10 +2727,22 @@ impl ClientContext {
         let names = std::iter::empty::<&str>();
         #[cfg(feature = "azure")]
         let names = names.chain(pintaildb_azure::SETTINGS.iter().map(|setting| setting.name));
+        #[cfg(feature = "httpfs")]
+        let user_names = pintaildb_httpfs::USER_SETTINGS;
+        #[cfg(not(feature = "httpfs"))]
+        let user_names: &[&str] = &[];
+        let user_settings = {
+            let global = self.home.settings.read();
+            user_names
+                .iter()
+                .filter_map(|name| Some((name.to_string(), settings::user_setting(name, &global, &self.settings)?)))
+                .collect()
+        };
         SettingsOpener {
             settings: names
                 .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
                 .collect(),
+            user_settings,
             db: Arc::downgrade(&self.home),
             secret_settings: self.secret_settings(),
             connection_secrets: self.connection_secrets.clone(),
@@ -4800,6 +4828,73 @@ impl ClientContext {
             database.transactions.lock().open.remove(&self.id);
         }
         self.db.transactions.lock().open.remove(&self.id);
+    }
+
+    /// `plan` written as a plan fragment and read back (`planner::fragment::round_trip`), each of its tables found by
+    /// name in the catalog of this connection that holds it, and the very table the plan had; a plan the format cannot
+    /// hold yet stays as it is, and so does one with a table no catalog finds by its name.
+    fn verify_fragment(
+        &self,
+        plan: pintaildb_core::planner::logical::LogicalOperator,
+    ) -> Result<pintaildb_core::planner::logical::LogicalOperator> {
+        use pintaildb_core::planner::fragment;
+        type Key = (String, String, String);
+        // the catalogs this connection sees: its transaction's forks, its database's, and those attached
+        let mut candidates = vec![self.catalog(), self.db.catalog.clone(), self.home.catalog.clone()];
+        if let Some(transaction) = &self.transaction {
+            candidates.extend(transaction.forks.iter().map(|(_, fork)| fork.catalog.clone()));
+        }
+        candidates.extend(self.home.attached.read().values().map(|db| db.catalog.clone()));
+        let mut found: HashMap<Key, (Arc<Catalog>, Arc<pintaildb_core::catalog::TableCatalogEntry>)> = HashMap::new();
+        for table in fragment::tables(&plan) {
+            let key = (table.catalog.clone(), table.schema.clone(), table.name.clone());
+            if let Some((_, other)) = found.get(&key) {
+                if Arc::ptr_eq(other, &table) {
+                    continue;
+                }
+                // tables of attached databases can share all three names: a fragment can't tell them apart yet
+                fragment::not_written(&format!(
+                    "{} two tables named {}.{}.{}",
+                    fragment::UNSUPPORTED,
+                    table.catalog,
+                    table.schema,
+                    table.name
+                ));
+                return Ok(plan);
+            }
+            let holder = candidates.iter().find(|catalog| {
+                catalog
+                    .get_table(Some(&table.schema), &table.name)
+                    .is_ok_and(|entry| Arc::ptr_eq(&entry, &table))
+            });
+            let Some(holder) = holder else {
+                fragment::not_written(&format!(
+                    "{} the table {} that no catalog finds by its name",
+                    fragment::UNSUPPORTED,
+                    table.name
+                ));
+                return Ok(plan);
+            };
+            found.insert(key, (holder.clone(), table));
+        }
+        let lookup: fragment::TableLookup = Arc::new(move |catalog: &str, schema: &str, name: &str| {
+            let key = (catalog.to_string(), schema.to_string(), name.to_string());
+            let (holder, original) = found
+                .get(&key)
+                .ok_or_else(|| Error::new(ErrorKind::Catalog, format!("Catalog \"{catalog}\" does not exist!")))?;
+            let entry = holder.get_table(Some(schema), name)?;
+            if !Arc::ptr_eq(original, &entry) {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    format!("the catalog finds another table than the plan's for {catalog}.{schema}.{name}"),
+                ));
+            }
+            Ok(entry)
+        });
+        Ok(match fragment::round_trip(&plan, lookup)? {
+            fragment::RoundTrip::Read(read) => *read,
+            fragment::RoundTrip::Unsupported(_) => plan,
+        })
     }
 
     /// The catalog that statements of this connection use: the fork of the transaction, or the
@@ -8028,6 +8123,12 @@ impl ClientContext {
                  preserve_insertion_order=false. Add an ORDER BY to make the result deterministic.",
             )?;
         }
+        // `PINTAILDB_VERIFY_FRAGMENTS`: the plan runs as a worker would read it from its fragment
+        let plan = if pintaildb_core::planner::fragment::verify_enabled() {
+            self.verify_fragment(plan)?
+        } else {
+            plan
+        };
         let creating = profiling.map(|_| std::time::Instant::now());
         let plan = create_plan(plan);
         let physical = profiling.map(|_| std::time::Instant::now());

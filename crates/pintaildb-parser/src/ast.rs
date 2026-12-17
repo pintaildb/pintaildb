@@ -194,7 +194,7 @@ impl Display for QualifiedName {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ComparisonOp {
     Equal,
     NotEqual,
@@ -376,7 +376,7 @@ impl FunctionExpr {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WindowBoundary {
     Invalid,
     UnboundedPreceding,
@@ -392,7 +392,7 @@ pub enum WindowBoundary {
     ExprFollowingGroups,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WindowExclude {
     NoOther,
     CurrentRow,
@@ -1134,7 +1134,7 @@ fn fmt_operator(op: OperatorType, children: &[Expr], f: &mut Formatter<'_>) -> f
 // Query nodes, table references and statements
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum JoinType {
     Inner,
     Left,
@@ -1208,7 +1208,7 @@ pub struct JoinRef {
     pub ranking_expression: Option<Box<Expr>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SampleMethod {
     System,
     Bernoulli,
@@ -1226,7 +1226,7 @@ impl SampleMethod {
 }
 
 /// `SampleOptions`; the size is the rendered value (a DOUBLE percentage or a BIGINT row count).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SampleOptions {
     pub sample_size: String,
     pub is_percentage: bool,
@@ -1266,7 +1266,7 @@ pub enum TableRefKind {
 /// `QueryLocation`: the byte offset in the query that a node starts at, and how many bytes it spans, for error
 /// positions. Two nodes are equal whatever their locations are (`TableRef::Equals` leaves it out), and their debug
 /// text leaves it out too, as code compares expressions by it.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct QueryLocation(pub Option<usize>, pub usize);
 
 impl fmt::Debug for QueryLocation {
@@ -3538,14 +3538,14 @@ impl Display for PivotRef {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum MergeCondition {
     WhenMatched,
     WhenNotMatchedBySource,
     WhenNotMatchedByTarget,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MergeActionType {
     Update,
     Delete,

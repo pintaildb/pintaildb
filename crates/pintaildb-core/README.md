@@ -334,6 +334,7 @@ Every source file, by module.
 | `planner/collation.rs` | Collations (`nocase`, `noaccent`, `nfc`, ICU): `push_collation`, `apply_collations`, `CollationType`. |
 | `planner/column_binding_resolver.rs` | `resolve_column_bindings`: column bindings into positions in each operator's input chunk. |
 | `planner/delim_join_cte.rs` | `rewrite_delim_joins`: a flattened subquery's duplicate-eliminated join as materialized CTEs. |
+| `planner/fragment.rs` | Plan fragments in their native format: `write_fragment` and `read_fragment` (serde, postcard), with tables found by name, scalar functions by their overload or bound again from their children, and shared rows by id; `round_trip` checks a plan against its fragment (`PINTAILDB_VERIFY_FRAGMENTS`). |
 | `planner/sql_export.rs` | `export_plan`, `export_query`: `EXPLAIN (SQL)`, SQL that computes what an optimized plan computes. |
 | `planner/statement_names.rs` | `for_each_table_name`, `referenced_names`, `body_dependencies`: the table names a parsed statement refers to. |
 | `planner/subquery.rs` | `flatten_subqueries`: correlated subqueries as duplicate-eliminated joins with `DelimGet`. |

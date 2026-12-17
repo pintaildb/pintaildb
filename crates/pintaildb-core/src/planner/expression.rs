@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// A column of a logical operator's output (`ColumnBinding`): which table index produced it,
 /// and its position there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ColumnBinding {
     pub table_index: usize,
     pub column_index: usize,
@@ -43,7 +43,7 @@ impl fmt::Display for ColumnBinding {
 }
 
 /// The operators of `BoundOperatorExpression` that slice 1 binds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BoundOperator {
     Not,
     IsNull,
@@ -68,7 +68,7 @@ impl BoundOperator {
 }
 
 /// What a subquery asks of its rows (`SubqueryType`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SubqueryKind {
     /// its only value
     Scalar,
@@ -117,14 +117,14 @@ pub struct SubqueryResult {
 }
 
 /// What a call of a sequence function does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SequenceOp {
     Next,
     Current,
     Set,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum BoundExprKind {
     /// `BoundConstantExpression`.
     Constant(Value),
@@ -145,16 +145,23 @@ pub enum BoundExprKind {
     /// A dynamic filter a hash join pushes into a scan below its probe side (`JoinFilterPushdown`):
     /// whether `child` can equal a key of the build side. Until the build side is done, or when
     /// it lets most rows through, every row passes.
+    #[serde(skip_serializing)]
     JoinFilter {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         child: Box<BoundExpr>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         filter: Arc<crate::execution::join_filter::JoinFilter>,
         /// a NULL of `child` passes: it is a value a cast failed on, for the query to fail on
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         keep_null: bool,
     },
     /// The dynamic filter a Top-N pushes into a scan (`TopN::PushdownDynamicFilters`): whether `child`, the sort
     /// key, can be among the first rows. Until the Top-N has a boundary every row passes.
+    #[serde(skip_serializing)]
     TopNFilter {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         child: Box<BoundExpr>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         filter: Arc<crate::execution::join_filter::TopNFilter>,
     },
     /// `BoundCastExpression` to the expression's return type.
@@ -193,24 +200,34 @@ pub enum BoundExprKind {
     },
     /// `nextval`, `currval` or `setval` with the sequence bound (`NextvalBindData`); `arguments`
     /// are the ones after its name. It changes state, so it never folds.
+    #[serde(skip_serializing)]
     Sequence {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         op: SequenceOp,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         sequence: Arc<SequenceCatalogEntry>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         arguments: Vec<BoundExpr>,
         /// the sequence is stored in a database file older than v2.0.0, which derives the last value from the
         /// counter, so the counter of an exhausted sequence cannot move out of its range
         /// (`SequenceCatalogEntry::GetExhaustedCounter`)
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         counter_derives_last_value: bool,
     },
     /// A subquery; `child` is what ANY compares with its rows, and `correlated` the values of
     /// `subquery.correlated` for a row of this query.
+    #[serde(skip_serializing)]
     Subquery {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         subquery: Arc<BoundSubquery>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         child: Option<Box<BoundExpr>>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         correlated: Vec<BoundExpr>,
     },
     /// `BoundFunctionExpression` of a scalar function; the children have its argument types.
     Function {
+        #[serde(with = "crate::planner::fragment::scalar")]
         function: Arc<ScalarFunction>,
         children: Vec<BoundExpr>,
         is_operator: bool,
@@ -219,15 +236,18 @@ pub enum BoundExprKind {
     /// starts UNKNOWN and is what a cast applied to it makes it ([`BoundExpr::cast_to`]); `data` is the type all
     /// occurrences of the parameter share (`BoundParameterData::return_type`). Only binding while preparing makes
     /// one; anything that evaluates it sees a NULL of its type.
+    #[serde(skip_serializing)]
     Parameter {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         identifier: String,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         data: Arc<Mutex<LogicalType>>,
     },
 }
 
 /// An aggregate of a query (`BoundAggregateExpression`); expressions refer to its result
 /// through a column of the aggregate's table index.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BoundAggregate {
     pub function: Arc<AggregateFunction>,
     pub return_type: LogicalType,
@@ -346,7 +366,7 @@ pub(crate) fn icu_monotone(name: &str, children: &[BoundExpr], types: &[LogicalT
 }
 
 /// What a lambda function does with its lambda.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LambdaKind {
     Transform,
     Filter,
@@ -354,7 +374,7 @@ pub enum LambdaKind {
 }
 
 /// What a window computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WindowFunction {
     Aggregate,
     RowNumber,
@@ -372,7 +392,7 @@ pub enum WindowFunction {
 }
 
 /// `BoundWindowExpression`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BoundWindow {
     pub function: WindowFunction,
     /// With `WindowFunction::Aggregate`.
@@ -425,6 +445,7 @@ impl BoundWindow {
 pub const COMPRESSED_MATERIALIZATION_CAST: &str = "__internal_compressed_materialization_cast";
 
 /// A bound expression (`Expression`).
+/// Its serde form is in `planner::fragment`, which binds a function that its binder made again from its children.
 #[derive(Debug, Clone)]
 pub struct BoundExpr {
     pub kind: BoundExprKind,
