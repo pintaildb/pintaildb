@@ -52,6 +52,8 @@
   it samples for the schema (`files_to_sniff`, `maximum_sample_files`), and `SELECT * FROM
   read_csv('s3://bucket/**/*.csv') LIMIT 10` lists only the first page. `read_json` takes a file as GeoJSON when the
   first file's name says so, as C++ does, where any file's name did.
+- A `read_parquet` scan of an S3 glob on several threads reads files while the glob is still listed, as C++
+  does. Before, it listed the whole glob and read every file's footer before its first row.
 
 ### Performance
 
@@ -342,6 +344,10 @@
 
 ### Fixes
 
+- A deep query plan overflowed the stack of a thread with Rust's default 2 MiB when its physical operators were made:
+  each level of the plan took 8 KB there, and a chain of 48 EXCEPTs (237 levels) crashed the process, as the corpus
+  file `join_order_deep_setop_chain.test` did. A level now takes about a third of that: 64 EXCEPTs plan on 2 MiB, and
+  200 on the 8 MiB of a main thread (phase 684).
 - `dynamic_or_filter_threshold` and `join_filter_pushdown` in `disabled_optimizers` were kept for the whole process,
   whichever connection had planned last: a connection's setting could change the join filters of another
   connection, or of another database, planning at the same time. Each connection now plans with its own threshold, and
