@@ -989,6 +989,78 @@ fn unpack_alp_runs_vbmi_of<const W: usize, const FACTOR: bool>(
     }
 }
 
+/// [`unpack_alp_runs_vbmi`] to floats: the frame added in 64-bit lanes, turned into floats eight at a time
+/// (`vcvtqq2ps`, one rounding, as `as f32`), and multiplied by `factor` (where it is not 1) and then `fraction` in
+/// sixteen 32-bit lanes, in the order [`AlpFloat::decode`] does them for `f32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_alp_runs_vbmi_f32(
+    packed: &[u8],
+    packed_width: usize,
+    frame: u64,
+    factor: f32,
+    fraction: f32,
+    out: &mut [f32],
+) {
+    macro_rules! widths {
+        ($($bits:literal)*) => {
+            match (packed_width, factor == 1.0) {
+                $(($bits, true) => unpack_alp_runs_vbmi_f32_of::<$bits, false>(packed, frame, factor, fraction, out),
+                ($bits, false) => unpack_alp_runs_vbmi_f32_of::<$bits, true>(packed, frame, factor, fraction, out),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25);
+}
+
+/// [`unpack_alp_runs_vbmi_f32`] of values of `W` bits; without the product by `factor` where it is 1 (not `FACTOR`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_alp_runs_vbmi_f32_of<const W: usize, const FACTOR: bool>(
+    packed: &[u8],
+    frame: u64,
+    factor: f32,
+    fraction: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let (runs, _) = out.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
+    assert!(W <= MAX_LANE_WIDTH && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    let (bytes, shifts) = const { vbmi_shuffle::<W>() };
+    let read = const { 15 * W / 8 + 4 };
+    let load: u64 = (1 << read) - 1;
+    // SAFETY: the processor has AVX-512 F, BW, DQ and VBMI, as this function is compiled for. The reads are those of
+    // `unpack_runs_vbmi_of`, which the assertion checked the same way. Run `r` writes its 32 floats, the array `run`,
+    // sixteen at a time from `16 * half` with `half` 0 or 1: they end at 32. Neither the loads nor the stores need
+    // alignment.
+    unsafe {
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi32(((1u64 << W) - 1) as i32);
+        let frame = _mm512_set1_epi64(frame as i64);
+        let (factor, fraction) = (_mm512_set1_ps(factor), _mm512_set1_ps(fraction));
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr();
+            for half in 0..2 {
+                let packed = _mm512_maskz_loadu_epi8(load, source.add(2 * W * half).cast());
+                let values = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(index, packed), shift), mask);
+                let low = _mm512_add_epi64(_mm512_cvtepu32_epi64(_mm512_castsi512_si256(values)), frame);
+                let high = _mm512_add_epi64(_mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64::<1>(values)), frame);
+                let low = _mm512_castps256_ps512(_mm512_cvtepi64_ps(low));
+                let mut floats = _mm512_insertf32x8::<1>(low, _mm512_cvtepi64_ps(high));
+                if FACTOR {
+                    floats = _mm512_mul_ps(floats, factor);
+                }
+                _mm512_storeu_ps(target.add(16 * half), _mm512_mul_ps(floats, fraction));
+            }
+        }
+    }
+}
+
 /// [`unpack_runs`] of values of `W` bits to `SIZE` bytes (4 or 8), each the sum of `carry`, the values up to it and
 /// `frame` for each of them. Gives the last one.
 #[cfg(target_arch = "aarch64")]
@@ -3027,6 +3099,23 @@ impl AlpFloat for f32 {
     fn decode(encoded: i64, factor: i64, exponent: usize) -> Self {
         encoded as f32 * factor as f32 * ALP_FRAC_F32[exponent]
     }
+    #[cfg(target_arch = "x86_64")]
+    fn decode_runs(
+        packed: &[u8],
+        bit_width: usize,
+        frame: u64,
+        factor: i64,
+        exponent: usize,
+        out: &mut [Self],
+    ) -> bool {
+        if !has_avx512_vbmi() {
+            return false;
+        }
+        // SAFETY: the processor has the AVX-512 and VBMI features `unpack_alp_runs_vbmi_f32` is compiled for, as
+        // just checked.
+        unsafe { unpack_alp_runs_vbmi_f32(packed, bit_width, frame, factor as f32, ALP_FRAC_F32[exponent], out) };
+        true
+    }
     fn from_le(bytes: &[u8]) -> Self {
         f32::from_le_bytes(bytes.try_into().expect("4 bytes"))
     }
@@ -3940,10 +4029,20 @@ mod tests {
             assert_eq!(one_by_one, data, "{} doubles one by one", values.len());
             let floats: Vec<u8> = values.iter().flat_map(|&value| (value as f32).to_le_bytes()).collect();
             let mut scanned = Vec::new();
+            let mut one_by_one = Vec::new();
             for (segment, count) in crate::storage::encode::encode_alp(&floats, 4, 262_144, true) {
                 scan_alp(&segment, count, 4, &mut scanned).unwrap();
+                // as the doubles: without the runs that VBMI unpacks at once
+                let mut singles = [0f32; ALP_VECTOR_SIZE];
+                let mut encoded = vec![0; ALP_VECTOR_BYTES];
+                for vector in alp_vectors(&segment, count, 4, "ALP").unwrap() {
+                    let (rows, vector) = vector.unwrap();
+                    decode_alp_vector_runs(vector, rows, &mut singles[..rows], &mut encoded, false).unwrap();
+                    one_by_one.extend(singles[..rows].iter().flat_map(|value| value.to_le_bytes()));
+                }
             }
             assert_eq!(scanned, floats, "{} floats", values.len());
+            assert_eq!(one_by_one, floats, "{} floats one by one", values.len());
         }
     }
 
