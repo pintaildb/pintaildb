@@ -552,7 +552,11 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
                 let projected = columns.iter().map(|&c| names.get(c).cloned().unwrap_or_default());
                 info.extend(entry("Projections", lines(projected)));
             }
-            info.extend(file_filter_info(&scan.file_filters, scan.files.len(), scan.total_files));
+            info.extend(file_filter_info(
+                &scan.file_filters,
+                scan.files.known().len(),
+                scan.total_files,
+            ));
             info
         }
         K::JsonScan { scan, .. } => {
@@ -562,7 +566,11 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
                 let projected = columns.iter().map(|&c| names.get(c).cloned().unwrap_or_default());
                 info.extend(entry("Projections", lines(projected)));
             }
-            info.extend(file_filter_info(&scan.file_filters, scan.files.len(), scan.total_files));
+            info.extend(file_filter_info(
+                &scan.file_filters,
+                scan.files.known().len(),
+                scan.total_files,
+            ));
             info
         }
         K::Get {

@@ -10,7 +10,8 @@ use super::table_functions::{named_argument, parse_select};
 use super::{Binder, Binding, BoundStatement, StatementReturnType, binder_error};
 use crate::catalog::{ColumnDefinition, OnCreateConflict, TableCatalogEntry, TableOrView};
 use crate::execution::csv::{
-    CsvFile, CsvReadOptions, CsvRejects, CsvScanData, CsvWriteOptions, hive_parts, new_line_identifier, read_csv_file,
+    CsvFile, CsvFiles, CsvReadOptions, CsvRejects, CsvScanData, CsvWriteOptions, hive_parts, new_line_identifier,
+    read_csv_file,
 };
 use crate::execution::csv_sniffer::{Parsing, Sniffed, can_cast, sniff};
 use crate::execution::csv_state_machine::NewLine;
@@ -260,11 +261,6 @@ pub(super) fn file_list(value: &Value, function: &str) -> Result<Vec<(String, bo
     }
 }
 
-/// The files of `pattern`, or the file itself when it is taken as it is (`GlobMultiFileList::ExpandNextPath`).
-pub(super) fn expand_file(pattern: &str, literal: bool, extension: &str) -> Result<Vec<String>> {
-    file_system::expand_file(pattern, literal, extension)
-}
-
 /// The named parameters of `read_csv` (`ReadCSVAddNamedParameters` and `MultiFileReader::AddParameters`),
 /// and the `force_match` of `sniff_csv`: an option outside them is not one of the function's.
 fn is_csv_named_parameter(function: &str, option: &str) -> bool {
@@ -379,7 +375,8 @@ fn new_line(value: &str) -> Result<String> {
 /// The arguments of `read_csv`.
 #[derive(Default)]
 struct CsvArguments {
-    files: Vec<String>,
+    /// the files, found as they are asked for
+    files: crate::execution::multi_file::FileList,
     /// what `BaseCSVData::Finalize` finds wrong with the options, which C++ checks once the file is sniffed
     finalize_error: Option<Error>,
     options: CsvReadOptions,
@@ -1016,19 +1013,13 @@ impl Binder<'_> {
             ));
         }
         let patterns = paths.ok_or_else(|| binder_error(format!("{name} requires a file name")))?;
-        for (pattern, literal) in &patterns {
+        for (pattern, _) in &patterns {
             self.check_file_access(pattern)?;
-            let found = expand_file(pattern, *literal, "csv")?;
-            if found.is_empty() && !result.allow_empty {
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!("No files found that match the pattern \"{pattern}\""),
-                ));
-            }
-            result.files.extend(found);
         }
-        // `MultiFileReader::CreateFileList`: an empty list names no file
-        if result.files.is_empty() && !result.allow_empty {
+        // `MultiFileReader::CreateFileList`: the files are found as they are asked for, the first one here
+        result.files = crate::execution::multi_file::FileList::lazy(patterns, "csv", result.allow_empty);
+        // an empty list names no file
+        if result.files.first()?.is_none() && !result.allow_empty {
             return Err(Error::new(
                 ErrorKind::Io,
                 format!("{name} needs at least one file to read"),
@@ -1165,15 +1156,17 @@ impl Binder<'_> {
         let required = arguments.options.sample_size;
         let mut total = first.lines_sniffed;
         let mut best_rows = rows_read(first);
-        let count = arguments.files.len().min(arguments.files_to_sniff);
         // `CSVSchemaDiscovery`: files that are all empty leave no schema at all
         let mut all_empty = first.lines_sniffed == 0;
         let mut sniffed_files = 1;
-        for path in arguments.files.iter().take(count).skip(1) {
+        for at in 1..arguments.files_to_sniff {
             if total >= required {
                 break;
             }
-            let (file, data) = Self::csv_sniff(arguments, path)?;
+            let Some(path) = arguments.files.get(at)? else {
+                break;
+            };
+            let (file, data) = Self::csv_sniff(arguments, &path)?;
             sniffed_files += 1;
             total += file.lines_sniffed;
             all_empty &= file.lines_sniffed == 0;
@@ -1213,10 +1206,11 @@ impl Binder<'_> {
         if self.copy_from {
             arguments.call = None;
         }
+        let one_scan_each = arguments.schema.is_some() && !arguments.union_by_name && arguments.files.count(2)?.0 > 1;
         match arguments.schema.take() {
             // each file is mapped onto the schema by the names of its own columns: one scan of each
-            Some(schema) if arguments.files.len() > 1 && !arguments.union_by_name => {
-                let files = std::mem::take(&mut arguments.files);
+            Some(schema) if one_scan_each => {
+                let files = arguments.files.all()?;
                 let mut children = Vec::with_capacity(files.len());
                 for file in files {
                     let mut arguments = self.csv_arguments(&name, call)?;
@@ -1224,7 +1218,7 @@ impl Binder<'_> {
                         arguments.call = None;
                     }
                     arguments.schema = None;
-                    arguments.files = vec![file];
+                    arguments.files = crate::execution::multi_file::FileList::new(vec![file]);
                     children.push(self.bind_csv_with_schema(&name, arguments, &schema, table_ref)?);
                 }
                 Ok(self.union_schema_scans(children))
@@ -1376,18 +1370,19 @@ impl Binder<'_> {
         table_ref: &TableRef,
     ) -> Result<LogicalOperator> {
         let name = name.to_string();
-        if arguments.files.is_empty() {
+        let Some(first_path) = arguments.files.first()? else {
             return self.bind_empty_csv(table_ref, &name, arguments);
-        }
-        let (first, first_data) = Self::csv_sniff(&arguments, &arguments.files[0])?;
+        };
+        let (first, first_data) = Self::csv_sniff(&arguments, &first_path)?;
         let (mut names, mut types) = (first.names.clone(), first.types.clone());
         let first_formats = (first.date_format.clone(), first.timestamp_format.clone());
         let first_mismatch = first.mismatch.clone();
-        let mut files = Vec::with_capacity(arguments.files.len());
-        if arguments.union_by_name {
-            // `UnionByName::UnionCols`: all the columns, each with a type all its files fit
+        let files = if arguments.union_by_name {
+            // `UnionByName::UnionCols`: all the columns, each with a type all its files fit, which sniffs every file
+            let paths = arguments.files.all()?;
+            let mut files = Vec::with_capacity(paths.len());
             let mut sniffed = vec![first];
-            for path in &arguments.files[1..] {
+            for path in &paths[1..] {
                 let (file, _) = Self::csv_sniff(&arguments, path)?;
                 for (column, ty) in file.names.iter().zip(&file.types) {
                     match names.iter().position(|n| n.eq_ignore_ascii_case(column)) {
@@ -1412,7 +1407,7 @@ impl Binder<'_> {
                     *ty = LogicalType::VARCHAR;
                 }
             }
-            for (path, file) in arguments.files.iter().zip(sniffed) {
+            for (path, file) in paths.iter().zip(sniffed) {
                 let mapping = names
                     .iter()
                     .map(|column| file.names.iter().position(|n| n.eq_ignore_ascii_case(column)))
@@ -1427,23 +1422,26 @@ impl Binder<'_> {
                     mapping,
                 });
             }
+            CsvFiles::each(files)
         } else {
             if arguments.columns.is_none() {
                 Self::merge_sniffed_schemas(&arguments, &first, &mut names, &mut types)?;
             }
             replace_null_with_varchar(&mut types);
-            for path in &arguments.files {
-                files.push(CsvFile {
-                    path: path.clone(),
+            // every file is read as the first, and sniffed again as the scan opens it
+            CsvFiles::same(
+                arguments.files.clone(),
+                CsvFile {
+                    path: first_path.clone(),
                     dialect: first.dialect.clone(),
                     header: first.header,
                     skip: first.skip,
                     rows_until_header: first.rows_until_header,
                     columns: types.len(),
                     mapping: (0..types.len()).map(Some).collect(),
-                });
-            }
-        }
+                },
+            )
+        };
         check_generated_columns(&names, arguments.filename.as_deref(), false)?;
         let mut output_names = names.clone();
         let mut output_types = types.clone();
@@ -1451,7 +1449,12 @@ impl Binder<'_> {
             output_names.push(column.clone());
             output_types.push(LogicalType::VARCHAR);
         }
-        let hive = hive_columns_with(&arguments.files, &arguments.hive, &names)?;
+        // `AutoDetectHivePartitioning` looks at every file, unless the first has no partitions
+        let hive = if hive_needs_all_files(&first_path, &arguments.hive) {
+            hive_columns_with(&arguments.files.all()?, &arguments.hive, &names)?
+        } else {
+            hive_columns_with(std::slice::from_ref(&first_path), &arguments.hive, &names)?
+        };
         for (key, ty) in &hive {
             output_names.push(key.clone());
             output_types.push(ty.clone());
@@ -1572,7 +1575,7 @@ impl Binder<'_> {
         let scan = CsvScanData {
             function_name: name.to_string(),
             call: arguments.call,
-            files: Vec::new(),
+            files: CsvFiles::each(Vec::new()),
             options: arguments.options,
             names,
             types,
@@ -1606,6 +1609,8 @@ impl Binder<'_> {
     /// `CSVRejectsTable::GetOrCreate` and `InitializeTable`: the temporary tables of rejects.
     fn csv_rejects(&self, arguments: &CsvArguments) -> Result<CsvRejects> {
         static SCANS: AtomicU64 = AtomicU64::new(0);
+        // the files of the scan are numbered, so a scan that stores its rejects lists them all
+        let file_count = arguments.files.all()?.len();
         let scans_name = arguments.rejects_scan.as_deref().unwrap_or("reject_scans");
         let errors_name = arguments.rejects_table.as_deref().unwrap_or("reject_errors");
         if scans_name.eq_ignore_ascii_case(errors_name) {
@@ -1709,7 +1714,7 @@ impl Binder<'_> {
                 (Some((last_query, scan_id, next_file)), Some(query)) if last_query == query => (scan_id, next_file),
                 _ => (SCANS.fetch_add(1, Ordering::Relaxed), 0),
             };
-            *last = query.map(|query| (query, scan_id, file_offset + arguments.files.len()));
+            *last = query.map(|query| (query, scan_id, file_offset + file_count));
             (scan_id, file_offset)
         };
         let user: Vec<String> = arguments
@@ -1742,13 +1747,16 @@ impl Binder<'_> {
                 "sniff_csv function does not accept auto_detect variable set to false",
             ));
         }
-        if arguments.files.len() > 1 {
+        if arguments.files.count(2)?.0 > 1 {
             return Err(Error::new(
                 ErrorKind::NotImplemented,
                 "sniff_csv does not operate on more than one file yet",
             ));
         }
-        let path = &arguments.files[0];
+        let Some(path) = arguments.files.first()? else {
+            return Err(Error::new(ErrorKind::Io, "sniff_csv needs at least one file to read"));
+        };
+        let path = &path;
         let (mut sniffed, _) = Self::csv_sniff(&arguments, path)?;
         replace_null_with_varchar(&mut sniffed.types);
         let dialect = &sniffed.dialect;

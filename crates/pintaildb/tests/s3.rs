@@ -1748,6 +1748,114 @@ fn read_parquet_lists_and_opens_only_the_files_a_query_needs() {
 }
 
 #[test]
+fn read_csv_and_read_json_list_and_open_only_the_files_a_query_needs() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    for file in 0..1200 {
+        server.put(
+            &format!("bucket/csv/f{file:04}.csv"),
+            format!("i\n{file}\n").into_bytes(),
+        );
+        server.put(
+            &format!("bucket/json/f{file:04}.json"),
+            format!("{{\"i\": {file}}}\n").into_bytes(),
+        );
+    }
+    for file in 0..300 {
+        server.put(
+            &format!("bucket/hive/k={}/f{file:04}.csv", file % 3),
+            format!("i\n{file}\n").into_bytes(),
+        );
+    }
+    let b = &server.behaviour;
+    b.list_page_size.store(100, Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET s3_allow_recursive_globbing = false",
+            server.port
+        ))
+        .unwrap();
+    let mut run = |query: &str| {
+        b.lists.store(0, Ordering::SeqCst);
+        b.targets.lock().unwrap().clear();
+        let result = connection.query(query).unwrap();
+        let rows: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        let opened: std::collections::BTreeSet<String> = b
+            .targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|target| !target.contains("list-type=2"))
+            .map(|target| target.split('?').next().unwrap().to_string())
+            .collect();
+        (rows, b.lists.load(Ordering::SeqCst), opened.len())
+    };
+    let first_three = vec!["0".to_string(), "1".to_string(), "2".to_string()];
+    for scan in [
+        "read_csv('s3://bucket/csv/*.csv')",
+        "read_json('s3://bucket/json/*.json')",
+    ] {
+        // the whole glob is listed and every file read
+        let (rows, lists, opened) = run(&format!(
+            "SELECT count(*)::VARCHAR || ' ' || sum(i)::VARCHAR FROM {scan}"
+        ));
+        assert_eq!(
+            (rows, lists, opened),
+            (vec!["1200 719400".to_string()], 12, 1200),
+            "{scan}"
+        );
+        // the first rows: the first page, of which the files the bind samples for the schema (10 for CSV, 32 for
+        // JSON) and those the scan reads
+        let (rows, lists, opened) = run(&format!("SELECT i::VARCHAR FROM {scan} LIMIT 3"));
+        assert_eq!((&rows, lists), (&first_three, 1), "{scan}");
+        assert!(opened <= 32, "{scan}: {opened} files opened");
+    }
+    // hive partitions are detected from every file, as C++ does when the first has them
+    let (rows, lists, _) = run("SELECT k::VARCHAR FROM read_csv('s3://bucket/hive/*/*.csv') LIMIT 1");
+    assert_eq!((rows, lists), (vec!["0".to_string()], 3));
+    // union_by_name sniffs every file
+    let (rows, lists, opened) =
+        run("SELECT i::VARCHAR FROM read_csv('s3://bucket/csv/*.csv', union_by_name = true) LIMIT 1");
+    assert_eq!((rows, lists, opened), (vec!["0".to_string()], 12, 1200));
+    // a pattern that finds nothing is the bind's error; a later one, the scan's
+    for (function, extension) in [("read_csv", "csv"), ("read_json", "json")] {
+        let message = connection
+            .query(&format!("SELECT * FROM {function}('s3://bucket/none/*.{extension}')"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains(&format!(
+                "No files found that match the pattern \"s3://bucket/none/*.{extension}\""
+            )),
+            "{message}"
+        );
+        let message = connection
+            .query(&format!(
+                "SELECT count(*) FROM {function}(['s3://bucket/{extension}/f000*.{extension}', \
+                 's3://bucket/none/*.{extension}'])"
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains(&format!(
+                "No files found that match the pattern \"s3://bucket/none/*.{extension}\""
+            )),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn globs_list_by_directory_when_directories_are_dense() {
     let server = TestServer::start();
     *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
