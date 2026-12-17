@@ -61,6 +61,9 @@
 
 ### Performance
 
+- A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
+  dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
+  TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
 - A filtered scan that reads strings stored with dictionary and FSST compression over several segments at once makes
   room for their text once, sized from the first segment's codes, rather than growing the buffer and copying what it
   decoded as it goes. TPC-H SF1 Q13 at 8 threads on Linux: 26.9 to 25.6 ms and 4% less CPU (DuckDB 2.0.1: 25.2 ms); on
