@@ -13,12 +13,41 @@ pub use pintaildb_common::file_system::{glob_match, has_glob};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::sync::{Arc, OnceLock};
 
-/// The files of a statement: the file system of its database, and the opener of its client (`FileOpener`), which
-/// gives the file systems the client's settings.
+/// The files of a statement: the file system of its database, the opener of its client (`FileOpener`), which gives
+/// the file systems the client's settings, and the client's `home_directory` and `file_search_path`. A thread that
+/// works for the statement (a worker, a fragment, a read-ahead) carries them all there together.
 #[derive(Clone)]
 pub struct StatementFiles {
     pub file_system: Arc<VirtualFileSystem>,
     pub opener: Arc<dyn FileOpener + Send + Sync>,
+    /// The `home_directory` setting, or None for `HOME`.
+    pub home_directory: Option<String>,
+    /// The directories of the `file_search_path` setting.
+    pub search_path: Arc<[String]>,
+}
+
+impl StatementFiles {
+    /// The files of `file_system` with `opener`, `HOME` the home directory and no `file_search_path`.
+    pub fn new(file_system: Arc<VirtualFileSystem>, opener: Arc<dyn FileOpener + Send + Sync>) -> Self {
+        Self {
+            file_system,
+            opener,
+            home_directory: None,
+            search_path: Arc::from([]),
+        }
+    }
+
+    /// These files with `home` (the `home_directory` setting; empty is `HOME`) and the directories of `search_path`
+    /// (the `file_search_path` setting, separated by commas).
+    pub fn with_paths(mut self, home: &str, search_path: &str) -> Self {
+        self.home_directory = Some(home.to_string()).filter(|home| !home.is_empty());
+        self.search_path = search_path
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect();
+        self
+    }
 }
 
 impl std::fmt::Debug for StatementFiles {
@@ -353,7 +382,7 @@ fn local_glob(pattern: &str) -> Vec<String> {
     let expanded = expand_path(pattern);
     let pattern = expanded.as_str();
     let absolute = pattern.starts_with('/');
-    let search_path = if absolute { Vec::new() } else { file_search_path() };
+    let search_path = if absolute { Arc::from([]) } else { file_search_path() };
     if !has_glob(pattern) {
         // `LocalFileSystem::Glob`: a file that exists, or a pipe (`IsPipe`, e.g. `/dev/stdin`)
         if is_file(pattern) || is_pipe(pattern) {
@@ -372,7 +401,7 @@ fn local_glob(pattern: &str) -> Vec<String> {
     if search_path.is_empty() {
         result = file_system.glob(pattern, &*opener()).unwrap_or_default();
     } else {
-        for directory in &search_path {
+        for directory in search_path.iter() {
             result.extend(
                 file_system
                     .glob(&join(directory, pattern), &*opener())
@@ -621,39 +650,19 @@ pub fn read_file(path: &str, compression: Compression) -> Result<Vec<u8>> {
     }
 }
 
-thread_local! {
-    /// The `home_directory` setting of the connection whose statement this thread runs.
-    static HOME_DIRECTORY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+fn file_search_path() -> Arc<[String]> {
+    FILE_SYSTEM.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .map_or_else(|| Arc::from([]), |files| files.search_path.clone())
+    })
 }
 
-thread_local! {
-    /// The `file_search_path` setting, as its directories.
-    static FILE_SEARCH_PATH: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Sets the directories of `file_search_path` on this thread, for the statement that starts.
-pub fn set_file_search_path(setting: &str) {
-    let paths = setting
-        .split(',')
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect();
-    FILE_SEARCH_PATH.with(|current| *current.borrow_mut() = paths);
-}
-
-fn file_search_path() -> Vec<String> {
-    FILE_SEARCH_PATH.with(|current| current.borrow().clone())
-}
-
-/// Sets what [`home_directory`] gives on this thread, for the statement that starts.
-pub fn set_home_directory(home: Option<String>) {
-    HOME_DIRECTORY.with(|current| *current.borrow_mut() = home.filter(|home| !home.is_empty()));
-}
-
-/// `FileSystem::GetHomeDirectory`: the `home_directory` setting, else `HOME`.
+/// `FileSystem::GetHomeDirectory`: the `home_directory` setting of the statement this thread works for, else `HOME`.
 pub fn home_directory() -> String {
-    HOME_DIRECTORY
-        .with(|current| current.borrow().clone())
+    FILE_SYSTEM
+        .with(|current| current.borrow().as_ref().and_then(|files| files.home_directory.clone()))
         .unwrap_or_else(|| std::env::var("HOME").unwrap_or_default())
 }
 

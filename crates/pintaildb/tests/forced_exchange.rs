@@ -247,6 +247,33 @@ fn forced_exchanges_over_a_file_read_in_parallel() {
 }
 
 #[test]
+fn fragments_see_the_connections_file_search_path() {
+    let directory = std::env::temp_dir().join(format!("pintail-forced-search-path-{}", std::process::id()));
+    for (sub, rows) in [("a", 3), ("b", 4)] {
+        std::fs::create_dir_all(directory.join(sub)).unwrap();
+        let lines: String = (0..rows).map(|i| format!("{i}\n")).collect();
+        std::fs::write(directory.join(sub).join(format!("{sub}.csv")), format!("x\n{lines}")).unwrap();
+    }
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!("SET file_search_path = '{}'", directory.display()))
+        .unwrap();
+    for partitions in [None, Some(3)] {
+        // the glob and the read run in a fragment on a thread of its own, which has the setting too
+        let (files, lines) = with_forced_partitions(partitions, || {
+            (
+                rows(&mut connection, "SELECT count(*) FROM glob('*/*.csv')"),
+                rows(&mut connection, "SELECT count(*) FROM read_csv('*/*.csv')"),
+            )
+        });
+        assert_eq!(files, vec![vec!["2".to_string()]], "{partitions:?}");
+        assert_eq!(lines, vec![vec!["7".to_string()]], "{partitions:?}");
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn a_failing_producer_fails_the_query() {
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
