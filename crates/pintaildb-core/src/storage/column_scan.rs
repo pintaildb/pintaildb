@@ -492,7 +492,8 @@ impl ColumnReader {
                         return Ok(vector);
                     }
                 }
-                let mut entries = StringRows::with_capacity(kept + 1);
+                // the room for the text is made once the first segment is open, below
+                let mut entries = StringRows::with_capacities(kept + 1, 0);
                 // entry 0 is the NULL
                 entries.push_empty(1);
                 let mut selection: Vec<u32> = Vec::with_capacity(kept);
@@ -518,6 +519,9 @@ impl ColumnReader {
                             )?))
                         }
                     };
+                    if filled == 0 {
+                        entries.reserve_bytes_total(reader.text_estimate(kept));
+                    }
                     match keep {
                         Some(keep) => {
                             piece.clear();
@@ -532,6 +536,16 @@ impl ColumnReader {
                         None => reader.rows_onto(local..local + n, None, &mut entries, &mut selection)?,
                     }
                     filled += n;
+                    // room for the text of all the rows at once, as the first segment's codes promise it and then
+                    // as long per row as that of those so far, rather than the buffer reallocated and copied as it
+                    // grows (TPC-H Q13 reads o_comment 16 vectors at a time: a few segments, 1.6 MB of text)
+                    let (done, all) = match keep {
+                        Some(_) => (kept_at, kept),
+                        None => (filled, count),
+                    };
+                    if done > 0 && done < all {
+                        entries.reserve_bytes_total(entries.byte_len() / done * all * 9 / 8);
+                    }
                 }
                 if let Some(validity) = &self.validity {
                     for (position, slot) in selection.iter_mut().enumerate() {

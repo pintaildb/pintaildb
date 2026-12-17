@@ -61,6 +61,10 @@
 
 ### Performance
 
+- A filtered scan that reads strings stored with dictionary and FSST compression over several segments at once makes
+  room for their text once, sized from the first segment's codes, rather than growing the buffer and copying what it
+  decoded as it goes. TPC-H SF1 Q13 at 8 threads on Linux: 26.9 to 25.6 ms and 4% less CPU (DuckDB 2.0.1: 25.2 ms); on
+  macOS the threads also stop waiting on the allocator's lock for large blocks (phase 680).
 - The Parquet reader passes over a run of NULL rows in one step, as it does a run of rows that all have values, and
   marks NULL rows 64 at a time. A column that is NULL in every row of 26 M (`SR_Flag` of the NYC FHV trips) reads
   in 32 ms rather than 224, and one that is NULL in three rows of four in 86 ms rather than 236.

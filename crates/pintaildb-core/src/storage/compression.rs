@@ -1654,6 +1654,14 @@ impl StringRows {
         }
     }
 
+    /// Room for `rows` strings and `bytes` bytes of them.
+    pub fn with_capacities(rows: usize, bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            ends: Vec::with_capacity(rows),
+        }
+    }
+
     pub fn push(&mut self, string: impl AsRef<[u8]>) {
         self.bytes.extend_from_slice(string.as_ref());
         self.ends.push(self.bytes.len());
@@ -1678,6 +1686,16 @@ impl StringRows {
 
     pub fn is_empty(&self) -> bool {
         self.ends.is_empty()
+    }
+
+    /// The bytes of the strings so far.
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Room for `bytes` bytes of strings in all, so that those still to come don't grow the buffer a step at a time.
+    pub fn reserve_bytes_total(&mut self, bytes: usize) {
+        self.bytes.reserve(bytes.saturating_sub(self.bytes.len()));
     }
 
     pub fn get(&self, row: usize) -> &[u8] {
@@ -3108,6 +3126,13 @@ impl DictFsstSegment {
     /// The rows of the segment.
     pub fn count(&self) -> usize {
         self.count
+    }
+
+    /// At most about the bytes of text `rows` of rows like the segment's take, decoded, if they are mostly distinct:
+    /// its dictionary's codes over its rows, four times over (TPC-H o_comment's text is 3.2 times its codes). Room for
+    /// more than is used costs only address space, room for less a copy of what was decoded.
+    pub fn text_estimate(&self, rows: usize) -> usize {
+        self.dictionary.len() * 4 * rows / self.count.max(1)
     }
 
     /// The strings of rows `rows` onto a dictionary, as [`decode_dict_fsst_rows_onto`]: each entry the rows use goes
