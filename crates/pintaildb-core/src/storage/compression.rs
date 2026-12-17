@@ -3136,6 +3136,30 @@ pub fn decode_dict_fsst_rows_onto(
     Ok(())
 }
 
+/// The places of a range's entries, borrowed from a [`DictFsstSegment`] so that the loop over its rows keeps them in
+/// registers.
+struct Places<'a> {
+    slots: &'a mut [u64],
+    new: &'a mut Vec<u32>,
+    /// the range's epoch, in the high half
+    epoch: u64,
+    before: u32,
+}
+
+impl Places<'_> {
+    /// Where entry `index` is in the entries of this range: the first time it is asked for, after those there before
+    /// and those of `new`, for [`DictFsstSegment::new_entries`] to decode there.
+    #[inline(always)]
+    fn of(&mut self, index: u32) -> u32 {
+        let slot = &mut self.slots[index as usize];
+        if *slot & !u64::from(u32::MAX) != self.epoch {
+            *slot = self.epoch | u64::from(self.before + self.new.len() as u32);
+            self.new.push(index);
+        }
+        *slot as u32
+    }
+}
+
 /// The most codes [`DictFsstSegment::new_entries`] decodes as one stream, so that what they decode to, up to 8 bytes
 /// each, stays in a core's first cache until it is copied.
 const STREAM_CODES: usize = 4096;
@@ -3151,9 +3175,9 @@ pub struct DictFsstSegment {
     ends: Vec<usize>,
     decoder: Option<FsstDecoder>,
     packed_indices: Option<(std::ops::Range<usize>, usize)>,
-    /// by entry, where it went in the entries of the current range, valid where `stamp` is `epoch`
-    position: Vec<u32>,
-    stamp: Vec<u32>,
+    /// by entry: in the high half the epoch of the range it was last placed in, in the low half its place in that
+    /// range's entries; one load per row where two arrays took two
+    slots: Vec<u64>,
     epoch: u32,
     indices: Vec<u32>,
     /// the entries of the current range that are still to be decoded, in the order of their positions
@@ -3189,8 +3213,7 @@ impl DictFsstSegment {
             packed_indices,
             block,
             count,
-            position: vec![0; entries],
-            stamp: vec![0; entries],
+            slots: vec![0; entries],
             epoch: 0,
             indices: Vec::new(),
             new: Vec::new(),
@@ -3249,18 +3272,15 @@ impl DictFsstSegment {
                 ));
             }
             self.next_epoch();
-            selection.reserve(indices.len());
-            selection.extend(
-                indices
-                    .iter()
-                    .map(|&index| self.position_of(index as usize, entries.len())),
-            );
+            let mut places = self.places(entries.len());
+            selection.extend(indices.iter().map(|&index| places.of(index)));
             self.indices = indices;
             return self.new_entries(entries);
         }
         self.unpack_indices(rows.clone())?;
         self.next_epoch();
         let indices = std::mem::take(&mut self.indices);
+        let mut places = self.places(entries.len());
         let result = match keep {
             Some(keep) => {
                 selection.reserve(keep.len());
@@ -3268,16 +3288,12 @@ impl DictFsstSegment {
                     let index = *indices
                         .get(i as usize)
                         .ok_or_else(|| corrupt("a row past the rows of a column"))?;
-                    selection.push(self.position_of(index as usize, entries.len()));
+                    selection.push(places.of(index));
                     Ok(())
                 })
             }
             None => {
-                selection.extend(
-                    indices
-                        .iter()
-                        .map(|&index| self.position_of(index as usize, entries.len())),
-                );
+                selection.extend(indices.iter().map(|&index| places.of(index)));
                 Ok(())
             }
         };
@@ -3285,32 +3301,29 @@ impl DictFsstSegment {
         result.and_then(|()| self.new_entries(entries))
     }
 
-    /// A new range: the entries decoded for the last one are not in `entries` any more.
+    /// A new range: the entries decoded for the last one are not in `entries` any more. Entry 0, a NULL's, is
+    /// always at 0 and never decoded.
     fn next_epoch(&mut self) {
         self.new.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.stamp.fill(0);
+            self.slots.fill(0);
             self.epoch = 1;
         }
+        self.slots[0] = u64::from(self.epoch) << 32;
     }
 
-    /// Where entry `index` is in the entries of this range, of which `before` are there: the first time it is asked
-    /// for, after them and those of `new`, for [`Self::new_entries`] to decode there.
-    #[inline]
-    fn position_of(&mut self, index: usize, before: usize) -> u32 {
-        if index == 0 {
-            return 0;
+    /// Where the entries of this range go, of which `before` are in the entries already: see [`Places::of`].
+    fn places(&mut self, before: usize) -> Places<'_> {
+        Places {
+            slots: &mut self.slots,
+            new: &mut self.new,
+            epoch: u64::from(self.epoch) << 32,
+            before: before as u32,
         }
-        if self.stamp[index] != self.epoch {
-            self.stamp[index] = self.epoch;
-            self.position[index] = (before + self.new.len()) as u32;
-            self.new.push(index as u32);
-        }
-        self.position[index]
     }
 
-    /// Decodes the entries [`Self::position_of`] was asked for the first time onto `entries`: those next to each other
+    /// Decodes the entries [`Places::of`] was asked for the first time onto `entries`: those next to each other
     /// in the dictionary, as those of strings that are mostly distinct are, as one stream.
     fn new_entries(&mut self, entries: &mut StringRows) -> Result<()> {
         let new = std::mem::take(&mut self.new);
@@ -3830,6 +3843,73 @@ mod tests {
             scan(dictionary_segment(90, 100, 24, 2, 1)).is_err(),
             "dictionary over the table"
         );
+    }
+
+    /// A DICT_FSST segment read a range at a time puts each entry a range uses into the entries once, and each kept
+    /// row's place in them into the selection, over ranges that follow each other on the same entries: with all rows,
+    /// most of them and few of them, of strings that are mostly distinct, of a few values, and NULLs, with and
+    /// without FSST.
+    #[test]
+    fn dict_fsst_ranges_point_each_row_at_its_string() {
+        let distinct: Vec<Vec<u8>> = (0..5000)
+            .map(|i| format!("comment {i} of {}", i * 7919 % 997).into_bytes())
+            .collect();
+        let few: Vec<Vec<u8>> = (0..5000)
+            .map(|i| format!("TYPE {}", i * 31 % 13).into_bytes())
+            .collect();
+        for (strings, fsst_limit) in [(&distinct, 1 << 20), (&few, 1 << 20), (&distinct, 1), (&few, 1)] {
+            let valid: Vec<bool> = (0..strings.len()).map(|i| i % 11 != 3).collect();
+            let rows: Vec<&[u8]> = strings
+                .iter()
+                .zip(&valid)
+                .map(|(s, &v)| if v { &s[..] } else { &[][..] })
+                .collect();
+            let mut first = 0;
+            for (segment, count) in crate::storage::dict_fsst_compress::compress(&rows, &valid, 262_144, fsst_limit) {
+                let (dictionary, indices) = decode_dict_fsst(&segment, count).unwrap();
+                let mut reader = DictFsstSegment::open(std::sync::Arc::new(segment), 0, count).unwrap();
+                for keep_every in [None, Some(2), Some(17)] {
+                    let mut entries = StringRows::default();
+                    entries.push_empty(1);
+                    let (mut selection, mut wanted) = (Vec::new(), Vec::new());
+                    let mut start = 0;
+                    while start < count {
+                        let range = start..(start + 2048).min(count);
+                        let keep: Option<Vec<u32>> =
+                            keep_every.map(|every| (0..range.len() as u32).filter(|i| i % every == 1).collect());
+                        if keep.as_ref().is_some_and(|keep| keep.is_empty()) {
+                            start = range.end;
+                            continue;
+                        }
+                        reader
+                            .rows_onto(range.clone(), keep.as_deref(), &mut entries, &mut selection)
+                            .unwrap();
+                        match &keep {
+                            Some(keep) => wanted.extend(keep.iter().map(|&i| range.start + i as usize)),
+                            None => wanted.extend(range.clone()),
+                        }
+                        start = range.end;
+                    }
+                    assert_eq!(selection.len(), wanted.len());
+                    let mut used = vec![false; entries.len()];
+                    for (&place, &row) in selection.iter().zip(&wanted) {
+                        assert_eq!(
+                            entries.get(place as usize),
+                            dictionary.get(indices[row] as usize),
+                            "row {}",
+                            first + row
+                        );
+                        assert_eq!(valid[first + row], indices[row] != 0);
+                        assert_eq!(place == 0, indices[row] == 0);
+                        used[place as usize] = true;
+                    }
+                    // every entry decoded is used: none twice in a range
+                    assert!(used[1..].iter().all(|&used| used), "{keep_every:?}");
+                }
+                first += count;
+            }
+            assert_eq!(first, strings.len());
+        }
     }
 
     #[test]
