@@ -55,6 +55,9 @@
 
 ### Performance
 
+- `date_diff('…', a, b)` with a constant part and `a - b` of two TIMESTAMP columns work on the columns' numbers
+  rather than a value at a time, and `date_diff` reads the part's name once per chunk. A sum of
+  `date_diff('second', pickup, dropoff)` over 47 M taxi trips went from 1.98 s to 0.55 s on a loaded machine.
 - A `strlen` or `octet_length` the Parquet scan reads in place of a column's strings reads only the lengths before
   each value and of each dictionary entry, as C++'s `ByteArrayLengthColumnReader` does, without copying the strings
   or checking them for UTF-8. ClickBench's `sum(strlen(SearchPhrase))` (16 threads): 2.0 → 0.95 s of CPU, as the

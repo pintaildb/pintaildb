@@ -1109,46 +1109,79 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
         let elapsed = constant.is_some_and(super::icu::functions::is_elapsed);
         return date_diff(&super::icu::functions::as_naive(args, !elapsed)?, result);
     }
+    // a constant part between two timestamp columns: typed, the part parsed once
+    let columns = args.columns();
+    if let Some(part) = constant_part(&columns[0])?
+        && plain_timestamp(columns[1].logical_type())
+        && plain_timestamp(columns[2].logical_type())
+        && result.logical_type().id() == LogicalTypeId::BigInt
+    {
+        return executor::binary_fallible::<i64, i64, i64>(
+            &columns[1],
+            &columns[2],
+            result,
+            args.len(),
+            |start, end| {
+                if !Timestamp(start).is_finite() || !Timestamp(end).is_finite() {
+                    return Ok(None);
+                }
+                difference_of(part, Moment::Timestamp(start), Moment::Timestamp(end)).map(Some)
+            },
+        );
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
         let part = parse_part(&row[0].try_to_string()?)?;
         let (Some(start), Some(end)) = (moment(&row[1]), moment(&row[2])) else {
             return Ok(Value::null(ty.clone()));
         };
-        if let (Moment::Time(start), Moment::Time(end)) = (start, end) {
-            return Ok(Value::bigint(diff_micros(part, start, end, "time")?));
+        Ok(Value::bigint(difference_of(part, start, end)?))
+    })
+}
+
+/// `DateDiff` of `part` between two finite moments.
+fn difference_of(part: DatePart, start: Moment, end: Moment) -> Result<i64> {
+    if let (Moment::Time(start), Moment::Time(end)) = (start, end) {
+        return diff_micros(part, start, end, "time");
+    }
+    let ((first, first_time), (last, last_time)) = (
+        split(start).expect("a date or a timestamp"),
+        split(end).expect("a date or a timestamp"),
+    );
+    Ok(match part {
+        DatePart::Hour | DatePart::Minute | DatePart::Second | DatePart::Epoch | DatePart::Milliseconds => {
+            let start = i64::from(first)
+                .saturating_mul(MICROS_PER_DAY)
+                .saturating_add(first_time);
+            let end = i64::from(last).saturating_mul(MICROS_PER_DAY).saturating_add(last_time);
+            diff_micros(part, start, end, "timestamp")?
         }
-        let ((first, first_time), (last, last_time)) = (
-            split(start).expect("a date or a timestamp"),
-            split(end).expect("a date or a timestamp"),
-        );
-        let start = i64::from(first)
-            .saturating_mul(MICROS_PER_DAY)
-            .saturating_add(first_time);
-        let end = i64::from(last).saturating_mul(MICROS_PER_DAY).saturating_add(last_time);
-        let (y1, m1, _) = Date(first).to_ymd();
-        let (y2, m2, _) = Date(last).to_ymd();
-        let (y1, m1, y2, m2) = (i64::from(y1), i64::from(m1), i64::from(y2), i64::from(m2));
-        Ok(Value::bigint(match part {
-            DatePart::Year => y2 - y1,
-            DatePart::Month => (y2 * 12 + m2) - (y1 * 12 + m1),
-            DatePart::Quarter => (y2 * 4 + (m2 - 1) / 3) - (y1 * 4 + (m1 - 1) / 3),
-            DatePart::Decade => y2 / 10 - y1 / 10,
-            DatePart::Century => y2 / 100 - y1 / 100,
-            DatePart::Millennium => y2 / 1000 - y1 / 1000,
-            DatePart::Day | DatePart::Dow | DatePart::IsoDow | DatePart::Doy | DatePart::JulianDay => {
-                i64::from(last) - i64::from(first)
+        _ => {
+            // the calendar parts only: the parts of time need no date
+            let ((y1, m1, _), (y2, m2, _)) = (Date(first).to_ymd(), Date(last).to_ymd());
+            let (y1, m1, y2, m2) = (i64::from(y1), i64::from(m1), i64::from(y2), i64::from(m2));
+            match part {
+                DatePart::Year => y2 - y1,
+                DatePart::Month => (y2 * 12 + m2) - (y1 * 12 + m1),
+                DatePart::Quarter => (y2 * 4 + (m2 - 1) / 3) - (y1 * 4 + (m1 - 1) / 3),
+                DatePart::Decade => y2 / 10 - y1 / 10,
+                DatePart::Century => y2 / 100 - y1 / 100,
+                DatePart::Millennium => y2 / 1000 - y1 / 1000,
+                DatePart::Day | DatePart::Dow | DatePart::IsoDow | DatePart::Doy | DatePart::JulianDay => {
+                    i64::from(last) - i64::from(first)
+                }
+                DatePart::Week | DatePart::YearWeek => (i64::from(last) - i64::from(first)) / 7,
+                DatePart::IsoYear => i64::from(iso_week(last).0 - iso_week(first).0),
+                DatePart::Era => i64::from(y2 > 0) - i64::from(y1 > 0),
+                DatePart::Microseconds => {
+                    let moment =
+                        |days: i32, time: i64| i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(time);
+                    i64::try_from(moment(last, last_time) - moment(first, first_time))
+                        .map_err(|_| Error::new(ErrorKind::OutOfRange, "Overflow in microsecond subtraction"))?
+                }
+                other => return Err(unsupported_part("timestamp", other)),
             }
-            DatePart::Week | DatePart::YearWeek => (i64::from(last) - i64::from(first)) / 7,
-            DatePart::IsoYear => i64::from(iso_week(last).0 - iso_week(first).0),
-            DatePart::Era => i64::from(y2 > 0) - i64::from(y1 > 0),
-            DatePart::Microseconds => {
-                let moment = |days: i32, time: i64| i128::from(days) * i128::from(MICROS_PER_DAY) + i128::from(time);
-                i64::try_from(moment(last, last_time) - moment(first, first_time))
-                    .map_err(|_| Error::new(ErrorKind::OutOfRange, "Overflow in microsecond subtraction"))?
-            }
-            other => diff_micros(other, start, end, "timestamp")?,
-        }))
+        }
     })
 }
 
@@ -1853,24 +1886,44 @@ fn time_plus_date(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn timestamp_minus_timestamp(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let columns = args.columns();
+    if plain_timestamp(columns[0].logical_type()) && plain_timestamp(columns[1].logical_type()) {
+        return executor::binary_fallible::<i64, i64, Interval>(
+            &columns[0],
+            &columns[1],
+            result,
+            args.len(),
+            |l, r| {
+                if !Timestamp(l).is_finite() || !Timestamp(r).is_finite() {
+                    return Err(infinite_difference());
+                }
+                timestamp_difference(l, r).map(Some)
+            },
+        );
+    }
     strict_rows(args, result, |row| {
-        // `Interval::GetDifference`
         let (Some(left), Some(right)) = (moment(&row[0]).and_then(micros_of), moment(&row[1]).and_then(micros_of))
         else {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "Cannot subtract infinite timestamps",
-            ));
+            return Err(infinite_difference());
         };
-        // the days between two finite timestamps always fit, even when their microseconds do not
-        let difference = i128::from(left) - i128::from(right);
-        let per_day = i128::from(MICROS_PER_DAY);
-        let out_of_bounds = || Error::new(ErrorKind::Conversion, "Timestamp difference is out of bounds");
-        Ok(Value::interval(Interval {
-            months: 0,
-            days: i32::try_from(difference / per_day).map_err(|_| out_of_bounds())?,
-            micros: i64::try_from(difference % per_day).map_err(|_| out_of_bounds())?,
-        }))
+        Ok(Value::interval(timestamp_difference(left, right)?))
+    })
+}
+
+fn infinite_difference() -> Error {
+    Error::new(ErrorKind::InvalidInput, "Cannot subtract infinite timestamps")
+}
+
+/// `Interval::GetDifference` of two finite timestamps in microseconds.
+fn timestamp_difference(left: i64, right: i64) -> Result<Interval> {
+    // the days between two finite timestamps always fit, even when their microseconds do not
+    let difference = i128::from(left) - i128::from(right);
+    let per_day = i128::from(MICROS_PER_DAY);
+    let out_of_bounds = || Error::new(ErrorKind::Conversion, "Timestamp difference is out of bounds");
+    Ok(Interval {
+        months: 0,
+        days: i32::try_from(difference / per_day).map_err(|_| out_of_bounds())?,
+        micros: i64::try_from(difference % per_day).map_err(|_| out_of_bounds())?,
     })
 }
 
