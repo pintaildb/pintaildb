@@ -54,6 +54,10 @@
   first file's name says so, as C++ does, where any file's name did.
 - A `read_parquet` scan of an S3 glob on several threads reads files while the glob is still listed, as C++
   does. Before, it listed the whole glob and read every file's footer before its first row.
+- `read_csv` of several files reads them on several threads, a file each, as C++ does; before, it read them one
+  after the other on one thread. Rows come in the order of the files, and an error is that of the first bad file, as
+  on one thread. A CSV or JSON scan of an S3 glob on threads reads files while the glob is still listed; a JSON scan
+  of such a glob no longer reads every file into memory first.
 
 ### Performance
 
@@ -61,6 +65,12 @@
   vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
   Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
   thread (0.94×) where it was behind (1.08×).
+
+- A SEMI, ANTI or MARK hash join on equalities keeps one build row of each key that each thread sends: its probe only
+  asks whether a key is there. A thread stops looking once a sample of its rows is mostly distinct keys, or it has
+  seen 65,536 keys; rows with a NULL key are all kept, as a multi-column MARK join compares them column by column.
+  TPC-DS Q14, whose INTERSECT builds from 860,000 rows of about 3,800 keys: 257 -> 220 ms at 1 thread, 103 -> 97 at 8
+  (cycles 0.91); its semi join takes 19 ms of the threads' time instead of 63 (phase 690).
 - `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
   checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
   a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file

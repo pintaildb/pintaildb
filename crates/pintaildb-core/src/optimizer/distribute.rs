@@ -14,6 +14,9 @@
 //!   no unmatched rows of its right side ([`broadcastable`]), or a cross product, runs once for each partition of its
 //!   left side, and every copy reads all of its right side, which a broadcast exchange copies to each. A join that can
 //!   do neither runs in one place.
+//! - A Top-N, and a LIMIT of a constant number of rows, over split rows runs in each partition, keeping as many rows as
+//!   it gives and skips, and again over their gather. A LIMIT with only filters and projections between it and its
+//!   scans reads them whole instead, which gives the first rows of the scan, as without exchanges.
 //! - Every other operator runs in one place: its inputs are gathered.
 //! - A scan of a table, of Parquet files or of a range is split ([`K::ScanSplit`]): each partition reads a share of
 //!   its row groups or morsels, so the operators above it run once for each partition with no exchange below them.
@@ -648,6 +651,41 @@ impl Distribute {
                     ];
                     (op, Distribution::Single)
                 }
+            }
+            // over split rows: the first rows of each partition, then the first of those at the gather
+            K::TopN {
+                orders, limit, offset, ..
+            } if matches!(children[0].1, Distribution::Split(_)) => {
+                let (child, _) = children.pop().expect("a Top-N has a child");
+                let local = LogicalOperator::new(
+                    K::TopN {
+                        orders: orders.clone(),
+                        limit: limit.saturating_add(*offset),
+                        offset: 0,
+                        // the Top-N at the gather sets the scans' filter: what it keeps is the first rows of all
+                        dynamic: None,
+                    },
+                    vec![child],
+                );
+                op.children = vec![self.exchange(local, ExchangePartitioning::Gather)];
+                (op, Distribution::Single)
+            }
+            K::Limit {
+                limit: Some(limit),
+                offset,
+                failure: None,
+            } if matches!(children[0].1, Distribution::Split(_)) && !only_scans(&children[0].0) => {
+                let (child, _) = children.pop().expect("a limit has a child");
+                let local = LogicalOperator::new(
+                    K::Limit {
+                        limit: Some(limit.saturating_add(*offset)),
+                        offset: 0,
+                        failure: None,
+                    },
+                    vec![child],
+                );
+                op.children = vec![self.exchange(local, ExchangePartitioning::Gather)];
+                (op, Distribution::Single)
             }
             _ => {
                 op.children = children.into_iter().map(|(c, d)| self.single(c, d)).collect();
