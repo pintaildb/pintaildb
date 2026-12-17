@@ -79,6 +79,10 @@
 
 ### Performance
 
+- A grouped aggregate on several threads copies its sums less. A thread's table whose groups pass 8,192 gives
+  each list of states room for all the groups the table holds before it goes out, where the lists grew by
+  doubling and were copied each time. TPC-DS Q78 at 8 threads: 10% less time, 7% fewer cycles and 60% fewer page
+  faults; Q4 unchanged (phase 715).
 - A grouped aggregate copies its sums less as they grow. Past a megabyte, the list of a thread's sums or counts moves
   to a block of its own of 32 MiB, which Linux grows in place rather than copying, and whose pages take memory only
   once written. TPC-DS SF1 Q78 at 1 thread: 11% fewer cycles; all 99 queries within 1% (phase 714).
