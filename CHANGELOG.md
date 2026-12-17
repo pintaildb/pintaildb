@@ -61,6 +61,11 @@
 
 ### Performance
 
+- Linux x86_64 releases have a second archive, `x86_64-v3-unknown-linux-gnu`, built for x86-64-v3 processors (AVX2,
+  BMI2, FMA: Intel since 2013, AMD since 2015), so that every loop, not only those with an AVX2 copy, uses them. The
+  install script takes it where `/proc/cpuinfo` lists all of v3 (`PINTAILDB_X86_64_V3=0` for the plain one) and the
+  plain `x86_64-unknown-linux-gnu` archive otherwise, or for a release that has no v3 archive. That one still runs on
+  any x86-64 (phase 700).
 - On x86-64 the bit-unpacking of compressed columns, the largest index of a dictionary vector and the arithmetic of two
   vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
   Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
