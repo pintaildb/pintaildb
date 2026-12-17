@@ -22,16 +22,58 @@ fn from_stored<T: crate::serializer::Deserialize>(bytes: &[u8]) -> crate::Result
     T::read_value(&mut BinaryDeserializer::new(bytes))
 }
 
+/// A type as storage writes it, and what storage leaves for the catalog to bind again: the overload and result of an
+/// AGGREGATE_STATE.
+type TypeForm = (serde_bytes_buf::Bytes, Option<(u32, LogicalType)>);
+
+/// The type `bytes` and `state` give.
+fn read_type((bytes, state): TypeForm) -> crate::Result<LogicalType> {
+    let ty: LogicalType = from_stored(&bytes.0)?;
+    Ok(match state {
+        Some((overload, result)) => ty.with_state_resolution(overload, result),
+        None => ty,
+    })
+}
+
+/// The overload and result of every state in `ty` and the types it holds, depth first: what type equality leaves out.
+fn state_resolutions(ty: &LogicalType, into: &mut Vec<(u32, LogicalType)>) {
+    if let Some((_, overload, _, result)) = ty.aggregate_state_info() {
+        into.push((overload, result.clone()));
+    }
+    if let Some(child) = ty.child_type() {
+        state_resolutions(child, into);
+    }
+    for (_, child) in ty.struct_children() {
+        state_resolutions(child, into);
+    }
+}
+
+/// Whether `read` holds all `written` does, the resolutions of its states included.
+fn same_type(read: &LogicalType, written: &LogicalType) -> bool {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    state_resolutions(read, &mut left);
+    state_resolutions(written, &mut right);
+    read == written && left == right
+}
+
 impl serde::Serialize for LogicalType {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&stored(self))
+        let state = self
+            .aggregate_state_info()
+            .filter(|_| self.is_aggregate_state())
+            .map(|(_, overload, _, result)| (overload, result.clone()));
+        let form: TypeForm = (serde_bytes_buf::Bytes(stored(self)), state);
+        // a type that would not read back as it is, such as a state nested in another type, is not written
+        if !read_type(form.clone()).is_ok_and(|read| same_type(&read, self)) {
+            return Err(S::Error::custom(format!("the type {self} does not keep all it holds")));
+        }
+        form.serialize(serializer)
     }
 }
 
 impl<'de> serde::Deserialize<'de> for LogicalType {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let bytes = <serde_bytes_buf::Bytes>::deserialize(deserializer)?;
-        from_stored(&bytes.0).map_err(D::Error::custom)
+        read_type(TypeForm::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 
@@ -71,6 +113,7 @@ impl<'de> serde::Deserialize<'de> for DataChunk {
 
 /// Bytes that serde writes as bytes, not as a sequence of numbers.
 mod serde_bytes_buf {
+    #[derive(Clone)]
     pub struct Bytes(pub Vec<u8>);
 
     impl serde::Serialize for Bytes {

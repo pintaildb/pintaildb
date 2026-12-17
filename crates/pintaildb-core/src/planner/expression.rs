@@ -445,7 +445,8 @@ impl BoundWindow {
 pub const COMPRESSED_MATERIALIZATION_CAST: &str = "__internal_compressed_materialization_cast";
 
 /// A bound expression (`Expression`).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Its serde form is in `planner::fragment`, which binds a function that its binder made again from its children.
+#[derive(Debug, Clone)]
 pub struct BoundExpr {
     pub kind: BoundExprKind,
     pub return_type: LogicalType,
