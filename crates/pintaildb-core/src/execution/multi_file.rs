@@ -434,6 +434,17 @@ impl FileList {
         self.0.lock().files.clone()
     }
 
+    /// Whether finding the rest of the files lists a remote glob, a page at a time; the rest is found at once.
+    pub fn listing(&self) -> bool {
+        let state = self.0.lock();
+        state.current.is_some()
+            || state.patterns.iter().any(|(pattern, literal)| {
+                !literal
+                    && pintaildb_common::file_system::is_remote(pattern)
+                    && pintaildb_common::file_system::has_glob(pattern)
+            })
+    }
+
     /// Whether every file is found.
     pub fn expanded(&self) -> bool {
         self.0.lock().done()
