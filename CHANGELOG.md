@@ -48,6 +48,10 @@
   `SELECT * FROM read_parquet('s3://bucket/**/*.parquet') LIMIT 10` lists the first page of the bucket, where it
   listed the whole bucket before the first row. A hive-partitioned glob,
   `union_by_name`, and a scan on several threads still list every file.
+- `read_csv` and `read_json` of a glob find their files the same way: the bind reads the first file and the few more
+  it samples for the schema (`files_to_sniff`, `maximum_sample_files`), and `SELECT * FROM
+  read_csv('s3://bucket/**/*.csv') LIMIT 10` lists only the first page. `read_json` takes a file as GeoJSON when the
+  first file's name says so, as C++ does, where any file's name did.
 
 ### Performance
 

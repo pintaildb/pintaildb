@@ -787,7 +787,10 @@ impl FileList for crate::execution::parquet::ParquetScanData {
 
 impl FileList for crate::execution::csv::CsvScanData {
     fn paths(&self) -> Option<Vec<String>> {
-        Some(self.files.iter().map(|file| file.path.clone()).collect())
+        self.files.all().ok()
+    }
+    fn first_path(&self) -> Option<String> {
+        self.files.list().first().ok().flatten()
     }
     fn known_value(&self, at: usize, path: &str) -> Option<Value> {
         crate::execution::json_scan::known_value(
@@ -804,8 +807,7 @@ impl FileList for crate::execution::csv::CsvScanData {
         if keep.first() == Some(&false) {
             *self.first_data.lock().expect("not poisoned") = None;
         }
-        let mut keep = keep.iter();
-        self.files.retain(|_| keep.next().copied().unwrap_or(true));
+        self.files.retain(keep);
         self.file_filters.push_str(file_filters);
         self.total_files = Some(total);
     }
@@ -816,14 +818,19 @@ impl FileList for crate::execution::csv::CsvScanData {
 
 impl FileList for crate::execution::json_scan::JsonScanData {
     fn paths(&self) -> Option<Vec<String>> {
-        Some(self.files.clone())
+        self.files.all().ok()
+    }
+    fn first_path(&self) -> Option<String> {
+        self.files.first().ok().flatten()
     }
     fn known_value(&self, at: usize, path: &str) -> Option<Value> {
         crate::execution::json_scan::JsonScanData::known_value(self, at, path)
     }
     fn keep_files(&mut self, keep: &[bool], file_filters: &str, total: usize) {
         let mut keep = keep.iter();
-        self.files.retain(|_| keep.next().copied().unwrap_or(true));
+        let mut files = self.files.known();
+        files.retain(|_| keep.next().copied().unwrap_or(true));
+        self.files = crate::execution::multi_file::FileList::new(files);
         self.file_filters.push_str(file_filters);
         self.total_files = Some(total);
     }

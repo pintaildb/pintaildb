@@ -1555,23 +1555,34 @@ impl JoinOrderOptimizer {
             // its size is not known
             // a scan whose filters left out all of its files has no estimate (`LogicalGet` takes 1)
             K::CsvScan { scan, .. } if scan.files.is_empty() => RelationStats::uniform(op.column_bindings(), 1.0),
-            K::CsvScan { scan, .. } => RelationStats::uniform(
-                op.column_bindings(),
-                scan.files
-                    .iter()
-                    .map(|file| match std::fs::metadata(&file.path) {
-                        Ok(metadata) if !scan.types.is_empty() => metadata.len() / (scan.types.len() as u64 * 5),
-                        _ => 42,
-                    })
-                    .sum::<u64>() as f64,
-            ),
+            K::CsvScan { scan, .. } => {
+                let per_file = |path: &str| match std::fs::metadata(path) {
+                    Ok(metadata) if !scan.types.is_empty() => metadata.len() / (scan.types.len() as u64 * 5),
+                    _ => 42,
+                };
+                // each file is estimated once the files are all found (`GetFileCount(500)`); with more, the first
+                // file's estimate stands for each file `MultiFileCardinality` counts
+                let rows = match scan.files.list().count(500) {
+                    Ok((_, true)) => scan.files.known().iter().map(|path| per_file(path)).sum::<u64>(),
+                    _ => {
+                        let first = scan
+                            .files
+                            .list()
+                            .first()
+                            .ok()
+                            .flatten()
+                            .map_or(42, |path| per_file(&path));
+                        first * estimated_file_count(scan.files.list()) as u64
+                    }
+                };
+                RelationStats::uniform(op.column_bindings(), rows as f64)
+            }
             // `ReadSingleJSONFileCardinality` for each file: the estimate of the first, 42 without one
             K::JsonScan { scan, .. } => RelationStats::uniform(
                 op.column_bindings(),
-                if scan.files.is_empty() {
-                    1.0
-                } else {
-                    (scan.cardinality_per_file.unwrap_or(42) * scan.files.len() as u64) as f64
+                match estimated_file_count(&scan.files) {
+                    0 => 1.0,
+                    count => (scan.cardinality_per_file.unwrap_or(42) * count as u64) as f64,
                 },
             ),
             // `RebindOutputStats` of the statistics of the CTE
@@ -3017,4 +3028,14 @@ pub fn reorder_joins(mut plan: LogicalOperator) -> LogicalOperator {
         ..Default::default()
     }
     .optimize(plan, true)
+}
+
+/// `MultiFileCardinality`: how many files a scan reads, counted to 500 (`GetFileCount`) and taken as twice as many
+/// when there are more; none when there are none, or when they could not be listed (the scan reports why).
+fn estimated_file_count(files: &crate::execution::multi_file::FileList) -> usize {
+    match files.count(500) {
+        Ok((count, true)) => count,
+        Ok((count, false)) => count * 2,
+        Err(_) => 0,
+    }
 }
