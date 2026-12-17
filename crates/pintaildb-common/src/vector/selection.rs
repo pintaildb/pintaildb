@@ -121,11 +121,6 @@ impl SelectionVector {
 /// eight at once (TPC-H Q1 at one thread spent ~4 ms of 54 here without it).
 pub fn max_index(indices: &[u32]) -> u32 {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if crate::simd::has_avx512() {
-        // SAFETY: the processor has the AVX-512 features `max_index_avx512` is compiled for (`has_avx512`).
-        return unsafe { max_index_avx512(indices) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
     if crate::simd::has_x86_64_v3() {
         // SAFETY: the processor has x86-64-v3, all that `max_index_v3` is compiled for.
         return unsafe { max_index_v3(indices) };
@@ -136,13 +131,6 @@ pub fn max_index(indices: &[u32]) -> u32 {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
 fn max_index_v3(indices: &[u32]) -> u32 {
-    max_index_any(indices)
-}
-
-/// [`max_index`] compiled for AVX-512 (x86-64-v4): sixteen at once.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl")]
-fn max_index_avx512(indices: &[u32]) -> u32 {
     max_index_any(indices)
 }
 
@@ -214,10 +202,6 @@ mod tests {
             if crate::simd::has_x86_64_v3() {
                 // SAFETY: the processor has x86-64-v3.
                 assert_eq!(unsafe { max_index_v3(&indices) }, expected, "{len}");
-            }
-            if crate::simd::has_avx512() {
-                // SAFETY: the processor has the features `max_index_avx512` is compiled for.
-                assert_eq!(unsafe { max_index_avx512(&indices) }, expected, "{len}");
             }
         }
     }

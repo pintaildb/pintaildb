@@ -648,7 +648,7 @@ impl Keys {
     /// The rows of `values` that [`Self::may_contain`], into `kept`: 64 rows at a time into a bit each, so that rows
     /// that go nowhere, the usual case, are not written one by one. Compiled for the highest x86-64 level the
     /// processor has ([`simd::dispatch`]): the hash's multiplies and the shifts of the bits by a count in any register
-    /// (BMI2) are most of the work, and AVX2 or AVX-512 take several rows at once.
+    /// (BMI2) are most of the work, and AVX2 takes several rows at once.
     fn select_flat<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
         simd::dispatch(|| self.select_flat_in(values, kept))
     }

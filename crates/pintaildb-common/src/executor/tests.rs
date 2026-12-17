@@ -396,12 +396,6 @@ fn fill_binary_copies_agree() {
                 unsafe { fill_binary_v3(&mut out, x, y, &f) };
                 assert_eq!(out, expected);
             }
-            if crate::simd::has_avx512() {
-                let mut out = vec![values[0]; n];
-                // SAFETY: the processor has the features `fill_binary_avx512` is compiled for.
-                unsafe { fill_binary_avx512(&mut out, x, y, &f) };
-                assert_eq!(out, expected);
-            }
         }
     }
     for n in [1, 7, 8, 9, 16, 17, 2048, 2051] {

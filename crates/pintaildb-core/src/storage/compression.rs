@@ -447,10 +447,11 @@ fn unpack_u32_into(data: &[u8], skip: usize, count: usize, width: usize, what: &
 }
 
 // The bit-unpacking loops have copies for x86-64-v3 (AVX2's shifts of each lane by its own count unpack eight values at
-// once; TPC-H Q1 at one thread: 54 ms without, 44 ms with) and for AVX-512 (sixteen), which the compiler vectorizes as
-// it does the NEON code of ARM.
+// once; TPC-H Q1 at one thread: 54 ms without, 44 ms with), which the compiler vectorizes as it does the NEON code of
+// ARM, and hand-written kernels for AVX-512 VBMI (`vpermb`). Copies the compiler made for AVX-512 without VBMI gained
+// nothing on Zen 5 (TPC-H SF1 at one thread 5% slower) and are gone.
 #[cfg(target_arch = "x86_64")]
-use pintaildb_common::simd::{has_avx512, has_avx512_vbmi, has_x86_64_v3};
+use pintaildb_common::simd::{has_avx512_vbmi, has_x86_64_v3};
 
 /// The most bits [`unpack_groups`] takes: a value and the bits before it in its first byte fit one `u64`.
 const MAX_GROUP_WIDTH: usize = 57;
@@ -465,11 +466,6 @@ fn unpack_groups(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u64
         return unsafe { unpack_groups_vbmi(data, count, width, each) };
     }
     #[cfg(target_arch = "x86_64")]
-    if has_avx512() {
-        // SAFETY: the processor has the AVX-512 features `unpack_groups_avx512` is compiled for (`has_avx512`).
-        return unsafe { unpack_groups_avx512(data, count, width, each) };
-    }
-    #[cfg(target_arch = "x86_64")]
     if has_x86_64_v3() {
         // SAFETY: the processor has x86-64-v3, all that `unpack_groups_v3` is compiled for.
         return unsafe { unpack_groups_v3(data, count, width, each) };
@@ -481,13 +477,6 @@ fn unpack_groups(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u64
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
 fn unpack_groups_v3(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u64])) {
-    unpack_groups_any(data, count, width, each)
-}
-
-/// [`unpack_groups`] compiled for AVX-512 (x86-64-v4): sixteen lanes where AVX2 has eight.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl")]
-fn unpack_groups_avx512(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u64])) {
     unpack_groups_any(data, count, width, each)
 }
 
@@ -566,11 +555,6 @@ fn unpack_groups_u32(data: &[u8], count: usize, width: usize, each: impl FnMut(&
         return unsafe { unpack_groups_u32_vbmi(data, count, width, each) };
     }
     #[cfg(target_arch = "x86_64")]
-    if has_avx512() {
-        // SAFETY: the processor has the AVX-512 features `unpack_groups_u32_avx512` is compiled for (`has_avx512`).
-        return unsafe { unpack_groups_u32_avx512(data, count, width, each) };
-    }
-    #[cfg(target_arch = "x86_64")]
     if has_x86_64_v3() {
         // SAFETY: the processor has x86-64-v3, all that `unpack_groups_u32_v3` is compiled for.
         return unsafe { unpack_groups_u32_v3(data, count, width, each) };
@@ -582,13 +566,6 @@ fn unpack_groups_u32(data: &[u8], count: usize, width: usize, each: impl FnMut(&
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
 fn unpack_groups_u32_v3(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u32])) {
-    unpack_groups_u32_any(data, count, width, each)
-}
-
-/// [`unpack_groups_u32`] compiled for AVX-512 (x86-64-v4).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl")]
-fn unpack_groups_u32_avx512(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u32])) {
     unpack_groups_u32_any(data, count, width, each)
 }
 
@@ -1969,11 +1946,6 @@ fn select_groups(
         return unsafe { select_groups_vbmi(data, width, rows, delta, each) };
     }
     #[cfg(target_arch = "x86_64")]
-    if has_avx512() {
-        // SAFETY: the processor has the AVX-512 features `select_groups_avx512` is compiled for (`has_avx512`).
-        return unsafe { select_groups_avx512(data, width, rows, delta, each) };
-    }
-    #[cfg(target_arch = "x86_64")]
     if has_x86_64_v3() {
         // SAFETY: the processor has x86-64-v3, all that `select_groups_v3` is compiled for.
         return unsafe { select_groups_v3(data, width, rows, delta, each) };
@@ -1985,19 +1957,6 @@ fn select_groups(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
 fn select_groups_v3(
-    data: &[u8],
-    width: usize,
-    rows: &[u32],
-    delta: u32,
-    each: impl FnMut(usize, &[u64; ALGORITHM_GROUP_SIZE], &[u32]),
-) {
-    select_groups_any(data, width, rows, delta, each)
-}
-
-/// [`select_groups`] compiled for AVX-512 (x86-64-v4).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl")]
-fn select_groups_avx512(
     data: &[u8],
     width: usize,
     rows: &[u32],
@@ -4242,20 +4201,12 @@ mod tests {
                     select_groups_v3(packed, width, rows, 0, select_each);
                 },
                 // SAFETY: `copies` has "vbmi" only where the processor has the features of `has_avx512_vbmi`.
-                "vbmi" => unsafe {
+                _ => unsafe {
                     unpack_groups_vbmi(packed, count, width, wide_each);
                     if narrow {
                         unpack_groups_u32_vbmi(packed, count, width, lanes_each);
                     }
                     select_groups_vbmi(packed, width, rows, 0, select_each);
-                },
-                // SAFETY: `copies` has "avx512" only where the processor has the features of `has_avx512`.
-                _ => unsafe {
-                    unpack_groups_avx512(packed, count, width, wide_each);
-                    if narrow {
-                        unpack_groups_u32_avx512(packed, count, width, lanes_each);
-                    }
-                    select_groups_avx512(packed, width, rows, 0, select_each);
                 },
             }
             (wide, lanes, selected)
@@ -4263,9 +4214,6 @@ mod tests {
         let mut copies = Vec::new();
         if has_x86_64_v3() {
             copies.push("v3");
-        }
-        if has_avx512() {
-            copies.push("avx512");
         }
         if has_avx512_vbmi() {
             copies.push("vbmi");

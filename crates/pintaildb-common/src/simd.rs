@@ -3,10 +3,12 @@
 //!
 //! The x86 builds are for any x86-64 (SSE2), which has no 64-bit lane multiply, no `u32` maximum, no variable shift
 //! of each lane, no POPCNT and only shifts by the CL register. A loop that has a copy for x86-64-v3 (AVX2, BMI1, BMI2,
-//! FMA, F16C, LZCNT, MOVBE, POPCNT: Intel since 2013, AMD since 2015) or x86-64-v4 (v3 and AVX-512 F, BW, DQ, VL)
-//! runs that copy where the processor has it. Elsewhere, under Miri and on other processors, the plain code runs.
-//! `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` in the environment keeps to that level at most; `PINTAILDB_SIMD=vbmi`
-//! keeps the compiled copies to v3 but runs the hand-written VBMI kernels ([`has_avx512_vbmi`]).
+//! FMA, F16C, LZCNT, MOVBE, POPCNT: Intel since 2013, AMD since 2015) runs that copy where the processor has it, and
+//! hand-written kernels for AVX-512 VBMI run where it has x86-64-v4 (v3 and AVX-512 F, BW, DQ, VL) and VBMI. Copies the
+//! compiler made of the loops for x86-64-v4 gained nothing on Zen 5 (TPC-H SF1 at one thread, 5% slower alone), so
+//! [`dispatch`] runs the v3 copy there too. Elsewhere, under Miri and on other processors, the plain code runs.
+//! `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` in the environment keeps to that level at most, to time or check the
+//! code below the highest.
 
 /// An x86-64 level a copy of a loop is compiled for: each has all of those below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,11 +62,10 @@ fn detect() -> Level {
         (true, false) => Level::V3,
         _ => Level::Any,
     };
-    // PINTAILDB_SIMD=v3 or any keeps to that level at most, to time or check the copies below the highest; vbmi
-    // keeps the compiled copies to v3
+    // PINTAILDB_SIMD=v3 or any keeps to that level at most, to time or check the copies below the highest
     match std::env::var("PINTAILDB_SIMD").as_deref() {
         Ok("any") => Level::Any,
-        Ok("v3" | "vbmi") => found.min(Level::V3),
+        Ok("v3") => found.min(Level::V3),
         _ => found,
     }
 }
@@ -86,49 +87,19 @@ pub fn has_avx512() -> bool {
 #[inline]
 pub fn has_avx512_vbmi() -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        // 0 until it is found, then 1 + whether it has it
-        static FOUND: AtomicU8 = AtomicU8::new(0);
-        match FOUND.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => {
-                let found = detect_vbmi();
-                FOUND.store(found as u8 + 1, Ordering::Relaxed);
-                found
-            }
-        }
-    }
+    return has_avx512() && std::arch::is_x86_feature_detected!("avx512vbmi");
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     false
 }
 
-/// [`has_avx512_vbmi`], found: at x86-64-v4, or at v3 with `PINTAILDB_SIMD=vbmi` where the processor has v4.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[cold]
-fn detect_vbmi() -> bool {
-    use std::arch::is_x86_feature_detected as has;
-    let v4 = has_avx512()
-        || (std::env::var("PINTAILDB_SIMD").as_deref() == Ok("vbmi")
-            && has_x86_64_v3()
-            && has!("avx512f")
-            && has!("avx512bw")
-            && has!("avx512dq")
-            && has!("avx512vl"));
-    v4 && has!("avx512vbmi")
-}
-
-/// Runs `f` in a copy compiled for the highest level the processor has. What `f` calls that is inlined into it, as
+/// Runs `f` in a copy compiled for x86-64-v3 where the processor has it (at x86-64-v4 too). What `f` calls that is inlined into it, as
 /// a loop's `#[inline(always)]` body is, is compiled for that level too; a function it calls that is not stays plain.
 #[inline(always)]
 pub fn dispatch<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     match level() {
-        // SAFETY: the processor has every feature of x86-64-v4, all that `run_v4` is compiled for.
-        Level::V4 => return unsafe { run_v4(f) },
-        // SAFETY: the processor has every feature of x86-64-v3, all that `run_v3` is compiled for.
-        Level::V3 => return unsafe { run_v3(f) },
+        // SAFETY: the processor has every feature of x86-64-v3 (v4 has all of v3), all that `run_v3` is compiled for.
+        Level::V4 | Level::V3 => return unsafe { run_v3(f) },
         Level::Any => {}
     }
     f()
@@ -139,10 +110,8 @@ pub fn dispatch<R>(f: impl FnOnce() -> R) -> R {
 pub fn dispatch_at<R>(at_most: Level, f: impl FnOnce() -> R) -> R {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     match level().min(at_most) {
-        // SAFETY: the processor has every feature of x86-64-v4, all that `run_v4` is compiled for.
-        Level::V4 => return unsafe { run_v4(f) },
-        // SAFETY: the processor has every feature of x86-64-v3, all that `run_v3` is compiled for.
-        Level::V3 => return unsafe { run_v3(f) },
+        // SAFETY: the processor has every feature of x86-64-v3 (v4 has all of v3), all that `run_v3` is compiled for.
+        Level::V4 | Level::V3 => return unsafe { run_v3(f) },
         Level::Any => {}
     }
     let _ = at_most;
@@ -152,12 +121,6 @@ pub fn dispatch_at<R>(at_most: Level, f: impl FnOnce() -> R) -> R {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
 fn run_v3<R>(f: impl FnOnce() -> R) -> R {
-    f()
-}
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl")]
-fn run_v4<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
