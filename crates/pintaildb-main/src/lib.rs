@@ -354,6 +354,8 @@ struct OpenTransactions {
 /// `ClientContextFileOpener`: the settings of a connection the file systems read, by name, and its secrets.
 struct SettingsOpener {
     settings: Vec<(String, Value)>,
+    /// those of the settings the file systems ask about that the connection set (`TryGetCurrentUserSetting`)
+    user_settings: Vec<(String, Value)>,
     /// the database whose secrets the connection sees; weak, as the opener lives in the statement's thread-locals and
     /// must not keep a closed database alive, nor drop one when the thread ends
     db: std::sync::Weak<DatabaseInstance>,
@@ -370,6 +372,13 @@ struct SettingsOpener {
 impl pintaildb_common::file_system::FileOpener for SettingsOpener {
     fn setting(&self, name: &str) -> Option<Value> {
         self.settings
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+
+    fn user_setting(&self, name: &str) -> Option<Value> {
+        self.user_settings
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
@@ -2711,10 +2720,22 @@ impl ClientContext {
         let names = std::iter::empty::<&str>();
         #[cfg(feature = "azure")]
         let names = names.chain(pintaildb_azure::SETTINGS.iter().map(|setting| setting.name));
+        #[cfg(feature = "httpfs")]
+        let user_names = pintaildb_httpfs::USER_SETTINGS;
+        #[cfg(not(feature = "httpfs"))]
+        let user_names: &[&str] = &[];
+        let user_settings = {
+            let global = self.home.settings.read();
+            user_names
+                .iter()
+                .filter_map(|name| Some((name.to_string(), settings::user_setting(name, &global, &self.settings)?)))
+                .collect()
+        };
         SettingsOpener {
             settings: names
                 .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
                 .collect(),
+            user_settings,
             db: Arc::downgrade(&self.home),
             secret_settings: self.secret_settings(),
             connection_secrets: self.connection_secrets.clone(),

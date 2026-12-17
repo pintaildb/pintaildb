@@ -433,7 +433,9 @@ impl ReadAhead {
             // the cache counts what it keeps itself
             Some((cache, file)) => {
                 let absorb = std::mem::take(&mut self.heads[at].absorb);
-                cache.read(&file, location, size, &absorb, &mut |pos, len| self.io(pos, len))?
+                let data = cache.read(&file, location, size, &absorb, &mut |pos, len| self.io(pos, len))?;
+                crate::execution::file_system::reconcile_after_read(&cache, &file, self.file.file.get());
+                data
             }
             None => {
                 let held = self.held.get_or_insert_with(|| {
@@ -485,7 +487,11 @@ impl ReadAhead {
         let task: FetchTask = Box::new(move || {
             let mut io = |pos: u64, len: u64| timed_read(&file, logger.as_ref(), &estimator, pos, len);
             let data = match cache {
-                Some((cache, cached)) => cache.read(&cached, location, size, &absorb, &mut io)?,
+                Some((cache, cached)) => {
+                    let data = cache.read(&cached, location, size, &absorb, &mut io)?;
+                    crate::execution::file_system::reconcile_after_read(&cache, &cached, file.file.get());
+                    data
+                }
                 None => io(location, size)?,
             };
             let mut this = heads.lock();
@@ -504,7 +510,11 @@ impl ReadAhead {
     /// Reads `[pos, pos + len)` that no head holds: from the cache where it caches the file.
     fn read_direct(&mut self, pos: u64, len: u64) -> Result<Bytes> {
         match self.cache.clone() {
-            Some((cache, file)) => cache.read(&file, pos, len, &[], &mut |pos, len| self.io(pos, len)),
+            Some((cache, file)) => {
+                let data = cache.read(&file, pos, len, &[], &mut |pos, len| self.io(pos, len))?;
+                crate::execution::file_system::reconcile_after_read(&cache, &file, self.file.file.get());
+                Ok(data)
+            }
             None => {
                 crate::execution::file_system::apply_local_delay(self.file.delay);
                 let data = read_range(self.file.file()?, &self.path, pos, len)?;

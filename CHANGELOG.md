@@ -32,6 +32,11 @@
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
+- The external file cache follows what HTTP and S3 servers say of caching (`Cache-Control`, `Expires`), as C++ does:
+  a file without an ETag or `Last-Modified` is kept while the server says it is fresh (before, every query read it
+  again), and an answer marked `no-store`, `no-cache` or `private`, or one that varies by a header in
+  `extra_http_headers`, is not kept. Setting `enable_external_file_cache = true`, or `validate_external_file_cache =
+  'NO_VALIDATION'`, ignores what servers say.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
