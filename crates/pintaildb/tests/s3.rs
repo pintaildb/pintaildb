@@ -2429,3 +2429,75 @@ fn remote_files_are_read_through_the_external_file_cache() {
         assert!(gets() > 0, "{query}");
     }
 }
+
+#[test]
+fn a_cache_that_does_not_validate_reads_cached_files_without_opening_them() {
+    let dir = std::env::temp_dir().join(format!("pintail-unvalidated-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("t.parquet");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i, range::VARCHAR AS s FROM range(20000)) TO '{}' (ROW_GROUP_SIZE 5000)",
+            local.display()
+        ))
+        .unwrap();
+    let parquet = std::fs::read(&local).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let http = TestServer::start();
+    http.put("t.parquet", parquet);
+    http.put("t.csv", b"i,s\n1,a\n2,b\n3,c\n".to_vec());
+    http.put("t.json", b"{\"i\": 1}\n{\"i\": 2}\n{\"i\": 5}\n".to_vec());
+    let b = http.behaviour.clone();
+    let requests = || b.heads.swap(0, Ordering::SeqCst) + b.gets.swap(0, Ordering::SeqCst);
+    let queries = [
+        (
+            format!("SELECT sum(i)::VARCHAR FROM '{}'", http.url("t.parquet")),
+            "199990000",
+        ),
+        (
+            format!("SELECT sum(i)::VARCHAR FROM read_csv('{}')", http.url("t.csv")),
+            "6",
+        ),
+        (
+            format!("SELECT sum(i)::VARCHAR FROM read_json('{}')", http.url("t.json")),
+            "8",
+        ),
+        (
+            format!("SELECT size::VARCHAR FROM read_blob('{}')", http.url("t.csv")),
+            "16",
+        ),
+    ];
+    connection
+        .query("SET validate_external_file_cache = 'NO_VALIDATION'")
+        .unwrap();
+    for (query, expected) in &queries {
+        assert_eq!(text(&mut connection, query), *expected, "{query}");
+    }
+    assert!(requests() > 0);
+    // `CachingFileHandle`: a file the cache holds and does not validate is not opened, so not even a HEAD is sent
+    for (query, expected) in &queries {
+        assert_eq!(text(&mut connection, query), *expected, "{query}");
+        assert_eq!(requests(), 0, "{query}");
+    }
+    // so a file that changed is read as it was cached
+    http.put("t.csv", b"i,s\n10,a\n20,b\n30,c\n".to_vec());
+    b.etags
+        .lock()
+        .unwrap()
+        .insert("/t.csv".to_string(), "\"v2\"".to_string());
+    assert_eq!(text(&mut connection, &queries[1].0), "6");
+    assert_eq!(requests(), 0);
+    // a cache that validates remote files opens them to check them
+    connection
+        .query("SET validate_external_file_cache = 'VALIDATE_REMOTE'")
+        .unwrap();
+    assert_eq!(text(&mut connection, &queries[1].0), "60");
+    assert!(b.heads.swap(0, Ordering::SeqCst) > 0);
+    b.gets.swap(0, Ordering::SeqCst);
+    assert_eq!(text(&mut connection, &queries[0].0), "199990000");
+    assert!(b.heads.swap(0, Ordering::SeqCst) > 0);
+    assert_eq!(b.gets.swap(0, Ordering::SeqCst), 0);
+}

@@ -188,8 +188,12 @@ pub fn file_stats(path: &str) -> Option<FileStats> {
     file_system().stats(path, &*opener()).ok().flatten()
 }
 
-/// The size of what is at `path`, if anything is (a pipe's is 0).
+/// The size of what is at `path`, if anything is (a pipe's is 0); of a remote file the external file cache holds and
+/// does not validate, the size it was cached at ([`cached_file_stats`]).
 pub fn file_size(path: &str) -> Option<u64> {
+    if let Some((size, _)) = cached_file_stats(path) {
+        return Some(size);
+    }
     file_stats(path).map(|stats| stats.size)
 }
 
@@ -552,6 +556,9 @@ pub fn try_plain_file_size(path: &str, compression: Compression) -> Result<Optio
     }
     let path = expand_path(path);
     if pintaildb_common::file_system::is_remote(&path) {
+        if let Some((size, _)) = cached_file_stats(&path) {
+            return Ok(Some(size));
+        }
         let file = file_system().open(&path, OpenFlags::READ, &*opener())?;
         return Ok(Some(file.size()?));
     }
@@ -597,11 +604,30 @@ fn read_range_through(path: &str, start: u64, len: usize, data: &mut Vec<u8>, ca
     Ok(())
 }
 
+/// `CachingFileSystem::OpenFile`: the instance's external file cache, of the statement or of the query's pool.
+pub(crate) fn external_file_cache() -> Arc<crate::storage::external_file_cache::ExternalFileCache> {
+    crate::storage::external_file_cache::current()
+        .unwrap_or_else(|| crate::execution::temporary::current().pool().external_file_cache())
+}
+
+/// `CachingFileHandle::GetFileSize` and `GetLastModifiedTime` of a remote file that the external file cache holds
+/// and does not validate: the size and modification time it was cached at, without opening the file. `None` where
+/// the file has to be opened to know them.
+pub fn cached_file_stats(path: &str) -> Option<(u64, Option<i64>)> {
+    if !pintaildb_common::file_system::is_remote(path) {
+        return None;
+    }
+    let (entry, size) = external_file_cache().open_cached(path)?;
+    Some((size, entry.last_modified()))
+}
+
 /// `CachingFileSystemWrapper` (`CACHE_REMOTE_ONLY`): a file opened for reading, whose reads of a remote file go
 /// through the instance's external file cache (`CachingFileHandle::Read`) when the reader asks for it and the cache
-/// keeps the file; its blocks are dropped where the file is not the version they were read from.
+/// keeps the file; its blocks are dropped where the file is not the version they were read from. Where the cache
+/// does not validate the file and holds blocks of it, the file is opened only when a read misses the cache.
 struct CachingFile {
-    file: FileReader,
+    path: String,
+    file: std::sync::OnceLock<FileReader>,
     size: u64,
     cache: Option<(
         Arc<crate::storage::external_file_cache::ExternalFileCache>,
@@ -611,29 +637,51 @@ struct CachingFile {
 
 impl CachingFile {
     fn open(path: &str, cached: bool) -> Result<Self> {
+        let instance = (cached && pintaildb_common::file_system::is_remote(path)).then(external_file_cache);
+        if let Some(instance) = &instance
+            && let Some((entry, size)) = instance.open_cached(path)
+        {
+            return Ok(Self {
+                path: path.to_string(),
+                file: std::sync::OnceLock::new(),
+                size,
+                cache: Some((Arc::clone(instance), entry)),
+            });
+        }
         let file = FileReader::open(path)?;
         let mut size = file.size();
         let mut cache = None;
-        if cached && pintaildb_common::file_system::is_remote(path) {
-            let instance = crate::storage::external_file_cache::current()
-                .unwrap_or_else(|| crate::execution::temporary::current().pool().external_file_cache());
-            if let Some((entry, cached_size)) = instance.open(path, file.version()) {
-                size = cached_size;
-                cache = Some((instance, entry));
-            }
+        if let Some(instance) = instance
+            && let Some((entry, cached_size)) = instance.open(path, file.version())
+        {
+            size = cached_size;
+            cache = Some((instance, entry));
         }
-        Ok(Self { file, size, cache })
+        Ok(Self {
+            path: path.to_string(),
+            file: std::sync::OnceLock::from(file),
+            size,
+            cache,
+        })
+    }
+
+    /// `GetFileHandle`: the file, opened now if it was not.
+    fn file(&self) -> Result<&FileReader> {
+        if let Some(file) = self.file.get() {
+            return Ok(file);
+        }
+        let file = FileReader::open(&self.path)?;
+        Ok(self.file.get_or_init(|| file))
     }
 
     /// Fills `buffer` from `offset`, as far as the file goes; the number of bytes read.
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize> {
         let Some((cache, entry)) = &self.cache else {
-            return self.file.handle.read_at(buffer, offset);
+            return self.file()?.handle.read_at(buffer, offset);
         };
-        let handle = &self.file.handle;
         let data = cache.read(entry, offset, buffer.len() as u64, &[], &mut |pos, len| {
             let mut block = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX)];
-            let read = handle.read_at(&mut block, pos)?;
+            let read = self.file()?.handle.read_at(&mut block, pos)?;
             block.truncate(read);
             Ok(bytes::Bytes::from(block))
         })?;
