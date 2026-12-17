@@ -96,5 +96,36 @@ fn lengths_of_strings_count_characters_and_bytes() {
     assert_eq!(one(&mut connection, &sql), vec![bytes.to_string(), nulls.to_string()]);
     let sql = format!("SELECT sum(length(s)) FROM read_parquet('{path}')");
     assert_eq!(one(&mut connection, &sql), vec![characters.to_string()]);
+    // a column of PLAIN pages (each string its own), and of a dictionary, read as lengths beside a filter on another
+    // column, and BLOBs
+    let plain = dir.join("plain.parquet");
+    let plain = plain.to_str().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE s || i::VARCHAR END AS s, \
+                          CASE WHEN i % 5 = 0 THEN NULL ELSE encode(s || i::VARCHAR) END AS b FROM t) \
+             TO '{plain}' (FORMAT parquet)"
+        ))
+        .unwrap();
+    let encodings = format!("SELECT DISTINCT encodings FROM parquet_metadata('{plain}') WHERE path_in_schema = 's'");
+    assert_eq!(rows(&mut connection, &encodings), vec![vec!["PLAIN".to_string()]]);
+    for (file, column) in [(plain, "s || i::VARCHAR"), (path, "s")] {
+        for filter in ["true", "i % 3 = 0", "i BETWEEN 1000 AND 5000"] {
+            let read = format!(
+                "SELECT sum(strlen(s)), count(*) FILTER (WHERE strlen(s) IS NULL) FROM read_parquet('{file}') \
+                 WHERE {filter}"
+            );
+            let expected =
+                format!("SELECT sum(strlen({column})), count(*) FILTER (WHERE s IS NULL) FROM t WHERE {filter}");
+            assert_eq!(
+                rows(&mut connection, &read),
+                rows(&mut connection, &expected),
+                "{file} {filter}"
+            );
+        }
+    }
+    let read = format!("SELECT sum(octet_length(b)), count(b) FROM read_parquet('{plain}')");
+    let expected = "SELECT sum(strlen(s || i::VARCHAR)), count(*) FROM t WHERE s IS NOT NULL AND i % 5 <> 0";
+    assert_eq!(rows(&mut connection, &read), rows(&mut connection, expected));
     std::fs::remove_dir_all(&dir).unwrap();
 }
