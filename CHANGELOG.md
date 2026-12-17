@@ -52,6 +52,8 @@
   it samples for the schema (`files_to_sniff`, `maximum_sample_files`), and `SELECT * FROM
   read_csv('s3://bucket/**/*.csv') LIMIT 10` lists only the first page. `read_json` takes a file as GeoJSON when the
   first file's name says so, as C++ does, where any file's name did.
+- A `read_parquet` scan of an S3 glob on several threads reads files while the glob is still listed, as C++
+  does. Before, it listed the whole glob and read every file's footer before its first row.
 
 ### Performance
 

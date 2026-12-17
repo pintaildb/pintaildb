@@ -1487,6 +1487,10 @@ impl Pipeline<'_> {
         me: usize,
     ) -> Result<()> {
         let base = me << 40;
+        // an open-ended source has morsels until one is not there
+        let open_ended = self.source.open_ended(&shared);
+        let morsels = if open_ended { usize::MAX } else { morsels };
+        let exhausted = AtomicBool::new(false);
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let error = Mutex::new(None);
@@ -1504,7 +1508,7 @@ impl Pipeline<'_> {
             let mut consumer_states: Vec<OperatorStates> = direct.iter().map(|d| d.operator_states(false)).collect();
             while !failed.load(Ordering::Relaxed) && !self.unconsumed(direct) && !self.sink.sink_paused() {
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= morsels {
+                if index >= morsels || exhausted.load(Ordering::Relaxed) {
                     break;
                 }
                 let profiler = profiler::current();
@@ -1516,7 +1520,7 @@ impl Pipeline<'_> {
                             .sink_local_input(d.input, &mut consumer_locals[position], base + index, chunk)
                     })
                 };
-                self.source.parallel_chunks(&shared, index, &mut |chunk| {
+                let mut emit = |chunk: DataChunk| -> Result<()> {
                     if let (Some(profiler), Some(started)) = (&profiler, started) {
                         profiler.record(self.source, started.elapsed(), &chunk, profiler::is_scan(self.source));
                     }
@@ -1525,7 +1529,15 @@ impl Pipeline<'_> {
                         started = Some(std::time::Instant::now());
                     }
                     Ok(())
-                })?;
+                };
+                if open_ended {
+                    if !self.source.parallel_morsel(&shared, index, &mut emit)? {
+                        exhausted.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                } else {
+                    self.source.parallel_chunks(&shared, index, &mut emit)?;
+                }
                 // the rows held back are of this batch (`PARTITIONED`: a cache spans no two of them)
                 self.flush_caches(&mut states, &mut sink)?;
                 self.sink.batch_done_local(&mut local, index)?;
@@ -1543,8 +1555,14 @@ impl Pipeline<'_> {
                 // another thread failed, or the query was stopped: what this one sank goes with the query, unmerged
                 return Ok(());
             }
-            // what the consumers' operators hold back, as a batch after all others of this thread
-            let last = base + morsels;
+            // what the consumers' operators hold back, as a batch after all others of this thread (of an open-ended
+            // source, after every morsel claimed so far, which are all the morsels there are)
+            let last = base
+                + if open_ended {
+                    next.load(Ordering::Relaxed)
+                } else {
+                    morsels
+                };
             for ((d, mut consumer_local), mut consumer_states) in
                 direct.iter().zip(consumer_locals).zip(consumer_states)
             {
@@ -1590,7 +1608,7 @@ impl Pipeline<'_> {
                 round = waiting.into_iter().map(Some).collect();
                 continue;
             }
-            if next.load(Ordering::Relaxed) >= morsels || self.unconsumed(direct) {
+            if next.load(Ordering::Relaxed) >= morsels || exhausted.load(Ordering::Relaxed) || self.unconsumed(direct) {
                 break;
             }
             // the threads stopped for the reader of a streaming result (`BlockSink`): this thread waits for it, so

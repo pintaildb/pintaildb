@@ -103,6 +103,22 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         None
     }
+    /// Whether the source finds its morsels as threads claim them, so that it has as many as
+    /// [`Self::parallel_morsel`] finds rather than the count [`Self::parallel_source`] gave (the row groups of files
+    /// still being listed, `MultiFileGlobalState`): threads claim morsels in turn until one is not there.
+    fn open_ended(&self, _state: &SharedSourceState) -> bool {
+        false
+    }
+    /// The chunks of morsel `index` of an [open-ended](Self::open_ended) source, in order, and whether it was there;
+    /// none after the first that is not.
+    fn parallel_morsel(
+        &self,
+        state: &SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<bool> {
+        self.parallel_chunks(state, index, emit).map(|()| true)
+    }
     /// Whether morsel `index` of [`Self::parallel_source`] is always the same rows, whichever thread reads it when:
     /// then a copy of the source can read some of the morsels and leave the rest to other copies (a scan split by
     /// the distributed planner, `execution/exchange/plan.rs`). `Some(n)` says so, for runs of `n` morsels that go

@@ -1748,6 +1748,84 @@ fn read_parquet_lists_and_opens_only_the_files_a_query_needs() {
 }
 
 #[test]
+fn a_parquet_scan_on_threads_reads_files_while_the_glob_is_listed() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    let dir = std::env::temp_dir().join(format!("pintail-lazy-parallel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // files of two row groups each, and their numbers 0..1200 times 10 to 1200 times 10 plus 9
+    let mut files = Vec::new();
+    for file in 0..4 {
+        let local = dir.join(format!("t{file}.parquet"));
+        connection
+            .query(&format!(
+                "COPY (SELECT range AS i FROM range(0, 10)) TO '{}' (ROW_GROUP_SIZE 5)",
+                local.display()
+            ))
+            .unwrap();
+        files.push(std::fs::read(&local).unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    for file in 0..1200 {
+        server.put(&format!("bucket/flat/f{file:04}.parquet"), files[file % 4].clone());
+    }
+    let b = &server.behaviour;
+    b.list_page_size.store(100, Ordering::SeqCst);
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET s3_allow_recursive_globbing = false; SET threads = 4",
+            server.port
+        ))
+        .unwrap();
+    let flat = "read_parquet('s3://bucket/flat/*.parquet')";
+    for read_ahead in ["-1", "0"] {
+        connection
+            .query(&format!("SET read_ahead_depth = {read_ahead}"))
+            .unwrap();
+        b.targets.lock().unwrap().clear();
+        let result = connection
+            .query(&format!(
+                "SELECT count(*)::VARCHAR || ' ' || sum(i)::VARCHAR FROM {flat}"
+            ))
+            .unwrap();
+        assert_eq!(
+            result.value(0, 0).try_to_string().unwrap(),
+            "12000 54000",
+            "read_ahead_depth {read_ahead}"
+        );
+        // every page is listed, and files are read before the last page is (the bind reads the first, the estimate lists
+        // five pages), where the scan listed and opened every file before its first row
+        let targets = b.targets.lock().unwrap().clone();
+        let last_list = targets.iter().rposition(|t| t.contains("list-type=2")).unwrap();
+        let lists = targets.iter().filter(|t| t.contains("list-type=2")).count();
+        assert_eq!(lists, 12, "read_ahead_depth {read_ahead}");
+        let first_read = targets.iter().position(|t| t.contains("/f0200.parquet")).unwrap();
+        assert!(
+            first_read < last_list,
+            "read_ahead_depth {read_ahead}: {first_read} >= {last_list}"
+        );
+    }
+    // a later pattern that finds nothing is the scan's error, on threads too
+    let message = connection
+        .query("SELECT count(*) FROM read_parquet(['s3://bucket/flat/f000*.parquet', 's3://bucket/none/*.parquet'])")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("No files found that match the pattern \"s3://bucket/none/*.parquet\""),
+        "{message}"
+    );
+}
+
+#[test]
 fn read_csv_and_read_json_list_and_open_only_the_files_a_query_needs() {
     let server = TestServer::start();
     *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
