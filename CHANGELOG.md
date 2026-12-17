@@ -66,6 +66,10 @@
 
 ### Performance
 
+- An INNER join on one integer key whose build rows each have their own key (a primary key) finds each row's match
+  with one read of an array however large the build side is, where only builds of up to 65,536 keys did before.
+  SF1, one thread: `lineitem` with `orders` 114 to 60 ms (DuckDB 2.0.1: 124), `partsupp` with `part` 13.4 to 6.6 ms,
+  `orders` with `customer` 21.4 to 7.5 ms (phase 708).
 - Linux x86_64 releases have a second archive, `x86_64-v3-unknown-linux-gnu`, built for x86-64-v3 processors (AVX2,
   BMI2, FMA: Intel since 2013, AMD since 2015), so that every loop, not only those with an AVX2 copy, uses them. The
   install script takes it where `/proc/cpuinfo` lists all of v3 (`PINTAILDB_X86_64_V3=0` for the plain one) and the
