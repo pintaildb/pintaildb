@@ -5,7 +5,7 @@
 use super::copy::is_true;
 use super::table_functions::{named_argument, parse_select};
 use super::{Binder, Binding, binder_error};
-use crate::execution::file_system::{Compression, read_file};
+use crate::execution::file_system::Compression;
 use crate::execution::json_scan::{Formats, JsonFormat, JsonScanData, read_records, read_sample_records, record_error};
 use crate::function::json::{Json, TABLE_IN_OUT_COLUMNS, json_type};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
@@ -317,7 +317,7 @@ impl Binder<'_> {
             if (format == JsonFormat::Auto || records.is_none())
                 && let Some(path) = &first
             {
-                let data = read_file(path, compression)?;
+                let data = crate::execution::file_system::read_file_cached(path, compression)?;
                 let (found, detected) = read_sample_records(&data, format, sample_size);
                 let size = crate::execution::file_system::file_size(path).unwrap_or(data.len() as u64);
                 cardinality_per_file =
@@ -340,7 +340,7 @@ impl Binder<'_> {
                 };
                 let path = &path;
                 let mut taken = 0;
-                let data = read_file(path, compression)?;
+                let data = crate::execution::file_system::read_file_cached(path, compression)?;
                 // GeoJSON gathers its features from all of the file
                 let (found, detected) = if geojson {
                     read_records(&data, format)
