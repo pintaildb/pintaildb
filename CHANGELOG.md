@@ -51,6 +51,10 @@
 
 ### Performance
 
+- A filtered scan that reads strings stored with dictionary and FSST compression over several segments at once makes
+  room for their text once, sized from the first segment's codes, rather than growing the buffer and copying what it
+  decoded as it goes. TPC-H SF1 Q13 at 8 threads on Linux: 26.9 to 25.6 ms and 4% less CPU (DuckDB 2.0.1: 25.2 ms); on
+  macOS the threads also stop waiting on the allocator's lock for large blocks (phase 680).
 - On Linux, the shell sets glibc's malloc to grow and trim each thread's heap 32 MiB at a time, and to map blocks of
   their own from 32 MiB. With glibc's defaults, a query gave the free tops of its threads' heaps back to the system
   and the next one faulted their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run,
