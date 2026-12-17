@@ -6,6 +6,7 @@ pub mod collation;
 pub mod column_binding_resolver;
 pub mod delim_join_cte;
 pub mod expression;
+pub mod fragment;
 pub mod logical;
 pub mod sql_export;
 pub mod statement_names;

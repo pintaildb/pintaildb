@@ -3921,10 +3921,35 @@ impl DictFsstSegment {
     /// Every entry of the dictionary, the NULL's (0) first (`DictFSSTCompressionStorage::StringInitScan` decoding the
     /// dictionary): what the rows of a range point into when most of them are read.
     pub fn all_entries(&self) -> Result<StringRows> {
-        let mut entries = StringRows::with_capacity(self.ends.len());
+        let count = self.ends.len();
+        let Some(decoder) = &self.decoder else {
+            let mut entries = StringRows::with_capacities(count, self.dictionary.len());
+            entries.push_empty(1);
+            for index in 1..count {
+                self.entry(index, &mut entries)?;
+            }
+            return Ok(entries);
+        };
+        // room for the text at once (see [`Self::text_estimate`]), and the entries decoded as streams of up to
+        // [`STREAM_CODES`] codes, as [`Self::new_entries`] decodes those next to each other, rather than one call per
+        // entry (TPC-H Q9's filter on p_name decodes every entry of its segments)
+        let mut entries = StringRows::with_capacities(count, self.dictionary.len() * 4);
         entries.push_empty(1);
-        for index in 1..self.ends.len() {
-            self.entry(index, &mut entries)?;
+        let dictionary = &self.block[self.dictionary.clone()];
+        let (mut decoded, mut offsets) = (Vec::new(), Vec::new());
+        let mut first = 1;
+        while first < count {
+            let start = self.ends[first - 1];
+            let mut last = first;
+            while last + 1 < count && self.ends[last + 1].saturating_sub(start) <= STREAM_CODES {
+                last += 1;
+            }
+            let input = dictionary
+                .get(start..self.ends[last])
+                .ok_or_else(|| corrupted("Corrupted DICT_FSST segment: string lengths exceed the dictionary size"))?;
+            let ends = self.ends[first..=last].iter().map(|end| end - start);
+            decoder.decompress_strings(input, ends, &mut decoded, &mut offsets, &mut entries)?;
+            first = last + 1;
         }
         Ok(entries)
     }

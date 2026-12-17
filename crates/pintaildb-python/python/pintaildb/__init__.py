@@ -14,6 +14,11 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version as _version
 
+from pintaildb import _native
+
+# the x86-64-v3 build of the native module where the processor runs it (Linux x86_64); it must come before any import of it
+_native.load()
+
 from pintaildb._pintaildb import Connection, Expr, Frame, Notebook, Relation
 from pintaildb.frames import col as col, concat as concat, lit as lit, when as when
 from pintaildb._default import (

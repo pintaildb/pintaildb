@@ -8,7 +8,7 @@
 use super::csv_sniffer::{Parsing, can_cast, line_size_error, numeric_text, sniff};
 pub use super::csv_state_machine::Dialect;
 use super::csv_state_machine::{Field, Machine, NewLine, Scanned, ScannedInto, ValueScanner, skip_rows};
-use super::file_system::{Compression, read_file};
+use super::file_system::Compression;
 use crate::catalog::TableCatalogEntry;
 use crate::function::cast::{CastMode, cast_vector, parse_strings};
 use crate::function::dates::{strftime_text, strftime_text_nanos, strptime_micros};
@@ -120,7 +120,7 @@ pub fn register_external_encodings(encodings: Box<dyn ExternalEncodings>) {
 /// `CSVEncoder`: a file, in UTF-8. The reader's own encodings come first, then those registered from outside
 /// ([`register_external_encodings`]), then the names it also takes for its own without the dash.
 pub fn read_csv_file(path: &str, options: &CsvReadOptions) -> Result<Vec<u8>> {
-    let data = read_file(path, options.compression)?;
+    let data = super::file_system::read_file_cached(path, options.compression)?;
     let encoding = options.encoding.as_deref().unwrap_or("utf-8").to_lowercase();
     if !CORE_ENCODINGS.iter().any(|(name, ..)| *name == encoding)
         && let Some(decoded) = EXTERNAL_ENCODINGS
@@ -633,7 +633,7 @@ fn refill(
     hold(memory, data.len() + size, stream.buffer)?;
     let mut next = Vec::with_capacity(size);
     next.extend_from_slice(&data[cut..]);
-    super::file_system::read_range_into(&stream.path, at, more, &mut next)?;
+    super::file_system::read_range_cached_into(&stream.path, at, more, &mut next)?;
     scanner.rebase(cut);
     stream.base += cut as u64;
     *data = Arc::new(next);
@@ -1113,7 +1113,7 @@ impl CsvMorsels {
         hold(memory, 0, 0)?;
         hold(memory, to - from, to - from)?;
         Ok((
-            Arc::new(super::file_system::read_range(path, from as u64, to - from)?),
+            Arc::new(super::file_system::read_range_cached(path, from as u64, to - from)?),
             from,
         ))
     }
@@ -1257,7 +1257,7 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
         Some(data) => Arc::clone(data),
         None => {
             hold(&mut head_memory, head_size, buffer).ok()?;
-            Arc::new(super::file_system::read_range(&file.path, 0, head_size).ok()?)
+            Arc::new(super::file_system::read_range_cached(&file.path, 0, head_size).ok()?)
         }
     };
     let bom = if head.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
@@ -1642,7 +1642,7 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
                     let first = stream.left(0, stream.read_size());
                     hold(&mut state.memory, first, buffer)?;
                     state.stream = Some(stream);
-                    Arc::new(super::file_system::read_range(&file.path, 0, first)?)
+                    Arc::new(super::file_system::read_range_cached(&file.path, 0, first)?)
                 }
                 _ => Arc::new(read_csv_file(&file.path, &scan.options)?),
             };
@@ -1700,7 +1700,7 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
                 hold(&mut state.memory, 2 * data.len() + more, stream.buffer)?;
                 let mut longer = Vec::with_capacity(data.len() + more);
                 longer.extend_from_slice(&data);
-                super::file_system::read_range_into(&stream.path, data.len() as u64, more, &mut longer)?;
+                super::file_system::read_range_cached_into(&stream.path, data.len() as u64, more, &mut longer)?;
                 data = Arc::new(longer);
                 hold(&mut state.memory, data.len(), stream.buffer)?;
             }

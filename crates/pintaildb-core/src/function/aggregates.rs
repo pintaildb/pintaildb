@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::Arc;
 
 /// What an aggregate computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AggregateKind {
     CountStar,
     Count,
@@ -82,7 +82,7 @@ pub fn takes_totals(kind: AggregateKind) -> bool {
 }
 
 /// One overload of an aggregate function (`AggregateFunction`).
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct AggregateFunction {
     pub name: String,
     pub arguments: Vec<LogicalType>,
@@ -91,6 +91,7 @@ pub struct AggregateFunction {
     /// `EXPORT_STATE`: the result is the state, of this type
     pub export: Option<LogicalType>,
     /// the callbacks of a user-defined aggregate ([`AggregateKind::User`])
+    #[serde(with = "crate::planner::fragment::none")]
     pub user: Option<super::udf::UserAggregate>,
     /// a `sum_no_overflow` that statistics proved fits in an `int64_t` (`SumPropagateStats`): its
     /// partial sums do too, so it adds in 64 bits and checks nothing
