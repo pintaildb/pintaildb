@@ -5,13 +5,13 @@
 use super::copy::is_true;
 use super::table_functions::{named_argument, parse_select};
 use super::{Binder, Binding, binder_error};
-use crate::execution::file_system::{self, Compression, read_file};
+use crate::execution::file_system::{Compression, read_file};
 use crate::execution::json_scan::{Formats, JsonFormat, JsonScanData, read_records, read_sample_records, record_error};
 use crate::function::json::{Json, TABLE_IN_OUT_COLUMNS, json_type};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_common::{Error, Result};
 use pintaildb_parser::ast::{FunctionExpr, TableRef};
 use std::sync::Arc;
 
@@ -282,34 +282,25 @@ impl Binder<'_> {
             }
         }
         let patterns = paths.ok_or_else(|| binder_error(format!("{name} requires a file name")))?;
-        let mut files = Vec::new();
-        for (pattern, literal) in &patterns {
+        // `MultiFileReader::CreateFileList`: the files are found as they are asked for, the first one here
+        for (pattern, _) in &patterns {
             self.check_file_access(pattern)?;
-            let found = if single || *literal {
-                // the file itself, never a pattern
-                if std::path::Path::new(pattern).is_file() {
-                    vec![pattern.clone()]
-                } else {
-                    return Err(Error::new(
-                        ErrorKind::Io,
-                        format!("Cannot open file \"{pattern}\": No such file or directory"),
-                    ));
-                }
-            } else {
-                file_system::try_glob_or_directory(pattern, "json")?
-            };
-            if found.is_empty() && !allow_empty {
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!("No files found that match the pattern \"{pattern}\""),
-                ));
-            }
-            files.extend(found);
         }
-        // records='false' reads the values as they are, whatever the file is called
+        // a function of one file takes the path as it is, never as a pattern
+        let patterns = patterns
+            .into_iter()
+            .map(|(pattern, literal)| (pattern, single || literal))
+            .collect();
+        let files = crate::execution::multi_file::FileList::lazy(patterns, "json", allow_empty);
+        let first = files.first()?;
+        // records='false' reads the values as they are, whatever the file is called; `JSONScan::Bind` looks at the
+        // name of the first file
         let geojson = !objects
             && geojson.unwrap_or_else(|| {
-                records != Some(false) && files.iter().any(|f| crate::execution::json_scan::is_geojson_file(f))
+                records != Some(false)
+                    && first
+                        .as_deref()
+                        .is_some_and(crate::execution::json_scan::is_geojson_file)
             });
         let auto_detect = auto_detect.unwrap_or(columns.is_none());
         if !auto_detect && columns.is_none() && !objects {
@@ -324,7 +315,7 @@ impl Binder<'_> {
             // `JSONScan::AutoDetect` still samples the first file when the format or `records` is left to it
             let mut sampled_objects = true;
             if (format == JsonFormat::Auto || records.is_none())
-                && let Some(path) = files.first()
+                && let Some(path) = &first
             {
                 let data = read_file(path, compression)?;
                 let (found, detected) = read_sample_records(&data, format, sample_size);
@@ -343,7 +334,11 @@ impl Binder<'_> {
         } else {
             let mut sampled: Vec<Json> = Vec::new();
             // `DetectStructure`: up to `sample_size` records of each of the first files
-            for (at, path) in files.iter().enumerate().take(maximum_sample_files.max(1)) {
+            for at in 0..maximum_sample_files.max(1) {
+                let Some(path) = files.get(at)? else {
+                    break;
+                };
+                let path = &path;
                 let mut taken = 0;
                 let data = read_file(path, compression)?;
                 // GeoJSON gathers its features from all of the file
@@ -429,7 +424,13 @@ impl Binder<'_> {
             output_names.push(column.clone());
             output_types.push(LogicalType::VARCHAR);
         }
-        let hive = super::copy::hive_columns_with(&files, &hive_options, &names)?;
+        // `AutoDetectHivePartitioning` looks at every file, unless the first has no partitions
+        let hive = match &first {
+            Some(first) if !super::copy::hive_needs_all_files(first, &hive_options) => {
+                super::copy::hive_columns_with(std::slice::from_ref(first), &hive_options, &names)?
+            }
+            _ => super::copy::hive_columns_with(&files.all()?, &hive_options, &names)?,
+        };
         for (key, ty) in &hive {
             output_names.push(key.clone());
             output_types.push(ty.clone());
@@ -514,8 +515,9 @@ impl Binder<'_> {
         let LogicalOperatorKind::JsonScan { scan, .. } = &all.kind else {
             unreachable!("read_json binds a JsonScan")
         };
-        let mut children = Vec::with_capacity(scan.files.len());
-        for file in &scan.files {
+        let files = scan.files.all()?;
+        let mut children = Vec::with_capacity(files.len());
+        for file in &files {
             let mut one = call.clone();
             for argument in one.args.iter_mut().filter(|a| a.name.is_empty()) {
                 argument.expr =

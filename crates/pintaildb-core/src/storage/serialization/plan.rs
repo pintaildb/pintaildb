@@ -1220,7 +1220,8 @@ impl PlanWriter {
                 self.get(s, &get);
             }
             K::CsvScan { table_index, scan } => {
-                let files: Vec<&str> = scan.files.iter().map(|f| f.path.as_str()).collect();
+                let all = scan.files.all().unwrap_or_else(|_| scan.files.known());
+                let files: Vec<&str> = all.iter().map(String::as_str).collect();
                 self.file_get(
                     s,
                     *table_index,
@@ -1232,7 +1233,8 @@ impl PlanWriter {
                 );
             }
             K::JsonScan { table_index, scan } => {
-                let files: Vec<&str> = scan.files.iter().map(String::as_str).collect();
+                let all = scan.files.all().unwrap_or_else(|_| scan.files.known());
+                let files: Vec<&str> = all.iter().map(String::as_str).collect();
                 self.file_get(
                     s,
                     *table_index,
