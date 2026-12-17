@@ -6809,13 +6809,28 @@ impl ClientContext {
         pintaildb_core::optimizer::join_order::take_error()?;
         let optimized = plan.clone();
         let estimate = estimate_plan(&plan);
-        let logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
+        let mut logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
         pintaildb_core::execution::join_filter::note_probe_estimates(&plan);
         let asof_plans = self.asof_plans(&plan);
+        let distributed = pintaildb_core::execution::distributed_planning();
+        if distributed {
+            pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
+        }
         resolve_column_bindings(&mut plan)?;
         pintaildb_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;
         pintaildb_core::execution::check_plan(&plan)?;
-        let physical_plan = create_plan(plan);
+        // a choice of an earlier plan is not this one's
+        pintaildb_core::optimizer::distribute_cost::take_last_choice();
+        let plan = pintaildb_core::execution::prepare_plan(plan);
+        // with forced exchanges or the cost model the optimized plan shows the exchanges and split scans the
+        // distributed planner placed, and the cost model's choice above them
+        if distributed {
+            logical_optimized = explain::logical_tree(&plan, Some(&explain::stamped_estimate(&plan)), true);
+            if let Some(choice) = pintaildb_core::optimizer::distribute_cost::take_last_choice() {
+                logical_optimized = explain::cost_model_node(&choice, logical_optimized);
+            }
+        }
+        let physical_plan = pintaildb_core::execution::create_prepared_plan(plan);
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
         Ok(([logical, logical_optimized, physical], names, types))
     }
@@ -7992,6 +8007,10 @@ impl ClientContext {
         pintaildb_core::execution::join_filter::note_probe_estimates(&plan);
         let asof_plans = self.asof_plans(&plan);
         let binding_start = profiling.map(|_| std::time::Instant::now());
+        // the distributed planner's pass plans after the bindings are resolved, from the estimates of before
+        if pintaildb_core::execution::distributed_planning() {
+            pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
+        }
         resolve_column_bindings(&mut plan)?;
         let bound_columns = profiling.map(|_| std::time::Instant::now());
         pintaildb_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;

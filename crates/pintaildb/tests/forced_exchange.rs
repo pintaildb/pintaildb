@@ -235,7 +235,7 @@ fn forced_exchanges_give_the_same_rows() {
     let plan = plan.concat().join("\n");
     assert!(plan.contains("Fragment Gather"), "the plan has the fragments:\n{plan}");
     assert!(
-        plan.contains("Split: 1 of 3") && !plan.contains("Round robin") && plan.contains("Hash: #0"),
+        plan.contains("Splits: 3") && !plan.contains("Round robin") && plan.contains("Hash: #0"),
         "partial aggregates over a split scan, final ones over a hash exchange of the groups:\n{plan}"
     );
     // a plan that writes splits no scan, as each copy of a scan would see the rows when it starts
@@ -346,6 +346,39 @@ fn forced_exchanges_give_the_same_rows() {
         assert_eq!(plan.matches("Fragment Gather").count(), 1, "{sql}:\n{plan}");
     }
     connection.query("RESET disabled_optimizers").unwrap();
+}
+
+/// `EXPLAIN ANALYZE` shows what all copies of a fragment did, and the optimized plan the exchanges and split scans the
+/// pass placed, with estimates.
+#[test]
+fn explain_shows_all_copies_and_the_exchanges() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET threads = 4").unwrap();
+    connection.query(FILL).unwrap();
+    let sql = "SELECT brand, count(*) FROM t GROUP BY brand";
+    let analyzed = with_forced_partitions(Some(3), || rows(&mut connection, &format!("EXPLAIN ANALYZE {sql}")));
+    let analyzed = analyzed.concat().join("\n");
+    // the scan's three splits read all of the table; each sink's copies sent their rows, in frames
+    assert!(
+        analyzed.contains("Splits: 3") && analyzed.contains("200,000 rows"),
+        "{analyzed}"
+    );
+    assert!(analyzed.contains("Bytes Sent: "), "{analyzed}");
+    assert!(!analyzed.contains("Partition: 0"), "{analyzed}");
+
+    connection.query("SET explain_output = 'optimized_only'").unwrap();
+    let plan = with_forced_partitions(Some(3), || rows(&mut connection, &format!("EXPLAIN {sql}")));
+    let plan = plan.concat().join("\n");
+    assert!(
+        plan.contains("Partitioning: Gather") && plan.contains("Partitioning: Hash: #0"),
+        "{plan}"
+    );
+    assert!(plan.contains("Scan Split") && plan.contains("~200,000 rows"), "{plan}");
+    // what the pass added has estimates too
+    assert!(!plan.contains("~0 rows"), "{plan}");
+    let plain = rows(&mut connection, &format!("EXPLAIN {sql}")).concat().join("\n");
+    assert!(!plain.contains("Exchange"), "{plain}");
 }
 
 #[test]

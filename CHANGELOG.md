@@ -65,6 +65,13 @@
   vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
   Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
   thread (0.94×) where it was behind (1.08×) (phase 693).
+- A filtered scan that reads strings stored with dictionary and FSST compression over several segments at once makes
+  room for their text once, sized from the first segment's codes, rather than growing the buffer and copying what it
+  decoded as it goes. TPC-H SF1 Q13 at 8 threads on Linux: 26.9 to 25.6 ms and 4% less CPU (DuckDB 2.0.1: 25.2 ms); on
+  macOS the threads also stop waiting on the allocator's lock for large blocks (phase 680).
+- The Parquet reader passes over a run of NULL rows in one step, as it does a run of rows that all have values, and
+  marks NULL rows 64 at a time. A column that is NULL in every row of 26 M (`SR_Flag` of the NYC FHV trips) reads
+  in 32 ms rather than 224, and one that is NULL in three rows of four in 86 ms rather than 236.
 - A SEMI, ANTI or MARK hash join on equalities keeps one build row of each key that each thread sends: its probe only
   asks whether a key is there. A thread stops looking once a sample of its rows is mostly distinct keys, or it has
   seen 65,536 keys; rows with a NULL key are all kept, as a multi-column MARK join compares them column by column.

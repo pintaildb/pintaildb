@@ -3020,6 +3020,22 @@ pub fn estimate_plan(op: &LogicalOperator) -> PlanEstimate {
     estimate(op, &mut optimizer)
 }
 
+/// Writes each operator's estimated rows into the plan ([`LogicalOperator::estimate`]), for the steps after the column
+/// bindings are resolved, where the estimates no longer find their statistics.
+pub fn stamp_estimates(plan: &mut LogicalOperator) {
+    fn stamp(op: &mut LogicalOperator, estimate: &PlanEstimate) {
+        op.estimate = Some(estimate.cardinality);
+        // a recursive CTE's estimate has its recursive part as a second child, which the plan keeps apart
+        if estimate.children.len() == op.children.len() {
+            for (child, estimate) in op.children.iter_mut().zip(&estimate.children) {
+                stamp(child, estimate);
+            }
+        }
+    }
+    let estimate = estimate_plan(plan);
+    stamp(plan, &estimate);
+}
+
 /// Reorders the trees of joins of `plan`, whose output stays in order at the top.
 pub fn reorder_joins(mut plan: LogicalOperator) -> LogicalOperator {
     let parquet_columns = super::unused_columns::read_parquet_columns(&mut plan);
