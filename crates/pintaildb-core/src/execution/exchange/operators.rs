@@ -118,6 +118,14 @@ impl PhysicalExchangeSink {
             choice.measure(plain, encoded.bytes.len(), started.elapsed());
         }
         choice.sent(compression);
+        if let Some(profiler) = crate::execution::profiler::current() {
+            let copies = if matches!(self.partitioning, Partitioning::Broadcast) {
+                self.partitions
+            } else {
+                1
+            };
+            profiler.add_sent(self, 0, (encoded.bytes.len() * copies) as u64);
+        }
         let frame = Frame::Encoded(Arc::new(encoded));
         if matches!(self.partitioning, Partitioning::Broadcast) {
             let mut writable = true;
@@ -146,6 +154,9 @@ impl PhysicalExchangeSink {
     fn route(&self, chunk: &DataChunk, out: &mut Output) -> Result<bool> {
         if chunk.is_empty() {
             return Ok(true);
+        }
+        if let Some(profiler) = crate::execution::profiler::current() {
+            profiler.add_sent(self, chunk.len() as u64, 0);
         }
         let mut writable = true;
         match &self.partitioning {
@@ -341,10 +352,8 @@ impl PhysicalOperator for PhysicalExchangeSource {
         "EXCHANGE_SOURCE"
     }
     fn explain_details(&self) -> Vec<String> {
-        vec![
-            format!("Exchange: {}", self.id.exchange),
-            format!("Partition: {}", self.partition),
-        ]
+        // what a profile shows of it is what all partitions read: the partition is that of one copy
+        vec![format!("Exchange: {}", self.id.exchange)]
     }
     fn types(&self) -> &[LogicalType] {
         &self.types
