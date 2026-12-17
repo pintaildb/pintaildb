@@ -195,9 +195,13 @@ in one place, as a scan with such a filter is read whole; and a plan that writes
 `COPY TO`) neither splits scans nor broadcasts joins, as dealing rows out would change the order they are written in.
 Broadcast also found a leak that single mode had: an operator's memory (`OperatorMemory`) went back only when the query
 ended, so the joins planned again in each round of a recursive CTE kept every round's build counted; it goes back when
-the operator is dropped now. Only forced-exchange mode turns the pass on so far; the cost
-model and the other rows of the table come next. Splits are fixed per copy for now: lazy enumeration and handing
-splits out as workers ask (§7.1) need the coordinator.
+the operator is dropped now. Phase 691 runs a Top-N over split rows in each partition, keeping
+`limit + offset` rows, and again over their gather; a LIMIT of a constant number of rows the same way (where only
+filters and projections lie between it and its scans, it still reads them whole and gives the scan's first rows).
+Splits handed out in min/max order, so that later ones are skipped, need the coordinator (§4.1). A full ORDER BY still
+sorts in one place: range repartitioning from a sample is phase 5. Only forced-exchange mode turns the pass on so far;
+the cost model and the other rows of the table come next. Splits are fixed per copy for now: lazy enumeration and
+handing splits out as workers ask (§7.1) need the coordinator.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -965,8 +969,9 @@ parts, but a full pool did it without them too. Such a build now spills when the
 5. Then phase 3, the planner. Phase 1 (fragment serialization) and track A can be done independently. Phase 0
    (the crate split) needs its design agreed and all other work paused.
 6. Phase 3 started with phase 669: the distribution property and enforcers (§4, "Built so far"), with forced mode
-   moved onto the pass. Phase 671 split scans, phase 686 added broadcast joins with a cap and random strategy forcing.
-   Next slices: top-N and LIMIT at the gather, `EXPLAIN` of the logical exchanges, then the cost model.
+   moved onto the pass. Phase 671 split scans, phase 686 added broadcast joins with a cap and random strategy forcing,
+   phase 691 Top-N and LIMIT in each partition and at the gather. Next slices: `EXPLAIN` of the logical exchanges, then
+   the cost model.
 
 **Learned on the way.**
 

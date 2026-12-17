@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -767,6 +767,20 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
   opening each one learns again here (all three done in phase 665); C++ expands a glob lazily, a page at a time, where
   this lists it whole (done for `glob(...)` in phase 670, `read_parquet` in phase 676, `read_csv` and `read_json` in phase 679).
 
+**Done, phase 689:** CSV and JSON scans on several threads read files while their glob is still listed, and a CSV
+scan of several files runs on threads, as C++'s `CSVGlobalState` hands threads the files' buffers.
+- A CSV scan of more than one file that keeps no rejects reads a file per morsel (`csv::parallel_files`,
+  `csv::scan_file`), local files too: a fixed count when the files are all found, open-ended while a remote glob is
+  listed. Each morsel reads its file as the single-thread scan does (a `CsvScanState` limited to that file), so the
+  rows, file names, row numbers and sniffing of later files are the same. An error goes through `first_error`, which
+  scans the files in order for the first one, as before. One file is still cut into parts among threads.
+- A JSON scan of files still listed is open-ended (`ParallelJsonScan::open_ended`): a thread that needs a part not
+  yet found reads the next file and cuts it into parts (`add_file_parts`), compressed files too. A list found whole
+  keeps the parts of every file, read first, as before (only while they total 8 MB to 4 GB).
+- Tests: `csv_files_on_threads.rs`: 40 files at 4 threads give the rows, names, row numbers, groups and union of one
+  thread, on more than one thread, and the error of the first bad file of two. In `s3.rs`,
+  `a_scan_on_threads_reads_files_while_the_glob_is_listed` checks CSV and JSON too, and an empty later pattern.
+
 **Done, phase 685:** a Parquet scan on several threads reads files while its glob is still listed, as C++'s
 `MultiFileGlobalState` hands threads the next file as they come to it.
 - The executor's parallel sources can be open-ended (`PhysicalOperator::open_ended`): threads claim morsels in
@@ -782,7 +796,7 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
   files of two row groups, 100 to a page, at 4 threads, with read-ahead and without. Every page is listed and every
   row read, and the 201st file is read before the last page is listed (before, it was read only after).
 - Left: the CSV and JSON scans on several threads still need every file (CSV splits only one file among threads;
-  JSON reads its files whole first).
+  JSON reads its files whole first; done in phase 689).
 
 **Done, phase 679:** `read_csv` and `read_json` find their files as they are asked for, as `read_parquet` does
 since phase 676.

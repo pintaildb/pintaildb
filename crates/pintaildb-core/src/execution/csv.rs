@@ -556,6 +556,8 @@ pub struct CsvScanState {
     stream: Option<Stream>,
     /// every file is read whole, for the error the scan of it finds first
     whole: bool,
+    /// the one file read, of a scan whose threads read a file each
+    only: Option<usize>,
     /// the size of the file being read, and how much of it was counted as scanned
     file_bytes: u64,
     bytes_counted: u64,
@@ -657,6 +659,51 @@ fn first_error(scan: &CsvScanData, error: Error) -> Error {
             Ok(Some(_)) => {}
             Ok(None) => return error,
             Err(first) => return first,
+        }
+    }
+}
+
+/// Whether threads can read the files of the scan a file each (`CSVGlobalState`, which hands out the files' buffers
+/// as threads ask): a scan of more than one file that keeps no rejects, whose files are found as they are asked for
+/// (`Some(None)`, a remote glob still being listed) or are all found (`Some(Some(count))`).
+pub fn parallel_files(scan: &CsvScanData) -> Option<Option<usize>> {
+    if scan.rejects.is_some() {
+        return None;
+    }
+    if scan.files.list().listing() {
+        return Some(None);
+    }
+    let count = scan.files.all().ok()?.len();
+    (count >= 2).then_some(Some(count))
+}
+
+/// The rows of file `index` of the scan, in order, and whether there is such a file. An error is the one the scan of
+/// the files in order finds first ([`first_error`]), as another file before this one may have one too.
+pub fn scan_file(
+    scan: &CsvScanData,
+    index: usize,
+    emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    bytes: &mut dyn FnMut(u64),
+) -> Result<bool> {
+    let found = match scan.files.get(index) {
+        Ok(found) => found,
+        Err(error) => return Err(first_error(scan, error)),
+    };
+    if found.is_none() {
+        return Ok(false);
+    }
+    let mut state = CsvScanState {
+        file: index,
+        only: Some(index),
+        ..CsvScanState::default()
+    };
+    loop {
+        let chunk = scan_chunk(scan, &mut state);
+        bytes(take_bytes_scanned(&mut state));
+        match chunk {
+            Ok(Some(chunk)) => emit(chunk)?,
+            Ok(None) => return Ok(true),
+            Err(error) => return Err(first_error(scan, error)),
         }
     }
 }
@@ -1563,6 +1610,9 @@ pub fn scan_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Option
 
 fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Option<DataChunk>> {
     loop {
+        if state.only.is_some_and(|only| only != state.file) {
+            return Ok(None);
+        }
         let Some(file) = scan.files.get(state.file)? else {
             flush_rejects(scan, state)?;
             return Ok(None);

@@ -166,6 +166,24 @@ const QUERIES: &[(&str, bool)] = &[
            ON a.size < b.size - 45",
         false,
     ),
+    // a Top-N and a LIMIT over split rows: each partition keeps its first rows, the gather the first of those
+    (
+        "SELECT supplier, count(*) AS c, sum(id) FROM t GROUP BY supplier ORDER BY c DESC, supplier LIMIT 5 OFFSET 3",
+        true,
+    ),
+    (
+        "SELECT a.id, b.size FROM t a JOIN t b ON a.supplier = b.id ORDER BY b.size DESC, a.id LIMIT 11",
+        true,
+    ),
+    (
+        "SELECT count(*), count(DISTINCT x) FROM (SELECT a.id AS x FROM t a JOIN t b ON a.supplier = b.id \
+           LIMIT 1000 OFFSET 50)",
+        true,
+    ),
+    (
+        "SELECT count(*) FROM (SELECT brand FROM t GROUP BY brand LIMIT 100 OFFSET 20)",
+        true,
+    ),
     // a correlated subquery runs a plan for each row, on one thread: plans that run at once would share the working
     // table of their recursive CTE. So the filter runs in one place, not in each copy of a broadcast join.
     (
@@ -285,6 +303,18 @@ fn forced_exchanges_give_the_same_rows() {
         })
         .collect();
     assert!(ways.len() > 1, "seeds choose differently: {ways:?}");
+    // a Top-N over an aggregate's groups: one in each partition below the gather, one above it
+    let plan = explain(
+        &mut connection,
+        JoinStrategy::Partitioned,
+        "EXPLAIN SELECT supplier, count(*) AS c FROM t GROUP BY supplier ORDER BY c DESC LIMIT 5",
+    );
+    assert_eq!(
+        plan.matches("Top N").count() + plan.matches("TOP_N").count(),
+        2,
+        "{plan}"
+    );
+    assert!(plan.contains("Gather"), "{plan}");
     let plan = with_forced_join_strategy(JoinStrategy::Partitioned, || {
         with_forced_partitions(Some(3), || rows(&mut connection, join))
     });
