@@ -252,6 +252,123 @@ pub struct CsvFile {
     pub mapping: Vec<Option<usize>>,
 }
 
+/// The files of a CSV scan (`MultiFileList`), found as the scan asks for them, and how each is laid out.
+#[derive(Clone)]
+pub struct CsvFiles {
+    list: crate::execution::multi_file::FileList,
+    layout: CsvLayout,
+}
+
+#[derive(Clone, Debug)]
+enum CsvLayout {
+    /// every file as the first, which the scan sniffs again as it opens it (`CSVFileScan`)
+    Same(CsvFile),
+    /// each file as sniffing it at bind found it (`union_by_name`, which sniffs them all)
+    Each(Vec<CsvFile>),
+}
+
+impl std::fmt::Debug for CsvFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CsvFiles")
+            .field("list", &self.list)
+            .field("layout", &self.layout)
+            .finish()
+    }
+}
+
+impl CsvFiles {
+    /// The files of `list`, laid out as `first`, its first file.
+    pub fn same(list: crate::execution::multi_file::FileList, first: CsvFile) -> Self {
+        Self {
+            list,
+            layout: CsvLayout::Same(first),
+        }
+    }
+
+    /// The files given, each with a layout of its own.
+    pub fn each(files: Vec<CsvFile>) -> Self {
+        let paths = files.iter().map(|file| file.path.clone()).collect();
+        Self {
+            list: crate::execution::multi_file::FileList::new(paths),
+            layout: CsvLayout::Each(files),
+        }
+    }
+
+    /// File `i` with its own path, as `layout` lays it out.
+    fn laid_out(&self, i: usize, path: String) -> Option<CsvFile> {
+        match &self.layout {
+            CsvLayout::Same(first) => Some(CsvFile { path, ..first.clone() }),
+            CsvLayout::Each(files) => files.get(i).cloned(),
+        }
+    }
+
+    /// File `i`, listing as far as it takes; none past the last.
+    pub fn get(&self, i: usize) -> Result<Option<CsvFile>> {
+        Ok(self.list.get(i)?.and_then(|path| self.laid_out(i, path)))
+    }
+
+    /// File `i`, which was found already.
+    pub fn file(&self, i: usize) -> CsvFile {
+        self.laid_out(i, self.list.path(i))
+            .expect("a file of the list that was asked for")
+    }
+
+    /// The layout of the first file, which the files after it start from.
+    pub fn first(&self) -> &CsvFile {
+        match &self.layout {
+            CsvLayout::Same(first) => first,
+            CsvLayout::Each(files) => &files[0],
+        }
+    }
+
+    /// The path of file `i`, which was found already.
+    pub fn path(&self, i: usize) -> String {
+        self.list.path(i)
+    }
+
+    /// The one file, if there is exactly one, listing no further than a second.
+    pub fn single(&self) -> Option<CsvFile> {
+        self.list.single().map(|_| self.file(0))
+    }
+
+    /// The files found so far, without listing more.
+    pub fn known(&self) -> Vec<String> {
+        self.list.known()
+    }
+
+    /// The files found so far, laid out.
+    pub fn known_files(&self) -> Vec<CsvFile> {
+        (0..self.list.known().len()).map(|i| self.file(i)).collect()
+    }
+
+    /// Every file, listing the rest.
+    pub fn all(&self) -> Result<Vec<String>> {
+        self.list.all()
+    }
+
+    /// The list of the paths.
+    pub fn list(&self) -> &crate::execution::multi_file::FileList {
+        &self.list
+    }
+
+    /// Whether there is no file, listing until one is found.
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Keeps the files found that `keep` says.
+    pub fn retain(&mut self, keep: &[bool]) {
+        let mut paths = self.list.known();
+        let mut kept = keep.iter();
+        paths.retain(|_| kept.next().copied().unwrap_or(true));
+        if let CsvLayout::Each(files) = &mut self.layout {
+            let mut kept = keep.iter();
+            files.retain(|_| kept.next().copied().unwrap_or(true));
+        }
+        self.list = crate::execution::multi_file::FileList::new(paths);
+    }
+}
+
 /// What the binder found out, and what the scan needs.
 #[derive(Debug)]
 pub struct CsvScanData {
@@ -261,7 +378,7 @@ pub struct CsvScanData {
     /// (`LogicalGet::parameters` and `named_parameters`), which EXPLAIN (SQL) calls the function with again;
     /// `None` of a scan no call made, as that of COPY FROM
     pub call: Option<Vec<(String, Value)>>,
-    pub files: Vec<CsvFile>,
+    pub files: CsvFiles,
     pub options: CsvReadOptions,
     /// the columns that come from the files
     pub names: Vec<String>,
@@ -576,7 +693,7 @@ fn count_bytes(state: &mut CsvScanState, buffer_size: usize, done: bool) {
 
 /// `CSVFileScan`: a file after the first, as sniffing it finds it, with its columns found by name.
 fn sniff_next_file(scan: &CsvScanData, file: &CsvFile, data: &[u8]) -> Result<CsvFile> {
-    let first = &scan.files[0];
+    let first = scan.files.first();
     let as_first = || CsvFile {
         path: file.path.clone(),
         dialect: first.dialect.clone(),
@@ -1054,9 +1171,7 @@ impl CsvMorsels {
 /// ([`CsvMorsels`]). Each part then scans to the rows scanning the whole file does. A scan of more than one file, of
 /// rejects, or of what one is ignoring, is a scan on one thread.
 pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
-    let [file] = scan.files.as_slice() else {
-        return None;
-    };
+    let file = scan.files.single()?;
     let options = &scan.options;
     if scan.filename
         || !scan.hive.is_empty()
@@ -1389,7 +1504,7 @@ pub fn scan_morsel(
     index: usize,
     emit: &mut dyn FnMut(DataChunk) -> Result<()>,
 ) -> Result<()> {
-    let file = &scan.files[0];
+    let file = &scan.files.file(0);
     // the part's bytes, which a thread holds of the limit while it scans them
     let mut memory = None;
     let Some((buffer, start, end)) = morsels.part(scan, index, &mut memory)? else {
@@ -1415,7 +1530,7 @@ pub fn morsel_bytes(scan: &CsvScanData, morsels: &CsvMorsels, index: usize) -> u
     if index != 0 {
         return 0;
     }
-    super::file_system::file_size(&scan.files[0].path).unwrap_or(morsels.end as u64)
+    super::file_system::file_size(&scan.files.path(0)).unwrap_or(morsels.end as u64)
 }
 
 /// The columns of `chunk` that the scan outputs: of a part of a file, none of them virtual.
@@ -1434,7 +1549,7 @@ pub fn scan_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Option
     let Some(chunk) = scan_file_chunk(scan, state)? else {
         return Ok(None);
     };
-    let path = &scan.files[state.file].path;
+    let path = &scan.files.path(state.file);
     let chunk = crate::execution::multi_file::append_virtual_columns(
         chunk,
         &scan.virtual_columns,
@@ -1448,10 +1563,11 @@ pub fn scan_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Option
 
 fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Option<DataChunk>> {
     loop {
-        let Some(file) = scan.files.get(state.file) else {
+        let Some(file) = scan.files.get(state.file)? else {
             flush_rejects(scan, state)?;
             return Ok(None);
         };
+        let file = &file;
         if state.data.is_none() {
             let cached = if state.file == 0 {
                 scan.first_data.lock().expect("not poisoned").take()
@@ -2604,7 +2720,7 @@ fn flush_rejects(scan: &CsvScanData, state: &mut CsvScanState) -> Result<()> {
         .collect();
     let shown = |byte: Option<u8>| Some(byte.map_or("(empty)".to_string(), |b| char::from(b).to_string()));
     let mut scans = Vec::new();
-    for (index, file) in scan.files.iter().enumerate() {
+    for (index, file) in scan.files.known_files().iter().enumerate() {
         if !found.iter().any(|r| r.file == index) {
             continue;
         }

@@ -333,6 +333,13 @@ fn no_files(pattern: &str) -> pintaildb_common::Error {
     )
 }
 
+impl Default for FileList {
+    /// No file.
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
 impl FileList {
     /// The files given, all known.
     pub fn new(files: Vec<String>) -> Self {

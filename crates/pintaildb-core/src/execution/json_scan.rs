@@ -28,7 +28,8 @@ pub enum JsonFormat {
 /// `JSONScanData`
 #[derive(Debug, Clone)]
 pub struct JsonScanData {
-    pub files: Vec<String>,
+    /// the files, found as the scan asks for them (`MultiFileList`)
+    pub files: crate::execution::multi_file::FileList,
     pub format: JsonFormat,
     pub compression: Compression,
     /// each record is an object of the columns, instead of the value of one column
@@ -950,8 +951,9 @@ impl PhysicalOperator for PhysicalJsonScan {
             return None;
         }
         // nothing is read before it is known that the files are read here: reading them is logged and counted
+        let all = scan.files.all().ok()?;
         let mut total = 0u64;
-        for path in &scan.files {
+        for path in &all {
             if matches!(scan.compression.for_path(path), Compression::Gzip | Compression::Zstd) {
                 return None;
             }
@@ -960,9 +962,9 @@ impl PhysicalOperator for PhysicalJsonScan {
         if total < 2 * PARALLEL_PART_BYTES as u64 || total > PARALLEL_MAX_BYTES {
             return None;
         }
-        let mut files = Vec::with_capacity(scan.files.len());
+        let mut files = Vec::with_capacity(all.len());
         let mut parts = Vec::new();
-        for (file, path) in scan.files.iter().enumerate() {
+        for (file, path) in all.iter().enumerate() {
             // a file that can't be read gives its error where the files are read in order
             let data = read_file(path, scan.compression).ok()?;
             if let Some(profiler) = super::profiler::current() {
@@ -1032,9 +1034,10 @@ impl PhysicalOperator for PhysicalJsonScan {
         let scan = &self.scan;
         let convert = self.conversion();
         loop {
-            let Some(path) = scan.files.get(state.file) else {
+            let Some(path) = scan.files.get(state.file)? else {
                 return Ok(None);
             };
+            let path = &path;
             if state.records.is_none() && state.lines.is_none() {
                 state.data = read_file(path, scan.compression)?;
                 // the buffers read all of the file
@@ -1245,7 +1248,7 @@ impl PhysicalJsonScan {
     /// The chunks of a part of a file of a parallel scan, in the order of its records.
     fn read_part(&self, part: &JsonPart, data: &[u8], emit: &mut dyn FnMut(DataChunk) -> Result<()>) -> Result<()> {
         let scan = &self.scan;
-        let path = &scan.files[part.file];
+        let path = &scan.files.path(part.file);
         let convert = self.conversion();
         let mut virtual_rows = crate::execution::multi_file::VirtualRows::default();
         let mut record = 0;
