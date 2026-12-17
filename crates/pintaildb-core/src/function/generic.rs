@@ -195,16 +195,17 @@ fn bind_array_slice(children: Vec<BoundExpr>) -> Result<BoundExpr> {
     Ok(bound_function("array_slice", arguments, return_type, array_slice))
 }
 
-/// The characters of a string: the bytes that begin one, where it is UTF-8; otherwise those of the string with each
-/// byte that is not UTF-8 read as U+FFFD, as [`text_of`] reads it.
+/// The characters of a string, which is UTF-8 as a VARCHAR is: the bytes that begin one (C++'s `Length`), counted
+/// eight at a time.
 fn characters(bytes: &[u8]) -> usize {
-    if bytes.is_ascii() {
-        bytes.len()
-    } else if simdutf8::basic::from_utf8(bytes).is_ok() {
-        bytes.iter().filter(|&&byte| byte & 0xC0 != 0x80).count()
-    } else {
-        String::from_utf8_lossy(bytes).chars().count()
+    let (words, rest) = bytes.as_chunks::<8>();
+    // a byte goes on a character when it is not 0b10xx_xxxx: bit 7 clear, or bit 6 set
+    let begins = |word: u64| ((!word >> 7) | (word >> 6)) & 0x0101_0101_0101_0101;
+    let mut count = 0;
+    for word in words {
+        count += begins(u64::from_le_bytes(*word)).count_ones() as usize;
     }
+    count + rest.iter().filter(|&&byte| byte & 0xC0 != 0x80).count()
 }
 
 /// `length` of each string of the one argument, a VARCHAR or BLOB, into the BIGINT `result`, read from the strings
