@@ -344,6 +344,13 @@
   timestamps by such a value keep each group's row as two numbers, as the C++ baseline does, rather than as a value
   and a sort key behind a pointer. TPC-H SF1, 8 threads: two of them over orders in 100,000 groups 310 ms and 541 MB
   to 50 ms and 210 MB; over lineitem in 1.5 million groups 460 ms and 467 MB to 30 ms and 214 MB (phase 674).
+- `arg_min` and `arg_max` (and their `_null` and `_nulls_last` forms) of a VARCHAR or BLOB by an integer, DECIMAL,
+  date, time or timestamp keep each group's row as the key's number and a copy of the string, made only when a row
+  wins. Their states also stay so where a merge combines the groups of its parts, which had undone most of phase 674's
+  gain. TPC-H SF1, 8 threads: `arg_min(o_comment, o_totalprice)` and an `arg_max` over orders in 100,000 groups 320 ms
+  and 486 MB to 80 ms and 336 MB; two string ones 470 ms and 657 MB to 120 ms and 362 MB; `arg_max(l_comment, ...)`
+  over lineitem in 1.5 million groups 580 ms and 606 MB to 120 ms and 353 MB; two of integers in 100,000 groups
+  210 ms to 50 ms (phase 678).
 
 ### Fixes
 
