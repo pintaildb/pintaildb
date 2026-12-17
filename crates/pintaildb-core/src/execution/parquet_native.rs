@@ -44,6 +44,8 @@ enum Kind {
     Double,
     Boolean,
     String,
+    /// the lengths in bytes of BYTE_ARRAY values, read as BIGINT in place of the values (`ByteArrayLengthColumnReader`)
+    ByteLength,
 }
 
 /// A column the native reader reads: its leaf, the type of its vectors and how its values are stored.
@@ -65,16 +67,20 @@ fn supported_encoding(encoding: Encoding) -> bool {
 }
 
 /// The columns `roots` of the file (in the order a batch has them) as the native reader reads them, each read as
-/// `types[i]`; `None` where one is not a column it reads, or a chunk of one in `groups` has an encoding it does not.
+/// `types[i]`, or as the BIGINT lengths of its values where `lengths[i]`; `None` where one is not a column it reads,
+/// or a chunk of one in `groups` has an encoding it does not.
 pub(super) fn native_columns(
     metadata: &ParquetMetaData,
     roots: &[usize],
     types: &[LogicalType],
+    lengths: &[bool],
     groups: &[usize],
 ) -> Option<Vec<NativeColumn>> {
     let descriptor = metadata.file_metadata().schema_descr();
     let mut columns = Vec::with_capacity(roots.len());
-    for (&root, ty) in roots.iter().zip(types) {
+    for (at, (&root, ty)) in roots.iter().zip(types).enumerate() {
+        let length = lengths.get(at).copied().unwrap_or(false);
+        let ty = if length { &LogicalType::BIGINT } else { ty };
         let mut leaves = (0..descriptor.num_columns()).filter(|&leaf| descriptor.get_column_root_idx(leaf) == root);
         let leaf = leaves.next()?;
         if leaves.next().is_some() {
@@ -100,6 +106,8 @@ pub(super) fn native_columns(
             )
         };
         let kind = match (column.physical_type(), ty.id()) {
+            (Physical::BYTE_ARRAY, _) if length => Kind::ByteLength,
+            _ if length => return None,
             (Physical::INT32, id) if integer(id) || id == LogicalTypeId::Date => Kind::Int32(physical),
             (Physical::INT64, id) if integer(id) && id != LogicalTypeId::Date => Kind::Int64(physical),
             (Physical::FLOAT, LogicalTypeId::Float) => Kind::Float,
@@ -1104,7 +1112,7 @@ impl ColumnReader {
                     }
                 }
                 (Values::Plain { pos }, kind) => {
-                    if all_valid {
+                    let read = if all_valid {
                         write_plain(
                             kind,
                             &page.buf[..page.end],
@@ -1113,15 +1121,15 @@ impl ColumnReader {
                             done,
                             take,
                             &mut page.bit,
-                        )?;
+                        )?
                     } else {
                         let mut scratch = Vector::new(self.column.ty.clone(), valid.max(1));
-                        write_plain(kind, &page.buf[..page.end], *pos, &mut scratch, 0, valid, &mut page.bit)?;
+                        let read =
+                            write_plain(kind, &page.buf[..page.end], *pos, &mut scratch, 0, valid, &mut page.bit)?;
                         spread(&scratch, &mut vector, done, &self.levels);
-                    }
-                    if kind != Kind::Boolean {
-                        *pos += valid * width(kind);
-                    }
+                        read
+                    };
+                    *pos += read;
                 }
                 (Values::Booleans(runs), _) => {
                     self.indices.resize(valid, 0);
@@ -1408,11 +1416,12 @@ fn width(kind: Kind) -> usize {
     match kind {
         Kind::Int32(_) | Kind::Float => 4,
         Kind::Int64(_) | Kind::Double => 8,
-        Kind::Boolean | Kind::String => 0,
+        Kind::Boolean | Kind::String | Kind::ByteLength => 0,
     }
 }
 
-/// Writes `count` PLAIN values of `kind` from `buf[pos..]` to rows `at..` of `out`. Booleans are bits, from `*bit`.
+/// Writes `count` PLAIN values of `kind` from `buf[pos..]` to rows `at..` of `out`, and gives the bytes they took.
+/// Booleans are bits, from `*bit`, and take none of `pos`.
 fn write_plain(
     kind: Kind,
     buf: &[u8],
@@ -1421,7 +1430,7 @@ fn write_plain(
     at: usize,
     count: usize,
     bit: &mut usize,
-) -> Result<()> {
+) -> Result<usize> {
     macro_rules! convert {
         ($n:literal, $from:ty, $physical:expr) => {{
             let values = plain::<$n>(buf, pos, count)?;
@@ -1473,9 +1482,21 @@ fn write_plain(
                 *bit += 1;
             }
         }
+        Kind::ByteLength => {
+            let mut next = pos;
+            for slot in &mut out.data_mut::<i64>()[at..at + count] {
+                let (string, after) = plain_string(buf, next)?;
+                *slot = string.len() as i64;
+                next = after;
+            }
+            return Ok(next - pos);
+        }
         Kind::String => unreachable!("strings are read as strings"),
     }
-    Ok(())
+    Ok(match kind {
+        Kind::Boolean => 0,
+        kind => count * width(kind),
+    })
 }
 
 /// Copies the values of `values`, those of the rows that are not NULL in order, to the rows `at..` of `out` whose
