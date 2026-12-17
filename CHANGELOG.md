@@ -389,6 +389,11 @@
   and 486 MB to 80 ms and 336 MB; two string ones 470 ms and 657 MB to 120 ms and 362 MB; `arg_max(l_comment, ...)`
   over lineitem in 1.5 million groups 580 ms and 606 MB to 120 ms and 353 MB; two of integers in 100,000 groups
   210 ms to 50 ms (phase 678).
+- `SELECT DISTINCT ON (keys) ... ORDER BY keys, ...` runs as a grouped aggregate that keeps each group's best row,
+  as C++ does, rather than sorting every row first. Rows of numbers, dates, strings and the like are kept as bytes,
+  and an ORDER BY of several columns as one sort key. TPC-H SF1, 8 threads: the last line of each order of lineitem
+  1.17 s and 922 MB to 180 ms and 406 MB; the latest order of each customer 340 ms to 170 ms; the cheapest supplier
+  of each part 220 ms to 70 ms; four groups of lineitem 400 ms and 220 MB to 90 ms and 61 MB (phase 709).
 
 ### Fixes
 
