@@ -2803,8 +2803,25 @@ fn open_file(
                 .iter()
                 .map(|&root| read_type(schema.field(root), int96, root, scan.binary_as_string, scan.int96_as))
                 .collect::<Result<Vec<_>>>()?;
+            // the columns of which only the lengths of the values are read: those no column but a pushed-down
+            // `strlen` reads
+            let mut lengths = vec![false; roots.len()];
+            for (own, at) in mapping.iter().enumerate() {
+                if let Some(at) = at.filter(|&at| at < lengths.len())
+                    && scan.byte_lengths.contains(&own)
+                {
+                    lengths[at] = true;
+                }
+            }
+            for (own, at) in mapping.iter().enumerate() {
+                if let Some(at) = at.filter(|&at| at < lengths.len())
+                    && !scan.byte_lengths.contains(&own)
+                {
+                    lengths[at] = false;
+                }
+            }
             plain
-                .then(|| native::native_columns(&metadata, &roots, &types, &groups))
+                .then(|| native::native_columns(&metadata, &roots, &types, &lengths, &groups))
                 .flatten()
         }
         false => None,
@@ -3293,7 +3310,12 @@ fn batch_chunk(
         };
         let mut vector = vector;
         if scan.byte_lengths.contains(&index) {
-            columns.push(byte_lengths(&vector, count)?);
+            // the native reader reads the lengths themselves
+            if matches!(batch, ScanBatch::Native(_)) && vector.logical_type().id() == LogicalTypeId::BigInt {
+                columns.push(vector);
+            } else {
+                columns.push(byte_lengths(&vector, count)?);
+            }
             continue;
         }
         if shredded {
