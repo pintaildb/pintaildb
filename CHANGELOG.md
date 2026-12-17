@@ -79,6 +79,12 @@
 
 ### Performance
 
+- A hash join builds faster on keys that are mostly distinct, as those of a key column. A build on one thread of keys
+  other than one integer column puts its keys in the 64 partitions of their hash, as a parallel build does, so that
+  each partition's table fits in the caches; a partition whose keys all differ takes its rows in the order they came,
+  without counting and placing them again; and each key is hashed once, when it is made, and keeps its hash to the
+  partition's table. A join of 600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread;
+  TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer (phase 696).
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).

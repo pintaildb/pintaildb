@@ -356,9 +356,9 @@ struct JoinSpill {
 /// A build side has at least this many rows in memory before it spills.
 const MIN_SPILL_ROWS: usize = 16 * STANDARD_VECTOR_SIZE;
 
-/// Roughly what a build row takes besides its values: its key, its place in a chain, and its two slots in the
-/// table of its partition.
-const BYTES_PER_KEY: usize = 56;
+/// Roughly what a build row takes besides its values: its key and its hash, its place in a chain, and its two slots
+/// in the table of its partition.
+const BYTES_PER_KEY: usize = 64;
 
 /// A thread of the build side adds its rows once it has this many chunks, so that what threads
 /// hold apart stays small next to the memory limit.
@@ -564,10 +564,12 @@ impl Iterator for KeyListIter {
     }
 }
 
-/// Keys of build rows and their rows, in the order they came in.
+/// Keys of build rows, their hashes and their rows, in the order they came in. The hash is taken once, when the key
+/// is made, for the partition; the partition's table takes it from here.
 #[derive(Debug, Default)]
 struct KeyRows {
     keys: KeyList,
+    hashes: Vec<u64>,
     rows: Vec<u32>,
 }
 
@@ -580,18 +582,24 @@ impl KeyRows {
         self.rows.is_empty()
     }
 
-    fn push(&mut self, key: JoinKey, row: u32) {
+    fn push(&mut self, key: JoinKey, hash: u64, row: u32) {
         self.keys.push(key);
+        self.hashes.push(hash);
         self.rows.push(row);
     }
 
     fn reserve(&mut self, additional: usize) {
         self.keys.reserve(additional);
+        self.hashes.reserve(additional);
         self.rows.reserve(additional);
     }
 
-    fn into_iter(self) -> impl Iterator<Item = (JoinKey, u32)> {
-        self.keys.into_iter().zip(self.rows)
+    fn into_iter(self) -> impl Iterator<Item = (JoinKey, u64, u32)> {
+        self.keys
+            .into_iter()
+            .zip(self.hashes)
+            .zip(self.rows)
+            .map(|((key, hash), row)| (key, hash, row))
     }
 }
 
@@ -826,15 +834,18 @@ fn push_words(lists: &mut [KeyRows], words: &[Option<u64>], first: usize, partit
     if !partitioned
         && let KeyRows {
             keys: KeyList::Words(keys),
+            hashes,
             rows,
         } = &mut lists[0]
     {
         keys.reserve(words.len());
+        hashes.reserve(words.len());
         rows.reserve(words.len());
         for (row, word) in words.iter().enumerate() {
             match *word {
                 Some(word) => {
                     keys.push(word);
+                    hashes.push(hash_word(word));
                     rows.push((first + row) as u32);
                 }
                 None => has_null = true,
@@ -845,9 +856,9 @@ fn push_words(lists: &mut [KeyRows], words: &[Option<u64>], first: usize, partit
     for (row, word) in words.iter().enumerate() {
         match *word {
             Some(word) => {
-                let key = JoinKey::Word(word);
-                let partition = if partitioned { partition_of(&key) } else { 0 };
-                lists[partition].push(key, (first + row) as u32);
+                let hash = hash_word(word);
+                let partition = if partitioned { partition_of_hash(hash) } else { 0 };
+                lists[partition].push(JoinKey::Word(word), hash, (first + row) as u32);
             }
             None => has_null = true,
         }
@@ -1099,8 +1110,9 @@ fn hash_word(mut x: u64) -> u64 {
     x ^ (x >> 33)
 }
 
-/// A key of the build side, with its partition (always 0 when one thread sinks), or `None` when a key that is not null-safe is NULL.
-type BuildKey = Option<(usize, JoinKey)>;
+/// A key of the build side, with its partition (0 when the build is not in partitions) and its hash, or `None` when a
+/// key that is not null-safe is NULL.
+type BuildKey = Option<(usize, u64, JoinKey)>;
 
 /// The build side, while it comes in.
 #[derive(Debug)]
@@ -1237,7 +1249,10 @@ impl Partition {
         let count = keys.len() + segments.iter().map(|segment| segment.keys.len()).sum::<usize>();
         let keys = keys.into_iter().chain(segments.into_iter().flat_map(|segment| {
             let first = segment.first;
-            segment.keys.into_iter().map(move |(key, row)| (key, row + first))
+            segment
+                .keys
+                .into_iter()
+                .map(move |(key, hash, row)| (key, hash, row + first))
         }));
         // twice the slots of the rows, as `JoinHashTable::PointerTableCapacity` has: a probe key that is not in
         // the table, the usual case, finds an empty slot soon, which a table filled to hashbrown's 7/8 takes long to
@@ -1250,8 +1265,7 @@ impl Partition {
         let mut group_of = Vec::with_capacity(count);
         let mut sizes: Vec<u32> = Vec::new();
         let mut rows_in_order = Vec::with_capacity(count);
-        for (key, row) in keys {
-            let hash = key_hash(&key);
+        for (key, hash, row) in keys {
             let group = match partition.table.find(hash, |&g| partition.keys.is_at(g as usize, &key)) {
                 Some(&group) => group,
                 None => {
@@ -1336,6 +1350,12 @@ impl Partition {
     /// and the row of each key in turn, and `sizes` the number of rows of each group.
     #[inline(always)]
     fn arrange(&mut self, sizes: &[u32], group_of: Vec<u32>, rows_in_order: Vec<u32>) {
+        // keys that all differ, as those of a key column: each group is a row, in the order they came
+        if sizes.len() == rows_in_order.len() {
+            self.offsets = (0..=sizes.len() as u32).collect();
+            self.rows = rows_in_order;
+            return;
+        }
         let mut offsets = Vec::with_capacity(sizes.len() + 1);
         let mut total = 0u32;
         offsets.push(0);
@@ -1692,8 +1712,8 @@ impl KeySegment {
     fn append_to(self, keys: &mut KeyRows) {
         let first = self.first;
         keys.reserve(self.keys.len());
-        for (key, row) in self.keys.into_iter() {
-            keys.push(key, row + first);
+        for (key, hash, row) in self.keys.into_iter() {
+            keys.push(key, hash, row + first);
         }
     }
 }
@@ -1736,7 +1756,7 @@ impl LocalBuild {
         let first = self.push_rows(chunk);
         for (row, key) in keys.into_iter().enumerate() {
             match key {
-                Some((partition, key)) => self.keys[partition].push(key, (first + row) as u32),
+                Some((partition, hash, key)) => self.keys[partition].push(key, hash, (first + row) as u32),
                 None => self.has_null_key = true,
             }
         }
@@ -1774,8 +1794,8 @@ impl LocalBuild {
             Vec::new()
         };
         for (partition, keys) in self.keys.into_iter().enumerate() {
-            for (key, row) in keys.into_iter() {
-                by_row[row as usize] = Some((partition, key));
+            for (key, hash, row) in keys.into_iter() {
+                by_row[row as usize] = Some((partition, hash, key));
             }
         }
         let mut rest = by_row.into_iter();
@@ -1826,8 +1846,8 @@ impl DistinctKeys {
                 // all of them: a multi-column MARK join compares each with the probe rows it found no match for, a
                 // column at a time (`refine_marks`), and rows with a NULL key differ in their other columns
                 None => true,
-                Some((_, key)) => {
-                    let hash = key_hash(key);
+                Some((_, hash, key)) => {
+                    let hash = *hash;
                     match self.table.entry(hash, |sent| sent == key, key_hash) {
                         hashbrown::hash_table::Entry::Occupied(_) => false,
                         hashbrown::hash_table::Entry::Vacant(slot) => {
@@ -2141,10 +2161,14 @@ impl PhysicalJoin {
             return Ok(Vec::new());
         }
         let keys = self.keys(chunk, |c| &c.right)?;
-        let partition = |key: &JoinKey| if partitioned { partition_of(key) } else { 0 };
         Ok(keys
             .into_iter()
-            .map(|key| key.map(|key| (partition(&key), key)))
+            .map(|key| {
+                key.map(|key| {
+                    let hash = key_hash(&key);
+                    (if partitioned { partition_of_hash(hash) } else { 0 }, hash, key)
+                })
+            })
             .collect())
     }
 
@@ -2158,8 +2182,8 @@ impl PhysicalJoin {
         partitioned: bool,
     ) -> Result<()> {
         if build.partitioned && !partitioned {
-            for (partition, key) in keys.iter_mut().flatten() {
-                *partition = partition_of(key);
+            for (partition, hash, _) in keys.iter_mut().flatten() {
+                *partition = partition_of_hash(*hash);
             }
         }
         let Some(spill) = &self.spill else {
@@ -2175,7 +2199,7 @@ impl PhysicalJoin {
             let mut stay_keys = Vec::new();
             for (row, key) in keys.into_iter().enumerate() {
                 match key {
-                    Some((partition, _)) if build.spilled[partition] => spilled[partition].push(row as u32),
+                    Some((partition, _, _)) if build.spilled[partition] => spilled[partition].push(row as u32),
                     key => {
                         stay.push(row as u32);
                         stay_keys.push(key);
@@ -2262,7 +2286,7 @@ impl PhysicalJoin {
         let offset = Self::append_columns(build, chunk);
         for (row, key) in keys.into_iter().enumerate() {
             match key {
-                Some((partition, key)) => build.keys[partition].push(key, (offset + row) as u32),
+                Some((partition, hash, key)) => build.keys[partition].push(key, hash, (offset + row) as u32),
                 None => build.has_null_key = true,
             }
         }
@@ -2298,8 +2322,8 @@ impl PhysicalJoin {
         build.materialize(false, 1);
         build.settle_keys();
         if !build.partitioned {
-            for (key, row) in std::mem::take(&mut build.keys[0]).into_iter() {
-                build.keys[partition_of(&key)].push(key, row);
+            for (key, hash, row) in std::mem::take(&mut build.keys[0]).into_iter() {
+                build.keys[partition_of_hash(hash)].push(key, hash, row);
             }
             build.partitioned = true;
         }
@@ -3367,12 +3391,16 @@ impl PhysicalOperator for PhysicalJoin {
             }
             let keys = words
                 .into_iter()
-                .map(|word| word.map(|word| (0, JoinKey::Word(word))))
+                .map(|word| word.map(|word| (0, hash_word(word), JoinKey::Word(word))))
                 .collect();
             return self.append(&mut build, chunk, keys, false);
         }
-        let mut keys = self.build_keys(chunk, false)?;
+        // in the partitions of their hash, as the threads of a parallel build put them: one table of all the keys
+        // outgrows the caches, and each key put in it or looked up there waits on memory (a join on 300,000 unique
+        // keys: 105 -> 80 M cycles in 64 partitions)
+        let mut keys = self.build_keys(chunk, true)?;
         let mut build = self.build.lock();
+        build.partitioned = true;
         let distinct = if self.keys_only() {
             build.distinct.get_or_insert_with(DistinctKeys::default).new_rows(&keys)
         } else {
@@ -3381,9 +3409,9 @@ impl PhysicalOperator for PhysicalJoin {
         match distinct {
             Some(rows) => {
                 keys = rows.iter().map(|&row| keys[row as usize].take()).collect();
-                self.append(&mut build, &Self::rows_of(chunk, rows), keys, false)
+                self.append(&mut build, &Self::rows_of(chunk, rows), keys, true)
             }
-            None => self.append(&mut build, chunk, keys, false),
+            None => self.append(&mut build, chunk, keys, true),
         }
     }
     fn parallel_sink(&self) -> bool {
@@ -3648,12 +3676,12 @@ mod tests {
         let mut local = LocalBuild::new();
         local.push(
             &chunk_of(&[1, 2], &["a", "a string longer than inline"]),
-            vec![Some((3, JoinKey::Word(1))), None],
+            vec![Some((3, key_hash(&JoinKey::Word(1)), JoinKey::Word(1))), None],
         );
         // a slice of a larger chunk: only its rows are copied
         let mut sliced = chunk_of(&[7, 8, 9], &["x", "y", "z"]);
         sliced.slice(&SelectionVector::from_vec(vec![2]), 1);
-        local.push(&sliced, vec![Some((5, JoinKey::Word(9)))]);
+        local.push(&sliced, vec![Some((5, key_hash(&JoinKey::Word(9)), JoinKey::Word(9)))]);
         assert_eq!((local.rows, local.chunks), (3, 2));
         assert!(local.has_null_key);
         let chunks = local.into_chunks(true);
@@ -3672,19 +3700,23 @@ mod tests {
         );
         assert_eq!(
             keys,
-            &vec![Some((3, JoinKey::Word(1))), None, Some((5, JoinKey::Word(9)))]
+            &vec![
+                Some((3, key_hash(&JoinKey::Word(1)), JoinKey::Word(1))),
+                None,
+                Some((5, key_hash(&JoinKey::Word(9)), JoinKey::Word(9)))
+            ]
         );
     }
 
     #[test]
     fn partition_reads_handed_over_segments_in_place() {
         let mut build = KeyRows::default();
-        build.push(JoinKey::Word(5), 0);
+        build.push(JoinKey::Word(5), key_hash(&JoinKey::Word(5)), 0);
         let mut first = KeyRows::default();
-        first.push(JoinKey::Word(5), 0);
-        first.push(JoinKey::Word(6), 1);
+        first.push(JoinKey::Word(5), key_hash(&JoinKey::Word(5)), 0);
+        first.push(JoinKey::Word(6), key_hash(&JoinKey::Word(6)), 1);
         let mut second = KeyRows::default();
-        second.push(JoinKey::Word(6), 0);
+        second.push(JoinKey::Word(6), key_hash(&JoinKey::Word(6)), 0);
         let segments = vec![
             KeySegment { keys: first, first: 1 },
             KeySegment { keys: second, first: 3 },
@@ -3710,7 +3742,7 @@ mod tests {
         let keys = |words: &[(i64, u32)]| {
             let mut keys = KeyRows::default();
             for &(word, row) in words {
-                keys.push(JoinKey::Word(word as u64), row);
+                keys.push(JoinKey::Word(word as u64), key_hash(&JoinKey::Word(word as u64)), row);
             }
             keys
         };
@@ -3755,7 +3787,8 @@ mod tests {
 
         // a long string is not a word, and keys far apart span too many values
         let mut row = KeyRows::default();
-        row.push(JoinKey::Row(RowKey::from_bytes(b"a string longer than seven bytes")), 0);
+        let key = JoinKey::Row(RowKey::from_bytes(b"a string longer than seven bytes"));
+        row.push(key.clone(), key_hash(&key), 0);
         assert!(DenseKeys::range(&[(row, Vec::new())]).is_none());
         assert!(DenseKeys::range(&[(keys(&[(0, 0), (1 << 40, 1)]), Vec::new())]).is_none());
     }
