@@ -67,7 +67,13 @@
   plain `x86_64-unknown-linux-gnu` archive otherwise, or for a release that has no v3 archive. That one still runs on
   any x86-64. The Linux x86_64 Python wheel carries both builds of the native module, and `import pintaildb` loads the
   v3 one where the processor runs it; the `linux/amd64` image of `pintaildb-server` carries both builds of the server,
-  and its entry point runs the v3 one there. `PINTAILDB_X86_64_V3=0` picks the plain build in all three (phase 700).
+  and its entry point runs the v3 one there. `PINTAILDB_X86_64_V3=0` picks the plain build in all three. TPC-H SF1
+  on x86-64 Linux (Zen 5): 7.8% less time at one thread (all 22 queries, 634 to 585 ms; 0.77× DuckDB 2.0.1), 4.2% less
+  time and 4.9% less CPU at eight (phase 700).
+- The parts of a TIMESTAMP's date (`year`, `month`, `dayofweek`, `week`, …) and its truncation to a year, month,
+  week or day keep the last result with the days it holds for, so the rows of the same year, month or day take it
+  without working out their date again. Over 26 M taxi trips at one thread, `year(ts)` went from 472 ms to 246 ms,
+  `date_trunc('month', ts)` from 575 ms to 226 ms.
 - On x86-64 the bit-unpacking of compressed columns, the largest index of a dictionary vector and the arithmetic of two
   vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
   Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
