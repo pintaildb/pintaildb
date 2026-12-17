@@ -1059,7 +1059,7 @@ impl Binder<'_> {
                     if size as u64 >= file_size {
                         break None;
                     }
-                    let first = file_system::read_range(path, 0, size)?;
+                    let first = file_system::read_range_cached(path, 0, size)?;
                     match sniff_of(&first) {
                         Ok(sniffed) if !sniffed.reached_end => break Some(sniffed),
                         // with more of the file, sniffing may find otherwise (and a start cut short of the rows
@@ -3737,7 +3737,7 @@ impl Binder<'_> {
                 partitions.push(typed.get_value(0));
             }
             // `ReadFileExecute`: through the file system, so `http(s)://` and `s3://` files read as local ones do
-            let bytes = file_system::read_file(&file, Compression::Uncompressed)?;
+            let bytes = file_system::read_file_cached(&file, Compression::Uncompressed)?;
             let modified = file_system::file_stats(&file)
                 .and_then(|stats| stats.last_modified)
                 .unwrap_or(0);
