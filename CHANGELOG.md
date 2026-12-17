@@ -25,6 +25,11 @@
 
 ### Object storage
 
+- A remote file that changed during a query is no longer read from another handle's whole download of the new
+  version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
+  version captured when it was opened`), checking the ETag, and for GCS the generation. The full download after a
+  server ignores a range request asks for the ETag the file was opened with and checks it.
+
 - The files an S3 glob finds are read in the region S3 redirected the glob's listing to, as C++ reads them, rather
   than each one sent to the configured region first: a glob of files in another region than `s3_region` costs one
   redirected request, not one more for each file. A file read alone and redirected keeps its region in the database's

@@ -607,7 +607,7 @@ impl FileHandle for S3File {
         let len = buf
             .len()
             .min(usize::try_from(self.info.size - offset).unwrap_or(usize::MAX));
-        if let Some(whole) = self.whole.get(&self.url) {
+        if let Some(whole) = self.whole.get(&self.url)? {
             return Ok(copy(&whole, &mut buf[..len], offset));
         }
         let end = offset + len as u64 - 1;
@@ -941,6 +941,13 @@ impl FileSystem for S3FileSystem {
                 Ok(info)
             },
             || requester.download(path, false, &version_read(seen.borrow().as_ref())),
+            // a download must be of the generation the open saw, or the URL chose
+            |whole| {
+                crate::CachedCheck::default()
+                    .with_generation(version_read(seen.borrow().as_ref()).cached_generation())
+                    .check(path, &whole.cache_entry())
+                    .inspect_err(|_| crate::forget_global(path, opener))
+            },
         )?
         .expect("a missing object is an error here");
         let whole = info.body.take();
@@ -952,13 +959,14 @@ impl FileSystem for S3FileSystem {
         } else {
             check
         };
+        let expect = crate::CachedCheck::new(&check).with_generation(version.cached_generation());
         Ok(Box::new(S3File {
             url: path.to_string(),
             requester,
             check,
             version,
             info,
-            whole: crate::WholeFile::new(whole, opener, false),
+            whole: crate::WholeFile::new(whole, opener, false, expect),
         }))
     }
 
@@ -996,6 +1004,7 @@ impl FileSystem for S3FileSystem {
             opener,
             || file_info_through_cache(path, opener, || requester.file_info(path, true)),
             || requester.download(path, true, &version::VersionRead::default()),
+            |_| Ok(()),
         )?;
         Ok(info.map(|(info, _)| FileStats {
             size: info.size,
@@ -1106,6 +1115,80 @@ impl FileSystem for S3FileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::TestServer;
+    use pintaildb_common::file_system::{DownloadCache, SecretValues};
+    use pintaildb_common::value::Value;
+    use std::sync::Arc;
+
+    /// An opener of a GCS secret for the test server, with the settings given and the downloads of one query.
+    struct GcsQuery(u16, Vec<(&'static str, &'static str)>, Arc<DownloadCache>);
+
+    impl FileOpener for GcsQuery {
+        fn setting(&self, name: &str) -> Option<Value> {
+            self.1
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| Value::varchar(*value))
+        }
+        fn secret(&self, _path: &str, _types: &[&str]) -> Result<Option<SecretValues>> {
+            let text = |key: &str, value: String| (key.to_string(), Value::varchar(value));
+            Ok(Some(SecretValues {
+                name: "g".into(),
+                secret_type: "gcs".into(),
+                provider: "config".into(),
+                values: vec![
+                    text("key_id", "key".into()),
+                    text("secret", "secret".into()),
+                    text("endpoint", format!("127.0.0.1:{}", self.0)),
+                    text("url_style", "path".into()),
+                    ("use_ssl".to_string(), Value::boolean(false)),
+                ],
+            }))
+        }
+        fn download_cache(&self) -> Option<Arc<DownloadCache>> {
+            Some(self.2.clone())
+        }
+    }
+
+    #[test]
+    fn a_download_of_another_generation_is_not_read_by_a_handle_that_opened_this_one() {
+        let server = TestServer::start();
+        server.put("bucket/g.csv", b"i\n1\n2\n".to_vec());
+        let downloads = Arc::new(DownloadCache::new());
+        let query = |settings| GcsQuery(server.port, settings, downloads.clone());
+        let fs = S3FileSystem {
+            alias_prefixes: Default::default(),
+        };
+        let url = "gs://bucket/g.csv";
+        // opened at generation 1: its reads must be of it, whatever the ETag
+        let opened = fs.open(url, OpenFlags::READ, &query(vec![])).unwrap();
+        // overwritten with the same size and ETag; another handle of the query downloads generation 2
+        server.put("bucket/g.csv", b"i\n5\n6\n".to_vec());
+        let downloaded = fs
+            .open(url, OpenFlags::READ, &query(vec![("force_download", "true")]))
+            .unwrap();
+        let mut buf = vec![0u8; 6];
+        assert_eq!(downloaded.read_at(&mut buf, 0).unwrap(), 6);
+        assert_eq!(buf, b"i\n5\n6\n");
+        assert_eq!(
+            opened.read_at(&mut buf, 0).unwrap_err().to_string(),
+            format!(
+                "HTTP Error: Cached contents of file \"{url}\" do not match the version captured when it was opened"
+            )
+        );
+        // with the check off, the generation is not checked either
+        let unchecked = GcsQuery(
+            server.port,
+            vec![("unsafe_disable_etag_checks", "true")],
+            Arc::new(DownloadCache::new()),
+        );
+        let old = fs.open(url, OpenFlags::READ, &unchecked).unwrap();
+        server.put("bucket/g.csv", b"i\n7\n8\n".to_vec());
+        let other = GcsQuery(server.port, vec![("force_download", "true")], unchecked.2.clone());
+        fs.open(url, OpenFlags::READ, &other).unwrap();
+        assert_eq!(old.read_at(&mut buf, 0).unwrap(), 6);
+        assert_eq!(buf, b"i\n7\n8\n");
+    }
 
     #[test]
     fn keys_match_by_segment() {
