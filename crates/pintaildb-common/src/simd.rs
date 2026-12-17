@@ -5,7 +5,8 @@
 //! of each lane, no POPCNT and only shifts by the CL register. A loop that has a copy for x86-64-v3 (AVX2, BMI1, BMI2,
 //! FMA, F16C, LZCNT, MOVBE, POPCNT: Intel since 2013, AMD since 2015) or x86-64-v4 (v3 and AVX-512 F, BW, DQ, VL)
 //! runs that copy where the processor has it. Elsewhere, under Miri and on other processors, the plain code runs.
-//! `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` in the environment keeps to that level at most.
+//! `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` in the environment keeps to that level at most; `PINTAILDB_SIMD=vbmi`
+//! keeps the compiled copies to v3 but runs the hand-written VBMI kernels ([`has_avx512_vbmi`]).
 
 /// An x86-64 level a copy of a loop is compiled for: each has all of those below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,10 +60,11 @@ fn detect() -> Level {
         (true, false) => Level::V3,
         _ => Level::Any,
     };
-    // PINTAILDB_SIMD=v3 or any keeps to that level at most, to time or check the copies below the highest
+    // PINTAILDB_SIMD=v3 or any keeps to that level at most, to time or check the copies below the highest; vbmi
+    // keeps the compiled copies to v3
     match std::env::var("PINTAILDB_SIMD").as_deref() {
         Ok("any") => Level::Any,
-        Ok("v3") => found.min(Level::V3),
+        Ok("v3" | "vbmi") => found.min(Level::V3),
         _ => found,
     }
 }
@@ -84,9 +86,37 @@ pub fn has_avx512() -> bool {
 #[inline]
 pub fn has_avx512_vbmi() -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    return has_avx512() && std::arch::is_x86_feature_detected!("avx512vbmi");
+    {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // 0 until it is found, then 1 + whether it has it
+        static FOUND: AtomicU8 = AtomicU8::new(0);
+        match FOUND.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let found = detect_vbmi();
+                FOUND.store(found as u8 + 1, Ordering::Relaxed);
+                found
+            }
+        }
+    }
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     false
+}
+
+/// [`has_avx512_vbmi`], found: at x86-64-v4, or at v3 with `PINTAILDB_SIMD=vbmi` where the processor has v4.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cold]
+fn detect_vbmi() -> bool {
+    use std::arch::is_x86_feature_detected as has;
+    let v4 = has_avx512()
+        || (std::env::var("PINTAILDB_SIMD").as_deref() == Ok("vbmi")
+            && has_x86_64_v3()
+            && has!("avx512f")
+            && has!("avx512bw")
+            && has!("avx512dq")
+            && has!("avx512vl"));
+    v4 && has!("avx512vbmi")
 }
 
 /// Runs `f` in a copy compiled for the highest level the processor has. What `f` calls that is inlined into it, as
