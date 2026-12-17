@@ -203,6 +203,17 @@ sorts in one place: range repartitioning from a sample is phase 5. Only forced-e
 the cost model and the other rows of the table come next. Splits are fixed per copy for now: lazy enumeration and
 handing splits out as workers ask (§7.1) need the coordinator.
 
+Phase 694 made the plans show what the pass did. The pass plans after the column bindings are resolved, where the
+optimizer's estimates no longer find their statistics (a join came out as a cross product, ~18 billion rows), so each
+operator's estimate is written into the plan before (`LogicalOperator::estimate`, `join_order::stamp_estimates`); the
+pass reads it (the broadcast cap had used the wrong one) and gives what it adds its own: an exchange or a split scan
+its input's, a partial aggregate at most its groups in each partition, a Top-N or LIMIT in each partition at most its
+rows in each. With forced exchanges the optimized logical plan (`explain_output = 'all'` or `'optimized_only'`) is the
+plan after the pass, with its exchanges (`Partitioning`, `Partitions`) and split scans (`Splits`). `EXPLAIN ANALYZE`
+and profiles show the sum over all copies of a fragment: the gather registers each copy with the profiler as a copy of
+the fragment it shows, and the profiler adds them up (before, a scan showed one split's rows). An exchange sink shows
+the rows it sent and the bytes of its encoded frames (`Bytes Sent`, once for each partition of a broadcast).
+
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
 Bytes never read beat every network optimization. Snowflake's min/max metadata skips 99.4% of
@@ -970,8 +981,9 @@ parts, but a full pool did it without them too. Such a build now spills when the
    (the crate split) needs its design agreed and all other work paused.
 6. Phase 3 started with phase 669: the distribution property and enforcers (§4, "Built so far"), with forced mode
    moved onto the pass. Phase 671 split scans, phase 686 added broadcast joins with a cap and random strategy forcing,
-   phase 691 Top-N and LIMIT in each partition and at the gather. Next slices: `EXPLAIN` of the logical exchanges, then
-   the cost model.
+   phase 691 Top-N and LIMIT in each partition and at the gather, phase 694 `EXPLAIN` of the exchanges, estimates for
+   the pass, and profiles summed over copies. Next: the cost model (distribute or not, and N), with estimated against
+   actual rows of each exchange logged.
 
 **Learned on the way.**
 

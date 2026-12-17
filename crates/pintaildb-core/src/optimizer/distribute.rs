@@ -164,7 +164,10 @@ fn estimated_bytes(op: &LogicalOperator) -> u64 {
         .iter()
         .map(|ty| ty.physical_type().size().max(1) as u64)
         .sum();
-    super::join_order::estimated_cardinality(op).saturating_mul(width.max(1))
+    let rows = op
+        .estimate
+        .unwrap_or_else(|| super::join_order::estimated_cardinality(op));
+    rows.saturating_mul(width.max(1))
 }
 
 /// A well-mixed 64 bits of `value` (SplitMix64's finalizer).
@@ -409,8 +412,31 @@ pub fn distribute(plan: LogicalOperator, partitions: usize) -> LogicalOperator {
         strategy: forced_join_strategy(),
         joins: 0,
     };
+    let estimated = plan.estimate.is_some();
     let (plan, distribution, _) = pass.visit(plan);
-    pass.single(plan, distribution)
+    let mut plan = pass.single(plan, distribution);
+    if estimated {
+        estimate_added(&mut plan, partitions as u64);
+    }
+    plan
+}
+
+/// Gives what the pass added to a plan with estimates ([`LogicalOperator::estimate`]) estimates of its own: the rows of
+/// all of an operator's copies, as a profile shows them. An exchange or a split scan gives the rows it reads, and the
+/// Top-N or limit in each partition at most its rows in each.
+fn estimate_added(op: &mut LogicalOperator, partitions: u64) {
+    for child in &mut op.children {
+        estimate_added(child, partitions);
+    }
+    if op.estimate.is_some() {
+        return;
+    }
+    let child = op.children.first().and_then(|child| child.estimate).unwrap_or(0);
+    op.estimate = Some(match &op.kind {
+        K::TopN { limit, .. } => child.min(limit.saturating_mul(partitions)),
+        K::Limit { limit: Some(limit), .. } => child.min(limit.saturating_mul(partitions)),
+        _ => child,
+    });
 }
 
 struct Distribute {
@@ -742,7 +768,13 @@ impl Distribute {
                     unreachable!("the caller checked")
                 };
                 *aggregates = steps.partial.clone();
-                LogicalOperator::new(op.kind.clone(), vec![input])
+                let mut partial = LogicalOperator::new(op.kind.clone(), vec![input]);
+                // each partition has some of the groups, at most all of them
+                partial.estimate = op.estimate.map(|groups| {
+                    let rows = partial.children[0].estimate.unwrap_or(u64::MAX);
+                    rows.min(groups.saturating_mul(self.partitions as u64))
+                });
+                partial
             };
             let (partial, distribution) = if group_count == 0 {
                 (
@@ -759,7 +791,7 @@ impl Distribute {
             let K::Aggregate { groupings_index, .. } = &op.kind else {
                 unreachable!("the caller checked")
             };
-            let combine = LogicalOperator::new(
+            let mut combine = LogicalOperator::new(
                 K::Aggregate {
                     group_index,
                     aggregate_index,
@@ -773,15 +805,17 @@ impl Distribute {
                 },
                 vec![partial],
             );
+            combine.estimate = op.estimate;
             let table_index = self.next_table_index;
             self.next_table_index += 1;
-            let finalize = LogicalOperator::new(
+            let mut finalize = LogicalOperator::new(
                 K::Projection {
                     table_index,
                     expressions: steps.finalize,
                 },
                 vec![combine],
             );
+            finalize.estimate = op.estimate;
             // the columns of the aggregate are those of the projection now
             for (at, binding) in finalize.children[0].column_bindings().into_iter().enumerate() {
                 replaced.insert(binding, ColumnBinding::new(table_index, at));

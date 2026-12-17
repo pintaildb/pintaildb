@@ -174,13 +174,25 @@ fn order_plan(
 }
 
 /// `PhysicalPlanGenerator::CreatePlan`.
-pub fn create_plan(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+pub fn create_plan(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+    create_physical(prepare_plan(op))
+}
+
+/// The last steps on the logical plan `op`, whose column bindings are resolved, before its physical plan is made: the
+/// filters joins give their probe sides, or with forced exchanges the distributed planner's pass. What
+/// [`create_plan`] plans, and what `EXPLAIN` shows of the optimized plan with forced exchanges.
+pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
     // with forced exchanges each copy of a join would set the filter from its own partition: they go without
     match exchange::forced::forced_partitions() {
         None => join_filter::push_join_filters(&mut op),
         // the test mode of forced exchanges: the distributed planner's pass splits all it can
         Some(partitions) => op = crate::optimizer::distribute::distribute(op, partitions),
     }
+    op
+}
+
+/// The physical plan of `op`, as [`prepare_plan`] left it.
+pub fn create_prepared_plan(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     create_physical(op)
 }
 
