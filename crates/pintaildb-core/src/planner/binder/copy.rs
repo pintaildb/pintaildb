@@ -3738,9 +3738,13 @@ impl Binder<'_> {
             }
             // `ReadFileExecute`: through the file system, so `http(s)://` and `s3://` files read as local ones do
             let bytes = file_system::read_file_cached(&file, Compression::Uncompressed)?;
-            let modified = file_system::file_stats(&file)
-                .and_then(|stats| stats.last_modified)
-                .unwrap_or(0);
+            // `GetLastModifiedTime` of the handle: of a file the cache holds and does not validate, the time it was
+            // cached at
+            let modified = match file_system::cached_file_stats(&file) {
+                Some((_, modified)) => modified,
+                None => file_system::file_stats(&file).and_then(|stats| stats.last_modified),
+            }
+            .unwrap_or(0);
             let size = bytes.len() as i64;
             let content = if text {
                 match String::from_utf8(bytes) {

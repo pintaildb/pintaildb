@@ -605,7 +605,7 @@ impl Vector {
                 // they are, and their strings still in the buffer they are in, as a clone's
                 let width = self.physical_type().size();
                 if let Some(data) = (width > 0)
-                    .then(|| flat.data.range(start * width, count * width))
+                    .then(|| DataBuffer::range(&flat.data, start * width, count * width))
                     .flatten()
                 {
                     return Vector {
