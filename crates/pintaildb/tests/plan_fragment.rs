@@ -55,6 +55,12 @@ const READ_BACK: &[&str] = &[
     "WITH c AS MATERIALIZED (SELECT g, sum(v) s FROM t GROUP BY g) SELECT * FROM c a JOIN c b USING (g)",
     "SELECT id, (SELECT max(v) FROM t b WHERE b.g = a.g) FROM t a",
     "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5) SELECT * FROM r",
+    // functions whose binder makes their callback from their arguments, bound again when read
+    "SELECT {'a': id, 'b': s}.b, struct_pack(x := id, y := s) FROM t",
+    "SELECT date_part('year', d), date_trunc('month', d), time_bucket(INTERVAL 7 DAY, d) FROM t",
+    "SELECT [id, v][2], list_sort([v, g, id]), length(s), contains(s, 'a'), [v, g, id][1:2] FROM t",
+    // an aggregate's state, whose type names the overload it was resolved to
+    "SELECT finalize(sum(id) EXPORT_STATE), finalize(list(g ORDER BY g) EXPORT_STATE) FROM t",
 ];
 
 #[test]
