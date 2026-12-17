@@ -17,6 +17,12 @@ cleanup() {
 trap cleanup EXIT
 
 users=$(echo 'smoke-password' | docker run --rm -i "$image" hash-password smoke --database smoke)
+# linux/amd64 has a second build, for x86-64-v3, which the entry point runs where the processor has it: the plain one
+# must run too
+if docker run --rm --entrypoint test "$image" -x /usr/local/lib/pintaildb/pintaildb-server-x86-64-v3; then
+    echo 'smoke-password' | docker run --rm -i -e PINTAILDB_X86_64_V3=0 "$image" hash-password smoke --database smoke >/dev/null
+    echo "the plain x86-64 build runs too"
+fi
 cat > "$work/pintaildb-server.toml" <<TOML
 listen = "0.0.0.0:5432"
 plaintext = true

@@ -60,3 +60,7 @@ What the image does:
   container again.
 - The binary has no debug information beyond its function names (`--build-arg DEBUG=line-tables-only` keeps file
   and line numbers in panics, for a larger image).
+- The `linux/amd64` image has two builds of the server: one for x86-64-v3 processors (AVX2, BMI2, FMA: Intel since
+  2013, AMD since 2015), which `pintaildb-server` runs where the processor has all of v3, and one that runs on any
+  x86-64. `-e PINTAILDB_X86_64_V3=0` runs the second always; `--build-arg X86_64_V3=0` builds an image without the
+  first.

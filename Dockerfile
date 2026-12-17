@@ -4,7 +4,8 @@
 #
 #   docker build -t pintaildb-server .
 #
-# (add --build-arg JOBS=2 to compile on fewer cores) and see crates/pintaildb-server/docker/README.md for running it.
+# (add --build-arg JOBS=2 to compile on fewer cores, --build-arg X86_64_V3=0 to leave out the x86-64-v3 build) and
+# see crates/pintaildb-server/docker/README.md for running it.
 
 # The notebook's web app, which the binary carries. It is the same files on every platform, so it is built once, on the
 # platform that builds the image.
@@ -16,8 +17,13 @@ COPY crates/pintaildb-notebook/web/ ./
 RUN npm run build
 
 FROM rust:1.95-slim-trixie AS build
+# the platform the image is for, which buildx sets
+ARG TARGETARCH
 # the compile jobs: all cores when empty
 ARG JOBS=
+# On linux/amd64, a second build of the server for x86-64-v3 processors (AVX2, BMI2, FMA: Intel since 2013, AMD since
+# 2015), which docker/pintaildb-server.sh runs where the processor has all of v3. 0 leaves it out.
+ARG X86_64_V3=1
 # The binary's debug information: none by default, which keeps a panic's function names but not its file lines.
 # --build-arg DEBUG=line-tables-only keeps the lines too, as `cargo build --release` does, for some 300 MB more.
 ARG DEBUG=none
@@ -32,13 +38,23 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     CARGO_PROFILE_RELEASE_DEBUG=$DEBUG \
     CARGO_PROFILE_RELEASE_STRIP=$([ "$DEBUG" = none ] && echo debuginfo || echo none) \
     cargo build --release --locked -p pintaildb-server ${JOBS:+-j $JOBS} \
- && cp target/release/pintaildb-server /usr/local/bin/pintaildb-server
+ && mkdir -p /usr/local/lib/pintaildb \
+ && cp target/release/pintaildb-server /usr/local/lib/pintaildb/pintaildb-server \
+ && if [ "$TARGETARCH" = amd64 ] && [ "$X86_64_V3" != 0 ]; then \
+        CARGO_PROFILE_RELEASE_DEBUG=$DEBUG \
+        CARGO_PROFILE_RELEASE_STRIP=$([ "$DEBUG" = none ] && echo debuginfo || echo none) \
+        RUSTFLAGS="-C target-cpu=x86-64-v3" CARGO_TARGET_DIR=target/x86-64-v3 \
+        cargo build --release --locked -p pintaildb-server ${JOBS:+-j $JOBS} \
+     && cp target/x86-64-v3/release/pintaildb-server /usr/local/lib/pintaildb/pintaildb-server-x86-64-v3; \
+    fi
 
 FROM debian:13-slim
 RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/pintaildb pintaildb \
  && mkdir -p /var/lib/pintaildb/notebooks /var/backups/pintaildb /etc/pintaildb/tls \
  && chown -R pintaildb:pintaildb /var/lib/pintaildb /var/backups/pintaildb
-COPY --from=build /usr/local/bin/pintaildb-server /usr/local/bin/pintaildb-server
+COPY --from=build /usr/local/lib/pintaildb/ /usr/local/lib/pintaildb/
+# picks the x86-64-v3 build where it runs (docker/pintaildb-server.sh)
+COPY --chmod=755 crates/pintaildb-server/docker/pintaildb-server.sh /usr/local/bin/pintaildb-server
 COPY crates/pintaildb-server/docker/pintaildb-server.toml /etc/pintaildb/pintaildb-server.example.toml
 USER pintaildb
 WORKDIR /var/lib/pintaildb
