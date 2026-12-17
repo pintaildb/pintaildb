@@ -653,7 +653,12 @@ fn unpack_groups_u32_of<const W: usize>(
 /// How many runs of 32 of `rows` packed values of `packed_width` bits [`unpack_runs`] can unpack to `width` bytes
 /// each: those with [`LANE_PADDING`] bytes past them.
 fn direct_runs(packed: &[u8], rows: usize, packed_width: usize, width: usize) -> usize {
-    if !cfg!(target_arch = "aarch64") || packed_width > MAX_LANE_WIDTH || !matches!(width, 4 | 8) {
+    // ARM's NEON, and on x86-64 AVX-512 with VBMI ([`unpack_runs_vbmi`])
+    #[cfg(target_arch = "x86_64")]
+    let available = has_avx512_vbmi();
+    #[cfg(not(target_arch = "x86_64"))]
+    let available = cfg!(target_arch = "aarch64");
+    if !available || packed_width > MAX_LANE_WIDTH || !matches!(width, 4 | 8) {
         return 0;
     }
     let Some(bytes) = packed.len().checked_sub(LANE_PADDING) else {
@@ -689,9 +694,134 @@ fn unpack_runs(
     0
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+fn unpack_runs(
+    packed: &[u8],
+    packed_width: usize,
+    frame: u64,
+    carry: Option<u64>,
+    width: usize,
+    out: &mut [u8],
+) -> u64 {
+    assert!(
+        has_avx512_vbmi(),
+        "`direct_runs` gives runs only where the processor has VBMI"
+    );
+    // SAFETY: the processor has the AVX-512 and VBMI features `unpack_runs_vbmi` is compiled for, as just checked.
+    unsafe { unpack_runs_vbmi(packed, packed_width, frame, carry, width, out) }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn unpack_runs(_: &[u8], _: usize, _: u64, _: Option<u64>, _: usize, _: &mut [u8]) -> u64 {
     unreachable!("`direct_runs` gives none")
+}
+
+/// [`unpack_runs`] with AVX-512 VBMI: sixteen values at a time as [`unpack_lanes_vbmi`] unpacks them, with the frame
+/// added, and for DELTA_FOR added up across the lanes in four steps (eight values in three, in 64-bit lanes, where
+/// they are 8 bytes) rather than one value after the other.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_runs_vbmi(
+    packed: &[u8],
+    packed_width: usize,
+    frame: u64,
+    carry: Option<u64>,
+    width: usize,
+    out: &mut [u8],
+) -> u64 {
+    macro_rules! widths {
+        ($($bits:literal)*) => {
+            match (packed_width, width, carry) {
+                $(($bits, 4, None) => unpack_runs_vbmi_of::<$bits, 4, false>(packed, frame, 0, out),
+                ($bits, _, None) => unpack_runs_vbmi_of::<$bits, 8, false>(packed, frame, 0, out),
+                ($bits, 4, Some(carry)) => unpack_runs_vbmi_of::<$bits, 4, true>(packed, frame, carry, out),
+                ($bits, _, Some(carry)) => unpack_runs_vbmi_of::<$bits, 8, true>(packed, frame, carry, out),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25)
+}
+
+/// [`unpack_runs_vbmi`] of values of `W` bits to `SIZE` bytes (4 or 8), with `frame` added; where `DELTA`, each the
+/// sum of `carry`, the values up to it and `frame` for each of them, and the last sum given (else 0).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_runs_vbmi_of<const W: usize, const SIZE: usize, const DELTA: bool>(
+    packed: &[u8],
+    frame: u64,
+    carry: u64,
+    out: &mut [u8],
+) -> u64 {
+    use std::arch::x86_64::*;
+    let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let (runs, _) = out.as_chunks_mut::<SIZE>();
+    let (runs, _) = runs.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
+    assert!(W <= MAX_LANE_WIDTH && matches!(SIZE, 4 | 8) && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    let (bytes, shifts) = const { vbmi_shuffle::<W>() };
+    let read = const { 15 * W / 8 + 4 };
+    let load: u64 = (1 << read) - 1;
+    // the values added up, 16 of at most 25 bits at a time, for the last sum where `SIZE` is 4: the lanes add up only
+    // its low 32 bits
+    let mut total = 0u64;
+    // SAFETY: the processor has AVX-512 F, BW, DQ and VBMI, as this function is compiled for. Run `r` reads as
+    // `unpack_lanes_vbmi` reads a group, from byte `r * run_bytes`: the last byte read is before
+    // `r * run_bytes + 4 * W + 16`, within `packed` by the assertion. It writes 32 values of `SIZE` bytes, the array
+    // `run`, sixteen 4-byte or eight 8-byte lanes at a time; neither the loads nor the stores need alignment.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi32(((1u64 << W) - 1) as i32);
+        let (frame_32, frame_64) = (_mm512_set1_epi32(frame as i32), _mm512_set1_epi64(frame as i64));
+        // the sum before the next lane, in each lane
+        let (mut carry_32, mut carry_64) = (_mm512_set1_epi32(carry as i32), _mm512_set1_epi64(carry as i64));
+        let (last_32, last_64) = (_mm512_set1_epi32(15), _mm512_set1_epi64(7));
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr().cast::<u8>();
+            for half in 0..2 {
+                let packed = _mm512_maskz_loadu_epi8(load, source.add(2 * W * half).cast());
+                let values = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(index, packed), shift), mask);
+                let target = target.add(16 * half * SIZE);
+                if SIZE == 4 {
+                    let mut lanes = _mm512_add_epi32(values, frame_32);
+                    if DELTA {
+                        total = total.wrapping_add(u64::from(_mm512_reduce_add_epi32(values) as u32));
+                        lanes = _mm512_add_epi32(lanes, _mm512_alignr_epi32::<15>(lanes, zero));
+                        lanes = _mm512_add_epi32(lanes, _mm512_alignr_epi32::<14>(lanes, zero));
+                        lanes = _mm512_add_epi32(lanes, _mm512_alignr_epi32::<12>(lanes, zero));
+                        lanes = _mm512_add_epi32(lanes, _mm512_alignr_epi32::<8>(lanes, zero));
+                        lanes = _mm512_add_epi32(lanes, carry_32);
+                        carry_32 = _mm512_permutexvar_epi32(last_32, lanes);
+                    }
+                    _mm512_storeu_si512(target.cast(), lanes);
+                } else {
+                    let halves = [_mm512_castsi512_si256(values), _mm512_extracti64x4_epi64::<1>(values)];
+                    for (k, values) in halves.into_iter().enumerate() {
+                        let mut lanes = _mm512_add_epi64(_mm512_cvtepu32_epi64(values), frame_64);
+                        if DELTA {
+                            lanes = _mm512_add_epi64(lanes, _mm512_alignr_epi64::<7>(lanes, zero));
+                            lanes = _mm512_add_epi64(lanes, _mm512_alignr_epi64::<6>(lanes, zero));
+                            lanes = _mm512_add_epi64(lanes, _mm512_alignr_epi64::<4>(lanes, zero));
+                            lanes = _mm512_add_epi64(lanes, carry_64);
+                            carry_64 = _mm512_permutexvar_epi64(last_64, lanes);
+                        }
+                        _mm512_storeu_si512(target.add(64 * k).cast(), lanes);
+                    }
+                }
+            }
+        }
+        if !DELTA {
+            return 0;
+        }
+        if SIZE == 8 {
+            return _mm_cvtsi128_si64(_mm512_castsi512_si128(carry_64)) as u64;
+        }
+    }
+    let count = (runs.len() * ALGORITHM_GROUP_SIZE) as u64;
+    carry.wrapping_add(total).wrapping_add(frame.wrapping_mul(count))
 }
 
 /// [`unpack_runs`] of values of `W` bits to `SIZE` bytes (4 or 8), with `frame` added.
@@ -3759,9 +3889,15 @@ mod tests {
 
     /// Runs of DELTA_FOR values unpack as the values read one bit at a time and added up: at every width, to 4 and 8
     /// bytes, with frames on both sides of the small ones added before the sum (2^25 either way).
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn delta_runs_add_up_as_the_values_one_by_one() {
+        // ARM, and x86-64 with VBMI: elsewhere there are no direct runs
+        #[cfg(target_arch = "x86_64")]
+        if !has_avx512_vbmi() {
+            return;
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        return;
         let runs = 5;
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
