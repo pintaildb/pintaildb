@@ -57,6 +57,13 @@
 
 ### Performance
 
+- `date_diff('…', a, b)` with a constant part and `a - b` of two TIMESTAMP columns work on the columns' numbers
+  rather than a value at a time, and `date_diff` reads the part's name once per chunk. A sum of
+  `date_diff('second', pickup, dropoff)` over 47 M taxi trips went from 1.98 s to 0.55 s on a loaded machine.
+- A `strlen` or `octet_length` the Parquet scan reads in place of a column's strings reads only the lengths before
+  each value and of each dictionary entry, as C++'s `ByteArrayLengthColumnReader` does, without copying the strings
+  or checking them for UTF-8. ClickBench's `sum(strlen(SearchPhrase))` (16 threads): 2.0 → 0.95 s of CPU, as the
+  C++ baseline takes (phase 683).
 - On Linux, the shell sets glibc's malloc to grow and trim each thread's heap 32 MiB at a time, and to map blocks of
   their own from 32 MiB. With glibc's defaults, a query gave the free tops of its threads' heaps back to the system
   and the next one faulted their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run,
@@ -332,6 +339,10 @@
 
 ### Fixes
 
+- A deep query plan overflowed the stack of a thread with Rust's default 2 MiB when its physical operators were made:
+  each level of the plan took 8 KB there, and a chain of 48 EXCEPTs (237 levels) crashed the process, as the corpus
+  file `join_order_deep_setop_chain.test` did. A level now takes about a third of that: 64 EXCEPTs plan on 2 MiB, and
+  200 on the 8 MiB of a main thread (phase 684).
 - `dynamic_or_filter_threshold` and `join_filter_pushdown` in `disabled_optimizers` were kept for the whole process,
   whichever connection had planned last: a connection's setting could change the join filters of another
   connection, or of another database, planning at the same time. Each connection now plans with its own threshold, and
