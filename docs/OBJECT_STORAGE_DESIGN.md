@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -418,6 +418,24 @@ longer sends a HEAD each time.
   - a completion that fails twice and then succeeds;
   - a completion that keeps failing, with C++'s error and the upload aborted.
 
+**Done, phase 707:** a handle reads a whole download another handle of the query made only if it is the version
+the handle opened, as C++'s `HTTPFileSystem::ValidateCachedFile`.
+- `CachedCheck` (`pintaildb-httpfs/src/lib.rs`) holds what a handle's reads ask of a download: the ETag of its read
+  check (none with `unsafe_disable_etag_checks`, or where a GCS generation replaces it), and the GCS generation it
+  reads (`VersionRead::cached_generation`). The URL's chosen generation passes a download that names none
+  (`object_version`); one the open saw does not (`GCS_GENERATION_MATCH`).
+- `WholeFile::get` checks a download of the query before a handle first reads it (`TryGetCachedFileHandle` in
+  `ReadAt`), and `WholeFile::fall_back` checks the download it gets (`FullDownload`). A mismatch is C++'s error
+  (`Cached contents of file "..." do not match the version captured when it was opened`), and the database's
+  metadata cache forgets the file.
+- A download at open (`force_download`, `force_download_threshold`) is checked only for the generation, as C++
+  clears the ETag there; an S3 open passes that check to `open_file_info`.
+- The full GET of a handle that falls back after a range request sends its `If-Match` and checks the answer's ETag
+  (`RunGetRequest`), where it only compared sizes.
+- Tests: `a_download_of_another_version_is_not_read_by_a_handle_that_opened_this_one` (HTTP, in `lib.rs`) and
+  `a_download_of_another_generation_is_not_read_by_a_handle_that_opened_this_one` (GCS, in `s3/mod.rs`). The test
+  server cannot answer a range with a short 206, so the fallback GET's check has no test.
+
 **Done, phase 356:** reads check that a remote file is still the one they opened, as C++'s `HTTPReadConfig` does.
 - An HTTP or S3 handle keeps the ETag its open saw (from the HEAD, the metadata cache or a listing).
 - Each range read sends it as `If-Match` (`ApplyReadCondition`), where it is a strong ETag (`IsStrongETag`).
@@ -432,7 +450,7 @@ longer sends a HEAD each time.
   - `a_file_that_changed_since_it_was_opened_is_an_error` in `crates/pintaildb/tests/s3.rs` changes an object under
     a stale cache entry and checks the error, the recovery, and the setting.
 - Left: object versions (`s3_version_id_pinning`, GCS generations) (done in phase 398); a full download's cached
-  copy is not checked against the ETag (`ValidateCachedFile`), as it is the handle's own.
+  copy is not checked against the ETag (`ValidateCachedFile`), as it is the handle's own (done in phase 707).
 
 **Done, phase 365:** whole-file downloads, as C++'s `FullDownload`.
 - `force_download`: an HTTP or S3 open sends no HEAD. It downloads the whole file with one GET and reads from memory
@@ -669,7 +687,7 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
     in `crates/pintaildb/tests/s3.rs` cover SQL.
 - Left: choosing a version in the URL (`?s3_version_id=`, `?gcs_generation=`), which is one of C++'s URL parameters
   (`s3_enable_deprecated_url_parameters`), not taken here (done in phase 399). A cached copy of a whole file is not
-  checked against the version (`ValidateCachedFile`).
+  checked against the version (`ValidateCachedFile`) (done in phase 707).
 
 **Done, phase 399:** S3 URL parameters, C++'s deprecated behaviour, off by default as there.
 - `s3_enable_deprecated_url_parameters` (BOOLEAN, NULL by default, set for the database) turns them on. Once set
