@@ -61,6 +61,14 @@
 
 ### Performance
 
+- `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
+  checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
+  a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file
+  of ClickBench's `SearchPhrase` (8 threads), CPU: `sum(length(...))` 2.15 → 1.4 s (the C++ baseline: 2.0 s),
+  `count(*) WHERE SearchPhrase = 'zzz'` 0.82 → 0.56 s (0.86 s) (phase 687).
+- `round`, `floor`, `ceil` and `trunc` of a DOUBLE, and `round_even` and `trunc` to a number of digits, work on the
+  column's numbers rather than a value at a time. A sum of `round(trip_distance)` over 47 M taxi trips went from
+  219 ms to 49 ms.
 - `date_diff('…', a, b)` with a constant part and `a - b` of two TIMESTAMP columns work on the columns' numbers
   rather than a value at a time, and `date_diff` reads the part's name once per chunk. A sum of
   `date_diff('second', pickup, dropoff)` over 47 M taxi trips went from 1.98 s to 0.55 s on a loaded machine.
@@ -340,9 +348,20 @@
   timestamps by such a value keep each group's row as two numbers, as the C++ baseline does, rather than as a value
   and a sort key behind a pointer. TPC-H SF1, 8 threads: two of them over orders in 100,000 groups 310 ms and 541 MB
   to 50 ms and 210 MB; over lineitem in 1.5 million groups 460 ms and 467 MB to 30 ms and 214 MB (phase 674).
+- `arg_min` and `arg_max` (and their `_null` and `_nulls_last` forms) of a VARCHAR or BLOB by an integer, DECIMAL,
+  date, time or timestamp keep each group's row as the key's number and a copy of the string, made only when a row
+  wins. Their states also stay so where a merge combines the groups of its parts, which had undone most of phase 674's
+  gain. TPC-H SF1, 8 threads: `arg_min(o_comment, o_totalprice)` and an `arg_max` over orders in 100,000 groups 320 ms
+  and 486 MB to 80 ms and 336 MB; two string ones 470 ms and 657 MB to 120 ms and 362 MB; `arg_max(l_comment, ...)`
+  over lineitem in 1.5 million groups 580 ms and 606 MB to 120 ms and 353 MB; two of integers in 100,000 groups
+  210 ms to 50 ms (phase 678).
 
 ### Fixes
 
+- A hash join, aggregate or sort gives the memory it holds back when it is done with, not only at the end of the
+  query. The recursive part of a recursive CTE is planned again each round, so a recursive CTE with joins in it kept
+  the builds of every round counted against `memory_limit`: a query of a few hundred rows (issue 15483's) ran out of
+  8 MiB, and now runs in 1 MiB (phase 686).
 - A deep query plan overflowed the stack of a thread with Rust's default 2 MiB when its physical operators were made:
   each level of the plan took 8 KB there, and a chain of 48 EXCEPTs (237 levels) crashed the process, as the corpus
   file `join_order_deep_setop_chain.test` did. A level now takes about a third of that: 64 EXCEPTs plan on 2 MiB, and

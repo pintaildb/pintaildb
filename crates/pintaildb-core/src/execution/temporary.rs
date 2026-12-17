@@ -469,6 +469,8 @@ pub struct OperatorMemory {
 
 #[derive(Debug, Default)]
 struct OperatorMemoryInner {
+    /// the query the operator took memory from, which it goes back to
+    query: Option<Arc<QueryMemory>>,
     /// registered when the operator first holds something
     state: Option<TemporaryMemoryState>,
     /// what it holds in memory now
@@ -496,11 +498,11 @@ impl OperatorMemory {
     /// [`Self::try_grow`] that also takes `ahead` bytes for what comes next where there is room for them, so that the
     /// threads of an operator don't each wait for the others at every chunk: what it took, `bytes + ahead` or `bytes`.
     pub fn try_grow_ahead(&self, bytes: usize, ahead: usize) -> Option<usize> {
-        let memory = current();
-        let pool = memory.pool();
-        let context = pool.temporary_memory_context(memory.threads());
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
+        let memory = Arc::clone(inner.query.get_or_insert_with(current));
+        let pool = memory.pool();
+        let context = pool.temporary_memory_context(memory.threads());
         let state = inner
             .state
             .get_or_insert_with(|| pool.temporary_memory().register(&context));
@@ -545,8 +547,9 @@ impl OperatorMemory {
     /// [`Self::grow`] after [`Self::try_grow`] said no: `bytes` more that the operator holds past its part of the
     /// limit, from the pool or C++'s out-of-memory error.
     pub fn hold(&self, bytes: usize) -> Result<()> {
-        current().reserve(self.tag, bytes)?;
-        self.inner.lock().held += bytes;
+        let mut inner = self.inner.lock();
+        inner.query.get_or_insert_with(current).reserve(self.tag, bytes)?;
+        inner.held += bytes;
         Ok(())
     }
 
@@ -555,7 +558,7 @@ impl OperatorMemory {
         let mut inner = self.inner.lock();
         let released = bytes.min(inner.held);
         inner.held -= released;
-        let memory = current();
+        let memory = inner.query.clone().unwrap_or_else(current);
         let spillable = released.min(inner.spillable);
         inner.spillable -= spillable;
         memory.spillable.fetch_sub(spillable, Ordering::Relaxed);
@@ -566,7 +569,7 @@ impl OperatorMemory {
     pub fn finish(&self) {
         let mut inner = self.inner.lock();
         let held = std::mem::take(&mut inner.held);
-        let memory = current();
+        let memory = inner.query.clone().unwrap_or_else(current);
         memory
             .spillable
             .fetch_sub(std::mem::take(&mut inner.spillable), Ordering::Relaxed);
@@ -578,6 +581,22 @@ impl OperatorMemory {
     /// What it holds in memory now.
     pub fn held(&self) -> usize {
         self.inner.lock().held
+    }
+}
+
+/// What an operator still holds goes back to its query when the operator goes: a plan that runs again, as the
+/// recursive part of a recursive CTE does each round, would otherwise hold the memory of every run until the query
+/// ends.
+impl Drop for OperatorMemory {
+    fn drop(&mut self) {
+        let tag = self.tag;
+        let inner = self.inner.get_mut();
+        if let Some(memory) = &inner.query {
+            memory
+                .spillable
+                .fetch_sub(std::mem::take(&mut inner.spillable), Ordering::Relaxed);
+            memory.release(tag, std::mem::take(&mut inner.held));
+        }
     }
 }
 
