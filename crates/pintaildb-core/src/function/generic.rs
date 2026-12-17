@@ -1676,19 +1676,41 @@ fn double_of(value: &Value) -> f64 {
     }
 }
 
+/// Whether the argument and the result are DOUBLE vectors, which the rounding functions then work on typed.
+fn doubles(args: &DataChunk, result: &Vector) -> bool {
+    use pintaildb_common::types::PhysicalType;
+    args.column(0).physical_type() == PhysicalType::Double && result.physical_type() == PhysicalType::Double
+}
+
 fn trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if doubles(args, result) {
+        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::trunc);
+        return Ok(());
+    }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).trunc())))
 }
 
 fn floor(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if doubles(args, result) {
+        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::floor);
+        return Ok(());
+    }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).floor())))
 }
 
 fn ceil(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if doubles(args, result) {
+        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::ceil);
+        return Ok(());
+    }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).ceil())))
 }
 
 fn round(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    if doubles(args, result) {
+        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::round);
+        return Ok(());
+    }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).round())))
 }
 
