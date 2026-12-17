@@ -64,8 +64,7 @@
 - On x86-64 the bit-unpacking of compressed columns, the largest index of a dictionary vector and the arithmetic of two
   vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
   Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
-  thread (0.94×) where it was behind (1.08×).
-
+  thread (0.94×) where it was behind (1.08×) (phase 693).
 - A SEMI, ANTI or MARK hash join on equalities keeps one build row of each key that each thread sends: its probe only
   asks whether a key is there. A thread stops looking once a sample of its rows is mostly distinct keys, or it has
   seen 65,536 keys; rows with a NULL key are all kept, as a multi-column MARK join compares them column by column.
