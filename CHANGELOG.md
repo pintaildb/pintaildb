@@ -65,6 +65,10 @@
   week or day keep the last result with the days it holds for, so the rows of the same year, month or day take it
   without working out their date again. Over 26 M taxi trips at one thread, `year(ts)` went from 472 ms to 246 ms,
   `date_trunc('month', ts)` from 575 ms to 226 ms.
+- On x86-64 the bit-unpacking of compressed columns, the largest index of a dictionary vector and the arithmetic of two
+  vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
+  Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
+  thread (0.94×) where it was behind (1.08×) (phase 693).
 - A filtered scan that reads strings stored with dictionary and FSST compression over several segments at once makes
   room for their text once, sized from the first segment's codes, rather than growing the buffer and copying what it
   decoded as it goes. TPC-H SF1 Q13 at 8 threads on Linux: 26.9 to 25.6 ms and 4% less CPU (DuckDB 2.0.1: 25.2 ms); on
