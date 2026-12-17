@@ -79,6 +79,9 @@
 
 ### Performance
 
+- A scan of strings stored with DICT_FSST compression finds where each row's dictionary entry goes among the strings
+  of its vector with one read per row rather than two, and no test of each row for a NULL. TPC-H SF1 on x86-64 Linux:
+  ~1% less time over the string-heavy queries, Q13 at 8 threads 26.5 to 25.0 ms (phase 718).
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
