@@ -65,7 +65,9 @@
   BMI2, FMA: Intel since 2013, AMD since 2015), so that every loop, not only those with an AVX2 copy, uses them. The
   install script takes it where `/proc/cpuinfo` lists all of v3 (`PINTAILDB_X86_64_V3=0` for the plain one) and the
   plain `x86_64-unknown-linux-gnu` archive otherwise, or for a release that has no v3 archive. That one still runs on
-  any x86-64 (phase 700).
+  any x86-64. The Linux x86_64 Python wheel carries both builds of the native module, and `import pintaildb` loads the
+  v3 one where the processor runs it; the `linux/amd64` image of `pintaildb-server` carries both builds of the server,
+  and its entry point runs the v3 one there. `PINTAILDB_X86_64_V3=0` picks the plain build in all three (phase 700).
 - On x86-64 the bit-unpacking of compressed columns, the largest index of a dictionary vector and the arithmetic of two
   vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
   Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
