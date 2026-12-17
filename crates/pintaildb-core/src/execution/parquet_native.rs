@@ -1022,18 +1022,30 @@ impl ColumnReader {
                 Some(levels) => levels.skip_run_of(1, take)?,
                 None => true,
             };
+            // rows that are all NULL, as one run of level 0 holds them: nothing to read but that
+            let all_unset = match &mut page.levels {
+                Some(levels) if !all_set && !is_string => levels.skip_run_of(0, take)?,
+                _ => false,
+            };
+            if all_unset {
+                vector.validity_mut().set_range(done, take, |_| false);
+                // the rows gathered as dictionary indices so far, written out as below
+                if let (Some(indices), Some(Dictionary::Values(values, _))) = (entries.as_ref(), &self.dictionary) {
+                    gather(values, indices, &mut vector, 0, indices.len(), true, &[]);
+                }
+                entries = None;
+                page.rows -= take;
+                done += take;
+                continue;
+            }
             let valid = match &mut page.levels {
                 _ if all_set => take,
                 Some(levels) => {
                     self.levels.resize(take, 0);
                     levels.read(&mut self.levels)?;
                     if !is_string {
-                        let validity = vector.validity_mut();
-                        for (row, &level) in self.levels.iter().enumerate() {
-                            if level == 0 {
-                                validity.set_invalid(done + row);
-                            }
-                        }
+                        let levels = &self.levels;
+                        vector.validity_mut().set_range(done, take, |row| levels[row] != 0);
                     }
                     self.levels.iter().filter(|&&level| level != 0).count()
                 }

@@ -20,6 +20,7 @@ mod deliminator;
 mod disjunctive_join;
 pub mod distinct_statistics;
 pub mod distribute;
+pub mod distribute_cost;
 mod duplicate_groups;
 mod eager_aggregate;
 pub mod empty_result_pullup;

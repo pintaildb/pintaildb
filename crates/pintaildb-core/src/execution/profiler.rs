@@ -22,6 +22,8 @@ pub struct OperatorMetrics {
     pub size_bytes: u64,
     /// the bytes of its files a scan read (`operator.bytes_scanned`)
     pub bytes_scanned: u64,
+    /// the bytes of the frames an exchange sink sent, encoded, once for each partition that gets them
+    pub bytes_sent: u64,
 }
 
 /// `Vector::GetDataSize`, near enough: the width of each row's slot (16 for strings, the
@@ -53,6 +55,9 @@ fn chunk_size(chunk: &pintaildb_common::vector::DataChunk) -> u64 {
 #[derive(Debug, Default)]
 pub struct OperatorProfiler {
     operators: parking_lot::Mutex<HashMap<usize, OperatorMetrics>>,
+    /// the copies of an operator that run as other fragments of a distributed plan (`exchange/plan.rs`), by the
+    /// address of the one a plan shows: what it shows is the sum of all of them
+    copies: parking_lot::Mutex<HashMap<usize, Vec<usize>>>,
     counters: parking_lot::Mutex<BTreeMap<&'static str, u64>>,
     timings: parking_lot::Mutex<BTreeMap<&'static str, Duration>>,
 }
@@ -131,6 +136,14 @@ impl OperatorProfiler {
         self.operators.lock().entry(key(op)).or_default().bytes_scanned += bytes;
     }
 
+    /// The exchange sink `op` sent `rows` (the rows a profile shows of it), and frames of `bytes`.
+    pub fn add_sent(&self, op: &dyn PhysicalOperator, rows: u64, bytes: u64) {
+        let mut operators = self.operators.lock();
+        let metrics = operators.entry(key(op)).or_default();
+        metrics.rows += rows;
+        metrics.bytes_sent += bytes;
+    }
+
     /// `op` took `time`, without giving on rows (a sink taking its input).
     pub fn add_time(&self, op: &dyn PhysicalOperator, time: Duration) {
         self.operators.lock().entry(key(op)).or_default().time += time;
@@ -140,6 +153,26 @@ impl OperatorProfiler {
     /// the next one.
     pub fn clear_operators(&self) {
         self.operators.lock().clear();
+        self.copies.lock().clear();
+    }
+
+    /// `copy`, and each operator below it, is a copy of `shown` and the one at its place below `shown`: they are
+    /// copies of one plan, made for the partitions of a distributed plan.
+    pub fn add_copy(&self, shown: &dyn PhysicalOperator, copy: &dyn PhysicalOperator) {
+        fn pair(copies: &mut HashMap<usize, Vec<usize>>, shown: &dyn PhysicalOperator, copy: &dyn PhysicalOperator) {
+            let (of, copy_key) = (key(shown), key(copy));
+            if of == copy_key {
+                return;
+            }
+            let known = copies.entry(of).or_default();
+            if !known.contains(&copy_key) {
+                known.push(copy_key);
+            }
+            for (shown, copy) in shown.children().iter().zip(copy.children()) {
+                pair(copies, shown.as_ref(), copy.as_ref());
+            }
+        }
+        pair(&mut self.copies.lock(), shown, copy);
     }
 
     /// The counters and timings it gathered.
@@ -147,8 +180,27 @@ impl OperatorProfiler {
         (self.counters.lock().clone(), self.timings.lock().clone())
     }
 
+    /// What `op` did, with what its copies did.
     pub fn metrics(&self, op: &dyn PhysicalOperator) -> OperatorMetrics {
-        self.operators.lock().get(&key(op)).copied().unwrap_or_default()
+        fn sum(
+            at: usize,
+            operators: &HashMap<usize, OperatorMetrics>,
+            copies: &HashMap<usize, Vec<usize>>,
+        ) -> OperatorMetrics {
+            let mut metrics = operators.get(&at).copied().unwrap_or_default();
+            for &copy in copies.get(&at).map_or(&[][..], Vec::as_slice) {
+                let more = sum(copy, operators, copies);
+                metrics.time += more.time;
+                metrics.rows += more.rows;
+                metrics.rows_scanned += more.rows_scanned;
+                metrics.size_bytes += more.size_bytes;
+                metrics.bytes_scanned += more.bytes_scanned;
+                metrics.bytes_sent += more.bytes_sent;
+            }
+            metrics
+        }
+        let copies = self.copies.lock();
+        sum(key(op), &self.operators.lock(), &copies)
     }
 }
 

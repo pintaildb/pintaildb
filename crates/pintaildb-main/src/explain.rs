@@ -870,12 +870,71 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
         }
         // `PhysicalWindow::ParamsToString`
         K::Window { windows, .. } => entry("Projections", lines(windows.iter().map(window_text))),
+        // what the distributed planner placed (`optimizer/distribute.rs`): how an exchange deals its rows out, as the
+        // physical exchange sink shows it, and how many shares a split scan is read in
+        K::Exchange {
+            partitioning,
+            partitions,
+            source: None,
+        } => {
+            use pintaildb_core::planner::logical::ExchangePartitioning as P;
+            let text = match partitioning {
+                P::Hash(keys) => {
+                    let keys: Vec<String> = keys.iter().map(|k| format!("#{k}")).collect();
+                    format!("Hash: {}", keys.join(", "))
+                }
+                P::RoundRobin => "Round robin".to_string(),
+                P::Gather => "Gather".to_string(),
+                P::Broadcast => "Broadcast".to_string(),
+            };
+            let mut info = entry("Partitioning", text);
+            info.extend(entry("Partitions", partitions.to_string()));
+            info
+        }
+        K::ScanSplit { partitions, .. } => entry("Splits", partitions.to_string()),
         _ => Vec::new(),
     }
 }
 
 /// The tree of a logical plan. C++ renders the optimized plan after `ColumnBindingResolver`, so there a column
 /// without a name shows by its position (`#0`), and in the plan before optimization by its binding (`#[0.0]`).
+/// `plan` under a node that shows the cost model's choice of nodes, and what it estimated for each number it tried.
+pub(super) fn cost_model_node(
+    choice: &pintaildb_core::optimizer::distribute_cost::Choice,
+    plan: ExplainNode,
+) -> ExplainNode {
+    let mut info = vec![
+        ("Nodes".to_string(), choice.nodes.to_string()),
+        ("Reason".to_string(), choice.reason.text().to_string()),
+    ];
+    for estimate in &choice.estimates {
+        info.push((
+            format!("On {}", estimate.nodes),
+            format!(
+                "{:.3} s, {:.1} MB held, {:.1} MB sent",
+                estimate.seconds,
+                estimate.memory_bytes / 1e6,
+                estimate.exchanged_bytes / 1e6
+            ),
+        ));
+    }
+    ExplainNode {
+        name: "COST_MODEL".to_string(),
+        info,
+        estimate: None,
+        rows: None,
+        children: vec![plan],
+    }
+}
+
+/// The estimates written into `op` ([`LogicalOperator::estimate`]), as [`logical_tree`] takes them.
+pub(super) fn stamped_estimate(op: &LogicalOperator) -> PlanEstimate {
+    PlanEstimate {
+        cardinality: op.estimate.unwrap_or(0),
+        children: op.children.iter().map(stamped_estimate).collect(),
+    }
+}
+
 pub(super) fn logical_tree(op: &LogicalOperator, estimate: Option<&PlanEstimate>, resolved: bool) -> ExplainNode {
     let aligned = estimate.filter(|e| e.children.len() == op.children.len());
     // C++ has this inside of the operators, so plans do not show it
@@ -1006,6 +1065,7 @@ pub(super) fn physical_tree(
                     ..
                 },
             children: logical_children,
+            ..
         },
     ) = logical
         && op.name() == "REC_CTE"
@@ -1039,6 +1099,7 @@ pub(super) fn physical_tree(
     if let Some(LogicalOperator {
         kind: K::ColumnSelect { .. },
         children: logical_children,
+        ..
     }) = logical
         && op.name() != "COLUMN_SELECT"
         && logical_children.len() == 1
@@ -1050,6 +1111,7 @@ pub(super) fn physical_tree(
     if let Some(LogicalOperator {
         kind: K::Projection { .. },
         children: logical_children,
+        ..
     }) = logical
         && op.name() != "PROJECTION"
         && logical_children.len() == 1
@@ -1071,6 +1133,7 @@ pub(super) fn physical_tree(
                         ..
                     },
                 children: logical_children,
+                ..
             },
         ) = logical
         && logical_children.len() == 1
@@ -1232,6 +1295,13 @@ pub(super) fn physical_tree(
     }
     if analyze && let Some(files) = op.files_read() {
         info.push(("Total Files Read".to_string(), files.to_string()));
+    }
+    // of an exchange: what its frames took, encoded
+    if analyze
+        && let Some(bytes) = ANALYZED.with(|a| a.borrow().as_ref().map(|p| p.metrics(op).bytes_sent))
+        && bytes > 0
+    {
+        info.push(("Bytes Sent".to_string(), bytes.to_string()));
     }
     INFOS.with(|infos| {
         if let Some(infos) = infos.borrow_mut().as_mut() {

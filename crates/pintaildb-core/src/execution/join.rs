@@ -1371,7 +1371,8 @@ struct DenseKeys {
     min: i64,
     /// per value from `min` on, its partition (the top [`DENSE_PARTITION_BITS`]) and group plus one, or 0
     slots: Vec<u32>,
-    /// of at most [`CACHED_KEYS`] keys with one build row each, per value from `min` on, its build row plus one, or 0
+    /// of keys with one build row each (a primary key), per value from `min` on, its build row plus one, or 0: as
+    /// large as `slots`, so a probe row's match is one read whatever the size of the build
     rows: Option<Vec<u32>>,
 }
 
@@ -1484,12 +1485,11 @@ impl DenseKeys {
         Some(Self { min, slots, rows: None })
     }
 
-    /// Fills [`Self::rows`] from the `partitions` of `keys` keys, if each key has one build row.
-    fn find_unique_rows(&mut self, partitions: &[Partition], keys: usize) {
-        if keys > CACHED_KEYS
-            || partitions
-                .iter()
-                .any(|partition| partition.rows.len() != partition.keys.len())
+    /// Fills [`Self::rows`] from `partitions`, if each key has one build row.
+    fn find_unique_rows(&mut self, partitions: &[Partition]) {
+        if partitions
+            .iter()
+            .any(|partition| partition.rows.len() != partition.keys.len())
         {
             return;
         }
@@ -2307,7 +2307,7 @@ impl PhysicalJoin {
         };
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
         if let Some(dense) = &mut dense {
-            dense.find_unique_rows(&partitions, keys);
+            dense.find_unique_rows(&partitions);
         }
         let few = few_words(&partitions);
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);

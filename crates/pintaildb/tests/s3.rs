@@ -669,6 +669,8 @@ fn the_metadata_cache_spares_head_requests() {
     http.put("plain.csv", b"i\n1\n2\n3\n".to_vec());
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
+    // the test server keeps a file's ETag when it changes, and the test counts requests: no external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     connection
         .query(&format!(
             "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
@@ -734,6 +736,8 @@ fn a_file_that_changed_since_it_was_opened_is_an_error() {
     server.put("bucket/a.csv", b"i\n1\n2\n".to_vec());
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
+    // the test server keeps a file's ETag when it changes, and the test counts requests: no external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     connection
         .query(&format!(
             "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
@@ -872,6 +876,8 @@ fn a_server_that_ignores_ranges_is_downloaded_once_a_query() {
     let local = dir.join("t.parquet");
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
+    // the test server keeps a file's ETag when it changes, and the test counts requests: no external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     connection
         .query(&format!(
             "COPY (SELECT range AS i, range::VARCHAR AS s FROM range(20000)) TO '{}' (ROW_GROUP_SIZE 5000)",
@@ -971,6 +977,8 @@ fn force_download_gets_a_file_whole_with_one_request() {
     let local = dir.join("t.parquet");
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
+    // the test server keeps a file's ETag when it changes, and the test counts requests: no external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     connection
         .query(&format!(
             "COPY (SELECT range AS i, range::VARCHAR AS s FROM range(20000)) TO '{}' (ROW_GROUP_SIZE 5000)",
@@ -1062,6 +1070,8 @@ fn s3_version_id_pinning_reads_the_version_a_file_was_opened_at() {
     server.put("bucket/v.csv", b"i\n1\n2\n".to_vec());
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
+    // the test server keeps a file's ETag when it changes, and the test counts requests: no external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     connection
         .query(&format!(
             "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
@@ -1089,6 +1099,8 @@ fn gcs_reads_check_the_generation_they_opened() {
     server.put("bucket/g.csv", b"i\n1\n2\n".to_vec());
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
+    // the test server keeps a file's ETag when it changes, and the test counts requests: no external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     let port = server.port;
     connection
         .query(&format!(
@@ -1760,6 +1772,8 @@ fn a_scan_on_threads_reads_files_while_the_glob_is_listed() {
     std::fs::create_dir_all(&dir).unwrap();
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
+    // the test server keeps a file's ETag when it changes, and the test counts requests: no external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     // files of two row groups each, and their numbers 0..1200 times 10 to 1200 times 10 plus 9
     let mut files = Vec::new();
     for file in 0..4 {
@@ -1898,6 +1912,8 @@ fn read_csv_and_read_json_list_and_open_only_the_files_a_query_needs() {
     b.list_page_size.store(100, Ordering::SeqCst);
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
+    // the test server keeps a file's ETag when it changes, and the test counts requests: no external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     connection
         .query(&format!(
             "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
@@ -2339,4 +2355,77 @@ fn config_secrets_refresh_when_s3_refuses_their_key() {
     assert_eq!(row(&mut connection), ["p1", "true", "local_file", "true"]);
     connection.query("DROP SECRET p1").unwrap();
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn remote_files_are_read_through_the_external_file_cache() {
+    let dir = std::env::temp_dir().join(format!("pintail-remote-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("t.parquet");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i, range::VARCHAR AS s FROM range(20000)) TO '{}' (ROW_GROUP_SIZE 5000)",
+            local.display()
+        ))
+        .unwrap();
+    let parquet = std::fs::read(&local).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let http = TestServer::start();
+    http.put("t.parquet", parquet);
+    http.put("t.csv", b"i,s\n1,a\n2,b\n3,c\n".to_vec());
+    http.put("t.json", b"{\"i\": 1}\n{\"i\": 2}\n{\"i\": 5}\n".to_vec());
+    let b = http.behaviour.clone();
+    let gets = || b.gets.swap(0, Ordering::SeqCst);
+    let queries = [
+        (
+            format!("SELECT sum(i)::VARCHAR FROM '{}'", http.url("t.parquet")),
+            "199990000",
+        ),
+        (
+            format!("SELECT sum(i)::VARCHAR FROM read_csv('{}')", http.url("t.csv")),
+            "6",
+        ),
+        (
+            format!("SELECT sum(i)::VARCHAR FROM read_json('{}')", http.url("t.json")),
+            "8",
+        ),
+        (
+            format!("SELECT size::VARCHAR FROM read_blob('{}')", http.url("t.csv")),
+            "16",
+        ),
+    ];
+    // the first reads of each file get it from the server; the same queries again read the cache
+    for (query, expected) in &queries {
+        assert_eq!(text(&mut connection, query), *expected, "{query}");
+    }
+    assert!(gets() > 0);
+    for (query, expected) in &queries {
+        assert_eq!(text(&mut connection, query), *expected, "{query}");
+        assert_eq!(gets(), 0, "{query}");
+    }
+    let cached = text(
+        &mut connection,
+        "SELECT count(DISTINCT path)::VARCHAR FROM pintaildb_external_file_cache()",
+    );
+    // read_csv and read_blob read the same file
+    assert_eq!(cached, "3");
+    // a file of another ETag is read again
+    http.put("t.csv", b"i,s\n10,a\n20,b\n30,c\n".to_vec());
+    b.etags
+        .lock()
+        .unwrap()
+        .insert("/t.csv".to_string(), "\"v2\"".to_string());
+    assert_eq!(text(&mut connection, &queries[1].0), "60");
+    assert!(gets() > 0);
+    assert_eq!(text(&mut connection, &queries[1].0), "60");
+    assert_eq!(gets(), 0);
+    // without the cache, every query reads the server
+    connection.query("SET enable_external_file_cache = false").unwrap();
+    for (query, _) in &queries[1..] {
+        text(&mut connection, query);
+        assert!(gets() > 0, "{query}");
+    }
 }

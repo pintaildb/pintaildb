@@ -13,7 +13,7 @@
 
 use crate::Result;
 use crate::types::{NativeType, StringT};
-use crate::vector::{SelectionVector, ValidityMask, Vector, VectorType};
+use crate::vector::{SelectionVector, ValidityMask, Vector, VectorType, max_index};
 use std::convert::Infallible;
 
 const ENTRY: usize = 64;
@@ -135,8 +135,7 @@ pub fn unary_pure<A: NativeType, R: NativeType>(input: &Vector, result: &mut Vec
         && let Some(indices) = dictionary.indices()
         && indices.len() >= count
     {
-        // a fold of `max`, which vectorizes; `Iterator::max` keeps the position of the largest, a row at a time
-        let entries = indices[..count].iter().fold(0, |max, &index| max.max(index)) as usize + 1;
+        let entries = max_index(&indices[..count]) as usize + 1;
         if count > 0 && entries <= count {
             let mut values = Vector::new(result.logical_type().clone(), entries.max(1));
             unary(child, &mut values, entries, &f);
@@ -347,26 +346,68 @@ pub fn binary_simple<A: NativeType, B: NativeType, R: NativeType>(
     };
     let (a, b) = (left.data::<A>(), right.data::<B>());
     let out = &mut result.data_mut::<R>()[..count];
-    match (lt, rt) {
-        (Flat, Flat) => {
-            for ((slot, &x), &y) in out.iter_mut().zip(&a[..count]).zip(&b[..count]) {
-                *slot = f(x, y);
-            }
-        }
-        (Flat, _) => {
-            let y = b[0];
-            for (slot, &x) in out.iter_mut().zip(&a[..count]) {
-                *slot = f(x, y);
-            }
-        }
-        _ => {
-            let x = a[0];
-            for (slot, &y) in out.iter_mut().zip(&b[..count]) {
-                *slot = f(x, y);
-            }
-        }
+    let (a, b) = match (lt, rt) {
+        (Flat, Flat) => (Operand::Rows(&a[..count]), Operand::Rows(&b[..count])),
+        (Flat, _) => (Operand::Rows(&a[..count]), Operand::Same(b[0])),
+        _ => (Operand::Same(a[0]), Operand::Rows(&b[..count])),
+    };
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, the one feature `fill_binary_avx2` is compiled for.
+        unsafe { fill_binary_avx2(out, a, b, &f) };
+        *result.validity_mut() = validity;
+        return;
     }
+    fill_binary(out, a, b, &f);
     *result.validity_mut() = validity;
+}
+
+/// An operand of [`fill_binary`]: a value for each row, or one for all.
+#[derive(Clone, Copy)]
+enum Operand<'a, T> {
+    Rows(&'a [T]),
+    Same(T),
+}
+
+/// `out[i] = f(a[i], b[i])`, in a loop the compiler vectorizes; one of the two has rows.
+#[inline(always)]
+fn fill_binary<A: NativeType, B: NativeType, R: NativeType>(
+    out: &mut [R],
+    a: Operand<'_, A>,
+    b: Operand<'_, B>,
+    f: &impl Fn(A, B) -> R,
+) {
+    match (a, b) {
+        (Operand::Rows(a), Operand::Rows(b)) => {
+            for ((slot, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                *slot = f(x, y);
+            }
+        }
+        (Operand::Rows(a), Operand::Same(y)) => {
+            for (slot, &x) in out.iter_mut().zip(a) {
+                *slot = f(x, y);
+            }
+        }
+        (Operand::Same(x), Operand::Rows(b)) => {
+            for (slot, &y) in out.iter_mut().zip(b) {
+                *slot = f(x, y);
+            }
+        }
+        (Operand::Same(x), Operand::Same(y)) => out.fill(f(x, y)),
+    }
+}
+
+/// [`fill_binary`] compiled for AVX2: the x86 builds are for any x86-64, whose SSE2 multiplies no 64-bit lanes and
+/// has half the width (TPC-H Q1's DECIMAL products and differences at one thread: ~2 ms of 54 without it).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+fn fill_binary_avx2<A: NativeType, B: NativeType, R: NativeType>(
+    out: &mut [R],
+    a: Operand<'_, A>,
+    b: Operand<'_, B>,
+    f: &impl Fn(A, B) -> R,
+) {
+    fill_binary(out, a, b, f);
 }
 
 pub fn binary_fallible<A: NativeType, B: NativeType, R: NativeType>(
@@ -419,7 +460,7 @@ pub fn unary_short_str<R: NativeType>(
         && let Some(indices) = dictionary.indices()
         && indices.len() >= count
     {
-        let entries = indices[..count].iter().fold(0, |max, &index| max.max(index)) as usize + 1;
+        let entries = max_index(&indices[..count]) as usize + 1;
         if count > 0 && entries <= count {
             let mut values = Vector::new(result.logical_type().clone(), entries.max(1));
             unary_short_str(child, &mut values, entries, short, long);
@@ -663,7 +704,7 @@ pub fn select<A: NativeType>(
     {
         // a test of a string column read with its dictionary, whose entries have its results: whether each entry
         // passes, once, which the rows look up
-        let entries = indices[..count].iter().fold(0, |max, &index| max.max(index)) as usize + 1;
+        let entries = max_index(&indices[..count]) as usize + 1;
         let (a, validity) = (child.data::<A>(), child.validity());
         if entries <= count {
             let passes: Vec<u8> = (0..entries)

@@ -114,6 +114,7 @@ fn iso_week(days: i32) -> (i32, i32) {
     (year, (thursday - first_of_year(year)) / 7 + 1)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Part {
     Integer(i64),
     Double(f64),
@@ -563,16 +564,29 @@ fn parts_of_timestamps(input: &Vector, count: usize, part: DatePart, result: &mu
         part,
         DatePart::Hour | DatePart::Minute | DatePart::Second | DatePart::Milliseconds | DatePart::Microseconds
     );
-    let part_at = |micros: i64| -> Result<Part> {
+    // a part of the date alone, with the days over which it holds: the rows of a year, a month or a day take it from
+    // there without working out their date (`Date::ExtractYear`'s last year)
+    let ranged = days_of_same(part, 0).is_some();
+    let mut last = (1, 0, Part::Integer(0));
+    let mut part_at = |micros: i64| -> Result<Part> {
         let (days, time) = (
             micros.div_euclid(MICROS_PER_DAY) as i32,
             micros.rem_euclid(MICROS_PER_DAY),
         );
         if time_only {
-            time_part_of(part, time)
-        } else {
-            date_part_of(part, days, time)
+            return time_part_of(part, time);
         }
+        if !ranged {
+            return date_part_of(part, days, time);
+        }
+        if last.0 <= days && days < last.1 {
+            return Ok(last.2);
+        }
+        let value = date_part_of(part, days, time)?;
+        if let Some((start, end)) = days_of_same(part, days) {
+            last = (start, end, value);
+        }
+        Ok(value)
     };
     result.prepare_flat(rows.max(1));
     let mut nulls = Vec::new();
@@ -614,6 +628,30 @@ fn parts_of_timestamps(input: &Vector, count: usize, part: DatePart, result: &mu
     Ok(true)
 }
 
+/// The days `start..end` around `days` over which `part`, a part of the date alone, holds one value: those of its year,
+/// its month or the day itself. `None` for the parts of the time, and where the bounds are out of range.
+fn days_of_same(part: DatePart, days: i32) -> Option<(i32, i32)> {
+    use DatePart as P;
+    let of_year_or_month = |month: bool| {
+        let (year, of, _) = Date(days).to_ymd();
+        if !month {
+            return Some((first_of_year(year), first_of_year(year.checked_add(1)?)));
+        }
+        let next = if of == 12 {
+            (year.checked_add(1)?, 1)
+        } else {
+            (year, of + 1)
+        };
+        Some((Date::from_ymd(year, of, 1)?.0, Date::from_ymd(next.0, next.1, 1)?.0))
+    };
+    match part {
+        P::Year | P::Decade | P::Century | P::Millennium | P::Era => of_year_or_month(false),
+        P::Month | P::Quarter => of_year_or_month(true),
+        P::Day | P::Dow | P::IsoDow | P::Doy | P::Week | P::IsoYear | P::YearWeek => Some((days, days.checked_add(1)?)),
+        _ => None,
+    }
+}
+
 /// The part named by a constant, non-NULL first argument, parsed once for the chunk; `None` otherwise, and for a name
 /// that is no part, which the rows report as they did (only rows that are not NULL fail).
 fn constant_part(parts: &Vector) -> Result<Option<DatePart>> {
@@ -637,6 +675,35 @@ fn truncate_timestamps(part: DatePart, input: &Vector, count: usize, result: &mu
     let rows = if constant { 1 } else { count };
     let data = input.to_unified(rows);
     let micros = data.data::<i64>();
+    // a truncation to a part of the date holds over the days of that part, as in [`parts_of_timestamps`]
+    let range = match part {
+        DatePart::Millennium | DatePart::Century | DatePart::Decade | DatePart::Year => Some(DatePart::Year),
+        DatePart::Quarter | DatePart::Month => Some(DatePart::Month),
+        DatePart::Week
+        | DatePart::YearWeek
+        | DatePart::IsoYear
+        | DatePart::Day
+        | DatePart::Dow
+        | DatePart::IsoDow
+        | DatePart::Doy
+        | DatePart::JulianDay => Some(DatePart::Day),
+        _ => None,
+    };
+    let mut last = (1, 0, 0i64);
+    let mut truncated = |micros: i64| -> Result<i64> {
+        let Some(range) = range else {
+            return truncate(part, micros);
+        };
+        let days = micros.div_euclid(MICROS_PER_DAY) as i32;
+        if last.0 <= days && days < last.1 {
+            return Ok(last.2);
+        }
+        let value = truncate(part, micros)?;
+        if let Some((start, end)) = days_of_same(range, days) {
+            last = (start, end, value);
+        }
+        Ok(value)
+    };
     result.prepare_flat(rows.max(1));
     let mut nulls = Vec::new();
     let out = result.data_mut::<i64>();
@@ -648,7 +715,7 @@ fn truncate_timestamps(part: DatePart, input: &Vector, count: usize, result: &mu
         }
         let value = micros[index];
         *out = if Timestamp(value).is_finite() {
-            truncate(part, value)?
+            truncated(value)?
         } else if value > 0 {
             Timestamp::INFINITY.0
         } else {

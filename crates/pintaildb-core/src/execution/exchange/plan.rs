@@ -66,6 +66,14 @@ pub(crate) fn create_exchange(
     fragments.write(consumers, gather, Partitioning::Gather, 1, true);
     let types = fragments.shown[0].types().to_vec();
     let shown = fragments.shown.len();
+    let copy_of = fragments
+        .rest_writes
+        .iter()
+        .map(|exchange| {
+            let at = fragments.shown_writes.iter().position(|shown| shown == exchange);
+            at.expect("every exchange has a shown fragment")
+        })
+        .collect();
     let mut all = fragments.shown;
     all.extend(fragments.rest);
     Box::new(PhysicalFragmentGather {
@@ -79,6 +87,7 @@ pub(crate) fn create_exchange(
         transport: fragments.transport,
         exchanges: fragments.exchanges,
         shown,
+        copy_of,
         fragments: Arc::new(all),
         running: Arc::new(AtomicBool::new(false)),
     })
@@ -94,6 +103,9 @@ struct Fragments {
     /// one fragment that writes each exchange, the gather's first: what `EXPLAIN` shows
     shown: Vec<Box<dyn PhysicalOperator>>,
     rest: Vec<Box<dyn PhysicalOperator>>,
+    /// the exchange each fragment of `shown` and of `rest` writes
+    shown_writes: Vec<u32>,
+    rest_writes: Vec<u32>,
 }
 
 impl Fragments {
@@ -106,6 +118,8 @@ impl Fragments {
             exchanges: Vec::new(),
             shown: Vec::new(),
             rest: Vec::new(),
+            shown_writes: Vec::new(),
+            rest_writes: Vec::new(),
         }
     }
 
@@ -141,9 +155,18 @@ impl Fragments {
                 partitions,
             ));
             match at {
-                0 if first => self.shown.insert(0, sink),
-                0 => self.shown.push(sink),
-                _ => self.rest.push(sink),
+                0 if first => {
+                    self.shown.insert(0, sink);
+                    self.shown_writes.insert(0, id.exchange);
+                }
+                0 => {
+                    self.shown.push(sink);
+                    self.shown_writes.push(id.exchange);
+                }
+                _ => {
+                    self.rest.push(sink);
+                    self.rest_writes.push(id.exchange);
+                }
             }
         }
     }
@@ -265,7 +288,8 @@ impl PhysicalOperator for PhysicalScanSplit {
     }
     fn explain_details(&self) -> Vec<String> {
         let mut details = self.scan.explain_details();
-        details.push(format!("Split: {} of {}", self.partition + 1, self.partitions));
+        // what a profile shows of it is what all splits read: each copy of the region reads one
+        details.push(format!("Splits: {}", self.partitions));
         details
     }
     fn types(&self) -> &[LogicalType] {
@@ -350,6 +374,9 @@ pub struct PhysicalFragmentGather {
     /// every fragment; the first `shown` write one exchange each
     fragments: Arc<Vec<Box<dyn PhysicalOperator>>>,
     shown: usize,
+    /// of each fragment after the first `shown`, the one of those it is a copy of: a profile shows the shown one with
+    /// what all of its copies did
+    copy_of: Vec<usize>,
     /// reads the gather exchange
     reader: PhysicalExchangeSource,
     /// whether a run has the exchanges open: they are opened by one at a time
@@ -409,6 +436,11 @@ impl PhysicalFragmentGather {
             ));
         }
         let exchanges: Vec<ExchangeId> = self.exchanges.iter().map(|(id, _)| *id).collect();
+        if let Some(profiler) = crate::execution::profiler::current() {
+            for (copy, &of) in self.fragments[self.shown..].iter().zip(&self.copy_of) {
+                profiler.add_copy(self.fragments[of].as_ref(), copy.as_ref());
+            }
+        }
         let mut run = GatherRun {
             handle: None,
             transport: Arc::clone(&self.transport),
