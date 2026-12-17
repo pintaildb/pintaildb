@@ -121,6 +121,11 @@ impl SelectionVector {
 /// eight at once (TPC-H Q1 at one thread spent ~4 ms of 54 here without it).
 pub fn max_index(indices: &[u32]) -> u32 {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if crate::has_avx512() {
+        // SAFETY: the processor has the AVX-512 features `max_index_avx512` is compiled for (`has_avx512`).
+        return unsafe { max_index_avx512(indices) };
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, the one feature `max_index_avx2` is compiled for.
         return unsafe { max_index_avx2(indices) };
@@ -131,6 +136,13 @@ pub fn max_index(indices: &[u32]) -> u32 {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2")]
 fn max_index_avx2(indices: &[u32]) -> u32 {
+    max_index_any(indices)
+}
+
+/// [`max_index`] compiled for AVX-512 (x86-64-v4): sixteen at once.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn max_index_avx512(indices: &[u32]) -> u32 {
     max_index_any(indices)
 }
 
@@ -189,6 +201,24 @@ mod tests {
             assert_eq!(max_index(&indices), u32::MAX - 3, "{len}");
             indices[at] = 1000;
             assert_eq!(max_index(&indices), 1000, "{len}");
+        }
+    }
+
+    /// Each copy of `max_index` the processor runs, not only the one `max_index` picks.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn max_index_copies_agree() {
+        for len in [0, 1, 15, 16, 17, 63, 2048, 2051] {
+            let indices: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761) >> 3).collect();
+            let expected = max_index_any(&indices);
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has AVX2.
+                assert_eq!(unsafe { max_index_avx2(&indices) }, expected, "{len}");
+            }
+            if crate::has_avx512() {
+                // SAFETY: the processor has the features `max_index_avx512` is compiled for.
+                assert_eq!(unsafe { max_index_avx512(&indices) }, expected, "{len}");
+            }
         }
     }
 }

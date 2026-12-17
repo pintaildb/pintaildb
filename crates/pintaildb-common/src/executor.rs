@@ -352,6 +352,13 @@ pub fn binary_simple<A: NativeType, B: NativeType, R: NativeType>(
         _ => (Operand::Same(a[0]), Operand::Rows(&b[..count])),
     };
     #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if crate::has_avx512() {
+        // SAFETY: the processor has the AVX-512 features `fill_binary_avx512` is compiled for (`has_avx512`).
+        unsafe { fill_binary_avx512(out, a, b, &f) };
+        *result.validity_mut() = validity;
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, the one feature `fill_binary_avx2` is compiled for.
         unsafe { fill_binary_avx2(out, a, b, &f) };
@@ -402,6 +409,18 @@ fn fill_binary<A: NativeType, B: NativeType, R: NativeType>(
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2")]
 fn fill_binary_avx2<A: NativeType, B: NativeType, R: NativeType>(
+    out: &mut [R],
+    a: Operand<'_, A>,
+    b: Operand<'_, B>,
+    f: &impl Fn(A, B) -> R,
+) {
+    fill_binary(out, a, b, f);
+}
+
+/// [`fill_binary`] compiled for AVX-512 (x86-64-v4), whose DQ multiplies 64-bit lanes in one instruction.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn fill_binary_avx512<A: NativeType, B: NativeType, R: NativeType>(
     out: &mut [R],
     a: Operand<'_, A>,
     b: Operand<'_, B>,
