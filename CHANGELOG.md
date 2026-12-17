@@ -337,6 +337,10 @@
 
 ### Fixes
 
+- A hash join, aggregate or sort gives the memory it holds back when it is done with, not only at the end of the
+  query. The recursive part of a recursive CTE is planned again each round, so a recursive CTE with joins in it kept
+  the builds of every round counted against `memory_limit`: a query of a few hundred rows (issue 15483's) ran out of
+  8 MiB, and now runs in 1 MiB (phase 686).
 - `dynamic_or_filter_threshold` and `join_filter_pushdown` in `disabled_optimizers` were kept for the whole process,
   whichever connection had planned last: a connection's setting could change the join filters of another
   connection, or of another database, planning at the same time. Each connection now plans with its own threshold, and

@@ -25,3 +25,7 @@ test/sql/copy/parquet/page_index/page_index_prefetch.test
 # reads query.total_bytes_scanned back from a profile file: a split scan runs as several copies in fragments, and the
 # profile shows the first copy of each fragment only (EXPLAIN and profiles of fragments come later in phase 3)
 test/sql/pragma/profiling/test_profiling_bytes_scanned.test
+# the same for CSV and JSON scans, which run in fragments below a broadcast join: two scalar subqueries added together
+# are a cross product of their results
+test/sql/pragma/profiling/test_profiling_bytes_scanned_csv.test
+test/sql/pragma/profiling/test_profiling_bytes_scanned_json.test

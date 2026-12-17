@@ -79,6 +79,11 @@ struct Args {
     #[arg(long, value_name = "N")]
     force_exchange: Option<usize>,
 
+    /// With --force-exchange: how joins run (`PINTAILDB_FORCE_JOIN`): partitioned, broadcast, random[:SEED] (the
+    /// default, seed 0) or cap[:BYTES] (broadcast where the right side's estimated size is under BYTES, 100 MiB).
+    #[arg(long, value_name = "STRATEGY", requires = "force_exchange")]
+    force_join: Option<String>,
+
     /// Run pintail with forced spilling (`PINTAILDB_FORCE_SPILL=1`): operators that can spill hold little in memory
     /// and spill the rest. Checks results as --force-exchange does; needs --isolate.
     #[arg(long)]
@@ -175,6 +180,15 @@ fn baseline(root: &std::path::Path) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Whether `text` is a strategy `PINTAILDB_FORCE_JOIN` takes (`JoinStrategy::parse` of `optimizer/distribute.rs`).
+fn valid_join_strategy(text: &str) -> bool {
+    match text.split_once(':') {
+        Some(("random" | "cap", number)) => number.parse::<u64>().is_ok(),
+        Some(_) => false,
+        None => matches!(text, "partitioned" | "broadcast" | "random" | "cap"),
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = Args::parse();
     let (engine, engine_version) = match engine(args.engine) {
@@ -254,6 +268,12 @@ fn main() -> ExitCode {
     if args.forced() && !args.isolate {
         // the engine reads the setting once per process, from its environment
         eprintln!("error: --force-exchange, --force-spill and --force-memory-limit need --isolate");
+        return ExitCode::from(2);
+    }
+    if let Some(strategy) = &args.force_join
+        && !valid_join_strategy(strategy)
+    {
+        eprintln!("error: --force-join takes partitioned, broadcast, random[:SEED] or cap[:BYTES], not {strategy:?}");
         return ExitCode::from(2);
     }
     let jobs = args
@@ -484,6 +504,12 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
             .arg("--force-exchange")
             .arg(partitions.to_string())
             .env("PINTAILDB_FORCE_EXCHANGE", partitions.to_string());
+    }
+    if let Some(strategy) = &args.force_join {
+        command
+            .arg("--force-join")
+            .arg(strategy)
+            .env("PINTAILDB_FORCE_JOIN", strategy);
     }
     if args.force_spill {
         command.arg("--force-spill").env("PINTAILDB_FORCE_SPILL", "1");
