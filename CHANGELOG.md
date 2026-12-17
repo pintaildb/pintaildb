@@ -32,6 +32,11 @@
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
+- The external file cache follows what HTTP and S3 servers say of caching (`Cache-Control`, `Expires`), as C++ does:
+  a file without an ETag or `Last-Modified` is kept while the server says it is fresh (before, every query read it
+  again), and an answer marked `no-store`, `no-cache` or `private`, or one that varies by a header in
+  `extra_http_headers`, is not kept. Setting `enable_external_file_cache = true`, or `validate_external_file_cache =
+  'NO_VALIDATION'`, ignores what servers say.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -74,6 +79,15 @@
 
 ### Performance
 
+- A hash join builds faster on keys that are mostly distinct, as those of a key column. A build on one thread of keys
+  other than one integer column puts its keys in the 64 partitions of their hash, as a parallel build does, so that
+  each partition's table fits in the caches; a partition whose keys all differ takes its rows in the order they came,
+  without counting and placing them again; and each key is hashed once, when it is made, and keeps its hash to the
+  partition's table. A join of 600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread;
+  TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer (phase 696).
+- A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
+  dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
+  TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
 - A join on one integer key whose build keys are each unique (a foreign key probing its primary key) takes less
   time again. A vector of a scan's chunk reads its part's values where they are, not a copy of them, until something
   writes to it. The join filter's bits for keys in order are set a word at a time, not a key at a time. The probe

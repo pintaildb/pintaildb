@@ -73,7 +73,11 @@ pub const DATABASE_SETTINGS: &[&str] = &[
     "http_proxy_username",
     "http_proxy_password",
     "async_threads",
+    "validate_external_file_cache",
 ];
+
+/// The settings the file systems ask whether the client set (`TryGetCurrentUserSetting`), not only their values.
+pub const USER_SETTINGS: &[&str] = &["enable_external_file_cache"];
 
 /// `HTTPSettings::Register` and `S3Settings::Register`: the settings of the extension, in the order C++ registers
 /// them. Those this crate reads are marked in [`HttpFileSystem::params`] and `s3::auth`; the S3 settings it has no
@@ -273,6 +277,15 @@ impl HttpFileSystem {
         }
         params.stats = client::Stats(opener.remote_stats());
         params.logger = client::Logger(opener.http_logger());
+        // `HTTPFSParams::ReadFrom` and `InitializeRequestState`: a client that set `enable_external_file_cache` (to
+        // true), or that does not validate the cache, caches what servers send whatever they say of it
+        let cache_set = opener
+            .user_setting("enable_external_file_cache")
+            .and_then(|value| value.try_to_string().ok())
+            .is_some_and(|value| value == "true");
+        let unvalidated =
+            text("validate_external_file_cache").is_some_and(|value| value.eq_ignore_ascii_case("NO_VALIDATION"));
+        params.override_response_cache_policy = cache_set || unvalidated;
         params
     }
 
@@ -448,7 +461,13 @@ struct FileInfo {
 impl FileInfo {
     /// `HTTPFileHandle::ReadFileInfo`, of a response to a request sent at `request_time` and answered at
     /// `response_time` (microseconds since 1970).
-    fn from_response(response: &Response, whole: bool, request_time: i64, response_time: i64) -> Self {
+    fn from_response(
+        response: &Response,
+        whole: bool,
+        request_time: i64,
+        response_time: i64,
+        params: &HttpParams,
+    ) -> Self {
         let size = content_range_size(response)
             .or_else(|| content_length(response))
             .unwrap_or(0);
@@ -457,7 +476,8 @@ impl FileInfo {
             size,
             etag: response.header("etag").unwrap_or_default().to_string(),
             last_modified,
-            valid_until: response_valid_until(response, request_time, response_time),
+            // `ApplyCachePolicy`, then `GetCacheValidUntil`
+            valid_until: response_valid_until(response, request_time, response_time, params),
             body: whole.then(|| response.body.clone()),
             object_version: None,
             region: None,
@@ -610,20 +630,76 @@ fn compute_cache_valid_until(response: &Response, request_time: i64, response_ti
 }
 
 /// `HTTPFileHandle::ApplyCachePolicy`: [`compute_cache_valid_until`], and never fresh where the response is not to be
-/// stored (`no-store`), not to be shared (`private`) or varies by any request header (`Vary: *`; no extra headers are
-/// sent, so no other `Vary` matters).
-fn response_valid_until(response: &Response, request_time: i64, response_time: i64) -> Option<i64> {
-    let vary_any = response
+/// stored (`no-store`), not to be shared (`private`) or varies by a header the request sent of its own
+/// (`VaryProhibitsReuse`: `Vary: *`, or one of `extra_http_headers`); nothing where the client overrides what servers
+/// say (`override_response_cache_policy`).
+fn response_valid_until(
+    response: &Response,
+    request_time: i64,
+    response_time: i64,
+    params: &HttpParams,
+) -> Option<i64> {
+    if params.override_response_cache_policy {
+        return None;
+    }
+    let varies = response
         .headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
         .flat_map(|(_, value)| value.split(','))
-        .any(|field| field.trim() == "*");
-    if has_cache_control_directive(response, "no-store") || has_cache_control_directive(response, "private") || vary_any
-    {
+        .map(str::trim)
+        .any(|field| {
+            field == "*"
+                || params
+                    .extra_headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(field))
+        });
+    if has_cache_control_directive(response, "no-store") || has_cache_control_directive(response, "private") || varies {
         return Some(i64::MIN);
     }
     compute_cache_valid_until(response, request_time, response_time)
+}
+
+/// `HTTPFileHandle::cache_valid_until`: until when what a handle read may be reused, from its open
+/// (`InitializeFromCacheEntry`, nothing where the client overrides what servers say), and made earlier by the answers
+/// to its reads (`ApplyCachePolicy`).
+#[derive(Debug)]
+pub(crate) struct Freshness {
+    until: Mutex<Option<i64>>,
+    params: HttpParams,
+}
+
+impl Freshness {
+    pub(crate) fn new(info: &FileInfo, params: &HttpParams) -> Self {
+        Self {
+            until: Mutex::new(if params.override_response_cache_policy {
+                None
+            } else {
+                info.valid_until
+            }),
+            params: params.clone(),
+        }
+    }
+
+    /// `ApplyCachePolicy` of a read's answer, to a request sent at `request_time`: the earlier deadline is kept.
+    pub(crate) fn apply(&self, response: &Response, request_time: i64) {
+        if !(200..300).contains(&response.status) {
+            return;
+        }
+        let Some(valid_until) = response_valid_until(response, request_time, now_micros(), &self.params) else {
+            return;
+        };
+        let mut until = self.until.lock();
+        if until.is_none_or(|until| valid_until < until) {
+            *until = Some(valid_until);
+        }
+    }
+
+    /// `GetCacheValidUntil`.
+    pub(crate) fn get(&self) -> Option<i64> {
+        *self.until.lock()
+    }
 }
 
 /// `HTTPFileHandle::Initialize` with `TryGetMetadataCache`: what `fetch` says of `url`, unless the opener's cache has
@@ -777,6 +853,7 @@ fn download_file(
         true,
         request_time,
         response_time,
+        params,
     )))
 }
 
@@ -788,7 +865,13 @@ fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     let head = client::request(Method::Head, url, &headers, params).map_err(|e| request_error(e, Method::Head, url))?;
     let response_time = now_micros();
     if head.status == 200 {
-        return Ok(Some(FileInfo::from_response(&head, false, request_time, response_time)));
+        return Ok(Some(FileInfo::from_response(
+            &head,
+            false,
+            request_time,
+            response_time,
+            params,
+        )));
     }
     if head.status == 404 {
         return Ok(None);
@@ -803,8 +886,20 @@ fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     let get = client::request(Method::Get, url, &range, params).map_err(|e| request_error(e, Method::Get, url))?;
     let response_time = now_micros();
     match get.status {
-        206 | 202 => Ok(Some(FileInfo::from_response(&get, false, request_time, response_time))),
-        200 => Ok(Some(FileInfo::from_response(&get, true, request_time, response_time))),
+        206 | 202 => Ok(Some(FileInfo::from_response(
+            &get,
+            false,
+            request_time,
+            response_time,
+            params,
+        ))),
+        200 => Ok(Some(FileInfo::from_response(
+            &get,
+            true,
+            request_time,
+            response_time,
+            params,
+        ))),
         404 => Ok(None),
         _ => Err(status_error(&get, Method::Get, url)),
     }
@@ -1050,20 +1145,20 @@ impl WholeFile {
         url: &str,
         response: Response,
         head_size: u64,
-        logger: &client::Logger,
+        params: &HttpParams,
         download: impl FnOnce() -> Result<Option<FileInfo>>,
     ) -> Result<Bytes> {
         if !self.fallback {
             return Err(Error::new(ErrorKind::Http, RANGE_NOT_SUPPORTED));
         }
-        logger.warn(&format!(
+        params.logger.warn(&format!(
             "Falling back to full file download for file '{url}': the server does not support HTTP range requests. \
              Performance and memory usage are potentially degraded."
         ))?;
         let fetch = || -> std::result::Result<Download, Option<Error>> {
             let mut info = if response.status == 200 {
                 let now = now_micros();
-                FileInfo::from_response(&response, true, now, now)
+                FileInfo::from_response(&response, true, now, now, params)
             } else {
                 download().map_err(Some)?.ok_or(None)?
             };
@@ -1110,6 +1205,7 @@ struct HttpFile {
     check: ReadCheck,
     /// the whole file, once a server sent it all (`CachedFileHandle` of a full download)
     whole: WholeFile,
+    freshness: Freshness,
 }
 
 impl HttpFile {
@@ -1146,14 +1242,16 @@ impl FileHandle for HttpFile {
         let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
         headers.extend(self.check.headers());
         let headers = with_extra_headers(&headers, &self.params, true);
+        let request_time = now_micros();
         let response = client::request(Method::Get, &self.url, &headers, &self.params)
             .map_err(|e| request_error(e, Method::Get, &self.url))?;
         self.check.check(&self.url, &response)?;
+        self.freshness.apply(&response, request_time);
         match response.status {
             200 | 206 | 202 if ignored_range(&response, len) => {
                 let whole = self
                     .whole
-                    .fall_back(&self.url, response, self.info.size, &self.params.logger, || {
+                    .fall_back(&self.url, response, self.info.size, &self.params, || {
                         download_file(&self.url, &self.params, false, Some(&self.check))
                     })?;
                 Ok(Self::copy(&whole, &mut buf[..len], offset))
@@ -1180,6 +1278,10 @@ impl FileHandle for HttpFile {
 
     fn version_tag(&self) -> Result<String> {
         Ok(self.info.etag.clone())
+    }
+
+    fn cache_valid_until(&self) -> Option<i64> {
+        self.freshness.get()
     }
 
     fn sync(&self) -> Result<()> {
@@ -1235,12 +1337,14 @@ impl FileSystem for HttpFileSystem {
         };
         let whole = info.body.take();
         let expect = CachedCheck::new(&check);
+        let freshness = Freshness::new(&info, &params);
         Ok(Box::new(HttpFile {
             url: path.to_string(),
             check,
             info,
             params,
             whole: WholeFile::new(whole, opener, true, expect),
+            freshness,
         }))
     }
 
@@ -1355,7 +1459,7 @@ mod tests {
         // Wed, 21 Oct 2015 07:28:00 GMT
         let date = 1_445_412_480 * SEC;
         let at = |headers: &[(&str, &str)], sent: i64, answered: i64| {
-            response_valid_until(&response(headers), sent, answered)
+            response_valid_until(&response(headers), sent, answered, &HttpParams::default())
         };
         // nothing said: no deadline
         assert_eq!(at(&[], 0, 0), None);
@@ -1383,11 +1487,25 @@ mod tests {
         ] {
             assert_eq!(at(headers, 0, 0), Some(i64::MIN), "{headers:?}");
         }
-        // a Vary that names a header is fine, as none is sent
+        // a Vary that names a header the request did not add of its own is fine; one it added (`extra_http_headers`)
+        // prohibits reuse (`VaryProhibitsReuse`)
+        let varies = response(&[("Cache-Control", "max-age=60"), ("Vary", "Accept-Encoding, x-tenant")]);
         assert_eq!(
-            at(&[("Cache-Control", "max-age=60"), ("Vary", "Accept-Encoding")], 0, 0),
+            response_valid_until(&varies, 0, 0, &HttpParams::default()),
             Some(60 * SEC)
         );
+        let tenant = HttpParams {
+            extra_headers: vec![("X-Tenant".to_string(), "a".to_string())],
+            ..HttpParams::default()
+        };
+        assert_eq!(response_valid_until(&varies, 0, 0, &tenant), Some(i64::MIN));
+        // a client that overrides what servers say has no deadline, whatever they say
+        let overriding = HttpParams {
+            override_response_cache_policy: true,
+            ..HttpParams::default()
+        };
+        let stored = response(&[("Cache-Control", "no-store")]);
+        assert_eq!(response_valid_until(&stored, 0, 0, &overriding), None);
         // Expires against Date, and the apparent age Date gives
         let expires = [
             ("Date", "Wed, 21 Oct 2015 07:28:00 GMT"),
@@ -1508,6 +1626,74 @@ mod tests {
             server.behaviour.gets.load(Ordering::SeqCst),
             gets,
             "every read is of the download"
+        );
+    }
+
+    #[test]
+    fn the_full_get_a_read_falls_back_to_asks_for_the_version_the_handle_opened() {
+        let server = TestServer::start();
+        server.put("f.bin", data());
+        let url = server.url("f.bin");
+        let fs = HttpFileSystem;
+        let b = server.behaviour.clone();
+        let open = || {
+            let query = Query(
+                vec![],
+                std::sync::Arc::new(pintaildb_common::file_system::DownloadCache::new()),
+            );
+            fs.open(&url, OpenFlags::READ, &query).unwrap()
+        };
+        let mut buf = vec![0u8; 10];
+        // a range answered short: the handle downloads the file whole (`ReadAtWithFallback`), asking for the ETag it
+        // opened (`RunGetRequest`), and reads from the download
+        let unchanged = open();
+        b.short_ranges.store(true, Ordering::SeqCst);
+        b.requests.lock().unwrap().clear();
+        assert_eq!(unchanged.read_at(&mut buf, 5).unwrap(), 10);
+        assert_eq!(buf, data()[5..15]);
+        let requests = b.requests.lock().unwrap().clone();
+        let full: Vec<_> = requests
+            .iter()
+            .filter(|(method, headers)| method == "GET" && !headers.iter().any(|(name, _)| name == "range"))
+            .collect();
+        assert_eq!(full.len(), 1, "{requests:?}");
+        assert!(
+            full[0]
+                .1
+                .iter()
+                .any(|(name, value)| name == "if-match" && value == "\"v1\""),
+            "{full:?}"
+        );
+        // the file changed after the open: the server refuses the full GET (412)
+        b.short_ranges.store(false, Ordering::SeqCst);
+        let opened = open();
+        b.short_ranges.store(true, Ordering::SeqCst);
+        b.etags
+            .lock()
+            .unwrap()
+            .insert("/f.bin".to_string(), "\"v2\"".to_string());
+        assert_eq!(
+            opened.read_at(&mut buf, 5).unwrap_err().to_string(),
+            format!(
+                "HTTP Error: ETag on reading file \"{url}\" changed after it was opened: the server rejected \"v1\""
+            )
+        );
+        // a server that does not check If-Match sends the new version, whose ETag is C++'s error
+        b.etags.lock().unwrap().remove("/f.bin");
+        b.short_ranges.store(false, Ordering::SeqCst);
+        let opened = open();
+        b.short_ranges.store(true, Ordering::SeqCst);
+        b.ignore_if_match.store(true, Ordering::SeqCst);
+        b.etags
+            .lock()
+            .unwrap()
+            .insert("/f.bin".to_string(), "\"v2\"".to_string());
+        let error = opened.read_at(&mut buf, 5).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!(
+                "HTTP Error: ETag on reading file \"{url}\" was initially \"v1\" and now it returned \"v2\""
+            )),
+            "{error}"
         );
     }
 

@@ -122,11 +122,25 @@ Workers receive **optimized logical fragments** and plan them physically themsel
 Polaris do (Polaris even re-optimizes each task with fresh statistics). Physical operator structs then
 carry no serialization code, and workers resolve functions against their own registry.
 
-- Format: the plan serializer we already have, `storage/serialization/plan.rs` on top of the versioned
-  field-id `pintaildb_common::serializer::BinarySerializer` (what `json_serialize_plan` uses). Its known
-  gaps must be closed: `LateralJoin`, `MatchRecognize`, subquery expressions, and file readers that don't
-  write their options. An operator that can't be serialized fails the distributed plan with a clear
-  error, never a silent fallback.
+- Format: a native one, `planner/fragment.rs` (phase 698). The plan is written whole through serde derives on
+  the logical plan and its expressions, in postcard; workers run the same build (the capability check below), so
+  the layout needs no field ids, only a header with a version. What points at the state of a process is written by
+  name and found again when read: a table by catalog, schema and name through the reader's lookup; a scalar function
+  by its overload in the registry of built-in functions (or a resolver an upper layer registers, as the optimizer
+  does for compressed materialization's functions), its types resolved again and checked; a function that a binder
+  made for its arguments (`struct_extract` of a key, `date_part` of a constant part, `list_sort` with its options,
+  `finalize` of a state, ...) by its name, bound again by its binder with the children read, and checked to give the
+  same callback, name and types (phase 719); an AGGREGATE_STATE type with its overload and result, which storage
+  leaves for the catalog to bind again (a state nested in another type is not written yet); an unchecked operator
+  that statistics chose by name; rows that operators share (a materialized CTE and its references, a delim join
+  and its gets) by an id in the fragment. Aggregates are plain data and are written whole. The C++ baseline's
+  format of `storage/serialization/plan.rs` (what `json_serialize_plan` writes) was planned first, but it drops
+  much of a PintailDB plan (file reader options, column selections, the optimizer's choices) and has no reader;
+  it stays for `json_serialize_plan`. What has no form yet fails the write with an error that names it: file
+  scans, writes and DDL, subquery and sequence expressions, parameters, runtime join filters, user-defined
+  functions, functions bound to client state, and functions whose binder does not give them back from their
+  children (`variant_extract`, `variant_comparator`, `stats`, the JSON functions, ...). The distributed plan fails with that error, never a
+  silent fallback.
 - Fragment envelope: the logical subtree, the exchange contract (§5: partitioning, keys, order), and the
   split parameters (which files or row groups this task scans).
 - The worker's physical planner may choose differently from the coordinator. That is fine except where
@@ -138,8 +152,11 @@ carry no serialization code, and workers resolve functions against their own reg
 - Capability check: workers register with build ID and extension names and versions (through
   `pintaildb-ext-host`); the coordinator refuses to send a fragment a worker can't run. Prestissimo's
   experience is that this check is what prevents coordinator–worker skew.
-- Acceptance: a `verify_fragment_serialization` setting round-trips every optimized plan before
-  execution, and the whole SQL logic corpus passes with it on.
+- Acceptance: round-trip verification of every optimized plan before execution, and the whole SQL logic corpus
+  passing with it on. It is the variable `PINTAILDB_VERIFY_FRAGMENTS` (and `sqllogictest --verify-fragments`), not
+  a setting, so that `duckdb_settings()` stays as the C++ baseline's: each plan, once its column bindings are
+  resolved, is written, read back, written again to the same bytes, and the plan read back is what runs. A plan
+  the format can't hold yet runs as it is and is counted (`--verify-fragments-log`).
 
 ## 4. Distributed planner
 
@@ -683,7 +700,7 @@ that runs real queries on several nodes. Track A runs before phase 4 and pays in
 |---|---|---|---|
 | A (before 4) | Object-store reader (§6.1); decode improvements (§6.2); join filters pruning splits, row groups and pages, sized from actual counts, LIP order (§4.1); top-k and LIMIT pruning; adaptive pre-aggregation (§4.2); stride scheduler (§7.1) | Single-node TPC-H on S3 at SF100 within 2.5× of the in-memory run (Durner: 2.42×); average GET ≥ 8 MiB; pruning measured on a skewed workload; single-mode TPC-H not slower | Durner et al., BtrBlocks, Snowflake pruning, LIP, Umbra scheduler |
 | 0 | Crate split of `pintaildb-core`. Move process-wide and thread-local state (`RANDOM_STATE`, optimizer thread-locals, others found) onto the database instance | Clippy gate clean; two engine instances in one process with different settings and extensions give independent results; TPC-H timings unchanged | Doris (per-task local state) |
-| 1 | Close the plan serializer's gaps; fragment envelope; `verify_fragment_serialization`; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
+| 1 (in progress: phase 698, §3) | Native fragment format and its gaps; fragment envelope; round-trip verification; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
 | 2 (in progress: §5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintaildb-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
 | 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; cost model for distribute-or-not and N; co-partition awareness; estimated-vs-actual logging; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode; on TPC-H and TPC-DS the chosen N is within 1.25× of the best N found by sweeping, in node-seconds | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB, Leis & Kuschewski, AutoExecutor |
 | 4 | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
@@ -1000,6 +1017,25 @@ parts, but a full pool did it without them too. Such a build now spills when the
    the pass, and profiles summed over copies, phase 695 the cost model (distribute or not, and N; rates unmeasured).
    Next: the rest of phase 3's table (LIMIT pushdown into scans, co-partition awareness, estimated-against-actual
    logging per query fingerprint), or phase 4's coordinator, which the model needs to be fitted.
+7. Phase 4 needs phase 1 first, so phase 698 started it: the native fragment format (§3), `planner/fragment.rs`.
+   With `PINTAILDB_VERIFY_FRAGMENTS` (`sqllogictest --verify-fragments`) every plan, once its bindings are resolved,
+   is written, read back, written again to the same bytes, and the plan read back runs. The corpus passes with it on,
+   no regressions (6016 files, on the laptop, 2026-12-17): 63,018 plans were read back and run, 51,128 were not
+   written. Most of those are writes and DDL, which are never fragments (Insert 14,112, CreateTable 7,937,
+   CreateTableAs 4,741, Delete 3,110, Update 2,926, COPY 2,527). What a query fragment still lacks, by count
+   (`--verify-fragments-log FILE` lists each): file scans (Parquet 2,605, CSV 1,338, JSON 372); functions a binder
+   makes for its arguments (`struct_extract` 719, `variant_extract` 712, `finalize` 561, `struct_pack` 412,
+   `variant_comparator` 399, `array_extract` 367, `create_sort_key` 362, `list_value` 334, `list_sort` 289, `length`
+   239, `time_bucket` 219, `date_part` 213, ...), which need their binders run again on the worker, from the
+   children; sequences 700; `MatchRecognize` 560; subquery expressions 469; `random` 194. Next for phase 1: those
+   binders and the file scans (their options and file lists, without the caches), then the fragment envelope
+   (exchange contract, splits) and the capability check; then phase 4.
+   Phase 719 binds binder-made functions again from their children when a fragment is read (§3): ok plans went
+   from 63,018 to 68,831, with no regressions (laptop, 2026-12-17; three tests that download over HTTP timed out under load and pass alone). What still has no form, by count: file scans
+   (Parquet 2,850, CSV 1,378, JSON 443), sequences 736, `variant_extract` 728, `MatchRecognize` 563, subquery
+   expressions 501, `variant_comparator` 410, `random` 218, `stats` 150, `union_extract` 84, `to_aggregate_state`
+   74, the JSON functions, `list_sum` and other list aggregates (their binders are not reached by name); then the
+   file scans.
 
 **Learned on the way.**
 

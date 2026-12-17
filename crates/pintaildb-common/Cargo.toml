@@ -9,6 +9,7 @@ readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]
+serde.workspace = true
 bytes.workspace = true
 hashbrown.workspace = true
 parking_lot.workspace = true
@@ -24,6 +25,7 @@ mimalloc = { version = "0.1.52", default-features = false }
 libc.workspace = true
 
 [dev-dependencies]
+postcard.workspace = true
 miniz_oxide.workspace = true
 proptest.workspace = true
 criterion.workspace = true

@@ -73,6 +73,12 @@ pub trait FileOpener {
         None
     }
 
+    /// `TryGetCurrentUserSetting`: the setting's value for the client where it was set (`SET`, locally or globally),
+    /// `None` where it has its default.
+    fn user_setting(&self, _name: &str) -> Option<Value> {
+        None
+    }
+
     /// `KeyValueSecretReader`: the client's secret whose scope matches `path` best, of the first of `types` that has
     /// one for it.
     fn secret(&self, _path: &str, _types: &[&str]) -> crate::Result<Option<SecretValues>> {
@@ -211,6 +217,13 @@ pub trait FileHandle: Send + Sync {
     /// `GetVersionTag`: what changes when the file does (the ETag of a remote file), or "" if there is none.
     fn version_tag(&self) -> Result<String> {
         Ok(String::new())
+    }
+
+    /// `GetCacheValidUntil`: until when the file system said the bytes read may be reused by a cache, in microseconds
+    /// since 1970 (an HTTP answer's `Cache-Control` or `Expires`); `i64::MIN` where they may not be reused at all,
+    /// `None` where it said nothing.
+    fn cache_valid_until(&self) -> Option<i64> {
+        None
     }
 
     /// `FileSync`.
