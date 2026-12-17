@@ -1748,7 +1748,7 @@ fn read_parquet_lists_and_opens_only_the_files_a_query_needs() {
 }
 
 #[test]
-fn a_parquet_scan_on_threads_reads_files_while_the_glob_is_listed() {
+fn a_scan_on_threads_reads_files_while_the_glob_is_listed() {
     let server = TestServer::start();
     *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
         key_id: "key".into(),
@@ -1814,7 +1814,52 @@ fn a_parquet_scan_on_threads_reads_files_while_the_glob_is_listed() {
             "read_ahead_depth {read_ahead}: {first_read} >= {last_list}"
         );
     }
+    // so do the scans of CSV files, a file each, and of JSON files, in parts
+    for file in 0..1200 {
+        server.put(
+            &format!("bucket/csv/f{file:04}.csv"),
+            format!("i\n{file}\n").into_bytes(),
+        );
+        server.put(
+            &format!("bucket/json/f{file:04}.json"),
+            format!("{{\"i\": {file}}}\n").into_bytes(),
+        );
+    }
+    for (scan, name) in [
+        ("read_csv('s3://bucket/csv/*.csv')", "/f0200.csv"),
+        ("read_json('s3://bucket/json/*.json')", "/f0200.json"),
+    ] {
+        b.targets.lock().unwrap().clear();
+        let result = connection
+            .query(&format!(
+                "SELECT count(*)::VARCHAR || ' ' || sum(i)::VARCHAR FROM {scan}"
+            ))
+            .unwrap();
+        assert_eq!(result.value(0, 0).try_to_string().unwrap(), "1200 719400", "{scan}");
+        let targets = b.targets.lock().unwrap().clone();
+        let last_list = targets.iter().rposition(|t| t.contains("list-type=2")).unwrap();
+        let lists = targets.iter().filter(|t| t.contains("list-type=2")).count();
+        assert_eq!(lists, 12, "{scan}");
+        let first_read = targets.iter().position(|t| t.contains(name)).unwrap();
+        assert!(first_read < last_list, "{scan}: {first_read} >= {last_list}");
+    }
     // a later pattern that finds nothing is the scan's error, on threads too
+    for scan in ["read_csv", "read_json"] {
+        let extension = &scan[5..];
+        let message = connection
+            .query(&format!(
+                "SELECT count(*) FROM {scan}(['s3://bucket/{extension}/f000*.{extension}', \
+                 's3://bucket/none/*.{extension}'])"
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains(&format!(
+                "No files found that match the pattern \"s3://bucket/none/*.{extension}\""
+            )),
+            "{message}"
+        );
+    }
     let message = connection
         .query("SELECT count(*) FROM read_parquet(['s3://bucket/flat/f000*.parquet', 's3://bucket/none/*.parquet'])")
         .unwrap_err()

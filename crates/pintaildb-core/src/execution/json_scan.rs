@@ -950,6 +950,12 @@ impl PhysicalOperator for PhysicalJsonScan {
         if scan.geojson || scan.format == JsonFormat::Array || scan.format == JsonFormat::Unstructured || numbered {
             return None;
         }
+        // files still listed from a remote glob: the threads read them, and cut them into parts, as they claim the
+        // parts (`JSONGlobalTableFunctionState`), rather than all of them first
+        if scan.files.listing() {
+            let found = JsonParts::default();
+            return Some((Box::new(ParallelJsonScan::open_ended(found)), 0));
+        }
         // nothing is read before it is known that the files are read here: reading them is logged and counted
         let all = scan.files.all().ok()?;
         let mut total = 0u64;
@@ -962,52 +968,14 @@ impl PhysicalOperator for PhysicalJsonScan {
         if total < 2 * PARALLEL_PART_BYTES as u64 || total > PARALLEL_MAX_BYTES {
             return None;
         }
-        let mut files = Vec::with_capacity(all.len());
-        let mut parts = Vec::new();
+        let mut found = JsonParts::default();
         for (file, path) in all.iter().enumerate() {
             // a file that can't be read gives its error where the files are read in order
-            let data = read_file(path, scan.compression).ok()?;
-            if let Some(profiler) = super::profiler::current() {
-                profiler.add_bytes_scanned(self, data.len() as u64);
-            }
-            let body = if data.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
-            let lines = scan.format == JsonFormat::NewlineDelimited
-                || detect_format(&data[body..]) == JsonFormat::NewlineDelimited;
-            let before = parts.len();
-            if lines {
-                let mut from = body;
-                while from < data.len() {
-                    // the part ends where the first line after its bytes starts
-                    let nominal = (from + PARALLEL_PART_BYTES).min(data.len());
-                    let to = data[nominal - 1..]
-                        .iter()
-                        .position(|&c| c == b'\n')
-                        .map_or(data.len(), |i| nominal + i);
-                    parts.push(JsonPart {
-                        file,
-                        from,
-                        to,
-                        body,
-                        lines: true,
-                    });
-                    from = to;
-                }
-            } else {
-                parts.push(JsonPart {
-                    file,
-                    from: 0,
-                    to: data.len(),
-                    body,
-                    lines: false,
-                });
-            }
-            files.push(JsonPartFile {
-                data: parking_lot::Mutex::new(Some(Arc::new(data))),
-                left: std::sync::atomic::AtomicUsize::new(parts.len() - before),
-            });
+            self.add_file_parts(&mut found, file, path).ok()?;
         }
-        let count = parts.len();
-        Some((Box::new(ParallelJsonScan { files, parts }), count))
+        found.done = true;
+        let count = found.parts.len();
+        Some((Box::new(ParallelJsonScan::fixed(found)), count))
     }
     fn parallel_chunks(
         &self,
@@ -1015,19 +983,19 @@ impl PhysicalOperator for PhysicalJsonScan {
         index: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
+        self.read_parallel_part(state, index, emit).map(|_| ())
+    }
+    fn open_ended(&self, state: &super::physical::SharedSourceState) -> bool {
         let shared: &ParallelJsonScan = state.downcast_ref().expect("parallel json scan state");
-        let part = &shared.parts[index];
-        let file = &shared.files[part.file];
-        let data = file.data.lock().clone();
-        let result = match &data {
-            Some(data) => self.read_part(part, data, emit),
-            None => Ok(()),
-        };
-        // the last part of a file lets its bytes go
-        if file.left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-            *file.data.lock() = None;
-        }
-        result
+        shared.open_ended
+    }
+    fn parallel_morsel(
+        &self,
+        state: &super::physical::SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<bool> {
+        self.read_parallel_part(state, index, emit)
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let state: &mut JsonScanState = state.downcast_mut().expect("json scan state");
@@ -1118,6 +1086,7 @@ const PARALLEL_PART_BYTES: usize = 4 << 20;
 const PARALLEL_MAX_BYTES: u64 = 4 << 30;
 
 /// A part of a file of a parallel scan: the lines that start in `from..to`, or all of a file that is not lines.
+#[derive(Clone, Copy)]
 struct JsonPart {
     file: usize,
     from: usize,
@@ -1133,10 +1102,36 @@ struct JsonPartFile {
     left: std::sync::atomic::AtomicUsize,
 }
 
-/// What the threads of a parallel scan share.
+/// What the threads of a parallel scan share: the parts of its files, of every file, or of those read so far, which
+/// threads read more of as they claim parts.
 struct ParallelJsonScan {
-    files: Vec<JsonPartFile>,
+    found: parking_lot::Mutex<JsonParts>,
+    open_ended: bool,
+}
+
+/// The parts of the files of a parallel scan found so far.
+#[derive(Default)]
+struct JsonParts {
+    files: Vec<Arc<JsonPartFile>>,
     parts: Vec<JsonPart>,
+    /// every file's are
+    done: bool,
+}
+
+impl ParallelJsonScan {
+    fn fixed(found: JsonParts) -> Self {
+        Self {
+            found: parking_lot::Mutex::new(found),
+            open_ended: false,
+        }
+    }
+
+    fn open_ended(found: JsonParts) -> Self {
+        Self {
+            found: parking_lot::Mutex::new(found),
+            open_ended: true,
+        }
+    }
 }
 
 /// How the records of a scan become rows.
@@ -1149,6 +1144,94 @@ struct Conversion {
 }
 
 impl PhysicalJsonScan {
+    /// Reads file `file` at `path` and cuts it into the parts of a parallel scan: a file of lines where lines start,
+    /// any other file whole.
+    fn add_file_parts(&self, found: &mut JsonParts, file: usize, path: &str) -> Result<()> {
+        let scan = &self.scan;
+        let data = read_file(path, scan.compression)?;
+        if let Some(profiler) = super::profiler::current() {
+            profiler.add_bytes_scanned(self, data.len() as u64);
+        }
+        let body = if data.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
+        let lines =
+            scan.format == JsonFormat::NewlineDelimited || detect_format(&data[body..]) == JsonFormat::NewlineDelimited;
+        let before = found.parts.len();
+        if lines {
+            let mut from = body;
+            while from < data.len() {
+                // the part ends where the first line after its bytes starts
+                let nominal = (from + PARALLEL_PART_BYTES).min(data.len());
+                let to = data[nominal - 1..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(data.len(), |i| nominal + i);
+                found.parts.push(JsonPart {
+                    file,
+                    from,
+                    to,
+                    body,
+                    lines: true,
+                });
+                from = to;
+            }
+        } else {
+            found.parts.push(JsonPart {
+                file,
+                from: 0,
+                to: data.len(),
+                body,
+                lines: false,
+            });
+        }
+        found.files.push(Arc::new(JsonPartFile {
+            data: parking_lot::Mutex::new(Some(Arc::new(data))),
+            left: std::sync::atomic::AtomicUsize::new(found.parts.len() - before),
+        }));
+        Ok(())
+    }
+
+    /// Part `index` of a parallel scan and its file: of an open-ended scan, the next files read and cut into parts
+    /// as it takes; none past the last.
+    fn parallel_part(&self, shared: &ParallelJsonScan, index: usize) -> Result<Option<(JsonPart, Arc<JsonPartFile>)>> {
+        let mut found = shared.found.lock();
+        while found.parts.len() <= index && !found.done {
+            let file = found.files.len();
+            let Some(path) = self.scan.files.get(file)? else {
+                found.done = true;
+                break;
+            };
+            // a file of no parts is empty: it is still a file, with no part of its own
+            self.add_file_parts(&mut found, file, &path)?;
+        }
+        Ok(found
+            .parts
+            .get(index)
+            .map(|part| (*part, Arc::clone(&found.files[part.file]))))
+    }
+
+    /// The chunks of part `index` of a parallel scan, and whether it was there.
+    fn read_parallel_part(
+        &self,
+        state: &super::physical::SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<bool> {
+        let shared: &ParallelJsonScan = state.downcast_ref().expect("parallel json scan state");
+        let Some((part, file)) = self.parallel_part(shared, index)? else {
+            return Ok(false);
+        };
+        let data = file.data.lock().clone();
+        let result = match &data {
+            Some(data) => self.read_part(&part, data, emit),
+            None => Ok(()),
+        };
+        // the last part of a file lets its bytes go
+        if file.left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            *file.data.lock() = None;
+        }
+        result.map(|()| true)
+    }
+
     fn conversion(&self) -> Conversion {
         let scan = &self.scan;
         Conversion {
