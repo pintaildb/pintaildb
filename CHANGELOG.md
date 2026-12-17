@@ -54,6 +54,10 @@
   first file's name says so, as C++ does, where any file's name did.
 - A `read_parquet` scan of an S3 glob on several threads reads files while the glob is still listed, as C++
   does. Before, it listed the whole glob and read every file's footer before its first row.
+- `read_csv` of several files reads them on several threads, a file each, as C++ does; before, it read them one
+  after the other on one thread. Rows come in the order of the files, and an error is that of the first bad file, as
+  on one thread. A CSV or JSON scan of an S3 glob on threads reads files while the glob is still listed; a JSON scan
+  of such a glob no longer reads every file into memory first.
 
 ### Performance
 
