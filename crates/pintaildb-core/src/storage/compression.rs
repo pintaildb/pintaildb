@@ -450,7 +450,7 @@ fn unpack_u32_into(data: &[u8], skip: usize, count: usize, width: usize, what: &
 // once; TPC-H Q1 at one thread: 54 ms without, 44 ms with) and for AVX-512 (sixteen), which the compiler vectorizes as
 // it does the NEON code of ARM.
 #[cfg(target_arch = "x86_64")]
-use pintaildb_common::simd::{has_avx512, has_x86_64_v3};
+use pintaildb_common::simd::{has_avx512, has_avx512_vbmi, has_x86_64_v3};
 
 /// The most bits [`unpack_groups`] takes: a value and the bits before it in its first byte fit one `u64`.
 const MAX_GROUP_WIDTH: usize = 57;
@@ -532,6 +532,11 @@ const LANE_PADDING: usize = 16;
 /// shuffle bytes.
 fn unpack_groups_u32(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u32])) {
     #[cfg(target_arch = "x86_64")]
+    if has_avx512_vbmi() {
+        // SAFETY: the processor has the AVX-512 and VBMI features `unpack_groups_u32_vbmi` is compiled for.
+        return unsafe { unpack_groups_u32_vbmi(data, count, width, each) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if has_avx512() {
         // SAFETY: the processor has the AVX-512 features `unpack_groups_u32_avx512` is compiled for (`has_avx512`).
         return unsafe { unpack_groups_u32_avx512(data, count, width, each) };
@@ -558,12 +563,17 @@ fn unpack_groups_u32_avx512(data: &[u8], count: usize, width: usize, each: impl 
     unpack_groups_u32_any(data, count, width, each)
 }
 
-#[inline(always)]
-fn unpack_groups_u32_any(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u32])) {
+/// [`unpack_groups_u32`] with AVX-512 VBMI: sixteen values from a `vpermb`, a shift of each lane and a mask
+/// ([`unpack_lanes_vbmi`]), as the NEON code of ARM does four.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_groups_u32_vbmi(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u32])) {
     macro_rules! widths {
         ($($width:literal)*) => {
             match width {
-                $($width => unpack_groups_u32_of::<$width>(data, count, &mut each),)*
+                $($width => unpack_groups_u32_of::<$width>(data, count, &mut each, |group, values| {
+                    unpack_lanes_vbmi::<$width>(group, values)
+                }),)*
                 _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
             }
         };
@@ -572,7 +582,27 @@ fn unpack_groups_u32_any(data: &[u8], count: usize, width: usize, mut each: impl
 }
 
 #[inline(always)]
-fn unpack_groups_u32_of<const W: usize>(data: &[u8], count: usize, each: &mut impl FnMut(&[u32])) {
+fn unpack_groups_u32_any(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u32])) {
+    macro_rules! widths {
+        ($($width:literal)*) => {
+            match width {
+                $($width => unpack_groups_u32_of::<$width>(data, count, &mut each, unpack_lanes::<$width>),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25)
+}
+
+/// The groups of 32 values of `W` bits in `data`, each unpacked by `lanes` from a slice with [`LANE_PADDING`] bytes past
+/// it.
+#[inline(always)]
+fn unpack_groups_u32_of<const W: usize>(
+    data: &[u8],
+    count: usize,
+    each: &mut impl FnMut(&[u32]),
+    lanes: impl Fn(&[u8], &mut [u32; ALGORITHM_GROUP_SIZE]),
+) {
     let group_bytes = ALGORITHM_GROUP_SIZE * W / 8;
     let mut padded = [0u8; ALGORITHM_GROUP_SIZE * MAX_LANE_WIDTH / 8 + LANE_PADDING];
     let mut values = [0u32; ALGORITHM_GROUP_SIZE];
@@ -586,7 +616,7 @@ fn unpack_groups_u32_of<const W: usize>(data: &[u8], count: usize, each: &mut im
                 &padded[..group_bytes + LANE_PADDING]
             }
         };
-        unpack_lanes::<W>(group, &mut values);
+        lanes(group, &mut values);
         each(&values[..ALGORITHM_GROUP_SIZE.min(count - start)]);
     }
 }
@@ -905,6 +935,58 @@ fn unpack_lanes<const W: usize>(group: &[u8], values: &mut [u32; ALGORITHM_GROUP
         let bit = i * W;
         let word = u32::from_le_bytes(group[bit / 8..bit / 8 + 4].try_into().expect("4 bytes"));
         *value = (word >> (bit % 8)) & mask;
+    }
+}
+
+/// For each of sixteen values of `W` bits from the start of a byte: the four bytes it is in, as the indexes of a
+/// `vpermb`, and how far to shift them right. Sixteen values take `2 * W` bytes, so every sixteen start so.
+#[cfg(target_arch = "x86_64")]
+const fn vbmi_shuffle<const W: usize>() -> ([u8; 64], [u32; 16]) {
+    let mut bytes = [0u8; 64];
+    let mut shifts = [0u32; 16];
+    let mut lane = 0;
+    while lane < 16 {
+        let bit = lane * W;
+        shifts[lane] = (bit % 8) as u32;
+        let mut byte = 0;
+        while byte < 4 {
+            bytes[lane * 4 + byte] = (bit / 8 + byte) as u8;
+            byte += 1;
+        }
+        lane += 1;
+    }
+    (bytes, shifts)
+}
+
+/// The 32 values of `W` bits (at most [`MAX_LANE_WIDTH`]) at the start of `group`, which has [`LANE_PADDING`] bytes
+/// past them, sixteen at a time: the bytes of each value moved into its lane by one `vpermb`, shifted and masked.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_lanes_vbmi<const W: usize>(group: &[u8], values: &mut [u32; ALGORITHM_GROUP_SIZE]) {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_loadu_si512, _mm512_maskz_loadu_epi8, _mm512_permutexvar_epi8, _mm512_set1_epi32,
+        _mm512_srlv_epi32, _mm512_storeu_si512,
+    };
+    assert!(W <= MAX_LANE_WIDTH && group.len() >= ALGORITHM_GROUP_SIZE * W / 8 + LANE_PADDING);
+    let (bytes, shifts) = const { vbmi_shuffle::<W>() };
+    // the bytes sixteen values are in: four from the last one's first byte (50 at most)
+    let read = const { 15 * W / 8 + 4 };
+    let load: u64 = (1 << read) - 1;
+    // SAFETY: the processor has AVX-512 F, BW and VBMI, as this function is compiled for. Half `h` (0 or 1) reads
+    // `read` bytes from byte `2 * W * h`: those past them are masked off, and a masked load reads none of them. The
+    // last byte read is before `2 * W + 15 * W / 8 + 4`, at most `4 * W + 16`, the length the assertion checked.
+    // It writes sixteen `u32`s from value `16 * h`, which end at 32 at most, the length of `values`; neither the
+    // loads nor the stores need alignment.
+    unsafe {
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi32(((1u64 << W) - 1) as i32);
+        for half in 0..2 {
+            let packed = _mm512_maskz_loadu_epi8(load, group.as_ptr().add(2 * W * half).cast());
+            let lanes = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(index, packed), shift), mask);
+            _mm512_storeu_si512(values.as_mut_ptr().add(16 * half).cast(), lanes);
+        }
     }
 }
 
@@ -3729,6 +3811,14 @@ mod tests {
                     }
                     select_groups_v3(packed, width, rows, 0, select_each);
                 },
+                // SAFETY: `copies` has "vbmi" only where the processor has the features of `has_avx512_vbmi`.
+                "vbmi" => unsafe {
+                    unpack_groups_avx512(packed, count, width, wide_each);
+                    if narrow {
+                        unpack_groups_u32_vbmi(packed, count, width, lanes_each);
+                    }
+                    select_groups_avx512(packed, width, rows, 0, select_each);
+                },
                 // SAFETY: `copies` has "avx512" only where the processor has the features of `has_avx512`.
                 _ => unsafe {
                     unpack_groups_avx512(packed, count, width, wide_each);
@@ -3746,6 +3836,9 @@ mod tests {
         }
         if has_avx512() {
             copies.push("avx512");
+        }
+        if has_avx512_vbmi() {
+            copies.push("vbmi");
         }
         for width in 0..=MAX_GROUP_WIDTH {
             for count in [1, 31, 32, 33, 100, 1000] {

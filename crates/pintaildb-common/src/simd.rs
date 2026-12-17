@@ -72,6 +72,16 @@ pub fn has_avx512() -> bool {
     level() == Level::V4
 }
 
+/// Whether the processor has x86-64-v4 and AVX-512 VBMI, whose `vpermb` moves bytes anywhere in a 64-byte register
+/// (Intel since Ice Lake, AMD since Zen 4; not Skylake-X).
+#[inline]
+pub fn has_avx512_vbmi() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    return has_avx512() && std::arch::is_x86_feature_detected!("avx512vbmi");
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    false
+}
+
 /// Runs `f` in a copy compiled for the highest level the processor has. What `f` calls that is inlined into it, as
 /// a loop's `#[inline(always)]` body is, is compiled for that level too; a function it calls that is not stays plain.
 #[inline(always)]
