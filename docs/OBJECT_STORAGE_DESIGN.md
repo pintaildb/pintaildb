@@ -516,8 +516,12 @@ the handle opened, as C++'s `HTTPFileSystem::ValidateCachedFile`.
 - The full GET of a handle that falls back after a range request sends its `If-Match` and checks the answer's ETag
   (`RunGetRequest`), where it only compared sizes.
 - Tests: `a_download_of_another_version_is_not_read_by_a_handle_that_opened_this_one` (HTTP, in `lib.rs`) and
-  `a_download_of_another_generation_is_not_read_by_a_handle_that_opened_this_one` (GCS, in `s3/mod.rs`). The test
-  server cannot answer a range with a short 206, so the fallback GET's check has no test.
+  `a_download_of_another_generation_is_not_read_by_a_handle_that_opened_this_one` (GCS, in `s3/mod.rs`). The fallback
+  GET's check is tested since phase 721: `the_full_get_a_read_falls_back_to_asks_for_the_version_the_handle_opened`
+  (`lib.rs`) answers ranges with a short 206 that has no ETag and ignores `If-Match` (the test server's
+  `short_ranges`, as a proxy that mangles ranges), so the read falls back. The full GET sends `If-Match` for the
+  ETag the handle opened; a file changed since is the server's 412, and a server that ignores `If-Match` sends the
+  new ETag, both C++'s errors.
 
 **Done, phase 356:** reads check that a remote file is still the one they opened, as C++'s `HTTPReadConfig` does.
 - An HTTP or S3 handle keeps the ETag its open saw (from the HEAD, the metadata cache or a listing).
