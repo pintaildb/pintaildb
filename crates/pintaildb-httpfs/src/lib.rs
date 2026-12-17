@@ -650,6 +650,16 @@ fn file_info_through_cache(
     Ok(info)
 }
 
+/// `EraseGlobalCacheEntry` of an opener: the database's metadata cache forgets `url`, where the opener uses it.
+pub(crate) fn forget_global(url: &str, opener: &dyn FileOpener) {
+    if let Some(cache) = opener
+        .metadata_cache()
+        .filter(|cache| cache.overrides_response_cache_policy())
+    {
+        cache.erase(url);
+    }
+}
+
 /// A boolean setting of the opener, false where it has none.
 pub(crate) fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
     opener
@@ -663,18 +673,24 @@ pub(crate) fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
 /// its metadata, and the whole of it after where it is smaller than `force_download_threshold`
 /// or the server gave no size. `head` asks the server (or the metadata cache) of the file, `None` where it is not
 /// there; `get` downloads it, through the query's download cache, which the handles of a file share, `None` where it
-/// is not there and the caller asked for that (`ReturnNullIfNotExists`).
+/// is not there and the caller asked for that (`ReturnNullIfNotExists`). `downloaded` checks a download the open reads
+/// from, which may be another handle's (`ValidateCachedFile` in `FullDownload`): it knows no ETag, as the download is
+/// what the handle reads, only an object version the handle must read.
 fn open_file_info(
     url: &str,
     opener: &dyn FileOpener,
     head: impl FnOnce() -> Result<Option<FileInfo>>,
     get: impl FnOnce() -> Result<Option<FileInfo>>,
+    downloaded: impl FnOnce(&FileInfo) -> Result<()>,
 ) -> Result<Option<(FileInfo, ReadCheck)>> {
     if let Some(download) = opener.download_cache().and_then(|cache| cache.find(url)) {
         return Ok(Some((FileInfo::from_download(&download), ReadCheck::default())));
     }
     if opener_flag(opener, "force_download") {
         let info = full_download(url, opener, get)?;
+        if let Some(info) = &info {
+            downloaded(info)?;
+        }
         return Ok(info.map(|info| (info, ReadCheck::default())));
     }
     let Some(mut info) = head()? else {
@@ -693,6 +709,7 @@ fn open_file_info(
         let Some(whole) = full_download(url, opener, get)? else {
             return Ok(None);
         };
+        downloaded(&whole)?;
         info.size = whole.size;
         info.body = whole.body;
         return Ok(Some((info, ReadCheck::default())));
@@ -732,12 +749,22 @@ fn full_download(
 }
 
 /// `HTTPFileSystem::FullDownload` of an `http(s)://` file: a GET without a range; `None` for a 404 where
-/// `missing_is_none`.
-fn download_file(url: &str, params: &HttpParams, missing_is_none: bool) -> Result<Option<FileInfo>> {
+/// `missing_is_none`. A handle that read the file before downloads it under its read check (`RunGetRequest`): the GET
+/// asks for the ETag the handle opened, and its answer must have it.
+fn download_file(
+    url: &str,
+    params: &HttpParams,
+    missing_is_none: bool,
+    check: Option<&ReadCheck>,
+) -> Result<Option<FileInfo>> {
     let request_time = now_micros();
-    let headers = with_extra_headers(&[], params, false);
+    let condition = check.map(ReadCheck::headers).unwrap_or_default();
+    let headers = with_extra_headers(&condition, params, false);
     let response =
         client::request(Method::Get, url, &headers, params).map_err(|e| request_error(e, Method::Get, url))?;
+    if let Some(check) = check {
+        check.check(url, &response)?;
+    }
     let response_time = now_micros();
     if response.status == 404 && missing_is_none {
         return Ok(None);
@@ -919,6 +946,59 @@ fn ignored_range(response: &Response, len: usize) -> bool {
     sent != len as u64
 }
 
+/// `HTTPFileSystem::ValidateCachedFile`: what a handle's reads ask of a whole download of its file, which another
+/// handle of the query may have made after the file changed. The download must have the ETag the handle opened, where
+/// it checks one and both have one, and the GCS generation it reads.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedCheck {
+    read: ReadCheck,
+    /// the GCS generation reads must be of, and whether the URL chose it (`object_version`, which a download that
+    /// names no generation passes) or the open saw it (`GCS_GENERATION_MATCH`, which it does not)
+    generation: Option<(String, bool)>,
+}
+
+impl CachedCheck {
+    /// The check of a handle whose reads check `read`.
+    pub(crate) fn new(read: &ReadCheck) -> Self {
+        Self {
+            read: read.clone(),
+            generation: None,
+        }
+    }
+
+    /// The check of a handle whose reads must be of `generation` (chosen by the URL, or seen by the open).
+    pub(crate) fn with_generation(self, generation: Option<(String, bool)>) -> Self {
+        Self { generation, ..self }
+    }
+
+    /// The error of a download of `url` with `metadata`, where it is not the version the handle reads; the database's
+    /// metadata cache then forgets the file (`EraseGlobalCacheEntry`).
+    pub(crate) fn check(&self, url: &str, metadata: &CachedMetadata) -> Result<()> {
+        let actual = match &metadata.object_version {
+            Some(ObjectVersion::GcsGeneration(generation)) => Some(generation.as_str()),
+            _ => None,
+        };
+        let version_matches = match &self.generation {
+            None => true,
+            Some((wanted, true)) => metadata.object_version.is_none() || actual == Some(wanted.as_str()),
+            Some((wanted, false)) => actual == Some(wanted.as_str()),
+        };
+        let expected = &self.read.etag;
+        let etag_matches = expected.is_empty()
+            || metadata.etag.is_empty()
+            || metadata.etag == *expected
+            || strip_etag_quotes(&metadata.etag) == strip_etag_quotes(expected);
+        if version_matches && etag_matches {
+            return Ok(());
+        }
+        self.read.forget(url);
+        Err(Error::new(
+            ErrorKind::Http,
+            format!("Cached contents of file \"{url}\" do not match the version captured when it was opened"),
+        ))
+    }
+}
+
 /// What a handle reads its file from once it is whole: its own copy, or the download another handle of the query
 /// made of it (`HTTPFileState::TryGetCachedFileHandle`, which `ReadAt` asks before each range request).
 #[derive(Debug)]
@@ -928,11 +1008,13 @@ struct WholeFile {
     downloads: Option<std::sync::Arc<pintaildb_common::file_system::DownloadCache>>,
     /// `HTTPReadConfig::auto_fallback_to_full_download`: the setting, for a handle that may fall back (S3's may not)
     fallback: bool,
+    /// what a download of the query must be for this handle to read it
+    expect: CachedCheck,
 }
 
 impl WholeFile {
-    /// A handle's, with the file it already has whole (a download at open).
-    fn new(body: Option<Bytes>, opener: &dyn FileOpener, may_fall_back: bool) -> Self {
+    /// A handle's, with the file it already has whole (a download at open), and what its reads ask of another's.
+    fn new(body: Option<Bytes>, opener: &dyn FileOpener, may_fall_back: bool, expect: CachedCheck) -> Self {
         let fallback = may_fall_back
             && !opener
                 .setting("auto_fallback_to_full_download")
@@ -941,16 +1023,22 @@ impl WholeFile {
             mine: Mutex::new(body),
             downloads: opener.download_cache(),
             fallback,
+            expect,
         }
     }
 
-    /// The whole file, if this handle or another of the query has it.
-    fn get(&self, url: &str) -> Option<Bytes> {
+    /// The whole file, if this handle or another of the query has it (`TryGetCachedFileHandle`); another's must be
+    /// the version this handle reads (`ValidateCachedFile`).
+    fn get(&self, url: &str) -> Result<Option<Bytes>> {
         let mut mine = self.mine.lock();
         if mine.is_none() {
-            *mine = Some(self.downloads.as_ref()?.find(url)?.body.clone());
+            let Some(download) = self.downloads.as_ref().and_then(|downloads| downloads.find(url)) else {
+                return Ok(None);
+            };
+            self.expect.check(url, &download.metadata)?;
+            *mine = Some(download.body.clone());
         }
-        mine.clone()
+        Ok(mine.clone())
     }
 
     /// `HTTPFileSystem::ReadAtWithFallback` after a range request the server answered with another length (`response`):
@@ -993,6 +1081,8 @@ impl WholeFile {
             None => fetch().map(std::sync::Arc::new),
         }
         .map_err(|error| error.unwrap_or_else(|| Error::new(ErrorKind::Http, RANGE_NOT_SUPPORTED)))?;
+        // another handle's download, or this one's, whose answer was checked
+        self.expect.check(url, &download.metadata)?;
         let downloaded = download.body.len() as u64;
         if downloaded != head_size {
             if let Some(cache) = &self.downloads {
@@ -1044,7 +1134,7 @@ impl FileHandle for HttpFile {
         let len = buf
             .len()
             .min(usize::try_from(self.info.size - offset).unwrap_or(usize::MAX));
-        if let Some(whole) = self.whole.get(&self.url) {
+        if let Some(whole) = self.whole.get(&self.url)? {
             return Ok(Self::copy(&whole, &mut buf[..len], offset));
         }
         let end = offset.checked_add(len as u64 - 1).ok_or_else(|| {
@@ -1064,7 +1154,7 @@ impl FileHandle for HttpFile {
                 let whole = self
                     .whole
                     .fall_back(&self.url, response, self.info.size, &self.params.logger, || {
-                        download_file(&self.url, &self.params, false)
+                        download_file(&self.url, &self.params, false, Some(&self.check))
                     })?;
                 Ok(Self::copy(&whole, &mut buf[..len], offset))
             }
@@ -1133,7 +1223,8 @@ impl FileSystem for HttpFileSystem {
             path,
             opener,
             || file_info_through_cache(path, opener, || file_info(path, &params)),
-            || download_file(path, &params, false),
+            || download_file(path, &params, false, None),
+            |_| Ok(()),
         )?
         else {
             // `RequestFileInfo`: a file that is not there is the HEAD's 404
@@ -1143,12 +1234,13 @@ impl FileSystem for HttpFileSystem {
             ));
         };
         let whole = info.body.take();
+        let expect = CachedCheck::new(&check);
         Ok(Box::new(HttpFile {
             url: path.to_string(),
             check,
             info,
             params,
-            whole: WholeFile::new(whole, opener, true),
+            whole: WholeFile::new(whole, opener, true, expect),
         }))
     }
 
@@ -1184,7 +1276,8 @@ impl FileSystem for HttpFileSystem {
             path,
             opener,
             || file_info_through_cache(path, opener, || file_info(path, &params)),
-            || download_file(path, &params, true),
+            || download_file(path, &params, true, None),
+            |_| Ok(()),
         )?;
         Ok(info.map(|(info, _)| FileStats {
             size: info.size,
@@ -1353,6 +1446,69 @@ mod tests {
             .unwrap()
             .insert("/f.bin".to_string(), "\"v3\"".to_string());
         assert_eq!(file.read_at(&mut buf, 0).unwrap(), 10);
+    }
+
+    /// An opener of the settings given, with the downloads of one query.
+    struct Query(
+        Vec<(&'static str, &'static str)>,
+        std::sync::Arc<pintaildb_common::file_system::DownloadCache>,
+    );
+
+    impl FileOpener for Query {
+        fn setting(&self, name: &str) -> Option<pintaildb_common::value::Value> {
+            Settings(self.0.clone()).setting(name)
+        }
+        fn download_cache(&self) -> Option<std::sync::Arc<pintaildb_common::file_system::DownloadCache>> {
+            Some(self.1.clone())
+        }
+    }
+
+    #[test]
+    fn a_download_of_another_version_is_not_read_by_a_handle_that_opened_this_one() {
+        let server = TestServer::start();
+        server.put("f.bin", data());
+        let url = server.url("f.bin");
+        let fs = HttpFileSystem;
+        let downloads = std::sync::Arc::new(pintaildb_common::file_system::DownloadCache::new());
+        let query = |settings: Vec<(&'static str, &'static str)>| Query(settings, downloads.clone());
+        let mut buf = vec![0u8; 10];
+        // opened with a HEAD of version 1, and with the check off
+        let opened = fs.open(&url, OpenFlags::READ, &query(vec![])).unwrap();
+        let unchecked = fs
+            .open(
+                &url,
+                OpenFlags::READ,
+                &query(vec![("unsafe_disable_etag_checks", "true")]),
+            )
+            .unwrap();
+        // the file changes, and another handle of the query downloads it whole
+        server
+            .behaviour
+            .etags
+            .lock()
+            .unwrap()
+            .insert("/f.bin".to_string(), "\"v2\"".to_string());
+        let downloaded = fs
+            .open(&url, OpenFlags::READ, &query(vec![("force_download", "true")]))
+            .unwrap();
+        assert_eq!(downloaded.version_tag().unwrap(), "\"v2\"");
+        let gets = server.behaviour.gets.load(Ordering::SeqCst);
+        assert_eq!(
+            opened.read_at(&mut buf, 0).unwrap_err().to_string(),
+            format!(
+                "HTTP Error: Cached contents of file \"{url}\" do not match the version captured when it was opened"
+            )
+        );
+        // the handle without the check reads the download, and so does one opened after it
+        assert_eq!(unchecked.read_at(&mut buf, 5).unwrap(), 10);
+        assert_eq!(buf, data()[5..15]);
+        let later = fs.open(&url, OpenFlags::READ, &query(vec![])).unwrap();
+        assert_eq!(later.read_at(&mut buf, 0).unwrap(), 10);
+        assert_eq!(
+            server.behaviour.gets.load(Ordering::SeqCst),
+            gets,
+            "every read is of the download"
+        );
     }
 
     #[test]

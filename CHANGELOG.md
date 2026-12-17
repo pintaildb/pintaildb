@@ -25,6 +25,16 @@
 
 ### Object storage
 
+- Remote files read by `read_parquet`, `read_csv`, `read_json`, `read_text` and `read_blob` are kept in the
+  external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
+  unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
+  `enable_external_file_cache = false` turns it off.
+
+- A remote file that changed during a query is no longer read from another handle's whole download of the new
+  version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
+  version captured when it was opened`), checking the ETag, and for GCS the generation. The full download after a
+  server ignores a range request asks for the ETag the file was opened with and checks it.
+
 - The files an S3 glob finds are read in the region S3 redirected the glob's listing to, as C++ reads them, rather
   than each one sent to the configured region first: a glob of files in another region than `s3_region` costs one
   redirected request, not one more for each file. A file read alone and redirected keeps its region in the database's
@@ -64,6 +74,27 @@
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
+- An INNER join on one integer key whose build rows each have their own key (a primary key) finds each row's match
+  with one read of an array however large the build side is, where only builds of up to 65,536 keys did before.
+  SF1, one thread: `lineitem` with `orders` 114 to 60 ms (DuckDB 2.0.1: 124), `partsupp` with `part` 13.4 to 6.6 ms,
+  `orders` with `customer` 21.4 to 7.5 ms (phase 708).
+- Linux x86_64 releases have a second archive, `x86_64-v3-unknown-linux-gnu`, built for x86-64-v3 processors (AVX2,
+  BMI2, FMA: Intel since 2013, AMD since 2015), so that every loop, not only those with an AVX2 copy, uses them. The
+  install script takes it where `/proc/cpuinfo` lists all of v3 (`PINTAILDB_X86_64_V3=0` for the plain one) and the
+  plain `x86_64-unknown-linux-gnu` archive otherwise, or for a release that has no v3 archive. That one still runs on
+  any x86-64. The Linux x86_64 Python wheel carries both builds of the native module, and `import pintaildb` loads the
+  v3 one where the processor runs it; the `linux/amd64` image of `pintaildb-server` carries both builds of the server,
+  and its entry point runs the v3 one there. `PINTAILDB_X86_64_V3=0` picks the plain build in all three. TPC-H SF1
+  on x86-64 Linux (Zen 5): 7.8% less time at one thread (all 22 queries, 634 to 585 ms; 0.77× DuckDB 2.0.1), 4.2% less
+  time and 4.9% less CPU at eight (phase 700).
+- The parts of a TIMESTAMP's date (`year`, `month`, `dayofweek`, `week`, …) and its truncation to a year, month,
+  week or day keep the last result with the days it holds for, so the rows of the same year, month or day take it
+  without working out their date again. Over 26 M taxi trips at one thread, `year(ts)` went from 472 ms to 246 ms,
+  `date_trunc('month', ts)` from 575 ms to 226 ms.
+- On x86-64 the bit-unpacking of compressed columns, the largest index of a dictionary vector and the arithmetic of two
+  vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
+  Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
+  thread (0.94×) where it was behind (1.08×) (phase 693).
 - A filtered scan that reads strings stored with dictionary and FSST compression over several segments at once makes
   room for their text once, sized from the first segment's codes, rather than growing the buffer and copying what it
   decoded as it goes. TPC-H SF1 Q13 at 8 threads on Linux: 26.9 to 25.6 ms and 4% less CPU (DuckDB 2.0.1: 25.2 ms); on

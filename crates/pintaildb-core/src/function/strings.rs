@@ -278,7 +278,7 @@ pub(super) fn string_predicate(args: &DataChunk, result: &mut Vector, f: impl Fn
         && let Some(indices) = dictionary.indices()
         && indices.len() >= count
     {
-        let entries = indices[..count].iter().fold(0, |max, &index| max.max(index)) as usize + 1;
+        let entries = pintaildb_common::vector::max_index(&indices[..count]) as usize + 1;
         if entries <= count {
             let mut values = Vector::new(result.logical_type().clone(), entries);
             predicate_rows(child, right, entries, &mut values, &f);

@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -418,6 +418,45 @@ longer sends a HEAD each time.
   - a completion that fails twice and then succeeds;
   - a completion that keeps failing, with C++'s error and the upload aborted.
 
+**Done, phase 710:** remote files are read through the instance's external file cache, as C++'s
+`CachingFileSystemWrapper` with `CACHE_REMOTE_ONLY` and the Parquet reader's `CachingFileSystem` keep them.
+- Before, the cache knew local files only (`file_version` reads the local metadata), so a remote file had no
+  version and was never cached: each query read every byte from the server again.
+- `FileVersion` is C++'s `CacheValidationInfo`: size, version tag and modification time. `FileReader::version` gives
+  a remote file's from its open (`GetValidationInfo`): the ETag, or `gcs-generation:N`. Blocks are kept while
+  `ExternalFileCache::IsValid` holds: a tag on either side decides; else equal modification times more than ten
+  seconds ago. A file with neither is read again (C++ also takes a server's freshness, `cache_valid_until`; the
+  handles here do not give it).
+- The Parquet reader takes the version from its handle, so remote Parquet files are cached. The CSV and JSON
+  readers, `read_text` and `read_blob` read through `read_file_cached` and `read_range_cached`
+  (`execution/file_system.rs`, `CachingFile`), as C++'s CSV file handle, JSON reader and direct file reader open
+  files with `CACHE_REMOTE_ONLY`. A database's blocks, its WAL and the other readers (Avro, Iceberg, Excel,
+  extensions) are not cached, as in C++.
+- Left: C++ opens no handle at all for a file whose blocks are cached when validation is off
+  (`validate_external_file_cache = NO_VALIDATION`); here the open still asks the server (or the metadata cache).
+- Tests: `remote_files_are_read_through_the_external_file_cache` (`s3.rs`): the second read of a remote Parquet,
+  CSV, JSON and blob file sends no GET, the files are listed by `pintaildb_external_file_cache()`, a file of a new
+  ETag is read again, and `enable_external_file_cache = false` reads the server. Tests that count requests to a
+  file the test server changes without a new ETag turn the cache off.
+
+**Done, phase 707:** a handle reads a whole download another handle of the query made only if it is the version
+the handle opened, as C++'s `HTTPFileSystem::ValidateCachedFile`.
+- `CachedCheck` (`pintaildb-httpfs/src/lib.rs`) holds what a handle's reads ask of a download: the ETag of its read
+  check (none with `unsafe_disable_etag_checks`, or where a GCS generation replaces it), and the GCS generation it
+  reads (`VersionRead::cached_generation`). The URL's chosen generation passes a download that names none
+  (`object_version`); one the open saw does not (`GCS_GENERATION_MATCH`).
+- `WholeFile::get` checks a download of the query before a handle first reads it (`TryGetCachedFileHandle` in
+  `ReadAt`), and `WholeFile::fall_back` checks the download it gets (`FullDownload`). A mismatch is C++'s error
+  (`Cached contents of file "..." do not match the version captured when it was opened`), and the database's
+  metadata cache forgets the file.
+- A download at open (`force_download`, `force_download_threshold`) is checked only for the generation, as C++
+  clears the ETag there; an S3 open passes that check to `open_file_info`.
+- The full GET of a handle that falls back after a range request sends its `If-Match` and checks the answer's ETag
+  (`RunGetRequest`), where it only compared sizes.
+- Tests: `a_download_of_another_version_is_not_read_by_a_handle_that_opened_this_one` (HTTP, in `lib.rs`) and
+  `a_download_of_another_generation_is_not_read_by_a_handle_that_opened_this_one` (GCS, in `s3/mod.rs`). The test
+  server cannot answer a range with a short 206, so the fallback GET's check has no test.
+
 **Done, phase 356:** reads check that a remote file is still the one they opened, as C++'s `HTTPReadConfig` does.
 - An HTTP or S3 handle keeps the ETag its open saw (from the HEAD, the metadata cache or a listing).
 - Each range read sends it as `If-Match` (`ApplyReadCondition`), where it is a strong ETag (`IsStrongETag`).
@@ -432,7 +471,7 @@ longer sends a HEAD each time.
   - `a_file_that_changed_since_it_was_opened_is_an_error` in `crates/pintaildb/tests/s3.rs` changes an object under
     a stale cache entry and checks the error, the recovery, and the setting.
 - Left: object versions (`s3_version_id_pinning`, GCS generations) (done in phase 398); a full download's cached
-  copy is not checked against the ETag (`ValidateCachedFile`), as it is the handle's own.
+  copy is not checked against the ETag (`ValidateCachedFile`), as it is the handle's own (done in phase 707).
 
 **Done, phase 365:** whole-file downloads, as C++'s `FullDownload`.
 - `force_download`: an HTTP or S3 open sends no HEAD. It downloads the whole file with one GET and reads from memory
@@ -669,7 +708,7 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
     in `crates/pintaildb/tests/s3.rs` cover SQL.
 - Left: choosing a version in the URL (`?s3_version_id=`, `?gcs_generation=`), which is one of C++'s URL parameters
   (`s3_enable_deprecated_url_parameters`), not taken here (done in phase 399). A cached copy of a whole file is not
-  checked against the version (`ValidateCachedFile`).
+  checked against the version (`ValidateCachedFile`) (done in phase 707).
 
 **Done, phase 399:** S3 URL parameters, C++'s deprecated behaviour, off by default as there.
 - `s3_enable_deprecated_url_parameters` (BOOLEAN, NULL by default, set for the database) turns them on. Once set
@@ -951,4 +990,5 @@ needed first: the trait sits in `pintaildb-common`, below every module that uses
    which the script runs. MinIO for the acceptance script: is its image already local, or may it be pulled?
 4. Should the server allow `CREATE SECRET` by its users at all, or take credentials only from its own configuration?
 5. A remote database's blocks: through the external file cache only (C++), or also a local disk cache, for a
-   server that restarts often? (Phase 334 ported C++'s prefetch of adjacent blocks; a disk cache is still open.)
+   server that restarts often? (Phase 710 put remote files read by Parquet, CSV, JSON and blob readers in the
+   external file cache, as C++ does; database blocks are not in it, as in C++.) (Phase 334 ported C++'s prefetch of adjacent blocks; a disk cache is still open.)

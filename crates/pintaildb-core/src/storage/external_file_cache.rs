@@ -102,12 +102,49 @@ pub fn is_remote(path: &str) -> bool {
     .any(|prefix| lower.starts_with(prefix))
 }
 
-/// What a cached file is checked against: `CacheValidationInfo` of a local file, whose version tag
-/// (`VersionTagFromMetadata`) is its device, inode, size and modification time to the microsecond.
+/// What a cached file is checked against (`CacheValidationInfo`): its size, its version tag (of a local file its
+/// device, inode and modification time to the microsecond, `VersionTagFromMetadata`; of a remote one what its file
+/// system says, the ETag) and its modification time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileVersion {
     pub size: u64,
-    tag: (u64, u64, i64),
+    tag: String,
+    /// microseconds since 1970
+    last_modified: Option<i64>,
+}
+
+impl FileVersion {
+    /// The version an open handle of a file gives (`GetValidationInfo`, `Stats` of the handle).
+    pub fn of(size: u64, tag: String, last_modified: Option<i64>) -> Self {
+        Self {
+            size,
+            tag,
+            last_modified,
+        }
+    }
+
+    /// `ExternalFileCache::IsValid` with validation on: whether blocks read from a file of version `self` are still
+    /// those of a file of version `current`. A version tag on either side decides; else the modification times,
+    /// which must be equal and more than ten seconds ago, as some file systems keep them to the second; a file that
+    /// has neither is never taken as unchanged (the cache keeps no freshness a server granted).
+    fn still(&self, current: &FileVersion) -> bool {
+        if !self.tag.is_empty() || !current.tag.is_empty() {
+            return self.tag == current.tag;
+        }
+        let usable = |time: Option<i64>| time.is_some_and(|time| time != 0);
+        if !usable(self.last_modified) && !usable(current.last_modified) {
+            return false;
+        }
+        if self.last_modified != current.last_modified {
+            return false;
+        }
+        const LAST_MODIFIED_THRESHOLD: i64 = 10 * 1_000_000;
+        let Some(modified) = current.last_modified else {
+            return false;
+        };
+        let now = pintaildb_common::file_system::metadata_cache::now_micros();
+        now >= modified && now - modified > LAST_MODIFIED_THRESHOLD
+    }
 }
 
 /// The version of the file at `path` now, if it can be read.
@@ -133,7 +170,8 @@ pub fn file_version(path: &str) -> Option<FileVersion> {
     };
     Some(FileVersion {
         size: metadata.len(),
-        tag,
+        tag: format!("{}:{}:{}", tag.0, tag.1, tag.2),
+        last_modified: Some(tag.2),
     })
 }
 
@@ -336,7 +374,11 @@ impl ExternalFileCache {
         );
         let size = {
             let mut state = file.state.lock();
-            let changed = state.version != current;
+            let changed = match (&state.version, &current) {
+                (Some(cached), Some(current)) => !cached.still(current),
+                (None, None) => false,
+                _ => true,
+            };
             if changed && (validate || state.blocks.is_empty() || state.version.is_none()) {
                 // `ExternalFileCache::IsValid` failed: future reads fetch the file again
                 file.drop_blocks(&mut state);
@@ -650,10 +692,7 @@ mod tests {
             local_max_block_size: block,
             ..CacheConfig::default()
         });
-        let version = FileVersion {
-            size: 1000,
-            tag: (1, 1, 1),
-        };
+        let version = FileVersion::of(1000, "1".into(), None);
         let (file, size) = cache.open("/tmp/x.parquet", Some(version)).expect("cached");
         assert_eq!(size, 1000);
         (pool, cache, file)
@@ -717,10 +756,7 @@ mod tests {
         let mut io = |pos: u64, len: u64| Ok(content(pos, len));
         cache.read(&file, 0, 10, &[], &mut io).unwrap();
         drop(file);
-        let changed = FileVersion {
-            size: 500,
-            tag: (1, 1, 2),
-        };
+        let changed = FileVersion::of(500, "2".into(), None);
         let (file, size) = cache.open("/tmp/x.parquet", Some(changed.clone())).unwrap();
         assert_eq!(size, 500);
         assert!(!cache.is_cached(&file, 0, 10));
@@ -731,12 +767,25 @@ mod tests {
             validation: Validation::None,
             ..cache.config()
         });
-        let newer = FileVersion {
-            size: 20,
-            tag: (1, 1, 3),
-        };
+        let newer = FileVersion::of(20, "3".into(), None);
         let (file, size) = cache.open("/tmp/x.parquet", Some(newer)).unwrap();
         assert_eq!(size, 500);
         assert!(cache.is_cached(&file, 0, 10));
+    }
+
+    #[test]
+    fn a_file_without_a_tag_is_unchanged_only_if_modified_long_ago() {
+        let now = pintaildb_common::file_system::metadata_cache::now_micros();
+        let at = |size, modified| FileVersion::of(size, String::new(), modified);
+        let old = now - 3_600_000_000;
+        assert!(at(10, Some(old)).still(&at(10, Some(old))));
+        // another time, a time within ten seconds of now, or none
+        assert!(!at(10, Some(old)).still(&at(10, Some(old + 1))));
+        assert!(!at(10, Some(now - 1_000_000)).still(&at(10, Some(now - 1_000_000))));
+        assert!(!at(10, None).still(&at(10, None)));
+        assert!(!at(10, Some(0)).still(&at(10, Some(0))));
+        // a tag decides, whatever the times say
+        assert!(FileVersion::of(10, "\"a\"".into(), None).still(&FileVersion::of(10, "\"a\"".into(), Some(now))));
+        assert!(!FileVersion::of(10, "\"a\"".into(), Some(old)).still(&FileVersion::of(10, "\"b\"".into(), Some(old))));
     }
 }

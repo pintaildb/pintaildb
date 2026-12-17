@@ -202,3 +202,45 @@ fn differences_of_timestamps_are_those_of_each_row() {
         "an infinite timestamp in a difference"
     );
 }
+
+#[test]
+fn parts_across_month_and_year_ends_in_any_order() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    // minutes around the ends of months and years (one a leap year, one before the common era), rising, falling and
+    // shuffled, so that a row's month or year differs from the row's before it
+    conn.query(
+        "CREATE TABLE t AS SELECT row_number() OVER () AS i, ts FROM (
+           SELECT e + INTERVAL (m) MINUTE AS ts FROM (VALUES
+             (TIMESTAMP '2024-02-29 23:00:00'), (TIMESTAMP '2023-12-31 23:00:00'), (TIMESTAMP '2025-06-30 23:30:00'),
+             (TIMESTAMP '0001-12-31 23:00:00'), (TIMESTAMP '1999-12-31 23:59:00')) v(e), range(-200, 200) r(m)
+           ORDER BY ts)
+         UNION ALL SELECT 100000 + row_number() OVER (), ts FROM (
+           SELECT TIMESTAMP '2024-12-31 22:00:00' + INTERVAL (m) MINUTE AS ts FROM range(300) r(m) ORDER BY ts DESC)
+         UNION ALL SELECT 200000 + row_number() OVER (), ts FROM (
+           SELECT TIMESTAMP '2024-03-31 23:00:00' + INTERVAL (m * 7) MINUTE AS ts FROM range(300) r(m)
+           ORDER BY hash(m))",
+    )
+    .unwrap();
+    for part in PARTS {
+        let sql = format!(
+            "SELECT count(*) FILTER (WHERE CAST(date_part('{part}', ts) AS DOUBLE) IS DISTINCT FROM \
+             date_part(['{part}'][1 + i % 1], ts)) FROM t"
+        );
+        assert_eq!(one(&mut conn, &sql), "0", "date_part '{part}'");
+    }
+    for part in TRUNCATIONS {
+        let sql = format!(
+            "SELECT count(*) FILTER (WHERE date_trunc('{part}', ts) IS DISTINCT FROM \
+             date_trunc(['{part}'][1 + i % 1], ts)) FROM t"
+        );
+        assert_eq!(one(&mut conn, &sql), "0", "date_trunc '{part}'");
+    }
+    assert_eq!(
+        one(
+            &mut conn,
+            "SELECT string_agg(DISTINCT year(ts)::VARCHAR || '-' || month(ts)::VARCHAR, ',' ORDER BY \
+             year(ts)::VARCHAR || '-' || month(ts)::VARCHAR) FROM t WHERE i > 100000 AND i < 200000"
+        ),
+        "2024-12,2025-1"
+    );
+}

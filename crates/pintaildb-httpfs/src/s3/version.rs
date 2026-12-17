@@ -190,6 +190,14 @@ impl VersionRead {
         self.generation.is_some()
     }
 
+    /// The GCS generation a whole download must be of for the handle to read it, and whether the URL chose it
+    /// ([`crate::CachedCheck`]).
+    pub(crate) fn cached_generation(&self) -> Option<(String, bool)> {
+        self.generation
+            .clone()
+            .map(|generation| (generation, self.generation_query))
+    }
+
     /// Whether reads name their version, which then asks for no ETag (`condition = {}`).
     pub(crate) fn pins(&self) -> bool {
         self.version_id.is_some() || self.generation_query

@@ -624,7 +624,8 @@ impl PrefetchFile {
         // `CachingFileSystem::OpenFile`: the instance's cache, of the statement or of the query's pool
         let cache = crate::storage::external_file_cache::current()
             .unwrap_or_else(|| crate::execution::temporary::current().pool().external_file_cache());
-        if let Some((cached, size)) = cache.open(path, crate::storage::external_file_cache::file_version(path)) {
+        // the version of a remote file is what its open found (`GetValidationInfo`)
+        if let Some((cached, size)) = cache.open(path, file.version()) {
             // a cache that is not validated reads the file as it was cached
             len = size;
             heads.len = size;
