@@ -57,6 +57,10 @@
 
 ### Performance
 
+- On x86-64 the bit-unpacking of compressed columns, the largest index of a dictionary vector and the arithmetic of two
+  vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
+  Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
+  thread (0.94×) where it was behind (1.08×).
 - `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
   checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
   a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file
