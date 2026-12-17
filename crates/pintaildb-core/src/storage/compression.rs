@@ -923,6 +923,72 @@ fn unpack_alp_runs_of<const W: usize, const FACTOR: bool>(
     }
 }
 
+/// [`unpack_alp_runs`] with AVX-512 VBMI: sixteen values from a `vpermb` as [`unpack_runs_vbmi`] unpacks them, with
+/// the frame added in 64-bit lanes, turned into doubles (AVX-512 DQ) and multiplied by `factor` (where it is not 1)
+/// and then `fraction`, in the order [`AlpFloat::decode`] does them, eight at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_alp_runs_vbmi(packed: &[u8], packed_width: usize, frame: u64, factor: f64, fraction: f64, out: &mut [f64]) {
+    macro_rules! widths {
+        ($($bits:literal)*) => {
+            match (packed_width, factor == 1.0) {
+                $(($bits, true) => unpack_alp_runs_vbmi_of::<$bits, false>(packed, frame, factor, fraction, out),
+                ($bits, false) => unpack_alp_runs_vbmi_of::<$bits, true>(packed, frame, factor, fraction, out),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25);
+}
+
+/// [`unpack_alp_runs_vbmi`] of values of `W` bits; without the product by `factor` where it is 1 (not `FACTOR`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_alp_runs_vbmi_of<const W: usize, const FACTOR: bool>(
+    packed: &[u8],
+    frame: u64,
+    factor: f64,
+    fraction: f64,
+    out: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let (runs, _) = out.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
+    assert!(W <= MAX_LANE_WIDTH && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    let (bytes, shifts) = const { vbmi_shuffle::<W>() };
+    let read = const { 15 * W / 8 + 4 };
+    let load: u64 = (1 << read) - 1;
+    // SAFETY: the processor has AVX-512 F, BW, DQ and VBMI, as this function is compiled for. The reads are those of
+    // `unpack_runs_vbmi_of`, which the assertion checked the same way. Run `r` writes its 32 doubles, the array
+    // `run`, eight at a time from `16 * half + 8 * k` with `half` and `k` 0 or 1: they end at 32 at most. Neither the
+    // loads nor the stores need alignment.
+    unsafe {
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi32(((1u64 << W) - 1) as i32);
+        let frame = _mm512_set1_epi64(frame as i64);
+        let (factor, fraction) = (_mm512_set1_pd(factor), _mm512_set1_pd(fraction));
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr();
+            for half in 0..2 {
+                let packed = _mm512_maskz_loadu_epi8(load, source.add(2 * W * half).cast());
+                let values = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(index, packed), shift), mask);
+                let halves = [_mm512_castsi512_si256(values), _mm512_extracti64x4_epi64::<1>(values)];
+                for (k, values) in halves.into_iter().enumerate() {
+                    let encoded = _mm512_add_epi64(_mm512_cvtepu32_epi64(values), frame);
+                    let mut doubles = _mm512_cvtepi64_pd(encoded);
+                    if FACTOR {
+                        doubles = _mm512_mul_pd(doubles, factor);
+                    }
+                    _mm512_storeu_pd(target.add(16 * half + 8 * k), _mm512_mul_pd(doubles, fraction));
+                }
+            }
+        }
+    }
+}
+
 /// [`unpack_runs`] of values of `W` bits to `SIZE` bytes (4 or 8), each the sum of `carry`, the values up to it and
 /// `frame` for each of them. Gives the last one.
 #[cfg(target_arch = "aarch64")]
@@ -2930,6 +2996,23 @@ impl AlpFloat for f64 {
         unpack_alp_runs(packed, bit_width, frame, factor as f64, ALP_FRAC_F64[exponent], out);
         true
     }
+    #[cfg(target_arch = "x86_64")]
+    fn decode_runs(
+        packed: &[u8],
+        bit_width: usize,
+        frame: u64,
+        factor: i64,
+        exponent: usize,
+        out: &mut [Self],
+    ) -> bool {
+        if !has_avx512_vbmi() {
+            return false;
+        }
+        // SAFETY: the processor has the AVX-512 and VBMI features `unpack_alp_runs_vbmi` is compiled for, as just
+        // checked.
+        unsafe { unpack_alp_runs_vbmi(packed, bit_width, frame, factor as f64, ALP_FRAC_F64[exponent], out) };
+        true
+    }
     fn from_le(bytes: &[u8]) -> Self {
         f64::from_le_bytes(bytes.try_into().expect("8 bytes"))
     }
@@ -3844,7 +3927,7 @@ mod tests {
             let mut one_by_one = Vec::new();
             for (segment, count) in crate::storage::encode::encode_alp(&data, 8, 262_144, true) {
                 scan_alp(&segment, count, 8, &mut scanned).unwrap();
-                // and every vector without the runs that NEON unpacks at once, as other machines decode them
+                // and every vector without the runs that NEON or VBMI unpack at once, as other machines decode them
                 let mut doubles = [0f64; ALP_VECTOR_SIZE];
                 let mut encoded = vec![0; ALP_VECTOR_BYTES];
                 for vector in alp_vectors(&segment, count, 4, "ALP").unwrap() {
