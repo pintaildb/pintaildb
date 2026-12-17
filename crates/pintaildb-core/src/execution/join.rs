@@ -819,6 +819,42 @@ fn found_strings(vector: &Vector, count: usize, contains: impl Fn(u64) -> bool) 
     (found, nulls)
 }
 
+/// Adds the keys of rows `first..` of a build, `words`, to `lists`: to the partitions of their hash where
+/// `partitioned`, or else to the first, straight into its words while it holds them. Whether a key was NULL.
+fn push_words(lists: &mut [KeyRows], words: &[Option<u64>], first: usize, partitioned: bool) -> bool {
+    let mut has_null = false;
+    if !partitioned
+        && let KeyRows {
+            keys: KeyList::Words(keys),
+            rows,
+        } = &mut lists[0]
+    {
+        keys.reserve(words.len());
+        rows.reserve(words.len());
+        for (row, word) in words.iter().enumerate() {
+            match *word {
+                Some(word) => {
+                    keys.push(word);
+                    rows.push((first + row) as u32);
+                }
+                None => has_null = true,
+            }
+        }
+        return has_null;
+    }
+    for (row, word) in words.iter().enumerate() {
+        match *word {
+            Some(word) => {
+                let key = JoinKey::Word(word);
+                let partition = if partitioned { partition_of(&key) } else { 0 };
+                lists[partition].push(key, (first + row) as u32);
+            }
+            None => has_null = true,
+        }
+    }
+    has_null
+}
+
 /// The [`JoinKey::Word`] of each row of `vector`, or `None` for a NULL.
 fn word_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
     words_of(vector, count)
@@ -874,6 +910,19 @@ fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -
     macro_rules! find {
         ($t:ty) => {{
             let data = format.data::<$t>();
+            if all_valid && matches!(format.sel, SelectionVector::Identity) {
+                // flat keys without NULLs, the usual probe: no selection or validity to look at per row
+                for (row, &value) in data[..count].iter().enumerate() {
+                    let at = (value as u64 as i64).wrapping_sub(min) as u64 as usize;
+                    let build_row = build_rows.get(at).copied().unwrap_or(0);
+                    left[matched] = row as u32;
+                    right[matched] = build_row.wrapping_sub(1);
+                    matched += usize::from(build_row != 0);
+                }
+                left.truncate(matched);
+                right.truncate(matched);
+                return (left, right);
+            }
             for row in 0..count {
                 let index = format.sel.get(row);
                 let at = (data[index] as u64 as i64).wrapping_sub(min) as u64 as usize;
@@ -1224,38 +1273,52 @@ impl Partition {
     fn new_dense((keys, segments): PartitionKeys, index: usize, min: i64, slots: &[AtomicU32]) -> Self {
         let group_bits = 32 - DENSE_PARTITION_BITS;
         let count = keys.len() + segments.iter().map(|segment| segment.keys.len()).sum::<usize>();
-        let mut partition = Self {
-            keys: KeyList::Words(Vec::with_capacity(count)),
-            ..Self::default()
-        };
-        let mut group_of = Vec::with_capacity(count);
-        let mut sizes: Vec<u32> = Vec::new();
+        let mut partition = Self::default();
+        // the keys of the groups, in the order they were found
+        let mut found: Vec<u64> = Vec::with_capacity(count);
         let mut rows_in_order = Vec::with_capacity(count);
+        // once a key comes again, the number of rows of each group and the group of each row; while every key is new
+        // (a primary key), a row's group is its place, and its rows need no arranging
+        let mut repeated: Option<(Vec<u32>, Vec<u32>)> = None;
         let lists = std::iter::once((keys, 0)).chain(segments.into_iter().map(|segment| (segment.keys, segment.first)));
         for (list, first) in lists {
             // a list without keys may be of any form; [`DenseKeys::range`] saw that the others are of words
             let words = list.keys.words().unwrap_or_default();
             for (&word, &row) in words.iter().zip(&list.rows) {
                 let slot = &slots[(word as i64).wrapping_sub(min) as usize];
-                let group = match slot.load(Ordering::Relaxed) {
+                match slot.load(Ordering::Relaxed) {
                     0 => {
-                        let group = sizes.len() as u32;
+                        let group = found.len() as u32;
                         slot.store(((index as u32) << group_bits) | (group + 1), Ordering::Relaxed);
-                        partition.keys.push(JoinKey::Word(word));
-                        sizes.push(0);
-                        group
+                        found.push(word);
+                        if let Some((sizes, group_of)) = &mut repeated {
+                            sizes.push(1);
+                            group_of.push(group);
+                        }
                     }
-                    slot => (slot & ((1 << group_bits) - 1)) - 1,
-                };
-                sizes[group as usize] += 1;
-                group_of.push(group);
+                    slot => {
+                        let group = (slot & ((1 << group_bits) - 1)) - 1;
+                        let (sizes, group_of) = repeated
+                            .get_or_insert_with(|| (vec![1; found.len()], (0..rows_in_order.len() as u32).collect()));
+                        sizes[group as usize] += 1;
+                        group_of.push(group);
+                    }
+                }
                 rows_in_order.push(row + first);
             }
         }
-        if sizes.len() * 2 < count {
-            partition.keys.shrink();
+        if found.len() * 2 < count {
+            found.shrink_to_fit();
         }
-        partition.arrange(&sizes, group_of, rows_in_order);
+        let groups = found.len();
+        partition.keys = KeyList::Words(found);
+        match repeated {
+            Some((sizes, group_of)) => partition.arrange(&sizes, group_of, rows_in_order),
+            None => {
+                partition.offsets = (0..=groups as u32).collect();
+                partition.rows = rows_in_order;
+            }
+        }
         partition
     }
 
@@ -1660,14 +1723,19 @@ impl LocalBuild {
     }
 
     fn push(&mut self, chunk: &DataChunk, keys: Vec<BuildKey>) {
-        self.bytes += estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
-        let first = self.rows;
+        let first = self.push_rows(chunk);
         for (row, key) in keys.into_iter().enumerate() {
             match key {
                 Some((partition, key)) => self.keys[partition].push(key, (first + row) as u32),
                 None => self.has_null_key = true,
             }
         }
+    }
+
+    /// Copies the rows of `chunk`, whose keys the caller adds, and gives the first's place.
+    fn push_rows(&mut self, chunk: &DataChunk) -> usize {
+        self.bytes += estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
+        let first = self.rows;
         if self.columns.is_empty() {
             self.columns = chunk
                 .columns()
@@ -1684,6 +1752,7 @@ impl LocalBuild {
         }
         self.rows = rows;
         self.chunks += 1;
+        first
     }
 
     /// The chunks with the keys of their rows, as [`PhysicalHashJoin::append`] takes them; a row with a NULL key
@@ -2180,6 +2249,18 @@ impl PhysicalJoin {
     /// ([`JoinBuild::materialize`]): copying is what threads would take turns at here. Its strings stay where they
     /// are, in the buffers of the chunk, which the build columns keep.
     fn append_rows(build: &mut JoinBuild, chunk: &DataChunk, keys: Vec<BuildKey>) {
+        let offset = Self::append_columns(build, chunk);
+        for (row, key) in keys.into_iter().enumerate() {
+            match key {
+                Some((partition, key)) => build.keys[partition].push(key, (offset + row) as u32),
+                None => build.has_null_key = true,
+            }
+        }
+    }
+
+    /// Adds the rows of `chunk` to the build rows in memory, as [`Self::append_rows`] does, and gives the first's
+    /// place.
+    fn append_columns(build: &mut JoinBuild, chunk: &DataChunk) -> usize {
         build.settle_keys();
         let offset = build.count;
         if !chunk.is_empty() {
@@ -2188,12 +2269,17 @@ impl PhysicalJoin {
             }
         }
         build.count += chunk.len();
-        for (row, key) in keys.into_iter().enumerate() {
-            match key {
-                Some((partition, key)) => build.keys[partition].push(key, (offset + row) as u32),
-                None => build.has_null_key = true,
-            }
+        offset
+    }
+
+    /// The keys of the build rows of `chunk` as words, or `None` for a NULL, where the join is on one integer key and
+    /// keeps every build row: [`Self::build_keys`] without a [`JoinKey`] and partition made for each.
+    fn build_words(&self, chunk: &DataChunk) -> Result<Option<Vec<Option<u64>>>> {
+        if self.conditions.is_empty() || self.keys_only() || key_kind(&self.conditions) != KeyKind::Word {
+            return Ok(None);
         }
+        let keys = execute(&self.conditions[0].right, chunk)?;
+        Ok(Some(words_of(&keys, chunk.len())))
     }
 
     /// Writes the largest partitions in memory to their files, about half of the rows with keys,
@@ -3260,6 +3346,22 @@ impl PhysicalOperator for PhysicalJoin {
         1
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        if let Some(words) = self.build_words(chunk)? {
+            let mut build = self.build.lock();
+            if build.spilled.iter().all(|&spilled| !spilled) {
+                // [`Self::append`] where no partition is in a file
+                let bytes = estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
+                let offset = Self::append_columns(&mut build, chunk);
+                let partitioned = build.partitioned;
+                build.has_null_key |= push_words(&mut build.keys, &words, offset, partitioned);
+                return self.charge(&mut build, bytes);
+            }
+            let keys = words
+                .into_iter()
+                .map(|word| word.map(|word| (0, JoinKey::Word(word))))
+                .collect();
+            return self.append(&mut build, chunk, keys, false);
+        }
         let mut keys = self.build_keys(chunk, false)?;
         let mut build = self.build.lock();
         let distinct = if self.keys_only() {
@@ -3290,19 +3392,24 @@ impl PhysicalOperator for PhysicalJoin {
         Box::new(local)
     }
     fn sink_local(&self, local: &mut LocalSinkState, _batch: usize, chunk: &DataChunk) -> Result<()> {
-        let mut keys = self.build_keys(chunk, true)?;
         let local: &mut LocalBuild = local.downcast_mut().expect("join local state");
-        let kept;
-        let chunk = match local.distinct.as_mut().and_then(|distinct| distinct.new_rows(&keys)) {
-            Some(rows) => {
-                keys = rows.iter().map(|&row| keys[row as usize].take()).collect();
-                kept = Self::rows_of(chunk, rows);
-                &kept
-            }
-            None => chunk,
-        };
         let before = local.bytes;
-        local.push(chunk, keys);
+        match self.build_words(chunk)? {
+            Some(words) => {
+                let first = local.push_rows(chunk);
+                local.has_null_key |= push_words(&mut local.keys, &words, first, true);
+            }
+            None => {
+                let mut keys = self.build_keys(chunk, true)?;
+                match local.distinct.as_mut().and_then(|distinct| distinct.new_rows(&keys)) {
+                    Some(rows) => {
+                        keys = rows.iter().map(|&row| keys[row as usize].take()).collect();
+                        local.push(&Self::rows_of(chunk, rows), keys);
+                    }
+                    None => local.push(chunk, keys),
+                }
+            }
+        }
         let bytes = local.bytes - before;
         // the rows a thread holds count as they come in; a join that can spill hands them over once it may not
         // hold more, for the build to spill, and every so often, for its partitions to be sized by all of them

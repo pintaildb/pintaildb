@@ -74,6 +74,12 @@
 
 ### Performance
 
+- The build side of a join on one integer key takes less time. Its keys go straight into a list of integers, with
+  no key or partition made for each row. A build whose keys are all different (a primary key) skips the step that
+  puts the rows of each key together. The join filter finds the smallest and largest key in one pass, not three. A
+  probe on such a key reads flat keys without NULLs with no per-row checks. SF1, one thread: `partsupp` with `part`
+  6.9 to 4.3 ms (DuckDB 2.0.1: 4.4), `orders` with `customer` 8.1 to 5.5 ms (4.5), `lineitem` with `orders` 70 to
+  47 ms (152); TPC-H Q14 −19%, Q3 −8%, all 22 queries −2% (phase 711).
 - An INNER join on one integer key whose build rows each have their own key (a primary key) finds each row's match
   with one read of an array however large the build side is, where only builds of up to 65,536 keys did before.
   SF1, one thread: `lineitem` with `orders` 114 to 60 ms (DuckDB 2.0.1: 124), `partsupp` with `part` 13.4 to 6.6 ms,
