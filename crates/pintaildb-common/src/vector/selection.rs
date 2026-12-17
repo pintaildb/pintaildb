@@ -116,6 +116,30 @@ impl SelectionVector {
     }
 }
 
+/// The largest of `indices`, 0 for none: how many entries of a dictionary a selection reaches, less one. The x86 builds
+/// are for any x86-64, whose SSE2 has no `u32` maximum; where the processor has AVX2 a copy compiled for it takes
+/// eight at once (TPC-H Q1 at one thread spent ~4 ms of 54 here without it).
+pub fn max_index(indices: &[u32]) -> u32 {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, the one feature `max_index_avx2` is compiled for.
+        return unsafe { max_index_avx2(indices) };
+    }
+    max_index_any(indices)
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2")]
+fn max_index_avx2(indices: &[u32]) -> u32 {
+    max_index_any(indices)
+}
+
+/// A fold of `max`, which vectorizes; `Iterator::max` keeps the position of the largest, a row at a time.
+#[inline(always)]
+fn max_index_any(indices: &[u32]) -> u32 {
+    indices.iter().fold(0, |max, &index| max.max(index))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +177,18 @@ mod tests {
         let mut sel = SelectionVector::Identity;
         sel.set(3, 9);
         assert_eq!((0..4).map(|i| sel.get(i)).collect::<Vec<_>>(), [0, 1, 2, 9]);
+    }
+
+    #[test]
+    fn max_index_is_the_largest_of_any_length() {
+        assert_eq!(max_index(&[]), 0);
+        for len in [1, 7, 8, 9, 31, 64, 2048, 2051] {
+            let mut indices: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761) % 1000).collect();
+            let at = len / 2;
+            indices[at] = u32::MAX - 3;
+            assert_eq!(max_index(&indices), u32::MAX - 3, "{len}");
+            indices[at] = 1000;
+            assert_eq!(max_index(&indices), 1000, "{len}");
+        }
     }
 }

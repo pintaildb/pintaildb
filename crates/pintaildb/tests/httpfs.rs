@@ -272,6 +272,8 @@ fn extra_http_headers_go_with_every_request() {
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
     connection.query("LOAD httpfs").unwrap();
+    // every query reads the file from the server, not from the external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     assert_eq!(
         text(&mut connection, "SELECT current_setting('extra_http_headers')::VARCHAR"),
         "{}"

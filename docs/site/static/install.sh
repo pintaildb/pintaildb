@@ -8,6 +8,7 @@
 #
 #   PINTAILDB_INSTALL_DIR   the directory to install to
 #   PINTAILDB_VERSION       the release to install, such as 0.1.3 (the latest by default)
+#   PINTAILDB_X86_64_V3     0 installs the plain x86-64 build on Linux even where the processor runs the faster v3 one
 set -eu
 
 REPO="pintaildb/pintaildb"
@@ -40,6 +41,20 @@ detect_target() {
         *) fail "there is no release binary for $os on $arch" ;;
     esac
     target="$cpu-$system"
+    # the build for x86-64-v3 processors, where there is one (fallback: the plain one)
+    fast_target=""
+    if [ "$target" = x86_64-unknown-linux-gnu ] && [ "${PINTAILDB_X86_64_V3:-1}" != 0 ] && has_x86_64_v3; then
+        fast_target=x86_64-v3-unknown-linux-gnu
+    fi
+}
+
+# Whether the processor has all of x86-64-v3, as Linux lists it (LZCNT is `abm`). The kernel lists avx only when it
+# saves the AVX registers, so a listed avx2 can be used.
+has_x86_64_v3() {
+    flags=$(grep -m 1 '^flags' /proc/cpuinfo 2>/dev/null) || return 1
+    for flag in avx avx2 bmi1 bmi2 fma f16c movbe abm; do
+        case " ${flags#*:} " in *" $flag "*) ;; *) return 1 ;; esac
+    done
 }
 
 # The latest release's tag, from where /releases/latest redirects (unlike the API, this has no low rate limit).
@@ -107,6 +122,10 @@ main() {
     dir=$(cd "$dir" && pwd)
     [ -w "$dir" ] || fail "can't write to $dir: set PINTAILDB_INSTALL_DIR to another directory"
 
+    # Releases up to 0.1.3 have no x86-64-v3 build
+    if [ -n "$fast_target" ] && exists "$RELEASES/download/$version/pintaildb-$version-$fast_target.tar.xz"; then
+        target="$fast_target"
+    fi
     name="pintaildb-$version-$target"
     # Releases up to 0.1.1 are .tar.gz, later ones .tar.xz
     archive="$name.tar.xz"
@@ -138,7 +157,11 @@ main() {
     cp "$tmp/$name/bin/pintaildb" "$staged"
     chmod 755 "$staged"
     "$staged" -c "SELECT 42" </dev/null >/dev/null ||
-        fail "the downloaded shell doesn't run on this system (on Linux it needs glibc 2.35 or later)"
+        if [ "$target" = "$fast_target" ]; then
+            fail "the downloaded shell doesn't run on this system: run this again with PINTAILDB_X86_64_V3=0 for the build that runs on any x86-64"
+        else
+            fail "the downloaded shell doesn't run on this system (on Linux it needs glibc 2.35 or later)"
+        fi
     mv -f "$staged" "$dir/pintaildb"
 
     say "Installed $dir/pintaildb"

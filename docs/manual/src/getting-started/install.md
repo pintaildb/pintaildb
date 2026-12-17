@@ -31,6 +31,10 @@ to another directory, or another release, set these for `bash`:
 wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.1.3 bash
 ```
 
+On Linux x86_64 the script installs the build for x86-64-v3 processors where the processor has all of it (AVX2, BMI2,
+FMA and the rest: Intel since 2013 and AMD since 2015, though not every Pentium and Celeron); it is faster there. Set
+`PINTAILDB_X86_64_V3=0` for the plain build, which runs on any x86-64.
+
 To uninstall, delete the `pintaildb` file. On Linux the shell needs glibc 2.35 or later (Ubuntu 22.04, Debian 12);
 on older systems and on Alpine, build it [from source](#from-source). On Windows, use the archive below.
 
@@ -47,7 +51,9 @@ tar xf pintaildb-vVERSION-aarch64-apple-darwin.tar.xz
 
 The static C library is in an archive of its own, whose name ends in `-static`. The archives are `.tar.xz` files, and
 `.zip` files for Windows; on Linux, `tar` needs the `xz` command to unpack them (the package `xz-utils` on Debian and
-Ubuntu), and so does the install script. Up to release 0.1.1 they are `.tar.gz` files with both libraries in one.
+Ubuntu), and so does the install script. Linux x86_64 has two archives in the releases after 0.1.3: `x86_64-v3-unknown-linux-gnu`,
+built for x86-64-v3 processors, which stops at once on an older one, and `x86_64-unknown-linux-gnu`, which runs on
+any x86-64. Up to release 0.1.1 they are `.tar.gz` files with both libraries in one.
 
 ## From source
 

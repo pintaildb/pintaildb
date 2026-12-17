@@ -174,7 +174,9 @@ impl CostModel {
 /// where the file is opened with a logger, and `debug_local_file_system_delay_ms` waited before each read.
 #[derive(Debug)]
 pub struct ScanHandle {
-    file: File,
+    /// opened at once, or where the external file cache holds the file and does not validate it, on the first read
+    /// that misses the cache (`CachingFileHandle::GetFileHandle`)
+    file: std::sync::OnceLock<File>,
     path: String,
     logger: Option<Arc<crate::logging::LogTarget>>,
     delay: std::time::Duration,
@@ -187,24 +189,52 @@ impl ScanHandle {
         let file = File::open(path)?;
         crate::logging::log_file_system_to(logger.as_ref(), path, "OPEN", None);
         Ok(Self {
-            file,
+            file: std::sync::OnceLock::from(file),
             path: path.to_string(),
             logger,
             delay,
         })
     }
-}
 
-impl std::ops::Deref for ScanHandle {
-    type Target = File;
-    fn deref(&self) -> &File {
-        &self.file
+    /// The handle of a file not opened yet.
+    fn unopened(path: &str, logger: Option<Arc<crate::logging::LogTarget>>) -> Self {
+        Self {
+            file: std::sync::OnceLock::new(),
+            path: path.to_string(),
+            logger,
+            delay: crate::execution::file_system::local_delay(),
+        }
+    }
+
+    /// The file, opened now if it was not.
+    fn file(&self) -> Result<&File> {
+        if let Some(file) = self.file.get() {
+            return Ok(file);
+        }
+        crate::execution::file_system::apply_local_delay(self.delay);
+        let file = File::open(&self.path)?;
+        let mut opened = false;
+        let file = self.file.get_or_init(|| {
+            opened = true;
+            file
+        });
+        if opened {
+            crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "OPEN", None);
+        }
+        Ok(file)
+    }
+
+    /// The size of the file when it was opened.
+    fn size(&self) -> Result<u64> {
+        Ok(self.file()?.size())
     }
 }
 
 impl Drop for ScanHandle {
     fn drop(&mut self) {
-        crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "CLOSE", None);
+        if self.file.get().is_some() {
+            crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "CLOSE", None);
+        }
     }
 }
 
@@ -237,7 +267,7 @@ fn timed_read(
 ) -> Result<Bytes> {
     crate::execution::file_system::apply_local_delay(file.delay);
     let start = Instant::now();
-    let data = read_range(file, &file.path, pos, len)?;
+    let data = read_range(file.file()?, &file.path, pos, len)?;
     crate::logging::log_file_system_to(logger, &file.path, "READ", Some((len as i64, pos)));
     estimator.lock().add_sample(start.elapsed().as_secs_f64(), len);
     Ok(data)
@@ -477,7 +507,7 @@ impl ReadAhead {
             Some((cache, file)) => cache.read(&file, pos, len, &[], &mut |pos, len| self.io(pos, len)),
             None => {
                 crate::execution::file_system::apply_local_delay(self.file.delay);
-                let data = read_range(&self.file, &self.path, pos, len)?;
+                let data = read_range(self.file.file()?, &self.path, pos, len)?;
                 crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "READ", Some((len as i64, pos)));
                 Ok(data)
             }
@@ -617,19 +647,25 @@ struct IndexBuffers {
 impl PrefetchFile {
     pub fn open(path: &str) -> Result<Self> {
         let logger = crate::logging::current_file_logger();
-        let file = ScanHandle::open(path, logger.clone())?;
-        let mut len = file.size();
+        let cache = crate::execution::file_system::external_file_cache();
+        let (file, len, cached) = match cache.open_cached(path) {
+            // a cache that does not validate the file and holds blocks of it reads it as it was cached, and opens it
+            // only for what it misses
+            Some((cached, size)) => (ScanHandle::unopened(path, logger.clone()), size, Some(cached)),
+            None => {
+                let file = ScanHandle::open(path, logger.clone())?;
+                let mut len = file.size()?;
+                // the version of a remote file is what its open found (`GetValidationInfo`)
+                let cached = cache.open(path, file.file()?.version()).map(|(cached, size)| {
+                    len = size;
+                    cached
+                });
+                (file, len, cached)
+            }
+        };
         let file = Arc::new(file);
         let mut heads = ReadAhead::new(path, Arc::clone(&file), len, logger);
-        // `CachingFileSystem::OpenFile`: the instance's cache, of the statement or of the query's pool
-        let cache = crate::storage::external_file_cache::current()
-            .unwrap_or_else(|| crate::execution::temporary::current().pool().external_file_cache());
-        if let Some((cached, size)) = cache.open(path, crate::storage::external_file_cache::file_version(path)) {
-            // a cache that is not validated reads the file as it was cached
-            len = size;
-            heads.len = size;
-            heads.cache = Some((cache, cached));
-        }
+        heads.cache = cached.map(|cached| (cache, cached));
         // `ParquetReader::LoadMetadata`: the end of the file is read ahead, a thousandth of the file, to hold the
         // footer in one read where it fits
         let tail = (len / ESTIMATED_FOOTER_RATIO)
@@ -651,7 +687,7 @@ impl PrefetchFile {
     /// The file at `path` read neither through the cache nor logged: for what the profiler counts.
     pub fn open_unlogged(path: &str) -> Result<Self> {
         let file = ScanHandle::open(path, None)?;
-        let len = file.size();
+        let len = file.size()?;
         let file = Arc::new(file);
         Ok(Self {
             heads: Arc::new(Mutex::new(ReadAhead::new(path, Arc::clone(&file), len, None))),
