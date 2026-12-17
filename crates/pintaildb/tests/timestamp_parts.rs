@@ -143,3 +143,62 @@ fn a_part_name_that_is_no_part_fails_only_on_rows() {
         "0"
     );
 }
+
+#[test]
+fn differences_of_timestamps_are_those_of_each_row() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    rows(&mut conn);
+    // each row against the next ones, both ways round
+    conn.query(
+        "CREATE TABLE pairs AS SELECT a.i, a.ts AS a, b.ts AS b FROM t a, t b \
+         WHERE a.i BETWEEN b.i - 2 AND b.i + 2 AND (a.i % 37 = 0 OR abs(a.i) < 40)",
+    )
+    .unwrap();
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads = {threads}")).unwrap();
+        for part in TRUNCATIONS
+            .iter()
+            .chain(&["dow", "isodow", "doy", "yearweek", "era", "epoch", "julian"])
+        {
+            let sql = format!(
+                "SELECT count(*) FILTER (WHERE date_diff('{part}', a, b) IS DISTINCT FROM \
+                 date_diff(['{part}'][1 + i % 1], a, b)), count(date_diff('{part}', a, b)) FROM pairs"
+            );
+            let counts = one(&mut conn, &sql);
+            assert_eq!(counts, "0", "date_diff '{part}'");
+        }
+        // NULL and the infinities give NULL
+        assert_eq!(
+            one(
+                &mut conn,
+                "SELECT count(date_diff('second', a, b)) FROM pairs WHERE NOT isfinite(a) OR b IS NULL"
+            ),
+            "0"
+        );
+        // the difference is the microseconds between them, as days and the time of day
+        assert_eq!(
+            one(
+                &mut conn,
+                "SELECT count(*) FILTER (WHERE a - b IS DISTINCT FROM to_microseconds(epoch_us(a) - epoch_us(b)) \
+                 OR a - b IS DISTINCT FROM CAST(a AS TIMESTAMPTZ) - CAST(b AS TIMESTAMPTZ)) FROM pairs \
+                 WHERE isfinite(a) AND isfinite(b)"
+            ),
+            "0"
+        );
+        assert_eq!(
+            one(
+                &mut conn,
+                "SELECT string_agg(CAST(b - a AS VARCHAR), ',' ORDER BY b) FROM (VALUES \
+                 (TIMESTAMP '2020-01-01 00:00:00', TIMESTAMP '2020-03-02 01:02:03.5'), \
+                 (TIMESTAMP '2020-01-01 00:00:00', TIMESTAMP '2019-12-31 23:00:00'), \
+                 (TIMESTAMP '2020-01-01 00:00:00', NULL)) v(a, b)"
+            ),
+            "-01:00:00,61 days 01:02:03.5"
+        );
+    }
+    let infinite = conn.query("SELECT a - b FROM pairs WHERE NOT isfinite(a) AND b IS NOT NULL");
+    assert!(
+        infinite.is_err_and(|e| e.to_string().contains("Cannot subtract infinite timestamps")),
+        "an infinite timestamp in a difference"
+    );
+}
