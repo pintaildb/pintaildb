@@ -1183,6 +1183,39 @@ fn decompress_values<C: Integral, R: Integral>(args: &DataChunk, result: &mut Ve
 
 type Callback = crate::function::ScalarCallback;
 
+/// The callback of a function this pass makes, by its name and types (`planner::fragment::register_functions`): a plan
+/// fragment names these functions, which are not in the registry of built-in functions.
+pub(crate) fn internal_function(name: &str, arguments: &[LogicalType], return_type: &LogicalType) -> Option<Callback> {
+    let argument = arguments.first()?;
+    if name.starts_with("__internal_compress_integral_") {
+        return compress_callback(argument, return_type);
+    }
+    if name.starts_with("__internal_decompress_integral_") {
+        return decompress_callback(argument, return_type);
+    }
+    if name.starts_with("__internal_compress_string_") {
+        return Some(match return_type.id() {
+            LogicalTypeId::UTinyInt => compress_mini_string,
+            LogicalTypeId::USmallInt => compress_string::<u16>,
+            LogicalTypeId::UInteger => compress_string::<u32>,
+            LogicalTypeId::UBigInt => compress_string::<u64>,
+            _ => compress_string::<u128>,
+        });
+    }
+    match name {
+        "__internal_decompress_string" => Some(match argument.id() {
+            LogicalTypeId::UTinyInt => decompress_string::<u8>,
+            LogicalTypeId::USmallInt => decompress_string::<u16>,
+            LogicalTypeId::UInteger => decompress_string::<u32>,
+            LogicalTypeId::UBigInt => decompress_string::<u64>,
+            _ => decompress_string::<u128>,
+        }),
+        "__internal_compress_geometry_point" => Some(compress_geometry_point),
+        "__internal_decompress_geometry_point" => Some(decompress_geometry_point),
+        _ => None,
+    }
+}
+
 macro_rules! by_target {
     ($f:ident, $a:ty, $target:expr) => {
         match $target.id() {

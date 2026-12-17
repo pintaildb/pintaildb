@@ -14,7 +14,7 @@ use pintaildb_common::vector::Vector;
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Holistic {
     StringAgg,
     BoolAnd,
