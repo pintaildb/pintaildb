@@ -55,6 +55,9 @@
 
 ### Performance
 
+- `round`, `floor`, `ceil` and `trunc` of a DOUBLE, and `round_even` and `trunc` to a number of digits, work on the
+  column's numbers rather than a value at a time. A sum of `round(trip_distance)` over 47 M taxi trips went from
+  219 ms to 49 ms.
 - `date_diff('…', a, b)` with a constant part and `a - b` of two TIMESTAMP columns work on the columns' numbers
   rather than a value at a time, and `date_diff` reads the part's name once per chunk. A sum of
   `date_diff('second', pickup, dropoff)` over 47 M taxi trips went from 1.98 s to 0.55 s on a loaded machine.
