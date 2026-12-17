@@ -57,6 +57,9 @@
 
 ### Performance
 
+- The Parquet reader passes over a run of NULL rows in one step, as it does a run of rows that all have values, and
+  marks NULL rows 64 at a time. A column that is NULL in every row of 26 M (`SR_Flag` of the NYC FHV trips) reads
+  in 32 ms rather than 224, and one that is NULL in three rows of four in 86 ms rather than 236.
 - `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
   checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
   a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file
