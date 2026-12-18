@@ -32,7 +32,7 @@ key = "/etc/pintaildb/server.key"
 # threads = 8                     # per database: the threads one query runs on; default all cores
 # max_failed_logins = 20          # failed logins from one address (both protocols) before its logins are refused...
 # failed_login_window_secs = 60   # ...until the oldest is this old; max_failed_logins = 0 refuses none
-# allow_remote_paths = true       # SQL may read http(s):// and s3:// files where external_access lets it read
+# allow_remote_paths = true       # SQL may read files over HTTP or on object storage where external_access lets it read
 #                                 # files at all; false disables them for statements (not for [[databases]] below)
 
 # Health checks and metrics over HTTP: GET /healthz (the process answers), /readyz (it takes clients) and
@@ -113,8 +113,8 @@ listen = "127.0.0.1:31337"
 # name = "pintaildb-cluster"    # the name the certificates are for; default the address each process is called at
 
 # Databases at paths of their own, in place of <data_dir>/<name>.db: a local file, or a remote one (s3://, gs://,
-# r2://, http(s)://), which must be read_only. A remote database's blocks are read as queries need them, with the
-# keys of [s3] below; its users' statements never get those keys. One entry per database.
+# r2://, az://, http(s)://), which must be read_only. A remote database's blocks are read as queries need them, with the
+# keys of [s3], [r2], [gcs] or [azure] below; its users' statements never get those keys. One entry per database.
 # [[databases]]
 # name = "sales"
 # path = "s3://analytics/sales.pintaildb"
@@ -130,6 +130,21 @@ listen = "127.0.0.1:31337"
 # url_style = "path"                 # "vhost" (the default) or "path"
 # use_ssl = true
 # credentials_file = "/etc/pintaildb/s3-credentials.toml"
+
+# The same for r2://, gs:// and gcs://, and az://, azure:// and abfss:// databases. Each credentials_file is as that of
+# [s3]: only its owner may read it, and it is read again when the store refuses what it holds. Without [r2] or [gcs],
+# those paths are read with [s3].
+# [r2]
+# account_id = "0123456789abcdef"    # or endpoint = "<account>.eu.r2.cloudflarestorage.com"
+# credentials_file = "/etc/pintaildb/r2.toml"        # access_key_id, secret_access_key, session_token
+# [gcs]
+# user_project = "my-project"        # only for a bucket whose requester pays
+# credentials_file = "/etc/pintaildb/gcs.toml"       # access_key_id and secret_access_key, or bearer_token
+# [azure]
+# account_name = "myaccount"         # where neither the path nor a connection string names it
+# credential_chain = "managed_identity"              # or managed_identity_client_id, or credentials_file
+# credentials_file = "/etc/pintaildb/azure.toml"     # connection_string, or access_token, or
+#                                                    # tenant_id, client_id and client_secret
 
 # Quotas of one database (a tenant), each in place of [limits]' for it; what one leaves out is [limits]'. The
 # server-wide max_connections and max_running_queries still hold too. A section per database that has quotas.

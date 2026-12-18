@@ -450,18 +450,21 @@ impl Server {
             return Ok(database.clone());
         }
         let database = match (self.config.database_entry(name), &self.config.data_dir) {
-            // its file is read with the server's `[s3]`, which no statement sees
+            // its file is read with the server's `[s3]`, `[r2]`, `[gcs]` or `[azure]`, which no statement sees
             (Some(entry), _) if entry.is_remote() => {
-                let mut settings = match &self.config.s3 {
-                    Some(s3) => s3
-                        .settings()
-                        .map_err(|error| pintaildb::Error::new(pintaildb::ErrorKind::Io, error))?,
-                    None => Vec::new(),
-                };
+                let mut access = self.config.remote_access(entry).map_err(|error| {
+                    // the reason names a file of the server, which is not the client's to know
+                    tracing::error!(target: "pintaildb_server::object_store", database = %name, %error, "no credentials");
+                    pintaildb::Error::new(
+                        pintaildb::ErrorKind::Io,
+                        format!("database \"{name}\": the server cannot read its credentials; its log says why"),
+                    )
+                })?;
                 // its blocks are cached on disk from the start, the catalog's included
-                settings.extend(self.config.remote_block_cache.iter().flat_map(|cache| cache.settings()));
-                let refresh = self.config.s3.as_ref().and_then(|s3| s3.refresh(name));
-                Database::open_remote_refreshed(&entry.path, entry.read_only, settings, refresh)?
+                access
+                    .settings
+                    .extend(self.config.remote_block_cache.iter().flat_map(|cache| cache.settings()));
+                Database::open_remote_with(&entry.path, entry.read_only, access)?
             }
             (Some(entry), _) => Database::open(&entry.path, entry.read_only)?,
             (None, Some(dir)) => Database::open(dir.join(format!("{name}.db")), false)?,
@@ -486,7 +489,11 @@ impl Server {
         }
         if !self.config.limits.allow_remote_paths {
             // statements open no remote file; the database's own file was opened above, and its handle reads on
-            settings.push("SET GLOBAL disabled_filesystems = 'HTTPFileSystem,S3FileSystem'".into());
+            settings.push(
+                "SET GLOBAL disabled_filesystems = 'HTTPFileSystem,S3FileSystem,\
+                 AzureBlobStorageFileSystem,AzureDfsStorageFileSystem'"
+                    .into(),
+            );
         }
         if self.config.database_entry(name).is_some_and(|entry| entry.is_remote())
             && let Some(dir) = &self.config.data_dir
