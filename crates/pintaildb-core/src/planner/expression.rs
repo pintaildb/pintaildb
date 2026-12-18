@@ -287,6 +287,7 @@ pub(crate) const VOLATILE_TABLE_FUNCTIONS: &[&str] = &[
     "pintaildb_memory",
     "pintaildb_temporary_files",
     "pintaildb_external_file_cache",
+    "pintaildb_remote_block_cache",
 ];
 
 /// The functions that give the same in one query, but not in the next (`FunctionStability::CONSISTENT_WITHIN_QUERY`):

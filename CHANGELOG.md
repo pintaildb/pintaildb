@@ -42,7 +42,8 @@
   `SET remote_block_cache_directory = '/path'` turns it on (off by default), and `remote_block_cache_max_size`
   (10 GB by default) limits it, deleting the blocks of the files used least recently. A changed file is read afresh.
   The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
-  restarted server does not read them from object storage again.
+  restarted server does not read them from object storage again. The database's write-ahead log is kept there too,
+  and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the

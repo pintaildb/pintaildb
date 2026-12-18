@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -418,6 +418,33 @@ longer sends a HEAD each time.
   - a completion that fails twice and then succeeds;
   - a completion that keeps failing, with C++'s error and the upload aborted.
 
+**Done, phase 750:** `pintaildb_remote_block_cache()`, PintailDB's own table function, lists the disk cache.
+- A row per version of a remote database file, not per block (a full cache has some 40,000): `path` (its URL), `etag`
+  (NULL if it has none), `file_size`, `blocks` and `block_bytes` (those cached), `log_bytes`, `last_used` (the time
+  eviction goes by: the last open) and `directory`.
+- `RemoteBlockCache::files` reads the folder, so it also lists what other processes put there, and nothing needs to
+  be attached. The binder gets the rows through the session (`RemoteBlockCacheRows`), with the settings of the
+  statement's connection.
+- The databases of a server share one folder. With `enable_external_access` off, only files the instance has attached
+  are listed, so a client does not learn the URLs of other databases.
+- Tests: `the_files_in_the_folder_are_listed` (`remote_block_cache.rs`) and
+  `the_disk_cache_of_remote_databases_is_listed` (`crates/pintaildb/tests/s3.rs`).
+
+**Done, phase 749:** the write-ahead log of a remote database is kept in the disk cache too, so an open reads it from
+the network only when it changed. Each open still asks for its size and version (HEAD), as a log may appear, grow or
+go while its database file stays the same.
+- `read_log` (`storage/wal.rs`) reads a remote log through `read_log_cached` while the cache is on. The log is one
+  file, `wal` or `wal.checkpoint`, in the folder of its database's blocks: the two are counted and deleted together,
+  and a checkpoint, which changes the database file, leaves the old log behind with the old blocks. In a folder of
+  its own, a small log would push out all the blocks of a database that fills the limit.
+- The file holds the log's URL and version (ETag, modification time, size), the log, and a checksum of them. Replay
+  takes a log that ends early for one a crash cut off, and drops its last rows without an error, so a damaged copy
+  has to be told before: it is read from the file system again. For the same reason a log that the file system ends
+  early is an error, and is not cached.
+- A log or block larger than the whole limit is not kept, and deletes nothing to make room.
+- Tests: `a_log_is_kept_with_its_database_and_checked` (`remote_block_cache.rs`) and
+  `the_log_of_a_remote_database_is_cached_on_local_disk` (`crates/pintaildb/tests/s3.rs`).
+
 **Done, phase 725:** a local disk cache of the blocks of remote database files (§7 question 5), so a database read
 again, by the same process or a later one (a restarted server), reads its blocks from local disk. C++ has no such
 cache; it is PintailDB's own.
@@ -448,9 +475,9 @@ cache; it is PintailDB's own.
   second instance, a damaged block read again, a changed file, off again, no validators, a small limit, the
   settings); `a_restarted_server_reads_a_remote_databases_blocks_from_its_disk_cache`
   (`crates/pintaildb-server/tests/postgres_clients.rs`).
-- Left: the WAL of a remote database is still read whole from the file each open; nothing lists the cache's
-  contents (as `pintaildb_external_file_cache()` lists the memory cache); several processes count the folder's size
-  each for itself, so together they can pass the limit until the next count.
+- Left: the WAL of a remote database is still read whole from the file each open (done in phase 749); nothing lists
+  the cache's contents (as `pintaildb_external_file_cache()` lists the memory cache) (done in phase 750); several
+  processes count the folder's size each for itself, so together they can pass the limit until the next count.
 
 **Done, phase 716:** the external file cache follows what servers say of caching their answers (`Cache-Control`,
 `Expires`), as C++'s `CacheValidationInfo::cache_valid_until` does.

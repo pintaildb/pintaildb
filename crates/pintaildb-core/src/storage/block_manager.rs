@@ -779,14 +779,14 @@ impl SingleFileBlockManager {
         let Source::Remote(handle) = &self.reader else {
             return;
         };
-        let tag = handle.version_tag().unwrap_or_default();
-        let modified = handle.last_modified().ok().flatten();
-        let (Some(size), false) = (self.reader.len().ok(), tag.is_empty() && modified.is_none()) else {
-            return;
-        };
-        let modified = modified.map_or(String::new(), |modified| modified.to_string());
-        let version = format!("{tag}\n{modified}\n{size}\n{}", self.block_alloc_size());
-        let _ = self.disk_cache.set(cache.file(&self.path.to_string_lossy(), version));
+        if let Some(file) = cache.open(&self.path.to_string_lossy(), &**handle, self.block_alloc_size()) {
+            let _ = self.disk_cache.set(file);
+        }
+    }
+
+    /// Where the blocks of this remote file are cached on disk, and its logs with them, if they are.
+    pub(super) fn disk_cache(&self) -> Option<&super::remote_block_cache::RemoteBlockFile> {
+        self.disk_cache.get()
     }
 
     /// The bytes of the file at `location`, read with no lock held.
