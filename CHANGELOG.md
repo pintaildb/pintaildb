@@ -42,7 +42,8 @@
   `SET remote_block_cache_directory = '/path'` turns it on (off by default), and `remote_block_cache_max_size`
   (10 GB by default) limits it, deleting the blocks of the files used least recently. A changed file is read afresh.
   The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
-  restarted server does not read them from object storage again.
+  restarted server does not read them from object storage again. The database's write-ahead log is kept there too,
+  and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -471,6 +472,10 @@
   to execute an unresolved column reference".
 - LATERAL joins and POSITIONAL joins keep the side they gather in a temporary file past the memory limit, instead of
   failing at about 2 GiB.
+- `INSERT INTO t SELECT ... FROM t WHERE ...` no longer fails with `INTERNAL Error: index out of bounds` when the
+  rows of `t` are still in the database file. The filtered scan looked up the table's row groups again for each one it
+  read, and found those the INSERT had added meanwhile; it now reads the rows the table had when the scan started
+  (phase 756).
 - A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
   of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
   Each join puts its columns under new names when it compresses them; the operators above now read the last join's
