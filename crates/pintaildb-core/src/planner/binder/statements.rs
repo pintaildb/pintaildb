@@ -3895,6 +3895,55 @@ impl Binder<'_> {
                 .bind_rows(table_ref, &name, names, types, rows)
                 .map(|op| table_function_rows(op, &name));
         }
+        // PintailDB's own: a row per remote database file in the disk cache (`remote_block_cache_directory`)
+        if name == "pintaildb_remote_block_cache"
+            && call.args.is_empty()
+            && call.name.qualification.iter().all(String::is_empty)
+        {
+            let bytes = |bytes: u64| Value::bigint(i64::try_from(bytes).unwrap_or(i64::MAX));
+            let rows = self
+                .session
+                .as_ref()
+                .and_then(|session| session.remote_block_cache.as_ref())
+                .map(|rows| rows())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|file| {
+                    vec![
+                        Value::varchar(file.path),
+                        match file.etag.as_str() {
+                            "" => Value::null(LogicalType::VARCHAR),
+                            etag => Value::varchar(etag),
+                        },
+                        file.file_size.map_or_else(|| Value::null(LogicalType::BIGINT), bytes),
+                        bytes(file.blocks),
+                        bytes(file.block_bytes),
+                        bytes(file.log_bytes),
+                        file.last_used.map_or_else(
+                            || Value::null(LogicalType::new(LogicalTypeId::TimestampTz)),
+                            |micros| Value::timestamp_tz(pintaildb_common::types::Timestamp(micros)),
+                        ),
+                        Value::varchar(file.directory),
+                    ]
+                })
+                .collect();
+            let (names, types) = [
+                ("path", LogicalType::VARCHAR),
+                ("etag", LogicalType::VARCHAR),
+                ("file_size", LogicalType::BIGINT),
+                ("blocks", LogicalType::BIGINT),
+                ("block_bytes", LogicalType::BIGINT),
+                ("log_bytes", LogicalType::BIGINT),
+                ("last_used", LogicalType::new(LogicalTypeId::TimestampTz)),
+                ("directory", LogicalType::VARCHAR),
+            ]
+            .into_iter()
+            .map(|(name, ty)| (name.to_string(), ty))
+            .unzip();
+            return self
+                .bind_rows(table_ref, &name, names, types, rows)
+                .map(|op| table_function_rows(op, &name));
+        }
         // `PintailDBTemporaryFilesFunction` (`StandardBufferManager::GetTemporaryFiles`): the files in
         // `temp_directory` that hold spilled data, those of queries running now (pintail removes a query's
         // when it is done) and the `.block` files
@@ -5044,6 +5093,7 @@ pub(super) const CPP_TABLE_FUNCTIONS: &[&str] = &[
     "pintaildb_memory",
     "pintaildb_optimizers",
     "pintaildb_prepared_statements",
+    "pintaildb_remote_block_cache",
     "pintaildb_schemas",
     "pintaildb_secret_type_parameters",
     "pintaildb_secret_types",
