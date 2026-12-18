@@ -1,0 +1,267 @@
+# GPUs that share memory with the CPU: design draft
+
+Status, 2026-12-18: a draft (phase 729). Nothing is built. It covers Apple silicon (Metal) first, then Intel and AMD
+integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
+design leaves open for them. Figures marked *(unverified)* come from vendor pages or memory and need checking before
+anything depends on them.
+
+## 1. Goal
+
+Run the scan, filter and aggregation of large analytical queries on the GPU of the machine PintailDB runs on, when
+that GPU reads the same memory as the CPU, so that no data is copied to it. The first targets are pipelines of the
+shape of TPC-H Q1 and Q6: a scan of one large table, filters on numbers and dates, arithmetic, and `SUM`, `COUNT`,
+`MIN`, `MAX` and `AVG` with no groups or a few small integer groups.
+
+Not goals for now: joins, sorts, strings, window functions, and data larger than memory.
+
+## 2. Why shared memory only
+
+A discrete GPU has its own memory (VRAM) behind PCIe. Data has to cross PCIe, at 25–60 GB/s, before the GPU can read
+it at 1–3 TB/s. For a scan that reads each byte once, the copy takes longer than the CPU takes to do the whole query.
+Discrete GPUs win only when the data stays in VRAM across queries, or when each byte needs a lot of work.
+
+An integrated GPU (Apple M-series, Intel Iris Xe and Arc, AMD Radeon in Ryzen APUs) reads the same DRAM as the
+CPU. Nothing is copied: the GPU is handed the address of data the CPU already has. It cannot read faster than
+the memory gives, so it wins only where the CPU cores do not use all of that bandwidth, or where the work per byte is
+high enough that the CPU runs out of compute first.
+
+### 2.1 What the experiment measured (2026-12-17, M1 Pro, 10 cores)
+
+100M rows of two `INT32` columns in Metal buffers shared by CPU and GPU (`../gpu-experiment/`, outside this
+repository; best of 5 after a warm-up, answers checked equal):
+
+| Query | GPU (Metal) | CPU loop (hand-written, 10 threads) | PintailDB |
+|---|---|---|---|
+| `SUM(v)` | 2.6 ms | 7.4 ms | 12 ms |
+| `GROUP BY k`, 100 groups | 5.2 ms | 9.6 ms | 41 ms |
+| `GROUP BY k`, 8,000 groups | 5.7 ms | 10.0 ms | 108 ms |
+| `GROUP BY k`, 1,000,000 groups | 37.5 ms | 59.2 ms | 1,308 ms |
+
+- The GPU read about 170 GB/s, close to the M1 Pro's memory bandwidth; the CPU loop got about 55 GB/s. So on Apple
+  silicon the GPU has about 3x the bandwidth the CPU cores can use. That is the opening this design is for.
+- The engine is 4–20x slower than the hand-written loop. It reads compressed columns, decodes them a vector at a time,
+  and runs general operators. A GPU path that only takes over the aggregation, after the CPU has decoded the scan,
+  keeps most of that cost. The GPU has to read the stored blocks and decode them itself (§6, step G3).
+- From commit to completion, a command buffer took 0.2–0.4 ms longer than the GPU's own work. So the GPU needs large
+  batches: millions of rows per dispatch, not one 2048-row vector.
+
+## 3. The machines
+
+| Machine | GPU | Memory | Driver | Role |
+|---|---|---|---|---|
+| Laptop: Apple M1 Pro, 16 GB | 14-core Apple GPU (family Apple7), Metal 4 | LPDDR5, ~200 GB/s *(unverified)* | macOS Metal | first target; all timings |
+| Build box: AMD Ryzen 7 9700X, 14 GB | Radeon Graphics (Granite Ridge), 2 RDNA2 compute units *(unverified)*; 512 MiB carved out of RAM | DDR5, dual channel | Mesa RADV (Vulkan), `amdgpu` | correctness of the Vulkan backend; expected to be slower than its CPU |
+| Build box | NVIDIA GeForce RTX 5060 Ti (discrete) | own VRAM | `nvidia-driver-595-open`, Vulkan and OpenCL | out of scope (§10) |
+| Build box | lavapipe (`lvp_icd`, Mesa's Vulkan on the CPU) | — | Mesa | runs the Vulkan kernels with no GPU, as on CI runners |
+
+The box's iGPU is small, and eight Zen 5 cores already use most of DDR5's bandwidth. It is a test bed for the Vulkan
+code, not a speed target. The integrated GPUs where this design should pay are those of recent laptop chips, where the
+GPU is large and the memory is wide: AMD Ryzen AI Max (40 compute units, 256-bit LPDDR5X) and Ryzen AI 300, and Intel
+Lunar Lake and Arrow Lake *(all unverified)*. None of them is at hand; §9 says how to get numbers.
+
+## 4. APIs
+
+### 4.1 Apple: Metal
+
+- Bindings: the `objc2-metal` and `objc2-foundation` crates. No Swift and no Objective-C source in the build.
+- Shared memory: `newBufferWithBytesNoCopy:length:options:deallocator:` with `MTLResourceStorageModeShared` makes a
+  buffer over memory the process already has. The address and the length must be multiples of the page size
+  (16 KiB on Apple silicon).
+- Shaders: Metal Shading Language, compiled when the device is first opened (`newLibraryWithSource`), as in the
+  experiment. A precompiled `.metallib` would need full Xcode on every build machine; compiling a few kernels at start
+  takes milliseconds and is cached by the system.
+- What M1 (Apple7) does not have: 64-bit atomic adds. Sums of 64-bit values are added up in registers and threadgroup
+  memory, then combined without atomics (§5.4).
+
+### 4.2 Intel and AMD integrated GPUs: Vulkan
+
+Choices considered:
+
+| API | Zero copy of host memory | Installed by default | Verdict |
+|---|---|---|---|
+| Vulkan compute | `VK_EXT_external_memory_host`, or host-visible device memory | Mesa RADV and ANV on Linux; vendor drivers on Windows | **chosen** |
+| OpenCL | `CL_MEM_USE_HOST_PTR`, SVM | Intel NEO yes; AMD iGPUs need ROCm or Mesa rusticl; deprecated on macOS | no: patchy for AMD iGPUs |
+| `wgpu` (WebGPU) | no: buffers are its own, data goes through staging copies even on shared memory | — | no: the copy is what this design avoids |
+| Level Zero, HIP, CUDA | vendor-specific | — | no |
+
+- Bindings: `ash`, with its `loaded` feature, so `libvulkan` is opened at run time and a binary runs on a machine
+  without Vulkan (the GPU is then not offered).
+- Shared memory, two ways:
+  1. Import memory the engine already has with `VK_EXT_external_memory_host`. The address and length must be multiples
+     of `minImportedHostPointerAlignment` (4 KiB on RADV and ANV *(unverified)*).
+  2. Allocate memory of a type that is both `DEVICE_LOCAL` and `HOST_VISIBLE` (on Intel iGPUs all memory is; on AMD
+     APUs, system memory the driver maps for the GPU, "GTT"), and have the engine put its data there.
+- Importing pins pages and builds GPU page tables: tens to hundreds of microseconds a call *(unverified)*. So memory
+  is registered once, in large regions, and reused (§5.2), never per morsel.
+- Shaders: GLSL compute, compiled to SPIR-V by `glslangValidator` with `tools/gpu_shaders.sh`, and the `.spv` files are
+  checked in. The build needs no shader compiler; CI checks that the checked-in files match their source.
+- Subgroup operations (`subgroupAdd`) and shared-memory atomics map onto Metal's `simd_sum` and threadgroup atomics,
+  so the kernels have the same shape in both languages.
+
+### 4.3 One kernel source or two
+
+The kernels are written twice, in MSL and GLSL, as long as they are few (fewer than about ten). Every kernel has a
+test that runs both against the CPU's answer on the same input (§8). Translating one source (WGSL with `naga`, or
+Slang) is reconsidered once there are more: today `naga` lacks pieces the aggregation needs (64-bit atomics on Vulkan,
+some subgroup operations) *(unverified)*.
+
+## 5. Design
+
+### 5.1 A crate of its own: `pintaildb-gpu`
+
+- Depends only on `pintaildb-common`. It knows typed buffers, not operators or plans.
+- Holds: device discovery, the memory regions the GPU can read (§5.2), the kernels and their launch code, and a
+  backend trait with two implementations: `metal` (`cfg(target_os = "macos")`) and `vulkan` (Linux and Windows).
+- Behind a cargo feature `gpu`, off by default until step G3 shows a gain. A build without it has no GPU code.
+- `unsafe`: Metal and Vulkan calls are FFI. `CLAUDE.md` allows new `unsafe` only in named crates. This crate needs the
+  same exception as `pintaildb-capi`: `unsafe` at the FFI boundary only (creating buffers over memory, encoding and
+  committing commands, waiting on them), each block with its `// SAFETY:` comment, and safe Rust behind it. **To be
+  agreed before step G1.**
+
+```rust
+pub trait GpuBackend: Send + Sync {
+    fn info(&self) -> &GpuInfo;                        // name, shared memory or not, limits
+    fn register(&self, region: &HostRegion) -> Result<RegionId>;   // once per region (§5.2)
+    fn submit(&self, batch: Batch) -> Result<Pending>;            // one command buffer
+}
+pub struct GpuInfo {
+    pub name: String,
+    pub shared_memory: bool,   // false for a discrete card: the planner does not offer it (§10)
+    pub max_threadgroup_memory: usize,
+    pub has_int64_atomics: bool,
+    pub subgroup_size: u32,
+}
+```
+
+`Pending::wait` returns the partial results. The batch holds every buffer it reads (and the pinned blocks those are
+in) until it is done, so nothing is freed or evicted while the GPU reads it.
+
+### 5.2 Memory the GPU can read
+
+The engine's data has to be in page-aligned regions the backend has registered once.
+
+- **macOS, storage blocks.** The allocator (`pintaildb-common/src/alloc.rs`) already maps every storage block
+  (`STORAGE_BLOCK_BYTES`, 256 KiB less the checksum) as a mapping of its own on macOS, so a block the buffer manager
+  pins is page-aligned and 16 pages long. One `MTLBuffer` per block, made the first time the GPU reads it and kept
+  with the block's buffer-manager entry until the block is evicted, gives the GPU the compressed column data with no
+  copy.
+- **Linux, storage blocks.** There the allocator does not map them: blocks come from glibc's heap, not page-aligned.
+  Instead the buffer manager gets its block memory from a provider trait defined in `pintaildb-common`, which by
+  default allocates as today and, when a GPU is in use, hands out 256 KiB slots of large regions registered with
+  Vulkan once (64 MiB each, say). This follows the crate rule: storage does not import the GPU crate; the GPU code
+  passes a provider in.
+- **Results and scratch.** Partial aggregate states, selection bitmaps and per-batch parameters live in a small pool of
+  registered regions the backend reuses.
+- Memory the GPU reads counts against `memory_limit` as it does now: it is the same memory.
+
+### 5.3 Where it plugs in: a GPU pipeline operator
+
+A pipeline whose every operator the GPU can run is replaced, when the physical plan is made, by one operator,
+`PhysicalGpuAggregate`, which shows in `EXPLAIN` with the scan, filters and aggregates it took over:
+
+- Source: `PhysicalTableScan` of a table in a database file. In-memory tables and file scans (Parquet, CSV) come
+  later; their data is not in storage blocks.
+- Filters: comparisons and `BETWEEN` on integers, `DATE`, `TIMESTAMP` and `DECIMAL` up to 18 digits, joined by `AND`;
+  `IN` lists of constants.
+- Projections: `+ - *` on those types, `CAST` between them, `CASE` with such conditions.
+- Sink: `PhysicalAggregate` with no groups, or with `perfect_hash` set (groups of small integer ranges, which the
+  planner already finds: `PerfectHashGroup`), and only `SUM`, `COUNT`, `COUNT(*)`, `MIN`, `MAX`, `AVG` on those types.
+- Columns with no NULLs, by the row group's statistics. Validity bitmaps come in step G5.
+
+Everything else stays on the CPU, and a query the GPU cannot fully run in this pipeline runs as today. The choice is
+made per pipeline, so a query can mix: Q1's aggregate on the GPU, its `ORDER BY` on the CPU.
+
+How it runs:
+
+1. Zone maps prune row groups on the CPU, as now.
+2. The CPU walks the remaining row groups' column segments and builds a list for each batch (several row groups,
+   millions of rows): the block, offset, compression and its parameters (bit width, frame of reference, RLE runs) for
+   each column. It pins those blocks.
+3. One command buffer per batch: decode, filter, project and aggregate in one kernel, or a few, without writing the
+   decoded columns to memory. Each threadgroup writes its partial states.
+4. While the GPU runs batch *n*, the CPU prepares batch *n + 1*. The query's interrupt is checked between batches.
+5. When all batches are done, the partial states are added up on the CPU into the aggregate's states and the
+   aggregate emits its rows as today.
+
+### 5.4 Getting the same answers as the CPU
+
+- **Integers and DECIMAL.** `SUM` of a `DECIMAL(18)` or `BIGINT` is a 128-bit sum on the CPU. GPUs have no 128-bit
+  integers, and M1 has no 64-bit atomics. Each thread adds into a 64-bit register, which cannot overflow if
+  `rows per thread × max |value| < 2^63`. The planner proves that from the row groups' min and max statistics, and
+  otherwise does not offer the GPU. Threadgroups add their threads' sums with subgroup adds, as two 32-bit halves with
+  a carry, into 64-bit partials, and the CPU adds the partials up in 128 bits. The answer is exact.
+- **DOUBLE.** The CPU adds `DOUBLE`s in morsel order so that a query gives the same answer every time
+  (`PhysicalAggregate::morsel_states`). Atomics on the GPU would add in a different order on each run. So the GPU
+  path adds them in a fixed tree, the same on every run. Its last bits may still differ from the CPU's. Until that is
+  agreed to be acceptable, `DOUBLE` sums stay on the CPU.
+- **Overflow errors.** Where the CPU raises an error on overflow (a `CAST` that does not fit; not `SUM`, which widens
+  its result), the GPU sets a flag in its results and the query reruns that pipeline on the CPU to
+  raise the same error.
+
+### 5.5 Kernels, by step
+
+| Kernel | What it does |
+|---|---|
+| `decode_*` (device functions, not kernels) | uncompressed, constant, bit-packed with frame of reference, RLE: the row's value from the block at a given offset. Bit-packing runs 32 values per group, a good fit for 32-wide subgroups |
+| `filter_project_aggregate` | per row: decode the columns used, evaluate the filter and projections (a small expression program, interpreted from parameters, as a GPU-side stack machine; generated source per query is a later choice), add into the thread's states |
+| `aggregate_perfect` | groups by slot in threadgroup memory: one table per threadgroup when the groups fit (the experiment's `group_local`), per-thread partials for a handful of groups (Q1 has 4) |
+| `reduce_partials` | adds up threadgroups' partials in a fixed order |
+
+## 6. Steps
+
+Each step is a phase on its own branch, with a measurement at the end that decides whether the next one starts.
+
+| Step | What | Where | Gate to go on |
+|---|---|---|---|
+| **G0** | Redo the experiment from Rust: `objc2-metal` on the laptop, `ash` on the box's iGPU and on lavapipe. Measure bandwidth, dispatch latency, the cost of `newBufferWithBytesNoCopy` and of a Vulkan import, and a kernel that decodes bit-packed blocks | laptop, box | Rust reaches the Swift numbers on Metal; Vulkan gives right answers on both box devices |
+| **G1** | `pintaildb-gpu`: backends, registered regions, the kernels of §5.5 on flat typed buffers; tests against the CPU | laptop, box | every kernel matches the CPU on random inputs and edge cases |
+| **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results |
+| **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why |
+| **G4** | Vulkan: the buffer manager's block provider (§5.2), the same operator on Linux and Windows | box (RADV, lavapipe) | right answers; times recorded but not a gate, as the box's iGPU is small |
+| **G5** | Wider coverage: NULLs (validity bitmaps), more types, hash GROUP BY with a table in device memory (the experiment's `group_global`) for groups the perfect hash does not cover | laptop, box | each piece gains on the laptop or is not merged |
+| **G6** | CPU and GPU together: the GPU as one more worker, taking runs of row groups from the same morsel queue as the CPU threads | laptop | gains over G3 alone. They share memory bandwidth, so this may give little |
+
+## 7. Settings and how a user sees it
+
+- `SET gpu = 'auto' | 'off' | 'force'`. `auto` (default once released) uses the GPU for a pipeline when it can run
+  all of it and the scan has more than a threshold of rows (several million; set from G3's measurements, as the 0.2–0.4
+  ms per command buffer is lost below that). `force` uses it wherever it can, for tests.
+- `pintaildb_gpus()` lists the devices found: name, API, shared memory or not, and whether PintailDB would use it.
+- `EXPLAIN` shows `GPU_AGGREGATE` with the scan, filters and aggregates it covers; `EXPLAIN ANALYZE` adds GPU time and
+  batches.
+- A device that fails (driver error, lost device) turns the GPU off for the process with one warning, and the
+  pipeline reruns on the CPU.
+
+## 8. Testing
+
+- Kernel tests in `pintaildb-gpu` compare each backend with the CPU on random data, all supported types, the minimum
+  and maximum of each, and empty and one-row batches.
+- A corpus mode, `PINTAILDB_GPU=force`, as the forced-exchange mode of `DISTRIBUTED.md`: the whole corpus runs with the
+  GPU taking every pipeline it can, and results must match.
+- Where tests run: Metal tests on the laptop (`tools/remote.sh --local`, as the box is Linux); Vulkan tests on the box
+  against both the iGPU and lavapipe. CI's Ubuntu runners have no GPU but can install lavapipe (`mesa-vulkan-drivers`),
+  so the Vulkan kernels and `force` mode can run there too.
+- Miri does not run GPU code; the crate's own safe code is tested as usual.
+
+## 9. Measuring
+
+- Laptop: TPC-H Q1 and Q6 at SF1 and SF10 against the CPU path of the same build (`SET gpu = 'off'`), at 1, 4 and 8
+  threads, with `tpch-timing` as for other phases.
+- Box: the same with `box.sh`, as its own set of numbers. Expected: the iGPU loses to the CPU. If it does not, that is
+  worth knowing.
+- Laptops with large iGPUs (AMD Ryzen AI, Intel Lunar Lake): no machine at hand. When G4 is done, a cloud instance or a
+  borrowed laptop runs `tpch-timing` once; until then this design claims no gain for Intel or AMD.
+
+## 10. Discrete GPUs later
+
+Nothing here stops a discrete card later: `GpuInfo::shared_memory` is false for one, and the planner then does not
+offer it. To use one, the Vulkan backend (which runs on the box's RTX 5060 Ti too) would add copies to VRAM and, to make
+them pay, keep hot columns resident there across queries, with the buffer manager knowing which blocks have a copy in
+VRAM. That is a cache design of its own, and a measurement on the box would come first.
+
+## 11. Decisions needed
+
+1. The `unsafe` exception for `crates/pintaildb-gpu`, FFI boundary only (§5.1), before G1.
+2. Whether a `DOUBLE` sum whose last bits differ from the CPU's is acceptable (§5.4); until then `DOUBLE` sums stay on
+   the CPU.
+3. Whether the gate of G3 (1.5x on Q1 and Q6 at SF10) is the right bar to go on with G4 onwards.
