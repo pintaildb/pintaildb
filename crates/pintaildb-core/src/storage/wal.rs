@@ -761,13 +761,20 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
     })
 }
 
-fn read_log(path: &Path) -> Result<Option<Vec<u8>>> {
+/// The log of the database at `path` whose name ends in `suffix`, whole, if there is one and it isn't empty.
+fn read_log(path: &Path, suffix: &str, buffer: &BufferManager) -> Result<Option<Vec<u8>>> {
+    let path = &with_suffix(path, suffix);
     let text = path.to_string_lossy();
     if pintaildb_common::file_system::is_remote(&text) {
         // the log of a remote database, if its file system has one (`FileExists`, then the whole of it)
         use crate::execution::file_system as files;
         return match files::file_stats(&text) {
-            Some(stats) if stats.size > 0 => files::read_file(&text, files::Compression::Uncompressed).map(Some),
+            Some(stats) if stats.size > 0 => match buffer.block_manager().disk_cache() {
+                Some(cache) if cache.enabled() => {
+                    read_log_cached(&text, suffix.trim_start_matches('.'), cache).map(Some)
+                }
+                _ => files::read_file(&text, files::Compression::Uncompressed).map(Some),
+            },
             _ => Ok(None),
         };
     }
@@ -777,6 +784,39 @@ fn read_log(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Error::new(ErrorKind::Io, format!("{}: {error}", path.display()))),
     }
+}
+
+/// The remote log at `url`: from the disk cache of its database's blocks, where it is `name`, if that has the version
+/// the file system has now, otherwise read from there and put in the cache.
+fn read_log_cached(url: &str, name: &str, cache: &super::remote_block_cache::RemoteBlockFile) -> Result<Vec<u8>> {
+    use crate::execution::file_system as files;
+    use pintaildb_common::file_system::{FileSystem, OpenFlags};
+    let handle = files::file_system().open(url, OpenFlags::READ, &*files::opener())?;
+    let version = super::remote_block_cache::version_of(&*handle);
+    if let Some(log) = version.as_ref().and_then(|version| cache.get_log(name, url, version)) {
+        return Ok(log);
+    }
+    let mut log = vec![0; usize::try_from(handle.size()?).unwrap_or(usize::MAX)];
+    let mut done = 0;
+    while done < log.len() {
+        match handle.read_at(&mut log[done..], done as u64)? {
+            // never a part of it: replay would take that for what a crash left
+            0 => {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!(
+                        "Could not read all of \"{url}\": it ends after {done} of {} bytes",
+                        log.len()
+                    ),
+                ));
+            }
+            read => done += read,
+        }
+    }
+    if let Some(version) = version {
+        cache.put_log(name, url, &version, &log);
+    }
+    Ok(log)
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -807,7 +847,7 @@ fn replay_log(
             return Err(corrupt("WAL checkpoint marker must be at the end of the WAL"));
         }
         let clean = marker.block_pointer == buffer.block_manager().header().meta_block;
-        let checkpoint_log = read_log(&with_suffix(path, ".wal.checkpoint"))?;
+        let checkpoint_log = read_log(path, ".wal.checkpoint", buffer)?;
         match (checkpoint_log, clean) {
             (None, true) => return Ok(Vec::new()),
             (None, false) => {}
@@ -829,7 +869,7 @@ fn replay_log(
 /// (`abort_on_wal_failure`), a torn log is an error rather than what a crash left.
 pub(super) fn read_records(path: &Path, buffer: &BufferManager, abort: bool) -> Result<Vec<Record>> {
     let wal = with_suffix(path, ".wal");
-    let Some(data) = read_log(&wal)? else {
+    let Some(data) = read_log(path, ".wal", buffer)? else {
         return Ok(Vec::new());
     };
     let file = FileState::of(buffer);
@@ -860,7 +900,7 @@ pub enum ReplayedLog {
 
 /// [`ReplayedLog`] of the log of the file at `path`.
 pub(super) fn replayed_end(path: &Path, buffer: &BufferManager) -> Result<ReplayedLog> {
-    let Some(data) = read_log(&with_suffix(path, ".wal"))? else {
+    let Some(data) = read_log(path, ".wal", buffer)? else {
         return Ok(ReplayedLog::None);
     };
     let header = buffer.block_manager().header();
@@ -871,7 +911,7 @@ pub(super) fn replayed_end(path: &Path, buffer: &BufferManager) -> Result<Replay
     let clean = scanned
         .checkpoint
         .is_some_and(|(marker, _)| marker.block_pointer == header.meta_block);
-    if clean && read_log(&with_suffix(path, ".wal.checkpoint"))?.is_none() {
+    if clean && read_log(path, ".wal.checkpoint", buffer)?.is_none() {
         return Ok(ReplayedLog::Checkpointed);
     }
     Ok(ReplayedLog::Ends(scanned.committed_end as u64, scanned.version))

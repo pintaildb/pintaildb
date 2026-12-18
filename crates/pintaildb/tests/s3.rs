@@ -517,20 +517,19 @@ fn remote_database_blocks_are_cached_on_local_disk() {
     assert_eq!(cached, sum);
     assert!(read > 0);
     assert_eq!(scan(&on), (sum.clone(), 0));
-    let folders = || {
+    // a folder for each version of a file, beside the count of their bytes
+    let folder_paths = || -> Vec<std::path::PathBuf> {
         std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
             .unwrap()
-            .count()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect()
     };
+    let folders = || folder_paths().len();
     assert_eq!(folders(), 1);
 
     // a block damaged on disk is read from the server again, and kept again
-    let folder = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let folder = folder_paths().remove(0);
     let mut damaged = 0;
     for entry in std::fs::read_dir(&folder).unwrap() {
         let path = entry.unwrap().path();
@@ -578,10 +577,9 @@ fn remote_database_blocks_are_cached_on_local_disk() {
     assert!(scan(&small).1 > 0);
     let read = scan(&small).1;
     assert!(read > 0, "the blocks past the limit are read from the server");
-    let kept = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
-        .unwrap()
-        .flatten()
-        .map(|entry| std::fs::read_dir(entry.path()).unwrap().count())
+    let kept = folder_paths()
+        .iter()
+        .map(|folder| std::fs::read_dir(folder).unwrap().count())
         .sum::<usize>();
     assert!(kept > 1, "what fits is kept: {kept} files");
 
@@ -604,6 +602,167 @@ fn remote_database_blocks_are_cached_on_local_disk() {
     );
     assert!(error(&mut connection, "SET remote_block_cache_max_size = 'lots'").contains("Memory must have a number"));
     drop((connection, database));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_log_of_a_remote_database_is_cached_on_local_disk() {
+    let dir = std::env::temp_dir().join(format!("pintail-remote-wal-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("x.pintaildb");
+    let log = dir.join("x.pintaildb.wal");
+    // a checkpointed row, then rows only the log has, and more of them, with the database file the same
+    let (file, data, grown) = {
+        let database = Database::open(path.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        let mut run = |sql: &str| {
+            connection.query(sql).unwrap();
+            std::fs::read(&log).unwrap_or_default()
+        };
+        run("CREATE TABLE t (i BIGINT, s VARCHAR); INSERT INTO t VALUES (-1, 'x'); CHECKPOINT");
+        let data = run("INSERT INTO t SELECT i, md5(i::VARCHAR) FROM range(5000) r(i)");
+        let grown = run("INSERT INTO t SELECT i, md5(i::VARCHAR) FROM range(5000, 10000) r(i)");
+        (std::fs::read(&path).unwrap(), data, grown)
+    };
+    let size = data.len();
+    assert!(size > 100_000 && grown.len() > size, "{size}, {}", grown.len());
+    let server = TestServer::start();
+    server.put("db/x.pintaildb", file);
+    server.put("db/x.pintaildb.wal", data);
+    let url = server.url("db/x.pintaildb");
+    let cache = dir.join("cache");
+    // the rows a new instance finds, and the bytes it got from the server
+    let bytes = || server.behaviour.body_bytes.load(Ordering::SeqCst);
+    let open = |on: bool| {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        if on {
+            connection
+                .query(&format!("SET remote_block_cache_directory = '{}'", cache.display()))
+                .unwrap();
+        }
+        let before = bytes();
+        connection.query(&format!("ATTACH '{url}' AS r")).unwrap();
+        let found = text(&mut connection, "SELECT count(*) || ' ' || sum(i) FROM r.t");
+        (found, bytes() - before)
+    };
+    let expected = "5001 12497499";
+    for on in [false, true] {
+        let (found, read) = open(on);
+        assert_eq!(found, expected);
+        assert!(read > size);
+    }
+    let (found, read) = open(true);
+    assert_eq!(found, expected);
+    assert!(read < size, "the log is not read again: {read} of {size}");
+
+    // a copy cut short would replay as a log a crash cut off, without its last rows: it is read again
+    let folder = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    let cached = folder.join("wal");
+    let whole = std::fs::read(&cached).unwrap();
+    std::fs::write(&cached, &whole[..whole.len() / 2]).unwrap();
+    let (found, read) = open(true);
+    assert_eq!(found, expected);
+    assert!(read > size);
+    assert_eq!(std::fs::read(&cached).unwrap(), whole);
+
+    // the log grows, its database file the same: the new log is read, and takes the old one's place
+    let larger = grown.len();
+    server.put("db/x.pintaildb.wal", grown);
+    let (found, read) = open(true);
+    assert_eq!(found, "10001 49994999");
+    assert!(read > larger);
+    let (found, read) = open(true);
+    assert_eq!(found, "10001 49994999");
+    assert!(read < size, "{read}");
+    // so is one of the same size with another ETag
+    server
+        .behaviour
+        .etags
+        .lock()
+        .unwrap()
+        .insert("/db/x.pintaildb.wal".to_string(), "\"v2\"".to_string());
+    assert!(open(true).1 > larger);
+    assert!(open(true).1 < size);
+
+    // the log is emptied: the cached one is not replayed
+    server.put("db/x.pintaildb.wal", Vec::new());
+    assert_eq!(open(true).0, "1 -1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_disk_cache_of_remote_databases_is_listed() {
+    let dir = std::env::temp_dir().join(format!("pintail-remote-cache-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("x.pintaildb");
+    let server = TestServer::start();
+    // of the file as it is served: closing the database checkpoints it
+    let size;
+    {
+        let database = Database::open(path.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE t AS SELECT range AS i FROM range(1000); CHECKPOINT; INSERT INTO t VALUES (-1)")
+            .unwrap();
+        let file = std::fs::read(&path).unwrap();
+        size = file.len();
+        server.put("a.pintaildb", file.clone());
+        server.put("b.pintaildb", file);
+        let log = std::fs::read(dir.join("x.pintaildb.wal")).unwrap();
+        server.put("b.pintaildb.wal", log);
+    }
+    let cache = dir.join("cache");
+    let on = format!("SET remote_block_cache_directory = '{}'", cache.display());
+    let connect = |sql: &str| {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        connection.query(sql).unwrap();
+        (database, connection)
+    };
+    let count = "SELECT count(*) FROM pintaildb_remote_block_cache()";
+    let paths = "SELECT string_agg(path, ' ' ORDER BY path) FROM pintaildb_remote_block_cache()";
+    let (a, b) = (server.url("a.pintaildb"), server.url("b.pintaildb"));
+    {
+        // nothing while the cache is off, or empty
+        let (_database, mut connection) = connect("SELECT 1");
+        assert_eq!(text(&mut connection, count), "0");
+        connection.query(&on).unwrap();
+        assert_eq!(text(&mut connection, count), "0");
+        for (url, name) in [(&a, "a"), (&b, "b")] {
+            connection.query(&format!("ATTACH '{url}' AS {name}")).unwrap();
+            text(&mut connection, &format!("SELECT sum(i) FROM {name}.t"));
+        }
+        assert_eq!(text(&mut connection, paths), format!("{a} {b}"));
+        // a's has no log; the sizes are those of the files in their folders
+        assert_eq!(
+            text(
+                &mut connection,
+                &format!(
+                    "SELECT string_agg(concat_ws(',', etag, file_size = {size}, blocks > 0, \
+                     block_bytes = blocks * 262144, log_bytes > 0, last_used > now() - INTERVAL 1 HOUR, \
+                     starts_with(directory, '{}')), ' ' ORDER BY path) FROM pintaildb_remote_block_cache()",
+                    cache.display()
+                )
+            ),
+            "\"v1\",true,true,true,false,true,true \"v1\",true,true,true,true,true,true"
+        );
+    }
+    // a later instance lists them all, right after the SET
+    let (_database, mut connection) = connect(&on);
+    assert_eq!(text(&mut connection, paths), format!("{a} {b}"));
+    // without external access, only the files it has attached: the folder may be shared
+    connection
+        .query(&format!("ATTACH '{a}' AS a; SET enable_external_access = false"))
+        .unwrap();
+    assert_eq!(text(&mut connection, paths), a);
+    drop((connection, _database));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2702,4 +2861,37 @@ fn a_cache_that_does_not_validate_reads_cached_files_without_opening_them() {
     assert_eq!(text(&mut connection, &queries[0].0), "199990000");
     assert!(b.heads.swap(0, Ordering::SeqCst) > 0);
     assert_eq!(b.gets.swap(0, Ordering::SeqCst), 0);
+}
+
+#[test]
+fn workers_in_the_process_read_s3_as_the_session_does() {
+    use pintaildb_core::execution::exchange::forced::with_forced_partitions;
+    let server = TestServer::start();
+    server.put("bucket/a.csv", b"g,i\n1,10\n2,20\n1,30\n".to_vec());
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let workers = std::sync::Arc::new(database.local_workers(2, 2));
+    connection.set_workers(Some(workers.clone()));
+    // settings of this session alone
+    connection
+        .query(&format!(
+            "SET s3_access_key_id = 'key'; SET s3_secret_access_key = 'secret'; SET s3_region = 'eu-west-1'; \
+             SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'",
+            server.port
+        ))
+        .unwrap();
+    let sum = with_forced_partitions(Some(3), || {
+        text(
+            &mut connection,
+            "SELECT string_agg(g || '=' || n, ',' ORDER BY g) FROM (SELECT g, sum(i) AS n FROM 's3://bucket/a.csv' \
+             GROUP BY g)",
+        )
+    });
+    assert_eq!(sum, "1=40,2=20");
+    assert!(workers.envelopes_sent() > 0);
 }

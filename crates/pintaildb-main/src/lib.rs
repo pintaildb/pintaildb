@@ -726,14 +726,18 @@ impl DatabaseInstance {
         threads: usize,
     ) -> pintaildb_core::execution::exchange::workers::LocalWorkers {
         use pintaildb_core::execution::exchange::{InMemoryTransport, forced::forced_encoding, workers::LocalWorkers};
-        let workers = (0..count).map(|_| self.fragment_worker(threads)).collect();
+        let workers = (0..count).map(|_| self.fragment_worker(threads, None)).collect();
         LocalWorkers::new(workers, Arc::new(InMemoryTransport::encoded(forced_encoding())))
     }
 
     /// A worker that runs fragments on `threads` threads: it finds tables in the committed catalogs of this database
-    /// and those attached to it, reads files with its file system at the default settings, takes memory from its
+    /// and those attached to it, reads files with what `files` gives, or as the query's statement does, takes memory from its
     /// buffer pool, and spills where it spills. It holds the database only weakly, as what uses the worker holds it.
-    pub fn fragment_worker(self: &Arc<Self>, threads: usize) -> pintaildb_core::execution::exchange::workers::Worker {
+    pub fn fragment_worker(
+        self: &Arc<Self>,
+        threads: usize,
+        files: Option<pintaildb_core::execution::exchange::workers::WorkerFiles>,
+    ) -> pintaildb_core::execution::exchange::workers::Worker {
         use pintaildb_core::execution::temporary::{QueryMemory, forced_spill_from_environment, parse_setting_bytes};
         let db = Arc::downgrade(self);
         let tables: pintaildb_core::planner::fragment::TableLookup =
@@ -768,10 +772,7 @@ impl DatabaseInstance {
                 memory.set_force_spill(forced_spill_from_environment());
                 memory
             }),
-            files: Some(pintaildb_core::execution::file_system::StatementFiles::new(
-                self.file_system.clone(),
-                Arc::new(pintaildb_common::file_system::NoOpener),
-            )),
+            files,
         }
     }
 
@@ -3470,6 +3471,43 @@ impl ClientContext {
                         .information()
                         .into_iter()
                         .map(|block| (block.path, block.nr_bytes, block.location, block.loaded, block.spilled))
+                        .collect()
+                })
+            }),
+            remote_block_cache: Some({
+                let db = self.home.clone();
+                let directory = self.setting("remote_block_cache_directory");
+                let max_size = self.setting("remote_block_cache_max_size");
+                let all = settings::external_access_enabled(&self.home.settings.read(), &self.settings);
+                Arc::new(move || {
+                    // the settings as they are now: the pool has those of the last query that ran
+                    configure_remote_block_cache(&db.buffer_pool, directory.clone(), max_size.clone());
+                    // the folder may be shared with other databases, whose files a client without external access
+                    // is not told of: only those it has attached
+                    let attached = |url: &str| {
+                        let is = |database: &DatabaseInstance| {
+                            database
+                                .file
+                                .as_ref()
+                                .is_some_and(|file| file.path.to_string_lossy() == url)
+                        };
+                        is(&db) || db.attached.read().values().any(|database| is(database))
+                    };
+                    db.buffer_pool
+                        .remote_block_cache()
+                        .files()
+                        .into_iter()
+                        .filter(|file| all || attached(&file.url))
+                        .map(|file| pintaildb_core::planner::binder::RemoteBlockCacheRow {
+                            path: file.url,
+                            etag: file.etag,
+                            file_size: file.size,
+                            blocks: file.blocks,
+                            block_bytes: file.block_bytes,
+                            log_bytes: file.log_bytes,
+                            last_used: file.last_used,
+                            directory: file.folder.to_string_lossy().into_owned(),
+                        })
                         .collect()
                 })
             }),

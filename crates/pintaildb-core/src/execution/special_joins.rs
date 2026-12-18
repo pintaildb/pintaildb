@@ -2,15 +2,15 @@
 // and the MARK handling of physical_hash_join.cpp @ rust-port-baseline
 //
 //! The joins that are not about pairs of equal keys: ASOF, POSITIONAL and MARK. They keep the
-//! right side's rows and work row by row: the morsel-wise versions come with Phase 8.
+//! right side's rows. ASOF and MARK work row by row: the morsel-wise versions come with Phase 8.
 
 use super::expression_executor::execute;
 use super::join::PhysicalJoin;
 use super::physical::{
-    OperatorResult, OperatorState, PhysicalEmptyResult, PhysicalOperator, SourceState, check_buffered,
-    check_buffered_rows, group_keys,
+    OperatorResult, OperatorState, PhysicalEmptyResult, PhysicalOperator, SourceState, check_buffered_rows, group_keys,
 };
-use super::temporary::Buffered;
+use super::result_collection::{Gatherer, ResultCollection};
+use super::temporary::{Buffered, OperatorMemory};
 use crate::execution::LocalSinkState;
 use crate::planner::expression::BoundExpr;
 use crate::planner::logical::JoinCondition;
@@ -20,11 +20,12 @@ use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{RowKeySet, create_row_keys};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn row_values(chunk: &DataChunk, row: usize) -> Vec<Value> {
     chunk.columns().iter().map(|c| c.get_value(row)).collect()
@@ -229,14 +230,271 @@ impl PhysicalOperator for PhysicalAsOfJoin {
     }
 }
 
+/// The rows of one side of a join, gathered before the other side runs: in the order one thread would have given them,
+/// in memory while the query's memory lets them be and in a temporary file past that, as a result's are.
+#[derive(Debug)]
+pub struct GatheredSide {
+    types: Vec<LogicalType>,
+    /// `None` where a type has no form in a file: the rows then stay in memory, up to the cap of what does not spill
+    memory: Option<OperatorMemory>,
+    /// what the rows that do not spill take of the memory limit, and how many they are
+    buffered: Buffered,
+    count: AtomicUsize,
+    /// what one thread gathers on its own, whose rows come first, and what threads gathered, by morsel
+    serial: Mutex<Option<SideRows>>,
+    morsels: Mutex<Vec<(usize, ResultCollection)>>,
+}
+
+/// What a thread gathers.
+enum SideRows {
+    Spilling(Gatherer),
+    Memory(Vec<(usize, ColumnDataCollection)>),
+}
+
+impl std::fmt::Debug for SideRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SideRows")
+    }
+}
+
+impl GatheredSide {
+    fn new(types: Vec<LogicalType>) -> Self {
+        let spills = crate::storage::log_writer::can_serialize(&types);
+        Self {
+            types,
+            memory: spills.then(|| OperatorMemory::new(MemoryTag::ColumnData)),
+            buffered: Buffered::new(MemoryTag::ColumnData),
+            count: AtomicUsize::new(0),
+            serial: Mutex::default(),
+            morsels: Mutex::default(),
+        }
+    }
+
+    fn new_rows(&self) -> SideRows {
+        match self.memory {
+            Some(_) => SideRows::Spilling(Gatherer::default()),
+            None => SideRows::Memory(Vec::new()),
+        }
+    }
+
+    fn append(&self, rows: &mut SideRows, batch: usize, chunk: &DataChunk) -> Result<()> {
+        match rows {
+            SideRows::Spilling(gatherer) => gatherer.append(
+                batch,
+                chunk,
+                self.memory.as_ref().expect("a side that spills has its memory"),
+            ),
+            SideRows::Memory(morsels) => {
+                if morsels.last().is_none_or(|(last, _)| *last != batch) {
+                    morsels.push((batch, ColumnDataCollection::new(self.types.clone())));
+                }
+                self.buffered.add_chunk(chunk);
+                morsels.last_mut().expect("just pushed").1.append(chunk);
+                let count = self.count.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+                check_buffered_rows(&self.types, count)
+            }
+        }
+    }
+
+    fn append_serial(&self, chunk: &DataChunk) -> Result<()> {
+        let mut serial = self.serial.lock();
+        self.append(serial.get_or_insert_with(|| self.new_rows()), 0, chunk)
+    }
+
+    fn finish_rows(&self, rows: SideRows) -> Result<Vec<(usize, ResultCollection)>> {
+        match rows {
+            SideRows::Spilling(gatherer) => gatherer.finish(&self.types),
+            SideRows::Memory(morsels) => Ok(morsels.into_iter().map(|(batch, rows)| (batch, rows.into())).collect()),
+        }
+    }
+
+    /// Takes what a thread gathered.
+    fn combine(&self, rows: SideRows) -> Result<()> {
+        let morsels = self.finish_rows(rows)?;
+        self.morsels.lock().extend(morsels);
+        Ok(())
+    }
+
+    /// All rows, in order.
+    fn finish(&self) -> Result<ResultCollection> {
+        let mut result = ResultCollection::new(self.types.clone());
+        if let Some(serial) = self.serial.lock().take() {
+            for (_, rows) in self.finish_rows(serial)? {
+                result.combine(rows);
+            }
+        }
+        let mut morsels = std::mem::take(&mut *self.morsels.lock());
+        morsels.sort_by_key(|(batch, _)| *batch);
+        for (_, rows) in morsels {
+            result.combine(rows);
+        }
+        Ok(result)
+    }
+}
+
 /// `PhysicalPositionalJoin`: the rows of both sides, side by side, in order. The shorter side
-/// runs out into NULLs.
+/// runs out into NULLs. The right side is gathered first, by all threads; each left chunk then keeps its
+/// columns and gets the next right rows copied beside them.
 #[derive(Debug)]
 pub struct PhysicalPositionalJoin {
-    pub types: Vec<LogicalType>,
-    pub children: Vec<Box<dyn PhysicalOperator>>,
-    pub rows: Mutex<Vec<Vec<Value>>>,
-    pub position: Mutex<usize>,
+    types: Vec<LogicalType>,
+    children: Vec<Box<dyn PhysicalOperator>>,
+    gathered: GatheredSide,
+    right: Mutex<PositionalReader>,
+}
+
+/// The right side of a positional join and how far the left side has read it.
+#[derive(Debug, Default)]
+struct PositionalReader {
+    /// from `finalize` on
+    rows: Option<ResultCollection>,
+    /// the chunk after the cursor's
+    next: usize,
+    cursor: RowCursor,
+}
+
+impl PositionalReader {
+    /// The cursor, and what reads the chunks after its own.
+    fn parts(&mut self) -> (&mut RowCursor, impl FnMut() -> Result<Option<DataChunk>>) {
+        let (rows, next) = (self.rows.as_ref(), &mut self.next);
+        (&mut self.cursor, move || {
+            let Some(rows) = rows.filter(|rows| *next < rows.chunk_count()) else {
+                return Ok(None);
+            };
+            *next += 1;
+            Ok(Some(rows.chunk(*next - 1)?.into_owned()))
+        })
+    }
+}
+
+/// Where a side of a positional join or scan is in its rows, which come in chunks of any size.
+#[derive(Debug, Default)]
+struct RowCursor {
+    /// the chunk the next row is in, and its row there
+    current: Option<DataChunk>,
+    offset: usize,
+}
+
+impl RowCursor {
+    /// The rows left of the current chunk, after reading the next one if it has none; 0 at the end of the side.
+    fn rest(&mut self, next: &mut dyn FnMut() -> Result<Option<DataChunk>>) -> Result<usize> {
+        loop {
+            let rest = self.current.as_ref().map_or(0, |chunk| chunk.len() - self.offset);
+            if rest > 0 {
+                return Ok(rest);
+            }
+            pintaildb_common::interrupt::check()?;
+            self.offset = 0;
+            self.current = next()?;
+            if self.current.is_none() {
+                return Ok(0);
+            }
+        }
+    }
+
+    /// The next `count` rows as columns of `types`, with NULLs where the side has run out. Rows that are a whole
+    /// chunk keep its vectors; others are copied.
+    fn take(
+        &mut self,
+        types: &[LogicalType],
+        count: usize,
+        next: &mut dyn FnMut() -> Result<Option<DataChunk>>,
+    ) -> Result<Vec<Vector>> {
+        let rest = self.rest(next)?;
+        if rest == 0 {
+            return Ok(types.iter().map(|t| Vector::constant_null(t.clone())).collect());
+        }
+        if rest == count && self.offset == 0 {
+            return Ok(self.current.take().expect("rows are left").into_columns());
+        }
+        let mut columns: Vec<Vector> = types.iter().map(|t| Vector::new(t.clone(), count)).collect();
+        let mut filled = 0;
+        while filled < count {
+            let take = self.rest(next)?.min(count - filled);
+            if take == 0 {
+                break;
+            }
+            let chunk = self.current.as_ref().expect("rows are left");
+            for (column, source) in columns.iter_mut().zip(chunk.columns()) {
+                column.copy_range_from(source, self.offset, take, filled, StringCopy::Reference);
+            }
+            filled += take;
+            self.offset += take;
+        }
+        for column in columns.iter_mut() {
+            (filled..count).for_each(|row| column.set_null(row, true));
+        }
+        Ok(columns)
+    }
+}
+
+/// `PhysicalPositionalScan`: a positional join whose sides are all scans of tables, read side by side by one thread
+/// without gathering either.
+#[derive(Debug)]
+pub struct PhysicalPositionalScan {
+    types: Vec<LogicalType>,
+    /// the scans, which run inside this operator and are no children of it, as in C++
+    tables: Vec<Box<dyn PhysicalOperator>>,
+}
+
+impl PhysicalOperator for PhysicalPositionalScan {
+    fn name(&self) -> &'static str {
+        "POSITIONAL_SCAN"
+    }
+    fn types(&self) -> &[LogicalType] {
+        &self.types
+    }
+    fn is_source(&self) -> bool {
+        true
+    }
+    fn source_state(&self) -> SourceState {
+        let sides: Vec<(SourceState, RowCursor)> = self
+            .tables
+            .iter()
+            .map(|table| (table.source_state(), RowCursor::default()))
+            .collect();
+        Box::new(sides)
+    }
+    fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
+        let sides: &mut Vec<(SourceState, RowCursor)> = state.downcast_mut().expect("positional scan state");
+        let mut count = 0;
+        for (table, (state, cursor)) in self.tables.iter().zip(sides.iter_mut()) {
+            count = count.max(cursor.rest(&mut || table.get_data(state))?);
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        let mut columns = Vec::with_capacity(self.types.len());
+        for (table, (state, cursor)) in self.tables.iter().zip(sides.iter_mut()) {
+            columns.extend(cursor.take(table.types(), count, &mut || table.get_data(state))?);
+        }
+        Ok(Some(DataChunk::from_columns(columns, count)))
+    }
+}
+
+/// The operator of a positional join (`CreatePlan(LogicalPositionalJoin)`).
+pub fn positional_join(types: Vec<LogicalType>, children: Vec<Box<dyn PhysicalOperator>>) -> Box<dyn PhysicalOperator> {
+    if children
+        .iter()
+        .all(|child| matches!(child.name(), "TABLE_SCAN" | "POSITIONAL_SCAN"))
+    {
+        return Box::new(PhysicalPositionalScan {
+            types,
+            tables: children,
+        });
+    }
+    Box::new(PhysicalPositionalJoin::new(types, children))
+}
+
+impl PhysicalPositionalJoin {
+    pub fn new(types: Vec<LogicalType>, children: Vec<Box<dyn PhysicalOperator>>) -> Self {
+        Self {
+            gathered: GatheredSide::new(children[1].types().to_vec()),
+            types,
+            children,
+            right: Mutex::default(),
+        }
+    }
 }
 
 impl PhysicalOperator for PhysicalPositionalJoin {
@@ -256,25 +514,33 @@ impl PhysicalOperator for PhysicalPositionalJoin {
         1
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        let mut rows = self.rows.lock();
-        rows.extend((0..chunk.len()).map(|row| row_values(chunk, row)));
-        check_buffered_rows(self.children[1].types(), rows.len())
+        self.gathered.append_serial(chunk)
+    }
+    fn parallel_sink(&self) -> bool {
+        true
+    }
+    fn local_sink_state(&self) -> LocalSinkState {
+        Box::new(self.gathered.new_rows())
+    }
+    fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        let rows = local.downcast_mut().expect("positional join local state");
+        self.gathered.append(rows, batch, chunk)
+    }
+    fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        self.gathered
+            .combine(*local.downcast().expect("positional join local state"))
+    }
+    fn finalize(&self) -> Result<()> {
+        self.right.lock().rows = Some(self.gathered.finish()?);
+        Ok(())
     }
     fn execute_stateful(&self, input: &DataChunk, _state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
-        let rows = self.rows.lock();
-        let mut position = self.position.lock();
-        let right_types = self.children[1].types();
-        let mut output = DataChunk::new(&self.types);
-        for row in 0..input.len() {
-            let mut values = row_values(input, row);
-            match rows.get(*position) {
-                Some(right) => values.extend_from_slice(right),
-                None => values.extend(nulls(right_types)),
-            }
-            *position += 1;
-            output.append_row(&values)?;
-        }
-        Ok((output, OperatorResult::NeedMoreInput))
+        let count = input.len();
+        let mut reader = self.right.lock();
+        let (cursor, mut next) = reader.parts();
+        let mut columns = input.columns().to_vec();
+        columns.extend(cursor.take(&self.types[columns.len()..], count, &mut next)?);
+        Ok((DataChunk::from_columns(columns, count), OperatorResult::NeedMoreInput))
     }
     fn has_unmatched_source(&self) -> bool {
         true
@@ -283,16 +549,16 @@ impl PhysicalOperator for PhysicalPositionalJoin {
         Box::new(())
     }
     fn get_data(&self, _state: &mut SourceState) -> Result<Option<DataChunk>> {
-        let rows = self.rows.lock();
-        let mut position = self.position.lock();
-        let mut output = DataChunk::new(&self.types);
-        while *position < rows.len() && output.len() < STANDARD_VECTOR_SIZE {
-            let mut values = nulls(self.children[0].types());
-            values.extend_from_slice(&rows[*position]);
-            output.append_row(&values)?;
-            *position += 1;
+        let mut reader = self.right.lock();
+        let (cursor, mut next) = reader.parts();
+        let rest = cursor.rest(&mut next)?;
+        if rest == 0 {
+            return Ok(None);
         }
-        Ok((!output.is_empty()).then_some(output))
+        let (left, right) = self.types.split_at(self.children[0].types().len());
+        let mut columns: Vec<Vector> = left.iter().map(|t| Vector::constant_null(t.clone())).collect();
+        columns.extend(cursor.take(right, rest, &mut next)?);
+        Ok(Some(DataChunk::from_columns(columns, rest)))
     }
 }
 
@@ -551,12 +817,10 @@ pub struct PhysicalDelimJoin {
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
     pub join: PhysicalJoin,
-    pub left: Mutex<ColumnDataCollection>,
-    /// the left rows threads gathered, by the morsel they came from
-    left_batches: Mutex<Vec<(usize, ColumnDataCollection)>>,
+    /// the left rows as they come in, and all of them once the right side starts
+    gathered: GatheredSide,
+    left: Mutex<ResultCollection>,
     pub delim: Arc<Mutex<ColumnDataCollection>>,
-    /// what the left rows take of the memory limit
-    buffered: Buffered,
 }
 
 /// Where the source is: the left chunk `join` is at, and the state of `join` in that chunk.
@@ -587,15 +851,14 @@ impl PhysicalDelimJoin {
         let stubs = vec![stub(children[0].as_ref()), stub(children[1].as_ref())];
         let mut join = PhysicalJoin::new(types.clone(), join_type, conditions, predicate, stubs);
         join.error_on_multiple_rows = error_on_multiple_rows;
-        let left = Mutex::new(ColumnDataCollection::new(children[0].types().to_vec()));
+        let left_types = children[0].types().to_vec();
         Self {
             types,
             children,
             join,
-            left,
-            left_batches: Mutex::default(),
+            gathered: GatheredSide::new(left_types.clone()),
+            left: Mutex::new(ResultCollection::new(left_types)),
             delim,
-            buffered: Buffered::new(MemoryTag::ColumnData),
         }
     }
 }
@@ -626,10 +889,7 @@ impl PhysicalOperator for PhysicalDelimJoin {
         if input == 1 {
             return self.join.sink(chunk);
         }
-        self.buffered.add_chunk(chunk);
-        let mut left = self.left.lock();
-        left.append(chunk);
-        check_buffered(&left)
+        self.gathered.append_serial(chunk)
     }
     /// `PhysicalLeftDelimJoin::Sink` keeps a collection per thread for the left side, and the right
     /// side is the build of the join, which threads can do.
@@ -640,7 +900,7 @@ impl PhysicalOperator for PhysicalDelimJoin {
         if input == 1 {
             return self.join.local_sink_state();
         }
-        Box::new(Vec::<(usize, ColumnDataCollection)>::new())
+        Box::new(self.gathered.new_rows())
     }
     fn sink_local_input(
         &self,
@@ -652,40 +912,21 @@ impl PhysicalOperator for PhysicalDelimJoin {
         if input == 1 {
             return self.join.sink_local(local, batch, chunk);
         }
-        let batches: &mut Vec<(usize, ColumnDataCollection)> = local.downcast_mut().expect("delim join local state");
-        if batches.last().is_none_or(|(last, _)| *last != batch) {
-            batches.push((batch, ColumnDataCollection::new(self.children[0].types().to_vec())));
-        }
-        self.buffered.add_chunk(chunk);
-        batches.last_mut().expect("just pushed").1.append(chunk);
-        Ok(())
+        let rows = local.downcast_mut().expect("delim join local state");
+        self.gathered.append(rows, batch, chunk)
     }
     fn combine_local_input(&self, input: usize, local: LocalSinkState) -> Result<()> {
         if input == 1 {
             return self.join.combine_local(local);
         }
-        let batches = *local
-            .downcast::<Vec<(usize, ColumnDataCollection)>>()
-            .expect("delim join local state");
-        self.left_batches.lock().extend(batches);
-        Ok(())
+        self.gathered
+            .combine(*local.downcast().expect("delim join local state"))
     }
     fn finish_input(&self, input: usize) -> Result<()> {
         if input != 0 {
             return Ok(());
         }
-        // the rows threads gathered, in the order of their morsels: the order of one thread
-        let mut batches = std::mem::take(&mut *self.left_batches.lock());
-        let mut left = self.left.lock();
-        if !batches.is_empty() {
-            batches.sort_by_key(|(batch, _)| *batch);
-            for (_, rows) in batches {
-                left.combine(rows);
-            }
-            check_buffered(&left)?;
-        }
-        drop(left);
-        let left = self.left.lock();
+        let left = self.gathered.finish()?;
         let types: Vec<LogicalType> = self
             .join
             .conditions
@@ -696,12 +937,12 @@ impl PhysicalOperator for PhysicalDelimJoin {
         let mut seen = RowKeySet::default();
         for index in 0..left.chunk_count() {
             pintaildb_common::interrupt::check()?;
-            let chunk = left.chunk(index);
+            let chunk = left.chunk(index)?;
             let columns = self
                 .join
                 .conditions
                 .iter()
-                .map(|c| execute(&c.left, chunk))
+                .map(|c| execute(&c.left, &chunk))
                 .collect::<Result<Vec<_>>>()?;
             let references: Vec<&Vector> = columns.iter().collect();
             let rows: Vec<u32> = create_row_keys(&references, chunk.len())?
@@ -718,6 +959,7 @@ impl PhysicalOperator for PhysicalDelimJoin {
             distinct.append(&keys);
         }
         *self.delim.lock() = distinct;
+        *self.left.lock() = left;
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
@@ -739,9 +981,8 @@ impl PhysicalOperator for PhysicalDelimJoin {
         while source.chunk < left.chunk_count() {
             // the join can give nothing for chunk after chunk, which the pipeline would not see
             pintaildb_common::interrupt::check()?;
-            let (output, result) = self
-                .join
-                .execute_stateful(left.chunk(source.chunk), &mut source.state)?;
+            let chunk = left.chunk(source.chunk)?;
+            let (output, result) = self.join.execute_stateful(&chunk, &mut source.state)?;
             if result == OperatorResult::NeedMoreInput {
                 source.chunk += 1;
             }

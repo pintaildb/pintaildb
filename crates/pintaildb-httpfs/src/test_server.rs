@@ -221,6 +221,12 @@ impl TestServer {
         self.store(format!("/{name}"), data);
     }
 
+    /// The ETag of the file at `path`.
+    fn etag(&self, path: &str) -> String {
+        let etags = self.behaviour.etags.lock().unwrap();
+        etags.get(path).cloned().unwrap_or_else(|| "\"v1\"".to_string())
+    }
+
     /// The file at `path` now has `data`, a new version of it; the number of that version.
     fn store(&self, path: String, data: Vec<u8>) -> usize {
         let mut versions = self.behaviour.versions.lock().unwrap();
@@ -501,11 +507,12 @@ impl TestServer {
                                      xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
         );
         for (key, size) in &keys[start.min(end)..end] {
+            let etag = self.etag(&format!("{bucket}{key}")).replace('"', "&quot;");
             let key = key.replace(' ', "%20");
             body += &match size {
                 Some(size) => format!(
                     "<Contents><Key>{key}</Key><LastModified>2015-10-21T07:28:00.000Z</LastModified>\
-                     <Size>{size}</Size><ETag>&quot;v1&quot;</ETag></Contents>"
+                     <Size>{size}</Size><ETag>{etag}</ETag></Contents>"
                 ),
                 None => format!("<CommonPrefixes><Prefix>{key}</Prefix></CommonPrefixes>"),
             };
@@ -745,13 +752,7 @@ impl TestServer {
         }
         let short = range.is_some() && b.short_ranges.load(Ordering::SeqCst);
         let if_match = conditions.if_match.filter(|_| !short);
-        let etag = b
-            .etags
-            .lock()
-            .unwrap()
-            .get(path)
-            .cloned()
-            .unwrap_or_else(|| "\"v1\"".to_string());
+        let etag = self.etag(path);
         if let Some(wanted) = if_match
             && wanted != etag
             && !b.ignore_if_match.load(Ordering::SeqCst)

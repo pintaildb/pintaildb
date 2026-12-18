@@ -12,6 +12,7 @@
 //! cluster's CA ([`TlsFiles`]). Without TLS, both listen on loopback addresses only.
 
 mod coordinator;
+mod objects;
 mod security;
 mod service;
 mod stream;
