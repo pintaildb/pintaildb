@@ -41,6 +41,24 @@ pub const DEFAULT_MAX_SIZE: u64 = 10_000_000_000;
 /// each delete one more.
 const EVICT_TO_PERCENT: u64 = 90;
 
+/// What the cache holds of one version of one remote database file: a row of `pintaildb_remote_block_cache()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedRemoteFile {
+    pub url: String,
+    /// its ETag, empty where the file system gave none
+    pub etag: String,
+    /// the size of the remote file
+    pub size: Option<u64>,
+    /// how many of its blocks are cached, and their bytes
+    pub blocks: u64,
+    pub block_bytes: u64,
+    /// the bytes of its cached write-ahead logs
+    pub log_bytes: u64,
+    /// when it was last opened, in microseconds since 1970
+    pub last_used: Option<i64>,
+    pub folder: PathBuf,
+}
+
 /// The disk cache of an instance's remote database blocks, which its buffer pool holds.
 #[derive(Debug)]
 pub struct RemoteBlockCache {
@@ -79,6 +97,22 @@ impl RemoteBlockCache {
     /// where its file system gives no version of it ([`version_of`]).
     pub fn open(self: &Arc<Self>, url: &str, handle: &dyn FileHandle, block_size: usize) -> Option<RemoteBlockFile> {
         Some(self.file(url, format!("{}\n{block_size}", version_of(handle)?)))
+    }
+
+    /// What is in the cache's folder, whichever process put it there, by URL; nothing while the cache is off. What
+    /// another process deletes meanwhile is left out.
+    pub fn files(&self) -> Vec<CachedRemoteFile> {
+        let Some(all) = self.folder() else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = std::fs::read_dir(all)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| cached_file(&entry.path()))
+            .collect();
+        files.sort_by(|a, b| (&a.url, &a.folder).cmp(&(&b.url, &b.folder)));
+        files
     }
 
     /// The blocks of the remote file at `url`, whose `version` (its ETag, modification time, size and block size)
@@ -333,6 +367,40 @@ pub fn version_of(handle: &dyn FileHandle) -> Option<String> {
     Some(format!("{tag}\n{modified}\n{}", handle.size().ok()?))
 }
 
+/// What `folder` holds, if it is the folder of a file: its `meta` is the URL, ETag, modification time and size of the
+/// file, and its block size, a line each ([`version_of`], [`RemoteBlockCache::open`]).
+fn cached_file(folder: &Path) -> Option<CachedRemoteFile> {
+    let path = folder.join("meta");
+    let meta = std::fs::read_to_string(&path).ok()?;
+    let mut lines = meta.lines();
+    let mut file = CachedRemoteFile {
+        url: lines.next()?.to_string(),
+        etag: lines.next().unwrap_or_default().to_string(),
+        size: lines.nth(1).and_then(|size| size.parse().ok()),
+        blocks: 0,
+        block_bytes: 0,
+        log_bytes: 0,
+        last_used: std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|time| i64::try_from(time.as_micros()).ok()),
+        folder: folder.to_path_buf(),
+    };
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let bytes = entry.metadata().map_or(0, |meta| meta.len());
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            file.blocks += 1;
+            file.block_bytes += bytes;
+        } else if matches!(&*name, "wal" | "wal.checkpoint") {
+            file.log_bytes += bytes;
+        }
+    }
+    Some(file)
+}
+
 /// What a cached log starts with: which log it is.
 fn log_head(url: &str, version: &str) -> String {
     format!("{url}\n{version}\n")
@@ -448,6 +516,45 @@ mod tests {
         db.put_log("wal", url, "f", &[7; 1000]);
         assert_eq!(db.get_log("wal", url, "f"), None);
         assert!(db.get(0, 1, 20).is_some() && other.get(0, 1, 20).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_files_in_the_folder_are_listed() {
+        let dir = folder("list");
+        let cache = RemoteBlockCache::new();
+        assert_eq!(cache.files(), []);
+        cache.configure(dir.to_str().unwrap(), DEFAULT_MAX_SIZE);
+        assert_eq!(cache.files(), []);
+        let b = cache.file("s3://b/b.db", "\"tag\"\n17\n1000\n20".to_string());
+        b.put(3, &[1; 40], 20);
+        b.put_log("wal", "s3://b/b.db.wal", "1", &[2; 10]);
+        // one without an ETag
+        cache
+            .file("s3://b/a.db", "\n17\n500\n20".to_string())
+            .put(0, &[1; 20], 20);
+        // what is being written, and what is no file's folder, is not counted
+        std::fs::write(dir.join(FOLDER).join(&b.name).join("9.1.1.tmp"), [0; 20]).unwrap();
+        std::fs::create_dir(dir.join(FOLDER).join("other")).unwrap();
+        let files = cache.files();
+        let seen: Vec<_> = files
+            .iter()
+            .map(|file| (&*file.url, &*file.etag, file.size, file.blocks, file.block_bytes))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("s3://b/a.db", "", Some(500), 1, 20),
+                ("s3://b/b.db", "\"tag\"", Some(1000), 2, 40)
+            ]
+        );
+        assert_eq!(files[0].log_bytes, 0);
+        assert!(files[1].log_bytes > 10 && files[1].last_used.is_some());
+        assert_eq!(files[1].folder, dir.join(FOLDER).join(&b.name));
+        // another process with the same folder sees them too
+        let another = RemoteBlockCache::new();
+        another.configure(dir.to_str().unwrap(), DEFAULT_MAX_SIZE);
+        assert_eq!(another.files(), files);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
