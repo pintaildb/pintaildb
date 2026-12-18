@@ -163,7 +163,11 @@ error passes because a feature is missing.
 - **MERGE INTO** binds a join and gathers its rows; `PhysicalMergeInto` picks an action per row and
   rewrites the table once at the end. A WHEN NOT MATCHED BY SOURCE marker is a cross product of
   the source with one row, which leaves the source's bindings alone.
-- **ASOF, POSITIONAL and MARK joins** are in `execution/special_joins.rs` and work row by row.
+- **ASOF, POSITIONAL and MARK joins** are in `execution/special_joins.rs`. ASOF and MARK work row by row. POSITIONAL
+  gathers its right side on all threads (`GatheredSide`, which spills as results do) and copies it beside the left
+  side's chunks; one thread reads the left side, as in C++.
+- **LATERAL joins** with columns of the left side become delim joins where the right side can be decorrelated
+  (`flatten_lateral` in `planner/subquery.rs`); the others run their right side once per row (`LateralJoin`).
   NEAREST is a lateral join with ORDER BY and LIMIT, as in C++.
 - **USING KEY** keeps one row per key. Aggregates are limited to `min`, `max`, `first`, `last` and
   `any_value`; `sum`, `avg`, `approx_count_distinct` and the rest are not ported.

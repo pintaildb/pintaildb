@@ -5025,6 +5025,7 @@ test/sql/subquery/lateral/lateral_join_macro.test
 test/sql/subquery/lateral/lateral_join_typed_macro.test
 test/sql/subquery/lateral/lateral_large_lists.test
 test/sql/subquery/lateral/lateral_left_join.test
+test/sql/subquery/lateral/lateral_nested_domain_filter.test
 test/sql/subquery/lateral/lateral_null_propagation_shortcut.test
 test/sql/subquery/lateral/lateral_qualify.test
 test/sql/subquery/lateral/lateral_recursive_filter_pushdown.test

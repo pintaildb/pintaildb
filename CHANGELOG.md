@@ -459,6 +459,11 @@
 
 ### Fixes
 
+- A correlated subquery in an ON clause whose own FROM has a subquery that filters a column of the outer query
+  (`EXISTS (SELECT 1 FROM b JOIN (SELECT a.i AS c WHERE a.i > 1) s ON b.k = s.c)`) no longer fails with "Attempted
+  to execute an unresolved column reference".
+- LATERAL joins and POSITIONAL joins keep the side they gather in a temporary file past the memory limit, instead of
+  failing at about 2 GiB.
 - A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
   of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
   Each join puts its columns under new names when it compresses them; the operators above now read the last join's
