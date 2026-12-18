@@ -168,7 +168,7 @@ Every source file, by module.
 | `execution/merge.rs` | `PhysicalMergeInto`: routes each joined row to its first matching MERGE action and rewrites the table once. |
 | `execution/morsel_order.rs` | `MorselOrder`: puts what threads make of the morsels of a pipeline in the order of the morsels. |
 | `execution/metric_catalog.rs` | The profiler metrics listed by `pintaildb_available_metrics()`. |
-| `execution/multi_file.rs` | Virtual columns of multi-file scans (`filename`, `file_row_number`, ...): `VirtualColumn`, `append_virtual_columns`, `bind_virtual_columns`. |
+| `execution/multi_file.rs` | Virtual columns of multi-file scans (`filename`, `file_row_number`, ...): `VirtualColumn`, `append_virtual_columns`, `bind_virtual_columns`; the lazily listed `FileList` of a scan, which a plan fragment writes as the files found and the patterns left. |
 | `execution/ordered_rows.rs` | `OrderedRows`: the rows threads gather from the morsels of a pipeline, in the order one thread would have gathered them. |
 | `execution/parquet.rs` | Parquet reading and writing through the `parquet` crate: `ParquetScanData`, schemas, page pruning, UTF-8 validation, INT96 handling, conversions between Arrow and vectors. |
 | `execution/parquet_int96.rs` | `Int96Columns`: rereads INT96 timestamp columns from their raw day and nanoseconds, detecting out-of-range values. |
