@@ -33,6 +33,9 @@
   external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
   unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
   `enable_external_file_cache = false` turns it off.
+- The first read of a remote Parquet file sends two requests fewer: the checks of its footer asked the server for the
+  footer again, and now use what was already read. Over a slow connection, a query on a small file took about twice
+  as long as it had to.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
@@ -49,6 +52,10 @@
   restarted server does not read them from object storage again. The database's write-ahead log is kept there too,
   and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
   Several processes may share the folder: `remote_block_cache_max_size` is the limit of all of them together.
+- The server reads its `[s3]` `credentials_file` again when S3 refuses its keys, so session tokens that expire can be
+  replaced without a restart. In Rust, `Database::open_remote_refreshed` does this with a function of your own.
+- Opening a remote database read-only with keys that the store refuses gives the store's error. It said that the
+  database does not exist.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the

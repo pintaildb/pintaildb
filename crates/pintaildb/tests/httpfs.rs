@@ -603,3 +603,65 @@ fn a_csv_file_is_asked_for_once() {
     );
     assert_eq!(heads(&server), 1);
 }
+
+#[test]
+fn a_parquet_footer_is_asked_for_once() {
+    let dir = std::env::temp_dir().join(format!("pintaildb-footer-requests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.display().to_string();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // a small file, and one whose footer is longer than what is read ahead of it (16 KiB)
+    let columns: Vec<String> = (0..400).map(|n| format!("i + {n} AS column_{n}")).collect();
+    connection
+        .query(&format!(
+            "COPY (SELECT i FROM range(6000) t(i)) TO '{local}/small.parquet'; \
+             COPY (SELECT {} FROM range(100) t(i)) TO '{local}/wide.parquet'",
+            columns.join(", ")
+        ))
+        .unwrap();
+    let server = TestServer::start();
+    for name in ["small.parquet", "wide.parquet"] {
+        server.put(name, std::fs::read(dir.join(name)).unwrap());
+    }
+    server.put("other.parquet", std::fs::read(dir.join("small.parquet")).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for (name, query, expected) in [
+        ("small.parquet", "SELECT sum(i)", "17997000"),
+        ("wide.parquet", "SELECT sum(column_399)", "44850"),
+    ] {
+        take_requests(&server, "GET");
+        assert_eq!(
+            text(&mut connection, &format!("{query} FROM '{}'", server.url(name))),
+            expected
+        );
+        // the external file cache reads a file this small whole: nothing after asks for a part of it again
+        let gets = take_requests(&server, "GET");
+        let ranges: Vec<_> = gets.iter().map(|headers| header(headers, "range")).collect();
+        assert_eq!(ranges.len(), 1, "{name}: {ranges:?}");
+    }
+
+    // without the cache, the read heads of the open file hold the small file's footer
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET enable_external_file_cache = false").unwrap();
+    take_requests(&server, "GET");
+    let url = server.url("other.parquet");
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM '{url}'")),
+        "17997000"
+    );
+    let gets = take_requests(&server, "GET");
+    let footers = gets
+        .iter()
+        .filter(|headers| {
+            // a read of the last 8 bytes alone
+            header(headers, "range").is_some_and(|range| {
+                let (from, to) = range.trim_start_matches("bytes=").split_once('-').unwrap();
+                to.parse::<u64>().unwrap() - from.parse::<u64>().unwrap() == 7
+            })
+        })
+        .count();
+    assert_eq!(footers, 0, "{gets:?}");
+}

@@ -460,7 +460,8 @@ impl Server {
                 };
                 // its blocks are cached on disk from the start, the catalog's included
                 settings.extend(self.config.remote_block_cache.iter().flat_map(|cache| cache.settings()));
-                Database::open_remote(&entry.path, entry.read_only, settings)?
+                let refresh = self.config.s3.as_ref().and_then(|s3| s3.refresh(name));
+                Database::open_remote_refreshed(&entry.path, entry.read_only, settings, refresh)?
             }
             (Some(entry), _) => Database::open(&entry.path, entry.read_only)?,
             (None, Some(dir)) => Database::open(dir.join(format!("{name}.db")), false)?,

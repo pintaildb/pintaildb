@@ -28,6 +28,7 @@ pub use pintaildb_parser::ast;
 pub fn is_data_file(path: &std::path::Path) -> bool {
     pintaildb_core::storage::is_open_file(path)
 }
+pub use pintaildb_main::RemoteSettingsRefresh;
 pub use pintaildb_main::{StatementProperties, StatementReturnType, StatementType};
 pub use pintaildb_main::{TableDescription, TableDescriptionColumn};
 
@@ -178,8 +179,20 @@ impl Database {
     /// `s3_access_key_id`, ...) given to that file alone: its blocks are read with them, while the statements run on
     /// the database see only their own settings and secrets. [`Database::open`] of a remote path is this with none.
     pub fn open_remote(path: &str, read_only: bool, settings: Vec<(String, Value)>) -> Result<Self> {
+        Self::open_remote_refreshed(path, read_only, settings, None)
+    }
+
+    /// [`Database::open_remote`] with credentials that are replaced while the database is open, such as session tokens:
+    /// when S3 refuses the keys the file is read with, `refresh` is asked for the settings as they are now, and the
+    /// request is sent once more with the keys it gives.
+    pub fn open_remote_refreshed(
+        path: &str,
+        read_only: bool,
+        settings: Vec<(String, Value)>,
+        refresh: Option<RemoteSettingsRefresh>,
+    ) -> Result<Self> {
         Ok(Self {
-            instance: DatabaseInstance::open_remote_file(Path::new(path), read_only, settings)?,
+            instance: DatabaseInstance::open_remote_file(Path::new(path), read_only, settings, refresh)?,
             path: Some(PathBuf::from(path)),
             read_only,
         })

@@ -133,6 +133,9 @@ let db = Database::open_remote(
 )?;
 ```
 
+For keys that expire while the database is open, `Database::open_remote_refreshed` also takes a function that gives
+the settings as they are now. It is called when S3 refuses the keys in use.
+
 There is no separate configuration object. Change settings with SQL after you connect, as in any other client:
 
 ```rust

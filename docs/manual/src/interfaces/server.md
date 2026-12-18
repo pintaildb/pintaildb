@@ -186,6 +186,12 @@ The `[s3]` section says how the server reaches S3 for such databases (`region`, 
 else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Users' statements never see these
 keys.
 
+Keys that expire, such as those with a `session_token`, can be replaced while the server runs: when S3 refuses its
+keys, the server reads `credentials_file` again and goes on with the new ones, so write them there before the old ones
+end. Write a new file (`chmod 600`) and rename it over the old one, so the server never reads half of it. While the
+file has no valid keys, statements that need S3 fail with its refusal, and the server's log says why. Keys from the
+environment are fixed until a restart.
+
 A remote database is read from object storage again each time the server starts. To keep its blocks on local disk
 instead, so a restarted server reads them from there, give a `[remote_block_cache]` section:
 
