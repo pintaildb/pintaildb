@@ -146,11 +146,17 @@ fn u64_at(data: &[u8], offset: usize, what: &str) -> Result<u64> {
     Ok(u64::from_le_bytes(b.try_into().expect("8 bytes")))
 }
 
+/// The `count` values of `width` bytes of an uncompressed segment.
+pub fn uncompressed_values(segment: &[u8], count: usize, width: usize) -> Result<&[u8]> {
+    count
+        .checked_mul(width)
+        .and_then(|size| segment.get(..size))
+        .ok_or_else(|| corrupted("Corrupted fixed-size segment: array count extends past the end of the segment"))
+}
+
 /// `FixedSizeScan`.
 pub fn scan_uncompressed(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
-    let past_the_end = || corrupted("Corrupted fixed-size segment: array count extends past the end of the segment");
-    let size = count.checked_mul(width).ok_or_else(past_the_end)?;
-    out.extend_from_slice(segment.get(..size).ok_or_else(past_the_end)?);
+    out.extend_from_slice(uncompressed_values(segment, count, width)?);
     Ok(())
 }
 
@@ -1316,13 +1322,15 @@ pub fn packed_vectors(
             BITPACKING_FOR | BITPACKING_DELTA_FOR => {
                 let bits = extend(raw(data, 1)?, false) as u64;
                 if bits > 8 * width as u64 {
-                    return Err(corrupted("Corrupted bitpacking segment: invalid width"));
+                    return Err(corrupted(
+                        "Corrupted bitpacking segment: bit width exceeds the physical type width",
+                    ));
                 }
                 bytes(
                     data,
                     header * width,
-                    packed_size(rows, bits as usize).min(data.len()),
-                    "a bitpacked group",
+                    packed_size(rows, bits as usize),
+                    "a bitpacking group",
                 )?;
                 vector.bits = bits as u32;
                 vector.byte = groups.entry(index)?.0 + header * width;

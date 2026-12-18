@@ -648,3 +648,9 @@ the CPU decoded the differences:
 it still takes only Q1 and Q6, the others being joins. Over tables of 1 to 16 million rows the GPU was level or faster in
 all eight shapes of §12.6: by `l_linenumber`, 3 / 1 ms at 4 million and 10 / 2 at 16. So `AUTO_MIN_ROWS` could be lower,
 for a gain of a few milliseconds. What the CPU still has to decode: RLE, and columns with NULLs, which `auto` leaves to it.
+
+The whole corpus ran with `PINTAILDB_GPU=force` and with `off` (M1 Pro). 26 files failed only with `force`. 22 of them check the
+text of a plan or what the CPU's scan counts. Three read damaged files on purpose and got another error: storage now checks
+the segments it describes and gives the CPU's errors, and a block that is not as its header says sends the query to the
+CPU, where it had counted as a failure of the GPU, after which `auto` would have left the GPU alone for the process. One
+(`recursive_cte_key_finalized_values`) passed in all 33 runs after that, and why it failed is not known.

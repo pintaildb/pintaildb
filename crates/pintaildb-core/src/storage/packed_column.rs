@@ -10,7 +10,7 @@ use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use super::buffer_manager::BufferManager;
 use super::compression::{
     COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_DICT_FSST, COMPRESSION_UNCOMPRESSED, dict_fsst_codes,
-    packed_vectors,
+    packed_vectors, uncompressed_values,
 };
 use super::table_data::{DataPointer, PersistentColumn, segment};
 use crate::catalog::{PackedColumn, PackedVector};
@@ -85,7 +85,13 @@ pub(super) fn packed_column(
                 if width < 8 && signed && pointer.statistics.min.as_ref().is_none_or(negative) {
                     return Ok(None);
                 }
-                let block = packed.hold(segment(buffer, pointer)?);
+                let data = segment(buffer, pointer)?;
+                uncompressed_values(
+                    data.get(pointer.offset..).unwrap_or_default(),
+                    pointer.tuple_count,
+                    width,
+                )?;
+                let block = packed.hold(data);
                 packed.vectors.extend((0..vectors).map(|v| PackedVector {
                     block,
                     byte: pointer.offset + v * bytes_of(8 * width),

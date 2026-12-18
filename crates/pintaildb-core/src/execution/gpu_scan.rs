@@ -854,7 +854,8 @@ impl GpuScanPlan {
                     }
                     Placed::Values(place) => batch.tile(Some(*place), first * 8, 64, 0, 0, false, 0),
                 }
-                .map_err(Stop::Gpu)?;
+                // the GPU is not to blame: the CPU says what is wrong with the block
+                .map_err(|_| Stop::Unfit("a block is not as its header says"))?;
             }
         }
         Ok(())
