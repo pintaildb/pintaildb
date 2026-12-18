@@ -14,6 +14,7 @@
 //! fragments when it runs, as `execution/exchange/plan.rs` does. So the fragment holds an exchange that is no
 //! placeholder and is not written; a worker of phase 4 gets it once the coordinator starts fragments in stages.
 
+use crate::execution::multi_file::FileList;
 use crate::planner::fragment::{self, RoundTrip, TableLookup};
 use crate::planner::logical::{ExchangePartitioning, ExchangeSource, LogicalOperator, LogicalOperatorKind};
 use pintaildb_common::types::LogicalType;
@@ -361,18 +362,37 @@ pub fn placeholder_reads(plan: &LogicalOperator) -> Vec<(u32, usize)> {
     reads
 }
 
+/// The lists of files the scans of `plan` read.
+fn file_lists<'a>(plan: &'a LogicalOperator, lists: &mut Vec<&'a FileList>) {
+    match &plan.kind {
+        LogicalOperatorKind::ParquetScan { scan, .. } => lists.push(&scan.files),
+        LogicalOperatorKind::CsvScan { scan, .. } => lists.push(scan.files.list()),
+        LogicalOperatorKind::JsonScan { scan, .. } => lists.push(&scan.files),
+        _ => {}
+    }
+    for child in &plan.children {
+        file_lists(child, lists);
+    }
+}
+
 /// The files and patterns of files the scans of `plan` read.
 pub fn scanned_paths(plan: &LogicalOperator) -> Vec<String> {
-    let mut paths = match &plan.kind {
-        LogicalOperatorKind::ParquetScan { scan, .. } => scan.files.paths(),
-        LogicalOperatorKind::CsvScan { scan, .. } => scan.files.paths(),
-        LogicalOperatorKind::JsonScan { scan, .. } => scan.files.paths(),
-        _ => Vec::new(),
-    };
-    for child in &plan.children {
-        paths.extend(scanned_paths(child));
+    let mut lists = Vec::new();
+    file_lists(plan, &mut lists);
+    lists.into_iter().flat_map(FileList::paths).collect()
+}
+
+/// Finds the rest of the files of the remote patterns that the scans of `plan` read. The copies of a split scan count
+/// the same morsels of the same files; in processes that each list a bucket, one could find a file that another missed.
+pub fn find_files(plan: &LogicalOperator) -> Result<()> {
+    let mut lists = Vec::new();
+    file_lists(plan, &mut lists);
+    for list in lists {
+        if list.listing() {
+            list.all()?;
+        }
     }
-    paths
+    Ok(())
 }
 
 /// The bytes of `envelope`: its build, its place in the cut and the contract of its exchange, and its plan in the
