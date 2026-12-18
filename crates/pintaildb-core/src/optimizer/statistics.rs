@@ -1502,6 +1502,9 @@ struct StatisticsPropagator {
     ctes: HashMap<usize, Vec<Stats>>,
     /// the most rows each materialized CTE's definition has
     cte_rows: HashMap<usize, Option<u64>>,
+    /// the statistics of the columns of each duplicate eliminated join's `DelimGet`s, by the address of the
+    /// collection they share: the distinct values of the join's left side
+    delims: HashMap<usize, Vec<Stats>>,
 }
 
 impl StatisticsPropagator {
@@ -3660,6 +3663,32 @@ impl StatisticsPropagator {
                 let rows = self.max_rows(child);
                 self.cte_rows.insert(*table_index, rows);
             }
+            // the `DelimGet`s on the right read the distinct values of the conditions' left sides, as C++'s
+            // duplicate eliminated CTE does
+            if at == 0
+                && let K::DelimJoin { conditions, delim, .. } = &op.kind
+            {
+                let columns = conditions
+                    .iter()
+                    .map(|condition| match &condition.left.kind {
+                        BoundExprKind::ColumnRef { binding, depth: 0 } => self.lookup(*binding),
+                        _ => unknown(),
+                    })
+                    .collect();
+                self.delims.insert(Arc::as_ptr(delim) as *const () as usize, columns);
+            }
+        }
+        if let K::DelimGet {
+            table_index,
+            types,
+            delim,
+        } = &op.kind
+            && let Some(columns) = self.delims.get(&(Arc::as_ptr(delim) as *const () as usize))
+            && columns.len() == types.len()
+        {
+            for (i, stats) in columns.clone().into_iter().enumerate() {
+                self.stats.insert(ColumnBinding::new(*table_index, i), stats);
+            }
         }
         // `PropagateStatistics(LogicalLimit)`: a limit above fewer rows than it lets through does nothing
         if let K::Limit {
@@ -3868,7 +3897,7 @@ impl StatisticsPropagator {
                 }
             }
             K::DelimJoin {
-                join_type: JoinType::Single,
+                join_type: JoinType::Single | JoinType::Left,
                 ..
             } => self.mark_nullable(&op.children[1]),
             K::AsOfJoin {

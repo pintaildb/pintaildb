@@ -48,6 +48,10 @@ pub fn flatten_subqueries(plan: &mut LogicalOperator, next_table_index: &mut usi
     restore_output(plan, bindings, types, next_table_index);
 }
 
+fn contains_unnest(op: &LogicalOperator) -> bool {
+    matches!(op.kind, K::Unnest { .. }) || op.children.iter().any(contains_unnest)
+}
+
 /// `PlanLateralJoin` and `FlattenDependentJoins` of a LATERAL join: the right side runs once for
 /// all distinct correlated values of the left side, as a duplicate eliminated join on them, instead
 /// of once per combination. The join's output gets the domain columns of the right side at the end.
@@ -66,8 +70,9 @@ fn flatten_lateral(op: &mut LogicalOperator, next_table_index: &mut usize) {
     if !matches!(join_type, JoinType::Inner | JoinType::Left) || op.children.len() != 1 {
         return;
     }
+    // `UnnestRewriter` makes a LATERAL UNNEST a plain UNNEST of the left side's rows
     let left_bindings = op.children[0].column_bindings();
-    if !correlated.iter().all(|c| is_local(c, &left_bindings)) {
+    if !correlated.iter().all(|c| is_local(c, &left_bindings)) || contains_unnest(right) {
         return;
     }
     let mut flattened = right.as_ref().clone();
@@ -185,7 +190,9 @@ fn flatten_operator(op: &mut LogicalOperator, next_table_index: &mut usize) {
         }
     }
     if let K::LateralJoin { right, .. } = &mut op.kind {
-        flatten_subqueries(right, next_table_index);
+        // what is above reads the right side through its bindings, which a projection of `restore_output` would change
+        flatten_operator(right, next_table_index);
+        flatten_lateral(right, next_table_index);
     }
     if op.children.len() != 1 {
         return;

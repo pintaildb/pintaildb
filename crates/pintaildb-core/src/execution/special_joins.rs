@@ -2,7 +2,7 @@
 // and the MARK handling of physical_hash_join.cpp @ rust-port-baseline
 //
 //! The joins that are not about pairs of equal keys: ASOF, POSITIONAL and MARK. They keep the
-//! right side's rows and work row by row: the morsel-wise versions come with Phase 8.
+//! right side's rows. ASOF and MARK work row by row: the morsel-wise versions come with Phase 8.
 
 use super::expression_executor::execute;
 use super::join::PhysicalJoin;
@@ -25,6 +25,7 @@ use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn row_values(chunk: &DataChunk, row: usize) -> Vec<Value> {
     chunk.columns().iter().map(|c| c.get_value(row)).collect()
@@ -230,20 +231,28 @@ impl PhysicalOperator for PhysicalAsOfJoin {
 }
 
 /// `PhysicalPositionalJoin`: the rows of both sides, side by side, in order. The shorter side
-/// runs out into NULLs. The right side is kept as the chunks it came in; each left chunk takes its
-/// columns as they are and copies the next rows of the right side beside them.
+/// runs out into NULLs. The right side is gathered first, by all threads and put back in the order of
+/// its morsels; each left chunk then keeps its columns and gets the next right rows copied beside them.
 #[derive(Debug)]
 pub struct PhysicalPositionalJoin {
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
-    pub chunks: Mutex<PositionalBuffer>,
+    pub right: Mutex<PositionalBuffer>,
+    /// the rows that threads have gathered
+    pub parallel_rows: AtomicUsize,
 }
+
+/// What a thread gathered of the right side: the rows of each of its morsels.
+type MorselRows = Vec<(usize, ColumnDataCollection)>;
 
 /// The right side of a positional join and how far the left side has read it.
 #[derive(Debug, Default)]
 pub struct PositionalBuffer {
+    /// what one thread gathers on its own
+    serial: Option<ColumnDataCollection>,
+    morsels: MorselRows,
+    /// all rows in order, from `finalize` on
     chunks: Vec<DataChunk>,
-    rows: usize,
     /// the chunk the next right row is in, and its row there
     chunk: usize,
     offset: usize,
@@ -290,20 +299,56 @@ impl PhysicalOperator for PhysicalPositionalJoin {
         1
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        if chunk.is_empty() {
-            return Ok(());
+        let mut right = self.right.lock();
+        let rows = right
+            .serial
+            .get_or_insert_with(|| ColumnDataCollection::new(self.children[1].types().to_vec()));
+        rows.append_dense(chunk);
+        check_buffered(rows)
+    }
+    fn parallel_sink(&self) -> bool {
+        true
+    }
+    fn local_sink_state(&self) -> LocalSinkState {
+        Box::new(MorselRows::new())
+    }
+    fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        let morsels: &mut MorselRows = local.downcast_mut().expect("positional join local state");
+        let types = self.children[1].types();
+        if morsels.last().is_none_or(|(last, _)| *last != batch) {
+            morsels.push((batch, ColumnDataCollection::new(types.to_vec())));
         }
-        let mut buffer = self.chunks.lock();
-        buffer.rows += chunk.len();
-        buffer.chunks.push(chunk.clone());
-        check_buffered_rows(self.children[1].types(), buffer.rows)
+        morsels.last_mut().expect("just pushed").1.append_dense(chunk);
+        let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+        check_buffered_rows(types, rows)
+    }
+    fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        let morsels = *local.downcast::<MorselRows>().expect("positional join local state");
+        self.right.lock().morsels.extend(morsels);
+        Ok(())
+    }
+    fn finalize(&self) -> Result<()> {
+        let mut right = self.right.lock();
+        let mut morsels = std::mem::take(&mut right.morsels);
+        morsels.sort_by_key(|(batch, _)| *batch);
+        let parts = right
+            .serial
+            .take()
+            .into_iter()
+            .chain(morsels.into_iter().map(|(_, rows)| rows));
+        // the clones share the vectors of the collection, which goes away
+        let chunks: Vec<DataChunk> = parts
+            .flat_map(|rows| rows.chunks().cloned().collect::<Vec<_>>())
+            .collect();
+        right.chunks = chunks;
+        Ok(())
     }
     fn execute_stateful(&self, input: &DataChunk, _state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
         let count = input.len();
         let left_width = input.column_count();
         let right_types = &self.types[left_width..];
         let mut right: Vec<Vector> = right_types.iter().map(|t| Vector::new(t.clone(), count)).collect();
-        self.chunks.lock().copy_next(&mut right, count);
+        self.right.lock().copy_next(&mut right, count);
         let mut columns = input.columns().to_vec();
         columns.extend(right);
         Ok((DataChunk::from_columns(columns, count), OperatorResult::NeedMoreInput))
@@ -315,7 +360,7 @@ impl PhysicalOperator for PhysicalPositionalJoin {
         Box::new(())
     }
     fn get_data(&self, _state: &mut SourceState) -> Result<Option<DataChunk>> {
-        let mut buffer = self.chunks.lock();
+        let mut buffer = self.right.lock();
         if buffer.chunk >= buffer.chunks.len() {
             return Ok(None);
         }

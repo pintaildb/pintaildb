@@ -1191,7 +1191,8 @@ fn physical_of(
         LogicalOperatorKind::PositionalJoin => Box::new(special_joins::PhysicalPositionalJoin {
             types,
             children,
-            chunks: Mutex::default(),
+            right: Mutex::default(),
+            parallel_rows: Default::default(),
         }),
         LogicalOperatorKind::MarkJoin {
             conditions, predicate, ..
