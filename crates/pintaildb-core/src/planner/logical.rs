@@ -130,27 +130,18 @@ pub enum LogicalOperatorKind {
         count: u64,
     },
     /// The `read_csv` table function.
-    #[serde(skip_serializing)]
     CsvScan {
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
         scan: Arc<crate::execution::csv::CsvScanData>,
     },
     /// The `read_json` table function.
-    #[serde(skip_serializing)]
     JsonScan {
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
         scan: Arc<crate::execution::json_scan::JsonScanData>,
     },
     /// The `read_parquet` table function.
-    #[serde(skip_serializing)]
     ParquetScan {
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
         scan: Arc<crate::execution::parquet::ParquetScanData>,
     },
     /// `LogicalCopyToFile` with FORMAT PARQUET.

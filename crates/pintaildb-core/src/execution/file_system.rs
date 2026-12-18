@@ -471,7 +471,7 @@ pub fn expand_file(pattern: &str, literal: bool, extension: &str) -> Result<Vec<
 }
 
 /// `FileCompressionType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Compression {
     Auto,
     Uncompressed,
