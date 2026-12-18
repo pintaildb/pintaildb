@@ -1277,6 +1277,81 @@ impl<'a> BitpackedGroups<'a> {
     }
 }
 
+/// Per group of [`METADATA_GROUP_SIZE`] rows of a bitpacked segment of `count` integers of `width` bytes, where its
+/// values are, as a [`crate::catalog::PackedVector`] whose `byte` is in the segment (its block and dictionary are the
+/// caller's to set); `None` where a group is of deltas to the value before, which no value can be read of alone.
+pub fn packed_vectors(
+    segment: &[u8],
+    count: usize,
+    width: usize,
+    signed: bool,
+) -> Result<Option<Vec<crate::catalog::PackedVector>>> {
+    let groups = BitpackedGroups::new(segment, count)?;
+    let number = |data: &[u8], at: usize| -> Result<i64> {
+        let mut value = [0u8; 8];
+        value[..width].copy_from_slice(bytes(data, at * width, width, "a bitpacked group")?);
+        let shift = 64 - 8 * width as u32;
+        let value = u64::from_le_bytes(value) << shift;
+        Ok(if signed {
+            (value as i64) >> shift
+        } else {
+            (value >> shift) as i64
+        })
+    };
+    let mut vectors = Vec::with_capacity(groups.group_count);
+    for index in 0..groups.group_count {
+        let (mode, data, rows) = groups.group(index)?;
+        let base = number(data, 0)?;
+        let mut vector = crate::catalog::PackedVector {
+            base,
+            ..Default::default()
+        };
+        match mode {
+            BITPACKING_CONSTANT => {}
+            BITPACKING_CONSTANT_DELTA => vector.delta = number(data, 1)?,
+            BITPACKING_FOR => {
+                let bits = number(data, 1)? as u64;
+                if bits > 8 * width as u64 {
+                    return Err(corrupted("Corrupted bitpacking segment: invalid width"));
+                }
+                bytes(
+                    data,
+                    2 * width,
+                    packed_size(rows, bits as usize).min(data.len()),
+                    "a bitpacked group",
+                )?;
+                vector.bits = bits as u32;
+                vector.byte = groups.entry(index)?.0 + 2 * width;
+            }
+            _ => return Ok(None),
+        }
+        vectors.push(vector);
+    }
+    Ok(Some(vectors))
+}
+
+/// The entries of a DICT_FSST segment's dictionary (entry 0 a NULL's), and where in the segment the rows' places in it
+/// are packed, with how many bits each; `None` where rows have no places (`FSST_ONLY`) or there are more than
+/// `max_entries` entries.
+pub fn dict_fsst_codes(
+    segment: &[u8],
+    count: usize,
+    max_entries: usize,
+) -> Result<Option<(StringRows, std::ops::Range<usize>, usize)>> {
+    if u32_at(segment, 4, "a DICT_FSST segment")? as usize > max_entries {
+        return Ok(None);
+    }
+    let parsed = parse_dict_fsst_as(segment, count, false)?;
+    let Some((packed, width)) = parsed.packed_indices.clone() else {
+        return Ok(None);
+    };
+    let mut strings = StringRows::with_capacity(parsed.ends.len());
+    for index in 0..parsed.ends.len() {
+        parsed.entry(index, &mut strings)?;
+    }
+    Ok(Some((strings, packed, width)))
+}
+
 /// `BitpackingSelect`: the values of rows `rows` (ascending; row `row` is the segment's row `row + delta`, wrapping)
 /// of a bitpacked segment of `count` values of `width` bytes, one after another into `out`. A FOR group is unpacked 32
 /// values at a time and only the rows wanted written, rather than all of them first and the rows taken from there.

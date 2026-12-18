@@ -21,6 +21,8 @@ pub mod external_sort;
 pub mod file_system;
 pub mod glob_scan;
 pub mod gpu_aggregate;
+#[cfg(target_os = "macos")]
+pub mod gpu_scan;
 pub mod group_table;
 pub mod gzip_writer;
 pub mod interrupt;
@@ -623,7 +625,18 @@ struct Build {
 /// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
 /// before and after the children is in [`prepare`] and [`physical_of`], which are not inlined, as their locals take
 /// kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
-fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+fn create_physical(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+    // an aggregate of a table the GPU can scan itself; what it is planned as without one is kept, for where it can't
+    #[cfg(target_os = "macos")]
+    if gpu_aggregate::forced()
+        && let Some(scan) = gpu_scan::plan(&op)
+    {
+        return scan.over(create_physical_on_cpu(op));
+    }
+    create_physical_on_cpu(op)
+}
+
+fn create_physical_on_cpu(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     loop {
         match prepare(op) {
             Prepared::Planned(plan) => return plan,

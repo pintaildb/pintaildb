@@ -102,7 +102,7 @@ fn stride(aggregates: usize) -> usize {
 }
 
 /// The largest magnitude a numeric type the GPU reads holds, as its unscaled integer; `None` for other types.
-fn magnitude(ty: &LogicalType) -> Option<i128> {
+pub(super) fn magnitude(ty: &LogicalType) -> Option<i128> {
     Some(match ty.id() {
         LogicalTypeId::TinyInt => i8::MAX.into(),
         LogicalTypeId::SmallInt => i16::MAX.into(),
@@ -119,18 +119,18 @@ fn magnitude(ty: &LogicalType) -> Option<i128> {
     })
 }
 
-fn scale(ty: &LogicalType) -> u32 {
+pub(super) fn scale(ty: &LogicalType) -> u32 {
     ty.decimal_properties().map_or(0, |(_, s)| u32::from(s))
 }
 
 /// Whether the GPU can read a column of `ty` as 64-bit integers (dates as their days).
-fn readable(ty: &LogicalType) -> bool {
+pub(super) fn readable(ty: &LogicalType) -> bool {
     magnitude(ty).is_some() || ty.id() == LogicalTypeId::Date
 }
 
 /// `expr` as ops on the inputs (`Op::Column(i)` is `inputs[i]`), or `None` where the GPU can't compute it as the CPU
 /// does.
-fn compile(expr: &BoundExpr, inputs: &mut Vec<usize>, ops: &mut Vec<Op>) -> Option<()> {
+pub(super) fn compile(expr: &BoundExpr, inputs: &mut Vec<usize>, ops: &mut Vec<Op>) -> Option<()> {
     let ty = &expr.return_type;
     match &expr.kind {
         BoundExprKind::Reference(column) => {
@@ -147,7 +147,9 @@ fn compile(expr: &BoundExpr, inputs: &mut Vec<usize>, ops: &mut Vec<Op>) -> Opti
             ops.push(Op::Column(u8::try_from(at).ok()?));
         }
         BoundExprKind::Constant(value) => {
-            magnitude(ty)?;
+            if !readable(ty) {
+                return None;
+            }
             ops.push(Op::Constant(i64::try_from(value.as_i128()?).ok()?));
         }
         BoundExprKind::Cast {
@@ -408,6 +410,14 @@ macro_rules! add_keys {
             other => return Err(Error::new(ErrorKind::Internal, format!("GPU aggregate group of {}", other.name()))),
         }
     };
+}
+
+/// The `count` values of `format` into `out` as 64-bit integers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn copy_i64s(format: &pintaildb_common::vector::UnifiedFormat, count: usize, out: &mut [i64]) -> Result<()> {
+    copy_values!(format, count, out,
+        UInt8 => u8, Int8 => i8, UInt16 => u16, Int16 => i16, UInt32 => u32, Int32 => i32, Int64 => i64);
+    Ok(())
 }
 
 impl PhysicalGpuAggregate {
@@ -700,7 +710,7 @@ impl PhysicalGpuAggregate {
 }
 
 /// A vector of `ty` holding `values`.
-fn vector_of(ty: &LogicalType, values: &[Option<i128>]) -> Result<Vector> {
+pub(super) fn vector_of(ty: &LogicalType, values: &[Option<i128>]) -> Result<Vector> {
     let mut vector = Vector::new(ty.clone(), values.len().max(1));
     macro_rules! fill {
         ($($physical:ident => $t:ty),*) => {

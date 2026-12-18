@@ -208,6 +208,31 @@ pub trait GroupVectors: Send + Sync {
     fn rows(&self) -> usize;
 }
 
+/// A column of a row group as it is in its blocks, for what decodes it itself (a GPU, `execution/gpu_scan.rs`): the
+/// blocks, and for each vector of [`pintaildb_common::STANDARD_VECTOR_SIZE`] rows where its values are packed. No row
+/// is NULL.
+#[derive(Debug, Default)]
+pub struct PackedColumn {
+    /// the blocks, held for as long as this is
+    pub blocks: Vec<Arc<Vec<u8>>>,
+    pub vectors: Vec<PackedVector>,
+    /// of a string column, the entries of each dictionary, which the packed values are places in
+    pub dictionaries: Vec<DataChunk>,
+}
+
+/// Value `row` of a vector of a [`PackedColumn`]: `base + row * delta` and the `bits` bits of it packed from byte
+/// `byte` of block `block` on, lowest bit first; added up in 64 bits, wrapping.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PackedVector {
+    pub block: usize,
+    pub byte: usize,
+    pub bits: u32,
+    pub base: i64,
+    pub delta: i64,
+    /// which of the dictionaries its values are places in
+    pub dictionary: usize,
+}
+
 /// A column of a row group read a vector at a time (`ColumnData::Select` with a `ColumnScanState`): what a filtered
 /// scan reads, a vector after another.
 pub trait ColumnVectors: Send {
@@ -262,6 +287,12 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     /// own where the source can, so that the threads don't each read the whole group.
     fn fetch_rows_of_part(&self, group: usize, column: usize, rows: &[u32]) -> Result<Vector> {
         self.fetch_rows(group, column, rows)
+    }
+    /// `column` of a group as it is in its blocks, where it has no NULLs or deleted rows and is stored so that
+    /// [`PackedVector`]s say where its values are; `None` otherwise. Dictionaries of more than `max_entries` strings
+    /// are not given.
+    fn packed_column(&self, _group: usize, _column: usize, _max_entries: usize) -> Result<Option<PackedColumn>> {
+        Ok(None)
     }
     /// All of it.
     fn read_all(&self) -> Result<ColumnDataCollection>;

@@ -4,8 +4,9 @@ Status, 2026-12-18: a draft (phase 729). Step G0 is done (phase 731): Metal on t
 built and measured (§12), and both gates are met. Step G1 is done (phase 739): the scan, filter and grouped sums of
 §5.5 run on both backends and match the CPU on every device at hand (§12.2). Step G2 is done (phase 746): the engine
 runs whole aggregates on the GPU with the CPU's results, and is slower than the CPU while the CPU still decodes
-(§12.3). A prototype of kernels compiled for the query puts G3's gate within reach (§12.4). The design covers Apple silicon (Metal) first, then Intel and AMD
-integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
+(§12.3). Step G3 is done (phase 752): on the laptop the GPU decodes the storage's blocks itself with kernels generated
+for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU's 8 threads, which meets its gate
+(§12.5). The design covers Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
 design leaves open for them. Figures marked *(unverified)* come from vendor pages or memory and need checking before
 anything depends on them.
 
@@ -222,7 +223,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 | **G0** | Redo the experiment from Rust: `objc2-metal` on the laptop, `ash` on the box's iGPU and on lavapipe. Measure bandwidth, dispatch latency, the cost of `newBufferWithBytesNoCopy` and of a Vulkan import, and a kernel that decodes bit-packed blocks | laptop, box | Rust reaches the Swift numbers on Metal (**met**, §12); Vulkan gives right answers on both box devices (**met**: RADV, lavapipe and the NVIDIA card, §12) |
 | **G1** | `pintaildb-gpu`: backends, registered regions, the kernels of §5.5 on flat typed buffers; tests against the CPU | laptop, box | every kernel matches the CPU on random inputs and edge cases (**met**: M1 Pro, RADV, lavapipe and the NVIDIA card, §12.2) |
 | **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results (**done**: results the same, 1.2–4.4x slower than the CPU, §12.3) |
-| **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why |
+| **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why. **Met** (§12.5) |
 | **G4** | Vulkan: the buffer manager's block provider (§5.2), the same operator on Linux and Windows | box (RADV, lavapipe) | right answers; times recorded but not a gate, as the box's iGPU is small |
 | **G5** | Wider coverage: NULLs (validity bitmaps), more types, hash GROUP BY with a table in device memory (the experiment's `group_global`) for groups the perfect hash does not cover | laptop, box | each piece gains on the laptop or is not merged |
 | **G6** | CPU and GPU together: the GPU as one more worker, taking runs of row groups from the same morsel queue as the CPU threads | laptop | gains over G3 alone. They share memory bandwidth, so this may give little |
@@ -502,3 +503,54 @@ column, only the frame-of-reference mode, and memory the GPU had already read.
 So G3 starts from generated kernels (MSL from a `Query`'s programs and column sources), with the interpreted one kept
 to check them against. Generating the same for Vulkan needs WGSL compiled at run time, which puts naga in the
 shipped library rather than only in `build.rs`; that is G4's to decide.
+
+### 12.5 G3: the GPU reads the blocks (2026-12-18, phase 752)
+
+`PhysicalGpuScan` (`execution/gpu_scan.rs`, `GPU_SCAN_AGGREGATE` in a plan) takes the place of a scan, its filter,
+projections and aggregate. With `PINTAILDB_GPU=force`, on macOS, over `pt_sf10.db` (59,986,052 rows, written by the C++
+baseline, all of it in memory). Milliseconds, later runs in a shell, 8 rounds of a shell each way in turn, the first 3
+runs of each left out; the results were the same in every run:
+
+| 8 threads, SF10 | CPU median (best) | GPU median (best) | CPU / GPU, means | per round |
+|---|---|---|---|---|
+| Q1 | 121.5 (110) | 25 (25) | **4.8** | 4.6–5.0 |
+| Q6 | 19 (16) | 11 (10) | **1.8** | 1.6–2.1 |
+
+The gate is 1.5, so it is met, for Q6 by little. The machine was not quiet (load 9 to 15, from other sessions). In an
+earlier run in which another session's builds started, Q6 fell to 1.2 in one round and 1.6 over all, Q1 stayed above 4.
+The shell shows whole milliseconds. At 1 thread the GPU takes about 26 ms for Q1 (CPU 650) and 18 for Q6 (CPU 97).
+
+The first run of a query in a shell is another matter: Q1 132 ms (CPU 180), Q6 115 ms (CPU 54). It has the device to
+open, a kernel to compile, blocks to wrap and the GPU's first read of each. A single small query is slower on the GPU.
+
+How it works:
+
+- The storage says where values are and decodes nothing (`TableSource::packed_column`): per vector of 2048 rows a block,
+  a byte, a width, a base and a delta. Constant, constant-delta, frame-of-reference and uncompressed integers, and the
+  codes of `DICT_FSST` strings, are all `base + row * delta + packed[row]`, so the kernel has no branch on the mode.
+  Columns in other forms (deltas, RLE) and rows in memory are decoded by the CPU into shared memory.
+- A string group, or an expression of one string column, is worked out by the CPU once per dictionary entry; the kernel
+  looks codes up in that table. Zone maps skip row groups as they do for the CPU.
+- The kernel is Metal source written for the query (`pintaildb_gpu::scan`), kept by its text; constants are arguments.
+- Blocks stay wrapped for as long as they are in memory. The scanner holds weak references, so it keeps none there, and
+  a batch holds its blocks until the GPU is done. Up to three batches of 32 row groups are with the GPU at a time.
+- The kernel counts rows that pass the filter apart from those it put in a group. Where the two differ, or a column has
+  a NULL, or there are too many groups or dictionary entries, nothing has been given out yet and the CPU's plan runs.
+
+What was learned on the way:
+
+- **Masked sums have a cliff.** §12.4 measured them with 4 groups. Q1's keys span 6 here (3 flags by 2 statuses, 4 of
+  them used), and 36 sums of 64 bits a thread no longer fit its registers: the kernel fell from 1.2 G rows/s at 4 groups
+  to 0.38 at 6, and Q1 took 214 ms. One table per threadgroup with atomic adds, which had looked like the slow way, does
+  2.3 to 2.8 G rows/s at 6 groups and 1.7 with every row in one group. Each thread now keeps its own sums only up to 16
+  of them (`MAX_MASKED_SLOTS`). Q6's kernel does about 8 G rows/s (`examples/g3_kernel.rs`).
+- **Finding the blocks' values cost more than adding them up.** A bit-packed segment has its headers spread over the
+  block, so reading them is a cache miss or two per vector: 16 ms for Q6 on one thread, with the GPU waiting. On all
+  threads Q6 went from 17 ms to 11. Keeping the descriptions between queries would save most of what is left.
+
+Not done or not known:
+
+- Only macOS, and only when forced. `gpu = 'auto'` needs a threshold, which has to count the first run's costs.
+- NULLs send the whole query back to the CPU, after what the GPU did by then. So do strings outside group keys.
+- `MIN` and `MAX` are not taken, nor sums the optimizer has not proven to fit 64 bits.
+- The blocks of a batch are pinned; nothing was measured with a file larger than memory, or on battery.

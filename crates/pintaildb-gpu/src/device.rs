@@ -24,6 +24,9 @@ pub type Result<T> = std::result::Result<T, String>;
 pub struct Gpu {
     device: Mutex<backend::Device>,
     name: String,
+    /// what runs generated kernels over storage blocks
+    #[cfg(target_os = "macos")]
+    scanner: crate::metal_scan::Scanner,
 }
 
 /// Memory the CPU writes rows into and the GPU reads.
@@ -69,6 +72,12 @@ impl Gpu {
         &self.name
     }
 
+    /// What runs generated kernels over storage blocks ([`crate::scan`]); only Metal has it so far.
+    #[cfg(target_os = "macos")]
+    pub fn scanner(&self) -> &crate::metal_scan::Scanner {
+        &self.scanner
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, backend::Device> {
         self.device.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -108,6 +117,7 @@ fn open() -> Result<Gpu> {
     }
     Ok(Gpu {
         name: info.name,
+        scanner: device.scanner(),
         device: Mutex::new(device),
     })
 }

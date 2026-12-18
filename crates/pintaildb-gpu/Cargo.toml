@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
-# not published until step G3 of docs/GPU_DESIGN.md shows a gain
+# not published until the engine uses it without being forced to (docs/GPU_DESIGN.md §7)
 publish = false
 
 [dependencies]

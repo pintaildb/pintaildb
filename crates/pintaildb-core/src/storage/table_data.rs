@@ -1476,6 +1476,20 @@ impl TableSource for DiskTable {
         Ok(DataChunk::from_columns(vectors, alive.len()))
     }
 
+    fn packed_column(
+        &self,
+        group: usize,
+        column: usize,
+        max_entries: usize,
+    ) -> Result<Option<crate::catalog::PackedColumn>> {
+        if self.alive[group].is_some() {
+            return Ok(None);
+        }
+        self.prefetch(group, &[column])?;
+        let stored = self.persistent_column(group, column)?;
+        super::packed_column::packed_column(&self.buffer, &stored, &self.table.columns[column].ty, max_entries)
+    }
+
     fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
         if self.alive[group].is_some() {
             return Ok(None);

@@ -53,6 +53,7 @@ impl Plain for i32 {}
 impl Plain for u64 {}
 impl Plain for i64 {}
 impl Plain for crate::bitpack::GroupRef {}
+impl Plain for crate::scan::Tile {}
 mod sealed {
     pub trait Sealed {}
     impl Sealed for u8 {}
@@ -62,6 +63,8 @@ mod sealed {
     impl Sealed for i64 {}
     // `#[repr(C)]` of four `u32`s
     impl Sealed for crate::bitpack::GroupRef {}
+    // `#[repr(C)]` of three 64-bit and four 32-bit integers: 40 bytes, no padding
+    impl Sealed for crate::scan::Tile {}
 }
 
 type Buffer = ProtocolObject<dyn MTLBuffer>;
@@ -124,6 +127,16 @@ impl GpuBuffer for Shared {
 }
 
 impl Shared {
+    pub(crate) fn of(buffer: Retained<Buffer>, bytes: usize) -> Self {
+        Self { buffer, bytes }
+    }
+
+    /// Its bytes.
+    #[allow(clippy::len_without_is_empty, reason = "a buffer is never empty")]
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
     /// Its bytes as values of `T`.
     pub fn as_slice<T: Plain>(&self) -> &[T] {
         // SAFETY: `contents` is the start of the buffer's `bytes` bytes, page-aligned, which Metal keeps for as long as
@@ -204,6 +217,11 @@ impl Device {
             queue,
             pipelines,
         })
+    }
+
+    /// What runs the generated kernels of [`crate::scan`], on this device's queue.
+    pub fn scanner(&self) -> crate::metal_scan::Scanner {
+        crate::metal_scan::Scanner::new(self.device.clone(), self.queue.clone())
     }
 
     pub fn info(&self) -> Info {
