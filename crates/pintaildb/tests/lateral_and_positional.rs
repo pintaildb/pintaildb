@@ -265,16 +265,16 @@ const POSITIONAL: &[Case] = &[
         "SELECT count(*), count(x.r), sum(y.l[2]), max(y.s), min(y.st.a) FROM (SELECT r FROM range(100) t(r)) x POSITIONAL JOIN (SELECT r, 'a long string value ' || r s, [r, r+1] l, {'a': r} st FROM range(9001) t(r)) y",
         &["9001|100|40513501|a long string value 999|0"],
     ),
-    ("SELECT count(*) FROM a POSITIONAL JOIN b", &["count_star()", "7"]),
+    ("SELECT count(*) FROM a POSITIONAL JOIN b", &["7"]),
     ("SELECT y.* FROM a x POSITIONAL JOIN b y WHERE x.i = 2", &["1|6", "1|7"]),
 ];
 
 fn check(cases: &[Case], threads: usize) {
     let db = Database::open_in_memory().unwrap();
-    let mut connection: Connection = db.connect();
-    connection.execute(&format!("SET threads = {threads}")).unwrap();
-    for sql in SETUP {
-        connection.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut connection: Connection = db.connect().unwrap();
+    connection.query(&format!("SET threads = {threads}")).unwrap();
+    for sql in SETUP.iter().flat_map(|line| line.trim_end_matches(';').split("; ")) {
+        connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     for (sql, expected) in cases {
         let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -316,12 +316,12 @@ fn positional_joins_keep_the_order_of_both_sides() {
     check(POSITIONAL, 4);
     // a right side of several row groups, which threads gather
     let db = Database::open_in_memory().unwrap();
-    let mut connection = db.connect();
+    let mut connection = db.connect().unwrap();
     for sql in [
         "SET threads = 4",
         "CREATE TABLE big AS SELECT r, 'row number ' || r AS s FROM range(400000) t(r)",
     ] {
-        connection.execute(sql).unwrap();
+        connection.query(sql).unwrap();
     }
     for (filter, shift) in [("true", 0), ("y.r >= 130000", 130000)] {
         let sql = format!(
