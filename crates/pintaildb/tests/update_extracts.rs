@@ -91,7 +91,7 @@ fn check(threads: usize) {
     }
     for (update, fields) in UPDATES {
         let table = if update.starts_with("UPDATE k") { "k" } else { "t" };
-        let mut updated = |optimizers: &str| {
+        let updated = |optimizers: &str| {
             // the rows are read from the file each time, which an UPDATE before this one would have loaded
             let mut connection = open();
             run(&mut connection, &format!("SET threads = {threads}"));
