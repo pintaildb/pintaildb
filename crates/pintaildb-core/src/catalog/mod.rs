@@ -274,8 +274,9 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     }
     /// What the file says about a column per group, without reading its values.
     fn zones(&self, column: usize) -> Result<Vec<ColumnZone>>;
-    /// `ColumnSegment` statistics: per segment of a column, or of the field at `path` of a STRUCT column, the row
-    /// it starts at, its rows and what is known of its values. None where the source keeps none.
+    /// `ColumnSegment` statistics: per segment of a column, or of the field at `path` of a STRUCT column, the id of
+    /// the row it starts at ([`Self::row_ids`], which leave gaps where row groups were dropped), its rows as they are
+    /// stored and what is known of its values. None where the source keeps none.
     fn segment_zones(&self, _column: usize, _path: &[usize]) -> Result<Vec<(usize, usize, ColumnZone)>> {
         Ok(Vec::new())
     }
