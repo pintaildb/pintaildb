@@ -44,7 +44,81 @@ pub fn flatten_subqueries(plan: &mut LogicalOperator, next_table_index: &mut usi
     let bindings = plan.column_bindings();
     let types = plan.types();
     flatten_operator(plan, next_table_index);
+    flatten_lateral(plan, next_table_index);
     restore_output(plan, bindings, types, next_table_index);
+}
+
+/// `PlanLateralJoin` and `FlattenDependentJoins` of a LATERAL join: the right side runs once for
+/// all distinct correlated values of the left side, as a duplicate eliminated join on them, instead
+/// of once per combination. The join's output gets the domain columns of the right side at the end.
+/// What `Flatten` has no rule for stays a `LateralJoin`.
+fn flatten_lateral(op: &mut LogicalOperator, next_table_index: &mut usize) {
+    let K::LateralJoin {
+        join_type,
+        right,
+        bindings,
+        correlated,
+        predicate,
+    } = &op.kind
+    else {
+        return;
+    };
+    if !matches!(join_type, JoinType::Inner | JoinType::Left) || op.children.len() != 1 {
+        return;
+    }
+    let left_bindings = op.children[0].column_bindings();
+    if !correlated.iter().all(|c| is_local(c, &left_bindings)) {
+        return;
+    }
+    let mut flattened = right.as_ref().clone();
+    let domain: Vec<(ColumnBinding, LogicalType)> = bindings
+        .iter()
+        .zip(correlated)
+        .map(|(binding, value)| (*binding, value.return_type.clone()))
+        .collect();
+    let types = domain.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>();
+    let delim = Arc::new(Mutex::new(ColumnDataCollection::new(types)));
+    let names = correlated.iter().map(|value| value.alias.clone()).collect();
+    let mut flatten = Flatten {
+        domain,
+        names,
+        delim: delim.clone(),
+        next_table_index,
+        empty_values: Vec::new(),
+        propagate_null: false,
+    };
+    let Ok(state) = flatten.push(&mut flattened) else {
+        return;
+    };
+    // an aggregate without groups would need what it gives for no rows in place of its columns
+    if !flatten.empty_values.is_empty() || flatten.reads_domain(&mut flattened) {
+        return;
+    }
+    let right_bindings = flattened.column_bindings();
+    if right_bindings.iter().any(|b| left_bindings.contains(b)) {
+        return;
+    }
+    let conditions = correlated
+        .iter()
+        .zip(&state)
+        .map(|(value, binding)| JoinCondition {
+            bound: None,
+            left: value.clone(),
+            right: BoundExpr::column_ref(*binding, value.return_type.clone(), value.alias.clone()),
+            comparison: ComparisonOp::NotDistinctFrom,
+            filter: None,
+        })
+        .collect();
+    let kind = K::DelimJoin {
+        join_type: *join_type,
+        conditions,
+        predicate: predicate.clone(),
+        delim,
+        mark_index: None,
+        error_on_multiple_rows: false,
+    };
+    let left = op.children.remove(0);
+    *op = LogicalOperator::new(kind, vec![left, flattened]);
 }
 
 /// A join below adds columns at the end of the output. Most operators read their child through
@@ -105,6 +179,7 @@ fn flatten_operator(op: &mut LogicalOperator, next_table_index: &mut usize) {
         let bindings = child.column_bindings();
         let types = child.types();
         flatten_operator(child, next_table_index);
+        flatten_lateral(child, next_table_index);
         if !by_binding {
             restore_output(child, bindings, types, next_table_index);
         }
@@ -118,6 +193,22 @@ fn flatten_operator(op: &mut LogicalOperator, next_table_index: &mut usize) {
     if let K::Filter { expressions } | K::Projection { expressions, .. } = &mut op.kind {
         for expr in expressions {
             flatten_expression(expr, &mut op.children[0], next_table_index);
+        }
+    }
+    // `BindSelectNode` plans the subqueries of the groups, then those of the aggregates, on the aggregate's child
+    if let K::Aggregate { groups, aggregates, .. } = &mut op.kind {
+        for group in groups {
+            flatten_expression(group, &mut op.children[0], next_table_index);
+        }
+        for aggregate in aggregates {
+            let expressions = aggregate
+                .children
+                .iter_mut()
+                .chain(aggregate.filter.as_mut())
+                .chain(aggregate.order_by.iter_mut().map(|(expr, _)| expr));
+            for expr in expressions {
+                flatten_expression(expr, &mut op.children[0], next_table_index);
+            }
         }
     }
 }

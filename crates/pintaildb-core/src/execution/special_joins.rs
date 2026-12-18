@@ -20,7 +20,7 @@ use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{RowKeySet, create_row_keys};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
 use std::collections::HashMap;
@@ -230,13 +230,47 @@ impl PhysicalOperator for PhysicalAsOfJoin {
 }
 
 /// `PhysicalPositionalJoin`: the rows of both sides, side by side, in order. The shorter side
-/// runs out into NULLs.
+/// runs out into NULLs. The right side is kept as the chunks it came in; each left chunk takes its
+/// columns as they are and copies the next rows of the right side beside them.
 #[derive(Debug)]
 pub struct PhysicalPositionalJoin {
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
-    pub rows: Mutex<Vec<Vec<Value>>>,
-    pub position: Mutex<usize>,
+    pub chunks: Mutex<PositionalBuffer>,
+}
+
+/// The right side of a positional join and how far the left side has read it.
+#[derive(Debug, Default)]
+pub struct PositionalBuffer {
+    chunks: Vec<DataChunk>,
+    rows: usize,
+    /// the chunk the next right row is in, and its row there
+    chunk: usize,
+    offset: usize,
+}
+
+impl PositionalBuffer {
+    /// Copies the next right rows into rows `target..target + count` of `columns` (flat vectors),
+    /// and NULLs where the right side has run out.
+    fn copy_next(&mut self, columns: &mut [Vector], count: usize) {
+        let mut target = 0;
+        while target < count && self.chunk < self.chunks.len() {
+            let chunk = &self.chunks[self.chunk];
+            let take = (chunk.len() - self.offset).min(count - target);
+            for (column, source) in columns.iter_mut().zip(chunk.columns()) {
+                column.copy_range_from(source, self.offset, take, target, StringCopy::Reference);
+            }
+            target += take;
+            self.offset += take;
+            if self.offset == chunk.len() {
+                self.chunk += 1;
+                self.offset = 0;
+            }
+        }
+        for column in columns.iter_mut() {
+            (target..count).for_each(|row| column.set_null(row, true));
+        }
+    }
 }
 
 impl PhysicalOperator for PhysicalPositionalJoin {
@@ -256,25 +290,23 @@ impl PhysicalOperator for PhysicalPositionalJoin {
         1
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        let mut rows = self.rows.lock();
-        rows.extend((0..chunk.len()).map(|row| row_values(chunk, row)));
-        check_buffered_rows(self.children[1].types(), rows.len())
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut buffer = self.chunks.lock();
+        buffer.rows += chunk.len();
+        buffer.chunks.push(chunk.clone());
+        check_buffered_rows(self.children[1].types(), buffer.rows)
     }
     fn execute_stateful(&self, input: &DataChunk, _state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
-        let rows = self.rows.lock();
-        let mut position = self.position.lock();
-        let right_types = self.children[1].types();
-        let mut output = DataChunk::new(&self.types);
-        for row in 0..input.len() {
-            let mut values = row_values(input, row);
-            match rows.get(*position) {
-                Some(right) => values.extend_from_slice(right),
-                None => values.extend(nulls(right_types)),
-            }
-            *position += 1;
-            output.append_row(&values)?;
-        }
-        Ok((output, OperatorResult::NeedMoreInput))
+        let count = input.len();
+        let left_width = input.column_count();
+        let right_types = &self.types[left_width..];
+        let mut right: Vec<Vector> = right_types.iter().map(|t| Vector::new(t.clone(), count)).collect();
+        self.chunks.lock().copy_next(&mut right, count);
+        let mut columns = input.columns().to_vec();
+        columns.extend(right);
+        Ok((DataChunk::from_columns(columns, count), OperatorResult::NeedMoreInput))
     }
     fn has_unmatched_source(&self) -> bool {
         true
@@ -283,16 +315,22 @@ impl PhysicalOperator for PhysicalPositionalJoin {
         Box::new(())
     }
     fn get_data(&self, _state: &mut SourceState) -> Result<Option<DataChunk>> {
-        let rows = self.rows.lock();
-        let mut position = self.position.lock();
-        let mut output = DataChunk::new(&self.types);
-        while *position < rows.len() && output.len() < STANDARD_VECTOR_SIZE {
-            let mut values = nulls(self.children[0].types());
-            values.extend_from_slice(&rows[*position]);
-            output.append_row(&values)?;
-            *position += 1;
+        let mut buffer = self.chunks.lock();
+        if buffer.chunk >= buffer.chunks.len() {
+            return Ok(None);
         }
-        Ok((!output.is_empty()).then_some(output))
+        let (chunk, offset) = (buffer.chunk, buffer.offset);
+        let rest = buffer.chunks[chunk].len() - offset;
+        let right = buffer.chunks[chunk].range(offset, rest);
+        buffer.chunk += 1;
+        buffer.offset = 0;
+        let left_width = self.types.len() - right.column_count();
+        let mut columns: Vec<Vector> = self.types[..left_width]
+            .iter()
+            .map(|t| Vector::constant_null(t.clone()))
+            .collect();
+        columns.extend(right.into_columns());
+        Ok(Some(DataChunk::from_columns(columns, rest)))
     }
 }
 
