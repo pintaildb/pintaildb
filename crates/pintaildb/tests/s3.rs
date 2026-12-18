@@ -608,6 +608,98 @@ fn remote_database_blocks_are_cached_on_local_disk() {
 }
 
 #[test]
+fn the_log_of_a_remote_database_is_cached_on_local_disk() {
+    let dir = std::env::temp_dir().join(format!("pintail-remote-wal-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("x.pintaildb");
+    let log = dir.join("x.pintaildb.wal");
+    // a checkpointed row, then rows only the log has, and more of them, with the database file the same
+    let (file, data, grown) = {
+        let database = Database::open(path.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        let mut run = |sql: &str| {
+            connection.query(sql).unwrap();
+            std::fs::read(&log).unwrap_or_default()
+        };
+        run("CREATE TABLE t (i BIGINT, s VARCHAR); INSERT INTO t VALUES (-1, 'x'); CHECKPOINT");
+        let data = run("INSERT INTO t SELECT i, md5(i::VARCHAR) FROM range(5000) r(i)");
+        let grown = run("INSERT INTO t SELECT i, md5(i::VARCHAR) FROM range(5000, 10000) r(i)");
+        (std::fs::read(&path).unwrap(), data, grown)
+    };
+    let size = data.len();
+    assert!(size > 100_000 && grown.len() > size, "{size}, {}", grown.len());
+    let server = TestServer::start();
+    server.put("db/x.pintaildb", file);
+    server.put("db/x.pintaildb.wal", data);
+    let url = server.url("db/x.pintaildb");
+    let cache = dir.join("cache");
+    // the rows a new instance finds, and the bytes it got from the server
+    let bytes = || server.behaviour.body_bytes.load(Ordering::SeqCst);
+    let open = |on: bool| {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        if on {
+            connection
+                .query(&format!("SET remote_block_cache_directory = '{}'", cache.display()))
+                .unwrap();
+        }
+        let before = bytes();
+        connection.query(&format!("ATTACH '{url}' AS r")).unwrap();
+        let found = text(&mut connection, "SELECT count(*) || ' ' || sum(i) FROM r.t");
+        (found, bytes() - before)
+    };
+    let expected = "5001 12497499";
+    for on in [false, true] {
+        let (found, read) = open(on);
+        assert_eq!(found, expected);
+        assert!(read > size);
+    }
+    let (found, read) = open(true);
+    assert_eq!(found, expected);
+    assert!(read < size, "the log is not read again: {read} of {size}");
+
+    // a copy cut short would replay as a log a crash cut off, without its last rows: it is read again
+    let folder = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let cached = folder.join("wal");
+    let whole = std::fs::read(&cached).unwrap();
+    std::fs::write(&cached, &whole[..whole.len() / 2]).unwrap();
+    let (found, read) = open(true);
+    assert_eq!(found, expected);
+    assert!(read > size);
+    assert_eq!(std::fs::read(&cached).unwrap(), whole);
+
+    // the log grows, its database file the same: the new log is read, and takes the old one's place
+    let larger = grown.len();
+    server.put("db/x.pintaildb.wal", grown);
+    let (found, read) = open(true);
+    assert_eq!(found, "10001 49994999");
+    assert!(read > larger);
+    let (found, read) = open(true);
+    assert_eq!(found, "10001 49994999");
+    assert!(read < size, "{read}");
+    // so is one of the same size with another ETag
+    server
+        .behaviour
+        .etags
+        .lock()
+        .unwrap()
+        .insert("/db/x.pintaildb.wal".to_string(), "\"v2\"".to_string());
+    assert!(open(true).1 > larger);
+    assert!(open(true).1 < size);
+
+    // the log is emptied: the cached one is not replayed
+    server.put("db/x.pintaildb.wal", Vec::new());
+    assert_eq!(open(true).0, "1 -1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn opens_remote_databases_with_their_own_credentials() {
     let dir = std::env::temp_dir().join(format!("pintail-s3-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
