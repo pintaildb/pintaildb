@@ -44,6 +44,7 @@ use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{JoinAlgorithm, JoinCondition};
 use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
+use pintaildb_common::alloc::grow_list;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{KeyHasher, RowKey, create_row_keys};
@@ -390,7 +391,7 @@ const MIN_PARALLEL_BUILD_ROWS: usize = 16_384;
 enum JoinKey {
     Word(u64),
     Pair(u64, u64),
-    /// a [`KeyKind::Packed`] key of more than 128 bits
+    /// a [`KeyKind::Packed`] key of more than 128 bits, or a string of 8 to 31 bytes ([`pack_string`])
     Quad([u64; 4]),
     Row(RowKey),
 }
@@ -405,6 +406,16 @@ enum KeyList {
     Pairs(Vec<(u64, u64)>),
     Quads(Vec<[u64; 4]>),
     Keys(Vec<JoinKey>),
+}
+
+/// Pushes `item` to `list`, which past a megabyte grows by moving its pages rather than copying them
+/// ([`grow_list`]): the keys of a large build side would be copied each time their list doubled.
+#[inline]
+fn push_grown<T>(list: &mut Vec<T>, item: T) {
+    if list.len() == list.capacity() {
+        grow_list(list, list.len() + 1);
+    }
+    list.push(item);
 }
 
 impl Default for KeyList {
@@ -429,10 +440,10 @@ impl KeyList {
 
     fn reserve(&mut self, additional: usize) {
         match self {
-            Self::Words(words) => words.reserve(additional),
-            Self::Pairs(pairs) => pairs.reserve(additional),
-            Self::Quads(quads) => quads.reserve(additional),
-            Self::Keys(keys) => keys.reserve(additional),
+            Self::Words(words) => grow_list(words, words.len() + additional),
+            Self::Pairs(pairs) => grow_list(pairs, pairs.len() + additional),
+            Self::Quads(quads) => grow_list(quads, quads.len() + additional),
+            Self::Keys(keys) => grow_list(keys, keys.len() + additional),
         }
     }
 
@@ -455,10 +466,10 @@ impl KeyList {
 
     fn push(&mut self, key: JoinKey) {
         match (&mut *self, key) {
-            (Self::Words(words), JoinKey::Word(word)) => words.push(word),
-            (Self::Pairs(pairs), JoinKey::Pair(first, second)) => pairs.push((first, second)),
-            (Self::Quads(quads), JoinKey::Quad(words)) => quads.push(words),
-            (Self::Keys(keys), key) => keys.push(key),
+            (Self::Words(words), JoinKey::Word(word)) => push_grown(words, word),
+            (Self::Pairs(pairs), JoinKey::Pair(first, second)) => push_grown(pairs, (first, second)),
+            (Self::Quads(quads), JoinKey::Quad(words)) => push_grown(quads, words),
+            (Self::Keys(keys), key) => push_grown(keys, key),
             (list, key) => {
                 *list = list.take_as(&key);
                 list.push(key);
@@ -584,14 +595,15 @@ impl KeyRows {
 
     fn push(&mut self, key: JoinKey, hash: u64, row: u32) {
         self.keys.push(key);
-        self.hashes.push(hash);
-        self.rows.push(row);
+        push_grown(&mut self.hashes, hash);
+        push_grown(&mut self.rows, row);
     }
 
     fn reserve(&mut self, additional: usize) {
         self.keys.reserve(additional);
-        self.hashes.reserve(additional);
-        self.rows.reserve(additional);
+        let len = self.rows.len();
+        grow_list(&mut self.hashes, len + additional);
+        grow_list(&mut self.rows, len + additional);
     }
 
     fn into_iter(self) -> impl Iterator<Item = (JoinKey, u64, u32)> {
@@ -617,7 +629,8 @@ enum KeyKind {
     /// ones too, whose bits (each type's width, and one for whether a null-safe one is NULL) are at most 256, where
     /// [`KeyKind::Word`] and [`KeyKind::Pair`] are not
     Packed,
-    /// [`JoinKey::Row`]s of the bytes of the strings: one equality, not null-safe, of VARCHARs on both sides
+    /// the bytes of the strings, as [`JoinKey::Word`]s, [`JoinKey::Quad`]s or [`JoinKey::Row`]s by their length
+    /// ([`string_keys_of`]): one equality, not null-safe, of VARCHARs on both sides
     String,
     /// [`JoinKey::Row`]s of [`create_row_keys`]
     Row,
@@ -838,9 +851,9 @@ fn push_words(lists: &mut [KeyRows], words: &[Option<u64>], first: usize, partit
             rows,
         } = &mut lists[0]
     {
-        keys.reserve(words.len());
-        hashes.reserve(words.len());
-        rows.reserve(words.len());
+        grow_list(keys, keys.len() + words.len());
+        grow_list(hashes, hashes.len() + words.len());
+        grow_list(rows, rows.len() + words.len());
         for (row, word) in words.iter().enumerate() {
             match *word {
                 Some(word) => {
@@ -976,9 +989,9 @@ fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -
 }
 
 /// The key of the bytes of each string of `vector`, or `None` for a NULL. For one column, the bytes alone tell the
-/// keys apart. A string of up to 7 bytes is a [`JoinKey::Word`] of its length and bytes, and a longer one a
-/// [`JoinKey::Row`]: equal strings have the same length, so both sides make the same kind of key of them, and a short
-/// string is hashed and compared as a word.
+/// keys apart. A string of up to 7 bytes is a [`JoinKey::Word`] of its length and bytes, one of up to 31 a
+/// [`JoinKey::Quad`] of them, and a longer one a [`JoinKey::Row`]: equal strings have the same length, so both sides
+/// make the same kind of key of them, and most strings are hashed and compared as words.
 fn string_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
     let format = vector.to_unified(count);
     (0..count)
@@ -987,7 +1000,7 @@ fn string_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
                 let bytes = format.str_at(row);
                 match pack_short_string(bytes) {
                     Some(word) => JoinKey::Word(word),
-                    None => JoinKey::Row(RowKey::from_bytes(bytes)),
+                    None => pack_string(bytes).map_or_else(|| JoinKey::Row(RowKey::from_bytes(bytes)), JoinKey::Quad),
                 }
             })
         })
@@ -1005,6 +1018,21 @@ fn pack_short_string(bytes: &[u8]) -> Option<u64> {
     word[0] = bytes.len() as u8;
     word[1..=bytes.len()].copy_from_slice(bytes);
     Some(u64::from_le_bytes(word))
+}
+
+/// A string of 8 to 31 bytes as four words: its bytes, and its length in the last one, so that two such strings are
+/// equal when their words are. Most string keys are no longer, and words compare and hash without a loop over bytes.
+#[inline]
+fn pack_string(bytes: &[u8]) -> Option<[u64; 4]> {
+    let (first, rest) = bytes.split_first_chunk::<8>()?;
+    let mut packed = [0u8; 24];
+    if rest.len() >= packed.len() {
+        return None;
+    }
+    packed[..rest.len()].copy_from_slice(rest);
+    packed[23] = bytes.len() as u8;
+    let word = |at: usize| u64::from_le_bytes(packed[at..at + 8].try_into().expect("8 bytes"));
+    Some([u64::from_le_bytes(*first), word(0), word(8), word(16)])
 }
 
 /// The row of the smallest (`lower`) or largest valid value of the first `count` of `keys`, for keys of a type ordered
@@ -1092,7 +1120,13 @@ fn key_hash(key: &JoinKey) -> u64 {
     match key {
         JoinKey::Word(word) => hash_word(*word),
         JoinKey::Pair(first, second) => hash_word(hash_word(*first) ^ *second),
-        JoinKey::Quad([a, b, c, d]) => hash_word(hash_word(hash_word(hash_word(*a) ^ *b) ^ *c) ^ *d),
+        JoinKey::Quad(words) => {
+            let mut hasher = KeyHasher::default();
+            for word in words {
+                hasher.write(&word.to_le_bytes());
+            }
+            hasher.finish()
+        }
         JoinKey::Row(key) => {
             let mut hasher = KeyHasher::default();
             key.hash(&mut hasher);
@@ -1143,6 +1177,88 @@ pub struct JoinBuild {
     pending: Vec<Vec<(Vector, usize, usize)>>,
     /// the keys sent by [`PhysicalJoin::sink`], the build of one thread, as [`LocalBuild::distinct`]
     distinct: Option<DistinctKeys>,
+    /// what the threads of a join that can spill handed over, until the build is done
+    lots: Lots,
+}
+
+/// What the threads that sink a join that can spill handed over, each lot apart (as C++ keeps the rows of each thread
+/// by partition until `Finalize`): when partitions go to files, the threads take the lots one after another and write
+/// the rows of those partitions from them ([`PhysicalJoin::route`]) without holding the build, so that they all work
+/// at it, and go on sinking meanwhile.
+#[derive(Debug)]
+struct Lots {
+    lots: Vec<LocalBuild>,
+    /// the partitions whose rows go to files, a bit each; they only grow in number, and only while no lot still has
+    /// rows of them
+    spilled: u64,
+    /// how many lots threads are writing from
+    routing: usize,
+    /// the rows of the lots
+    rows: usize,
+    /// per partition, the keys of the lots
+    keys: [usize; PARTITIONS],
+    /// what the rows take of the memory limit, and how much of it the join took from the limit
+    bytes: usize,
+    charged: usize,
+}
+
+impl Default for Lots {
+    fn default() -> Self {
+        Self {
+            lots: Vec::new(),
+            spilled: 0,
+            routing: 0,
+            rows: 0,
+            keys: [0; PARTITIONS],
+            bytes: 0,
+            charged: 0,
+        }
+    }
+}
+
+impl Lots {
+    fn add(&mut self, lot: LocalBuild) {
+        self.rows += lot.rows;
+        self.bytes += lot.bytes;
+        self.charged += lot.charged;
+        for (count, keys) in self.keys.iter_mut().zip(&lot.keys) {
+            *count += keys.len();
+        }
+        self.lots.push(lot);
+    }
+
+    /// Takes a lot that may have rows of partitions that go to files.
+    fn take_unrouted(&mut self) -> Option<LocalBuild> {
+        let position = self.lots.iter().position(|lot| lot.spilled != self.spilled)?;
+        let lot = self.lots.swap_remove(position);
+        self.rows -= lot.rows;
+        self.bytes -= lot.bytes;
+        self.charged -= lot.charged;
+        for (count, keys) in self.keys.iter_mut().zip(&lot.keys) {
+            *count -= keys.len();
+        }
+        Some(lot)
+    }
+
+    /// Whether every row of the partitions that go to files is in them.
+    fn routed(&self) -> bool {
+        self.routing == 0 && self.lots.iter().all(|lot| lot.spilled == self.spilled)
+    }
+
+    /// Has the largest partitions, about half of the rows with keys, go to files.
+    fn spill_largest(&mut self) {
+        let keyed: usize = self.keys.iter().sum();
+        let mut order: Vec<usize> = (0..PARTITIONS).filter(|&p| self.keys[p] > 0).collect();
+        order.sort_by_key(|&p| std::cmp::Reverse(self.keys[p]));
+        let mut moved = 0;
+        for partition in order {
+            if moved * 2 >= keyed {
+                break;
+            }
+            moved += self.keys[partition];
+            self.spilled |= 1 << partition;
+        }
+    }
 }
 
 impl JoinBuild {
@@ -1162,6 +1278,7 @@ impl JoinBuild {
             reserved: 0,
             pending: types.iter().map(|_| Vec::new()).collect(),
             distinct: None,
+            lots: Lots::default(),
         }
     }
 
@@ -1231,7 +1348,8 @@ impl JoinBuild {
 }
 
 /// The keys of a partition of the build side: a table of the distinct keys by their hash, and the
-/// build rows of each in one array (those of key `g` at `offsets[g]..offsets[g + 1]`, in order).
+/// build rows of each in one array (those of key `g` at `offsets[g]..offsets[g + 1]`, in order). Where each key has
+/// one row, as a primary key's do, there are no `offsets`: the row of key `g` is at `g`.
 #[derive(Debug, Default)]
 struct Partition {
     /// the group of each distinct key, found by its hash
@@ -1334,14 +1452,10 @@ impl Partition {
         if found.len() * 2 < count {
             found.shrink_to_fit();
         }
-        let groups = found.len();
         partition.keys = KeyList::Words(found);
         match repeated {
             Some((sizes, group_of)) => partition.arrange(&sizes, group_of, rows_in_order),
-            None => {
-                partition.offsets = (0..=groups as u32).collect();
-                partition.rows = rows_in_order;
-            }
+            None => partition.rows = rows_in_order,
         }
         partition
     }
@@ -1352,7 +1466,6 @@ impl Partition {
     fn arrange(&mut self, sizes: &[u32], group_of: Vec<u32>, rows_in_order: Vec<u32>) {
         // keys that all differ, as those of a key column: each group is a row, in the order they came
         if sizes.len() == rows_in_order.len() {
-            self.offsets = (0..=sizes.len() as u32).collect();
             self.rows = rows_in_order;
             return;
         }
@@ -1382,6 +1495,9 @@ impl Partition {
 
     /// The build rows of a group.
     fn rows(&self, group: usize) -> &[u32] {
+        if self.offsets.is_empty() {
+            return std::slice::from_ref(&self.rows[group]);
+        }
         &self.rows[self.offsets[group] as usize..self.offsets[group + 1] as usize]
     }
 
@@ -1390,6 +1506,8 @@ impl Partition {
     fn prefetch_offsets(&self, group: usize) {
         if let Some(offset) = self.offsets.get(group) {
             super::prefetch(offset);
+        } else if let Some(row) = self.rows.get(group) {
+            super::prefetch(row);
         }
     }
 
@@ -1486,14 +1604,28 @@ const DENSE_SPAN_PER_KEY: u64 = 16;
 /// that small.
 const DENSE_MIN_SPAN: u64 = 1 << 16;
 
+/// The values a [`DenseKeys`] may span per key past [`DENSE_MAX_SPAN`]: its slots and its rows then take at most 32
+/// bytes a key, less than the hash table it stands for, so a large build of keys close together (a primary key of
+/// 20M rows) is looked up in an array too.
+const DENSE_LARGE_SPAN_PER_KEY: u64 = 4;
+
+/// The most values a [`DenseKeys`] spans at all: 4 GiB of slots.
+const DENSE_LARGEST_SPAN: u64 = 1 << 30;
+
+/// Whether `keys` keys that span `span` values go in a [`DenseKeys`].
+fn dense_span_fits(span: u128, keys: u64) -> bool {
+    span <= u128::from((keys * DENSE_SPAN_PER_KEY).clamp(DENSE_MIN_SPAN, DENSE_MAX_SPAN))
+        || span <= u128::from((keys * DENSE_LARGE_SPAN_PER_KEY).min(DENSE_LARGEST_SPAN))
+}
+
 /// The bits of a [`DenseKeys`] slot that hold the partition, of [`PARTITIONS`].
 const DENSE_PARTITION_BITS: u32 = PARTITIONS.trailing_zeros();
 
 impl DenseKeys {
     /// The first value and the span of the keys of a build, before its partitions are made, when they can be looked
     /// up in an array ([`Partition::new_dense`]): all [`JoinKey::Word`]s, spanning at most [`DENSE_SPAN_PER_KEY`]
-    /// values per row (and at least [`DENSE_MIN_SPAN`]) and at most [`DENSE_MAX_SPAN`], with fewer rows in each
-    /// partition than its groups can number.
+    /// values per row (and at least [`DENSE_MIN_SPAN`]) and at most [`DENSE_MAX_SPAN`], or past that
+    /// [`DENSE_LARGE_SPAN_PER_KEY`] ([`dense_span_fits`]), with fewer rows in each partition than its groups can number.
     fn range(lists: &[PartitionKeys]) -> Option<(i64, usize)> {
         let group_bits = 32 - DENSE_PARTITION_BITS;
         let mut count = 0u64;
@@ -1520,14 +1652,14 @@ impl DenseKeys {
             return None;
         }
         let span = (i128::from(max) - i128::from(min) + 1) as u128;
-        if span > u128::from((count * DENSE_SPAN_PER_KEY).clamp(DENSE_MIN_SPAN, DENSE_MAX_SPAN)) {
+        if !dense_span_fits(span, count) {
             return None;
         }
         Some((min, span as usize))
     }
 
     /// Of the keys of `partitions`, all [`JoinKey::Word`]s, spanning at most [`DENSE_SPAN_PER_KEY`] values per key
-    /// (and at least [`DENSE_MIN_SPAN`]) and at most [`DENSE_MAX_SPAN`].
+    /// (and at least [`DENSE_MIN_SPAN`]) and at most [`DENSE_MAX_SPAN`], or past that [`DENSE_LARGE_SPAN_PER_KEY`].
     fn new(partitions: &[Partition]) -> Option<Self> {
         let group_bits = 32 - DENSE_PARTITION_BITS;
         let mut keys = 0u64;
@@ -1549,7 +1681,7 @@ impl DenseKeys {
             return None;
         }
         let span = (i128::from(max) - i128::from(min) + 1) as u128;
-        if span > u128::from((keys * DENSE_SPAN_PER_KEY).clamp(DENSE_MIN_SPAN, DENSE_MAX_SPAN)) {
+        if !dense_span_fits(span, keys) {
             return None;
         }
         let mut slots = vec![0u32; span as usize];
@@ -1720,6 +1852,7 @@ impl KeySegment {
 
 /// What a thread sinks into the build side: its rows, and their keys already in the partitions of their hash, each
 /// with its row among the thread's, so that handing them over to the build only adds where the rows start.
+#[derive(Debug)]
 struct LocalBuild {
     /// the rows, copied in as they come, as C++ appends them to the blocks of its rows: not the chunks, which would
     /// keep what they slice, and be freed together at the end, leaving room the allocator does not give back
@@ -1736,6 +1869,9 @@ struct LocalBuild {
     /// the keys this thread sent, for a join whose build rows only say that their key is there
     /// ([`PhysicalJoin::keys_only`]): a row of a key it sent before is left out
     distinct: Option<DistinctKeys>,
+    /// the partitions whose rows went to files, a bit each, and how many rows did ([`PhysicalJoin::route`])
+    spilled: u64,
+    spilled_rows: usize,
 }
 
 impl LocalBuild {
@@ -1749,6 +1885,8 @@ impl LocalBuild {
             keys: (0..PARTITIONS).map(|_| KeyRows::default()).collect(),
             has_null_key: false,
             distinct: None,
+            spilled: 0,
+            spilled_rows: 0,
         }
     }
 
@@ -1783,37 +1921,6 @@ impl LocalBuild {
         self.rows = rows;
         self.chunks += 1;
         first
-    }
-
-    /// The chunks with the keys of their rows, as [`PhysicalHashJoin::append`] takes them; a row with a NULL key
-    /// that is not null-safe has none, and a join without equality conditions has no keys.
-    fn into_chunks(self, keyed: bool) -> Vec<(DataChunk, Vec<BuildKey>)> {
-        let mut by_row: Vec<BuildKey> = if keyed {
-            (0..self.rows).map(|_| None).collect()
-        } else {
-            Vec::new()
-        };
-        for (partition, keys) in self.keys.into_iter().enumerate() {
-            for (key, hash, row) in keys.into_iter() {
-                by_row[row as usize] = Some((partition, hash, key));
-            }
-        }
-        let mut rest = by_row.into_iter();
-        let columns = self.columns;
-        (0..self.rows)
-            .step_by(STANDARD_VECTOR_SIZE)
-            .map(|start| {
-                let len = STANDARD_VECTOR_SIZE.min(self.rows - start);
-                let chunk =
-                    DataChunk::from_columns(columns.iter().map(|column| column.range(start, len)).collect(), len);
-                let keys = if keyed {
-                    rest.by_ref().take(len).collect()
-                } else {
-                    Vec::new()
-                };
-                (chunk, keys)
-            })
-            .collect()
     }
 }
 
@@ -1896,6 +2003,16 @@ struct PendingPartition {
     build: Option<SpillFile>,
     probe: Option<SpillFile>,
     splits: u32,
+}
+
+/// The morsels of a join as a parallel source: ranges of the build rows in memory, then the spilled partitions.
+struct SpilledMorsels {
+    /// how many morsels the build rows in memory are
+    memory: usize,
+    /// each spilled partition and its build rows, until a thread takes them
+    spilled: Vec<(usize, Mutex<Option<SpillFile>>)>,
+    /// the probe rows of each partition, taken from their files by the first thread that joins a partition
+    probes: Mutex<Option<Vec<Option<SpillFile>>>>,
 }
 
 /// What [`PhysicalHashJoin::load_partition`] made of a partition's build rows: them in memory, or, when the pool had
@@ -2248,21 +2365,12 @@ impl PhysicalJoin {
         Ok(())
     }
 
-    /// Adds what a thread sank to the build side ([`Self::append`] of each of its chunks): its keys are in their
-    /// partitions already, so while the build is held only where its rows start is added to them. Where partitions
-    /// went to files, its chunks go in one by one, for the rows of those partitions to follow them.
-    fn hand_over(&self, build: &mut JoinBuild, local: LocalBuild) -> Result<()> {
-        if build.spilled.iter().any(|&spilled| spilled) {
-            // the chunks are counted again as they go in
-            self.memory.release(local.charged);
-            for (chunk, keys) in local.into_chunks(!self.conditions.is_empty()) {
-                self.append(build, &chunk, keys, true)?;
-            }
-            return Ok(());
-        }
+    /// Adds what a thread sank to the build side: its keys are in their partitions already, so while the build is held
+    /// only where its rows start is added to them. Gives what its rows take of the memory limit that the join has not
+    /// taken yet.
+    fn hand_over(build: &mut JoinBuild, local: LocalBuild) -> usize {
         let first = build.count as u32;
         build.reserved += local.charged;
-        let bytes = local.bytes - local.charged;
         if local.rows > 0 {
             for (pending, source) in build.pending.iter_mut().zip(local.columns) {
                 pending.push((source, build.count, local.rows));
@@ -2276,7 +2384,125 @@ impl PhysicalJoin {
             }
         }
         build.has_null_key |= local.has_null_key;
-        self.charge(build, bytes)
+        local.bytes - local.charged
+    }
+
+    /// Adds what a thread sank to the lots of a build that can spill, and, while partitions go to files, writes their
+    /// rows from the lots that still have some. The build is held only to take a lot and to put it back.
+    fn hand_over_lot(&self, spill: &JoinSpill, mut local: LocalBuild) -> Result<()> {
+        loop {
+            let spilled = self.build.lock().lots.spilled;
+            local = self.route(spill, local, spilled)?;
+            let mut build = self.build.lock();
+            if build.lots.spilled == spilled {
+                build.lots.add(local);
+                self.charge_lots(&mut build.lots);
+                break;
+            }
+        }
+        loop {
+            let (lot, spilled) = {
+                let lots = &mut self.build.lock().lots;
+                let Some(lot) = lots.take_unrouted() else {
+                    return Ok(());
+                };
+                lots.routing += 1;
+                (lot, lots.spilled)
+            };
+            let lot = self.route(spill, lot, spilled);
+            let lots = &mut self.build.lock().lots;
+            lots.routing -= 1;
+            lots.add(lot?);
+            self.charge_lots(lots);
+        }
+    }
+
+    /// Takes what the rows of `lots` take of the memory limit from it, or has partitions go to files, as
+    /// [`Self::charge`] does; not while rows of the partitions that go there are still in memory, as they give theirs
+    /// back.
+    fn charge_lots(&self, lots: &mut Lots) {
+        let bytes = lots.bytes - lots.charged;
+        if bytes == 0 || !lots.routed() {
+            return;
+        }
+        if self.memory.try_grow(bytes) || (lots.rows < MIN_SPILL_ROWS && self.memory.hold(bytes).is_ok()) {
+            lots.charged += bytes;
+        } else {
+            lots.spill_largest();
+        }
+    }
+
+    /// Writes the rows of `lot` in the partitions `spilled` to their files, and gives the lot with the others, their
+    /// strings copied, so that what the lot held is free.
+    fn route(&self, spill: &JoinSpill, mut lot: LocalBuild, spilled: u64) -> Result<LocalBuild> {
+        let new = spilled & !lot.spilled;
+        lot.spilled |= spilled;
+        if (0..PARTITIONS).all(|p| new >> p & 1 == 0 || lot.keys[p].is_empty()) {
+            return Ok(lot);
+        }
+        let rows = DataChunk::from_columns(std::mem::take(&mut lot.columns), lot.rows);
+        let mut gone = vec![false; lot.rows];
+        for partition in (0..PARTITIONS).filter(|p| new >> p & 1 == 1) {
+            let keys = std::mem::take(&mut lot.keys[partition]);
+            for part in keys.rows.chunks(STANDARD_VECTOR_SIZE) {
+                spill.build.write(partition, &Self::rows_of(&rows, part.to_vec()))?;
+            }
+            for &row in &keys.rows {
+                gone[row as usize] = true;
+            }
+            lot.spilled_rows += keys.len();
+        }
+        let live: Vec<u32> = (0..lot.rows as u32).filter(|&row| !gone[row as usize]).collect();
+        let mut new_row = vec![0u32; lot.rows];
+        for (new, &old) in live.iter().enumerate() {
+            new_row[old as usize] = new as u32;
+        }
+        for keys in &mut lot.keys {
+            for row in &mut keys.rows {
+                *row = new_row[*row as usize];
+            }
+        }
+        let count = live.len();
+        let bytes = (lot.bytes as u128 * count as u128 / lot.rows as u128) as usize;
+        let sel = SelectionVector::from_vec(live);
+        lot.columns = rows
+            .columns()
+            .iter()
+            .map(|source| {
+                let mut column = Vector::new(source.logical_type().clone(), count.max(1));
+                column.copy_from(source, &sel, count, 0, StringCopy::Deep);
+                column
+            })
+            .collect();
+        lot.rows = count;
+        lot.bytes = bytes;
+        let charged = lot.charged.min(bytes);
+        self.memory.release(lot.charged - charged);
+        lot.charged = charged;
+        Ok(lot)
+    }
+
+    /// Puts the lots of threads into `build`, once all are there.
+    fn settle_lots(&self, build: &mut JoinBuild, spill: &JoinSpill) -> Result<()> {
+        let lots = std::mem::take(&mut build.lots);
+        if lots.lots.is_empty() {
+            return Ok(());
+        }
+        // rows that came one chunk at a time ([`Self::sink`]) may be in the build too, with partitions of their own
+        // in files: the partitions of both are then
+        if lots.spilled != 0 {
+            let spilled = (0..PARTITIONS).filter(|p| lots.spilled >> p & 1 == 1).collect();
+            self.spill_these(build, spill, spilled)?;
+        }
+        let spilled = (0..PARTITIONS)
+            .filter(|&p| build.spilled[p])
+            .fold(0, |mask, p| mask | 1 << p);
+        for lot in lots.lots {
+            let lot = self.route(spill, lot, spilled)?;
+            build.spilled_rows += lot.spilled_rows;
+            Self::hand_over(build, lot);
+        }
+        Ok(())
     }
 
     /// Adds `chunk` to the build rows in memory, to be copied into the build columns later
@@ -2332,12 +2558,24 @@ impl PhysicalJoin {
             .filter(|&p| !build.spilled[p] && !build.keys[p].is_empty())
             .collect();
         order.sort_by_key(|&p| std::cmp::Reverse(build.keys[p].len()));
+        let mut moved = 0;
+        order.retain(|&partition| {
+            let goes = moved * 2 < keyed;
+            if goes {
+                moved += build.keys[partition].len();
+            }
+            goes
+        });
+        self.spill_these(build, spill, order)
+    }
+
+    /// Writes `partitions` to their files, and keeps the rest of the build rows in their order.
+    fn spill_these(&self, build: &mut JoinBuild, spill: &JoinSpill, partitions: Vec<usize>) -> Result<()> {
+        build.materialize(false, 1);
+        build.settle_keys();
         let mut dead = vec![false; build.count];
         let mut moved = 0;
-        for partition in order {
-            if moved * 2 >= keyed {
-                break;
-            }
+        for partition in partitions {
             let keys = std::mem::take(&mut build.keys[partition]);
             let rows = keys.rows;
             for part in rows.chunks(STANDARD_VECTOR_SIZE) {
@@ -2551,6 +2789,69 @@ impl PhysicalJoin {
             .collect();
         columns.extend_from_slice(right.columns());
         Some(DataChunk::from_columns(columns, count))
+    }
+
+    /// Joins spilled partition `position` of `state` on this thread, giving what it outputs to `emit`.
+    fn join_spilled_morsel(
+        &self,
+        state: &SpilledMorsels,
+        position: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let (partition, build) = &state.spilled[position];
+        let build = build.lock().take();
+        let probe = {
+            let mut probes = state.probes.lock();
+            if probes.is_none() {
+                let spill = self.spill.as_ref().expect("spilled partitions come from spilling");
+                *probes = Some(spill.probe.take()?);
+            }
+            probes.as_mut().expect("just taken")[*partition].take()
+        };
+        let mut pending = vec![PendingPartition {
+            build,
+            probe,
+            splits: 0,
+        }];
+        while let Some(PendingPartition { build, probe, splits }) = pending.pop() {
+            pintaildb_common::interrupt::check()?;
+            if probe.is_none() && !self.emits_build_rows() {
+                continue;
+            }
+            let (build, _memory) = match self.load_partition(build, splits)? {
+                LoadedPartition::Whole(build, memory) => (*build, memory),
+                LoadedPartition::TooLarge(loaded, rest) => {
+                    let mut parts = self.split_partition(loaded, rest, probe, splits)?;
+                    // popped from the back: the first part goes first
+                    parts.reverse();
+                    pending.extend(parts);
+                    continue;
+                }
+            };
+            if let Some(probe) = probe {
+                let mut reader = probe.into_reader()?;
+                let mut probing = JoinProbeState::default();
+                while let Some(input) = reader.next_chunk()? {
+                    pintaildb_common::interrupt::check()?;
+                    loop {
+                        let (chunk, result) = self.probe_with(&build, &input, &mut probing, false)?;
+                        if !chunk.is_empty() {
+                            emit(chunk)?;
+                        }
+                        if result == OperatorResult::NeedMoreInput {
+                            break;
+                        }
+                    }
+                }
+            }
+            if self.emits_build_rows() {
+                let mut next = 0;
+                while let Some(chunk) = self.build_rows_chunk(&build, &mut next) {
+                    emit(chunk)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The next output of the spilled partitions.
@@ -3460,19 +3761,29 @@ impl PhysicalOperator for PhysicalJoin {
         if !full {
             local.charged += bytes;
         }
-        if self.spill.is_some() && (full || local.chunks >= LOCAL_BUILD_CHUNKS) {
+        if let Some(spill) = &self.spill
+            && (full || local.chunks >= LOCAL_BUILD_CHUNKS)
+        {
             let mut handed = std::mem::replace(local, LocalBuild::new());
             local.distinct = handed.distinct.take();
-            self.hand_over(&mut self.build.lock(), handed)?;
+            self.hand_over_lot(spill, handed)?;
         }
         Ok(())
     }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
         let local = *local.downcast::<LocalBuild>().expect("join local state");
-        self.hand_over(&mut self.build.lock(), local)
+        if let Some(spill) = &self.spill {
+            return self.hand_over_lot(spill, local);
+        }
+        let mut build = self.build.lock();
+        let bytes = Self::hand_over(&mut build, local);
+        self.charge(&mut build, bytes)
     }
     fn finalize(&self) -> Result<()> {
         let mut build = self.build.lock();
+        if let Some(spill) = &self.spill {
+            self.settle_lots(&mut build, spill)?;
+        }
         // the query's threads for a build side that is large enough, whether or not threads built it (one that came
         // from another join's rows after its probe was built on one)
         let threads = if build.count < MIN_PARALLEL_BUILD_ROWS {
@@ -3584,27 +3895,45 @@ impl PhysicalOperator for PhysicalJoin {
     /// `PhysicalHashJoin::GetData` of the build rows in memory on threads (`HashJoinFullOuterScan` of ranges of the
     /// hash table): a morsel is a range of them, whose rows nothing matched, or for RIGHT SEMI that something did,
     /// it gives in order. A join with partitions in files gives them after these, one after another, as it does.
+    ///
+    /// A join with partitions in files has a morsel for each of them after those (`HashJoinRepartitionEvent` and the
+    /// external partitions that threads join at once): a thread reads the partition's build rows, builds its table,
+    /// probes it with the partition's probe rows and gives the build rows nothing matched.
     fn parallel_source(&self) -> Option<(super::SharedSourceState, usize)> {
-        if !self.emits_build_rows() {
+        let finished = self.finished.get()?;
+        let memory = match self.emits_build_rows() {
+            true => finished.count.div_ceil(UNMATCHED_MORSEL_ROWS),
+            false => 0,
+        };
+        let spilled: Vec<_> = match &self.spill {
+            Some(spill) => std::mem::take(&mut *spill.build_files.lock())
+                .into_iter()
+                .enumerate()
+                .filter_map(|(partition, build)| build.map(|build| (partition, Mutex::new(Some(build)))))
+                .collect(),
+            None => Vec::new(),
+        };
+        if spilled.is_empty() && (memory == 0 || finished.count < MIN_PARALLEL_BUILD_ROWS) {
             return None;
         }
-        if let Some(spill) = &self.spill
-            && spill.build_files.lock().iter().any(Option::is_some)
-        {
-            return None;
-        }
-        let count = self.finished.get()?.count;
-        if count < MIN_PARALLEL_BUILD_ROWS {
-            return None;
-        }
-        Some((Box::new(()), count.div_ceil(UNMATCHED_MORSEL_ROWS)))
+        let morsels = memory + spilled.len();
+        let state = SpilledMorsels {
+            memory,
+            spilled,
+            probes: Mutex::new(None),
+        };
+        Some((Box::new(state), morsels))
     }
     fn parallel_chunks(
         &self,
-        _state: &super::SharedSourceState,
+        state: &super::SharedSourceState,
         index: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
+        let state = state.downcast_ref::<SpilledMorsels>().expect("join morsels");
+        if index >= state.memory {
+            return self.join_spilled_morsel(state, index - state.memory, emit);
+        }
         let build = self.finished();
         let mut next = index * UNMATCHED_MORSEL_ROWS;
         let end = (next + UNMATCHED_MORSEL_ROWS).min(build.count);
@@ -3672,7 +4001,7 @@ mod tests {
     }
 
     #[test]
-    fn local_build_copies_its_rows_in_and_gives_them_back_as_chunks() {
+    fn local_build_copies_its_rows_in() {
         let mut local = LocalBuild::new();
         local.push(
             &chunk_of(&[1, 2], &["a", "a string longer than inline"]),
@@ -3684,11 +4013,7 @@ mod tests {
         local.push(&sliced, vec![Some((5, key_hash(&JoinKey::Word(9)), JoinKey::Word(9)))]);
         assert_eq!((local.rows, local.chunks), (3, 2));
         assert!(local.has_null_key);
-        let chunks = local.into_chunks(true);
-        assert_eq!(chunks.len(), 1);
-        let (chunk, keys) = &chunks[0];
-        assert_eq!(chunk.len(), 3);
-        let column = |c: usize| (0..3).map(|row| chunk.column(c).get_value(row)).collect::<Vec<_>>();
+        let column = |c: usize| (0..3).map(|row| local.columns[c].get_value(row)).collect::<Vec<_>>();
         assert_eq!(column(0), vec![Value::bigint(1), Value::bigint(2), Value::bigint(9)]);
         assert_eq!(
             column(1),
@@ -3698,14 +4023,41 @@ mod tests {
                 Value::varchar("z")
             ]
         );
+        // the keys are in their partitions, each with its row
         assert_eq!(
-            keys,
-            &vec![
-                Some((3, key_hash(&JoinKey::Word(1)), JoinKey::Word(1))),
-                None,
-                Some((5, key_hash(&JoinKey::Word(9)), JoinKey::Word(9)))
-            ]
+            (local.keys[3].keys.words(), &local.keys[3].rows),
+            (Some(&[1][..]), &vec![0])
         );
+        assert_eq!(
+            (local.keys[5].keys.words(), &local.keys[5].rows),
+            (Some(&[9][..]), &vec![2])
+        );
+    }
+
+    #[test]
+    fn lots_choose_more_partitions_once_the_others_are_routed() {
+        let lot = |partition: usize, count: u32| {
+            let mut lot = LocalBuild::new();
+            for row in 0..count {
+                lot.keys[partition].push(JoinKey::Word(row.into()), 0, row);
+            }
+            (lot.rows, lot.bytes) = (count as usize, 10 * count as usize);
+            lot
+        };
+        let mut lots = Lots::default();
+        lots.add(lot(3, 5));
+        lots.add(lot(7, 4));
+        assert_eq!((lots.rows, lots.bytes, lots.keys[3], lots.keys[7]), (9, 90, 5, 4));
+        assert!(lots.routed() && lots.take_unrouted().is_none());
+        lots.spill_largest();
+        assert_eq!(lots.spilled, 1 << 3);
+        assert!(!lots.routed());
+        while let Some(mut lot) = lots.take_unrouted() {
+            lot.spilled = lots.spilled;
+            lots.add(lot);
+        }
+        assert!(lots.routed());
+        assert_eq!((lots.rows, lots.bytes, lots.lots.len()), (9, 90, 2));
     }
 
     #[test]

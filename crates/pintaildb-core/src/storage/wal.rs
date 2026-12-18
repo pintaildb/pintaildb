@@ -214,35 +214,37 @@ fn read_vector(d: &mut BinaryDeserializer<'_>, ty: &LogicalType, count: usize) -
 
 /// Lengths and bytes of strings, or a list of them in logs of old versions.
 fn read_strings(d: &mut BinaryDeserializer<'_>, ty: &LogicalType, count: usize, mask: Option<&[u8]>) -> Result<Vector> {
-    let mut strings: Vec<Option<&[u8]>> = Vec::with_capacity(count.min(STANDARD_VECTOR_SIZE));
     if d.has_property(107)? {
         let byte_length: u64 = d.read_property(107, "byte_data_length")?;
         let lengths = d.read_blob_property(108)?;
-        let mut bytes = d.read_blob_property(109)?;
+        let bytes = d.read_blob_property(109)?;
         if lengths.len() != count * 4 || bytes.len() as u64 != byte_length {
             return Err(corrupt("strings of the wrong size"));
         }
+        // the strings are the bytes up to each end in turn, taken into the vector at once (a NULL is empty here, and
+        // marked by the caller)
+        let mut ends = Vec::with_capacity(count);
+        let mut end = 0usize;
         for (row, length) in lengths.chunks_exact(4).enumerate() {
-            if !is_valid(mask, row) {
-                strings.push(None);
-                continue;
+            if is_valid(mask, row) {
+                end += u32::from_le_bytes(length.try_into().expect("4 bytes")) as usize;
+                if end > bytes.len() {
+                    return Err(corrupt("string lengths exceed the string data"));
+                }
             }
-            let length = u32::from_le_bytes(length.try_into().expect("4 bytes")) as usize;
-            let (string, rest) = bytes
-                .split_at_checked(length)
-                .ok_or_else(|| corrupt("string lengths exceed the string data"))?;
-            strings.push(Some(string));
-            bytes = rest;
+            ends.push(end);
         }
-    } else {
-        let mut row = 0;
-        let read = d.read_list(102, "data", |d| {
-            let string = d.read_blob()?;
-            row += 1;
-            Ok(is_valid(mask, row - 1).then_some(string))
-        })?;
-        strings = read;
+        let mut vector = Vector::new(ty.clone(), count);
+        vector.set_strs_owned(bytes[..end].to_vec(), &ends);
+        return Ok(vector);
     }
+    // logs of old versions: a list of the strings
+    let mut row = 0;
+    let strings = d.read_list(102, "data", |d| {
+        let string = d.read_blob()?;
+        row += 1;
+        Ok(is_valid(mask, row - 1).then_some(string))
+    })?;
     if strings.len() != count {
         return Err(corrupt("a vector has the wrong number of strings"));
     }

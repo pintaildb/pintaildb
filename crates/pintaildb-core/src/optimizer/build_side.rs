@@ -12,10 +12,11 @@
 //! here that only decides where the rows differ in width several times over, as the estimates of
 //! joins are too rough to weigh against a small difference (TPC-H Q9 would build on all of orders).
 //!
-//! LEFT and RIGHT joins are the other joins with an inverse type: join order leaves them where they
-//! are, so the side to build on is the one with the fewest rows times width, as C++ goes by. A LEFT
-//! join whose right side costs more becomes a RIGHT join with the sides swapped (TPC-H Q13 builds on
-//! customer, not orders), and a RIGHT join whose left side costs more becomes a LEFT join.
+//! LEFT, RIGHT and FULL joins are the other joins with an inverse type: join order leaves them where
+//! they are, so the side to build on is the one with the fewest rows times width, as C++ goes by. A
+//! LEFT join whose right side costs more becomes a RIGHT join with the sides swapped (TPC-H Q13 builds
+//! on customer, not orders), a RIGHT join whose left side costs more becomes a LEFT join, and a FULL
+//! join whose right side costs more swaps its sides.
 
 use super::join_order::{PlanEstimate, estimate_plan};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind as K};
@@ -114,7 +115,7 @@ pub fn choose_by_width(plan: &mut LogicalOperator, in_recursive_cte: bool) {
         let own = matches!(
             op.kind,
             K::Join {
-                join_type: JoinType::Inner | JoinType::Left | JoinType::Right,
+                join_type: JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer,
                 ..
             }
         );
@@ -240,7 +241,7 @@ fn flip_by_width(op: &mut LogicalOperator, estimate: &PlanEstimate, by_position:
         None => {}
     }
     let K::Join {
-        join_type: join_type @ (JoinType::Inner | JoinType::Left | JoinType::Right),
+        join_type: join_type @ (JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer),
         conditions,
         ..
     } = &mut op.kind
@@ -268,6 +269,7 @@ fn flip_by_width(op: &mut LogicalOperator, estimate: &PlanEstimate, by_position:
             return;
         }
         JoinType::Left => JoinType::Right,
+        JoinType::Outer => JoinType::Outer,
         _ => JoinType::Left,
     };
     let left = build_size(&left_types, estimate.children[0].cardinality);
