@@ -443,12 +443,14 @@ impl Server {
         let database = match (self.config.database_entry(name), &self.config.data_dir) {
             // its file is read with the server's `[s3]`, which no statement sees
             (Some(entry), _) if entry.is_remote() => {
-                let settings = match &self.config.s3 {
+                let mut settings = match &self.config.s3 {
                     Some(s3) => s3
                         .settings()
                         .map_err(|error| pintaildb::Error::new(pintaildb::ErrorKind::Io, error))?,
                     None => Vec::new(),
                 };
+                // its blocks are cached on disk from the start, the catalog's included
+                settings.extend(self.config.remote_block_cache.iter().flat_map(|cache| cache.settings()));
                 Database::open_remote(&entry.path, entry.read_only, settings)?
             }
             (Some(entry), _) => Database::open(&entry.path, entry.read_only)?,
@@ -487,6 +489,15 @@ impl Server {
                     .to_string()
                     .replace('\'', "''")
             ));
+        }
+        // the disk cache its file opened with stays on for its queries, before external access is turned off
+        if self.config.database_entry(name).is_some_and(|entry| entry.is_remote())
+            && let Some(cache) = &self.config.remote_block_cache
+        {
+            for (setting, value) in cache.settings() {
+                let value = value.try_to_string().unwrap_or_default().replace('\'', "''");
+                settings.push(format!("SET GLOBAL {setting} = '{value}'"));
+            }
         }
         if !self.config.external_access {
             // no file or URL of the server's, and no SET that would allow one or lift a limit
