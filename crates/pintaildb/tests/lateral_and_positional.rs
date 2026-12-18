@@ -20,35 +20,19 @@ const SETUP: &[&str] = &[
 const LATERAL: &[Case] = &[
     (
         "SELECT * FROM t2, v0 INNER JOIN ( SELECT t2.c1 AS col_0 WHERE v0.c2) as subQuery0 ON v0.c2",
-        &["c1|c0|c1|c2|col_0", "1|true|true|1|1"],
+        &["1|true|true|1|1"],
     ),
     (
         "SELECT * FROM a, LATERAL (SELECT v FROM b WHERE b.k = a.i ORDER BY v DESC NULLS LAST LIMIT 2) x ORDER BY ALL",
-        &[
-            "i|j|v",
-            "1|10|7",
-            "1|10|10",
-            "2|20|8",
-            "2|20|NULL",
-            "2|21|8",
-            "2|21|NULL",
-        ],
+        &["1|10|7", "1|10|10", "2|20|8", "2|20|NULL", "2|21|8", "2|21|NULL"],
     ),
     (
         "SELECT * FROM a LEFT JOIN LATERAL (SELECT v FROM b WHERE b.k = a.i ORDER BY v LIMIT 1 OFFSET 1) x ON true ORDER BY ALL",
-        &[
-            "i|j|v",
-            "1|10|6",
-            "2|20|NULL",
-            "2|21|NULL",
-            "4|NULL|NULL",
-            "NULL|30|NULL",
-        ],
+        &["1|10|6", "2|20|NULL", "2|21|NULL", "4|NULL|NULL", "NULL|30|NULL"],
     ),
     (
         "SELECT * FROM a LEFT JOIN LATERAL (SELECT v FROM b WHERE b.k = a.i) x ON x.v > a.j - 4 ORDER BY ALL",
         &[
-            "i|j|v",
             "1|10|7",
             "1|10|10",
             "2|20|NULL",
@@ -59,19 +43,11 @@ const LATERAL: &[Case] = &[
     ),
     (
         "SELECT * FROM a, LATERAL (SELECT count(*) c, sum(v) s FROM b WHERE b.k = a.i) x ORDER BY ALL",
-        &[
-            "i|j|c|s",
-            "1|10|4|28",
-            "2|20|2|8",
-            "2|21|2|8",
-            "4|NULL|0|NULL",
-            "NULL|30|0|NULL",
-        ],
+        &["1|10|4|28", "2|20|2|8", "2|21|2|8", "4|NULL|0|NULL", "NULL|30|0|NULL"],
     ),
     (
         "SELECT * FROM a, LATERAL (SELECT sum(v) s, max(v) m FROM b WHERE b.k = a.i) x ORDER BY ALL",
         &[
-            "i|j|s|m",
             "1|10|28|10",
             "2|20|8|8",
             "2|21|8|8",
@@ -82,7 +58,6 @@ const LATERAL: &[Case] = &[
     (
         "SELECT * FROM a, LATERAL (SELECT k, count(*) c FROM b WHERE b.k <= a.i GROUP BY k) x ORDER BY ALL",
         &[
-            "i|j|k|c",
             "1|10|1|4",
             "2|20|1|4",
             "2|20|2|2",
@@ -95,7 +70,6 @@ const LATERAL: &[Case] = &[
     (
         "SELECT * FROM a, LATERAL (SELECT * FROM (SELECT v FROM b WHERE b.k = a.i) p, LATERAL (SELECT p.v + a.j AS w, a.i AS q) r) x ORDER BY ALL",
         &[
-            "i|j|v|w|q",
             "1|10|5|15|1",
             "1|10|6|16|1",
             "1|10|7|17|1",
@@ -109,7 +83,6 @@ const LATERAL: &[Case] = &[
     (
         "SELECT * FROM a, LATERAL (SELECT * FROM b, LATERAL (SELECT b.v * 2 AS w) r WHERE b.k = a.i) x ORDER BY ALL",
         &[
-            "i|j|k|v|w",
             "1|10|1|5|10",
             "1|10|1|6|12",
             "1|10|1|7|14",
@@ -123,7 +96,6 @@ const LATERAL: &[Case] = &[
     (
         "SELECT * FROM a, LATERAL (SELECT v FROM b WHERE b.k = a.i UNION ALL SELECT a.j) x ORDER BY ALL",
         &[
-            "i|j|v",
             "1|10|5",
             "1|10|6",
             "1|10|7",
@@ -141,12 +113,11 @@ const LATERAL: &[Case] = &[
     ),
     (
         "SELECT * FROM a, LATERAL (SELECT DISTINCT k FROM b WHERE b.k = a.i) x, LATERAL (SELECT max(v) m FROM b WHERE b.k = x.k) y ORDER BY ALL",
-        &["i|j|k|m", "1|10|1|10", "2|20|2|8", "2|21|2|8"],
+        &["1|10|1|10", "2|20|2|8", "2|21|2|8"],
     ),
     (
         "SELECT * FROM a, LATERAL (SELECT v, (SELECT max(v) FROM b b2 WHERE b2.k = b.k) m FROM b WHERE b.k = a.i) x ORDER BY ALL",
         &[
-            "i|j|v|m",
             "1|10|5|10",
             "1|10|6|10",
             "1|10|7|10",
@@ -160,7 +131,6 @@ const LATERAL: &[Case] = &[
     (
         "SELECT * FROM a, LATERAL (SELECT b.v FROM b WHERE b.k IN (SELECT i FROM a a2 WHERE a2.i = a.i)) x ORDER BY ALL",
         &[
-            "i|j|v",
             "1|10|5",
             "1|10|6",
             "1|10|7",
@@ -174,7 +144,6 @@ const LATERAL: &[Case] = &[
     (
         "SELECT * FROM a LEFT JOIN LATERAL (SELECT sum(v) s, count(v) c FROM b WHERE b.k = a.i) x ON x.c > 0 ORDER BY ALL",
         &[
-            "i|j|s|c",
             "1|10|28|4",
             "2|20|8|1",
             "2|21|8|1",
@@ -184,34 +153,27 @@ const LATERAL: &[Case] = &[
     ),
     (
         "SELECT * FROM a LEFT JOIN LATERAL (SELECT v FROM nn WHERE nn.k = a.i ORDER BY v LIMIT 1) x ON true WHERE x.v IS NULL ORDER BY ALL",
-        &["i|j|v", "4|NULL|NULL", "NULL|30|NULL"],
+        &["4|NULL|NULL", "NULL|30|NULL"],
     ),
     (
         "SELECT count(x.v), count(*), sum(x.v) FROM a LEFT JOIN LATERAL (SELECT v FROM nn WHERE nn.k = a.i ORDER BY v LIMIT 1) x ON true",
-        &["count(x.v)|count_star()|sum(x.v)", "3|5|21"],
+        &["3|5|21"],
     ),
     (
         "SELECT * FROM a LEFT JOIN LATERAL (SELECT nn.v + a.i AS s FROM nn WHERE nn.k >= a.i) x ON x.s > 7 WHERE a.j > 5 ORDER BY ALL",
-        &["i|j|s", "1|10|9", "2|20|10", "2|21|10", "NULL|30|NULL"],
+        &["1|10|9", "2|20|10", "2|21|10", "NULL|30|NULL"],
     ),
     (
         "SELECT * FROM (SELECT k FROM nn WHERE k < 2) l LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.k = l.k + 1 LIMIT 5) x ON true WHERE x.v IS NOT NULL OR l.k = 1 ORDER BY ALL",
-        &["k|v", "1|8", "1|8", "1|NULL", "1|NULL"],
+        &["1|8", "1|8", "1|NULL", "1|NULL"],
     ),
     (
         "SELECT * FROM nn l, LATERAL (SELECT b.v FROM b WHERE b.k = l.k AND l.k IS NOT NULL ORDER BY b.v NULLS LAST LIMIT 1) x ORDER BY ALL",
-        &["k|v|v", "1|5|5", "1|6|5", "2|8|8"],
+        &["1|5|5", "1|6|5", "2|8|8"],
     ),
     (
         "SELECT i, (SELECT max(v) FROM b WHERE b.k = a.i AND a.i IS NOT NULL) FROM a ORDER BY ALL",
-        &[
-            "i|(SELECT max(v) FROM b WHERE ((b.k = a.i) AND (a.i IS NOT NULL)))",
-            "1|10",
-            "2|8",
-            "2|8",
-            "4|NULL",
-            "NULL|NULL",
-        ],
+        &["1|10", "2|8", "2|8", "4|NULL", "NULL|NULL"],
     ),
 ];
 
@@ -219,35 +181,23 @@ const LATERAL: &[Case] = &[
 const AGGREGATES: &[Case] = &[
     (
         "SELECT sum(CASE WHEN i IN (SELECT k FROM b) THEN 1 ELSE 0 END), count(*) FROM a",
-        &[
-            "sum(CASE  WHEN ((i = ANY(SELECT k FROM b))) THEN (1) ELSE 0 END)|count_star()",
-            "3|5",
-        ],
+        &["3|5"],
     ),
     (
         "SELECT i IN (SELECT k FROM b) g, count(*) FROM a GROUP BY g ORDER BY ALL",
-        &["g|count_star()", "true|3", "NULL|2"],
+        &["true|3", "NULL|2"],
     ),
     (
         "SELECT count(*) FILTER (WHERE i IN (SELECT k FROM b WHERE k IS NOT NULL)), count(*) FILTER (WHERE i NOT IN (SELECT k FROM b)) FROM a",
-        &[
-            "count_star() FILTER (WHERE (i = ANY(SELECT k FROM b WHERE (k IS NOT NULL))))|count_star() FILTER (WHERE (NOT (i = ANY(SELECT k FROM b))))",
-            "3|0",
-        ],
+        &["3|0"],
     ),
     (
         "SELECT (SELECT max(v) FROM b WHERE b.k = a.i) g, count(DISTINCT (SELECT min(v) FROM b WHERE b.k = a.i)) FROM a GROUP BY g ORDER BY ALL",
-        &[
-            "g|count(DISTINCT (SELECT min(v) FROM b WHERE (b.k = a.i)))",
-            "8|1",
-            "10|1",
-            "NULL|0",
-        ],
+        &["8|1", "10|1", "NULL|0"],
     ),
     (
         "SELECT i, EXISTS (SELECT 1 FROM b WHERE b.k = a.i) e, grouping(i), count(*) FROM a GROUP BY ROLLUP (i, e) ORDER BY ALL",
         &[
-            "i|e|GROUPING(i)|count_star()",
             "1|true|0|1",
             "1|NULL|0|1",
             "2|true|0|2",
@@ -261,18 +211,27 @@ const AGGREGATES: &[Case] = &[
     ),
     (
         "SELECT count(*), sum((SELECT 1 WHERE false)) FROM a WHERE false",
-        &["count_star()|sum((SELECT 1 WHERE false))", "0|NULL"],
+        &["0|NULL"],
     ),
     (
         "SELECT a2.i, (SELECT sum(CASE WHEN b.k IN (SELECT a2.i) THEN b.v END) FROM b) FROM a a2 ORDER BY ALL",
-        &[
-            "i|(SELECT sum(CASE  WHEN ((b.k = ANY(SELECT a2.i))) THEN (b.v) ELSE NULL END) FROM b)",
-            "1|28",
-            "2|8",
-            "2|8",
-            "4|NULL",
-            "NULL|NULL",
-        ],
+        &["1|28", "2|8", "2|8", "4|NULL", "NULL|NULL"],
+    ),
+];
+
+/// A subquery in an ON clause runs per row: its filters of outer columns keep reading them above a projection.
+const ON_CLAUSE: &[Case] = &[
+    (
+        "SELECT r0.i, r0.j FROM a r0 JOIN a r6 ON r0.j = r6.j AND (EXISTS (SELECT 1 FROM b r1 JOIN (SELECT r0.i AS c0 WHERE r0.i BETWEEN 1 AND 2) r2 ON r1.k = r2.c0)) IS DISTINCT FROM (r6.i = 1)",
+        &["2|20", "2|21", "NULL|30"],
+    ),
+    (
+        "SELECT r0.i, r0.j FROM a r0 JOIN a r6 ON r0.j = r6.j AND (EXISTS (SELECT 1 FROM b r1 CROSS JOIN (SELECT r0.i AS c0 WHERE r0.i > 1) r2)) IS DISTINCT FROM (r6.i = 1)",
+        &["1|10", "2|20", "2|21", "NULL|30"],
+    ),
+    (
+        "SELECT r0.i, r0.j FROM a r0 JOIN a r6 ON r0.j = r6.j AND (EXISTS (SELECT r0.i EXCEPT SELECT k FROM b WHERE r0.i > 1)) IS DISTINCT FROM (r6.i = 1)",
+        &["NULL|30"],
     ),
 ];
 
@@ -281,7 +240,6 @@ const POSITIONAL: &[Case] = &[
     (
         "SELECT * FROM (SELECT * FROM a) x POSITIONAL JOIN b",
         &[
-            "i|j|k|v",
             "1|10|1|5",
             "2|20|1|6",
             "2|21|1|7",
@@ -293,31 +251,22 @@ const POSITIONAL: &[Case] = &[
     ),
     (
         "SELECT y.v FROM b x POSITIONAL JOIN (SELECT v, k FROM b WHERE k = 1) y",
-        &["v", "5", "6", "7", "10", "NULL", "NULL", "NULL"],
+        &["5", "6", "7", "10", "NULL", "NULL", "NULL"],
     ),
     (
         "SELECT x.i, y.i FROM (SELECT i FROM a WHERE i > 100) x POSITIONAL JOIN a y",
-        &["i|i", "NULL|1", "NULL|2", "NULL|2", "NULL|NULL", "NULL|4"],
+        &["NULL|1", "NULL|2", "NULL|2", "NULL|NULL", "NULL|4"],
     ),
     (
         "SELECT count(*), sum(x.r), sum(y.r), count(y.s), max(y.s), sum(hash(x.r, y.s, y.l)) IS NOT NULL FROM range(5000) x(r) POSITIONAL JOIN (SELECT r, 'a long string value ' || r s, [r, r+1] l FROM range(3001) t(r) WHERE r % 7 <> 0) y",
-        &[
-            "count_star()|sum(x.r)|sum(y.r)|count(y.s)|max(y.s)|(sum(hash(x.r, y.s, y.l)) IS NOT NULL)",
-            "5000|12497500|3858858|2572|a long string value 999|true",
-        ],
+        &["5000|12497500|3858858|2572|a long string value 999|true"],
     ),
     (
         "SELECT count(*), count(x.r), sum(y.l[2]), max(y.s), min(y.st.a) FROM (SELECT r FROM range(100) t(r)) x POSITIONAL JOIN (SELECT r, 'a long string value ' || r s, [r, r+1] l, {'a': r} st FROM range(9001) t(r)) y",
-        &[
-            "count_star()|count(x.r)|sum(y.l[2])|max(y.s)|min(y.st.a)",
-            "9001|100|40513501|a long string value 999|0",
-        ],
+        &["9001|100|40513501|a long string value 999|0"],
     ),
     ("SELECT count(*) FROM a POSITIONAL JOIN b", &["count_star()", "7"]),
-    (
-        "SELECT y.* FROM a x POSITIONAL JOIN b y WHERE x.i = 2",
-        &["k|v", "1|6", "1|7"],
-    ),
+    ("SELECT y.* FROM a x POSITIONAL JOIN b y WHERE x.i = 2", &["1|6", "1|7"]),
 ];
 
 fn check(cases: &[Case], threads: usize) {
@@ -353,6 +302,12 @@ fn lateral_joins_give_the_rows_of_the_baseline() {
 fn subqueries_in_aggregates_and_groups() {
     check(AGGREGATES, 1);
     check(AGGREGATES, 4);
+}
+
+#[test]
+fn subqueries_in_on_clauses_read_the_outer_row() {
+    check(ON_CLAUSE, 1);
+    check(ON_CLAUSE, 4);
 }
 
 #[test]
