@@ -16,14 +16,50 @@ pub const PING: &str = "pintaildb.ping";
 /// The action that asks a worker what it finds of remote files: [`Look`], answered by [`Looked`].
 pub const LOOK: &str = "pintaildb.look";
 
-/// Remote files for a worker to open, with the credentials it has.
+/// The action that gives a worker rights for a run it has in place of those that end: [`Renew`], with an empty answer.
+pub const RENEW: &str = "pintaildb.renew";
+
+/// The right to read a remote file: URLs that are good for a while. They are secrets.
 #[derive(Clone, PartialEq, Message)]
-pub struct Look {
-    #[prost(string, repeated, tag = "1")]
-    pub paths: Vec<String>,
+#[prost(skip_debug)]
+pub struct Grant {
+    /// the file, as the query names it
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub get: String,
+    /// what a HEAD goes to, or nothing where that is the same
+    #[prost(string, tag = "3")]
+    pub head: String,
 }
 
-/// What a worker found, for each path of a [`Look`].
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// New rights for a run.
+#[derive(Clone, PartialEq, Message)]
+pub struct Renew {
+    #[prost(fixed64, tag = "1")]
+    pub coordinator: u64,
+    #[prost(uint64, tag = "2")]
+    pub run: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub grants: Vec<Grant>,
+}
+
+/// Remote files for a worker to open.
+#[derive(Clone, PartialEq, Message)]
+pub struct Look {
+    #[prost(message, repeated, tag = "1")]
+    pub grants: Vec<Grant>,
+}
+
+/// What a worker found, for each file of a [`Look`].
 #[derive(Clone, PartialEq, Message)]
 pub struct Looked {
     #[prost(message, repeated, tag = "1")]
@@ -97,6 +133,9 @@ pub struct Run {
     /// the exchanges those fragments write
     #[prost(message, repeated, tag = "5")]
     pub outputs: Vec<Output>,
+    /// the rights to the remote files those fragments read
+    #[prost(message, repeated, tag = "6")]
+    pub grants: Vec<Grant>,
 }
 
 #[derive(Clone, PartialEq, Message)]

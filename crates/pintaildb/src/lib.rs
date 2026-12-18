@@ -224,6 +224,14 @@ impl Database {
         self.instance.local_workers(count, threads)
     }
 
+    /// Gives every connection made from now on `workers`, as [`Connection::set_workers`] gives them to one.
+    pub fn set_workers(
+        &self,
+        workers: Option<std::sync::Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>,
+    ) {
+        self.instance.set_workers(workers);
+    }
+
     pub fn connect(&self) -> Result<Connection> {
         Ok(Connection {
             context: ClientContext::new(self.instance.clone()),

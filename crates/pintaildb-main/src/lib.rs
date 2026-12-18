@@ -114,6 +114,8 @@ pub struct DatabaseInstance {
     name: String,
     /// What `ATTACH` added to this database, which connections go to with `USE` or by name.
     attached: RwLock<BTreeMap<String, Arc<DatabaseInstance>>>,
+    /// the workers that the connections made from now on send their fragments to
+    workers: RwLock<Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>>,
     /// `PINTAILDB_WORKERS`: the workers in this process that every connection's fragments run on, made once
     env_workers: std::sync::OnceLock<Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>>,
     /// databases detached from this one that a transaction still holds, whose files can't be attached again yet
@@ -643,6 +645,7 @@ impl DatabaseInstance {
             log_sync_failed: AtomicBool::new(false),
             name: DEFAULT_CATALOG.to_string(),
             attached: RwLock::default(),
+            workers: RwLock::default(),
             env_workers: std::sync::OnceLock::new(),
             detaching: Mutex::default(),
             detached: AtomicBool::new(false),
@@ -703,6 +706,11 @@ impl DatabaseInstance {
         settings::lookup_setting(name, &self.settings.read(), &SettingValues::default())
     }
 
+    /// Gives every connection made from now on `workers` ([`ClientContext::set_workers`]).
+    pub fn set_workers(&self, workers: Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>) {
+        *self.workers.write() = workers;
+    }
+
     /// `PINTAILDB_WORKERS=N`: `N` workers in this process ([`Self::local_workers`]) that every connection to this
     /// database sends its fragments to, as a test of the path to workers in other processes.
     fn env_workers(self: &Arc<Self>) -> Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>> {
@@ -726,18 +734,14 @@ impl DatabaseInstance {
         threads: usize,
     ) -> pintaildb_core::execution::exchange::workers::LocalWorkers {
         use pintaildb_core::execution::exchange::{InMemoryTransport, forced::forced_encoding, workers::LocalWorkers};
-        let workers = (0..count).map(|_| self.fragment_worker(threads, None)).collect();
+        let workers = (0..count).map(|_| self.fragment_worker(threads)).collect();
         LocalWorkers::new(workers, Arc::new(InMemoryTransport::encoded(forced_encoding())))
     }
 
     /// A worker that runs fragments on `threads` threads: it finds tables in the committed catalogs of this database
-    /// and those attached to it, reads files with what `files` gives, or as the query's statement does, takes memory from its
-    /// buffer pool, and spills where it spills. It holds the database only weakly, as what uses the worker holds it.
-    pub fn fragment_worker(
-        self: &Arc<Self>,
-        threads: usize,
-        files: Option<pintaildb_core::execution::exchange::workers::WorkerFiles>,
-    ) -> pintaildb_core::execution::exchange::workers::Worker {
+    /// and those attached to it, reads files as its thread's statement does, takes memory from its buffer pool, and spills
+    /// where it spills. It holds the database only weakly, as what uses the worker holds it.
+    pub fn fragment_worker(self: &Arc<Self>, threads: usize) -> pintaildb_core::execution::exchange::workers::Worker {
         use pintaildb_core::execution::temporary::{QueryMemory, forced_spill_from_environment, parse_setting_bytes};
         let db = Arc::downgrade(self);
         let tables: pintaildb_core::planner::fragment::TableLookup =
@@ -772,7 +776,6 @@ impl DatabaseInstance {
                 memory.set_force_spill(forced_spill_from_environment());
                 memory
             }),
-            files,
         }
     }
 
@@ -2744,7 +2747,8 @@ impl ClientContext {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         db.connections.fetch_add(1, AtomicOrdering::SeqCst);
-        let workers = db.env_workers();
+        let given = db.workers.read().clone();
+        let workers = given.or_else(|| db.env_workers());
         let log_target = Self::new_log_target(&db, id);
         let log_target_id = pintaildb_core::logging::register_target(&log_target);
         let context = Self {
@@ -2802,15 +2806,15 @@ impl ClientContext {
         settings::lookup_setting(name, &self.home.settings.read(), &self.settings)
     }
 
-    /// Lets this connection, and no other, read and write the file `path` while `enable_external_access` is off,
-    /// even with `lock_configuration` on: for the embedding program's own work, such as attaching a file to copy a
-    /// database into. SQL cannot reach it.
     /// Sends the fragments of this connection's queries to `workers` (`docs/DISTRIBUTED.md` §7), or, with none, runs
     /// them in this process.
     pub fn set_workers(&mut self, workers: Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>) {
         self.workers = workers;
     }
 
+    /// Lets this connection, and no other, read and write the file `path` while `enable_external_access` is off,
+    /// even with `lock_configuration` on: for the embedding program's own work, such as attaching a file to copy a
+    /// database into. SQL cannot reach it.
     pub fn allow_path(&mut self, path: &str) {
         settings::allow_session_path(path, &self.home.settings.read(), &mut self.settings);
     }
@@ -7072,7 +7076,9 @@ impl ClientContext {
         let mut logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
         pintaildb_core::execution::join_filter::note_probe_estimates(&plan);
         let asof_plans = self.asof_plans(&plan);
-        let distributed = pintaildb_core::execution::distributed_planning();
+        use pintaildb_core::execution::exchange::workers::with_workers;
+        let workers = self.workers.clone();
+        let distributed = with_workers(workers.clone(), pintaildb_core::execution::distributed_planning);
         if distributed {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
         }
@@ -7081,7 +7087,7 @@ impl ClientContext {
         pintaildb_core::execution::check_plan(&plan)?;
         // a choice of an earlier plan is not this one's
         pintaildb_core::optimizer::distribute_cost::take_last_choice();
-        let plan = pintaildb_core::execution::prepare_plan(plan);
+        let plan = with_workers(workers, || pintaildb_core::execution::prepare_plan(plan));
         // with forced exchanges or the cost model the optimized plan shows the exchanges and split scans the
         // distributed planner placed, and the cost model's choice above them
         if distributed {
@@ -8268,7 +8274,11 @@ impl ClientContext {
         let asof_plans = self.asof_plans(&plan);
         let binding_start = profiling.map(|_| std::time::Instant::now());
         // the distributed planner's pass plans after the bindings are resolved, from the estimates of before
-        if pintaildb_core::execution::distributed_planning() {
+        let workers = self.workers.clone();
+        if pintaildb_core::execution::exchange::workers::with_workers(
+            workers.clone(),
+            pintaildb_core::execution::distributed_planning,
+        ) {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
         }
         resolve_column_bindings(&mut plan)?;
@@ -8295,8 +8305,7 @@ impl ClientContext {
             plan
         };
         let creating = profiling.map(|_| std::time::Instant::now());
-        let plan =
-            pintaildb_core::execution::exchange::workers::with_workers(self.workers.clone(), || create_plan(plan));
+        let plan = pintaildb_core::execution::exchange::workers::with_workers(workers, || create_plan(plan));
         let physical = profiling.map(|_| std::time::Instant::now());
         // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved
         let physical_steps = match (binding_start, bound_columns, creating, physical) {

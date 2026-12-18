@@ -1,5 +1,6 @@
 //! The server's configuration: where it listens, where the databases live, and who may log in to which.
 
+use pintaildb_cluster::{SecurityOptions, TlsFiles};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,9 @@ pub struct Config {
     /// Quotas of a database (a tenant), by its name: `[tenants.sales]`. What one leaves out is `[limits]`'s.
     #[serde(default)]
     pub tenants: std::collections::BTreeMap<String, Tenant>,
+    /// Worker processes that run parts of large queries (`pintaildb-server worker`); none without the section.
+    #[serde(default)]
+    pub cluster: Option<Cluster>,
     /// Databases at paths of their own, local or remote (`s3://`, `https://`), in place of `<data_dir>/<name>.db`:
     /// `[[databases]]`.
     #[serde(default)]
@@ -115,7 +119,7 @@ pub struct S3 {
 }
 
 /// The text of the file `path` that `what` names, which holds credentials, so others must not be able to read it.
-pub fn private_file(what: &str, path: &Path) -> Result<String, String> {
+fn private_file(what: &str, path: &Path) -> Result<String, String> {
     let shown = path.display();
     #[cfg(unix)]
     {
@@ -205,6 +209,66 @@ fn default_shutdown_grace_ms() -> u64 {
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 5433))
+}
+
+/// The `[cluster]` section: the server sends the queries that would take it long to workers, which read their files
+/// with the rights of the session.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cluster {
+    /// Where the workers register. Without `[cluster.tls]`, an address of this machine.
+    #[serde(default = "default_cluster_listen")]
+    pub listen: SocketAddr,
+    /// A file with the secret the workers show, which only its owner may read; without one, the secret is in
+    /// `PINTAILDB_CLUSTER_SECRET`.
+    #[serde(default)]
+    pub secret_file: Option<PathBuf>,
+    /// The TLS between the processes of the cluster, which is not that of the clients.
+    #[serde(default)]
+    pub tls: Option<ClusterTls>,
+    /// A query that the server expects to take longer than this on its own goes to the workers, in milliseconds.
+    #[serde(default = "default_cluster_target_ms")]
+    pub target_ms: u64,
+}
+
+/// The `[cluster.tls]` section, as PEM files: every process of the cluster has a certificate of the cluster's CA.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterTls {
+    /// The CA that signs the certificates of the cluster's processes, and of nothing else.
+    pub ca: PathBuf,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// The name those certificates are for (default: the address each process is called at).
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+fn default_cluster_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 31338))
+}
+
+fn default_cluster_target_ms() -> u64 {
+    1000
+}
+
+/// The environment variable with the secret of a cluster: arguments show in the list of processes.
+pub const CLUSTER_SECRET: &str = "PINTAILDB_CLUSTER_SECRET";
+
+impl Cluster {
+    /// The secret and the TLS of the cluster.
+    pub fn security(&self) -> Result<SecurityOptions, String> {
+        let secret = match &self.secret_file {
+            Some(path) => private_file("cluster.secret_file", path)?.trim().to_string(),
+            None => std::env::var(CLUSTER_SECRET)
+                .map_err(|_| format!("[cluster] needs secret_file, or {CLUSTER_SECRET} in the environment"))?,
+        };
+        let tls = self
+            .tls
+            .clone()
+            .map(|ClusterTls { ca, cert, key, name }| TlsFiles { ca, cert, key, name });
+        Ok(SecurityOptions { secret, tls })
+    }
 }
 
 /// The server's TLS certificate chain and private key, as PEM files.
@@ -851,6 +915,30 @@ mod tests {
         let config: Config = toml::from_str("[tls]\ncert = \"a.crt\"\nkey = \"a.key\"").unwrap();
         config.check().unwrap();
         assert!(!config.plaintext);
+    }
+
+    #[test]
+    fn a_cluster_has_a_secret_that_only_the_server_reads() {
+        let config: Config = toml::from_str("plaintext = true\n[cluster]").unwrap();
+        let cluster = config.cluster.unwrap();
+        assert!(cluster.listen.ip().is_loopback() && cluster.target_ms == 1000 && cluster.tls.is_none());
+        let file = std::env::temp_dir().join(format!("pintaildb-cluster-secret-{}", std::process::id()));
+        std::fs::write(&file, "a-secret-of-a-cluster\n").unwrap();
+        let text = format!(
+            "[cluster]\nsecret_file = {file:?}\n[cluster.tls]\nca = \"ca.crt\"\ncert = \"a.crt\"\nkey = \"a.key\""
+        );
+        let cluster = toml::from_str::<Config>(&text).unwrap().cluster.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(cluster.security().unwrap_err().contains("may be read by others"));
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let security = cluster.security().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(security.secret, "a-secret-of-a-cluster");
+        assert_eq!(security.tls.unwrap().ca, PathBuf::from("ca.crt"));
     }
 
     #[test]

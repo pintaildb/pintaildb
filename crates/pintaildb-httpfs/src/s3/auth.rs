@@ -943,6 +943,49 @@ pub fn payload_hash(body: &[u8]) -> String {
     hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref())
 }
 
+/// The query of a URL that grants `method` of the object at `path` (encoded) of `host` for `seconds` from now, signed
+/// with the keys of `params` (a presigned URL). The keys are not in it, but the session token of temporary ones is, of no use without them. Empty for a client without keys; None
+/// where a request needs more than a signature: a bearer token, or the key of an encrypted object.
+pub fn presigned_query(
+    params: &AuthParams,
+    method: &str,
+    host: &str,
+    path: &str,
+    seconds: u64,
+    stamps: (&str, &str),
+) -> Option<String> {
+    if params.sse_customer_key.is_some() || !params.user_project.is_empty() {
+        return None;
+    }
+    match params.auth_type() {
+        AuthType::Bearer => None,
+        AuthType::Anonymous => Some(String::new()),
+        AuthType::SigV4 => {
+            let (date, datetime) = stamps;
+            let scope = format!("{date}/{}/s3/aws4_request", params.region);
+            let credential = format!("{}/{scope}", params.access_key_id);
+            let seconds = seconds.to_string();
+            let mut query = vec![
+                ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+                ("X-Amz-Credential", &credential),
+                ("X-Amz-Date", datetime),
+                ("X-Amz-Expires", &seconds),
+                ("X-Amz-SignedHeaders", "host"),
+            ];
+            if !params.session_token.is_empty() {
+                query.push(("X-Amz-Security-Token", &params.session_token));
+            }
+            if params.requester_pays {
+                query.push(("x-amz-request-payer", "requester"));
+            }
+            let query = super::url::query(&query);
+            let request = format!("{method}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+            let signature = signature_v4(params, &request, &scope, date, datetime);
+            Some(format!("{query}&X-Amz-Signature={signature}"))
+        }
+    }
+}
+
 /// `S3RequestUtil::CreateHeaders`: the headers to send with a request, `Host` among them.
 pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String, String)> {
     // `CreateConfiguredS3Headers`: the configured headers first, then HTTPFS's own
@@ -1386,6 +1429,30 @@ mod tests {
             "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
              SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
              Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+        );
+    }
+
+    /// The example of "Authenticating Requests: Using Query Parameters" in the S3 API reference.
+    #[test]
+    fn a_presigned_url_is_signed_as_s3_documents_it() {
+        use super::tests_support::settings;
+        let params = settings(&[
+            ("s3_region", "us-east-1"),
+            ("s3_access_key_id", "AKIAIOSFODNN7EXAMPLE"),
+            ("s3_secret_access_key", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        ]);
+        let stamps = ("20130524", "20130524T000000Z");
+        let host = "examplebucket.s3.amazonaws.com";
+        assert_eq!(
+            presigned_query(&params, "GET", host, "/test.txt", 86_400, stamps).unwrap(),
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2F\
+             aws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=\
+             aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+        );
+        let anonymous = settings(&[("s3_region", "us-east-1")]);
+        assert_eq!(
+            presigned_query(&anonymous, "GET", host, "/test.txt", 60, stamps).as_deref(),
+            Some("")
         );
     }
 
