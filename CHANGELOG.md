@@ -85,6 +85,9 @@
 
 ### Performance
 
+- Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
+  rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
+  TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).
 - Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
   on one thread, and while the build side went to files its threads waited for each other: they now write their own
   rows and join the partitions at once.
