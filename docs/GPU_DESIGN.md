@@ -1,7 +1,7 @@
 # GPUs that share memory with the CPU: design draft
 
-Status, 2026-12-18: a draft (phase 729). Step G0 is half done (phase 731): the Metal part is built and measured
-(§12); the Vulkan part on the box is not started. It covers Apple silicon (Metal) first, then Intel and AMD
+Status, 2026-12-18: a draft (phase 729). Step G0 is done (phase 731): Metal on the laptop and Vulkan on the box are
+built and measured (§12), and both gates are met. It covers Apple silicon (Metal) first, then Intel and AMD
 integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
 design leaves open for them. Figures marked *(unverified)* come from vendor pages or memory and need checking before
 anything depends on them.
@@ -94,14 +94,16 @@ Choices considered:
      APUs, system memory the driver maps for the GPU, "GTT"), and have the engine put its data there.
 - Importing pins pages and builds GPU page tables: tens to hundreds of microseconds a call *(unverified)*. So memory
   is registered once, in large regions, and reused (§5.2), never per morsel.
-- Shaders: GLSL compute, compiled to SPIR-V by `glslangValidator` with `tools/gpu_shaders.sh`, and the `.spv` files are
-  checked in. The build needs no shader compiler; CI checks that the checked-in files match their source.
-- Subgroup operations (`subgroupAdd`) and shared-memory atomics map onto Metal's `simd_sum` and threadgroup atomics,
-  so the kernels have the same shape in both languages.
+- Shaders (as built in G0): WGSL, compiled to SPIR-V by `naga` in the crate's `build.rs`. Neither machine had
+  `glslangValidator`, and naga is pure Rust, so the build needs no shader tool anywhere and nothing compiled is checked
+  in; the macOS build compiles them too, so a broken kernel fails there. Without extensions naga's WGSL has no 64-bit
+  integers or subgroup operations: 64-bit sums are pairs of 32-bit words with a carry, and reductions go through
+  workgroup memory instead of `subgroupAdd`. A step's parameters go in a small buffer at binding 0 rather than push
+  constants (naga 31 calls them "immediates" and needs a capability for them).
 
 ### 4.3 One kernel source or two
 
-The kernels are written twice, in MSL and GLSL, as long as they are few (fewer than about ten). Every kernel has a
+The kernels are written twice, in MSL and WGSL, as long as they are few (fewer than about ten). Every kernel has a
 test that runs both against the CPU's answer on the same input (§8). Translating one source (WGSL with `naga`, or
 Slang) is reconsidered once there are more: today `naga` lacks pieces the aggregation needs (64-bit atomics on Vulkan,
 some subgroup operations) *(unverified)*.
@@ -214,7 +216,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 
 | Step | What | Where | Gate to go on |
 |---|---|---|---|
-| **G0** | Redo the experiment from Rust: `objc2-metal` on the laptop, `ash` on the box's iGPU and on lavapipe. Measure bandwidth, dispatch latency, the cost of `newBufferWithBytesNoCopy` and of a Vulkan import, and a kernel that decodes bit-packed blocks | laptop, box | Rust reaches the Swift numbers on Metal (**met**, §12); Vulkan gives right answers on both box devices (not started) |
+| **G0** | Redo the experiment from Rust: `objc2-metal` on the laptop, `ash` on the box's iGPU and on lavapipe. Measure bandwidth, dispatch latency, the cost of `newBufferWithBytesNoCopy` and of a Vulkan import, and a kernel that decodes bit-packed blocks | laptop, box | Rust reaches the Swift numbers on Metal (**met**, §12); Vulkan gives right answers on both box devices (**met**: RADV, lavapipe and the NVIDIA card, §12) |
 | **G1** | `pintaildb-gpu`: backends, registered regions, the kernels of §5.5 on flat typed buffers; tests against the CPU | laptop, box | every kernel matches the CPU on random inputs and edge cases |
 | **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results |
 | **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why |
@@ -308,9 +310,52 @@ decoding, not by memory (47 GB/s); a kernel that decodes from 64-bit loads shoul
 | Wrapping a 64 MiB / 1 GiB region | 20 / 57 µs | — |
 | The GPU's first read of memory new to it | 6–10 ms per 251 MB, the same for blocks wrapped one by one, a region wrapped once, or memory Metal allocated (which also costs 21–25 ms to copy into) | a cost per page (about 0.5 µs per 16 KiB), not per buffer: the GPU maps the pages. A cold scan pays it once per block; the wrapped buffer has to stay with the block while it stays in memory |
 
-Still open from G0:
+### 12.1 Vulkan on the box (2026-12-18, phase 731)
 
-- The Vulkan half: `ash` on the box's Radeon iGPU (RADV) and on lavapipe, with right answers and the cost of an import.
+`src/vulkan.rs` (`ash`; memory imported with `VK_EXT_external_memory_host`) and the same kernels in WGSL, measured with
+`cargo run --release -p pintaildb-gpu --example g0_vulkan` on the box (Ryzen 7 9700X, 16 threads, DDR5) at load 2–3
+(another session's build), right after a reboot. **Every answer matched the CPU's on all three devices**
+(`tests/vulkan.rs`). Unlike Metal, the bit-packed kernel reads one imported region of blocks, with group offsets
+counted from its start: plain Vulkan has no table of buffer addresses (that needs `VK_KHR_buffer_device_address`), and
+on Linux the design registers large regions anyway (§5.2).
+
+| 100M `INT32` rows | AMD iGPU (RADV, 2 CUs) | RTX 5060 Ti, reading host memory over PCIe | CPU loop, 16 threads |
+|---|---|---|---|
+| `SUM(v)` | 20.7 ms (~20 GB/s) | 29.9 ms (~13 GB/s) | 12.7 ms |
+| `GROUP BY k`, 100 groups | 51.1 ms | 64.7 ms | 24.4 ms |
+| `GROUP BY k`, 8,000 groups | 56.0 ms | 68.5 ms | 28.7 ms |
+| `GROUP BY k`, 1,000,000 groups | 870 ms | 715 ms | 144 ms |
+| `SUM` of the 7-bit bit-packed column (88 MB) | 14.2 ms | 8.4 ms | 14.4 ms (the scalar decoder of `bitpack.rs`) |
+| `SUM` of the 20-bit bit-packed column (251 MB) | 17.1 ms | 21.6 ms | 16.6 ms |
+
+| Cost | AMD iGPU | RTX 5060 Ti | lavapipe |
+|---|---|---|---|
+| A submission, to its fence (empty kernel) | median 22 µs | 32 µs | 51 µs |
+| Importing a 256 KiB block | median 41 µs, p99 124 µs | 62 µs | 0.1 µs |
+| Importing a 64 MiB / 1 GiB region (pages not yet touched) | 9.9 ms / 152 ms | 7.9 ms / 136 ms | 0.2 µs / over its limit |
+| First run over a freshly imported 251 MB region, then the second | 28–42 ms, then 15–17 ms | 21.6 ms both | 7.8 ms both (75 MB) |
+| The same in the driver's own memory: allocating and copying, then the first run | 56–63 ms, then 15–18 ms | 43–57 ms, then 21.6 ms | 15 ms, then 7.8 ms |
+
+What it shows:
+
+- **The box's iGPU is slower than its CPU**, as §3 expected: 2 compute units read about 20 GB/s, while 16 threads read
+  31 GB/s and decode as fast. It is a correctness and driver test bed. It does not say how a large laptop iGPU would do.
+- **Importing on Linux is expensive**: about 150 µs per MiB (it pins the pages), against Metal's 3 µs per 256 KiB block
+  and 57 µs for a whole GiB. Per-block imports as blocks are pinned are out. The Linux design holds: the buffer manager
+  takes its blocks from large regions registered once and kept (§5.2).
+- **The GPU's first read of imported memory costs again** (12–26 ms per 251 MB on the iGPU), as on Metal; memory the
+  driver allocated has none, but filling it is a copy. Regions registered once and reused pay it once.
+- **A discrete GPU reading host memory is held to PCIe** (10–13 GB/s here): slower than the CPU on every query but the
+  7-bit column, whose 88 MB cross PCIe in 8.4 ms against the scalar CPU decoder's 14.4 ms. That is §2's argument
+  measured: only data kept in its VRAM, or compressed hard, would change it (§10).
+- **lavapipe's largest storage buffer is 128 MiB** (RADV and NVIDIA: 4 GiB), so it ran 30M rows: right answers, CPU
+  speed, and 290 ms for the first run of a kernel (its JIT). The regions of §5.2 have to stay within each device's
+  `maxStorageBufferRange`.
+- **Submissions are cheap**: 22 µs on the iGPU against Metal's 145–220 µs on the loaded laptop. The laptop number needs
+  its quiet rerun before the batch size of §7 is set.
+
+Still open after G0 (none of it blocks G1):
+
 - A quiet laptop rerun of the numbers above (`tpch-timing` rules: load below 2).
 - Whether a block the allocator gives out again (`alloc.rs` keeps freed mappings) and is wrapped again pays the first-read
   cost again: G1 measures it, as it decides whether wrapped buffers are kept with the allocator's kept mappings.
