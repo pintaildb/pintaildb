@@ -237,8 +237,8 @@ fn leads_into(prefix: &Path, path: &Path) -> bool {
 }
 
 /// Plans with operators that hold bindings or expressions other than those of `expressions_mut` and the
-/// join conditions are left as they are. An INSERT reads its child's columns by position, so as a whole, and the
-/// expressions of its ON CONFLICT read rows of the table: the query below it is free to read fields.
+/// join conditions are left as they are. An INSERT and an UPDATE read their child's columns by position, so as a
+/// whole, and the expressions of an ON CONFLICT read rows of the table: the query below is free to read fields.
 fn supported(op: &LogicalOperator) -> bool {
     let own = !matches!(
         op.kind,
@@ -247,7 +247,6 @@ fn supported(op: &LogicalOperator) -> bool {
             | K::EmptyResult { .. }
             | K::LateralJoin { .. }
             | K::Delete { .. }
-            | K::Update { .. }
             | K::MergeInto { .. }
     );
     own && op.children.iter().all(supported)

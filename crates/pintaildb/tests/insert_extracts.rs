@@ -21,8 +21,17 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<String> {
 }
 
 #[test]
-fn an_insert_reads_the_fields_its_query_needs() {
-    let directory = std::env::temp_dir().join(format!("pintaildb-insert-extracts-{}", std::process::id()));
+fn an_insert_reads_the_fields_its_query_needs_on_one_thread() {
+    check(1);
+}
+
+#[test]
+fn an_insert_reads_the_fields_its_query_needs_on_threads() {
+    check(8);
+}
+
+fn check(threads: usize) {
+    let directory = std::env::temp_dir().join(format!("pintaildb-insert-extracts-{threads}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let file = directory.join("source.db");
     let parquet = directory.join("source.parquet");
@@ -87,36 +96,37 @@ fn an_insert_reads_the_fields_its_query_needs() {
             ["v", "v"],
         ),
     ];
-    for threads in [1, 8] {
-        run(&mut connection, &format!("SET threads = {threads}"));
-        for (insert, table, fields) in &inserts {
-            let plan = rows(&mut connection, &format!("EXPLAIN {insert}")).concat();
-            for field in fields {
-                assert!(plan.contains(field), "{insert} does not read {field}:\n{plan}");
-            }
-            if fields[0] != "v" {
-                assert!(!plan.contains("_extract("), "{insert} extracts above the scan:\n{plan}");
-            }
-            let mut inserted = |optimizers: &str| {
-                run(&mut connection, &format!("SET disabled_optimizers = '{optimizers}'"));
-                run(&mut connection, "BEGIN");
-                if insert.contains("ON CONFLICT") {
-                    run(
-                        &mut connection,
-                        "INSERT INTO target SELECT i, i, 'old' FROM range(500) r(i)",
-                    );
-                }
-                let mut returned = rows(&mut connection, insert);
-                returned.sort();
-                let result = rows(&mut connection, &format!("SELECT * FROM {table} ORDER BY ALL"));
-                run(&mut connection, "ROLLBACK");
-                run(&mut connection, "SET disabled_optimizers = ''");
-                (returned, result)
-            };
-            let whole = inserted("unused_columns");
-            assert!(!whole.1.is_empty());
-            assert!(inserted("") == whole, "{insert} on {threads} threads adds other rows");
+    run(&mut connection, &format!("SET threads = {threads}"));
+    for (insert, table, fields) in &inserts {
+        let plan = rows(&mut connection, &format!("EXPLAIN {insert}")).concat();
+        for field in fields {
+            assert!(plan.contains(field), "{insert} does not read {field}:\n{plan}");
         }
+        if fields[0] != "v" {
+            assert!(!plan.contains("_extract("), "{insert} extracts above the scan:\n{plan}");
+        }
+        let mut inserted = |optimizers: &str| {
+            run(&mut connection, &format!("SET disabled_optimizers = '{optimizers}'"));
+            run(&mut connection, "BEGIN");
+            if insert.contains("ON CONFLICT") {
+                run(
+                    &mut connection,
+                    "INSERT INTO target SELECT i, i, 'old' FROM range(500) r(i)",
+                );
+            }
+            let mut returned = rows(&mut connection, insert);
+            returned.sort();
+            let result = rows(
+                &mut connection,
+                &format!("SELECT count(*), sum(hash({table}::VARCHAR)::HUGEINT) FROM {table}"),
+            );
+            run(&mut connection, "ROLLBACK");
+            run(&mut connection, "SET disabled_optimizers = ''");
+            (returned, result)
+        };
+        let whole = inserted("unused_columns");
+        assert!(!whole.1[0].starts_with("0|"), "{insert} adds nothing");
+        assert!(inserted("") == whole, "{insert} on {threads} threads adds other rows");
     }
     drop(connection);
     drop(db);
