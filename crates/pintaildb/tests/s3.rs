@@ -2703,3 +2703,36 @@ fn a_cache_that_does_not_validate_reads_cached_files_without_opening_them() {
     assert!(b.heads.swap(0, Ordering::SeqCst) > 0);
     assert_eq!(b.gets.swap(0, Ordering::SeqCst), 0);
 }
+
+#[test]
+fn workers_in_the_process_read_s3_as_the_session_does() {
+    use pintaildb_core::execution::exchange::forced::with_forced_partitions;
+    let server = TestServer::start();
+    server.put("bucket/a.csv", b"g,i\n1,10\n2,20\n1,30\n".to_vec());
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let workers = std::sync::Arc::new(database.local_workers(2, 2));
+    connection.set_workers(Some(workers.clone()));
+    // settings of this session alone
+    connection
+        .query(&format!(
+            "SET s3_access_key_id = 'key'; SET s3_secret_access_key = 'secret'; SET s3_region = 'eu-west-1'; \
+             SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'",
+            server.port
+        ))
+        .unwrap();
+    let sum = with_forced_partitions(Some(3), || {
+        text(
+            &mut connection,
+            "SELECT string_agg(g || '=' || n, ',' ORDER BY g) FROM (SELECT g, sum(i) AS n FROM 's3://bucket/a.csv' \
+             GROUP BY g)",
+        )
+    });
+    assert_eq!(sum, "1=40,2=20");
+    assert!(workers.envelopes_sent() > 0);
+}

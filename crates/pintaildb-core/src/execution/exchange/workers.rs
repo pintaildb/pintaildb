@@ -12,7 +12,7 @@ use super::{
     ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, Partitioning, PhysicalExchangeSink,
     run_fragments_in,
 };
-use crate::execution::file_system::{StatementFiles, with_file_system};
+use crate::execution::file_system::{StatementFiles, current_file_system, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
 use crate::execution::{create_physical, execute_plan_with};
 use crate::planner::envelope::{Capabilities, bind_placeholders, envelope_session, read_envelope};
@@ -117,6 +117,9 @@ pub(crate) fn partitioning_of(partitioning: ExchangePartitioning) -> Partitionin
     }
 }
 
+/// What gives the file system of each fragment a worker runs ([`Worker::files`]).
+pub type WorkerFiles = Arc<dyn Fn() -> StatementFiles + Send + Sync>;
+
 /// One worker: what it can run, where it finds tables, and what its fragments run with.
 pub struct Worker {
     pub capabilities: Capabilities,
@@ -125,8 +128,9 @@ pub struct Worker {
     pub threads: usize,
     /// the memory of one fragment's run
     pub memory: Arc<dyn Fn() -> Arc<QueryMemory> + Send + Sync>,
-    /// the file system of one fragment's run, with this worker's own settings and secrets: a fragment carries none
-    pub files: Arc<dyn Fn() -> StatementFiles + Send + Sync>,
+    /// the file system of one fragment's run, with this worker's own settings and secrets, as a fragment carries none;
+    /// none for a worker in the process of the query, which reads files as the query's statement does
+    pub files: Option<WorkerFiles>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -159,7 +163,11 @@ impl Worker {
         };
         let memory = (self.memory)();
         memory.set_threads(threads);
-        with_file_system(Some((self.files)()), || {
+        let files = match &self.files {
+            Some(files) => Some(files()),
+            None => current_file_system(),
+        };
+        with_file_system(files, || {
             pintaildb_common::timezone::with_zone(zone, || {
                 with_state(interrupt, || {
                     with_memory(memory, || {
@@ -230,6 +238,7 @@ impl Workers for LocalWorkers {
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
         self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
         let exchanges: Vec<ExchangeId> = work.exchanges.iter().map(|(id, _)| *id).collect();
+        let files = current_file_system();
         let fragments: Vec<Fragment<'_>> = work
             .fragments
             .iter()
@@ -238,7 +247,12 @@ impl Workers for LocalWorkers {
                 let worker = &self.workers[at % self.workers.len()];
                 let interrupt = interrupt.clone();
                 let transport = &self.transport;
-                Box::new(move || worker.run_envelope(&fragment.bytes, transport, transport, interrupt)) as Fragment<'_>
+                let files = files.clone();
+                Box::new(move || {
+                    with_file_system(files, || {
+                        worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
+                    })
+                }) as Fragment<'_>
             })
             .collect();
         run_fragments_in(self.transport.as_ref(), &exchanges, fragments, None)

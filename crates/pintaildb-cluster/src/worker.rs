@@ -118,7 +118,7 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
         let called_at = SocketAddr::new(called_at.ip(), port);
         let worker = Arc::new(database.fragment_worker(
             options.threads.max(1),
-            Arc::new(move || session.lock().statement_files()),
+            Some(Arc::new(move || session.lock().statement_files())),
         ));
         let register = Register {
             address: called_at.to_string(),
@@ -274,7 +274,7 @@ impl Answers for WorkerAnswers {
                 Look::decode(body).map_err(|error| Status::invalid_argument(format!("an unreadable look: {error}")))?;
             let worker = Arc::clone(&self.0.worker);
             let files = tokio::task::spawn_blocking(move || {
-                with_file_system(Some((worker.files)()), || {
+                with_file_system(worker.files.as_ref().map(|files| files()), || {
                     look.paths.iter().map(|path| objects::look(path)).collect()
                 })
             })
