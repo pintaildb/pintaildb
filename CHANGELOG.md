@@ -110,6 +110,12 @@
 - A scan of strings stored with DICT_FSST compression finds where each row's dictionary entry goes among the strings
   of its vector with one read per row rather than two, and no test of each row for a NULL. TPC-H SF1 on x86-64 Linux:
   ~1% less time over the string-heavy queries, Q13 at 8 threads 26.5 to 25.0 ms (phase 718).
+- On x86-64 processors with AVX-512 VBMI (Intel since Ice Lake, AMD since Zen 4), compressed columns are unpacked by
+  hand-written kernels that place each value's bytes with one `vpermb`: bit-packed values and selected rows of them,
+  FOR and DELTA_FOR runs (with their running sums), and the doubles and floats of ALP. The AVX2 copies of the hot loops
+  are now built for all of x86-64-v3 (BMI2, POPCNT and the rest), and the join filter's selection has one. TPC-H SF1 on
+  x86-64 Linux (Zen 5): 6% less time at one thread (676 to 636 ms, all 22 queries), about 1% at eight.
+  `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` keeps to that level, for timing (phases 703, 705).
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
