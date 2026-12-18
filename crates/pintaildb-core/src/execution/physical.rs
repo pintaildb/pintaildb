@@ -5966,7 +5966,7 @@ impl PhysicalAggregate {
         let table = state.table.as_ref()?;
         let groups = table.len();
         // groups in order ([`GroupTable::take_ordered`]) go to runs, which are not looked up again
-        if groups == 0 || table.hashes().len() != groups {
+        if groups == 0 || table.has_ordered() || table.hashes().len() != groups {
             return None;
         }
         let seen = state.seen_groups.get_or_insert_with(Default::default);
