@@ -94,8 +94,9 @@
   left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
   (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
   ORDER BY, or in GROUP BY is planned as a join under the aggregate, as one in the select list or WHERE already was
-  (`sum(CASE WHEN k IN (SELECT ...) ...)`: a MARK hash join, 5.3 s to under 0.5 s). A POSITIONAL JOIN reads only the
-  columns the query uses and copies whole vectors instead of single values (20M x 20M rows: 16.8 s to under 1 s).
+  (`sum(CASE WHEN k IN (SELECT ...) ...)`: a MARK hash join, 5.3 s to under 0.2 s). A POSITIONAL JOIN reads only the
+  columns the query uses, reads two tables side by side without gathering either, and otherwise copies whole vectors
+  instead of single values (20M x 20M rows: 16.8 s to under 0.2 s).
 - Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
   on one thread, and while the build side went to files its threads waited for each other: they now write their own
   rows and join the partitions at once.
@@ -468,9 +469,17 @@
   and 486 MB to 80 ms and 336 MB; two string ones 470 ms and 657 MB to 120 ms and 362 MB; `arg_max(l_comment, ...)`
   over lineitem in 1.5 million groups 580 ms and 606 MB to 120 ms and 353 MB; two of integers in 100,000 groups
   210 ms to 50 ms (phase 678).
+- `SELECT DISTINCT ON (keys) ... ORDER BY keys, ...` runs as a grouped aggregate that keeps each group's best row,
+  as C++ does, rather than sorting every row first. Rows of numbers, dates, strings and the like are kept as bytes,
+  and an ORDER BY of several columns as one sort key. TPC-H SF1, 8 threads: the last line of each order of lineitem
+  1.17 s and 922 MB to 180 ms and 406 MB; the latest order of each customer 340 ms to 170 ms; the cheapest supplier
+  of each part 220 ms to 70 ms; four groups of lineitem 400 ms and 220 MB to 90 ms and 61 MB (phase 709).
 
 ### Fixes
 
+- Planning a query with a subquery in an aggregate's argument no longer takes seconds once the subquery's tables are in
+  memory: the planner compared such expressions by a text that had all rows of the tables in it (8 s for a table of 20
+  million rows, at every run but the first).
 - A correlated subquery in an ON clause whose own FROM has a subquery that filters a column of the outer query
   (`EXISTS (SELECT 1 FROM b JOIN (SELECT a.i AS c WHERE a.i > 1) s ON b.k = s.c)`) no longer fails with "Attempted
   to execute an unresolved column reference".
