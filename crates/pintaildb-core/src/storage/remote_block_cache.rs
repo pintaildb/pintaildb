@@ -12,9 +12,15 @@
 //! modification time is not cached, as a change to it could not be seen.
 //!
 //! The folder is kept under `remote_block_cache_max_size`: past it, the folders of the files used least recently (the
-//! modification time of their `meta`, which each open touches) are deleted, never that of the file being read. If
-//! that file alone fills the limit, its further blocks are not cached. The size is what this process counted when it
-//! first used the folder, plus what it wrote since; other processes' writes are seen at the next count.
+//! modification time of their `meta`, touched when a file is opened and each minute it is read) are deleted, never
+//! that of the file being read. If that file alone fills the limit, its further blocks are not cached.
+//!
+//! The limit holds for all processes that use the folder together: they share one count of its bytes, the file
+//! [`SIZE`], which each changes with the file locked, before it writes. What goes wrong leaves the count too high (a
+//! process that ended between counting a block and writing it, files deleted by hand), so the folder is counted anew
+//! once the count reaches the limit, at most each minute. Only blocks on their way to the disk during that can be
+//! missed by it. A process that can't get the lock soon goes without caching for a while instead of waiting. Where
+//! processes set different limits, each keeps the whole folder under its own when it writes.
 //!
 //! The folder of a database file also holds its write-ahead logs (`wal`, `wal.checkpoint`), each whole, with the URL
 //! and version of the log before it and a checksum after it: replay takes a log that ends early for one a crash cut
@@ -22,9 +28,12 @@
 //!
 //! The cache is best effort: an error of the local disk leaves the block to be read from the remote file.
 
+use std::fs::{File, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::{Mutex, RwLock};
 use pintaildb_common::file_system::FileHandle;
@@ -41,6 +50,78 @@ pub const DEFAULT_MAX_SIZE: u64 = 10_000_000_000;
 /// each delete one more.
 const EVICT_TO_PERCENT: u64 = 90;
 
+/// The file in the cache's folder with the bytes the folder holds ([`Count`]), locked while it is read and changed.
+const SIZE: &str = "size";
+
+/// What the folders being deleted are renamed to start with, so nothing is written to them meanwhile.
+const GONE: &str = "gone-";
+
+/// How long to wait for another process to unlock [`SIZE`], and after that in vain, how long not to try again.
+const LOCK_WAIT: Duration = Duration::from_millis(200);
+const LOCK_PAUSE: Duration = Duration::from_secs(10);
+
+/// How old a count has to be for the folder to be counted anew when it reaches the limit, in seconds.
+const RECOUNT_SECONDS: u64 = 60;
+
+/// How often the `meta` of a file being read is touched.
+const TOUCH: Duration = Duration::from_secs(60);
+
+/// The bytes of the files in the cache's folder, those about to be written too, as all its processes counted them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Count {
+    bytes: u64,
+    /// when the folder was last counted, in seconds since 1970
+    at: u64,
+}
+
+impl Count {
+    /// Counts the files in `folder`.
+    fn of(folder: &Path) -> Self {
+        let bytes = std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| folder_size(&entry.path(), true))
+            .sum();
+        Self { bytes, at: now() }
+    }
+
+    /// Whether it is old enough to count again; one from the future is of a clock that was set back.
+    fn is_old(&self) -> bool {
+        now().checked_sub(self.at).is_none_or(|age| age >= RECOUNT_SECONDS)
+    }
+
+    /// The count in `file`; none if there is none yet or it was not written whole.
+    fn read(mut file: &File) -> Option<Self> {
+        let mut data = [0; 24];
+        file.read_exact(&mut data).ok()?;
+        let (count, stored) = data.split_last_chunk::<8>()?;
+        let (bytes, at) = count.split_first_chunk::<8>()?;
+        (checksum(count) == u64::from_le_bytes(*stored)).then_some(Self {
+            bytes: u64::from_le_bytes(*bytes),
+            at: u64::from_le_bytes(at.try_into().ok()?),
+        })
+    }
+
+    fn write(&self, mut file: &File) -> std::io::Result<()> {
+        let mut data = [0; 24];
+        data[..8].copy_from_slice(&self.bytes.to_le_bytes());
+        data[8..16].copy_from_slice(&self.at.to_le_bytes());
+        let sum = checksum(&data[..16]);
+        data[16..].copy_from_slice(&sum.to_le_bytes());
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&data)
+    }
+}
+
+/// Seconds since 1970.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
 /// What the cache holds of one version of one remote database file: a row of `pintaildb_remote_block_cache()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedRemoteFile {
@@ -54,7 +135,7 @@ pub struct CachedRemoteFile {
     pub block_bytes: u64,
     /// the bytes of its cached write-ahead logs
     pub log_bytes: u64,
-    /// when it was last opened, in microseconds since 1970
+    /// when it was last used, in microseconds since 1970
     pub last_used: Option<i64>,
     pub folder: PathBuf,
 }
@@ -64,15 +145,18 @@ pub struct CachedRemoteFile {
 pub struct RemoteBlockCache {
     /// the cache's folder (`remote_block_cache_directory` joined with [`FOLDER`]), none while it is off, and its limit
     config: RwLock<(Option<PathBuf>, u64)>,
-    /// the bytes in which folder, as this process counted them; none until it first writes there
-    used: Mutex<Option<(PathBuf, u64)>>,
+    /// held while the shared count is used; the time until which it is not, after it stayed locked by another process
+    paused: Mutex<Option<Instant>>,
+    /// numbers the folders this process deletes
+    deleted: AtomicU64,
 }
 
 impl Default for RemoteBlockCache {
     fn default() -> Self {
         Self {
             config: RwLock::new((None, DEFAULT_MAX_SIZE)),
-            used: Mutex::new(None),
+            paused: Mutex::new(None),
+            deleted: AtomicU64::new(0),
         }
     }
 }
@@ -109,6 +193,7 @@ impl RemoteBlockCache {
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with(GONE))
             .filter_map(|entry| cached_file(&entry.path()))
             .collect();
         files.sort_by(|a, b| (&a.url, &a.folder).cmp(&(&b.url, &b.folder)));
@@ -128,6 +213,49 @@ impl RemoteBlockCache {
         }
     }
 
+    /// Runs `change` with the count of `folder` (none while it was never counted), which no other process uses
+    /// meanwhile, and writes it back. None where that fails: `folder` is gone, the disk failed, or another process
+    /// keeps the count locked.
+    fn with_count<R>(&self, folder: &Path, change: impl FnOnce(&mut Option<Count>) -> R) -> Option<R> {
+        let mut paused = self.paused.lock();
+        if paused.is_some_and(|until| Instant::now() < until) {
+            return None;
+        }
+        // unlocked when it is closed, also where a process ends
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(folder.join(SIZE))
+            .ok()?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    *paused = Some(Instant::now() + LOCK_PAUSE);
+                    return None;
+                }
+                // a file system without locks: the count is still shared, if less exactly
+                Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => break,
+                Err(TryLockError::Error(_)) => return None,
+            }
+        }
+        let before = Count::read(&file);
+        let mut count = before;
+        let result = change(&mut count);
+        if let Some(count) = count
+            && before != Some(count)
+        {
+            count.write(&file).ok()?;
+        }
+        Some(result)
+    }
+
     /// Makes room for `bytes` in `folder`, deleting the folders of the files used least recently but `keep`: whether
     /// there is room.
     fn reserve(&self, folder: &Path, keep: &Path, bytes: u64) -> bool {
@@ -135,56 +263,81 @@ impl RemoteBlockCache {
         if bytes > limit {
             return false;
         }
-        let mut used = self.used.lock();
-        if !matches!(&*used, Some((counted, _)) if counted == folder) {
-            *used = Some((folder.to_path_buf(), folder_size(folder)));
-        }
-        let count = &mut used.as_mut().expect("counted just now").1;
-        if *count + bytes > limit {
-            let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(folder)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path != keep && path.is_dir())
-                .map(|path| {
-                    let used = std::fs::metadata(path.join("meta"))
-                        .and_then(|meta| meta.modified())
-                        .unwrap_or(std::time::UNIX_EPOCH);
-                    (used, path)
-                })
-                .collect();
-            files.sort();
-            let target = limit / 100 * EVICT_TO_PERCENT;
-            for (_, path) in files {
-                if *count + bytes <= target {
-                    break;
+        self.with_count(folder, |count| {
+            let count = count.get_or_insert_with(|| Count::of(folder));
+            if count.bytes.saturating_add(bytes) > limit {
+                if count.is_old() {
+                    *count = Count::of(folder);
                 }
-                let size = folder_size(&path);
-                if std::fs::remove_dir_all(&path).is_ok() {
-                    *count = count.saturating_sub(size);
+                if count.bytes.saturating_add(bytes) > limit {
+                    self.evict(
+                        folder,
+                        keep,
+                        (limit / 100 * EVICT_TO_PERCENT).saturating_sub(bytes),
+                        count,
+                    );
+                }
+                if count.bytes.saturating_add(bytes) > limit {
+                    return false;
                 }
             }
+            count.bytes += bytes;
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Deletes the folders of the files in `folder` used least recently, but `keep`, until `count` is at most `target`.
+    fn evict(&self, folder: &Path, keep: &Path, target: u64, count: &mut Count) {
+        let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path != keep && path.is_dir())
+            .map(|path| {
+                let used = std::fs::metadata(path.join("meta"))
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                (used, path)
+            })
+            .collect();
+        files.sort();
+        for (_, path) in files {
+            if count.bytes <= target {
+                break;
+            }
+            count.bytes = count.bytes.saturating_sub(self.delete(folder, &path));
         }
-        if *count + bytes > limit {
-            return false;
+    }
+
+    /// Deletes the folder `path` in `folder`, with the count locked: the bytes of the files that went. It is renamed
+    /// first, so another process's write to it fails and takes its bytes off the count itself.
+    fn delete(&self, folder: &Path, path: &Path) -> u64 {
+        let gone = folder.join(format!(
+            "{GONE}{}-{}",
+            std::process::id(),
+            self.deleted.fetch_add(1, Ordering::Relaxed)
+        ));
+        if std::fs::rename(path, &gone).is_err() {
+            return 0;
         }
-        *count += bytes;
-        true
+        let size = folder_size(&gone, false);
+        match std::fs::remove_dir_all(&gone) {
+            Ok(()) => size,
+            Err(_) => size.saturating_sub(folder_size(&gone, false)),
+        }
     }
 
     /// Counts `bytes` of `folder` as deleted.
     fn release(&self, folder: &Path, bytes: u64) {
-        if let Some((counted, count)) = &mut *self.used.lock()
-            && counted == folder
-        {
-            *count = count.saturating_sub(bytes);
+        if bytes > 0 {
+            self.with_count(folder, |count| {
+                if let Some(count) = count {
+                    count.bytes = count.bytes.saturating_sub(bytes);
+                }
+            });
         }
-    }
-
-    /// Forgets the count of `folder`, to count it again before the next write.
-    fn recount(&self) {
-        *self.used.lock() = None;
     }
 }
 
@@ -196,10 +349,19 @@ pub struct RemoteBlockFile {
     meta: String,
     /// the name of its folder: the hashes of its URL and of its version
     name: String,
-    /// the folder this process last checked, and whether it is this file's
-    checked: Mutex<Option<(PathBuf, bool)>>,
+    checked: Mutex<Option<Checked>>,
     /// numbers the temporary files of this process's writes
     written: AtomicU64,
+}
+
+/// The folder of a file as this process last checked it.
+#[derive(Debug)]
+struct Checked {
+    path: PathBuf,
+    /// whether it is this file's
+    ours: bool,
+    /// when its `meta` was touched; none where the folder was found deleted since
+    touched: Option<Instant>,
 }
 
 impl RemoteBlockFile {
@@ -209,53 +371,87 @@ impl RemoteBlockFile {
     }
 
     /// The file's folder in the cache, made and its `meta` written if it is new, and its `meta` touched as used when
-    /// first seen; none while the cache is off, or where the folder is another file's or the disk failed.
+    /// first seen and each [`TOUCH`] after; none while the cache is off, or where the folder is another file's or the
+    /// disk failed.
     fn folder(&self) -> Option<PathBuf> {
         let folder = self.cache.folder()?.join(&self.name);
         let mut checked = self.checked.lock();
-        if let Some((path, ours)) = &*checked
-            && *path == folder
+        let before = checked.as_ref().filter(|checked| checked.path == folder);
+        if let Some(before) = before
+            && (!before.ours || before.touched.is_some_and(|touched| touched.elapsed() < TOUCH))
         {
-            return ours.then_some(folder);
+            return before.ours.then_some(folder);
         }
-        let ours = self.claim(&folder);
-        *checked = Some((folder.clone(), ours));
+        let ours = self.claim(&folder, before.is_some());
+        *checked = Some(Checked {
+            path: folder.clone(),
+            ours,
+            touched: Some(Instant::now()),
+        });
         ours.then_some(folder)
     }
 
-    /// Whether `folder` is this file's: it was, or it is made so now. Folders of other versions of the file go.
-    fn claim(&self, folder: &Path) -> bool {
+    /// Whether `folder` is this file's: it was, or it is made so now. Folders of other versions of the file go; but
+    /// where it was this file's before (`again`) and one of another version took its place, that is the newer one.
+    fn claim(&self, folder: &Path, again: bool) -> bool {
         let meta = folder.join("meta");
         match std::fs::read(&meta) {
             Ok(found) if found == self.meta.as_bytes() => {
                 // touched, so it is used more recently than files not read since
-                let _ = std::fs::File::options()
+                let _ = File::options()
                     .append(true)
                     .open(&meta)
-                    .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+                    .and_then(|file| file.set_modified(SystemTime::now()));
                 return true;
             }
             Ok(_) => return false,
             Err(_) => {}
         }
+        let all = folder.parent().unwrap_or(folder);
+        let prefix = &self.name[..self.name.find('-').map_or(0, |at| at + 1)];
+        let others: Vec<PathBuf> = std::fs::read_dir(all)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(prefix) && name != self.name
+            })
+            .map(|entry| entry.path())
+            .collect();
+        if again && !others.is_empty() {
+            return false;
+        }
         if std::fs::create_dir_all(folder).is_err() || self.write(folder, "meta", self.meta.as_bytes()).is_err() {
             return false;
         }
         // the folders of earlier versions of the file, which nothing reads again once it changed
-        let prefix = &self.name[..self.name.find('-').map_or(0, |at| at + 1)];
-        let parent = folder.parent().map(Path::to_path_buf);
-        let mut removed = false;
-        for entry in parent.iter().flat_map(std::fs::read_dir).flatten().flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(prefix) && name != self.name && std::fs::remove_dir_all(entry.path()).is_ok() {
-                removed = true;
-            }
-        }
-        if removed {
-            self.cache.recount();
+        if !others.is_empty() {
+            self.cache.with_count(all, |count| {
+                for other in &others {
+                    let size = self.cache.delete(all, other);
+                    if let Some(count) = count {
+                        count.bytes = count.bytes.saturating_sub(size);
+                    }
+                }
+            });
         }
         true
+    }
+
+    /// Writes `bytes`, which are counted, to `name` in `folder`: whether it did. If not, they are counted as deleted,
+    /// and the folder is looked at again before its next use, as another process may have deleted it.
+    fn write_counted(&self, folder: &Path, name: &str, bytes: &[u8]) -> bool {
+        if self.write(folder, name, bytes).is_ok() {
+            return true;
+        }
+        self.cache
+            .release(folder.parent().unwrap_or(folder), bytes.len() as u64);
+        if let Some(checked) = &mut *self.checked.lock() {
+            checked.touched = None;
+        }
+        false
     }
 
     /// Blocks `first..first + count`, each `size` bytes, if the cache has every one of them.
@@ -289,7 +485,7 @@ impl RemoteBlockFile {
             {
                 return;
             }
-            if self.write(&folder, &name, bytes).is_err() {
+            if !self.write_counted(&folder, &name, bytes) {
                 return;
             }
         }
@@ -298,9 +494,11 @@ impl RemoteBlockFile {
     /// Drops blocks `first..first + count`, which did not verify.
     pub fn forget(&self, first: u64, count: usize) {
         if let Some(folder) = self.folder() {
+            let mut bytes = 0;
             for block in first..first + count as u64 {
-                let _ = std::fs::remove_file(folder.join(block.to_string()));
+                bytes += remove_file(&folder.join(block.to_string()));
             }
+            self.cache.release(folder.parent().unwrap_or(&folder), bytes);
         }
     }
 
@@ -327,17 +525,12 @@ impl RemoteBlockFile {
             return;
         };
         let all = folder.parent().unwrap_or(&folder);
-        let path = folder.join(name);
-        if let Ok(old) = std::fs::metadata(&path)
-            && std::fs::remove_file(&path).is_ok()
-        {
-            self.cache.release(all, old.len());
-        }
+        self.cache.release(all, remove_file(&folder.join(name)));
         let mut log = log_head(url, version).into_bytes();
         log.extend_from_slice(data);
         log.extend_from_slice(&checksum(&log).to_le_bytes());
         if self.cache.reserve(all, &folder, log.len() as u64) {
-            let _ = self.write(&folder, name, &log);
+            self.write_counted(&folder, name, &log);
         }
     }
 
@@ -348,10 +541,11 @@ impl RemoteBlockFile {
             std::process::id(),
             self.written.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::write(&temporary, bytes)?;
-        std::fs::rename(&temporary, folder.join(name)).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temporary);
-        })
+        std::fs::write(&temporary, bytes)
+            .and_then(|()| std::fs::rename(&temporary, folder.join(name)))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&temporary);
+            })
     }
 }
 
@@ -406,18 +600,21 @@ fn log_head(url: &str, version: &str) -> String {
     format!("{url}\n{version}\n")
 }
 
-/// The bytes of the files in `folder` and the folders in it.
-fn folder_size(folder: &Path) -> u64 {
+/// The bytes of the files in `folder`, those still being written only with `temporary`.
+fn folder_size(folder: &Path, temporary: bool) -> u64 {
     std::fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
-        .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => folder_size(&entry.path()),
-            Ok(_) => entry.metadata().map_or(0, |meta| meta.len()),
-            Err(_) => 0,
-        })
+        .filter(|entry| temporary || !entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .map(|entry| entry.metadata().map_or(0, |meta| meta.len()))
         .sum()
+}
+
+/// Deletes the file at `path`: the bytes it had, 0 where there was none.
+fn remove_file(path: &Path) -> u64 {
+    let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    if std::fs::remove_file(path).is_ok() { size } else { 0 }
 }
 
 /// FNV-1a: a hash that is the same in every process and build, for folder names.
@@ -460,7 +657,10 @@ mod tests {
         assert_eq!(v2.get(4, 1, 4), None);
         v2.put(4, &[7; 4], 4);
         assert_eq!(v2.get(4, 1, 4), Some(vec![7; 4]));
-        let folders = std::fs::read_dir(dir.join(FOLDER)).unwrap().count();
+        let folders = std::fs::read_dir(dir.join(FOLDER))
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count();
         assert_eq!(folders, 1, "the old version's folder is gone");
         // which a handle of the old version no longer reads
         assert_eq!(v1.get(4, 1, 4), None);
@@ -570,7 +770,7 @@ mod tests {
         used.put(0, &[2; 20], 20);
         assert_eq!(old.get(0, 2, 20), Some(vec![1; 40]));
         // `old` is the least recently used, by its meta's time
-        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let past = SystemTime::now() - Duration::from_secs(60);
         std::fs::File::options()
             .append(true)
             .open(dir.join(FOLDER).join(&old.name).join("meta"))
@@ -587,11 +787,187 @@ mod tests {
         big.put(0, &[4; 200], 20);
         assert!(big.get(0, 1, 20).is_some());
         assert_eq!(big.get(0, 10, 20), None);
-        assert!(
-            folder_size(&dir.join(FOLDER)) <= 100 + 3 * 40,
-            "{}",
-            folder_size(&dir.join(FOLDER))
-        );
+        let size = Count::of(&dir.join(FOLDER)).bytes;
+        assert!(size <= 100 + 3 * 40, "{size}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn shared_count(dir: &Path) -> Option<Count> {
+        Count::read(&File::open(dir.join(FOLDER).join(SIZE)).ok()?)
+    }
+
+    /// Sets when the `meta` of `file` was touched to `seconds` ago.
+    fn used_ago(dir: &Path, file: &RemoteBlockFile, seconds: u64) {
+        File::options()
+            .append(true)
+            .open(dir.join(FOLDER).join(&file.name).join("meta"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    /// Two caches with one folder are two processes, but for the process id: they share nothing else.
+    #[test]
+    fn caches_with_one_folder_share_its_limit() {
+        let dir = folder("shared");
+        let [one, two] = [(); 2].map(|()| {
+            let cache = RemoteBlockCache::new();
+            cache.configure(dir.to_str().unwrap(), 1000);
+            cache
+        });
+        let a = one.file("s3://b/a.db", "1".to_string());
+        let b = two.file("s3://b/b.db", "1".to_string());
+        // each has counted the folder before the other writes: 300 bytes each, then 400 more are too many
+        a.put(0, &[1; 100], 100);
+        b.put(0, &[2; 300], 100);
+        a.put(1, &[1; 200], 100);
+        assert_eq!(shared_count(&dir).unwrap().bytes, 600 + 14);
+        used_ago(&dir, &b, 30);
+        a.put(3, &[1; 400], 100);
+        assert_eq!(a.get(0, 7, 100), Some(vec![1; 700]));
+        assert_eq!(b.get(0, 1, 100), None, "the other's file is the least recently used");
+        assert!(Count::of(&dir.join(FOLDER)).bytes <= 1000);
+        // whose process caches it again after it finds its folder gone, as no newer version took its place
+        used_ago(&dir, &a, 30);
+        b.put(0, &[2; 100], 100);
+        b.put(0, &[2; 400], 100);
+        assert_eq!(b.get(0, 4, 100), Some(vec![2; 400]));
+        assert_eq!(a.get(0, 1, 100), None);
+        // a newer version of a file takes its place for good
+        let newer = one.file("s3://b/b.db", "2".to_string());
+        newer.put(0, &[3; 100], 100);
+        for _ in 0..3 {
+            b.put(0, &[2; 100], 100);
+        }
+        assert_eq!(b.get(0, 1, 100), None);
+        assert_eq!(newer.get(0, 1, 100), Some(vec![3; 100]));
+        // what does not verify is counted as deleted
+        let before = shared_count(&dir).unwrap().bytes;
+        newer.forget(0, 5);
+        assert_eq!(shared_count(&dir).unwrap().bytes, before - 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wrong_count_is_made_right_once_it_reaches_the_limit() {
+        let dir = folder("recount");
+        let cache = RemoteBlockCache::new();
+        cache.configure(dir.to_str().unwrap(), 1000);
+        let a = cache.file("s3://b/a.db", "1".to_string());
+        let b = cache.file("s3://b/b.db", "1".to_string());
+        a.put(0, &[1; 100], 100);
+        b.put(0, &[2; 100], 100);
+        used_ago(&dir, &a, 30);
+        let size = dir.join(FOLDER).join(SIZE);
+        let set = |bytes, age| {
+            Count { bytes, at: now() - age }
+                .write(&File::options().write(true).open(&size).unwrap())
+                .unwrap();
+        };
+        // too high, as processes that ended while they wrote leave it: counted again, and nothing deleted for it
+        set(990, RECOUNT_SECONDS);
+        b.put(1, &[2; 100], 100);
+        assert!(a.get(0, 1, 100).is_some() && b.get(0, 2, 100).is_some());
+        assert_eq!(shared_count(&dir).unwrap().bytes, 300 + 2 * 14);
+        // a count written in part, or of something else, is made anew
+        for damaged in [&[][..], &[0; 5], &[9; 24]] {
+            std::fs::write(&size, damaged).unwrap();
+            let next = damaged.len() as u64 + 10;
+            b.put(next, &[2; 100], 100);
+            assert!(b.get(next, 1, 100).is_some());
+            assert_eq!(shared_count(&dir).unwrap().bytes, Count::of(&dir.join(FOLDER)).bytes);
+        }
+        // just counted: what it says is deleted for, not counted at each block
+        set(990, 0);
+        b.put(2, &[2; 100], 100);
+        assert_eq!(a.get(0, 1, 100), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_count_another_process_keeps_locked_is_not_waited_for() {
+        let dir = folder("locked");
+        let cache = RemoteBlockCache::new();
+        cache.configure(dir.to_str().unwrap(), 1000);
+        let a = cache.file("s3://b/a.db", "1".to_string());
+        a.put(0, &[1; 100], 100);
+        let held = File::open(dir.join(FOLDER).join(SIZE)).unwrap();
+        held.lock().unwrap();
+        let started = Instant::now();
+        for block in 1..200 {
+            a.put(block, &[1; 100], 100);
+        }
+        let waited = started.elapsed();
+        assert!(waited >= LOCK_WAIT && waited < LOCK_PAUSE, "{waited:?}");
+        // what is cached is read all the same
+        assert!(a.get(0, 1, 100).is_some());
+        assert_eq!(a.get(1, 1, 100), None);
+        drop(held);
+        *cache.paused.lock() = None;
+        a.put(1, &[1; 100], 100);
+        assert!(a.get(1, 1, 100).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const WRITER: &str = "PINTAILDB_TEST_REMOTE_CACHE_WRITER";
+    const LIMIT: u64 = 1_000_000;
+    const BLOCK: usize = 4096;
+
+    /// The processes of [`processes_share_the_limit`]: each caches blocks of files of its own, 8 MB in all.
+    #[test]
+    fn writer_process() {
+        let Ok(dir) = std::env::var(WRITER) else {
+            return;
+        };
+        let cache = RemoteBlockCache::new();
+        cache.configure(&dir, LIMIT);
+        for file in 0..20 {
+            let file = cache.file(&format!("s3://b/{}-{file}.db", std::process::id()), "1".to_string());
+            for block in 0..100 {
+                file.put(block, &[1; BLOCK], BLOCK);
+                // what is read is whole, whoever deletes it meanwhile
+                assert!(file.get(block, 1, BLOCK).is_none_or(|bytes| bytes == [1; BLOCK]));
+            }
+        }
+    }
+
+    #[test]
+    fn processes_share_the_limit() {
+        let dir = folder("processes");
+        let mut writers: Vec<_> = (0..4)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["storage::remote_block_cache::tests::writer_process", "--exact"])
+                    .env(WRITER, &dir)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let all = dir.join(FOLDER);
+        // the bytes there at one moment, and the count: with it locked, nothing is deleted or added meanwhile but the
+        // blocks already on their way. Without the lock, what is seen before it is deleted adds to what replaced it.
+        let look = || {
+            let file = File::open(all.join(SIZE)).ok()?;
+            file.lock().unwrap();
+            Some((Count::of(&all).bytes, Count::read(&file)?.bytes))
+        };
+        // each process may have a block on its way, and the `meta` of its files is not counted
+        let slack = 4 * BLOCK as u64 + 80 * 40;
+        let (mut looks, mut most) = (0, 0);
+        while writers.iter_mut().any(|writer| writer.try_wait().unwrap().is_none()) {
+            if let Some((there, counted)) = look() {
+                assert!(counted <= LIMIT, "{counted} counted");
+                assert!(there <= counted + slack, "{there} there, {counted} counted");
+                looks += 1;
+                most = most.max(there);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for writer in &mut writers {
+            assert!(writer.wait().unwrap().success());
+        }
+        assert!(most > LIMIT / 2, "{most} at most in {looks} looks");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

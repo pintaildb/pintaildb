@@ -196,10 +196,11 @@ max_size = "10GB"                    # the default; past it, the blocks of the f
 
 A remote file that changed (its ETag, modification time or size) is read afresh, and its old blocks are deleted.
 Users' statements cannot move the folder while `external_access` is off. The same cache outside the server is the
-`remote_block_cache_directory` and `remote_block_cache_max_size` settings.
+`remote_block_cache_directory` and `remote_block_cache_max_size` settings. Several servers and shells on one machine can
+share a folder: `max_size` then limits what they cache there together, so give them all the same one.
 
 `SELECT * FROM pintaildb_remote_block_cache()` lists what the cache holds: a row per remote database file, with its
-size, how many of its blocks are cached, the bytes they and its write-ahead log take, when it was last opened, and
+size, how many of its blocks are cached, the bytes they and its write-ahead log take, when it was last used, and
 its folder. While `external_access` is off, it lists only the database the client is connected to.
 
 ### Users

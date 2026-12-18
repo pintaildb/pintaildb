@@ -517,20 +517,19 @@ fn remote_database_blocks_are_cached_on_local_disk() {
     assert_eq!(cached, sum);
     assert!(read > 0);
     assert_eq!(scan(&on), (sum.clone(), 0));
-    let folders = || {
+    // a folder for each version of a file, beside the count of their bytes
+    let folder_paths = || -> Vec<std::path::PathBuf> {
         std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
             .unwrap()
-            .count()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect()
     };
+    let folders = || folder_paths().len();
     assert_eq!(folders(), 1);
 
     // a block damaged on disk is read from the server again, and kept again
-    let folder = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let folder = folder_paths().remove(0);
     let mut damaged = 0;
     for entry in std::fs::read_dir(&folder).unwrap() {
         let path = entry.unwrap().path();
@@ -578,10 +577,9 @@ fn remote_database_blocks_are_cached_on_local_disk() {
     assert!(scan(&small).1 > 0);
     let read = scan(&small).1;
     assert!(read > 0, "the blocks past the limit are read from the server");
-    let kept = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
-        .unwrap()
-        .flatten()
-        .map(|entry| std::fs::read_dir(entry.path()).unwrap().count())
+    let kept = folder_paths()
+        .iter()
+        .map(|folder| std::fs::read_dir(folder).unwrap().count())
         .sum::<usize>();
     assert!(kept > 1, "what fits is kept: {kept} files");
 
@@ -662,10 +660,9 @@ fn the_log_of_a_remote_database_is_cached_on_local_disk() {
     // a copy cut short would replay as a log a crash cut off, without its last rows: it is read again
     let folder = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
     let cached = folder.join("wal");
     let whole = std::fs::read(&cached).unwrap();
     std::fs::write(&cached, &whole[..whole.len() / 2]).unwrap();

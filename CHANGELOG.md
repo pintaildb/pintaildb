@@ -44,6 +44,7 @@
   The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
   restarted server does not read them from object storage again. The database's write-ahead log is kept there too,
   and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
+  Several processes may share the folder: `remote_block_cache_max_size` is the limit of all of them together.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
