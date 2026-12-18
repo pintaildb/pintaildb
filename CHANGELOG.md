@@ -37,6 +37,12 @@
   again), and an answer marked `no-store`, `no-cache` or `private`, or one that varies by a header in
   `extra_http_headers`, is not kept. Setting `enable_external_file_cache = true`, or `validate_external_file_cache =
   'NO_VALIDATION'`, ignores what servers say.
+- Remote database files (`ATTACH 's3://…'` or `http(s)://`) can keep their blocks in a local disk cache, so a
+  database read again, also by a later process, reads them from disk instead of the network:
+  `SET remote_block_cache_directory = '/path'` turns it on (off by default), and `remote_block_cache_max_size`
+  (10 GB by default) limits it, deleting the blocks of the files used least recently. A changed file is read afresh.
+  The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
+  restarted server does not read them from object storage again.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the

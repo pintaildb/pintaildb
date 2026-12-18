@@ -122,6 +122,8 @@ Reading files over HTTP and from object storage. See [Remote files and secrets](
 | `http_proxy_password` | VARCHAR | empty | GLOBAL | The password sent to the HTTP proxy. |
 | `http_proxy_username` | VARCHAR | empty | GLOBAL | The user name sent to the HTTP proxy. |
 | `redact_http_logs` | BOOLEAN | `true` | GLOBAL | Whether HTTP header values are hidden in logs, apart from headers whose names are explicitly allowed. |
+| `remote_block_cache_directory` | VARCHAR | empty | GLOBAL | A local folder where the blocks of remote database files (ATTACH of s3:// or http(s)://) are cached, so they are read from local disk when needed again, also by later processes. Empty (the default) turns the cache off. |
+| `remote_block_cache_max_size` | VARCHAR | 10 GB (shown as "9.3 GiB") | GLOBAL | How large the cache of remote database blocks in remote_block_cache_directory may grow, given as a size such as '10GB'; past it, the blocks of the files used least recently are deleted. |
 
 ## Extensions
 

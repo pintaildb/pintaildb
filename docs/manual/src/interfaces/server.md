@@ -185,6 +185,19 @@ The `[s3]` section says how the server reaches S3 for such databases (`region`, 
 else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Users' statements never see these
 keys.
 
+A remote database is read from object storage again each time the server starts. To keep its blocks on local disk
+instead, so a restarted server reads them from there, give a `[remote_block_cache]` section:
+
+```toml
+[remote_block_cache]
+directory = "/var/cache/pintaildb"   # a local folder; the blocks go in pintaildb_remote_blocks/ inside it
+max_size = "10GB"                    # the default; past it, the blocks of the files used least recently go
+```
+
+A remote file that changed (its ETag, modification time or size) is read afresh, and its old blocks are deleted.
+Users' statements cannot move the folder while `external_access` is off. The same cache outside the server is the
+`remote_block_cache_directory` and `remote_block_cache_max_size` settings.
+
 ### Users
 
 ```toml
