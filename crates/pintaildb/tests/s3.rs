@@ -767,6 +767,108 @@ fn the_disk_cache_of_remote_databases_is_listed() {
 }
 
 #[test]
+fn an_open_remote_database_takes_new_keys_when_s3_refuses_its_own() {
+    let dir = std::env::temp_dir().join(format!("pintail-s3-rotate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("sales.pintaildb");
+    {
+        let database = Database::open(local.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        for table in ["a", "b", "c", "d"] {
+            connection
+                .query(&format!(
+                    "CREATE TABLE {table} AS SELECT hash(range) AS i FROM range(200000)"
+                ))
+                .unwrap();
+        }
+        connection.query("CHECKPOINT").unwrap();
+    }
+    let server = TestServer::start();
+    server.put("bucket/sales.pintaildb", std::fs::read(&local).unwrap());
+    let accept = |key: &str| {
+        *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+            key_id: key.into(),
+            secret: format!("{key} secret"),
+            region: "eu-west-1".into(),
+        });
+    };
+    let keys = |key: &str, token: Option<&str>| {
+        let mut settings = vec![
+            ("s3_access_key_id".to_string(), Value::varchar(key)),
+            (
+                "s3_secret_access_key".to_string(),
+                Value::varchar(format!("{key} secret")),
+            ),
+        ];
+        settings.extend(token.map(|token| ("s3_session_token".to_string(), Value::varchar(token))));
+        settings
+    };
+    accept("one");
+    let mut settings = keys("one", Some("token one"));
+    settings.extend([
+        ("s3_region".to_string(), Value::varchar("eu-west-1")),
+        (
+            "s3_endpoint".to_string(),
+            Value::varchar(format!("127.0.0.1:{}", server.port)),
+        ),
+        ("s3_use_ssl".to_string(), Value::boolean(false)),
+        ("s3_url_style".to_string(), Value::varchar("path")),
+    ]);
+    // what the next refresh gives
+    let now = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refresh: pintaildb::RemoteSettingsRefresh = {
+        let (now, asked) = (now.clone(), asked.clone());
+        std::sync::Arc::new(move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            now.lock().unwrap().clone()
+        })
+    };
+    let path = "s3://bucket/sales.pintaildb";
+    let database = Database::open_remote_refreshed(path, true, settings, Some(refresh)).unwrap();
+    let mut connection = database.connect().unwrap();
+    // the session tokens of the requests a statement sends, the last one's
+    let token = || {
+        let requests = server.behaviour.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        last.1
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-amz-security-token"))
+            .map(|(_, value)| value.clone())
+    };
+    // hashes do not compress: each table has blocks of its own, which are not read with another's
+    let sum = |table: &str| format!("SELECT sum(i) FROM {table}");
+    let expected = text(&mut connection, "SELECT sum(hash(range)) FROM range(200000)");
+    assert_eq!(text(&mut connection, &sum("a")), expected);
+    assert_eq!(token().as_deref(), Some("token one"));
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    // refused, with no other keys to be had, or the same: S3's refusal
+    accept("two");
+    for same in [None, Some(keys("one", Some("token one")))] {
+        now.lock().unwrap().clone_from(&same);
+        let refused = error(&mut connection, &sum("b"));
+        assert!(refused.contains("HTTP 403"), "{refused}");
+    }
+    // the next keys have no session token: the old one is not sent with them
+    *now.lock().unwrap() = Some(keys("two", None));
+    assert_eq!(text(&mut connection, &sum("b")), expected);
+    assert_eq!(token(), None);
+    let before = asked.load(Ordering::SeqCst);
+    assert_eq!(text(&mut connection, &sum("c")), expected);
+    assert_eq!(asked.load(Ordering::SeqCst), before, "the new keys are kept");
+    // and again, where S3 says the token expired with a 400
+    accept("three");
+    *server.behaviour.stale_key_code.lock().unwrap() = Some("ExpiredToken".into());
+    *now.lock().unwrap() = Some(keys("three", Some("token three")));
+    assert_eq!(text(&mut connection, &sum("d")), expected);
+    assert_eq!(token().as_deref(), Some("token three"));
+    drop((connection, database));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn opens_remote_databases_with_their_own_credentials() {
     let dir = std::env::temp_dir().join(format!("pintail-s3-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -797,6 +899,8 @@ fn opens_remote_databases_with_their_own_credentials() {
         ("s3_access_key_id".to_string(), Value::varchar("key")),
         ("s3_secret_access_key".to_string(), Value::varchar("secret")),
     ];
+    let mut wrong = settings.clone();
+    wrong[4].1 = Value::varchar("other");
     let database = Database::open_remote("s3://bucket/sales.pintaildb", true, settings).unwrap();
     assert!(database.is_read_only());
     let mut connection = database.connect().unwrap();
@@ -828,8 +932,12 @@ fn opens_remote_databases_with_their_own_credentials() {
         error(&mut connection, "INSERT INTO t VALUES (1)").contains("read-only"),
         "a remote database takes no writes"
     );
-    // without credentials it is S3's refusal
-    assert!(Database::open_remote("s3://bucket/sales.pintaildb", true, Vec::new()).is_err());
+    // with a key S3 does not know it is S3's refusal, not a database that is not there
+    let refused = Database::open_remote("s3://bucket/sales.pintaildb", true, wrong)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(refused.contains("HTTP 403"), "{refused}");
     // Database::open of a public HTTP file needs no settings
     let http = TestServer::start();
     http.put("sales.pintaildb", std::fs::read(&local).unwrap());

@@ -110,7 +110,8 @@ pub struct S3 {
     /// `s3_use_ssl`; true by default
     pub use_ssl: Option<bool>,
     /// A TOML file of `access_key_id`, `secret_access_key` and, optionally, `session_token`, which only its owner
-    /// may read (as 0600). Without one, the environment's keys.
+    /// may read (as 0600). Without one, the environment's keys. It is read again when S3 refuses its keys, so keys
+    /// that expire can be replaced while the server runs.
     pub credentials_file: Option<PathBuf>,
 }
 
@@ -174,6 +175,37 @@ impl S3 {
         toml::from_str(&text)
             .map(Some)
             .map_err(|error| format!("s3.credentials_file {shown}: {error}"))
+    }
+
+    /// What reads the settings again when S3 refuses the keys of the database named `database`; none without a
+    /// `credentials_file`, as the environment does not change. A file that cannot be read, as where it is being
+    /// replaced, leaves the keys as they are: the statement gets S3's refusal, and the log the reason, once.
+    pub fn refresh(&self, database: &str) -> Option<pintaildb::RemoteSettingsRefresh> {
+        self.credentials_file.as_ref()?;
+        let (s3, database) = (self.clone(), database.to_string());
+        // what was found the last time, to log what is new
+        let last = std::sync::Mutex::new(self.settings());
+        Some(std::sync::Arc::new(move || {
+            let now = s3.settings();
+            let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *last != now {
+                match &now {
+                    Ok(_) => tracing::info!(
+                        target: "pintaildb_server::s3",
+                        database = %database,
+                        "S3 refused the keys: read new ones from the credentials file"
+                    ),
+                    Err(error) => tracing::warn!(
+                        target: "pintaildb_server::s3",
+                        database = %database,
+                        %error,
+                        "S3 refused the keys, and the credentials file cannot be read"
+                    ),
+                }
+                last.clone_from(&now);
+            }
+            now.ok()
+        }))
     }
 
     /// The settings a remote database's file is read with: `[s3]` and its keys.
