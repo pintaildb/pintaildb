@@ -509,6 +509,14 @@ impl FileList {
         self.0.lock().files.clone()
     }
 
+    /// The files found so far and the patterns of those still to find, without listing more.
+    pub fn paths(&self) -> Vec<String> {
+        let state = self.0.lock();
+        let patterns = state.patterns.iter().map(|(pattern, _)| pattern);
+        let current = state.current.iter().map(|(pattern, ..)| pattern);
+        state.files.iter().chain(current).chain(patterns).cloned().collect()
+    }
+
     /// Whether finding the rest of the files lists a remote glob, a page at a time; the rest is found at once.
     pub fn listing(&self) -> bool {
         let state = self.0.lock();

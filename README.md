@@ -249,6 +249,7 @@ Each crate's README explains its part in detail:
 | [`pintaildb-cli`](crates/pintaildb-cli/) | the `pintaildb` shell |
 | [`pintaildb-notebook`](crates/pintaildb-notebook/) | the browser notebook |
 | [`pintaildb-server`](crates/pintaildb-server/) | the Postgres-wire and Flight SQL server |
+| [`pintaildb-cluster`](crates/pintaildb-cluster/) | query fragments on worker processes (in development) |
 | [`pintaildb-python`](crates/pintaildb-python/) | the Python package |
 | [`pintaildb-capi`](crates/pintaildb-capi/) | the C API (`pintaildb.h`) |
 | [`pintaildb-httpfs`](crates/pintaildb-httpfs/), [`pintaildb-aws`](crates/pintaildb-aws/), [`pintaildb-azure`](crates/pintaildb-azure/) | remote files and their credentials |
