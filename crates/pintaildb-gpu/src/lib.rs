@@ -1,8 +1,9 @@
 //! GPU kernels of PintailDB for GPUs that share memory with the CPU (`docs/GPU_DESIGN.md`).
 //!
-//! Step G0: Metal on Apple silicon (`metal`), Vulkan elsewhere (`vulkan`), and the bit-packed storage format the kernels
-//! read ([`bitpack`]), measured by `examples/g0.rs` and `examples/g0_vulkan.rs`. Nothing in the engine uses this crate
-//! yet.
+//! Metal on Apple silicon (`metal`), Vulkan elsewhere (`vulkan`), the bit-packed storage format the kernels read
+//! ([`bitpack`]), and since step G1 the scan, filter and grouped sums both backends run ([`query`]): `aggregate` on
+//! either device takes a [`query::Plan`] and the regions its columns are in. Step G0's measurements are
+//! `examples/g0.rs` and `examples/g0_vulkan.rs`. Nothing in the engine uses this crate yet.
 //!
 //! `unsafe` is allowed here at the FFI boundary only (`CLAUDE.md` §3): calls into Metal and Vulkan, buffers over memory
 //! the process already has, and reading what the GPU wrote. Everything else is safe Rust.
@@ -10,6 +11,7 @@
 pub mod bitpack;
 #[cfg(target_os = "macos")]
 pub mod metal;
+pub mod query;
 #[cfg(not(target_os = "macos"))]
 pub mod vulkan;
 

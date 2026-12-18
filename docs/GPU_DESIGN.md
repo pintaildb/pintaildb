@@ -1,7 +1,8 @@
 # GPUs that share memory with the CPU: design draft
 
 Status, 2026-12-18: a draft (phase 729). Step G0 is done (phase 731): Metal on the laptop and Vulkan on the box are
-built and measured (§12), and both gates are met. It covers Apple silicon (Metal) first, then Intel and AMD
+built and measured (§12), and both gates are met. Step G1 is done (phase 739): the scan, filter and grouped sums of
+§5.5 run on both backends and match the CPU on every device at hand (§12.2). It covers Apple silicon (Metal) first, then Intel and AMD
 integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
 design leaves open for them. Figures marked *(unverified)* come from vendor pages or memory and need checking before
 anything depends on them.
@@ -217,7 +218,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 | Step | What | Where | Gate to go on |
 |---|---|---|---|
 | **G0** | Redo the experiment from Rust: `objc2-metal` on the laptop, `ash` on the box's iGPU and on lavapipe. Measure bandwidth, dispatch latency, the cost of `newBufferWithBytesNoCopy` and of a Vulkan import, and a kernel that decodes bit-packed blocks | laptop, box | Rust reaches the Swift numbers on Metal (**met**, §12); Vulkan gives right answers on both box devices (**met**: RADV, lavapipe and the NVIDIA card, §12) |
-| **G1** | `pintaildb-gpu`: backends, registered regions, the kernels of §5.5 on flat typed buffers; tests against the CPU | laptop, box | every kernel matches the CPU on random inputs and edge cases |
+| **G1** | `pintaildb-gpu`: backends, registered regions, the kernels of §5.5 on flat typed buffers; tests against the CPU | laptop, box | every kernel matches the CPU on random inputs and edge cases (**met**: M1 Pro, RADV, lavapipe and the NVIDIA card, §12.2) |
 | **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results |
 | **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why |
 | **G4** | Vulkan: the buffer manager's block provider (§5.2), the same operator on Linux and Windows | box (RADV, lavapipe) | right answers; times recorded but not a gate, as the box's iGPU is small |
@@ -354,8 +355,56 @@ What it shows:
 - **Submissions are cheap**: 22 µs on the iGPU against Metal's 145–220 µs on the loaded laptop. The laptop number needs
   its quiet rerun before the batch size of §7 is set.
 
-Still open after G0 (none of it blocks G1):
+### 12.2 G1: the scan, filter and grouped sums (2026-12-18, phase 739)
+
+`src/query.rs` describes a query as a plan of `u32` words that both backends' kernels read: the columns of a batch
+of rows and where they are (flat, constant, or the storage's bit-packed groups, in up to four registered regions),
+a filter, a group key and aggregates, as small stack programs on 64-bit integers that wrap (`Op`: column, constant,
+`+ - *`, negation, the six comparisons, `and`, `or`, `not`). Two kernels in one command buffer, in MSL and WGSL:
+
+- `aggregate`: each workgroup takes rows a grid stride apart (at most 1024 workgroups of 256), decodes the columns a
+  program reads where they are, and adds the row's aggregates (`SUM` of a program, `COUNT(*)`) into its group's sums:
+  each thread's own when groups times aggregates are at most 32 (Q1: 4 × 6), then reduced through workgroup memory;
+  otherwise a table of up to 1024 sums in workgroup memory, a 64-bit add as two 32-bit atomics (no 64-bit atomics
+  needed: the M1 has none in threadgroup memory). One 64-bit partial per workgroup and sum.
+- `reduce_partials`: each sum's partials added in order into 128 bits.
+
+Decoded on the GPU: flat `INT32`/`INT64` (dates and decimals as their integers), constant columns, and bit-packed
+groups in modes CONSTANT, CONSTANT_DELTA and FOR at every width the storage writes, up to the type's. A plan with a
+delta-FOR group (sorted columns: `l_orderkey`) is refused when it is built, as are more sums than a workgroup keeps;
+RLE, NULLs, `MIN`/`MAX`, `DOUBLE` and strings are not in G1. Sums are exact while no workgroup's partial passes
+`i64` (`Plan::rows_per_workgroup` times the largest value an aggregate adds); the operator of G2 checks that with
+the columns' statistics. A group key outside its groups sets an error bit, and the query fails rather than drop rows.
+
+Vulkan needs `shaderInt64` now (the three box devices have it; a device without it still runs the G0 kernels).
+
+**Tests** (`tests/query.rs`): bit-packed columns written by the storage's own writer
+(`pintaildb_core::storage::bitpacking`, a dev-dependency), so the kernels read the format the engine writes. Every
+mode the GPU decodes, 1 to 70,001 rows, `INT32` and `INT64`; FOR at widths 0–63 (with those the storage rounds up to
+the whole type); delta-FOR refused; a Q1-shaped query over three regions (date filter, 4 groups, sums of products of
+decimals, 24 sums); 1000 groups in workgroup memory with every comparison and logical op; a key outside its groups;
+no rows. All pass on the M1 Pro and on the box's RADV iGPU, RTX 5060 Ti and lavapipe.
+
+**A Metal compiler crash.** On the M1 (macOS 27.3) the shader compiler service died
+(`XPC_ERROR_CONNECTION_INTERRUPTED`) compiling a kernel that stores a `long` made of two words it loaded atomically
+from threadgroup memory. Partials are now stored as two 32-bit words. Kernels that crash the compiler fail when the
+device is opened, so a later macOS cannot break results silently, but `Device::open` would then fail as a whole.
+
+**Wrapping a block again** (`examples/g1_rewrap.rs`, M1 Pro, 400 storage blocks of 100 MiB from the engine's
+allocator, each wrapped; laptop at load 30–170, so times are high but the pattern held in three runs):
+
+| Round | First run | Second run |
+|---|---|---|
+| fresh mappings | 4.3–6.7 ms | 1.3–2.2 ms |
+| the allocator's kept mappings (the same addresses), wrapped again | 3.0–4.1 ms | 1.2–2.2 ms |
+| the same live blocks, only wrapped again | 2.8–4.2 ms | 1.2–2.2 ms |
+
+So part of the first-read cost belongs to each wrap (the GPU maps the buffer's pages), not only to memory new to the
+process: about 2 ms per 100 MiB, against about 3 for fresh memory. A block's wrapped buffer therefore has to live as
+long as the block's memory, not as long as one pin: the buffer manager keeps it with the block (and the allocator's
+kept mappings would need theirs kept too to save it on reuse). That is G3's to build.
+
+Still open:
 
 - A quiet laptop rerun of the numbers above (`tpch-timing` rules: load below 2).
-- Whether a block the allocator gives out again (`alloc.rs` keeps freed mappings) and is wrapped again pays the first-read
-  cost again: G1 measures it, as it decides whether wrapped buffers are kept with the allocator's kept mappings.
+- Timing the G1 kernels on whole queries: G2 does that, with the operator.

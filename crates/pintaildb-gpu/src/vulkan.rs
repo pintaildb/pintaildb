@@ -9,7 +9,7 @@
 //! [`Device::run`] submits one command buffer and waits on its fence. It borrows the buffers, those kernels only read
 //! shared and those they write exclusively, so the CPU cannot write what the GPU reads, or read what it writes, while
 //! kernels run. Kernels are WGSL compiled to SPIR-V by `build.rs`; a step's four `u32` parameters go in a buffer at
-//! binding 0 (no push constants), its buffers at bindings 1-4.
+//! binding 0 (no push constants), its buffers at bindings 1-7.
 //!
 //! `libvulkan` is opened when a device is first asked for: a machine without it has no Vulkan devices, and that is
 //! not an error of the build.
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 use crate::PAGE;
+use crate::query::{self, Plan};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -44,10 +45,15 @@ const KERNELS: &[(&str, &[u8])] = &[
     kernel!("clear_u32"),
     kernel!("group_global"),
     kernel!("sum_bitpacked"),
+    kernel!("aggregate"),
+    kernel!("reduce_partials"),
 ];
 
-/// Bindings of every kernel: the parameters, then four buffers.
-const BINDINGS: u32 = 5;
+/// Kernels that use 64-bit integers: made only on a device with `shaderInt64`.
+const INT64_KERNELS: &[&str] = &["aggregate", "reduce_partials"];
+
+/// Bindings of every kernel: the parameters, then up to seven buffers.
+const BINDINGS: u32 = 8;
 /// The bytes between steps' parameters in the parameter buffer (at least every driver's storage offset alignment).
 const PARAMS_SLOT: u64 = 256;
 /// The most steps of one command buffer.
@@ -92,6 +98,8 @@ pub struct Info {
     pub max_shared_memory: u32,
     /// nanoseconds per timestamp tick, where its compute queue has timestamps
     pub timestamp_period: Option<f32>,
+    /// whether its kernels can use 64-bit integers (`shaderInt64`), which `aggregate` needs
+    pub int64: bool,
 }
 
 /// How long the kernels took: from submission to the fence as the CPU saw it, and on the GPU where it says.
@@ -141,6 +149,8 @@ impl Instance {
         // one only where the device has the extension.
         unsafe { self.instance.get_physical_device_properties2(physical, &mut properties) };
         let p = properties.properties;
+        // SAFETY: as above.
+        let features = unsafe { self.instance.get_physical_device_features(physical) };
         let timestamps = self.compute_family(physical).is_some_and(|(_, bits)| bits > 0);
         let text =
             |s: std::result::Result<&std::ffi::CStr, _>| s.map_or(String::new(), |s| s.to_string_lossy().into_owned());
@@ -168,6 +178,7 @@ impl Instance {
             max_storage_buffer_range: u64::from(p.limits.max_storage_buffer_range),
             max_shared_memory: p.limits.max_compute_shared_memory_size,
             timestamp_period: timestamps.then_some(p.limits.timestamp_period),
+            int64: features.shader_int64 == vk::TRUE,
         }
     }
 
@@ -348,7 +359,10 @@ impl Device {
             .queue_family_index(family)
             .queue_priorities(&priorities)];
         let extensions = [vk::EXT_EXTERNAL_MEMORY_HOST_NAME.as_ptr()];
-        let mut create = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let features = vk::PhysicalDeviceFeatures::default().shader_int64(info.int64);
+        let mut create = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_features(&features);
         if info.host_import.is_some() {
             create = create.enabled_extension_names(&extensions);
         }
@@ -388,6 +402,9 @@ impl Device {
         .map_err(failed("vkCreatePipelineLayout"))?;
         let mut pipelines = HashMap::new();
         for &(name, spv) in KERNELS {
+            if INT64_KERNELS.contains(&name) && !info.int64 {
+                continue;
+            }
             let words = ash::util::read_spv(&mut std::io::Cursor::new(spv)).map_err(|e| format!("{name}: {e}"))?;
             // SAFETY: as above; `words` is SPIR-V that naga wrote and validated.
             let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
@@ -787,6 +804,45 @@ impl Device {
             _ => None,
         };
         Ok(Timing { wall, gpu })
+    }
+}
+
+impl Device {
+    /// Runs a query's plan (`query.rs`) on `regions`, which its columns name by their place (at most
+    /// [`query::MAX_REGIONS`]), and returns its sums, group by group. Two kernels in one command buffer: `aggregate`,
+    /// then `reduce_partials`. An error on a device without 64-bit integers.
+    pub fn aggregate(&mut self, plan: &Plan, regions: &[&dyn GpuBuffer]) -> Result<(Vec<i128>, Timing)> {
+        if !self.info.int64 {
+            return Err(format!("{} has no 64-bit integers in kernels", self.info.name));
+        }
+        if regions.len() > query::MAX_REGIONS {
+            return Err(format!("{} regions, more than {}", regions.len(), query::MAX_REGIONS));
+        }
+        let mut words = self.shared(plan.words.len() * 4)?;
+        words.as_mut_slice::<u32>()[..plan.words.len()].copy_from_slice(&plan.words);
+        let mut partials = self.shared(plan.workgroups as usize * plan.slots * 8)?;
+        let mut results = self.shared(query::result_words(plan.slots) * 4)?;
+        let mut reads: Vec<&dyn GpuBuffer> = vec![&words];
+        reads.extend_from_slice(regions);
+        let mut args = vec![Arg::Read(0), Arg::Write(0), Arg::Write(1)];
+        // a region the plan does not name gets the plan, which it never reads through it
+        args.extend((0..query::MAX_REGIONS).map(|r| Arg::Read(if r < regions.len() { r + 1 } else { 0 })));
+        let steps = [
+            Step {
+                kernel: "aggregate",
+                args,
+                params: [0; 4],
+                workgroups: plan.workgroups,
+            },
+            Step {
+                kernel: "reduce_partials",
+                args: vec![Arg::Write(0), Arg::Write(1)],
+                params: [plan.slots as u32, plan.workgroups, 0, 0],
+                workgroups: plan.slots.div_ceil(query::THREADS as usize) as u32,
+            },
+        ];
+        let timing = self.run(&steps, &reads, &mut [&mut partials, &mut results])?;
+        Ok((query::read_results(results.as_slice::<u32>(), plan.slots)?, timing))
     }
 }
 

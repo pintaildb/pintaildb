@@ -1,4 +1,4 @@
-// Put before every Vulkan kernel by build.rs. A step's parameters are at binding 0; its buffers at bindings 1-4.
+// Put before every Vulkan kernel by build.rs. A step's parameters are at binding 0; its buffers at bindings 1-7.
 // Kernels of 256 invocations, except `empty`.
 struct Params {
     n: u32,

@@ -25,6 +25,7 @@ use objc2_metal::{
 };
 
 use crate::PAGE;
+use crate::query::{self, Plan};
 
 /// The kernels, compiled when the device is opened.
 const KERNELS: &str = include_str!("kernels.metal");
@@ -38,6 +39,8 @@ const KERNEL_NAMES: &[&str] = &[
     "group_global",
     "clear_u32",
     "sum_bitpacked",
+    "aggregate",
+    "reduce_partials",
 ];
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -323,6 +326,52 @@ impl Device {
         }
         let gpu = Duration::from_secs_f64((commands.GPUEndTime() - commands.GPUStartTime()).max(0.0));
         Ok(Timing { wall, gpu })
+    }
+}
+
+impl Device {
+    /// Runs a query's plan (`query.rs`) on `regions`, which its columns name by their place (at most
+    /// [`query::MAX_REGIONS`]), and returns its sums, group by group. Two kernels in one command buffer: `aggregate`,
+    /// then `reduce_partials`.
+    pub fn aggregate(&self, plan: &Plan, regions: &[&dyn GpuBuffer]) -> Result<(Vec<i128>, Timing)> {
+        if regions.len() > query::MAX_REGIONS {
+            return Err(format!("{} regions, more than {}", regions.len(), query::MAX_REGIONS));
+        }
+        let mut words = self.shared(plan.words.len() * 4)?;
+        words.as_mut_slice::<u32>()[..plan.words.len()].copy_from_slice(&plan.words);
+        let mut partials = self.shared(plan.workgroups as usize * plan.slots * 8)?;
+        let mut results = self.shared(query::result_words(plan.slots) * 4)?;
+        results.as_mut_slice::<u32>().fill(0);
+        let mut reads: Vec<&dyn GpuBuffer> = vec![&words];
+        reads.extend_from_slice(regions);
+        let mut args = vec![Arg::Read(0), Arg::Write(0), Arg::Write(1)];
+        // a region the plan does not name gets the plan, which it never reads through it
+        args.extend((0..query::MAX_REGIONS).map(|r| Arg::Read(if r < regions.len() { r + 1 } else { 0 })));
+        let steps = [
+            Step {
+                kernel: "aggregate",
+                args,
+                grid: Grid {
+                    threadgroups: plan.workgroups as usize,
+                    threads: query::THREADS as usize,
+                },
+            },
+            Step {
+                kernel: "reduce_partials",
+                args: vec![
+                    Arg::Write(0),
+                    Arg::Write(1),
+                    Arg::u32(plan.slots as u32),
+                    Arg::u32(plan.workgroups),
+                ],
+                grid: Grid {
+                    threadgroups: plan.slots.div_ceil(query::THREADS as usize),
+                    threads: query::THREADS as usize,
+                },
+            },
+        ];
+        let timing = self.run(&steps, &reads, &mut [&mut partials, &mut results], &[])?;
+        Ok((query::read_results(results.as_slice::<u32>(), plan.slots)?, timing))
     }
 }
 

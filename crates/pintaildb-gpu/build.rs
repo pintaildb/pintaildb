@@ -13,6 +13,8 @@ const KERNELS: &[&str] = &[
     "clear_u32",
     "group_global",
     "sum_bitpacked",
+    "aggregate",
+    "reduce_partials",
 ];
 
 fn main() {
@@ -32,14 +34,17 @@ fn main() {
                 e.emit_to_string_with_path(&source, path.to_string_lossy().as_ref())
             )
         });
-        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-            .validate(&module)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{}",
-                    e.emit_to_string_with_path(&source, path.to_string_lossy().as_ref())
-                )
-            });
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::SHADER_INT64,
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                e.emit_to_string_with_path(&source, path.to_string_lossy().as_ref())
+            )
+        });
         let options = naga::back::spv::Options {
             lang_version: (1, 3),
             ..Default::default()

@@ -20,6 +20,12 @@ libc.workspace = true
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 
+[dev-dependencies]
+# the tests write bit-packed columns with the storage's own writer
+pintaildb-core.workspace = true
+# examples/g1_rewrap.rs takes its blocks from the engine's allocator
+pintaildb-common.workspace = true
+
 [build-dependencies]
 # the Vulkan kernels, WGSL compiled to SPIR-V when the crate is built: no shader compiler needed on any machine
 naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }
