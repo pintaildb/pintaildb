@@ -11,7 +11,7 @@ use std::time::Duration;
 const ECHO: &str = "Exchange failed: ";
 
 /// Whether `error` only repeats the failure of another fragment (see [`super::run_fragments`]).
-pub(super) fn is_echo(error: &Error) -> bool {
+pub fn is_echo(error: &Error) -> bool {
     error.message.starts_with(ECHO)
 }
 
