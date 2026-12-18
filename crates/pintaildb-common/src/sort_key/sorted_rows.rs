@@ -246,7 +246,8 @@ fn packed_order(rows: &ChunkRows, orders: &[(usize, OrderModifiers)], parallel: 
     }
     let last_id = ChunkRows::id(last, rows.chunks()[last].len().saturating_sub(1));
     let id_bits = u32::BITS - last_id.leading_zeros();
-    if packings.iter().map(|packing| packing.bits).sum::<u32>() + id_bits > u64::BITS {
+    let high = packings.iter().map(|packing| packing.bits).sum::<u32>() + id_bits;
+    if high > u64::BITS {
         return Ok(None);
     }
     let mut entries = vec![0u64; rows.len()];
@@ -262,8 +263,142 @@ fn packed_order(rows: &ChunkRows, orders: &[(usize, OrderModifiers)], parallel: 
         }
         Ok(())
     })?;
+    // the entries are in the order of their rows, so a stable sort of the keys' bits alone puts ties in that order
+    if parallel {
+        radix_sort_parallel(&mut entries, id_bits, high);
+    } else {
+        radix_sort(&mut entries, &mut vec![0; rows.len()], id_bits, high);
+    }
     let mask = u64::MAX.checked_shr(u64::BITS - id_bits).unwrap_or(0);
-    Ok(Some(sorted(entries, parallel, |entry| (entry & mask) as u32)))
+    let id = |entry: &u64| (entry & mask) as u32;
+    Ok(Some(if parallel {
+        entries.par_iter().map(id).collect()
+    } else {
+        entries.iter().map(id).collect()
+    }))
+}
+
+/// The bits of a digit of [`radix_sort`].
+const DIGIT_BITS: u32 = 8;
+const DIGITS: usize = 1 << DIGIT_BITS;
+/// The fewest entries [`radix_sort`] sorts by digits; fewer, a comparison sort is quicker.
+const RADIX_ROWS: usize = 256;
+
+/// Sorts `entries`, whose bits below `low` are in increasing order and whose bits from `high` up are zero, by their
+/// bits from `low` up: least significant digit first, one pass over them for each digit that is not the same in all
+/// (all the digits counted in one read). `scratch` is as long and is overwritten.
+fn radix_sort(entries: &mut [u64], scratch: &mut [u64], low: u32, high: u32) {
+    let n = entries.len();
+    if n < RADIX_ROWS {
+        // the bits below `low` decide ties as the stable sort would leave them
+        entries.sort_unstable();
+        return;
+    }
+    let passes = high.saturating_sub(low).div_ceil(DIGIT_BITS) as usize;
+    let shift = |pass: usize| low + DIGIT_BITS * pass as u32;
+    let mut counts = vec![[0usize; DIGITS]; passes];
+    for &entry in entries.iter() {
+        for (pass, counts) in counts.iter_mut().enumerate() {
+            counts[(entry >> shift(pass)) as usize % DIGITS] += 1;
+        }
+    }
+    let (mut from, mut to) = (entries, scratch);
+    let mut moved = false;
+    for (pass, counts) in counts.iter().enumerate() {
+        if counts.contains(&n) {
+            continue;
+        }
+        let mut at = starts(counts);
+        let shift = shift(pass);
+        for &entry in from.iter() {
+            let digit = (entry >> shift) as usize % DIGITS;
+            to[at[digit]] = entry;
+            at[digit] += 1;
+        }
+        std::mem::swap(&mut from, &mut to);
+        moved = !moved;
+    }
+    if moved {
+        // the entries are in `scratch`
+        to.copy_from_slice(from);
+    }
+}
+
+/// [`radix_sort`] on the threads of the pool this runs on: the entries are put in buckets by their most significant
+/// digit, each part of them on a thread, and each bucket is sorted by the rest on a thread.
+fn radix_sort_parallel(entries: &mut [u64], low: u32, high: u32) {
+    let n = entries.len();
+    let top = high.saturating_sub(DIGIT_BITS).max(low);
+    if n < 4 * RADIX_ROWS || top == low {
+        return radix_sort(entries, &mut vec![0; n], low, high);
+    }
+    let digit = |entry: u64| (entry >> top) as usize % DIGITS;
+    let mut scratch = vec![0u64; n];
+    let part = n.div_ceil(4 * rayon::current_num_threads()).max(1 << 14);
+    // each part's entries into its place in `scratch`, in the order of their top digit
+    let counts: Vec<[usize; DIGITS]> = entries
+        .par_chunks(part)
+        .zip(scratch.par_chunks_mut(part))
+        .map(|(from, to)| {
+            let mut counts = [0usize; DIGITS];
+            for &entry in from {
+                counts[digit(entry)] += 1;
+            }
+            let mut at = starts(&counts);
+            for &entry in from {
+                let digit = digit(entry);
+                to[at[digit]] = entry;
+                at[digit] += 1;
+            }
+            counts
+        })
+        .collect();
+    let mut sizes = [0usize; DIGITS];
+    for counts in &counts {
+        for (size, count) in sizes.iter_mut().zip(counts) {
+            *size += count;
+        }
+    }
+    // each bucket from the parts, in their order
+    let starts: Vec<[usize; DIGITS]> = counts.iter().map(starts).collect();
+    let parts: Vec<&[u64]> = scratch.chunks(part).collect();
+    split_at_sizes(entries, &sizes)
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(digit, bucket)| {
+            let mut at = 0;
+            for ((part, starts), counts) in parts.iter().zip(&starts).zip(&counts) {
+                let (start, count) = (starts[digit], counts[digit]);
+                bucket[at..at + count].copy_from_slice(&part[start..start + count]);
+                at += count;
+            }
+        });
+    split_at_sizes(entries, &sizes)
+        .into_par_iter()
+        .zip(split_at_sizes(&mut scratch, &sizes))
+        .for_each(|(bucket, scratch)| radix_sort(bucket, scratch, low, top));
+}
+
+/// Where the entries of each digit start, of a part with these `counts`.
+fn starts(counts: &[usize; DIGITS]) -> [usize; DIGITS] {
+    let mut starts = [0; DIGITS];
+    let mut sum = 0;
+    for (start, &count) in starts.iter_mut().zip(counts) {
+        *start = sum;
+        sum += count;
+    }
+    starts
+}
+
+/// `slice` in pieces of these sizes, one after another.
+fn split_at_sizes<'a>(mut slice: &'a mut [u64], sizes: &[usize]) -> Vec<&'a mut [u64]> {
+    let mut pieces = Vec::with_capacity(sizes.len());
+    for &size in sizes {
+        let (piece, rest) = std::mem::take(&mut slice).split_at_mut(size);
+        pieces.push(piece);
+        slice = rest;
+    }
+    pieces
 }
 
 /// The order of rows by keys of any length. The first bytes of each, zero-padded, are in its entry, which decides most
@@ -609,6 +744,42 @@ mod tests {
                 let expected: Vec<u32> = expected.into_iter().map(|(_, id)| id).collect();
                 let sorted = SortedRows::new(chunks.clone(), &types, &orders, false).unwrap();
                 assert_eq!(sorted.order, expected, "{orders:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn radix_sorts_keep_ties_in_order() {
+        let pool = (!cfg!(miri)).then(|| rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap());
+        let lengths: &[usize] = if cfg!(miri) {
+            &[0, 5, 300]
+        } else {
+            &[0, 5, 255, 300, 5000, 200_000]
+        };
+        for &n in lengths {
+            for (low, high) in [(0, 0), (20, 20), (18, 21), (18, 29), (18, 40), (18, 64), (0, 64)] {
+                let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ n as u64;
+                let key_mask = u64::MAX.checked_shr(64 - (high - low)).unwrap_or(0);
+                let entries: Vec<u64> = (0..n as u64)
+                    .map(|row| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        // few distinct keys where there are many rows, so that ties are common
+                        let key = ((state >> 7) % (n as u64 / 3 + 2)) & key_mask;
+                        key.checked_shl(low).unwrap_or(0) | (row % (1 << low.min(63)))
+                    })
+                    .collect();
+                let mut expected = entries.clone();
+                expected.sort_by_key(|entry| entry.checked_shr(low).unwrap_or(0));
+                let mut sorted = entries.clone();
+                radix_sort(&mut sorted, &mut vec![0; n], low, high);
+                assert_eq!(sorted, expected, "{n} rows, bits {low}..{high}");
+                if let Some(pool) = &pool {
+                    let mut sorted = entries.clone();
+                    pool.install(|| radix_sort_parallel(&mut sorted, low, high));
+                    assert_eq!(sorted, expected, "{n} rows on threads, bits {low}..{high}");
+                }
             }
         }
     }
