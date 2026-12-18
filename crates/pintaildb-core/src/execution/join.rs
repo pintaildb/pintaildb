@@ -1240,6 +1240,14 @@ impl Lots {
         Some(lot)
     }
 
+    /// The join took from the limit all that the rows take.
+    fn charge(&mut self) {
+        for lot in &mut self.lots {
+            lot.charged = lot.bytes;
+        }
+        self.charged = self.bytes;
+    }
+
     /// Whether every row of the partitions that go to files is in them.
     fn routed(&self) -> bool {
         self.routing == 0 && self.lots.iter().all(|lot| lot.spilled == self.spilled)
@@ -1347,15 +1355,71 @@ impl JoinBuild {
     }
 }
 
+/// Where the groups of a partition are by the hash of their keys: an array of slots, a group going in the first free one
+/// from where its hash points on. A slot is the group plus one, or 0 for none, with the upper half of the hash above it,
+/// so that a key is compared only with those it is likely to be. It is sized for its groups at the start, and half of it
+/// stays free (as `JoinHashTable::PointerTableCapacity` has it), so a probe key that is not there, the usual case, finds
+/// a free slot soon. What a lookup reads first is known from the hash alone, so it can be asked for ahead.
+#[derive(Debug, Default)]
+struct Slots {
+    /// a power of two of them, or none
+    slots: Vec<u64>,
+}
+
+impl Slots {
+    const GROUP: u64 = u32::MAX as u64;
+
+    fn with_capacity(groups: usize) -> Self {
+        Self {
+            slots: vec![0; (groups * 2).next_power_of_two()],
+        }
+    }
+
+    /// Asks for the slots a lookup of `hash` starts at.
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        if let Some(slot) = self.slots.get(hash as usize & self.slots.len().wrapping_sub(1)) {
+            super::prefetch(slot);
+        }
+    }
+
+    /// The group with `hash` that `is_key` accepts, or the free slot where the search ended (`None` of no slots).
+    #[inline]
+    fn find(&self, hash: u64, mut is_key: impl FnMut(usize) -> bool) -> std::result::Result<usize, Option<usize>> {
+        let mask = self.slots.len().wrapping_sub(1);
+        let mut at = hash as usize & mask;
+        loop {
+            let Some(&slot) = self.slots.get(at) else {
+                return Err(None);
+            };
+            if slot == 0 {
+                return Err(Some(at));
+            }
+            if (slot ^ hash) & !Self::GROUP == 0 {
+                let group = (slot & Self::GROUP) as usize - 1;
+                if is_key(group) {
+                    return Ok(group);
+                }
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Puts `group`, whose key has `hash`, in the free slot `at` that [`Self::find`] gave.
+    #[inline]
+    fn insert(&mut self, at: usize, hash: u64, group: u32) {
+        self.slots[at] = (hash & !Self::GROUP) | (u64::from(group) + 1);
+    }
+}
+
 /// The keys of a partition of the build side: a table of the distinct keys by their hash, and the
 /// build rows of each in one array (those of key `g` at `offsets[g]..offsets[g + 1]`, in order). Where each key has
 /// one row, as a primary key's do, there are no `offsets`: the row of key `g` is at `g`.
 #[derive(Debug, Default)]
 struct Partition {
     /// the group of each distinct key, found by its hash
-    table: hashbrown::HashTable<u32>,
+    table: Slots,
     keys: KeyList,
-    hashes: Vec<u64>,
     offsets: Vec<u32>,
     rows: Vec<u32>,
 }
@@ -1372,38 +1436,45 @@ impl Partition {
                 .into_iter()
                 .map(move |(key, hash, row)| (key, hash, row + first))
         }));
-        // twice the slots of the rows, as `JoinHashTable::PointerTableCapacity` has: a probe key that is not in
-        // the table, the usual case, finds an empty slot soon, which a table filled to hashbrown's 7/8 takes long to
         let mut partition = Self {
-            table: hashbrown::HashTable::with_capacity(count * 2),
+            table: Slots::with_capacity(count),
             keys: KeyList::Words(Vec::with_capacity(count)),
-            hashes: Vec::with_capacity(count),
             ..Self::default()
         };
         let mut group_of = Vec::with_capacity(count);
         let mut sizes: Vec<u32> = Vec::new();
         let mut rows_in_order = Vec::with_capacity(count);
-        for (key, hash, row) in keys {
-            let group = match partition.table.find(hash, |&g| partition.keys.is_at(g as usize, &key)) {
-                Some(&group) => group,
-                None => {
-                    let group = partition.keys.len() as u32;
-                    let hashes = &partition.hashes;
-                    partition.table.insert_unique(hash, group, |&g| hashes[g as usize]);
-                    partition.keys.push(key);
-                    partition.hashes.push(hash);
-                    sizes.push(0);
-                    group
-                }
-            };
-            sizes[group as usize] += 1;
-            group_of.push(group);
-            rows_in_order.push(row);
+        // a window of keys at a time, whose slots are asked for first
+        const WINDOW: usize = 32;
+        let mut keys = keys.peekable();
+        let mut window: Vec<(JoinKey, u64, u32)> = Vec::with_capacity(WINDOW);
+        while keys.peek().is_some() {
+            window.extend(
+                keys.by_ref()
+                    .take(WINDOW)
+                    .inspect(|&(_, hash, _)| partition.table.prefetch(hash)),
+            );
+            for (key, hash, row) in window.drain(..) {
+                let group = match partition.table.find(hash, |group| partition.keys.is_at(group, &key)) {
+                    Ok(group) => group as u32,
+                    Err(slot) => {
+                        let group = partition.keys.len() as u32;
+                        partition
+                            .table
+                            .insert(slot.expect("there are slots for every key"), hash, group);
+                        partition.keys.push(key);
+                        sizes.push(0);
+                        group
+                    }
+                };
+                sizes[group as usize] += 1;
+                group_of.push(group);
+                rows_in_order.push(row);
+            }
         }
         // room for every row's key was taken; most of it unused when keys repeat
-        if partition.hashes.len() * 2 < partition.hashes.capacity() {
+        if partition.keys.len() * 2 < count {
             partition.keys.shrink();
-            partition.hashes.shrink_to_fit();
         }
         partition.arrange(&sizes, group_of, rows_in_order);
         partition
@@ -1488,9 +1559,7 @@ impl Partition {
 
     /// The group of `key`, whose hash is `hash`.
     fn group(&self, hash: u64, key: &JoinKey) -> Option<usize> {
-        self.table
-            .find(hash, |&g| self.keys.is_at(g as usize, key))
-            .map(|&g| g as usize)
+        self.table.find(hash, |group| self.keys.is_at(group, key)).ok()
     }
 
     /// The build rows of a group.
@@ -1764,8 +1833,8 @@ impl FinishedBuild {
             .map(|group| (partition, group))
     }
 
-    /// [`Self::find`] of each key, a window of them at a time: the keys of a window's candidate groups are
-    /// fetched for all of its rows first, so that their reads from memory overlap rather than wait one by one.
+    /// [`Self::find`] of each key, a window of them at a time: the slots of a window's keys, then the keys of
+    /// its candidate groups, are fetched for all of its rows first, so that their reads from memory overlap rather than wait one by one.
     fn find_all(&self, keys: &[Option<JoinKey>]) -> Vec<Option<(usize, usize)>> {
         const WINDOW: usize = 32;
         if let Some(dense) = &self.dense {
@@ -1786,15 +1855,21 @@ impl FinishedBuild {
                 .map(|(key, hash)| key.as_ref().and_then(|key| self.find_hashed(hash, key)))
                 .collect();
         }
+        let partition_of = |hash| &self.partitions[if self.partitioned { partition_of_hash(hash) } else { 0 }];
         let mut groups = Vec::with_capacity(keys.len());
         for (keys, hashes) in keys.chunks(WINDOW).zip(hashes.chunks(WINDOW)) {
             for (key, &hash) in keys.iter().zip(hashes) {
                 if key.is_some() {
-                    let partition = &self.partitions[if self.partitioned { partition_of_hash(hash) } else { 0 }];
-                    // every candidate is fetched and none taken, so this only reads the table
-                    partition.table.find(hash, |&group| {
-                        partition.keys.prefetch(group as usize);
-                        false
+                    partition_of(hash).table.prefetch(hash);
+                }
+            }
+            for (key, &hash) in keys.iter().zip(hashes) {
+                if key.is_some() {
+                    let partition = partition_of(hash);
+                    // the first candidate is fetched, and taken to end the search
+                    let _ = partition.table.find(hash, |group| {
+                        partition.keys.prefetch(group);
+                        true
                     });
                 }
             }
@@ -2426,7 +2501,7 @@ impl PhysicalJoin {
             return;
         }
         if self.memory.try_grow(bytes) || (lots.rows < MIN_SPILL_ROWS && self.memory.hold(bytes).is_ok()) {
-            lots.charged += bytes;
+            lots.charge();
         } else {
             lots.spill_largest();
         }
@@ -4034,6 +4109,33 @@ mod tests {
         );
     }
 
+    /// Groups whose hashes point at one slot go in the next ones, past the end of the array at its start, and are told
+    /// apart by the upper half of the hash first and by the key then.
+    #[test]
+    fn slots_find_groups_that_collide() {
+        let mut slots = Slots::with_capacity(4);
+        assert_eq!(slots.slots.len(), 8);
+        // all point at the last slot; the first two have the same upper half
+        let hashes = [(1 << 32) | 7, (1 << 32) | 15, (2 << 32) | 7, 7];
+        for (group, &hash) in hashes.iter().enumerate() {
+            let free = slots.find(hash, |found| found == group).unwrap_err().unwrap();
+            assert_eq!(free, (7 + group) % 8);
+            slots.insert(free, hash, group as u32);
+        }
+        for (group, &hash) in hashes.iter().enumerate() {
+            assert_eq!(slots.find(hash, |found| found == group), Ok(group));
+        }
+        // a key that is not there is compared only with the groups of its upper half
+        let mut compared = Vec::new();
+        let missing = slots.find((1 << 32) | 7, |group| {
+            compared.push(group);
+            false
+        });
+        assert_eq!((missing, compared), (Err(Some(3)), vec![0, 1]));
+        Slots::default().prefetch(7);
+        assert_eq!(Slots::default().find(7, |_| true), Err(None));
+    }
+
     #[test]
     fn lots_choose_more_partitions_once_the_others_are_routed() {
         let lot = |partition: usize, count: u32| {
@@ -4049,10 +4151,12 @@ mod tests {
         lots.add(lot(7, 4));
         assert_eq!((lots.rows, lots.bytes, lots.keys[3], lots.keys[7]), (9, 90, 5, 4));
         assert!(lots.routed() && lots.take_unrouted().is_none());
+        lots.charge();
         lots.spill_largest();
         assert_eq!(lots.spilled, 1 << 3);
         assert!(!lots.routed());
         while let Some(mut lot) = lots.take_unrouted() {
+            assert_eq!((lot.charged, lots.charged), (lot.bytes, lots.bytes));
             lot.spilled = lots.spilled;
             lots.add(lot);
         }
