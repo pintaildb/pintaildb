@@ -1,6 +1,7 @@
 # GPUs that share memory with the CPU: design draft
 
-Status, 2026-12-18: a draft (phase 729). Nothing is built. It covers Apple silicon (Metal) first, then Intel and AMD
+Status, 2026-12-18: a draft (phase 729). Step G0 is half done (phase 731): the Metal part is built and measured
+(§12); the Vulkan part on the box is not started. It covers Apple silicon (Metal) first, then Intel and AMD
 integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
 design leaves open for them. Figures marked *(unverified)* come from vendor pages or memory and need checking before
 anything depends on them.
@@ -213,7 +214,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 
 | Step | What | Where | Gate to go on |
 |---|---|---|---|
-| **G0** | Redo the experiment from Rust: `objc2-metal` on the laptop, `ash` on the box's iGPU and on lavapipe. Measure bandwidth, dispatch latency, the cost of `newBufferWithBytesNoCopy` and of a Vulkan import, and a kernel that decodes bit-packed blocks | laptop, box | Rust reaches the Swift numbers on Metal; Vulkan gives right answers on both box devices |
+| **G0** | Redo the experiment from Rust: `objc2-metal` on the laptop, `ash` on the box's iGPU and on lavapipe. Measure bandwidth, dispatch latency, the cost of `newBufferWithBytesNoCopy` and of a Vulkan import, and a kernel that decodes bit-packed blocks | laptop, box | Rust reaches the Swift numbers on Metal (**met**, §12); Vulkan gives right answers on both box devices (not started) |
 | **G1** | `pintaildb-gpu`: backends, registered regions, the kernels of §5.5 on flat typed buffers; tests against the CPU | laptop, box | every kernel matches the CPU on random inputs and edge cases |
 | **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results |
 | **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why |
@@ -265,3 +266,51 @@ VRAM. That is a cache design of its own, and a measurement on the box would come
 2. Whether a `DOUBLE` sum whose last bits differ from the CPU's is acceptable (§5.4); until then `DOUBLE` sums stay on
    the CPU.
 3. Whether the gate of G3 (1.5x on Q1 and Q6 at SF10) is the right bar to go on with G4 onwards.
+
+## 12. G0 results: Metal from Rust (2026-12-18, phase 731)
+
+`crates/pintaildb-gpu` (Metal backend, `bitpack.rs`, the kernels), measured with
+`cargo run --release -p pintaildb-gpu --example g0` on the M1 Pro (Apple family 7, 32 KiB of threadgroup memory).
+**The laptop was loaded throughout** (load 20–27 from other sessions' builds; it did not drop below 2 in 40 minutes),
+so CPU times and latencies are pessimistic; GPU times were close to the quiet Swift run of 2026-12-17. Best of 5 after
+a warm-up.
+
+**Rust reaches the Swift numbers.** The same kernels, on memory the process allocated (a `Vec`) and gave Metal with no
+copy, where Swift used memory Metal allocated:
+
+| Query, 100M `INT32` rows | Rust, GPU wall | Swift 2026-12-17 (quiet) | Swift today (loaded) |
+|---|---|---|---|
+| `SUM(v)` | 2.8 ms | 2.6 ms | 3.9 ms |
+| `GROUP BY k`, 100 groups | 5.4 ms | 5.2 ms | 6.4 ms |
+| `GROUP BY k`, 8,000 groups | 7.0 ms | 5.7 ms | 7.0 ms |
+| `GROUP BY k`, 1,000,000 groups | 39.2 ms | 37.5 ms | 38.1 ms |
+
+**The GPU decodes bit-packed blocks where they are.** `sum_bitpacked` reads the storage's bit-packed groups
+(`bitpack.rs` writes them as `storage/bitpacking.rs` does; the engine stores these columns the same way, `BitPacking`
+in `pragma_storage_info`) through a table of block addresses: each 256 KiB block wrapped on its own, as the buffer
+manager's pinned blocks would be. Answers equal the CPU's at every width 0–32 (`tests/metal.rs`).
+
+| `SUM` of 100M rows | Bits | Blocks | GPU busy | GPU wall | Engine `SUM` (release, today, loaded) |
+|---|---|---|---|---|---|
+| `(i*104729+13) % 100` | 7 | 337 (88 MB) | 1.85 ms (54G values/s) | 2.2 ms | 19–27 ms (12 ms quiet, 2026-12-17) |
+| `(i*104729+13) % 1000000` | 20 | 958 (251 MB) | 1.9 ms (131 GB/s) | 2.4 ms | 19–22 ms |
+
+So on its simplest case the GPU path is about 5x the engine's quiet time, and 8–11x its time today under the same
+load, from the same compressed format. The 7-bit kernel is limited by its
+decoding, not by memory (47 GB/s); a kernel that decodes from 64-bit loads should do better.
+
+**Costs:**
+
+| What | Cost (loaded) | Meaning for the design |
+|---|---|---|
+| A command buffer, commit to completion (empty kernel) | min 145 µs, median 178 µs, p90 224 µs; GPU busy 5 µs | a batch needs milliseconds of work, or batches overlap (commit the next before waiting on this one) |
+| Wrapping a 256 KiB block (`newBufferWithBytesNoCopy`) | median 3 µs, p99 8 µs | cheap enough to wrap a block when it is first pinned (§5.2) |
+| Wrapping a 64 MiB / 1 GiB region | 20 / 57 µs | — |
+| The GPU's first read of memory new to it | 6–10 ms per 251 MB, the same for blocks wrapped one by one, a region wrapped once, or memory Metal allocated (which also costs 21–25 ms to copy into) | a cost per page (about 0.5 µs per 16 KiB), not per buffer: the GPU maps the pages. A cold scan pays it once per block; the wrapped buffer has to stay with the block while it stays in memory |
+
+Still open from G0:
+
+- The Vulkan half: `ash` on the box's Radeon iGPU (RADV) and on lavapipe, with right answers and the cost of an import.
+- A quiet laptop rerun of the numbers above (`tpch-timing` rules: load below 2).
+- Whether a block the allocator gives out again (`alloc.rs` keeps freed mappings) and is wrapped again pays the first-read
+  cost again: G1 measures it, as it decides whether wrapped buffers are kept with the allocator's kept mappings.

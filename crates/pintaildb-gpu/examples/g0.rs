@@ -3,7 +3,9 @@
 //! 1. the cost of a command buffer (an empty kernel);
 //! 2. the cost of giving the GPU memory the process has (`newBufferWithBytesNoCopy`), per block and for a large region;
 //! 3. the Swift experiment's queries (SUM and GROUP BY over 100M `INT32`s), on memory the process allocated;
-//! 4. SUM of bit-packed storage blocks, read and decoded by the GPU where they are, against the CPU doing the same.
+//! 4. SUM of bit-packed storage blocks, read and decoded by the GPU where they are, against the CPU doing the same;
+//! 5. what the GPU's first read of memory new to it costs: blocks wrapped one by one, a region wrapped once, and
+//!    memory Metal allocated, the data copied in.
 //!
 //! `cargo run --release -p pintaildb-gpu --example g0 [ROWS]`. Each time is the best of 5 runs after a warm-up, with
 //! the median after it; "wall" is commit to completion as the CPU sees it, "GPU" the GPU's own start to end.
@@ -122,6 +124,7 @@ mod g0 {
         wrapping(&device)?;
         swift_queries(&device, rows)?;
         bitpacked(&device, rows)?;
+        first_use(&device, rows)?;
         Ok(())
     }
 
@@ -411,6 +414,100 @@ mod g0 {
                 width,
                 blocks.segment_bytes as f64 / 1e6
             );
+        }
+        Ok(())
+    }
+
+    /// One run of `sum_bitpacked` over `groups`, whose blocks are at the addresses of `buffers` (one per block, or one
+    /// for all), and its sum.
+    fn run_bitpacked(device: &Device, buffers: &[&dyn GpuBuffer], groups: &[GroupRef]) -> Result<(Timing, i64)> {
+        let mut table = device.shared(buffers.len() * 8)?;
+        for (slot, block) in table.as_mut_slice::<u64>().iter_mut().zip(buffers) {
+            *slot = block.gpu_address();
+        }
+        let mut refs = device.shared(std::mem::size_of_val(groups))?;
+        refs.as_mut_slice::<GroupRef>().copy_from_slice(groups);
+        let threadgroups = 1024;
+        let mut partial = device.shared(threadgroups * 8)?;
+        let step = Step {
+            kernel: "sum_bitpacked",
+            args: vec![Arg::Read(0), Arg::Read(1), Arg::Write(0), Arg::u32(groups.len() as u32)],
+            grid: Grid {
+                threadgroups,
+                threads: 256,
+            },
+        };
+        let t = device.run(&[step], &[&table, &refs], &mut [&mut partial], buffers)?;
+        Ok((t, partial.as_slice::<i64>().iter().sum()))
+    }
+
+    /// 5. The first run over blocks new to the GPU, then the second, three times each on fresh memory.
+    fn first_use(device: &Device, rows: usize) -> Result<()> {
+        println!("\n5. the GPU's first read of memory new to it: first run, then second (3 times, fresh memory each)");
+        let values: Vec<i32> = (0..rows as i64)
+            .map(|i| ((i * 104_729 + 13) % 1_000_000) as i32)
+            .collect();
+        let expected: i64 = values.iter().map(|&v| i64::from(v)).sum();
+        for how in ["each block wrapped", "region wrapped once", "Metal's own memory"] {
+            for _ in 0..3 {
+                let blocks = Blocks::new(&values)?;
+                let setup;
+                let ((first, a), (second, b)) = match how {
+                    "each block wrapped" => {
+                        let t = Instant::now();
+                        let wrapped: Vec<_> = (0..blocks.count())
+                            .map(|i| device.wrap(blocks.block(i)))
+                            .collect::<Result<_>>()?;
+                        setup = t.elapsed();
+                        let buffers: Vec<&dyn GpuBuffer> = wrapped.iter().map(|w| w as &dyn GpuBuffer).collect();
+                        (
+                            run_bitpacked(device, &buffers, &blocks.groups)?,
+                            run_bitpacked(device, &buffers, &blocks.groups)?,
+                        )
+                    }
+                    _ => {
+                        let groups: Vec<GroupRef> = blocks
+                            .groups
+                            .iter()
+                            .map(|g| GroupRef {
+                                block: 0,
+                                offset: g.offset + g.block * BLOCK_SLOT as u32,
+                                ..*g
+                            })
+                            .collect();
+                        let t = Instant::now();
+                        let own;
+                        let wrapped;
+                        let buffer: &dyn GpuBuffer = if how == "region wrapped once" {
+                            wrapped = device.wrap(blocks.region())?;
+                            &wrapped
+                        } else {
+                            let mut shared = device.shared(blocks.region().len())?;
+                            shared.as_mut_slice::<u8>().copy_from_slice(blocks.region());
+                            own = shared;
+                            &own
+                        };
+                        setup = t.elapsed();
+                        (
+                            run_bitpacked(device, &[buffer], &groups)?,
+                            run_bitpacked(device, &[buffer], &groups)?,
+                        )
+                    }
+                };
+                println!(
+                    "   {how:<22} setup {}  first {}  second {}  ({} blocks, {:.0} MB){}",
+                    ms(setup),
+                    ms(first.wall),
+                    ms(second.wall),
+                    blocks.count(),
+                    blocks.region().len() as f64 / 1e6,
+                    if a == expected && b == expected {
+                        ""
+                    } else {
+                        "  DIFFERENT"
+                    }
+                );
+            }
         }
         Ok(())
     }

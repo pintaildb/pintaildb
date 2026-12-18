@@ -206,6 +206,11 @@ impl Blocks {
         self.count
     }
 
+    /// Every block, after one another: [`Self::count`] times [`BLOCK_SLOT`] bytes, page-aligned.
+    pub fn region(&self) -> &[u8] {
+        &self.region[self.offset..self.offset + self.count * BLOCK_SLOT]
+    }
+
     /// Block `index`, all [`BLOCK_SLOT`] bytes of it.
     pub fn block(&self, index: usize) -> &[u8] {
         let start = self.offset + index * BLOCK_SLOT;
