@@ -127,15 +127,19 @@ carry no serialization code, and workers resolve functions against their own reg
   the layout needs no field ids, only a header with a version. What points at the state of a process is written by
   name and found again when read: a table by catalog, schema and name through the reader's lookup; a scalar function
   by its overload in the registry of built-in functions (or a resolver an upper layer registers, as the optimizer
-  does for compressed materialization's functions), its types resolved again and checked; an unchecked operator
+  does for compressed materialization's functions), its types resolved again and checked; a function that a binder
+  made for its arguments (`struct_extract` of a key, `date_part` of a constant part, `list_sort` with its options,
+  `finalize` of a state, ...) by its name, bound again by its binder with the children read, and checked to give the
+  same callback, name and types (phase 719); an AGGREGATE_STATE type with its overload and result, which storage
+  leaves for the catalog to bind again (a state nested in another type is not written yet); an unchecked operator
   that statistics chose by name; rows that operators share (a materialized CTE and its references, a delim join
   and its gets) by an id in the fragment. Aggregates are plain data and are written whole. The C++ baseline's
   format of `storage/serialization/plan.rs` (what `json_serialize_plan` writes) was planned first, but it drops
   much of a PintailDB plan (file reader options, column selections, the optimizer's choices) and has no reader;
   it stays for `json_serialize_plan`. What has no form yet fails the write with an error that names it: file
   scans, writes and DDL, subquery and sequence expressions, parameters, runtime join filters, user-defined
-  functions, functions bound to client state, and functions that a binder made for its arguments
-  (`struct_extract`, `date_part` of a constant part, ...). The distributed plan fails with that error, never a
+  functions, functions bound to client state, and functions whose binder does not give them back from their
+  children (`variant_extract`, `variant_comparator`, `stats`, the JSON functions, ...). The distributed plan fails with that error, never a
   silent fallback.
 - Fragment envelope: the logical subtree, the exchange contract (§5: partitioning, keys, order), and the
   split parameters (which files or row groups this task scans).
@@ -1026,6 +1030,12 @@ parts, but a full pool did it without them too. Such a build now spills when the
    children; sequences 700; `MatchRecognize` 560; subquery expressions 469; `random` 194. Next for phase 1: those
    binders and the file scans (their options and file lists, without the caches), then the fragment envelope
    (exchange contract, splits) and the capability check; then phase 4.
+   Phase 719 binds binder-made functions again from their children when a fragment is read (§3): ok plans went
+   from 63,018 to 68,831, with no regressions (laptop, 2026-12-17; three tests that download over HTTP timed out under load and pass alone). What still has no form, by count: file scans
+   (Parquet 2,850, CSV 1,378, JSON 443), sequences 736, `variant_extract` 728, `MatchRecognize` 563, subquery
+   expressions 501, `variant_comparator` 410, `random` 218, `stats` 150, `union_extract` 84, `to_aggregate_state`
+   74, the JSON functions, `list_sum` and other list aggregates (their binders are not reached by name); then the
+   file scans.
 
 **Learned on the way.**
 

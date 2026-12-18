@@ -18,6 +18,7 @@
 
 use crate::catalog::TableCatalogEntry;
 use crate::function::{BuiltinFunctions, ScalarFunction};
+use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::LogicalOperator;
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -43,6 +44,8 @@ pub type TableLookup = Arc<dyn Fn(&str, &str, &str) -> Result<Arc<TableCatalogEn
 struct Writing {
     /// the id of each shared collection written so far, by its address
     shared: HashMap<usize, u32>,
+    /// the functions, by address, that binding their name again with their children gives back ([`rebind`])
+    rebindable: std::collections::HashSet<usize>,
 }
 
 /// The state of the fragment being read on this thread.
@@ -325,9 +328,8 @@ pub mod none {
 #[derive(Serialize, Deserialize)]
 struct ScalarRef {
     name: String,
-    /// the overload's position in its set, before its types were resolved; none for a function of a
-    /// [`FunctionResolver`]
-    overload: Option<u32>,
+    /// where the reader finds it
+    source: Source,
     arguments: Vec<LogicalType>,
     return_type: LogicalType,
     null_on_zero: bool,
@@ -336,6 +338,191 @@ struct ScalarRef {
     volatile: bool,
     /// it runs without its overflow check ([`ScalarFunction::with_unchecked`])
     unchecked: bool,
+}
+
+/// Where a fragment's scalar function comes from when it is read.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+enum Source {
+    /// the overload at this position in its set, before its types were resolved
+    Overload(u32),
+    /// a [`FunctionResolver`]
+    Resolver,
+    /// its binder, run again with its children as they were read ([`rebind`])
+    Rebind,
+}
+
+/// The callback of a function read as [`Source::Rebind`] until it is bound again: an error, as nothing runs it.
+fn not_rebound(_: &pintaildb_common::vector::DataChunk, _: &mut pintaildb_common::vector::Vector) -> Result<()> {
+    Err(Error::new(
+        ErrorKind::Internal,
+        "a function of a plan fragment that was not bound again",
+    ))
+}
+
+/// The function `name` bound again with `children` by the binder that makes it: the functions whose binder builds
+/// their callback from their arguments (`struct_extract` of a key, `date_part` of a part, ...), which the registry
+/// does not hold. Nothing is folded, so a call stays a call.
+fn rebind(name: &str, is_operator: bool, children: Vec<BoundExpr>, return_type: &LogicalType) -> Option<BoundExpr> {
+    use crate::function::{dates, extras, generic, nested};
+    // what names a binder takes: the fields of what `struct_pack` and `row` make
+    let fields = return_type.struct_children();
+    let names: Vec<String> = if matches!(name, "struct_pack" | "row") && fields.len() == children.len() {
+        fields.iter().map(|(name, _)| name.clone()).collect()
+    } else {
+        vec![String::new(); children.len()]
+    };
+    // a bound `struct_extract` holds the field's position, which the binder takes only from a key
+    if name == "struct_extract"
+        && let [child, index] = children.as_slice()
+        && matches!(child.return_type.id(), LogicalTypeId::Struct | LogicalTypeId::Tuple)
+        && let BoundExprKind::Constant(index) = &index.kind
+        && let Some(index) = index.as_i128().and_then(|i| usize::try_from(i).ok())
+    {
+        return nested::struct_extract_at_index(child.clone(), index);
+    }
+    let bound = if dates::is_date_function(name) {
+        dates::bind_date_function(name, children)
+    } else if generic::is_generic_function(name) {
+        generic::bind_generic_function(name, children)
+    } else if extras::is_extra_function(name) {
+        extras::bind_function(name, &names, children)
+    } else if nested::is_nested_function(name) {
+        nested::bind_nested_function(name, names, children)
+    } else {
+        let set = BuiltinFunctions::get().scalar(name)?;
+        crate::function::binder::bind_scalar_function(set, children, is_operator, &|_| None)
+    };
+    bound.ok()
+}
+
+/// The function of `bound`, if binding gave a call of a function like `function`: its name, types and callback, and
+/// bind data where it had some.
+fn rebound_function(bound: &BoundExpr, function: &ScalarFunction) -> Option<Arc<ScalarFunction>> {
+    let BoundExprKind::Function { function: found, .. } = &bound.kind else {
+        return None;
+    };
+    let own_bound = function.bound.is_some() && function.unchecked.is_none();
+    // the arguments may differ: a binder can add children after it made the function (the options of `list_sort`),
+    // so the reader keeps those it wrote
+    (std::ptr::fn_addr_eq(found.function, function.function)
+        && found.name == function.name
+        && found.return_type == function.return_type
+        && found.bound.is_some() == own_bound
+        && found.unchecked.is_none())
+    .then(|| found.clone())
+}
+
+/// What a bound expression is, for a message: its function's name, or its kind.
+fn bound_name(bound: &BoundExpr) -> String {
+    match &bound.kind {
+        BoundExprKind::Function { function, .. } => format!("the function {}", function.name),
+        other => format!("the expression {}", variant_name(other)),
+    }
+}
+
+/// What a [`BoundExpr`] writes: its fields as they are.
+#[derive(Serialize)]
+struct BoundExprWrite<'a> {
+    kind: &'a BoundExprKind,
+    return_type: &'a LogicalType,
+    alias: &'a str,
+}
+
+/// What a [`BoundExpr`] reads, before its function is bound again.
+#[derive(Deserialize)]
+struct BoundExprRead {
+    kind: BoundExprKind,
+    return_type: LogicalType,
+    alias: String,
+}
+
+impl Serialize for BoundExpr {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        // a function the registry doesn't hold is written to be bound again, if that gives it back
+        if let BoundExprKind::Function {
+            function,
+            children,
+            is_operator,
+        } = &self.kind
+            && (source_of(function).is_none() || function.bound.is_some() && function.unchecked.is_none())
+            && rebind(&function.name, *is_operator, children.clone(), &function.return_type)
+                .is_some_and(|bound| rebound_function(&bound, function).is_some())
+        {
+            WRITING.with(|cell| {
+                if let Some(writing) = cell.borrow_mut().as_mut() {
+                    writing.rebindable.insert(Arc::as_ptr(function) as usize);
+                }
+            });
+        }
+        BoundExprWrite {
+            kind: &self.kind,
+            return_type: &self.return_type,
+            alias: &self.alias,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for BoundExpr {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let BoundExprRead {
+            mut kind,
+            return_type,
+            alias,
+        } = BoundExprRead::deserialize(d)?;
+        if let BoundExprKind::Function {
+            function,
+            children,
+            is_operator,
+        } = &mut kind
+            && std::ptr::fn_addr_eq(function.function, not_rebound as crate::function::ScalarCallback)
+        {
+            let placeholder = function.clone();
+            let bound = rebind(
+                &placeholder.name,
+                *is_operator,
+                children.clone(),
+                &placeholder.return_type,
+            );
+            let found = bound
+                .as_ref()
+                .and_then(|bound| {
+                    let BoundExprKind::Function { function: found, .. } = &bound.kind else {
+                        return None;
+                    };
+                    (found.name == placeholder.name && found.return_type == placeholder.return_type)
+                        .then(|| found.clone())
+                })
+                .ok_or_else(|| {
+                    let gave = match &bound {
+                        Some(bound) => format!("{} of type {}", bound_name(bound), bound.return_type),
+                        None => "an error".to_string(),
+                    };
+                    failed_read::<D::Error>(format!(
+                        "binding the function {} ({}) again gives {gave}",
+                        placeholder.name,
+                        placeholder
+                            .arguments
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ))
+                })?;
+            let mut found = (*found).clone();
+            found.arguments = placeholder.arguments.clone();
+            found.null_on_zero = placeholder.null_on_zero;
+            found.error_on_zero = placeholder.error_on_zero;
+            found.cannot_error = placeholder.cannot_error;
+            found.volatile = placeholder.volatile;
+            *function = Arc::new(found);
+        }
+        Ok(BoundExpr {
+            kind,
+            return_type,
+            alias,
+        })
+    }
 }
 
 /// Gives the callback of a function that is not in the registry of built-in functions, such as those an optimizer
@@ -386,6 +573,21 @@ fn overload(name: &str, index: usize, arguments: &[LogicalType]) -> Option<Scala
     }
 }
 
+/// Where the reader finds `function`, without binding it again: its overload in the registry, or a resolver.
+fn source_of(function: &ScalarFunction) -> Option<Source> {
+    let count = BuiltinFunctions::get()
+        .scalar(&function.name)
+        .map_or(0, |set| set.functions.len());
+    if let Some(index) = (0..count).find(|&index| {
+        overload(&function.name, index, &function.arguments).is_some_and(|found| same_function(&found, function))
+    }) {
+        return Some(Source::Overload(index as u32));
+    }
+    resolved(&function.name, &function.arguments, &function.return_type)
+        .is_some_and(|found| same_function(&found, function) && function.resolve_types.is_none())
+        .then_some(Source::Resolver)
+}
+
 /// Whether `found` runs what `function` runs, with its types.
 fn same_function(found: &ScalarFunction, function: &ScalarFunction) -> bool {
     std::ptr::fn_addr_eq(found.function, function.function)
@@ -399,6 +601,11 @@ pub mod scalar {
 
     pub fn serialize<S: Serializer>(function: &Arc<ScalarFunction>, s: S) -> std::result::Result<S::Ok, S::Error> {
         let refuse = |why: &str| failed::<S::Error>(format!("{UNSUPPORTED} the function {} ({why})", function.name));
+        let rebindable = WRITING.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|writing| writing.rebindable.contains(&(Arc::as_ptr(function) as usize)))
+        });
         // the one callback in `bound` a fragment can name: the operation without its overflow check
         let unchecked = match function.unchecked {
             Some(callback) => {
@@ -412,27 +619,25 @@ pub mod scalar {
                 }
                 true
             }
-            None if function.bound.is_some() => return Err(refuse("bound to the client")),
+            None if function.bound.is_some() && !rebindable => return Err(refuse("bound to the client")),
             None => false,
         };
         if function.random.is_some() {
             return Err(refuse("random"));
         }
-        let count = BuiltinFunctions::get()
-            .scalar(&function.name)
-            .map_or(0, |set| set.functions.len());
-        let index = (0..count).find(|&index| {
-            overload(&function.name, index, &function.arguments).is_some_and(|found| same_function(&found, function))
-        });
-        if index.is_none()
-            && !resolved(&function.name, &function.arguments, &function.return_type)
-                .is_some_and(|found| same_function(&found, function) && function.resolve_types.is_none())
-        {
-            return Err(refuse("not an overload of the registry"));
+        let source = match source_of(function) {
+            // bind data comes only from binding again
+            Some(_) if function.bound.is_some() && !unchecked => Source::Rebind,
+            Some(source) => source,
+            None if rebindable && !unchecked => Source::Rebind,
+            None => return Err(refuse("not an overload of the registry")),
+        };
+        if matches!(source, Source::Rebind) && !rebindable {
+            return Err(refuse("bound to the client"));
         }
         ScalarRef {
             name: function.name.clone(),
-            overload: index.map(|index| index as u32),
+            source,
             arguments: function.arguments.clone(),
             return_type: function.return_type.clone(),
             null_on_zero: function.null_on_zero,
@@ -446,9 +651,16 @@ pub mod scalar {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Arc<ScalarFunction>, D::Error> {
         let r = ScalarRef::deserialize(d)?;
-        let found = match r.overload {
-            Some(index) => overload(&r.name, index as usize, &r.arguments),
-            None => resolved(&r.name, &r.arguments, &r.return_type),
+        let found = match r.source {
+            Source::Overload(index) => overload(&r.name, index as usize, &r.arguments),
+            Source::Resolver => resolved(&r.name, &r.arguments, &r.return_type),
+            // bound again with its children by the expression that holds it
+            Source::Rebind => Some(ScalarFunction::new(
+                r.name.as_str(),
+                r.arguments.clone(),
+                r.return_type.clone(),
+                not_rebound,
+            )),
         };
         let mut function =
             found.ok_or_else(|| failed_read::<D::Error>(format!("no function {} for its types", r.name)))?;

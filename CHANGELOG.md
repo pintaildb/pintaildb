@@ -83,6 +83,19 @@
   table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
   the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a
   million groups on an M1 Pro: 1.05 s → 0.37 s, and system time 1.7 s → 0.2 s, as fewer rows reach the merge (phase 724).
+- A grouped aggregate on several threads copies its sums less. A thread's table whose groups pass 8,192 gives
+  each list of states room for all the groups the table holds before it goes out, where the lists grew by
+  doubling and were copied each time. TPC-DS Q78 at 8 threads: 10% less time, 7% fewer cycles and 60% fewer page
+  faults; Q4 unchanged (phase 715).
+- A grouped aggregate copies its sums less as they grow. Past a megabyte, the list of a thread's sums or counts moves
+  to a block of its own of 32 MiB, which Linux grows in place rather than copying, and whose pages take memory only
+  once written. TPC-DS SF1 Q78 at 1 thread: 11% fewer cycles; all 99 queries within 1% (phase 714).
+- A hash join builds faster on keys that are mostly distinct, as those of a key column. A build on one thread of keys
+  other than one integer column puts its keys in the 64 partitions of their hash, as a parallel build does, so that
+  each partition's table fits in the caches; a partition whose keys all differ takes its rows in the order they came,
+  without counting and placing them again; and each key is hashed once, when it is made, and keeps its hash to the
+  partition's table. A join of 600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread;
+  TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer (phase 696).
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
