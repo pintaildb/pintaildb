@@ -107,7 +107,7 @@ fn worker_processes_run_the_fragments_of_scans_of_files() {
         format!("SELECT name, count(s) FROM '{at}/t.parquet' JOIN '{at}/g.csv' USING (g) GROUP BY name"),
         format!("SELECT a.s, count(*) FROM '{at}/t.parquet' a JOIN '{at}/t.parquet' b ON a.id = b.v GROUP BY a.s"),
         // every row comes back, more than an exchange holds at once
-        format!("SELECT * FROM '{at}/t.parquet' WHERE id % 2 = 0"),
+        format!("SELECT id, s, max(ts) FROM '{at}/t.parquet' GROUP BY id, s"),
         // the session's time zone goes with the fragment, and the worker has ICU
         format!("SELECT minute(ts) AS m, count(*) FROM '{at}/t.parquet' GROUP BY m"),
         "SELECT i % 10 AS g, sum(i) FROM range(100000) r(i) GROUP BY g".to_string(),

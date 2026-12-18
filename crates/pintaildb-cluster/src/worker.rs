@@ -373,6 +373,8 @@ impl Shared {
                 }
             }
         }
+        // a connection is made within the runtime it runs on
+        let _within = runtime.enter();
         let read: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
         let mut streams = Streams(Vec::new());
         for input in &fragment.inputs {
