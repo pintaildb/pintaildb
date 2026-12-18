@@ -86,6 +86,14 @@
 
 ### Performance
 
+- Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
+  on one thread, and while the build side went to files its threads waited for each other: they now write their own
+  rows and join the partitions at once.
+- A FULL join builds its hash table on the side with the narrower rows, as LEFT and RIGHT joins do.
+- A join on integer keys that are close together, such as a primary key, finds its rows through an array for builds
+  of more than 8 million rows too, and VARCHAR keys of 8 to 31 bytes are compared as four words.
+- Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
+  found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
