@@ -3,6 +3,7 @@
 //! read back is what runs, with the same rows as the plan itself; a plan the format cannot hold yet runs as it is.
 
 use pintaildb::{Connection, Database};
+use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
 use pintaildb_core::planner::fragment::{take_counts, with_verification};
 
 fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
@@ -79,6 +80,89 @@ fn plans_read_back_from_their_fragments_give_the_same_rows() {
         .filter(|sql| !check(&mut connection, sql))
         .collect();
     assert!(not_read.is_empty(), "plans the format could not hold: {not_read:#?}");
+}
+
+#[test]
+fn file_scans_read_back_from_their_fragments() {
+    let dir = std::env::temp_dir().join(format!("pintaildb-plan-fragment-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("CREATE TABLE t AS SELECT i AS id, i % 4 AS g, chr(97 + i % 5) || i AS s FROM range(300) r(i)")
+        .unwrap();
+    for (part, low, high) in [(1, 0, 150), (2, 150, 300)] {
+        for format in ["parquet", "csv", "json"] {
+            let file = path(&format!("part{part}.{format}"));
+            connection
+                .query(&format!(
+                    "COPY (SELECT * FROM t WHERE id >= {low} AND id < {high}) TO '{file}' (FORMAT {format})"
+                ))
+                .unwrap();
+        }
+    }
+    let glob = |format: &str| path(&format!("part*.{format}"));
+    let queries = [
+        format!("SELECT * FROM read_parquet('{}')", glob("parquet")),
+        format!(
+            "SELECT g, count(*), max(s) FROM '{}' WHERE id > 20 GROUP BY g",
+            glob("parquet")
+        ),
+        format!(
+            "SELECT id, filename LIKE '%part2%' FROM read_parquet('{}', filename = true) WHERE g = 1",
+            glob("parquet")
+        ),
+        format!("SELECT * FROM read_csv('{}') WHERE s LIKE 'b%'", glob("csv")),
+        format!(
+            "SELECT g, sum(id) FROM read_csv_auto('{}', union_by_name = true) GROUP BY g",
+            glob("csv")
+        ),
+        format!(
+            "SELECT id, s FROM read_json('{}') ORDER BY id DESC LIMIT 7",
+            glob("json")
+        ),
+        format!(
+            "SELECT p.id, c.s FROM '{}' p JOIN read_csv('{}') c USING (id) WHERE p.g = 2",
+            glob("parquet"),
+            glob("csv")
+        ),
+    ];
+    let not_read: Vec<&String> = queries.iter().filter(|sql| !check(&mut connection, sql)).collect();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(not_read.is_empty(), "plans the format could not hold: {not_read:#?}");
+}
+
+#[test]
+fn fragments_cut_at_exchanges_run_from_their_envelopes() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i AS id, i % 7 AS g, i % 13 AS v, 'x' || (i % 11) AS s \
+             FROM range(30000) r(i)",
+        )
+        .unwrap();
+    let queries = [
+        "SELECT g, count(*), sum(v), max(s) FROM t GROUP BY g",
+        "SELECT a.g, count(*) FROM t a JOIN t b ON a.id = b.v GROUP BY a.g",
+        "SELECT v, count(DISTINCT g) FROM t WHERE id % 3 = 0 GROUP BY v",
+        "SELECT s, avg(v) FROM t WHERE g IN (1, 2) GROUP BY s",
+    ];
+    for strategy in [JoinStrategy::Partitioned, JoinStrategy::Broadcast] {
+        for sql in queries {
+            let expected = rows(&mut connection, sql);
+            take_counts();
+            let read = with_forced_join_strategy(strategy, || {
+                with_forced_partitions(Some(3), || with_verification(|| rows(&mut connection, sql)))
+            });
+            let (ok, unsupported) = take_counts();
+            assert_eq!(read, expected, "{sql}");
+            // the plan, before the distributed planner cut it, and each copy of each fragment of the cut
+            assert_eq!(unsupported, 0, "{sql}");
+            assert!(ok >= 4, "{sql}: {ok} plans and envelopes read back");
+        }
+    }
 }
 
 #[test]

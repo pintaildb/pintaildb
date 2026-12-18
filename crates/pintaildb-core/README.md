@@ -168,7 +168,7 @@ Every source file, by module.
 | `execution/merge.rs` | `PhysicalMergeInto`: routes each joined row to its first matching MERGE action and rewrites the table once. |
 | `execution/morsel_order.rs` | `MorselOrder`: puts what threads make of the morsels of a pipeline in the order of the morsels. |
 | `execution/metric_catalog.rs` | The profiler metrics listed by `pintaildb_available_metrics()`. |
-| `execution/multi_file.rs` | Virtual columns of multi-file scans (`filename`, `file_row_number`, ...): `VirtualColumn`, `append_virtual_columns`, `bind_virtual_columns`. |
+| `execution/multi_file.rs` | Virtual columns of multi-file scans (`filename`, `file_row_number`, ...): `VirtualColumn`, `append_virtual_columns`, `bind_virtual_columns`; the lazily listed `FileList` of a scan, which a plan fragment writes as the files found and the patterns left. |
 | `execution/ordered_rows.rs` | `OrderedRows`: the rows threads gather from the morsels of a pipeline, in the order one thread would have gathered them. |
 | `execution/parquet.rs` | Parquet reading and writing through the `parquet` crate: `ParquetScanData`, schemas, page pruning, UTF-8 validation, INT96 handling, conversions between Arrow and vectors. |
 | `execution/parquet_int96.rs` | `Int96Columns`: rereads INT96 timestamp columns from their raw day and nanoseconds, detecting out-of-range values. |
@@ -334,6 +334,7 @@ Every source file, by module.
 | `planner/collation.rs` | Collations (`nocase`, `noaccent`, `nfc`, ICU): `push_collation`, `apply_collations`, `CollationType`. |
 | `planner/column_binding_resolver.rs` | `resolve_column_bindings`: column bindings into positions in each operator's input chunk. |
 | `planner/delim_join_cte.rs` | `rewrite_delim_joins`: a flattened subquery's duplicate-eliminated join as materialized CTEs. |
+| `planner/envelope.rs` | Envelopes of plan fragments: `cut` cuts the plan below a gather at its exchanges into copies of fragments, each with the contract of the exchange it writes and the build that wrote it; `Capabilities::check` refuses one of another build; `verify_cut` round-trips a cut. |
 | `planner/fragment.rs` | Plan fragments in their native format: `write_fragment` and `read_fragment` (serde, postcard), with tables found by name, scalar functions by their overload or bound again from their children, and shared rows by id; `round_trip` checks a plan against its fragment (`PINTAILDB_VERIFY_FRAGMENTS`). |
 | `planner/sql_export.rs` | `export_plan`, `export_query`: `EXPLAIN (SQL)`, SQL that computes what an optimized plan computes. |
 | `planner/statement_names.rs` | `for_each_table_name`, `referenced_names`, `body_dependencies`: the table names a parsed statement refers to. |

@@ -37,6 +37,12 @@
   again), and an answer marked `no-store`, `no-cache` or `private`, or one that varies by a header in
   `extra_http_headers`, is not kept. Setting `enable_external_file_cache = true`, or `validate_external_file_cache =
   'NO_VALIDATION'`, ignores what servers say.
+- Remote database files (`ATTACH 's3://…'` or `http(s)://`) can keep their blocks in a local disk cache, so a
+  database read again, also by a later process, reads them from disk instead of the network:
+  `SET remote_block_cache_directory = '/path'` turns it on (off by default), and `remote_block_cache_max_size`
+  (10 GB by default) limits it, deleting the blocks of the files used least recently. A changed file is read afresh.
+  The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
+  restarted server does not read them from object storage again.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -79,6 +85,15 @@
 
 ### Performance
 
+- A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
+  a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
+  are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
+  more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged
+  (phase 734).
+- A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
+  table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
+  the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a
+  million groups on an M1 Pro: 1.05 s → 0.37 s, and system time 1.7 s → 0.2 s, as fewer rows reach the merge (phase 724).
 - A grouped aggregate on several threads copies its sums less. A thread's table whose groups pass 8,192 gives
   each list of states room for all the groups the table holds before it goes out, where the lists grew by
   doubling and were copied each time. TPC-DS Q78 at 8 threads: 10% less time, 7% fewer cycles and 60% fewer page

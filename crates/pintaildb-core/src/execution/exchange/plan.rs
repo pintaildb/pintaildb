@@ -17,7 +17,8 @@ use super::{
 };
 use crate::execution::execute_plan_with;
 use crate::execution::physical::{PhysicalOperator, SharedSourceState, SourceState};
-use crate::planner::logical::{ExchangePartitioning, ExchangeSource, LogicalOperator, LogicalOperatorKind};
+use crate::planner::envelope::{Cut, FragmentEnvelope};
+use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind};
 use pintaildb_common::Result;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::DataChunk;
@@ -56,195 +57,127 @@ pub(crate) fn create_exchange(
         ExchangePartitioning::Gather => op.children.into_iter().next().expect("an exchange has a child"),
         _ => op,
     };
-    let mut fragments = Fragments::new(create);
-    let consumers = fragments.instantiate(region);
-    if consumers.len() == 1 && fragments.exchanges.is_empty() {
+    let region_types = region.types();
+    let cut = match crate::planner::envelope::cut(region) {
         // nothing below is split: the region runs as it is
-        return consumers.into_iter().next().expect("a region has a copy");
+        Cut::Whole(region) => return create(*region),
+        Cut::Fragments(cut) => cut,
+    };
+    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::encoded(forced_encoding()));
+    let location: Arc<dyn Any + Send + Sync> = Arc::new(Arc::clone(&transport));
+    let id = |exchange: u32| ExchangeId { query: 0, exchange };
+    let exchanges: Vec<(ExchangeId, ExchangeSpec)> = cut
+        .exchanges
+        .iter()
+        .map(|contract| {
+            let spec = ExchangeSpec {
+                partitions: contract.partitions,
+                producers: contract.producers,
+                byte_cap: FORCED_BYTE_CAP,
+            };
+            (id(contract.exchange), spec)
+        })
+        .collect();
+    // one fragment that writes each exchange is shown, the gather's first; the other copies run beside them
+    let mut shown: Vec<Box<dyn PhysicalOperator>> = Vec::new();
+    let mut shown_writes: Vec<u32> = Vec::new();
+    let mut rest: Vec<Box<dyn PhysicalOperator>> = Vec::new();
+    let mut rest_writes: Vec<u32> = Vec::new();
+    // with verification on, what runs is the envelopes a worker of this build reads back
+    let envelopes = if crate::planner::fragment::verify_enabled() {
+        match crate::planner::envelope::verify_cut(cut.fragments) {
+            Ok(envelopes) => envelopes,
+            Err(error) => {
+                return Box::new(PhysicalFailure {
+                    types: region_types,
+                    error,
+                });
+            }
+        }
+    } else {
+        cut.fragments
+    };
+    for envelope in envelopes {
+        let FragmentEnvelope {
+            copy, output, mut plan, ..
+        } = envelope;
+        crate::planner::envelope::bind_placeholders(&mut plan, &location);
+        let partitioning = match output.partitioning {
+            ExchangePartitioning::Gather => Partitioning::Gather,
+            ExchangePartitioning::Hash(keys) => Partitioning::Hash(keys),
+            ExchangePartitioning::RoundRobin => Partitioning::RoundRobin,
+            ExchangePartitioning::Broadcast => Partitioning::Broadcast,
+        };
+        let sink: Box<dyn PhysicalOperator> = Box::new(PhysicalExchangeSink::new(
+            crate::planner::fragment::without_verification(|| create(plan)),
+            Arc::clone(&transport),
+            id(output.exchange),
+            partitioning,
+            output.partitions,
+        ));
+        match copy {
+            0 if output.exchange == cut.gather => {
+                shown.insert(0, sink);
+                shown_writes.insert(0, output.exchange);
+            }
+            0 => {
+                shown.push(sink);
+                shown_writes.push(output.exchange);
+            }
+            _ => {
+                rest.push(sink);
+                rest_writes.push(output.exchange);
+            }
+        }
     }
-    let gather = fragments.open(1, consumers.len());
-    fragments.write(consumers, gather, Partitioning::Gather, 1, true);
-    let types = fragments.shown[0].types().to_vec();
-    let shown = fragments.shown.len();
-    let copy_of = fragments
-        .rest_writes
+    let types = shown[0].types().to_vec();
+    let shown_count = shown.len();
+    let copy_of = rest_writes
         .iter()
         .map(|exchange| {
-            let at = fragments.shown_writes.iter().position(|shown| shown == exchange);
+            let at = shown_writes.iter().position(|shown| shown == exchange);
             at.expect("every exchange has a shown fragment")
         })
         .collect();
-    let mut all = fragments.shown;
-    all.extend(fragments.rest);
+    let mut all = shown;
+    all.extend(rest);
     Box::new(PhysicalFragmentGather {
         reader: PhysicalExchangeSource {
             types: types.clone(),
-            transport: Arc::clone(&fragments.transport),
-            id: gather,
+            transport: Arc::clone(&transport),
+            id: id(cut.gather),
             partition: 0,
         },
         types,
-        transport: fragments.transport,
-        exchanges: fragments.exchanges,
-        shown,
+        transport,
+        exchanges,
+        shown: shown_count,
         copy_of,
         fragments: Arc::new(all),
         running: Arc::new(AtomicBool::new(false)),
     })
 }
 
-/// The fragments of one gather, as they are made.
-struct Fragments {
-    create: fn(LogicalOperator) -> Box<dyn PhysicalOperator>,
-    transport: Arc<dyn ExchangeTransport>,
-    /// the transport, as placeholders hold it
-    location: Arc<dyn Any + Send + Sync>,
-    exchanges: Vec<(ExchangeId, ExchangeSpec)>,
-    /// one fragment that writes each exchange, the gather's first: what `EXPLAIN` shows
-    shown: Vec<Box<dyn PhysicalOperator>>,
-    rest: Vec<Box<dyn PhysicalOperator>>,
-    /// the exchange each fragment of `shown` and of `rest` writes
-    shown_writes: Vec<u32>,
-    rest_writes: Vec<u32>,
+/// What runs in place of fragments that verification found wrong ([`crate::planner::envelope::verify`]): their
+/// error, once the query reads.
+#[derive(Debug)]
+struct PhysicalFailure {
+    types: Vec<LogicalType>,
+    error: pintaildb_common::Error,
 }
 
-impl Fragments {
-    fn new(create: fn(LogicalOperator) -> Box<dyn PhysicalOperator>) -> Self {
-        let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::encoded(forced_encoding()));
-        Self {
-            create,
-            location: Arc::new(Arc::clone(&transport)),
-            transport,
-            exchanges: Vec::new(),
-            shown: Vec::new(),
-            rest: Vec::new(),
-            shown_writes: Vec::new(),
-            rest_writes: Vec::new(),
-        }
+impl PhysicalOperator for PhysicalFailure {
+    fn name(&self) -> &'static str {
+        "FRAGMENT_FAILURE"
     }
-
-    fn open(&mut self, partitions: usize, producers: usize) -> ExchangeId {
-        let id = ExchangeId {
-            query: 0,
-            exchange: self.exchanges.len() as u32,
-        };
-        let spec = ExchangeSpec {
-            partitions,
-            producers,
-            byte_cap: FORCED_BYTE_CAP,
-        };
-        self.exchanges.push((id, spec));
-        id
+    fn types(&self) -> &[LogicalType] {
+        &self.types
     }
-
-    /// Makes each of `producers` a fragment that writes exchange `id`.
-    fn write(
-        &mut self,
-        producers: Vec<Box<dyn PhysicalOperator>>,
-        id: ExchangeId,
-        partitioning: Partitioning,
-        partitions: usize,
-        first: bool,
-    ) {
-        for (at, producer) in producers.into_iter().enumerate() {
-            let sink = Box::new(PhysicalExchangeSink::new(
-                producer,
-                Arc::clone(&self.transport),
-                id,
-                partitioning.clone(),
-                partitions,
-            ));
-            match at {
-                0 if first => {
-                    self.shown.insert(0, sink);
-                    self.shown_writes.insert(0, id.exchange);
-                }
-                0 => {
-                    self.shown.push(sink);
-                    self.shown_writes.push(id.exchange);
-                }
-                _ => {
-                    self.rest.push(sink);
-                    self.rest_writes.push(id.exchange);
-                }
-            }
-        }
+    fn is_source(&self) -> bool {
+        true
     }
-
-    /// The copies of `region`, one for each partition of the split exchanges at its frontier, or one when there is
-    /// none; what those exchanges split becomes fragments that write them.
-    fn instantiate(&mut self, mut region: LogicalOperator) -> Vec<Box<dyn PhysicalOperator>> {
-        let mut partitions = None;
-        self.bind_frontier(&mut region, &mut partitions);
-        match partitions {
-            None => vec![(self.create)(region)],
-            Some(partitions) => (0..partitions)
-                .map(|partition| {
-                    let mut copy = region.clone();
-                    set_partition(&mut copy, partition);
-                    (self.create)(copy)
-                })
-                .collect(),
-        }
-    }
-
-    /// Replaces each split exchange of the region below `op` with a placeholder of it, which reads partition 0, and
-    /// makes the fragments that write it.
-    fn bind_frontier(&mut self, op: &mut LogicalOperator, region_partitions: &mut Option<usize>) {
-        if let LogicalOperatorKind::ScanSplit { partitions, .. } = op.kind {
-            debug_assert!(region_partitions.is_none_or(|p| p == partitions));
-            *region_partitions = Some(partitions);
-            return;
-        }
-        let LogicalOperatorKind::Exchange {
-            partitioning,
-            partitions,
-            source: None,
-        } = &mut op.kind
-        else {
-            for child in &mut op.children {
-                self.bind_frontier(child, region_partitions);
-            }
-            return;
-        };
-        let physical = match partitioning {
-            // a gather below starts fragments of its own, which run as one
-            ExchangePartitioning::Gather => return,
-            ExchangePartitioning::Hash(keys) => Partitioning::Hash(keys.clone()),
-            ExchangePartitioning::RoundRobin => Partitioning::RoundRobin,
-            ExchangePartitioning::Broadcast => Partitioning::Broadcast,
-        };
-        let partitions = *partitions;
-        debug_assert!(region_partitions.is_none_or(|p| p == partitions));
-        *region_partitions = Some(partitions);
-        let child = op.children.pop().expect("an exchange has a child");
-        let (types, bindings) = (child.types(), child.column_bindings());
-        let producers = self.instantiate(child);
-        let id = self.open(partitions, producers.len());
-        self.write(producers, id, physical, partitions, false);
-        if let LogicalOperatorKind::Exchange { source, .. } = &mut op.kind {
-            *source = Some(ExchangeSource {
-                exchange: id.exchange,
-                partition: 0,
-                types,
-                bindings,
-                location: Arc::clone(&self.location),
-            });
-        }
-    }
-}
-
-/// Points the placeholders and scan splits of a copy of a region at its partition.
-fn set_partition(op: &mut LogicalOperator, partition: usize) {
-    match &mut op.kind {
-        LogicalOperatorKind::Exchange {
-            source: Some(source), ..
-        } => source.partition = partition,
-        LogicalOperatorKind::ScanSplit { partition: at, .. } => *at = partition,
-        _ => {}
-    }
-    for child in &mut op.children {
-        set_partition(child, partition);
+    fn get_data(&self, _state: &mut SourceState) -> Result<Option<DataChunk>> {
+        Err(self.error.clone())
     }
 }
 

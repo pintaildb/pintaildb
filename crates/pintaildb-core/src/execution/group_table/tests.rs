@@ -546,3 +546,51 @@ fn integers_are_found_by_their_hashes() {
     let double = GroupTable::new(vec![LogicalType::DOUBLE]).unwrap();
     assert!(!two.hash_is_key && !double.hash_is_key);
 }
+
+/// Rows taken without a lookup are each a group, also those of a value the table has; lookups after them, in a
+/// table with entries or without, find the groups of those values and make none.
+#[test]
+fn rows_taken_without_lookup_are_groups_lookups_still_find() {
+    let input = chunks(
+        &[0, 2],
+        &(0..300)
+            .map(|i| vec![i % 4, 0, i % 6, 0, 0, 0, 0, 0])
+            .collect::<Vec<_>>(),
+    );
+    let total: usize = input.iter().map(DataChunk::len).sum();
+    for indexed in [false, true] {
+        let mut table = GroupTable::new(input[0].types()).unwrap();
+        let mut groups = 0;
+        if indexed {
+            let hashes = GroupTable::hash(&input[0]).unwrap();
+            table.find_or_create(&input[0], &hashes).unwrap();
+            groups = table.len();
+        }
+        for chunk in &input {
+            let (ids, new_rows) = table.append_unlooked(chunk).unwrap();
+            assert_eq!(ids, (groups..groups + chunk.len()).collect::<Vec<_>>());
+            assert_eq!(new_rows, (0..chunk.len() as u32).collect::<Vec<_>>());
+            groups += chunk.len();
+        }
+        assert_eq!(table.len(), groups);
+        let hashes: Vec<u64> = input
+            .iter()
+            .flat_map(|chunk| GroupTable::hash(chunk).unwrap())
+            .collect();
+        assert_eq!(&table.hashes()[table.len() - total..], &hashes[..]);
+        // every value is there: a lookup makes no group
+        for chunk in &input {
+            let hashes = GroupTable::hash(chunk).unwrap();
+            let (ids, new_rows) = table.find_or_create(chunk, &hashes).unwrap();
+            assert!(new_rows.is_empty());
+            // each row finds a group of its value
+            let found = table.gather(&ids);
+            for row in 0..chunk.len() {
+                for column in 0..chunk.column_count() {
+                    assert_eq!(found.get_value(column, row), chunk.get_value(column, row));
+                }
+            }
+        }
+        assert_eq!(table.len(), groups);
+    }
+}
