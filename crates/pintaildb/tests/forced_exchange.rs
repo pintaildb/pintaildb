@@ -348,6 +348,55 @@ fn forced_exchanges_give_the_same_rows() {
     connection.query("RESET disabled_optimizers").unwrap();
 }
 
+/// A `sum` that statistics made a `sum_no_overflow` runs in two phases; one the query calls itself doesn't, and fails
+/// as it does without exchanges when it passes an int64, also where the sum of each partition wouldn't.
+#[test]
+fn sums_proven_to_fit_run_in_two_phases() {
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE s AS SELECT i % 5 AS few, i % 50000 AS many, (i % 2001 - 1000)::INTEGER AS narrow, \
+             i * 7919 - 500000000 AS wide, ((i * 7919) % 200001 - 100000)::DECIMAL(9, 2) AS price, \
+             CASE WHEN i % 5 = 2 OR i % 7 = 0 THEN NULL ELSE (i % 1000)::DECIMAL(15, 2) END AS holes, \
+             4000000000000000000 AS huge FROM range(300000) r(i)",
+        )
+        .unwrap();
+    let sums = "count(*), sum(narrow), sum(wide), sum(price), sum(holes), sum(wide) FILTER (WHERE many < 100)";
+    for sql in [
+        format!("SELECT {sums} FROM s"),
+        format!("SELECT few, {sums} FROM s GROUP BY few"),
+        format!("SELECT many, {sums} FROM s GROUP BY many"),
+        // no rows, and only NULLs
+        format!("SELECT {sums} FROM s WHERE wide < -600000000"),
+        "SELECT few, sum(holes) FROM s WHERE few = 2 GROUP BY few".to_string(),
+    ] {
+        let expected = sorted(rows(&mut connection, &sql));
+        let plain = rows(&mut connection, &format!("EXPLAIN {sql}")).concat().concat();
+        assert!(plain.contains("sum_no_overflow"), "{plain}");
+        for partitions in [1, 3, 4] {
+            let plan = with_forced_partitions(Some(partitions), || rows(&mut connection, &format!("EXPLAIN {sql}")));
+            let plan = plan.concat().concat();
+            assert!(
+                partitions == 1 || plan.contains("combine_aggr"),
+                "{sql}: one phase\n{plan}"
+            );
+            let split = with_forced_partitions(Some(partitions), || rows(&mut connection, &sql));
+            assert!(sorted(split) == expected, "{sql}: other rows on {partitions}");
+        }
+    }
+    // past an int64: `sum` gives the sum; the query's own `sum_no_overflow` fails, though no partition has three rows
+    let sum = "SELECT sum(huge) FROM s WHERE many < 3 AND wide < 0";
+    let own = "SELECT sum_no_overflow(huge) FROM s WHERE many < 3 AND wide < 0";
+    let expected = rows(&mut connection, sum);
+    assert_eq!(expected, [["12000000000000000000"]]);
+    let here = connection.query(own).unwrap_err();
+    with_forced_partitions(Some(3), || {
+        assert_eq!(rows(&mut connection, sum), expected);
+        assert_eq!(connection.query(own).unwrap_err().message, here.message);
+    });
+}
+
 /// `EXPLAIN ANALYZE` shows what all copies of a fragment did, and the optimized plan the exchanges and split scans the
 /// pass placed, with estimates.
 #[test]

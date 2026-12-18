@@ -249,8 +249,10 @@ fn order_independent(aggregate: &BoundAggregate) -> bool {
         | "bit_or"
         | "bit_xor"
         | "approx_count_distinct" => true,
-        // not `sum_no_overflow`, which fails when one state adds past BIGINT, as split states don't
         "sum" | "avg" | "mean" => !floating,
+        // where statistics proved that the sum of all rows fits in 64 bits, whatever their signs, so does that of
+        // any of them; one a query calls itself fails when a state adds past BIGINT, as split states may not
+        "sum_no_overflow" => aggregate.proven_no_overflow,
         _ => false,
     }
 }
@@ -306,11 +308,13 @@ pub fn two_phase(
                 _ => None,
             })
             .collect();
-        let (function, state_type) =
+        let (mut function, state_type) =
             export_state(&aggregate.function, &aggregate.return_type, &arguments, constants).ok()?;
         if !state_type.is_aggregate_state() {
             return None;
         }
+        // the partial sums add in 64 bits too
+        function.proven_no_overflow = aggregate.function.proven_no_overflow;
         let state = reference(groups.len() + i, &state_type);
         let combined = bind_aggregate_function(combine_set, vec![state.clone()], None, false).ok()?;
         let finalized = bind_function("finalize", &[], vec![state]).ok()?;

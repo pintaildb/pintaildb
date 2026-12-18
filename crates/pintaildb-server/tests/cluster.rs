@@ -764,7 +764,7 @@ async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_each_use
     ask(&one, &s3_secret("s", &store, "")).await.unwrap();
     let wrong = s3_secret("s", &store, "").replace("the-secret-key", "another-key");
     ask(&two, &wrong).await.unwrap();
-    let sql = "SELECT g, count(*), max(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
+    let sql = "SELECT g, count(*), sum(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
     // without workers it runs here
     let expected = ask(&one, sql).await.unwrap();
     assert_eq!(expected.len(), 7);
