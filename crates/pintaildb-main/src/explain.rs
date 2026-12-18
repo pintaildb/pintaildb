@@ -1157,6 +1157,54 @@ pub(super) fn physical_tree(
             )],
         };
     }
+    // a DISTINCT ON runs as a grouping that keeps each group's first row, under a projection that takes the
+    // packed columns apart where there are several: both come from the one logical DISTINCT
+    if let Some(
+        distinct @ LogicalOperator {
+            kind: K::Distinct { .. },
+            children: logical_children,
+            ..
+        },
+    ) = logical
+        && logical_children.len() == 1
+    {
+        let unpacked = op.name() == "PROJECTION" && children.len() == 1 && children[0].name() == "HASH_GROUP_BY";
+        let group: Option<&dyn PhysicalOperator> = if unpacked {
+            Some(children[0].as_ref())
+        } else if op.name() == "HASH_GROUP_BY" {
+            Some(op)
+        } else {
+            None
+        };
+        if let Some(group) = group
+            && group.children().len() == 1
+        {
+            let estimate = estimate.filter(|e| e.children.len() == 1);
+            let grouped = ExplainNode {
+                name: group.name().to_string(),
+                info: operator_info(distinct, true),
+                estimate: estimate.map(|e| e.cardinality),
+                rows: analyzed_rows(group),
+                children: vec![physical_tree(
+                    group.children()[0].as_ref(),
+                    Some(&logical_children[0]),
+                    estimate.map(|e| &e.children[0]),
+                    analyze,
+                )],
+            };
+            if !unpacked {
+                return grouped;
+            }
+            let references = (0..op.types().len()).map(|i| format!("#{i}"));
+            return ExplainNode {
+                name: op.name().to_string(),
+                info: vec![("Projections".to_string(), lines(references))],
+                estimate: estimate.map(|e| e.cardinality),
+                rows: analyzed_rows(op),
+                children: vec![grouped],
+            };
+        }
+    }
     // `CreatePlan(LogicalSample)` puts a LIMIT over a SYSTEM sample of rows
     if let Some(LogicalOperator {
         kind: K::Sample { options },

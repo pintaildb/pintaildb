@@ -460,6 +460,18 @@ fn rewrite_aggregate_callbacks(op: &mut LogicalOperator) {
     }
 }
 
+/// `OrderedAggregateOptimizer::Apply` on `aggregate` of an aggregate grouped by `groups` (one grouping set): its
+/// ORDER BY without what does not change it, then its direct rewrite, where it has one.
+pub(crate) fn optimize_ordered_aggregate(aggregate: &mut BoundAggregate, groups: &[BoundExpr]) {
+    if aggregate.function.export.is_some() {
+        return;
+    }
+    simplify_order(&mut aggregate.order_by, groups, &[]);
+    if let Some(rewritten) = rewrite_ordered_first(aggregate) {
+        *aggregate = rewritten;
+    }
+}
+
 /// `BoundOrderModifier::Simplify`: a key that came before, in any direction, orders nothing more, nor does a group
 /// of the aggregate (one value per group) unless a grouping set leaves it out.
 fn simplify_order(
