@@ -161,7 +161,7 @@ impl Op {
 }
 
 /// An expression of a row's columns.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Program(pub Vec<Op>);
 
 impl Program {

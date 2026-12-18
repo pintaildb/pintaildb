@@ -225,7 +225,11 @@ fn compile_aggregate(
     let mut inputs = Vec::new();
     let mut compiled = Vec::new();
     for aggregate in aggregates {
-        if aggregate.distinct || aggregate.filter.is_some() || !aggregate.order_by.is_empty() {
+        if aggregate.function.export.is_some()
+            || aggregate.distinct
+            || aggregate.filter.is_some()
+            || !aggregate.order_by.is_empty()
+        {
             return None;
         }
         let mut ops = Vec::new();

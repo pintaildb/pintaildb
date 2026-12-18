@@ -216,7 +216,7 @@ pub(super) fn uhuge_to_double(value: u128) -> f64 {
 }
 
 /// An integer as a double: 64-bit values convert directly, wider ones like `Hugeint::TryCast`.
-pub(super) fn int_to_double(value: i128) -> f64 {
+pub(crate) fn int_to_double(value: i128) -> f64 {
     match i64::try_from(value) {
         Ok(v) => v as f64,
         Err(_) => huge_to_double(value),

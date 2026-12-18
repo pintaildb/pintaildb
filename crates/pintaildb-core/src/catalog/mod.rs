@@ -209,8 +209,7 @@ pub trait GroupVectors: Send + Sync {
 }
 
 /// A column of a row group as it is in its blocks, for what decodes it itself (a GPU, `execution/gpu_scan.rs`): the
-/// blocks, and for each vector of [`pintaildb_common::STANDARD_VECTOR_SIZE`] rows where its values are packed. No row
-/// is NULL.
+/// blocks, and for each vector of [`pintaildb_common::STANDARD_VECTOR_SIZE`] rows where its values are packed.
 #[derive(Debug, Default)]
 pub struct PackedColumn {
     /// the blocks, held for as long as this is
@@ -218,6 +217,11 @@ pub struct PackedColumn {
     pub vectors: Vec<PackedVector>,
     /// of a string column, the entries of each dictionary, which the packed values are places in
     pub dictionaries: Vec<DataChunk>,
+    /// whether a row can be NULL. Its packed value then says nothing ([`TableSource::packed_validity`] tells which rows
+    /// are), but for strings, whose NULLs are entry 0 of a dictionary
+    pub nulls: bool,
+    /// values no block has as they are here, which the vectors of block [`PackedVector::MADE`] are in
+    pub made: Vec<i64>,
 }
 
 /// Where the blocks of a column of a row group are ([`TableSource::column_place`]).
@@ -242,6 +246,11 @@ pub struct PackedVector {
     pub running: bool,
     /// which of the dictionaries its values are places in
     pub dictionary: usize,
+}
+
+impl PackedVector {
+    /// The `block` of vectors in [`PackedColumn::made`].
+    pub const MADE: usize = usize::MAX;
 }
 
 /// A column of a row group read a vector at a time (`ColumnData::Select` with a `ColumnScanState`): what a filtered
@@ -299,10 +308,15 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     fn fetch_rows_of_part(&self, group: usize, column: usize, rows: &[u32]) -> Result<Vector> {
         self.fetch_rows(group, column, rows)
     }
-    /// `column` of a group as it is in its blocks, where it has no NULLs or deleted rows and is stored so that
+    /// `column` of a group as it is in its blocks, where it has no deleted rows and is stored so that
     /// [`PackedVector`]s say where its values are; `None` otherwise. Dictionaries of more than `max_entries` strings
     /// are not given.
     fn packed_column(&self, _group: usize, _column: usize, _max_entries: usize) -> Result<Option<PackedColumn>> {
+        Ok(None)
+    }
+    /// Which rows of `column` of a group are not NULL, as a packed column of 1 and 0; `None` where it has deleted rows or
+    /// is not in a file. Not for strings, whose NULLs [`Self::packed_column`] has.
+    fn packed_validity(&self, _group: usize, _column: usize) -> Result<Option<PackedColumn>> {
         Ok(None)
     }
     /// Where `column` of a group is, for what [`Self::packed_column`] would read.

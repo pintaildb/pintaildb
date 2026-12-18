@@ -9,10 +9,11 @@ use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 
 use super::buffer_manager::BufferManager;
 use super::compression::{
-    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_DICT_FSST, COMPRESSION_UNCOMPRESSED, dict_fsst_codes,
-    packed_vectors, uncompressed_values,
+    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_DICT_FSST, COMPRESSION_EMPTY, COMPRESSION_ROARING,
+    COMPRESSION_UNCOMPRESSED, ValidityBits, ValidityRows, dict_fsst_codes, packed_vectors, scan_roaring,
+    uncompressed_values, validity_words,
 };
-use super::table_data::{DataPointer, PersistentColumn, segment};
+use super::table_data::{DataPointer, PersistentColumn, scan_validity_column, segment};
 use crate::catalog::{PackedColumn, PackedVector};
 
 /// The width of integers of `physical` in bytes, and whether they have a sign; `None` for other types, and for those
@@ -43,8 +44,81 @@ fn bound(bytes: &[u8; 16], width: usize, signed: bool) -> i64 {
     }
 }
 
-/// `column` as it is in its blocks, or `None` where a [`PackedVector`] cannot say where its values are: it has NULLs,
-/// or a segment is of another compression, ends within a vector, or has a dictionary of more than `max_entries`.
+/// Whether each segment but the last ends where a vector does.
+fn in_vectors(column: &PersistentColumn) -> bool {
+    let last = column.pointers.len().saturating_sub(1);
+    let whole = |(at, p): (usize, &DataPointer)| at == last || p.tuple_count.is_multiple_of(STANDARD_VECTOR_SIZE);
+    column.pointers.iter().enumerate().all(whole)
+}
+
+/// Which rows of `column` are not NULL, as 1 and 0: where its blocks have it as bits, there, and else as bits made here.
+pub(super) fn packed_validity(buffer: &BufferManager, column: &PersistentColumn) -> Result<Option<PackedColumn>> {
+    let Some(validity) = column.validity.as_deref() else {
+        return Ok(None);
+    };
+    let mut packed = PackedColumn::default();
+    let bits = |block: usize, start: usize, vectors: usize| {
+        (0..vectors).map(move |v| PackedVector {
+            block,
+            byte: start + v * STANDARD_VECTOR_SIZE / 8,
+            bits: 1,
+            ..PackedVector::default()
+        })
+    };
+    if !in_vectors(validity) {
+        let rows = validity.pointers.iter().map(|p| p.tuple_count).sum();
+        let mut made = ValidityBits::default();
+        made.grow(rows, true);
+        for (row, _) in scan_validity_column(buffer, validity, rows)?
+            .iter()
+            .enumerate()
+            .filter(|(_, valid)| !**valid)
+        {
+            made.set(row, false);
+        }
+        packed.made = made.words;
+        packed
+            .vectors
+            .extend(bits(PackedVector::MADE, 0, rows.div_ceil(STANDARD_VECTOR_SIZE)));
+        return Ok(Some(packed));
+    }
+    let mut made = ValidityBits::default();
+    for pointer in &validity.pointers {
+        let vectors = pointer.tuple_count.div_ceil(STANDARD_VECTOR_SIZE);
+        match pointer.compression {
+            COMPRESSION_CONSTANT | COMPRESSION_EMPTY => {
+                let valid = pointer.compression == COMPRESSION_EMPTY || !pointer.statistics.has_null;
+                let vector = PackedVector {
+                    base: valid.into(),
+                    ..PackedVector::default()
+                };
+                packed.vectors.extend(std::iter::repeat_n(vector, vectors));
+            }
+            COMPRESSION_UNCOMPRESSED => {
+                let data = segment(buffer, pointer)?;
+                validity_words(data.get(pointer.offset..).unwrap_or_default(), pointer.tuple_count)?;
+                let block = packed.hold(data);
+                packed.vectors.extend(bits(block, pointer.offset, vectors));
+            }
+            COMPRESSION_ROARING => {
+                let data = segment(buffer, pointer)?;
+                let start = made.words.len() * 8;
+                scan_roaring(
+                    data.get(pointer.offset..).unwrap_or_default(),
+                    pointer.tuple_count,
+                    &mut made,
+                )?;
+                packed.vectors.extend(bits(PackedVector::MADE, start, vectors));
+            }
+            _ => return Ok(None),
+        }
+    }
+    packed.made = made.words;
+    Ok(Some(packed))
+}
+
+/// `column` as it is in its blocks, or `None` where a [`PackedVector`] cannot say where its values are: a segment is of
+/// another compression, ends within a vector, or has a dictionary of more than `max_entries`.
 pub(super) fn packed_column(
     buffer: &BufferManager,
     column: &PersistentColumn,
@@ -54,27 +128,48 @@ pub(super) fn packed_column(
     let physical = ty.physical_type();
     let strings = ty.id() == LogicalTypeId::Varchar;
     let integer = integer(physical);
+    let Some(validity) = column.validity.as_deref() else {
+        return Ok(None);
+    };
+    if (!strings && integer.is_none()) || !in_vectors(column) {
+        return Ok(None);
+    }
+    // strings: the dictionaries have the NULLs (the validity is empty), or all are NULL
+    let apart = |p: &DataPointer| p.compression != COMPRESSION_EMPTY && p.statistics.has_null;
+    if strings && validity.pointers.iter().any(apart) {
+        let all = |p: &DataPointer| p.compression == COMPRESSION_CONSTANT && p.statistics.has_null;
+        if !validity.pointers.iter().all(all) {
+            return Ok(None);
+        }
+        let rows: usize = validity.pointers.iter().map(|p| p.tuple_count).sum();
+        let mut dictionary = Vector::new(ty.clone(), 1);
+        dictionary.set_null(0, true);
+        return Ok(Some(PackedColumn {
+            vectors: vec![PackedVector::default(); rows.div_ceil(STANDARD_VECTOR_SIZE)],
+            dictionaries: vec![DataChunk::from_columns(vec![dictionary], 1)],
+            nulls: true,
+            ..PackedColumn::default()
+        }));
+    }
     let nulls = |column: &PersistentColumn| column.pointers.iter().any(|p| p.statistics.has_null);
-    if (!strings && integer.is_none()) || nulls(column) || column.validity.as_deref().is_none_or(nulls) {
-        return Ok(None);
-    }
-    let last = column.pointers.len().saturating_sub(1);
-    let in_vectors = |(at, p): (usize, &DataPointer)| at == last || p.tuple_count.is_multiple_of(STANDARD_VECTOR_SIZE);
-    if !column.pointers.iter().enumerate().all(in_vectors) {
-        return Ok(None);
-    }
-    let mut packed = PackedColumn::default();
+    let mut packed = PackedColumn {
+        nulls: nulls(column) || nulls(validity),
+        ..PackedColumn::default()
+    };
     for pointer in &column.pointers {
         let vectors = pointer.tuple_count.div_ceil(STANDARD_VECTOR_SIZE);
         // a vector's rows are a multiple of 8, so that each starts on a byte
         let bytes_of = |bits: usize| STANDARD_VECTOR_SIZE / 8 * bits;
         match (pointer.compression, integer) {
             (COMPRESSION_CONSTANT, Some((width, signed))) => {
-                let Some(value) = &pointer.statistics.min else {
-                    return Ok(None);
+                let base = match &pointer.statistics.min {
+                    Some(value) => bound(value, width, signed),
+                    // no row has a value
+                    None if !pointer.statistics.has_no_null => 0,
+                    None => return Ok(None),
                 };
                 let vector = PackedVector {
-                    base: bound(value, width, signed),
+                    base,
                     ..PackedVector::default()
                 };
                 packed.vectors.extend(std::iter::repeat_n(vector, vectors));

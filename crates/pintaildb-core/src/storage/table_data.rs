@@ -1490,11 +1490,24 @@ impl TableSource for DiskTable {
         super::packed_column::packed_column(&self.buffer, &stored, &self.table.columns[column].ty, max_entries)
     }
 
+    fn packed_validity(&self, group: usize, column: usize) -> Result<Option<crate::catalog::PackedColumn>> {
+        if self.alive[group].is_some() {
+            return Ok(None);
+        }
+        self.prefetch(group, &[column])?;
+        super::packed_column::packed_validity(&self.buffer, &*self.persistent_column(group, column)?)
+    }
+
     fn column_place(&self, group: usize, column: usize) -> Result<crate::catalog::ColumnPlace> {
         use crate::catalog::ColumnPlace;
         let stored = self.persistent_column(group, column)?;
-        // a constant segment has no block
-        let mut blocks = stored.pointers.iter().filter(|p| p.compression != COMPRESSION_CONSTANT);
+        let validity = stored.validity.iter().flat_map(|validity| &validity.pointers);
+        // segments without a block
+        let mut blocks = stored
+            .pointers
+            .iter()
+            .chain(validity)
+            .filter(|p| ![COMPRESSION_CONSTANT, COMPRESSION_EMPTY].contains(&p.compression));
         Ok(
             if blocks.all(|p| u64::try_from(p.block_id).is_ok_and(|id| self.buffer.is_cached(id))) {
                 ColumnPlace::Memory

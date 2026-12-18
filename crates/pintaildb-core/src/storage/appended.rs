@@ -205,6 +205,14 @@ impl TableSource for AppendedTable {
         }
     }
 
+    fn packed_validity(&self, group: usize, column: usize) -> Result<Option<crate::catalog::PackedColumn>> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.packed_validity(inner, column),
+            _ => Ok(None),
+        }
+    }
+
     fn column_place(&self, group: usize, column: usize) -> Result<crate::catalog::ColumnPlace> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {

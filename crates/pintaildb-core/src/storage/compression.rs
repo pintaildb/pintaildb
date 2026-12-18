@@ -170,11 +170,16 @@ pub fn scan_constant(stats: &BaseStatistics, count: usize, width: usize, out: &m
     Ok(())
 }
 
+/// The words of an uncompressed validity segment of `count` rows, as bytes.
+pub fn validity_words(segment: &[u8], count: usize) -> Result<&[u8]> {
+    segment
+        .get(..count.div_ceil(64) * 8)
+        .ok_or_else(|| corrupted("Corrupted validity segment: array count extends past the end of the segment"))
+}
+
 /// `ValidityScan`: a set bit means a value.
 pub fn scan_validity(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result<()> {
-    let words = segment
-        .get(..count.div_ceil(64) * 8)
-        .ok_or_else(|| corrupted("Corrupted validity segment: array count extends past the end of the segment"))?;
+    let words = validity_words(segment, count)?;
     for i in 0..count {
         out.push(words[i / 8] >> (i % 8) & 1 != 0);
     }
@@ -2924,9 +2929,85 @@ fn align(position: usize, to: usize) -> usize {
     position.div_ceil(to) * to
 }
 
+/// Where [`scan_roaring`] writes which rows are valid: a `bool` each, or a bit.
+pub trait ValidityRows {
+    fn rows(&self) -> usize;
+    /// `rows` more, all valid or all not.
+    fn grow(&mut self, rows: usize, valid: bool);
+    /// `rows` more, as the bits from the first of `bytes` on.
+    fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()>;
+    fn set(&mut self, row: usize, valid: bool);
+    fn clear(&mut self, rows: Range<usize>);
+}
+
+impl ValidityRows for Vec<bool> {
+    fn rows(&self) -> usize {
+        self.len()
+    }
+    fn grow(&mut self, rows: usize, valid: bool) {
+        self.resize(self.len() + rows, valid);
+    }
+    fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()> {
+        scan_validity(bytes, rows, self)
+    }
+    fn set(&mut self, row: usize, valid: bool) {
+        self[row] = valid;
+    }
+    fn clear(&mut self, rows: Range<usize>) {
+        self[rows].fill(false);
+    }
+}
+
+/// A bit a row, lowest first, set for the valid ones. Rows are added at a word's start: after a multiple of 64.
+#[derive(Debug, Default)]
+pub struct ValidityBits {
+    pub words: Vec<i64>,
+    rows: usize,
+}
+
+impl ValidityBits {
+    fn add_rows(&mut self, rows: usize) {
+        debug_assert!(self.rows.is_multiple_of(64), "rows are added at a word's start");
+        self.rows = self.words.len() * 64 + rows;
+    }
+}
+
+impl ValidityRows for ValidityBits {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+    fn grow(&mut self, rows: usize, valid: bool) {
+        self.add_rows(rows);
+        self.words.resize(self.rows.div_ceil(64), if valid { -1 } else { 0 });
+    }
+    fn grow_by_bits(&mut self, bytes: &[u8], rows: usize) -> Result<()> {
+        let words = validity_words(bytes, rows)?;
+        self.add_rows(rows);
+        let words = words.chunks_exact(8);
+        self.words
+            .extend(words.map(|word| i64::from_le_bytes(word.try_into().expect("8 bytes"))));
+        Ok(())
+    }
+    fn set(&mut self, row: usize, valid: bool) {
+        let bit = 1i64 << (row % 64);
+        let word = &mut self.words[row / 64];
+        *word = if valid { *word | bit } else { *word & !bit };
+    }
+    fn clear(&mut self, rows: Range<usize>) {
+        let mut row = rows.start;
+        while row < rows.end {
+            let (word, from) = (row / 64, row % 64);
+            let bits = (64 - from).min(rows.end - row);
+            let mask = (u64::MAX >> (64 - bits)) << from;
+            self.words[word] &= !(mask as i64);
+            row += bits;
+        }
+    }
+}
+
 /// `RoaringScanState`: containers of 2048 bits, each a list of NULL runs, of positions that are
 /// (or aren't) NULL, or a bitset, whichever is the smallest. A set bit is a value.
-pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result<()> {
+pub fn scan_roaring(segment: &[u8], count: usize, out: &mut impl ValidityRows) -> Result<()> {
     const IS_RUN: u8 = 2;
     const IS_INVERTED: u8 = 1;
     const METADATA: &str = "Roaring metadata";
@@ -2960,7 +3041,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
     for (index, &container_type) in types.iter().enumerate() {
         let container_type = container_type as u8;
         let size = ROARING_CONTAINER_SIZE.min(count - index * ROARING_CONTAINER_SIZE);
-        let start = out.len();
+        let start = out.rows();
         if container_type & IS_RUN != 0 {
             let number = run_counts.next().expect("one count per run container") as usize;
             let compressed = number >= COMPRESSED_RUN_THRESHOLD;
@@ -2975,7 +3056,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
             fits(position, size_in_bytes)?;
             let values = compressed_positions(&body[position..], number * 2, compressed, 2)?;
             position += size_in_bytes;
-            out.resize(start + size, true);
+            out.grow(size, true);
             let mut previous_end = 0;
             for pair in values.chunks_exact(2) {
                 // compressed runs store their end, the others their length less one
@@ -2989,7 +3070,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
                 if pair[0] >= size {
                     return Err(invalid_run());
                 }
-                out[start + pair[0]..start + end].fill(false);
+                out.clear(start + pair[0]..start + end);
             }
             continue;
         }
@@ -2998,7 +3079,7 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
             position = align(position, 8);
             let stored = size.div_ceil(64) * 8;
             fits(position, stored)?;
-            scan_validity(&body[position..], size, out)?;
+            out.grow_by_bits(&body[position..], size)?;
             position += stored;
             continue;
         }
@@ -3016,12 +3097,14 @@ pub fn scan_roaring(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Result
         position += size_in_bytes;
         // inverted arrays list the NULLs, and the others the values
         let listed_valid = container_type & IS_INVERTED == 0;
-        out.resize(start + size, !listed_valid);
+        out.grow(size, !listed_valid);
         for &value in &values {
-            *out.get_mut(start + value)
-                .filter(|_| value < size)
-                .ok_or_else(|| corrupted("Corrupted Roaring segment: invalid array position or ordering"))? =
-                listed_valid;
+            if value >= size {
+                return Err(corrupted(
+                    "Corrupted Roaring segment: invalid array position or ordering",
+                ));
+            }
+            out.set(start + value, listed_valid);
         }
     }
     Ok(())
@@ -3584,6 +3667,44 @@ impl DictFsstSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Roaring segments read as bits as they read as `bool`s: containers of runs, of listed NULLs or values, of bits,
+    /// all valid or none, and a last one in part.
+    #[test]
+    fn roaring_segments_read_as_bits() {
+        type Shape = fn(usize) -> bool;
+        let rows = 7 * 2048 + 777;
+        let shapes: [(&str, Shape); 8] = [
+            ("all", |_| true),
+            ("none", |_| false),
+            ("few NULLs", |i| i % 1000 != 63),
+            ("few values", |i| i % 700 == 64),
+            ("long runs", |i| i / 300 % 2 == 0),
+            ("runs at the words' ends", |i| {
+                !(i % 512).is_multiple_of(192) && i % 512 > 63
+            }),
+            ("half", |i| (i * 7919) % 13 < 6),
+            ("each container another", |i| match i / 2048 % 4 {
+                0 => i % 2 == 0,
+                1 => i % 2048 < 5,
+                2 => i % 2048 > 2040,
+                _ => i % 130 != 0,
+            }),
+        ];
+        for (name, shape) in shapes {
+            let valid: Vec<bool> = (0..rows).map(shape).collect();
+            let mut bits = ValidityBits::default();
+            let mut read = Vec::new();
+            for (segment, count) in crate::storage::encode::encode_roaring(&valid, 262_144) {
+                scan_roaring(&segment, count, &mut read).unwrap();
+                scan_roaring(&segment, count, &mut bits).unwrap();
+            }
+            assert!(read == valid, "{name}");
+            let bit = |row: usize| bits.words[row / 64] >> (row % 64) & 1 != 0;
+            assert!((0..rows).all(|row| bit(row) == valid[row]), "{name} as bits");
+            assert_eq!((bits.rows(), bits.words.len()), (rows, rows.div_ceil(64)));
+        }
+    }
 
     /// ALP segments the writer makes scan back to the same floats, bit for bit: vectors whose runs of 32 are unpacked
     /// where they go and those whose rest goes value by value, at bit widths around the 25 of the fast unpacking,

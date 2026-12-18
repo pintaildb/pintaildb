@@ -229,8 +229,8 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         return;
     }
     let planned = |context: &mut ClientContext, sql: &str| explain(context, sql).contains("Gpu Scan Aggregate");
-    // `d` is stored as differences, which the GPU adds up itself
-    let sql = "SELECT s, sum(v * 2), sum(d), count(*) FROM big WHERE v < 4000 GROUP BY s";
+    // `d` is stored as differences, which the GPU adds up itself, and `n` has a NULL
+    let sql = "SELECT s, sum(v * 2), sum(d), sum(n), count(n), count(*) FROM big WHERE v < 4000 GROUP BY s";
     let cpu = {
         gpu(&mut context, "off");
         rows(&mut context, sql)
@@ -253,12 +253,11 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     assert!(analyzed.contains("GPU Time"), "{analyzed}");
     // another constant is the same kernel
     assert!(planned(&mut context, &sql.replace("4000", "3999")));
-    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, a NULL, and a column stored
-    // as runs, which the CPU would have to decode
+    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, and a column stored as
+    // runs, which the CPU would have to decode
     for sql in [
         "SELECT sum(v) FROM small",
         "SELECT sum(v) FROM big WHERE i < 1000000",
-        "SELECT sum(n) FROM big",
         "SELECT sum(runs) FROM big",
     ] {
         for _ in 0..5 {
@@ -268,7 +267,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     }
     // rows after the file's are the CPU's to decode, the rest still the GPU's
     context
-        .query("INSERT INTO big VALUES (5000000, 1, 'a', 1, 1, 1)")
+        .query("INSERT INTO big VALUES (5000000, 1, 'a', NULL, 1, 1)")
         .unwrap();
     gpu(&mut context, "off");
     let cpu = rows(&mut context, sql);
@@ -341,4 +340,94 @@ fn gpu_reads_differences() {
         drop(context);
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// Columns with NULLs: here and there, a few, in all rows of a row group, in all but one; in filters, sums, counts and
+/// groups; and still after rows were deleted, changed and added.
+#[cfg(target_os = "macos")]
+#[test]
+fn gpu_reads_nulls() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-nulls-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TABLE t AS SELECT i, \
+                 CASE WHEN hash(i) % 3 = 0 THEN NULL ELSE (hash(i, 1) % 2001)::INTEGER - 1000 END AS v, \
+                 CASE WHEN hash(i, 2) % 5000 = 0 THEN NULL ELSE (hash(i, 3) % 70000)::DECIMAL(9,2) END AS few, \
+                 CASE WHEN i < 300000 THEN NULL WHEN i = 400000 THEN NULL ELSE i * 3 + hash(i, 4) % 3 END::BIGINT AS late, \
+                 CASE WHEN i = 123456 THEN 7 END::INTEGER AS one, NULL::INTEGER AS none, \
+                 CASE WHEN i // 5000 % 2 = 0 THEN NULL ELSE DATE '1992-01-01' + (hash(i, 5) % 2500)::INTEGER END AS day, \
+                 CASE WHEN hash(i, 6) % 4 = 0 THEN NULL ELSE (hash(i, 7) % 9)::SMALLINT END AS g, \
+                 CASE WHEN hash(i, 8) % 4 = 0 THEN NULL ELSE 100 + (hash(i, 9) % 5)::BIGINT END AS h, \
+                 CASE WHEN hash(i, 10) % 6 = 0 THEN NULL ELSE 'name ' || (hash(i, 11) % 4) END AS s, \
+                 CASE WHEN i < 250000 THEN NULL ELSE 'late ' || (i % 2) END AS slate, \
+                 CASE WHEN hash(i, 12) % 10 = 0 THEN NULL ELSE i / 7 END::DOUBLE AS d, \
+                 (hash(i, 13) % 50)::INTEGER AS whole \
+             FROM range(600123) r(i)",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let queries = [
+        "SELECT sum(v), count(v), avg(v), count(*) FROM t",
+        "SELECT sum(v), sum(few), sum(late), sum(one), count(none), count(d) FROM t",
+        "SELECT g, avg(v), avg(few), avg(one), avg(whole) FROM t GROUP BY g",
+        "SELECT avg(late), avg(few) FROM t WHERE v > 0",
+        "SELECT count(*), sum(v) FROM t WHERE v < 24",
+        "SELECT count(*), sum(whole) FROM t WHERE v < 24 OR day >= DATE '1995-01-01'",
+        "SELECT count(*), sum(late) FROM t WHERE v <> 5 AND day BETWEEN DATE '1993-01-01' AND DATE '1996-01-01' AND few > 3",
+        "SELECT count(*), sum(whole) FROM t WHERE v IS NULL",
+        "SELECT count(*), sum(few) FROM t WHERE v IS NOT NULL AND (day IS NULL OR v > 900)",
+        "SELECT sum(v * whole), sum(v * few), sum(v + whole) FROM t WHERE d IS NOT NULL",
+        "SELECT g, count(*), count(g), sum(v), sum(whole) FROM t GROUP BY g",
+        "SELECT h, g, count(*), sum(few) FROM t WHERE whole < 40 GROUP BY h, g",
+        "SELECT s, count(*), sum(v), sum(one) FROM t GROUP BY s",
+        "SELECT s, slate, count(v), sum(late) FROM t GROUP BY s, slate",
+        "SELECT coalesce(s, 'name 1') AS c, count(*), sum(v) FROM t GROUP BY c",
+        "SELECT sum(v), count(v) FROM t WHERE one > 3",
+        "SELECT sum(none), sum(whole) FROM t",
+        "SELECT g, sum(one), count(none) FROM t WHERE i < 130000 GROUP BY g",
+    ];
+    let on_cpu = |context: &mut ClientContext| {
+        gpu(context, "off");
+        queries.map(|sql| rows(context, sql))
+    };
+    let check = |context: &mut ClientContext, on_gpu: bool, expected: &[Vec<String>]| {
+        gpu(context, "force");
+        for (sql, expected) in queries.iter().zip(expected) {
+            assert_eq!(rows(context, sql), *expected, "{sql}");
+            let analyzed = explain(context, &format!("ANALYZE {sql}"));
+            // the sum of a column of nothing but NULLs stays the CPU's
+            if on_gpu && gpu_name().is_ok() && !sql.contains("sum(none)") {
+                assert!(analyzed.contains("GPU Time"), "{sql}: {analyzed}");
+            }
+        }
+    };
+    let mut expected = on_cpu(&mut context);
+    check(&mut context, true, &expected);
+    // states given out as they are, not finished, stay the CPU's
+    let states = "SELECT g, finalize(avg(v) EXPORT_STATE), finalize(sum(v) EXPORT_STATE), \
+                  finalize(count(v) EXPORT_STATE) FROM t GROUP BY g";
+    let plain = rows(&mut context, "SELECT g, avg(v), sum(v), count(v) FROM t GROUP BY g");
+    assert_eq!(rows(&mut context, states), plain);
+    for change in [
+        "CREATE TABLE more AS SELECT * FROM t WHERE i < 5000",
+        "INSERT INTO t SELECT * FROM more",
+        "UPDATE t SET v = NULL, g = NULL, whole = NULL WHERE i % 1000 = 3",
+        "DELETE FROM t WHERE i BETWEEN 130000 AND 250000",
+        "CHECKPOINT",
+    ] {
+        context.query(change).unwrap();
+        // a checkpoint changes no row. The CPU's filtered scan loses some after this one, a bug that has nothing to do
+        // with the GPU (found on 2026-12-19): so what it gave before is compared with
+        if change != "CHECKPOINT" {
+            expected = on_cpu(&mut context);
+        }
+        check(&mut context, change == "CHECKPOINT", &expected);
+    }
+    drop(context);
+    let _ = std::fs::remove_file(&path);
 }

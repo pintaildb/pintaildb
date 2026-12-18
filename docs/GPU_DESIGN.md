@@ -1,13 +1,14 @@
 # GPUs that share memory with the CPU: design draft
 
-Status, 2026-12-18: a draft (phase 729). Step G0 is done (phase 731): Metal on the laptop and Vulkan on the box are
+Status, 2026-12-19: a draft (phase 729). Step G0 is done (phase 731): Metal on the laptop and Vulkan on the box are
 built and measured (§12), and both gates are met. Step G1 is done (phase 739): the scan, filter and grouped sums of
 §5.5 run on both backends and match the CPU on every device at hand (§12.2). Step G2 is done (phase 746): the engine
 runs whole aggregates on the GPU with the CPU's results, and is slower than the CPU while the CPU still decodes
 (§12.3). Step G3 is done (phase 752): on the laptop the GPU decodes the storage's blocks itself with kernels generated
 for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU's 8 threads, which meets its gate
 (§12.5). `gpu = 'auto'` sends queries there where it is expected to be faster (phase 757, §12.6), and
-the GPU adds up columns stored as differences itself (phase 761, §12.7). The design covers
+the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8).
+The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
 vendor pages or memory and need checking before anything depends on them.
@@ -175,7 +176,7 @@ A pipeline whose every operator the GPU can run is replaced, when the physical p
 - Projections: `+ - *` on those types, `CAST` between them, `CASE` with such conditions.
 - Sink: `PhysicalAggregate` with no groups, or with `perfect_hash` set (groups of small integer ranges, which the
   planner already finds: `PerfectHashGroup`), and only `SUM`, `COUNT`, `COUNT(*)`, `MIN`, `MAX`, `AVG` on those types.
-- Columns with no NULLs, by the row group's statistics. Validity bitmaps come in step G5.
+- Columns with no NULLs, by the row group's statistics; on Metal, with NULLs too since phase 768 (§12.8).
 
 Everything else stays on the CPU, and a query the GPU cannot fully run in this pipeline runs as today. The choice is
 made per pipeline, so a query can mix: Q1's aggregate on the GPU, its `ORDER BY` on the CPU.
@@ -538,7 +539,7 @@ How it works:
 - Blocks stay wrapped for as long as they are in memory. The scanner holds weak references, so it keeps none there, and
   a batch holds its blocks until the GPU is done. Up to three batches of 32 row groups are with the GPU at a time.
 - The kernel counts rows that pass the filter apart from those it put in a group. Where the two differ, or a column has
-  a NULL, or there are too many groups or dictionary entries, nothing has been given out yet and the CPU's plan runs.
+  a NULL (until phase 768, §12.8), or there are too many groups or dictionary entries, nothing has been given out yet and the CPU's plan runs.
 
 What was learned on the way:
 
@@ -554,7 +555,8 @@ What was learned on the way:
 Not done or not known:
 
 - Only macOS.
-- NULLs send the whole query back to the CPU, after what the GPU did by then. So do strings outside group keys.
+- NULLs send the whole query back to the CPU, after what the GPU did by then (until phase 768, §12.8). So do strings
+  outside group keys.
 - `MIN` and `MAX` are not taken, nor sums the optimizer has not proven to fit 64 bits.
 - The blocks of a batch are pinned; nothing was measured with a file larger than memory, or on battery.
 
@@ -581,7 +583,8 @@ CPU, instead of 11 and 19. At one thread the picture is the same, with more to w
 
 So there is no model of costs. `auto` takes the GPU where all of this holds (`Scan::where_faster`):
 
-1. At least 4 million rows are left to scan after the zone maps, and the file's statistics say no column read has a NULL.
+1. At least 4 million rows are left to scan after the zone maps. (Until phase 768 no column read could
+   have a NULL, either.)
 2. Eight row groups, spread over those, are looked at: the GPU can read their columns as stored (the CPU may decode one
    in 16), and their blocks are in memory. Blocks on disk go to the CPU, those on a network are not even looked at.
 3. The GPU is open and the kernel for the sampled row groups is compiled. If not, the CPU runs the query and a thread
@@ -647,10 +650,58 @@ the CPU decoded the differences:
 (One thread: one shell.) `auto`'s rule stays as it is, and now takes these queries, as their columns can be read. Of TPC-H
 it still takes only Q1 and Q6, the others being joins. Over tables of 1 to 16 million rows the GPU was level or faster in
 all eight shapes of §12.6: by `l_linenumber`, 3 / 1 ms at 4 million and 10 / 2 at 16. So `AUTO_MIN_ROWS` could be lower,
-for a gain of a few milliseconds. What the CPU still has to decode: RLE, and columns with NULLs, which `auto` leaves to it.
+for a gain of a few milliseconds. What the CPU still has to decode: RLE, and columns with NULLs, which `auto` left to it
+until phase 768 (§12.8).
 
 The whole corpus ran with `PINTAILDB_GPU=force` and with `off` (M1 Pro). 26 files failed only with `force`. 22 of them check the
 text of a plan or what the CPU's scan counts. Three read damaged files on purpose and got another error: storage now checks
 the segments it describes and gives the CPU's errors, and a block that is not as its header says sends the query to the
 CPU, where it had counted as a failure of the GPU, after which `auto` would have left the GPU alone for the process. One
 (`recursive_cte_key_finalized_values`) passed in all 33 runs after that, and why it failed is not known.
+
+### 12.8 Columns with NULLs (2026-12-19, phase 768)
+
+Until here one NULL in a column kept a query on the CPU. Now a column that can have NULLs, by the table's statistics,
+comes with a second one, of 1 where it has a value and 0 where not, which is a bit-packed column of one bit. The kernels
+did not change: what NULLs mean is written into the query (`execution/gpu_scan.rs`).
+
+- **Conditions** leave 1 only where they hold: a comparison holds where both its sides have values, and `IS [NOT] NULL`
+  reads the validity. Nothing the GPU takes turns a condition around, so it need not tell false from NULL.
+- **Sums** add the value times the validity, and have the count of the values beside them, where 0 makes the sum NULL.
+  Sums that are the same are added up once. `count(x)` needs the validity only, so it takes any numeric column.
+- **Averages** of a column are taken as such. Without NULLs the optimizer writes them as a sum over a count that is there
+  already, but with NULLs each has a count of its own and may stay an `avg`, which kept Q1 with NULLs on the CPU. No one
+  has proven that their sums fit 64 bits, so the column's statistics have to.
+- **Groups.** The NULLs of an integer column get the number after its largest value, those of a string column the number of
+  the dictionary's entry for NULL.
+- **Where validity is stored.** As a bitmap (`Uncompressed`), which the GPU reads in place; as a constant; inside the
+  dictionary for strings; or as `Roaring`, for few NULLs or long runs, which the CPU turns into bits, with the CPU scan's
+  own code, and copies to memory the GPU shares.
+
+The 60 million rows of `lineitem` at SF10, where a tenth of `l_quantity`,
+`l_discount` and `l_returnflag` was made NULL (bitmaps, dictionary) and 0.2% of `l_extendedprice` and `l_shipdate`
+(`Roaring`). Milliseconds, medians of 3 shells each in turn (one thread: one shell), with other sessions at work (load 14
+to 21). Phase 761 left the rows with NULLs to the CPU:
+
+| Query | CPU, 8 threads | GPU | CPU, 1 thread | GPU |
+|---|---|---|---|---|
+| Q6, no NULLs | 19 | 11 | 95 | 13 |
+| Q6, NULLs | 46 | 30 | 243 | 31 |
+| Q1, no NULLs | 155 | 29 | 635 | 26 |
+| Q1, NULLs | 354 | 66 | 1742 | 66 |
+| sum, a tenth NULL | 36 | 5 | 211 | 6 |
+| sum, 0.2% NULL | 26 | 8 | 139 | 9 |
+| count, a tenth NULL | 32 | 4 | 155 | 6 |
+| count where one is NULL and a filter | 42 | 5 | 220 | 10 |
+| by a string with NULLs, sum and count | 152 | 10 | 855 | 11 |
+
+NULLs cost the GPU more columns to read and more sums, about 2.5 times the time of Q1 and Q6 without them; they cost the
+CPU as much. `auto`'s rule no longer asks about NULLs, and is as it was otherwise.
+
+With `PINTAILDB_GPU=force`, the corpus fails in 24 files more than with `off`: the 22 of §12.7 that check plans and counts, and
+two that read from the network and failed for that. It found one mistake on the way: `avg(x) EXPORT_STATE`, whose result is
+the state, was taken for an average. Still the CPU's to decode: RLE. Still the CPU's whole: `MIN`, `MAX`, averages of expressions,
+sums of a column the statistics know no bounds of (nothing but NULLs, say), strings outside group keys.
+
+The test of this compares the GPU with the CPU after inserts, updates, deletes and a checkpoint, and found a bug of the
+CPU's: after some checkpoints its filtered scan lost rows. The fix is work of its own, on `main`.
