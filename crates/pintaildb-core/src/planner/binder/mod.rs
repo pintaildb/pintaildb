@@ -15,6 +15,25 @@ mod external_resources;
 /// The rows of `pintaildb_external_file_cache()`: path, nr_bytes, location, loaded, spilled.
 pub type ExternalFileCacheRows = Arc<dyn Fn() -> Vec<(String, u64, u64, bool, bool)> + Send + Sync>;
 
+/// A row of `pintaildb_remote_block_cache()`: a remote database file, and what of it is cached on local disk.
+#[derive(Debug, Clone)]
+pub struct RemoteBlockCacheRow {
+    pub path: String,
+    /// empty where the file system gave none
+    pub etag: String,
+    /// the size of the remote file
+    pub file_size: Option<u64>,
+    pub blocks: u64,
+    pub block_bytes: u64,
+    pub log_bytes: u64,
+    /// in microseconds since 1970
+    pub last_used: Option<i64>,
+    pub directory: String,
+}
+
+/// The rows of `pintaildb_remote_block_cache()`.
+pub type RemoteBlockCacheRows = Arc<dyn Fn() -> Vec<RemoteBlockCacheRow> + Send + Sync>;
+
 pub use external_resources::{EXTERNAL_RESOURCE_FUNCTIONS, ExternalResourceRows, ExternalResourceTables};
 mod generated;
 mod index_key;
@@ -802,6 +821,9 @@ pub struct SessionValues {
     /// `ExternalFileCache::GetCachedFileInformation` of the instance, for `pintaildb_external_file_cache()`: a row per
     /// cached block (path, nr_bytes, location, loaded, spilled); `None` where the client has none
     pub external_file_cache: Option<ExternalFileCacheRows>,
+    /// the files in the disk cache of remote database blocks, for `pintaildb_remote_block_cache()`; `None` where the
+    /// client has none
+    pub remote_block_cache: Option<RemoteBlockCacheRows>,
     /// `CatalogSearchPath::GetSetPaths`: the schemas of the search path that was set
     pub search_path: Vec<String>,
     /// `CatalogSearchPath::GetSetPaths` as (catalog, schema), the catalog empty where it is not given

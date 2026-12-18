@@ -3474,6 +3474,43 @@ impl ClientContext {
                         .collect()
                 })
             }),
+            remote_block_cache: Some({
+                let db = self.home.clone();
+                let directory = self.setting("remote_block_cache_directory");
+                let max_size = self.setting("remote_block_cache_max_size");
+                let all = settings::external_access_enabled(&self.home.settings.read(), &self.settings);
+                Arc::new(move || {
+                    // the settings as they are now: the pool has those of the last query that ran
+                    configure_remote_block_cache(&db.buffer_pool, directory.clone(), max_size.clone());
+                    // the folder may be shared with other databases, whose files a client without external access
+                    // is not told of: only those it has attached
+                    let attached = |url: &str| {
+                        let is = |database: &DatabaseInstance| {
+                            database
+                                .file
+                                .as_ref()
+                                .is_some_and(|file| file.path.to_string_lossy() == url)
+                        };
+                        is(&db) || db.attached.read().values().any(|database| is(database))
+                    };
+                    db.buffer_pool
+                        .remote_block_cache()
+                        .files()
+                        .into_iter()
+                        .filter(|file| all || attached(&file.url))
+                        .map(|file| pintaildb_core::planner::binder::RemoteBlockCacheRow {
+                            path: file.url,
+                            etag: file.etag,
+                            file_size: file.size,
+                            blocks: file.blocks,
+                            block_bytes: file.block_bytes,
+                            log_bytes: file.log_bytes,
+                            last_used: file.last_used,
+                            directory: file.folder.to_string_lossy().into_owned(),
+                        })
+                        .collect()
+                })
+            }),
             external_resources: Some(Arc::new(external_resources::ExternalResourceView {
                 db: self.home.clone(),
                 autoload: self.setting_text("autoload_known_extensions") == "true"
