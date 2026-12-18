@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -319,7 +319,7 @@ a credentials file, checks its metrics and shutdown, `allow_remote_paths = false
 `tools/s3_acceptance/run.sh` runs the checks of §5 against MinIO (the image must be local; `--pull never`) and C++:
 Parquet and a glob from `s3://`, ATTACH of C++'s file, a multipart COPY that C++ reads back, and the server serving
 C++'s database with its metrics. Left: `[s3]` covers S3 only (no `[gcs]`/`[r2]` sections; their URLs work with `endpoint`); keys are read when a
-database opens, so rotated session tokens need a restart.
+database opens, so rotated session tokens need a restart (done in phase 770).
 
 **Done, acceptance (phase 329):** `tools/s3_acceptance/run.sh` passes against MinIO built from source
 (`RELEASE.2025-10-15T17-29-55Z`; the script runs the binary at `$MINIO`, or a local Docker image given as its
@@ -417,6 +417,23 @@ longer sends a HEAD each time.
   - a read that keeps timing out, with C++'s error;
   - a completion that fails twice and then succeeds;
   - a completion that keeps failing, with C++'s error and the upload aborted.
+
+**Done, phase 770:** the server goes on with the keys that replace its own (`[s3]` `credentials_file`), without a restart.
+- `FixedOpener` (`pintaildb-main`), which opens a server's remote database, has a `secret_refresher`, so the refresh of
+  phase 375 works for it: a request refused with a 401, 403 or an expired token's 400 asks for the keys as they are
+  now, and is sent once more if they changed. The file's handle keeps the new ones.
+- The refreshed keys always have a session token, an empty one where there is none: what a secret lacks is taken from
+  the settings the file was opened with, which would send the old key's token with the new key.
+- `S3::refresh` (`pintaildb-server`) reads the credentials file again, with the check of its mode. If that fails the
+  client gets S3's refusal, and the reason goes to the log (`pintaildb_server::s3`), once for each change, as it names
+  a file of the server.
+- `Database::open_remote_refreshed` is the same for Rust programs.
+- A read-only open that the store refuses now fails with its error, as in C++; it said "database does not exist", which
+  is only for a 404.
+- Left: keys of the environment stay as they were at the start, and the server cannot get keys itself (an instance's
+  or container's role, SSO), as a `credential_chain` secret does. Secrets in a worker's `--init` file are not read again.
+- Tests: `an_open_remote_database_takes_new_keys_when_s3_refuses_its_own` (`crates/pintaildb/tests/s3.rs`) and
+  `a_remote_database_is_read_on_with_the_keys_that_replace_its_own` (`postgres_clients.rs`).
 
 **Done, phase 760:** the disk cache's limit holds for all processes that use its folder together. Before, each counted
 the folder once and then only its own writes, so several could each fill the limit.

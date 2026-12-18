@@ -52,6 +52,10 @@
   restarted server does not read them from object storage again. The database's write-ahead log is kept there too,
   and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
   Several processes may share the folder: `remote_block_cache_max_size` is the limit of all of them together.
+- The server reads its `[s3]` `credentials_file` again when S3 refuses its keys, so session tokens that expire can be
+  replaced without a restart. In Rust, `Database::open_remote_refreshed` does this with a function of your own.
+- Opening a remote database read-only with keys that the store refuses gives the store's error. It said that the
+  database does not exist.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
