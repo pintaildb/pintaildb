@@ -14,6 +14,12 @@ fn numbers(connection: &mut Connection, sql: &str) -> Vec<i64> {
 
 /// Runs `body` on a table `t` of `ROWS` rows that nothing has read from its file yet, at 1 and at 8 threads.
 fn on_stored_table(name: &str, body: impl Fn(&mut Connection)) {
+    let query = format!("SELECT i, (i % 7)::TINYINT AS k FROM range({ROWS}) r(i)");
+    on_stored_table_of(name, &query, body);
+}
+
+/// [`on_stored_table`] of a table `t` with the rows of `query`.
+fn on_stored_table_of(name: &str, query: &str, body: impl Fn(&mut Connection)) {
     let directory = std::env::temp_dir().join(format!("pintaildb-insert-self-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     for threads in [1, 8] {
@@ -22,11 +28,7 @@ fn on_stored_table(name: &str, body: impl Fn(&mut Connection)) {
         {
             let db = Database::open(&path, false).unwrap();
             let mut connection = db.connect().unwrap();
-            connection
-                .query(&format!(
-                    "CREATE TABLE t AS SELECT i, (i % 7)::TINYINT AS k FROM range({ROWS}) r(i)"
-                ))
-                .unwrap();
+            connection.query(&format!("CREATE TABLE t AS {query}")).unwrap();
             connection.query("CHECKPOINT").unwrap();
         }
         let db = Database::open(&path, false).unwrap();
@@ -92,5 +94,47 @@ fn a_self_insert_in_a_transaction_reads_what_the_transaction_did_before_it() {
         assert_eq!(numbers(connection, INSERTED), [2 * expected[0], 2 * expected[1]]);
         connection.query("ROLLBACK").unwrap();
         assert_eq!(numbers(connection, INSERTED), expected);
+    });
+}
+
+/// A scan marks the VARIANTs of a row group that is stored shredded as such, which it has to ask of the rows it started
+/// with: here four row groups in the file and the transaction's rows after them, whose last group the INSERT adds to
+/// and writes out of memory while the scan is still to read it. The plan of an INSERT extracts fields above the scan
+/// for now; if they come to be pushed into it, the query of fields alone reads them by row group, apart from the column.
+#[test]
+fn a_self_insert_of_a_variant_and_its_field_reads_the_rows_from_before_it() {
+    const STORED: i64 = 4 * 122_880;
+    const ADDED: i64 = 130_000;
+    let rows = |from: i64, to: i64| {
+        format!(
+            "SELECT i, (i % 7)::TINYINT AS k, {{'a': i, 'b': 'x' || i}}::VARIANT AS v FROM range({from}, {to}) r(i)"
+        )
+    };
+    // of the rows inserted: how many, the sum of their `i`, and how many have another `i` in their VARIANT
+    let inserted = "SELECT count(*), sum(i)::BIGINT, count(*) FILTER (WHERE v.a::BIGINT IS DISTINCT FROM i \
+                    OR v.b::VARCHAR IS DISTINCT FROM 'x' || i) FROM t WHERE k = 9";
+    let total = STORED + ADDED;
+    on_stored_table_of("variant", &rows(0, STORED), |connection| {
+        for (select, expected) in [
+            // only the fields
+            (
+                "SELECT v.a::BIGINT, 9, {'a': v.a::BIGINT, 'b': v.b::VARCHAR}::VARIANT FROM t",
+                [total, total * (total - 1) / 2, 0],
+            ),
+            ("SELECT i, 9, v FROM t", [total, total * (total - 1) / 2, 0]),
+            (
+                "SELECT v.a::BIGINT, 9, v FROM t WHERE i >= 1000",
+                [total - 1000, total * (total - 1) / 2 - 1000 * 999 / 2, 0],
+            ),
+        ] {
+            connection.query("BEGIN").unwrap();
+            connection
+                .query(&format!("INSERT INTO t {}", rows(STORED, total)))
+                .unwrap();
+            connection.query(&format!("INSERT INTO t {select}")).unwrap();
+            assert_eq!(numbers(connection, inserted), expected, "{select}");
+            connection.query("ROLLBACK").unwrap();
+            assert_eq!(numbers(connection, "SELECT count(*) FROM t"), [STORED]);
+        }
     });
 }
