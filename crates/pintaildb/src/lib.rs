@@ -213,6 +213,17 @@ impl Database {
         Arc::ptr_eq(&self.instance, &other.instance)
     }
 
+    /// `count` workers in this process for the fragments of queries on this database (`docs/DISTRIBUTED.md` §7),
+    /// each running a fragment on `threads` threads: a connection given them with [`Connection::set_workers`] sends
+    /// them each fragment it can as an envelope, which they read and run apart from it.
+    pub fn local_workers(
+        &self,
+        count: usize,
+        threads: usize,
+    ) -> pintaildb_core::execution::exchange::workers::LocalWorkers {
+        self.instance.local_workers(count, threads)
+    }
+
     pub fn connect(&self) -> Result<Connection> {
         Ok(Connection {
             context: ClientContext::new(self.instance.clone()),
@@ -527,6 +538,15 @@ impl Connection {
     /// backup through `ATTACH`; SQL cannot reach it, and other connections keep the database's `allowed_paths`.
     pub fn allow_path(&mut self, path: &str) {
         self.context.allow_path(path);
+    }
+
+    /// Sends the fragments of this connection's queries to `workers` (`docs/DISTRIBUTED.md` §7), or, with none, runs
+    /// them in this process. [`Database::local_workers`] makes workers in this process.
+    pub fn set_workers(
+        &mut self,
+        workers: Option<std::sync::Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>,
+    ) {
+        self.context.set_workers(workers);
     }
 
     /// The current value of setting `name` for this connection (`current_setting`), or `None` for no such setting.

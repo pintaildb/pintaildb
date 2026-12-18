@@ -1,6 +1,7 @@
 //! `pintaildb-server`: serves PintailDB databases over the Postgres wire protocol.
 
 use clap::{Parser, Subcommand};
+use pintaildb_cluster::{SecurityOptions, TlsFiles};
 use pintaildb_server::config::{LogFormat, LogLevel};
 use pintaildb_server::{Config, Server, config};
 use std::io::{BufRead, Read, Write};
@@ -37,6 +38,36 @@ enum Command {
         #[arg(long)]
         address: Option<SocketAddr>,
     },
+    /// Runs the fragments of queries that a cluster's coordinator sends (experimental). The secret of the cluster is
+    /// read from the environment variable PINTAILDB_CLUSTER_SECRET. Without TLS, every address has to be a loopback one.
+    // not in the help until a server can be a coordinator
+    #[command(hide = true)]
+    Worker {
+        /// Where the coordinator listens for workers.
+        #[arg(long)]
+        coordinator: SocketAddr,
+        /// Where the worker listens; port 0 takes a free one.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+        /// Where the other processes of the cluster call this worker, if not where it listens (`--listen 0.0.0.0:...`).
+        #[arg(long)]
+        advertise: Option<SocketAddr>,
+        /// The certificate of the cluster's own CA (PEM), which turns TLS on.
+        #[arg(long, value_name = "FILE", requires_all = ["tls_cert", "tls_key"])]
+        tls_ca: Option<PathBuf>,
+        /// This worker's certificate, for TLS servers and clients, signed by that CA (PEM).
+        #[arg(long, value_name = "FILE", requires = "tls_ca")]
+        tls_cert: Option<PathBuf>,
+        /// The private key of that certificate (PEM).
+        #[arg(long, value_name = "FILE", requires = "tls_ca")]
+        tls_key: Option<PathBuf>,
+        /// The name the certificates of the cluster are for (default: the address each process is called at).
+        #[arg(long, value_name = "NAME", requires = "tls_ca")]
+        tls_name: Option<String>,
+        /// The most threads each fragment runs on (default: as many as the machine has cores).
+        #[arg(long)]
+        threads: Option<std::num::NonZeroUsize>,
+    },
     /// Reads a password from standard input and prints the `[[users]]` entry that lets `name` log in with it.
     HashPassword {
         /// The user's name.
@@ -51,6 +82,24 @@ fn main() {
     let args = Args::parse();
     let result = match args.command {
         Command::Serve { config } => serve(&config),
+        Command::Worker {
+            coordinator,
+            listen,
+            advertise,
+            tls_ca,
+            tls_cert,
+            tls_key,
+            tls_name,
+            threads,
+        } => {
+            let tls = tls_ca.zip(tls_cert).zip(tls_key).map(|((ca, cert), key)| TlsFiles {
+                ca,
+                cert,
+                key,
+                name: tls_name,
+            });
+            worker(coordinator, listen, advertise, tls, threads)
+        }
         Command::HashPassword { name, databases } => hash_password(&name, databases),
         Command::Healthcheck { config, address } => healthcheck(config.as_deref(), address),
     };
@@ -58,6 +107,31 @@ fn main() {
         eprintln!("pintaildb-server: {error}");
         std::process::exit(1);
     }
+}
+
+/// The environment variable a worker reads the secret of its cluster from: arguments show in the list of processes.
+const CLUSTER_SECRET: &str = "PINTAILDB_CLUSTER_SECRET";
+
+fn worker(
+    coordinator: SocketAddr,
+    listen: SocketAddr,
+    advertise: Option<SocketAddr>,
+    tls: Option<TlsFiles>,
+    threads: Option<std::num::NonZeroUsize>,
+) -> Result<(), String> {
+    init_logging(&config::Log::default());
+    let secret = std::env::var(CLUSTER_SECRET).map_err(|_| format!("{CLUSTER_SECRET} is not set"))?;
+    let options = pintaildb_cluster::WorkerOptions {
+        coordinator,
+        listen,
+        advertise,
+        security: SecurityOptions { secret, tls },
+        threads: threads
+            .or_else(|| std::thread::available_parallelism().ok())
+            .map_or(1, |threads| threads.get()),
+    };
+    pintaildb_cluster::run_worker(options, |address| tracing::info!("a worker, listening on {address}"))
+        .map_err(|error| error.to_string())
 }
 
 fn serve(path: &Path) -> Result<(), String> {
