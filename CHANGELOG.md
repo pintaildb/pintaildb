@@ -4,6 +4,10 @@
 
 ### Server
 
+- Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
+  than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
+  need no keys: they read S3 with URLs that the server signs for each object with the secret of the user's session.
+  `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
   on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
@@ -44,6 +48,7 @@
   The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
   restarted server does not read them from object storage again. The database's write-ahead log is kept there too,
   and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
+  Several processes may share the folder: `remote_block_cache_max_size` is the limit of all of them together.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
