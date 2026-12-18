@@ -1294,11 +1294,7 @@ impl OutputCache {
     }
 
     fn append(&mut self, output: &DataChunk) {
-        let cache = self.chunk.get_or_insert_with(|| {
-            let mut chunk = DataChunk::with_capacity(&output.types(), pintaildb_common::STANDARD_VECTOR_SIZE);
-            chunk.set_len(0);
-            chunk
-        });
+        let cache = self.chunk.get_or_insert_with(|| DataChunk::with_room(&output.types()));
         let rows = cache.len();
         for (column, source) in cache.columns_mut().iter_mut().zip(output.columns()) {
             column.copy_range_from(
