@@ -141,6 +141,7 @@ Every source file, by module.
 | `src/memory_tag.rs` | `MemoryTag`, what buffer-pool memory is used for, `MemoryInformation` and the `MemoryUsage` trait behind `pintaildb_memory()`. |
 | `src/path.rs` | `Path`: a path parsed into scheme, authority, anchor and normalized segments, with `join` and `to_path_string`. |
 | `src/render_width.rs` | `render_width`, `char_width` and `next_grapheme_cluster`: display widths and grapheme clusters for the box renderers. |
+| `src/serde_impls.rs` | The serde form of `LogicalType`, `Value` (their storage encoding) and `DataChunk` (its types and a frame of the chunk codec), for plan fragments. |
 | `src/serializer.rs` | `BinarySerializer` and its deserializer, the `Serialize`, `Deserialize` and `EnumNames` traits, and `SerializationOptions`, for binary and JSON serialization of plans and storage metadata. |
 | `src/serializer/tests.rs` | Tests of the serializer. |
 | `src/sort_key.rs` | `OrderModifiers` (`OrderType`, `NullOrder`) and `RowKey`, the byte-comparable sort and group keys of rows, with `RowKeyMap`, `RowKeySet` and `RowKeyBuffer`. |

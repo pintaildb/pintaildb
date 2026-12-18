@@ -753,6 +753,17 @@ impl LogicalType {
         self
     }
 
+    /// A state of [`Self::aggregate_state_of`] resolved to this overload of its function, giving `result`.
+    pub fn with_state_resolution(mut self, overload: u32, result: LogicalType) -> Self {
+        if let Some(info) = self.info.as_mut()
+            && let Some(state) = Arc::make_mut(info).state.as_mut()
+        {
+            state.overload = overload;
+            state.result = result;
+        }
+        self
+    }
+
     /// A state of an ordered aggregate: the buffered rows, sorted by these keys when the state is finalized.
     pub fn with_state_orders(mut self, orders: Vec<StateOrder>) -> Self {
         if let Some(info) = self.info.as_mut()

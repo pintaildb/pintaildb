@@ -4657,6 +4657,10 @@ const PARTITIONED_MERGE_GROUPS: usize = 10_000;
 /// double its entries first.
 const SINK_GROUPS: usize = (1 << 16) - STANDARD_VECTOR_SIZE;
 
+/// From how many groups a thread's table that may flush gives its state lists room for [`SINK_GROUPS`] at once, rather
+/// than growing them by doubling: a table of a few thousand groups keeps lists of its own size.
+const SIZED_LIST_FROM: usize = 8192;
+
 /// How many partitions the groups of a thread's table go into when they leave it, a power of two: many, so that
 /// a partition's table in the merge stays small enough for the caches and threads that are slower (efficiency cores)
 /// take fewer of them, as C++ grows its radix bits up to `MAXIMUM_FINAL_SINK_RADIX_BITS` as partitions fill.
@@ -6166,6 +6170,17 @@ impl PhysicalAggregate {
             // sums say what they take; for the others, an estimate per group
             let size = table.size_in_bytes();
             let listed_before: usize = state.states.iter().filter_map(StateList::listed_bytes).sum();
+            // a thread's table that got this far fills up, as most do once they pass a few thousand groups: its lists
+            // take room for all the groups it holds before it goes out now, where doubling them up to there copied
+            // each one five times more (TPC-DS Q78 at 8 threads: 118 MB of sums copied per run). After a flush the
+            // fresh lists have that room already
+            if state.may_flush && !state.full && state.group_count > SIZED_LIST_FROM {
+                for states in &mut state.states {
+                    if states.capacity() < SINK_GROUPS {
+                        states.reserve_exact(SINK_GROUPS + STANDARD_VECTOR_SIZE - states.len());
+                    }
+                }
+            }
             for (states, aggregate) in state.states.iter_mut().zip(&self.aggregates) {
                 states.resize(state.group_count, aggregate.function.kind);
             }

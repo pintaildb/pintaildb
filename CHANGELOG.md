@@ -32,6 +32,11 @@
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
+- The external file cache follows what HTTP and S3 servers say of caching (`Cache-Control`, `Expires`), as C++ does:
+  a file without an ETag or `Last-Modified` is kept while the server says it is fresh (before, every query read it
+  again), and an answer marked `no-store`, `no-cache` or `private`, or one that varies by a header in
+  `extra_http_headers`, is not kept. Setting `enable_external_file_cache = true`, or `validate_external_file_cache =
+  'NO_VALIDATION'`, ignores what servers say.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -74,6 +79,34 @@
 
 ### Performance
 
+- A grouped aggregate on several threads copies its sums less. A thread's table whose groups pass 8,192 gives
+  each list of states room for all the groups the table holds before it goes out, where the lists grew by
+  doubling and were copied each time. TPC-DS Q78 at 8 threads: 10% less time, 7% fewer cycles and 60% fewer page
+  faults; Q4 unchanged (phase 715).
+- A grouped aggregate copies its sums less as they grow. Past a megabyte, the list of a thread's sums or counts moves
+  to a block of its own of 32 MiB, which Linux grows in place rather than copying, and whose pages take memory only
+  once written. TPC-DS SF1 Q78 at 1 thread: 11% fewer cycles; all 99 queries within 1% (phase 714).
+- A hash join builds faster on keys that are mostly distinct, as those of a key column. A build on one thread of keys
+  other than one integer column puts its keys in the 64 partitions of their hash, as a parallel build does, so that
+  each partition's table fits in the caches; a partition whose keys all differ takes its rows in the order they came,
+  without counting and placing them again; and each key is hashed once, when it is made, and keeps its hash to the
+  partition's table. A join of 600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread;
+  TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer (phase 696).
+- A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
+  dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
+  TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
+- A join on one integer key whose build keys are each unique (a foreign key probing its primary key) takes less
+  time again. A vector of a scan's chunk reads its part's values where they are, not a copy of them, until something
+  writes to it. The join filter's bits for keys in order are set a word at a time, not a key at a time. The probe
+  looks up a block of keys at once and no longer writes the probe rows where every row matches. SF1, one thread:
+  `orders` with `customer` 5.5 to 4.4 ms, level with DuckDB 2.0.1 (4.4); `partsupp` with `part` 3.9 to 3.3 ms
+  (4.4); `lineitem` with `orders` 48 to 43 ms (152); TPC-H unchanged (phase 712).
+- The build side of a join on one integer key takes less time. Its keys go straight into a list of integers, with
+  no key or partition made for each row. A build whose keys are all different (a primary key) skips the step that
+  puts the rows of each key together. The join filter finds the smallest and largest key in one pass, not three. A
+  probe on such a key reads flat keys without NULLs with no per-row checks. SF1, one thread: `partsupp` with `part`
+  6.9 to 4.3 ms (DuckDB 2.0.1: 4.4), `orders` with `customer` 8.1 to 5.5 ms (4.5), `lineitem` with `orders` 70 to
+  47 ms (152); TPC-H Q14 −19%, Q3 −8%, all 22 queries −2% (phase 711).
 - An INNER join on one integer key whose build rows each have their own key (a primary key) finds each row's match
   with one read of an array however large the build side is, where only builds of up to 65,536 keys did before.
   SF1, one thread: `lineitem` with `orders` 114 to 60 ms (DuckDB 2.0.1: 124), `partsupp` with `part` 13.4 to 6.6 ms,

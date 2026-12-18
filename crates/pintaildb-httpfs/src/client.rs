@@ -46,6 +46,10 @@ pub struct HttpParams {
     pub stats: Stats,
     /// `HTTPParams::logger`: where each attempt is logged (`HTTPUtil::LogRequest`)
     pub logger: Logger,
+    /// `override_response_cache_policy`: what servers say of caching their answers (`Cache-Control`, `Expires`) is
+    /// ignored, as the client asked to cache them (`enable_external_file_cache` set, or
+    /// `validate_external_file_cache = NO_VALIDATION`)
+    pub override_response_cache_policy: bool,
 }
 
 /// An HTTP proxy (`http_proxy`, `http_proxy_username`, `http_proxy_password`): plain HTTP requests go to it in
@@ -191,6 +195,7 @@ impl Default for HttpParams {
             proxy: None,
             stats: Stats::default(),
             logger: Logger::default(),
+            override_response_cache_policy: false,
         }
     }
 }

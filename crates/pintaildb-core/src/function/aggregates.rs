@@ -9,6 +9,7 @@
 use super::cast::{int_to_double, uhuge_to_double};
 use super::holistic::{Holistic, finish};
 use super::holistic_states::{Dev, is_deviation};
+use pintaildb_common::alloc::{grow_list, list_bytes};
 use pintaildb_common::comparison::DuckOrd;
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
@@ -21,7 +22,7 @@ use std::fmt;
 use std::sync::Arc;
 
 /// What an aggregate computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AggregateKind {
     CountStar,
     Count,
@@ -82,7 +83,7 @@ pub fn takes_totals(kind: AggregateKind) -> bool {
 }
 
 /// One overload of an aggregate function (`AggregateFunction`).
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct AggregateFunction {
     pub name: String,
     pub arguments: Vec<LogicalType>,
@@ -91,6 +92,7 @@ pub struct AggregateFunction {
     /// `EXPORT_STATE`: the result is the state, of this type
     pub export: Option<LogicalType>,
     /// the callbacks of a user-defined aggregate ([`AggregateKind::User`])
+    #[serde(with = "crate::planner::fragment::none")]
     pub user: Option<super::udf::UserAggregate>,
     /// a `sum_no_overflow` that statistics proved fits in an `int64_t` (`SumPropagateStats`): its
     /// partial sums do too, so it adds in 64 bits and checks nothing
@@ -1675,7 +1677,7 @@ impl StateList {
     /// of theirs is elsewhere. `None` for a list of [`AggregateState`]s, which may keep values apart.
     pub fn listed_bytes(&self) -> Option<usize> {
         fn bytes<T>(list: &Vec<T>) -> usize {
-            list.capacity() * std::mem::size_of::<T>()
+            list_bytes(list)
         }
         match self {
             Self::Counts(list) => Some(bytes(list)),
@@ -1702,6 +1704,11 @@ impl StateList {
         each_list!(self, list => list.reserve(additional))
     }
 
+    /// How many states it has room for.
+    pub fn capacity(&self) -> usize {
+        each_list!(self, list => list.capacity())
+    }
+
     pub fn reserve_exact(&mut self, additional: usize) {
         each_list!(self, list => list.reserve_exact(additional))
     }
@@ -1717,14 +1724,19 @@ impl StateList {
 
     /// `len` states, those past the ones it has the initial state of `kind`.
     pub fn resize(&mut self, len: usize, kind: AggregateKind) {
+        /// grows past a megabyte into a block that is not copied as it grows ([`grow_list`])
+        fn grow<T: Clone>(list: &mut Vec<T>, len: usize, value: T) {
+            grow_list(list, len);
+            list.resize(len, value);
+        }
         match self {
-            Self::Counts(counts) => counts.resize(len, 0),
-            Self::IntegerSums(sums) => sums.resize(len, IntegerSum::default()),
-            Self::NarrowSums(sums) => sums.resize(len, IntegerSum::default()),
-            Self::DoubleSums(sums) => sums.resize(len, DoubleSum::default()),
-            Self::Extremes(keys, _) => keys.resize(len, None),
-            Self::Bests(list, _) => each_best!(list, rows => rows.resize(len, BestRow::default())),
-            Self::States(states) => states.resize(len, kind.initial_state()),
+            Self::Counts(counts) => grow(counts, len, 0),
+            Self::IntegerSums(sums) => grow(sums, len, IntegerSum::default()),
+            Self::NarrowSums(sums) => grow(sums, len, IntegerSum::default()),
+            Self::DoubleSums(sums) => grow(sums, len, DoubleSum::default()),
+            Self::Extremes(keys, _) => grow(keys, len, None),
+            Self::Bests(list, _) => each_best!(list, rows => grow(rows, len, BestRow::default())),
+            Self::States(states) => grow(states, len, kind.initial_state()),
         }
     }
 
