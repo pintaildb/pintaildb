@@ -452,6 +452,10 @@
 
 ### Fixes
 
+- A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
+  of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
+  Each join puts its columns under new names when it compresses them; the operators above now read the last join's
+  (phase 741).
 - A hash join, aggregate or sort gives the memory it holds back when it is done with, not only at the end of the
   query. The recursive part of a recursive CTE is planned again each round, so a recursive CTE with joins in it kept
   the builds of every round counted against `memory_limit`: a query of a few hundred rows (issue 15483's) ran out of
