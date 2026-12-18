@@ -114,6 +114,26 @@ pub struct S3 {
     pub credentials_file: Option<PathBuf>,
 }
 
+/// The text of the file `path` that `what` names, which holds credentials, so others must not be able to read it.
+pub fn private_file(what: &str, path: &Path) -> Result<String, String> {
+    let shown = path.display();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|error| format!("{what} {shown}: {error}"))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{what} {shown} may be read by others (mode {:o}): make it 0600",
+                mode & 0o777
+            ));
+        }
+    }
+    std::fs::read_to_string(path).map_err(|error| format!("{what} {shown}: {error}"))
+}
+
 /// The keys of [`S3`], as its `credentials_file` holds them.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,21 +170,7 @@ impl S3 {
             );
         };
         let shown = path.display();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)
-                .map_err(|error| format!("s3.credentials_file {shown}: {error}"))?
-                .permissions()
-                .mode();
-            if mode & 0o077 != 0 {
-                return Err(format!(
-                    "s3.credentials_file {shown} may be read by others (mode {:o}): make it 0600",
-                    mode & 0o777
-                ));
-            }
-        }
-        let text = std::fs::read_to_string(path).map_err(|error| format!("s3.credentials_file {shown}: {error}"))?;
+        let text = private_file("s3.credentials_file", path)?;
         toml::from_str(&text)
             .map(Some)
             .map_err(|error| format!("s3.credentials_file {shown}: {error}"))

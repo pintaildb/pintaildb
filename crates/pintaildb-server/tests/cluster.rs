@@ -6,6 +6,7 @@ use pintaildb::{Connection, Database};
 use pintaildb_cluster::{Cluster, SecurityOptions, TlsFiles};
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
 use pintaildb_core::execution::exchange::workers::Workers;
+use pintaildb_httpfs::test_server::{S3Credentials, TestServer};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -49,7 +50,11 @@ impl WorkerProcess {
         command
             .args(["worker", "--threads", "2", "--coordinator", &coordinator.to_string()])
             .args(more)
-            .env("PINTAILDB_CLUSTER_SECRET", &security.secret);
+            .env("PINTAILDB_CLUSTER_SECRET", &security.secret)
+            // no credentials but those a test gives: not the environment's, nor the persistent secrets of a home
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env("HOME", std::env::temp_dir().join("pintaildb-cluster-no-home"));
         if let Some(tls) = &security.tls {
             command.arg("--tls-ca").arg(&tls.ca);
             command.arg("--tls-cert").arg(&tls.cert);
@@ -114,9 +119,13 @@ impl Drop for WorkerProcess {
 }
 
 fn cluster_with(workers: usize, security: &SecurityOptions) -> (Arc<Cluster>, Vec<WorkerProcess>) {
+    cluster_of(workers, security, &[])
+}
+
+fn cluster_of(workers: usize, security: &SecurityOptions, more: &[&str]) -> (Arc<Cluster>, Vec<WorkerProcess>) {
     let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), security).unwrap();
     let processes = (0..workers)
-        .map(|_| WorkerProcess::start(cluster.address(), security, &[]))
+        .map(|_| WorkerProcess::start(cluster.address(), security, more))
         .collect();
     assert!(
         cluster.wait_for_workers(workers, Duration::from_secs(60)),
@@ -394,7 +403,11 @@ fn files_are_read_here_when_a_worker_may_be_on_another_machine() {
     let own = SocketAddr::new(socket.local_addr().unwrap().ip(), 0).to_string();
     let security = tls("cluster", "cluster-ca", Some("pintaildb-cluster"));
     let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
-    let _worker = WorkerProcess::start(cluster.address(), &security, &["--listen", &own]);
+    let folder = Folder::new("elsewhere");
+    let server = object_store();
+    server.put("bucket/t.parquet", folder.parquet(0, 10_000));
+    let init = folder.private("init.sql", &s3_secret("s", &server, ""));
+    let _worker = WorkerProcess::start(cluster.address(), &security, &["--listen", &own, "--init", &init]);
     assert!(cluster.wait_for_workers(1, Duration::from_secs(60)));
     let mut connection = connection(&cluster);
     let file = std::env::temp_dir().join(format!("pintaildb-cluster-here-{}.csv", std::process::id()));
@@ -412,5 +425,181 @@ fn files_are_read_here_when_a_worker_may_be_on_another_machine() {
     .unwrap();
     assert_eq!(rows, [["0", "500"], ["1", "500"]]);
     assert!(cluster.fragments_sent() > 0);
+    // and so does what reads an object store
+    connection.query(&s3_secret("s", &server, "")).unwrap();
+    let sent = cluster.fragments_sent();
+    let sql = "SELECT g, count(*) FROM 's3://bucket/t.parquet' GROUP BY g";
+    let expected = run(&mut connection, sql).unwrap();
+    assert!(distributed(&mut connection, sql).unwrap() == expected);
+    assert!(cluster.fragments_sent() > sent);
     std::fs::remove_file(&file).unwrap();
+}
+
+/// A folder of a test, removed with it.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!("pintaildb-cluster-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        Self(folder)
+    }
+
+    /// The SQL file `name` of it, that its owner alone can read; its path.
+    fn private(&self, name: &str, sql: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let file = self.0.join(name);
+        std::fs::write(&file, sql).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        file.to_str().unwrap().to_string()
+    }
+
+    /// A Parquet file of `rows` rows from `first`, in several row groups.
+    fn parquet(&self, first: usize, rows: usize) -> Vec<u8> {
+        let file = self.0.join(format!("{first}-{rows}.parquet"));
+        let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+        connection
+            .query(&format!(
+                "COPY (SELECT i, i % 7 AS g FROM range({first}, {}) r(i)) TO '{}' (ROW_GROUP_SIZE 4096)",
+                first + rows,
+                file.display()
+            ))
+            .unwrap();
+        std::fs::read(&file).unwrap()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An S3 that takes one key, whose requests have to be signed.
+fn object_store() -> TestServer {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "the-secret-key".into(),
+        region: "eu-west-1".into(),
+    });
+    server
+}
+
+/// Sets the ETag of an object, which the server gives every object alike otherwise.
+fn tag(server: &TestServer, object: &str, tag: &str) {
+    let mut tags = server.behaviour.etags.lock().unwrap();
+    tags.insert(format!("/{object}"), format!("\"{tag}\""));
+}
+
+fn s3_secret(name: &str, server: &TestServer, more: &str) -> String {
+    format!(
+        "CREATE SECRET {name} (TYPE s3, KEY_ID 'key', SECRET 'the-secret-key', REGION 'eu-west-1', \
+         ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'{more})",
+        server.port
+    )
+}
+
+#[test]
+fn workers_read_an_object_store_with_their_own_credentials() {
+    let folder = Folder::new("s3");
+    let server = object_store();
+    for part in 0..5 {
+        server.put(
+            &format!("bucket/t/{part}.parquet"),
+            folder.parquet(part * 10_000, 10_000),
+        );
+    }
+    server.put("bucket/g.csv", b"g,name\n0,zero\n1,one\n2,two\n3,three\n".to_vec());
+    // a listing takes several requests
+    server
+        .behaviour
+        .list_page_size
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let init = folder.private("init.sql", &s3_secret("of_the_worker", &server, ""));
+    let (cluster, _processes) = cluster_of(2, &plain(&secret()), &["--init", &init]);
+    let mut connection = connection(&cluster);
+    connection.query(&s3_secret("of_the_session", &server, "")).unwrap();
+    for sql in [
+        "SELECT g, count(*), sum(i) FROM 's3://bucket/t/*.parquet' GROUP BY g",
+        "SELECT name, count(*), sum(i) FROM 's3://bucket/t/*.parquet' JOIN 's3://bucket/g.csv' USING (g) GROUP BY name",
+        "SELECT i, count(*) FROM read_parquet(['s3://bucket/t/0.parquet', 's3://bucket/t/4.parquet']) GROUP BY i",
+    ] {
+        let expected = run(&mut connection, sql).unwrap();
+        let sent = cluster.fragments_sent();
+        assert!(
+            distributed(&mut connection, sql).unwrap() == expected,
+            "{sql}: other rows"
+        );
+        assert!(
+            cluster.fragments_sent() > sent,
+            "{sql}: its fragments went to the workers"
+        );
+    }
+    // an object that changes is looked at again
+    server.put("bucket/t/0.parquet", folder.parquet(100_000, 10_000));
+    tag(&server, "bucket/t/0.parquet", "v2");
+    let sql = "SELECT g, count(*), sum(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
+    let expected = run(&mut connection, sql).unwrap();
+    let sent = cluster.fragments_sent();
+    assert!(distributed(&mut connection, sql).unwrap() == expected);
+    assert!(cluster.fragments_sent() > sent);
+}
+
+#[test]
+fn files_the_workers_do_not_see_as_the_session_does_are_read_here() {
+    let folder = Folder::new("s3-others");
+    let (server, other) = (object_store(), object_store());
+    server.put("bucket/t.parquet", folder.parquet(0, 10_000));
+    server.put("bucket/private/t.parquet", folder.parquet(0, 10_000));
+    // the store the worker's secret names has another object by the same name
+    other.put("bucket/t.parquet", folder.parquet(5, 10_000));
+    tag(&other, "bucket/t.parquet", "of the other");
+    let sql = "SELECT g, count(*), sum(i) FROM 's3://bucket/t.parquet' GROUP BY g";
+    let elsewhere = folder.private("elsewhere.sql", &s3_secret("s", &other, ""));
+    for (what, more) in [
+        ("no credentials", vec![]),
+        ("another store", vec!["--init", elsewhere.as_str()]),
+    ] {
+        let (cluster, _processes) = cluster_of(1, &plain(&secret()), &more);
+        let mut connection = connection(&cluster);
+        connection.query(&s3_secret("s", &server, "")).unwrap();
+        let expected = run(&mut connection, sql).unwrap();
+        assert!(
+            distributed(&mut connection, sql).unwrap() == expected,
+            "{what}: other rows"
+        );
+        assert_eq!(cluster.fragments_sent(), 0, "{what}");
+    }
+    // the worker reads the bucket, but the session has a secret of its own for a part of it
+    let init = folder.private("init.sql", &s3_secret("s", &server, ""));
+    let (cluster, _processes) = cluster_of(1, &plain(&secret()), &["--init", &init]);
+    let mut connection = connection(&cluster);
+    connection.query(&s3_secret("s", &server, "")).unwrap();
+    connection
+        .query(&s3_secret("p", &server, ", SCOPE 's3://bucket/private'"))
+        .unwrap();
+    let both = "SELECT g, count(*) FROM read_parquet(['s3://bucket/t.parquet', 's3://bucket/private/t.parquet']) \
+                GROUP BY g";
+    let expected = run(&mut connection, both).unwrap();
+    assert!(distributed(&mut connection, both).unwrap() == expected);
+    assert_eq!(cluster.fragments_sent(), 0);
+    assert!(distributed(&mut connection, sql).is_ok());
+    assert!(cluster.fragments_sent() > 0);
+}
+
+#[test]
+fn the_sql_a_worker_starts_with_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new("init");
+    let nowhere: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let sql = "CREATE SECRET s (TYPE s3, SECRET 'the-secret-key', NO_SUCH_OPTION 1)";
+    let init = folder.private("wrong.sql", sql);
+    let said = WorkerProcess::start(nowhere, &plain(&secret()), &["--init", &init]).fails();
+    assert!(said.contains("the SQL the worker starts with failed"), "{said}");
+    assert!(!said.contains("the-secret-key"), "{said}");
+    std::fs::set_permissions(&init, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let said = WorkerProcess::start(nowhere, &plain(&secret()), &["--init", &init]).fails();
+    assert!(said.contains("may be read by others"), "{said}");
 }

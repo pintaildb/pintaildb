@@ -11,8 +11,40 @@ pub const REGISTER: &str = "pintaildb.register";
 pub const HEARTBEAT: &str = "pintaildb.heartbeat";
 /// The action that runs a worker's share of a cut: [`Run`], answered by [`Outcome`] once it has ended.
 pub const RUN: &str = "pintaildb.run";
-/// the action the coordinator calls a worker with before it takes it: without a body, and an empty answer
-pub const PING: &str = "ping";
+/// The action the coordinator calls a worker with before it takes it: without a body, and an empty answer
+pub const PING: &str = "pintaildb.ping";
+/// The action that asks a worker what it finds of remote files: [`Look`], answered by [`Looked`].
+pub const LOOK: &str = "pintaildb.look";
+
+/// Remote files for a worker to open, with the credentials it has.
+#[derive(Clone, PartialEq, Message)]
+pub struct Look {
+    #[prost(string, repeated, tag = "1")]
+    pub paths: Vec<String>,
+}
+
+/// What a worker found, for each path of a [`Look`].
+#[derive(Clone, PartialEq, Message)]
+pub struct Looked {
+    #[prost(message, repeated, tag = "1")]
+    pub files: Vec<Seen>,
+}
+
+/// A remote file as a process finds it.
+#[derive(Clone, PartialEq, Message)]
+pub struct Seen {
+    #[prost(uint64, tag = "1")]
+    pub size: u64,
+    /// its version tag (the ETag), or nothing
+    #[prost(string, tag = "2")]
+    pub version: String,
+    /// in microseconds since 1970
+    #[prost(int64, optional, tag = "3")]
+    pub last_modified: Option<i64>,
+    /// why it was not found, or nothing
+    #[prost(string, tag = "4")]
+    pub error: String,
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Register {

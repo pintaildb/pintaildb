@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use pintaildb_cluster::{SecurityOptions, TlsFiles};
-use pintaildb_server::config::{LogFormat, LogLevel};
+use pintaildb_server::config::{LogFormat, LogLevel, private_file};
 use pintaildb_server::{Config, Server, config};
 use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -64,6 +64,11 @@ enum Command {
         /// The name the certificates of the cluster are for (default: the address each process is called at).
         #[arg(long, value_name = "NAME", requires = "tls_ca")]
         tls_name: Option<String>,
+        /// A file of SQL the worker runs as it starts, such as CREATE SECRET, for the object stores it reads, and SET.
+        /// Only its owner may be able to read it (0600). Without one, the worker has the credentials of its
+        /// environment (AWS_ACCESS_KEY_ID, ...) and the persistent secrets of its user.
+        #[arg(long, value_name = "FILE")]
+        init: Option<PathBuf>,
         /// The most threads each fragment runs on (default: as many as the machine has cores).
         #[arg(long)]
         threads: Option<std::num::NonZeroUsize>,
@@ -90,6 +95,7 @@ fn main() {
             tls_cert,
             tls_key,
             tls_name,
+            init,
             threads,
         } => {
             let tls = tls_ca.zip(tls_cert).zip(tls_key).map(|((ca, cert), key)| TlsFiles {
@@ -98,7 +104,7 @@ fn main() {
                 key,
                 name: tls_name,
             });
-            worker(coordinator, listen, advertise, tls, threads)
+            worker(coordinator, listen, advertise, tls, init.as_deref(), threads)
         }
         Command::HashPassword { name, databases } => hash_password(&name, databases),
         Command::Healthcheck { config, address } => healthcheck(config.as_deref(), address),
@@ -117,6 +123,7 @@ fn worker(
     listen: SocketAddr,
     advertise: Option<SocketAddr>,
     tls: Option<TlsFiles>,
+    init: Option<&Path>,
     threads: Option<std::num::NonZeroUsize>,
 ) -> Result<(), String> {
     init_logging(&config::Log::default());
@@ -126,6 +133,7 @@ fn worker(
         listen,
         advertise,
         security: SecurityOptions { secret, tls },
+        init: init.map(|path| private_file("--init", path)).transpose()?,
         threads: threads
             .or_else(|| std::thread::available_parallelism().ok())
             .map_or(1, |threads| threads.get()),

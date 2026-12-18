@@ -748,8 +748,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
     the left row's columns is an UNNEST over the left side, each projection below the top one passing the left
     side's columns on after its own (`ResolveDelimSlots` through multi-projection paths,
     `lateral_unnest_intermediate_projection`)
-  - [ ] what the 4 still need: EXPLAIN of lateral domain filters (`lateral_domain_filter_shapes`,
-    `lateral_nested_domain_filter`, which times out), the correlation key plan of a correlated aggregate
+  - [ ] what the 3 still need: EXPLAIN of lateral domain filters (`lateral_domain_filter_shapes`),
+    the correlation key plan of a correlated aggregate
     (`test_correlated_aggregate_correlation_key_plan`), `TRY` of a subquery planned with HAS_ERROR
     (`test_try_subquery`)
 - [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 10 failing; phase 537)
