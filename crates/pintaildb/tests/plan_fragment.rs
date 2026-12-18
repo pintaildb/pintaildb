@@ -82,6 +82,57 @@ fn plans_read_back_from_their_fragments_give_the_same_rows() {
 }
 
 #[test]
+fn file_scans_read_back_from_their_fragments() {
+    let dir = std::env::temp_dir().join(format!("pintaildb-plan-fragment-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("CREATE TABLE t AS SELECT i AS id, i % 4 AS g, chr(97 + i % 5) || i AS s FROM range(300) r(i)")
+        .unwrap();
+    for (part, low, high) in [(1, 0, 150), (2, 150, 300)] {
+        for format in ["parquet", "csv", "json"] {
+            let file = path(&format!("part{part}.{format}"));
+            connection
+                .query(&format!(
+                    "COPY (SELECT * FROM t WHERE id >= {low} AND id < {high}) TO '{file}' (FORMAT {format})"
+                ))
+                .unwrap();
+        }
+    }
+    let glob = |format: &str| path(&format!("part*.{format}"));
+    let queries = [
+        format!("SELECT * FROM read_parquet('{}')", glob("parquet")),
+        format!(
+            "SELECT g, count(*), max(s) FROM '{}' WHERE id > 20 GROUP BY g",
+            glob("parquet")
+        ),
+        format!(
+            "SELECT id, filename LIKE '%part2%' FROM read_parquet('{}', filename = true) WHERE g = 1",
+            glob("parquet")
+        ),
+        format!("SELECT * FROM read_csv('{}') WHERE s LIKE 'b%'", glob("csv")),
+        format!(
+            "SELECT g, sum(id) FROM read_csv_auto('{}', union_by_name = true) GROUP BY g",
+            glob("csv")
+        ),
+        format!(
+            "SELECT id, s FROM read_json('{}') ORDER BY id DESC LIMIT 7",
+            glob("json")
+        ),
+        format!(
+            "SELECT p.id, c.s FROM '{}' p JOIN read_csv('{}') c USING (id) WHERE p.g = 2",
+            glob("parquet"),
+            glob("csv")
+        ),
+    ];
+    let not_read: Vec<&String> = queries.iter().filter(|sql| !check(&mut connection, sql)).collect();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(not_read.is_empty(), "plans the format could not hold: {not_read:#?}");
+}
+
+#[test]
 fn a_plan_the_format_cannot_hold_runs_as_it_is() {
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();

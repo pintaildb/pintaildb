@@ -23,7 +23,7 @@ use std::sync::Arc;
 const CHUNK_ROWS: usize = pintaildb_common::STANDARD_VECTOR_SIZE;
 
 /// What `read_csv` was told (`CSVReaderOptions`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CsvReadOptions {
     pub delimiter: Option<Vec<u8>>,
     pub quote: Option<Option<u8>>,
@@ -237,7 +237,7 @@ pub fn hive_value(path: &str, key: &str, ty: &LogicalType) -> Result<Value> {
 }
 
 /// A file of a scan, with where its columns go.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CsvFile {
     pub path: String,
     pub dialect: Dialect,
@@ -253,13 +253,13 @@ pub struct CsvFile {
 }
 
 /// The files of a CSV scan (`MultiFileList`), found as the scan asks for them, and how each is laid out.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CsvFiles {
     list: crate::execution::multi_file::FileList,
     layout: CsvLayout,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum CsvLayout {
     /// every file as the first, which the scan sniffs again as it opens it (`CSVFileScan`)
     Same(CsvFile),
@@ -370,7 +370,7 @@ impl CsvFiles {
 }
 
 /// What the binder found out, and what the scan needs.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct CsvScanData {
     /// the function called (`read_csv`, `read_csv_auto`), which EXPLAIN names
     pub function_name: String,
@@ -399,10 +399,12 @@ pub struct CsvScanData {
     pub filename: bool,
     /// the virtual columns, after the rest
     pub virtual_columns: Vec<crate::execution::multi_file::VirtualColumn>,
-    /// where rejected rows go (`store_rejects`)
+    /// where rejected rows go (`store_rejects`): a fragment has none, as its scan would write to the catalog
+    #[serde(with = "crate::planner::fragment::none")]
     pub rejects: Option<CsvRejects>,
     /// the bytes of the first file that sniffing read, for the first scan (the CSV reader keeps
     /// the handle it sniffed with)
+    #[serde(skip)]
     pub first_data: std::sync::Mutex<Option<Arc<Vec<u8>>>>,
     /// the columns of `output_types` the scan outputs, in order (`column_ids`); `None` for all.
     /// The others are not converted, so their values cannot fail.
