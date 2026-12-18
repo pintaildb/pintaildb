@@ -30,7 +30,7 @@ mod tests;
 pub mod workers;
 
 pub use compression::{CompressionChoice, StreamCompression};
-pub use memory::InMemoryTransport;
+pub use memory::{InMemoryTransport, is_echo};
 pub use operators::{PhysicalExchangeSink, PhysicalExchangeSource};
 
 use super::interrupt;

@@ -37,6 +37,21 @@ enum Command {
         #[arg(long)]
         address: Option<SocketAddr>,
     },
+    /// Runs the fragments of queries that a cluster's coordinator sends (experimental). The secret of the cluster is
+    /// read from the environment variable PINTAILDB_CLUSTER_SECRET.
+    // not in the help until a server can be a coordinator
+    #[command(hide = true)]
+    Worker {
+        /// Where the coordinator listens for workers: an address of this machine.
+        #[arg(long)]
+        coordinator: SocketAddr,
+        /// Where the worker listens: a loopback address; port 0 takes a free one.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: SocketAddr,
+        /// The most threads each fragment runs on (default: as many as the machine has cores).
+        #[arg(long)]
+        threads: Option<std::num::NonZeroUsize>,
+    },
     /// Reads a password from standard input and prints the `[[users]]` entry that lets `name` log in with it.
     HashPassword {
         /// The user's name.
@@ -51,6 +66,11 @@ fn main() {
     let args = Args::parse();
     let result = match args.command {
         Command::Serve { config } => serve(&config),
+        Command::Worker {
+            coordinator,
+            listen,
+            threads,
+        } => worker(coordinator, listen, threads),
         Command::HashPassword { name, databases } => hash_password(&name, databases),
         Command::Healthcheck { config, address } => healthcheck(config.as_deref(), address),
     };
@@ -58,6 +78,24 @@ fn main() {
         eprintln!("pintaildb-server: {error}");
         std::process::exit(1);
     }
+}
+
+/// The environment variable a worker reads the secret of its cluster from: arguments show in the list of processes.
+const CLUSTER_SECRET: &str = "PINTAILDB_CLUSTER_SECRET";
+
+fn worker(coordinator: SocketAddr, listen: SocketAddr, threads: Option<std::num::NonZeroUsize>) -> Result<(), String> {
+    init_logging(&config::Log::default());
+    let secret = std::env::var(CLUSTER_SECRET).map_err(|_| format!("{CLUSTER_SECRET} is not set"))?;
+    let options = pintaildb_cluster::WorkerOptions {
+        coordinator,
+        listen,
+        secret,
+        threads: threads
+            .or_else(|| std::thread::available_parallelism().ok())
+            .map_or(1, |threads| threads.get()),
+    };
+    pintaildb_cluster::run_worker(options, |address| tracing::info!("a worker, listening on {address}"))
+        .map_err(|error| error.to_string())
 }
 
 fn serve(path: &Path) -> Result<(), String> {

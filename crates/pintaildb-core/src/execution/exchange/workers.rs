@@ -9,15 +9,15 @@
 //! in this process, on threads of their own, which get nothing of the coordinator's but the bytes.
 
 use super::{
-    ExchangeId, ExchangeLocation, ExchangeTransport, Fragment, Partitioning, PhysicalExchangeSink, run_fragments_in,
+    ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, Partitioning, PhysicalExchangeSink,
+    run_fragments_in,
 };
-use crate::catalog::TableCatalogEntry;
 use crate::execution::file_system::{StatementFiles, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
 use crate::execution::{create_physical, execute_plan_with};
 use crate::planner::envelope::{Capabilities, bind_placeholders, envelope_session, read_envelope};
 use crate::planner::fragment::{TableLookup, without_verification};
-use crate::planner::logical::ExchangePartitioning;
+use crate::planner::logical::{ExchangePartitioning, LogicalOperator};
 use pintaildb_common::Result;
 use pintaildb_common::interrupt::{InterruptState, with_state};
 use std::cell::RefCell;
@@ -29,14 +29,51 @@ pub trait Workers: Send + Sync + std::fmt::Debug {
     /// The transport the workers' exchanges are on, which the coordinator reads the gather from.
     fn transport(&self) -> Arc<dyn ExchangeTransport>;
 
-    /// The table the workers find by this name. A cut goes to them only where they find each table of it as the
-    /// coordinator planned it, the same entry: not a table changed in the coordinator's open transaction, say.
-    fn table(&self, catalog: &str, schema: &str, name: &str) -> Option<Arc<TableCatalogEntry>>;
+    /// Whether the workers can run a fragment with the plan `plan`: they find each table of it as the coordinator
+    /// planned it (not one changed in the coordinator's open transaction, say), and each file. A cut goes to them only
+    /// where they can run every fragment of it.
+    fn can_run(&self, plan: &LogicalOperator) -> bool;
 
-    /// Runs the envelopes `envelopes` at once, each on a worker, until each has ended. When one fails, the exchanges
-    /// `exchanges` fail too, so that the others stop; the first error is the result. `interrupt` is the query's
-    /// deadline and interrupt flag, which stop the workers' fragments as they stop the coordinator's.
-    fn run(&self, envelopes: &[Arc<[u8]>], exchanges: &[ExchangeId], interrupt: InterruptState) -> Result<()>;
+    /// Runs the fragments of `work` at once, each on a worker, until each has ended. When one fails, the others stop,
+    /// as do the readers of the gather; the first error is the result. `interrupt` is the query's deadline and
+    /// interrupt flag, which stop the workers' fragments as they stop the coordinator's.
+    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()>;
+}
+
+/// The fragments of one cut, for workers to run.
+#[derive(Debug)]
+pub struct Work {
+    /// which tells the exchanges of this cut from those of every other in this process
+    pub query: u64,
+    pub fragments: Vec<WorkFragment>,
+    /// the exchange that gathers the rows, which the coordinator reads
+    pub gather: u32,
+    /// every exchange of the cut, the gather too, with how it opens; the coordinator opened them on
+    /// [`Workers::transport`]
+    pub exchanges: Vec<(ExchangeId, ExchangeSpec)>,
+}
+
+impl Work {
+    /// How exchange `exchange` of the cut opens.
+    pub fn spec(&self, exchange: u32) -> Option<ExchangeSpec> {
+        self.exchanges
+            .iter()
+            .find(|(id, _)| id.exchange == exchange)
+            .map(|(_, spec)| *spec)
+    }
+}
+
+/// One copy of a fragment, for a worker to run.
+#[derive(Debug)]
+pub struct WorkFragment {
+    /// its envelope
+    pub bytes: Vec<u8>,
+    /// which of the copies of its fragment it is
+    pub copy: usize,
+    /// the exchange it writes
+    pub writes: u32,
+    /// the exchanges it reads, and which partition of each
+    pub reads: Vec<(u32, usize)>,
 }
 
 thread_local! {
@@ -78,11 +115,10 @@ pub(crate) fn partitioning_of(partitioning: ExchangePartitioning) -> Partitionin
     }
 }
 
-/// One worker: what it can run, where it finds tables and exchanges, and what its fragments run with.
+/// One worker: what it can run, where it finds tables, and what its fragments run with.
 pub struct Worker {
     pub capabilities: Capabilities,
     pub tables: TableLookup,
-    pub transport: Arc<dyn ExchangeTransport>,
     /// the threads each fragment runs on, or fewer where its query may use fewer
     pub threads: usize,
     /// the memory of one fragment's run
@@ -101,9 +137,15 @@ impl std::fmt::Debug for Worker {
 
 impl Worker {
     /// Runs the envelope `bytes` to its end: checks that this worker can, reads it in the session settings it
-    /// carries (the functions of a time zone bind in it), and runs its plan into the exchange it writes, stopped by
-    /// `interrupt`.
-    pub fn run_envelope(&self, bytes: &[u8], interrupt: InterruptState) -> Result<()> {
+    /// carries (the functions of a time zone bind in it), and runs its plan, stopped by `interrupt`. Its placeholders
+    /// read exchanges of `input`, and its rows go to the exchange it writes on `output`.
+    pub fn run_envelope(
+        &self,
+        bytes: &[u8],
+        input: &Arc<dyn ExchangeTransport>,
+        output: &Arc<dyn ExchangeTransport>,
+        interrupt: InterruptState,
+    ) -> Result<()> {
         self.capabilities.check(bytes)?;
         let session = envelope_session(bytes)?;
         let zone = session.zone()?;
@@ -119,20 +161,20 @@ impl Worker {
                 with_state(interrupt, || {
                     with_memory(memory, || {
                         let mut envelope = read_envelope(bytes, Arc::clone(&self.tables), &self.capabilities)?;
-                        let location = ExchangeLocation::bound(Arc::clone(&self.transport), envelope.query);
+                        let location = ExchangeLocation::bound(Arc::clone(input), envelope.query);
                         bind_placeholders(&mut envelope.plan, &location);
-                        let output = envelope.output;
+                        let writes = envelope.output;
                         let plan = envelope.plan;
                         let sink = PhysicalExchangeSink::new(
                             // the plan the coordinator prepared, which is not prepared again (split, given join filters)
                             without_verification(|| create_physical(plan)),
-                            Arc::clone(&self.transport),
+                            Arc::clone(output),
                             ExchangeId {
                                 query: envelope.query,
-                                exchange: output.exchange,
+                                exchange: writes.exchange,
                             },
-                            partitioning_of(output.partitioning),
-                            output.partitions,
+                            partitioning_of(writes.partitioning),
+                            writes.partitions,
                         );
                         execute_plan_with(&sink, threads)
                     })
@@ -175,21 +217,27 @@ impl Workers for LocalWorkers {
         Arc::clone(&self.transport)
     }
 
-    fn table(&self, catalog: &str, schema: &str, name: &str) -> Option<Arc<TableCatalogEntry>> {
-        (self.workers[0].tables)(catalog, schema, name).ok()
+    fn can_run(&self, plan: &LogicalOperator) -> bool {
+        crate::planner::fragment::tables(plan).iter().all(|table| {
+            (self.workers[0].tables)(&table.catalog, &table.schema, &table.name)
+                .is_ok_and(|found| Arc::ptr_eq(&found, table))
+        })
     }
 
-    fn run(&self, envelopes: &[Arc<[u8]>], exchanges: &[ExchangeId], interrupt: InterruptState) -> Result<()> {
-        self.sent.fetch_add(envelopes.len(), Ordering::Relaxed);
-        let fragments: Vec<Fragment<'_>> = envelopes
+    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
+        self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
+        let exchanges: Vec<ExchangeId> = work.exchanges.iter().map(|(id, _)| *id).collect();
+        let fragments: Vec<Fragment<'_>> = work
+            .fragments
             .iter()
             .enumerate()
-            .map(|(at, bytes)| {
+            .map(|(at, fragment)| {
                 let worker = &self.workers[at % self.workers.len()];
                 let interrupt = interrupt.clone();
-                Box::new(move || worker.run_envelope(bytes, interrupt)) as Fragment<'_>
+                let transport = &self.transport;
+                Box::new(move || worker.run_envelope(&fragment.bytes, transport, transport, interrupt)) as Fragment<'_>
             })
             .collect();
-        run_fragments_in(self.transport.as_ref(), exchanges, fragments, None)
+        run_fragments_in(self.transport.as_ref(), &exchanges, fragments, None)
     }
 }

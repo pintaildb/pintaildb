@@ -11,7 +11,7 @@
 //! each copy reading its share of the scan ([`PhysicalScanSplit`]).
 
 use super::forced::{FORCED_BYTE_CAP, forced_encoding};
-use super::workers::{Workers, partitioning_of};
+use super::workers::{Work, WorkFragment, Workers, partitioning_of};
 use super::{
     ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport,
     PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
@@ -72,8 +72,8 @@ pub(crate) fn create_exchange(
     }
     // with workers, the envelopes they can run go to them as bytes
     let remote = super::workers::current().and_then(|workers| {
-        let envelopes = to_workers(workers.as_ref(), &cut.fragments)?;
-        Some((workers, envelopes))
+        let fragments = to_workers(workers.as_ref(), &cut.fragments)?;
+        Some((workers, fragments))
     });
     let transport: Arc<dyn ExchangeTransport> = match &remote {
         Some((workers, _)) => workers.transport(),
@@ -166,28 +166,37 @@ pub(crate) fn create_exchange(
         },
         types,
         transport,
-        exchanges,
         shown: shown_count,
         copy_of,
         fragments: Arc::new(all),
-        remote: remote.map(|(workers, envelopes)| (workers, Arc::new(envelopes))),
+        remote: remote.map(|(workers, fragments)| {
+            let work = Work {
+                query,
+                fragments,
+                gather: cut.gather,
+                exchanges: exchanges.clone(),
+            };
+            (workers, Arc::new(work))
+        }),
+        exchanges,
         running: Arc::new(AtomicBool::new(false)),
     })
 }
 
-/// The bytes of the envelopes of a cut, for `workers` to run: none where the format cannot hold them, they share
-/// rows ([`crate::planner::envelope::write_cut`]), or the workers would not find each of their tables as the
-/// coordinator planned it.
-fn to_workers(workers: &dyn Workers, envelopes: &[FragmentEnvelope]) -> Option<Vec<Arc<[u8]>>> {
+/// The fragments of a cut, for `workers` to run: none where the workers cannot run one of them, the format cannot
+/// hold them, or they share rows ([`crate::planner::envelope::write_cut`]).
+fn to_workers(workers: &dyn Workers, envelopes: &[FragmentEnvelope]) -> Option<Vec<WorkFragment>> {
+    if !envelopes.iter().all(|envelope| workers.can_run(&envelope.plan)) {
+        return None;
+    }
     let written = crate::planner::envelope::write_cut(envelopes).ok()??;
-    let same_tables = envelopes.iter().all(|envelope| {
-        crate::planner::fragment::tables(&envelope.plan).iter().all(|table| {
-            workers
-                .table(&table.catalog, &table.schema, &table.name)
-                .is_some_and(|found| Arc::ptr_eq(&found, table))
-        })
+    let fragments = envelopes.iter().zip(written).map(|(envelope, bytes)| WorkFragment {
+        bytes,
+        copy: envelope.copy,
+        writes: envelope.output.exchange,
+        reads: crate::planner::envelope::placeholder_reads(&envelope.plan),
     });
-    same_tables.then(|| written.into_iter().map(Arc::from).collect())
+    Some(fragments.collect())
 }
 
 /// What runs in place of fragments that verification found wrong ([`crate::planner::envelope::verify`]): their
@@ -343,15 +352,12 @@ pub struct PhysicalFragmentGather {
     /// what all of its copies did
     copy_of: Vec<usize>,
     /// with workers: they run the envelopes, and `fragments` are only the shown ones, which do not run
-    remote: Option<(Arc<dyn Workers>, Envelopes)>,
+    remote: Option<(Arc<dyn Workers>, Arc<Work>)>,
     /// reads the gather exchange
     reader: PhysicalExchangeSource,
     /// whether a run has the exchanges open: they are opened by one at a time
     running: Arc<AtomicBool>,
 }
-/// The bytes of the envelopes of a cut, which workers run.
-type Envelopes = Arc<Vec<Arc<[u8]>>>;
-
 /// One run of a [`PhysicalFragmentGather`]'s fragments. Dropped before they are done (the query stopped reading, or
 /// failed), it fails the exchanges so that the fragments stop, and waits for them; then it closes the exchanges.
 struct GatherRun {
@@ -431,8 +437,8 @@ impl PhysicalFragmentGather {
         let handle = std::thread::Builder::new()
             .name("pintaildb-fragments".into())
             .spawn(move || {
-                if let Some((workers, envelopes)) = remote {
-                    return workers.run(&envelopes, &exchanges, interrupt);
+                if let Some((workers, work)) = remote {
+                    return workers.run(&work, interrupt);
                 }
                 context.enter(|| {
                     let fragments: Vec<Fragment<'_>> = fragments

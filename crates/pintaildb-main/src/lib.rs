@@ -719,18 +719,22 @@ impl DatabaseInstance {
     }
 
     /// `count` workers in this process for the fragments of queries on this database (`docs/DISTRIBUTED.md` §7), each
-    /// running a fragment on `threads` threads. A worker finds tables in the committed catalogs of this database and
-    /// those attached to it, reads files with its file system at the default settings, and takes memory from its
-    /// buffer pool.
+    /// running a fragment on `threads` threads ([`Self::fragment_worker`]).
     pub fn local_workers(
         self: &Arc<Self>,
         count: usize,
         threads: usize,
     ) -> pintaildb_core::execution::exchange::workers::LocalWorkers {
-        use pintaildb_core::execution::exchange::workers::{LocalWorkers, Worker};
-        use pintaildb_core::execution::exchange::{ExchangeTransport, InMemoryTransport, forced::forced_encoding};
-        let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::encoded(forced_encoding()));
-        // the workers hold the database only weakly, as the connections that use them hold it
+        use pintaildb_core::execution::exchange::{InMemoryTransport, forced::forced_encoding, workers::LocalWorkers};
+        let workers = (0..count).map(|_| self.fragment_worker(threads)).collect();
+        LocalWorkers::new(workers, Arc::new(InMemoryTransport::encoded(forced_encoding())))
+    }
+
+    /// A worker that runs fragments on `threads` threads: it finds tables in the committed catalogs of this database
+    /// and those attached to it, reads files with its file system at the default settings, takes memory from its
+    /// buffer pool, and spills where it spills. It holds the database only weakly, as what uses the worker holds it.
+    pub fn fragment_worker(self: &Arc<Self>, threads: usize) -> pintaildb_core::execution::exchange::workers::Worker {
+        use pintaildb_core::execution::temporary::{QueryMemory, forced_spill_from_environment, parse_setting_bytes};
         let db = Arc::downgrade(self);
         let tables: pintaildb_core::planner::fragment::TableLookup =
             Arc::new(move |catalog: &str, schema: &str, name: &str| {
@@ -744,41 +748,31 @@ impl DatabaseInstance {
                 let catalog = db.catalog_named(catalog).ok_or_else(missing)?;
                 catalog.get_table(Some(schema), name).map_err(|_| missing())
             });
-        let workers = (0..count)
-            .map(|_| {
-                let db = Arc::downgrade(self);
-                Worker {
-                    capabilities: pintaildb_core::planner::envelope::Capabilities::of_this_build(Vec::new()),
-                    tables: Arc::clone(&tables),
-                    transport: Arc::clone(&transport),
-                    threads,
-                    // spills where the database spills: its temp directory and size, as a worker's own settings
-                    memory: Arc::new(move || {
-                        use pintaildb_core::execution::temporary::{
-                            QueryMemory, forced_spill_from_environment, parse_setting_bytes,
-                        };
-                        let db = db.upgrade().expect("workers run while their database is open");
-                        let text = |name: &str| {
-                            db.lookup_setting(name)
-                                .map(|(value, _)| value)
-                                .filter(|value| !value.is_null())
-                                .and_then(|value| value.try_to_string().ok())
-                        };
-                        let directory = text("temp_directory").filter(|d| !d.is_empty()).map(PathBuf::from);
-                        let max_temp_size =
-                            text("max_temp_directory_size").and_then(|size| parse_setting_bytes(&size).ok().flatten());
-                        let memory = QueryMemory::new(db.buffer_pool.clone(), directory, max_temp_size);
-                        memory.set_force_spill(forced_spill_from_environment());
-                        memory
-                    }),
-                    files: Some(pintaildb_core::execution::file_system::StatementFiles::new(
-                        self.file_system.clone(),
-                        Arc::new(pintaildb_common::file_system::NoOpener),
-                    )),
-                }
-            })
-            .collect();
-        LocalWorkers::new(workers, transport)
+        let db = Arc::downgrade(self);
+        pintaildb_core::execution::exchange::workers::Worker {
+            capabilities: pintaildb_core::planner::envelope::Capabilities::of_this_build(Vec::new()),
+            tables,
+            threads,
+            memory: Arc::new(move || {
+                let db = db.upgrade().expect("workers run while their database is open");
+                let text = |name: &str| {
+                    db.lookup_setting(name)
+                        .map(|(value, _)| value)
+                        .filter(|value| !value.is_null())
+                        .and_then(|value| value.try_to_string().ok())
+                };
+                let directory = text("temp_directory").filter(|d| !d.is_empty()).map(PathBuf::from);
+                let max_temp_size =
+                    text("max_temp_directory_size").and_then(|size| parse_setting_bytes(&size).ok().flatten());
+                let memory = QueryMemory::new(db.buffer_pool.clone(), directory, max_temp_size);
+                memory.set_force_spill(forced_spill_from_environment());
+                memory
+            }),
+            files: Some(pintaildb_core::execution::file_system::StatementFiles::new(
+                self.file_system.clone(),
+                Arc::new(pintaildb_common::file_system::NoOpener),
+            )),
+        }
     }
 
     /// `FileSystem::GetFileSystem(db)`: the database's file system, with the opener of the statement this thread

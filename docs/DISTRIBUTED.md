@@ -575,6 +575,21 @@ which nobody else reads.
   heartbeats carry per-query memory use. Workers may join mid-query; work is handed out by split, so
   workers need not be identical.
 
+- **Worker processes** (phase 748, `crates/pintaildb-cluster`): `pintaildb-server worker --coordinator ADDRESS`
+  registers with the coordinator's `Cluster`, which a connection takes as its `Workers`. Each process serves one Flight
+  service. Its actions, with Protobuf bodies, are the control plane: register (a worker of another build is refused),
+  heartbeat (each second; a worker silent for 5 s is given up), and run, which carries a worker's share of a cut and is
+  answered once that has ended. Its `DoGet` streams are the data plane: the frames of one partition, as the chunk codec
+  wrote them, from the process that wrote them to the one that reads them. What a fragment writes stays in its own
+  process; a reader opens one stream for each process that writes the exchange, and HTTP/2's window for each stream is
+  the backpressure. Copy `i` of every fragment runs on the same worker.
+  - **Cancelling** is dropping the run request: the query was interrupted, another worker failed, or the coordinator
+    died. A worker that dies fails the query at once, and the next one runs on those left.
+  - **What goes to workers**: cuts that read no tables, and only files the workers see as the coordinator does (regular
+    files, by an absolute path or from the same working directory). Everything else runs in the coordinator's process.
+  - **Security**: every call carries the cluster's secret (`PINTAILDB_CLUSTER_SECRET`). There is no TLS yet, so both
+    sides refuse any address that is not loopback.
+
 ### 7.1 Scheduling
 
 - **Within a node:** stride scheduling with per-query priority decay over morsel tasks of about 1–2 ms
@@ -731,7 +746,7 @@ that runs real queries on several nodes. Track A runs before phase 4 and pays in
 | 1 (phases 698, 719, 726, 733, §3) | Native fragment format and its gaps; fragment envelope; round-trip verification; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
 | 2 (in progress: §5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintaildb-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
 | 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; cost model for distribute-or-not and N; co-partition awareness; estimated-vs-actual logging; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode; on TPC-H and TPC-DS the chosen N is within 1.25× of the best N found by sweeping, in node-seconds | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB, Leis & Kuschewski, AutoExecutor |
-| 4 (in progress: phase 737, §7) | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
+| 4 (in progress: phases 737, 748, §7) | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
 | 5 | Partitioned hash join; distributed sort; window; DISTINCT and set operations; holistic aggregates; partitioned-join runtime filters merged at the coordinator; predicate transfer over the join graph; heavy-hitter sketch at shuffle write; local rebalancing after shuffles; per-node memory pool with exchange budget; differential runner in CI | All 22 TPC-H queries and a TPC-DS subset distributed; bytes shuffled per query lower than in phase 4; a one-hot-key skew test completes without OOM | Greenplum Motions, Doris runtime filters and Local Exchange, Predicate Transfer, Flow-Join, Ray range sampling |
 | 6 | Cost-triggered materialization (Salama formula), local NVMe first, one file plus index per map task, reducer cap and coalesced reads ≥ 8 MiB; task retry with placeholder rollback; indeterminate stages; hierarchical state machines; adaptive execution at stage boundaries; memory arbitrator and coordinator killer | Killing a worker re-runs only lost tasks; normal-operation overhead 0% for queries the model keeps on whole-query retry and ≤ 15% for persisted runs; AQE median overhead < 1% and no regressions; forced-spill mode passes the corpus | Salama et al., Quokka, Ballista shuffle, Trino fault-tolerant execution, Databricks AQE, Dremel, Polaris, Velox, Magnet, Riffle |
 | 7 | Iceberg REST catalog as the shared catalog, REST scan planning as the split source; distributed `COPY TO`; Iceberg append and overwrite through one coordinator commit with conflict validation; write layout of §6.2; Delta through `delta_kernel` second | Concurrent-writer tests lose no commits; Puffin NDV statistics feed the cost model; Iceberg v2/v3 delete files are honoured in scans | Iceberg spec and REST protocol, iceberg-rust, Delta, Snowflake pruning |
@@ -1078,8 +1093,13 @@ parts, but a full pool did it without them too. Such a build now spills when the
    workers and starts the stages that gathers below a region need.
    Phase 737 starts phase 4 (§7): workers that run envelopes they get only as bytes, in one process for now. A
    worker must not prepare the plan again (`create_physical`, not `create_plan`): the distributed planner's pass would
-   split a fragment a second time. Next: a worker process with the tonic control plane (registration with the
-   capability descriptor, heartbeats) and the Flight data plane, then staged starts for gathers below a region.
+   split a fragment a second time.
+   Phase 748 makes the workers processes (§7): registration, heartbeats, runs and exchange streams over one Flight
+   service, tested with real processes (`crates/pintaildb-server/tests/cluster.rs`). The control plane uses Flight
+   actions rather than a gRPC service of its own, so there is one port and no `.proto` compiler in the build. Next, in
+   no order: TLS, so that workers can be on other machines; object stores, with the workers' own credentials, so that
+   they have data to read there; the server as a coordinator (`[cluster]` in its configuration; now only a program
+   that uses the crate is one); staged starts for gathers below a region; tables of a shared file.
 
 **Learned on the way.**
 

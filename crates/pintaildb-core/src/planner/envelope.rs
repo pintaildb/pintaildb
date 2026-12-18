@@ -342,6 +342,39 @@ pub fn bind_placeholders(plan: &mut LogicalOperator, location: &Arc<dyn std::any
     }
 }
 
+/// The exchanges the placeholders of `plan` read, each with its partition, once each.
+pub fn placeholder_reads(plan: &LogicalOperator) -> Vec<(u32, usize)> {
+    fn collect(op: &LogicalOperator, reads: &mut Vec<(u32, usize)>) {
+        if let LogicalOperatorKind::Exchange {
+            source: Some(source), ..
+        } = &op.kind
+            && !reads.contains(&(source.exchange, source.partition))
+        {
+            reads.push((source.exchange, source.partition));
+        }
+        for child in &op.children {
+            collect(child, reads);
+        }
+    }
+    let mut reads = Vec::new();
+    collect(plan, &mut reads);
+    reads
+}
+
+/// The files and patterns of files the scans of `plan` read.
+pub fn scanned_paths(plan: &LogicalOperator) -> Vec<String> {
+    let mut paths = match &plan.kind {
+        LogicalOperatorKind::ParquetScan { scan, .. } => scan.files.paths(),
+        LogicalOperatorKind::CsvScan { scan, .. } => scan.files.paths(),
+        LogicalOperatorKind::JsonScan { scan, .. } => scan.files.paths(),
+        _ => Vec::new(),
+    };
+    for child in &plan.children {
+        paths.extend(scanned_paths(child));
+    }
+    paths
+}
+
 /// The bytes of `envelope`: its build, its place in the cut and the contract of its exchange, and its plan in the
 /// native format of fragments. Fails, naming it, where the plan holds what the format cannot.
 pub fn write_envelope(envelope: &FragmentEnvelope) -> Result<Vec<u8>> {
