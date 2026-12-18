@@ -330,13 +330,11 @@ struct ReadFile {
 impl ReadFile {
     fn read_range(&self, buf: &mut [u8], offset: u64) -> std::result::Result<(), RequestFailure> {
         let end = offset + buf.len() as u64 - 1;
-        let response = rest::send(
+        let response = self.account.send(
             Method::Get,
             &self.url,
             &[("x-ms-range", format!("bytes={offset}-{end}"))],
             bytes::Bytes::new(),
-            &self.account.credential,
-            &self.account.params,
         )?;
         let count = buf.len().min(response.body.len());
         buf[..count].copy_from_slice(&response.body[..count]);

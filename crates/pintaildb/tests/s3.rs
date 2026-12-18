@@ -793,20 +793,11 @@ fn an_open_remote_database_takes_new_keys_when_s3_refuses_its_own() {
             region: "eu-west-1".into(),
         });
     };
-    let keys = |key: &str, token: Option<&str>| {
-        let mut settings = vec![
-            ("s3_access_key_id".to_string(), Value::varchar(key)),
-            (
-                "s3_secret_access_key".to_string(),
-                Value::varchar(format!("{key} secret")),
-            ),
-        ];
-        settings.extend(token.map(|token| ("s3_session_token".to_string(), Value::varchar(token))));
-        settings
-    };
     accept("one");
-    let mut settings = keys("one", Some("token one"));
-    settings.extend([
+    let settings = vec![
+        ("s3_access_key_id".to_string(), Value::varchar("one")),
+        ("s3_secret_access_key".to_string(), Value::varchar("one secret")),
+        ("s3_session_token".to_string(), Value::varchar("token one")),
         ("s3_region".to_string(), Value::varchar("eu-west-1")),
         (
             "s3_endpoint".to_string(),
@@ -814,11 +805,23 @@ fn an_open_remote_database_takes_new_keys_when_s3_refuses_its_own() {
         ),
         ("s3_use_ssl".to_string(), Value::boolean(false)),
         ("s3_url_style".to_string(), Value::varchar("path")),
-    ]);
+    ];
+    let secret = |key: &str, token: Option<&str>| {
+        let mut values = vec![
+            ("key_id".to_string(), Value::varchar(key)),
+            ("secret".to_string(), Value::varchar(format!("{key} secret"))),
+        ];
+        values.extend(token.map(|token| ("session_token".to_string(), Value::varchar(token))));
+        pintaildb::SecretValues {
+            secret_type: "s3".into(),
+            values,
+            ..Default::default()
+        }
+    };
     // what the next refresh gives
     let now = std::sync::Arc::new(std::sync::Mutex::new(None));
     let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let refresh: pintaildb::RemoteSettingsRefresh = {
+    let refresh: pintaildb::RemoteSecretRefresh = {
         let (now, asked) = (now.clone(), asked.clone());
         std::sync::Arc::new(move || {
             asked.fetch_add(1, Ordering::SeqCst);
@@ -826,7 +829,16 @@ fn an_open_remote_database_takes_new_keys_when_s3_refuses_its_own() {
         })
     };
     let path = "s3://bucket/sales.pintaildb";
-    let database = Database::open_remote_refreshed(path, true, settings, Some(refresh)).unwrap();
+    let database = Database::open_remote_with(
+        path,
+        true,
+        pintaildb::RemoteAccess {
+            settings,
+            secret: None,
+            refresh: Some(refresh),
+        },
+    )
+    .unwrap();
     let mut connection = database.connect().unwrap();
     // the session tokens of the requests a statement sends, the last one's
     let token = || {
@@ -846,13 +858,13 @@ fn an_open_remote_database_takes_new_keys_when_s3_refuses_its_own() {
 
     // refused, with no other keys to be had, or the same: S3's refusal
     accept("two");
-    for same in [None, Some(keys("one", Some("token one")))] {
+    for same in [None, Some(secret("one", Some("token one")))] {
         now.lock().unwrap().clone_from(&same);
         let refused = error(&mut connection, &sum("b"));
         assert!(refused.contains("HTTP 403"), "{refused}");
     }
     // the next keys have no session token: the old one is not sent with them
-    *now.lock().unwrap() = Some(keys("two", None));
+    *now.lock().unwrap() = Some(secret("two", None));
     assert_eq!(text(&mut connection, &sum("b")), expected);
     assert_eq!(token(), None);
     let before = asked.load(Ordering::SeqCst);
@@ -861,7 +873,7 @@ fn an_open_remote_database_takes_new_keys_when_s3_refuses_its_own() {
     // and again, where S3 says the token expired with a 400
     accept("three");
     *server.behaviour.stale_key_code.lock().unwrap() = Some("ExpiredToken".into());
-    *now.lock().unwrap() = Some(keys("three", Some("token three")));
+    *now.lock().unwrap() = Some(secret("three", Some("token three")));
     assert_eq!(text(&mut connection, &sum("d")), expected);
     assert_eq!(token().as_deref(), Some("token three"));
     drop((connection, database));

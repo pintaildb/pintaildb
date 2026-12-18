@@ -10,11 +10,15 @@
 //! identity provider is the file system's "could not open file" error.
 
 use crate::credentials::{self, CachedToken, Credential, IdentityId};
+use crate::rest::{self, RequestFailure};
 use crate::url::{BLOB_PREFIXES, DFS_PREFIXES, ParsedUrl};
 use base64::Engine;
-use pintaildb_common::file_system::{FileOpener, SecretValues};
+use bytes::Bytes;
+use parking_lot::Mutex;
+use pintaildb_common::file_system::{FileOpener, SecretRefresher, SecretValues};
 use pintaildb_common::{Error, ErrorKind, Result};
-use pintaildb_httpfs::client::HttpParams;
+use pintaildb_httpfs::client::{HttpParams, Method, Response};
+use std::sync::Arc;
 
 const DEFAULT_BLOB_ENDPOINT: &str = "blob.core.windows.net";
 const DEFAULT_DFS_ENDPOINT: &str = "dfs.core.windows.net";
@@ -36,11 +40,92 @@ pub enum Service {
 pub struct Account {
     /// the service URL, without a trailing `/`: `https://<account>.<endpoint>`, or a connection string's endpoint
     pub url: String,
+    /// the one it connected with
     pub credential: Credential,
     pub params: HttpParams,
+    renewal: Option<Arc<Renewal>>,
+}
+
+/// What replaces an account's credential when Azure refuses it (C++ has nothing like it): the opener's refresher, which
+/// lives as long as the account's requests. Every clone of the account goes on with the new one.
+struct Renewal {
+    refresher: SecretRefresher,
+    path: String,
+    parsed: ParsedUrl,
+    service: Service,
+    now: Mutex<Option<Credential>>,
+}
+
+impl std::fmt::Debug for Renewal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Renewal")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Account {
+    /// The account, its credential replaced by the refresher of `opener`, if it has one, when Azure refuses it.
+    fn renewed_by(mut self, opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl, service: Service) -> Self {
+        self.renewal = opener.secret_refresher().map(|refresher| {
+            Arc::new(Renewal {
+                refresher,
+                path: path.to_string(),
+                parsed: parsed.clone(),
+                service,
+                now: Mutex::new(None),
+            })
+        });
+        self
+    }
+
+    /// The credential of a request after `refused` was: the one another thread got meanwhile, or that of the secret as
+    /// it is now. `None` if there is no other.
+    fn renewed(&self, refused: &Credential) -> Option<Credential> {
+        let renewal = self.renewal.as_ref()?;
+        let mut now = renewal.now.lock();
+        let current = now.as_ref().unwrap_or(&self.credential);
+        if current != refused {
+            return Some(current.clone());
+        }
+        let secret = (renewal.refresher)(&renewal.path, &["azure"]).ok().flatten()?;
+        let renewed = from_secret(self.params.clone(), &secret, &renewal.parsed, renewal.service).ok()?;
+        // the files stay where they are: only what signs the requests is new
+        if renewed.credential == *refused {
+            return None;
+        }
+        *now = Some(renewed.credential.clone());
+        Some(renewed.credential)
+    }
+
+    /// A request to the account, sent once more if Azure refuses its credential, or gives no token for it, and there is
+    /// another now.
+    pub(crate) fn send(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, String)],
+        body: Bytes,
+    ) -> std::result::Result<Response, RequestFailure> {
+        let credential = self
+            .renewal
+            .as_ref()
+            .and_then(|renewal| renewal.now.lock().clone())
+            .unwrap_or_else(|| self.credential.clone());
+        let failure = match rest::send(method, url, headers, body.clone(), &credential, &self.params) {
+            Err(failure) => failure,
+            answer => return answer,
+        };
+        let refused = match &failure {
+            RequestFailure::Storage(error) => matches!(error.status, 401 | 403),
+            RequestFailure::Other(_) => matches!(credential, Credential::Token(_)),
+        };
+        match refused.then(|| self.renewed(&credential)).flatten() {
+            Some(renewed) => rest::send(method, url, headers, body, &renewed, &self.params),
+            None => Err(failure),
+        }
+    }
+
     /// The URL of `path` in `container`, percent-encoded.
     pub fn url_of(&self, container: &str, path: &str) -> String {
         if path.is_empty() {
@@ -152,6 +237,7 @@ fn from_connection_string(connection_string: &str, service: Service, params: Htt
         url: url.trim_end_matches('/').to_string(),
         credential,
         params,
+        renewal: None,
     })
 }
 
@@ -205,13 +291,7 @@ fn token(key: String, source: Box<dyn credentials::TokenSource>) -> Credential {
 }
 
 /// `GetBlobStorageAccountClient(opener, secret, url)` and `GetDfsStorageAccountClient`: by the secret's provider.
-fn from_secret(
-    opener: &dyn FileOpener,
-    secret: &SecretValues,
-    parsed: &ParsedUrl,
-    service: Service,
-) -> Result<Account> {
-    let params = transport(opener, &secret_proxy(secret))?;
+fn from_secret(params: HttpParams, secret: &SecretValues, parsed: &ParsedUrl, service: Service) -> Result<Account> {
     let default_endpoint = match service {
         Service::Blob => DEFAULT_BLOB_ENDPOINT,
         Service::Dfs => DEFAULT_DFS_ENDPOINT,
@@ -303,6 +383,7 @@ fn from_secret(
         url: secret_account_url(secret, parsed, default_endpoint)?,
         credential,
         params,
+        renewal: None,
     })
 }
 
@@ -341,6 +422,7 @@ fn blob_from_settings(opener: &dyn FileOpener, parsed: &ParsedUrl) -> Result<Acc
         url: account_url(&account, &endpoint),
         credential,
         params,
+        renewal: None,
     })
 }
 
@@ -349,10 +431,21 @@ pub fn lookup_secret(opener: &dyn FileOpener, path: &str) -> Result<Option<Secre
     opener.secret(path, &["azure"])
 }
 
+fn connect_secret(
+    opener: &dyn FileOpener,
+    path: &str,
+    secret: &SecretValues,
+    parsed: &ParsedUrl,
+    service: Service,
+) -> Result<Account> {
+    let params = transport(opener, &secret_proxy(secret))?;
+    Ok(from_secret(params, secret, parsed, service)?.renewed_by(opener, path, parsed, service))
+}
+
 /// `ConnectToBlobStorageAccount`.
 pub fn connect_blob(opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl) -> Result<Account> {
     match lookup_secret(opener, path)? {
-        Some(secret) => from_secret(opener, &secret, parsed, Service::Blob),
+        Some(secret) => connect_secret(opener, path, &secret, parsed, Service::Blob),
         None => blob_from_settings(opener, parsed),
     }
 }
@@ -360,7 +453,7 @@ pub fn connect_blob(opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl) -> 
 /// `ConnectToDfsStorageAccount`.
 pub fn connect_dfs(opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl) -> Result<Account> {
     if let Some(secret) = lookup_secret(opener, path)? {
-        return from_secret(opener, &secret, parsed, Service::Dfs);
+        return connect_secret(opener, path, &secret, parsed, Service::Dfs);
     }
     if !parsed.is_fully_qualified {
         return Err(invalid(format!(
@@ -373,6 +466,7 @@ pub fn connect_dfs(opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl) -> R
         url: account_url(&parsed.storage_account_name, &parsed.endpoint),
         credential: Credential::Anonymous,
         params,
+        renewal: None,
     })
 }
 

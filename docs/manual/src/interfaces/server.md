@@ -192,6 +192,37 @@ end. Write a new file (`chmod 600`) and rename it over the old one, so the serve
 file has no valid keys, statements that need S3 fail with its refusal, and the server's log says why. Keys from the
 environment are fixed until a restart.
 
+Databases on Cloudflare R2 (`r2://`), Google Cloud Storage (`gs://`, `gcs://`) and Azure (`az://`, `azure://`,
+`abfss://`) each have a section of their own:
+
+```toml
+[r2]
+account_id = "0123456789abcdef"      # or endpoint = "<account>.eu.r2.cloudflarestorage.com"
+credentials_file = "/etc/pintaildb/r2.toml"
+
+[gcs]
+user_project = "my-project"          # only for a bucket whose requester pays
+credentials_file = "/etc/pintaildb/gcs.toml"
+
+[azure]
+account_name = "myaccount"           # not needed where the path or the connection string names the account
+credential_chain = "managed_identity"
+```
+
+The files follow the rules of the S3 one: only the owner may read them, and the server reads them again when the store
+refuses what they hold.
+
+| Section | What `credentials_file` holds |
+|---|---|
+| `[r2]` | `access_key_id`, `secret_access_key` and optionally `session_token` |
+| `[gcs]` | `access_key_id` and `secret_access_key` (an HMAC key), or `bearer_token` (an OAuth token) |
+| `[azure]` | `connection_string`, or `access_token`, or `tenant_id`, `client_id` and `client_secret` |
+
+On Azure the server can also get its own tokens, with no file: `credential_chain` takes `managed_identity`,
+`workload_identity`, `env`, `cli` or `default`, or several with `;` between, tried in order. For a user-assigned
+managed identity, give `managed_identity_client_id` instead. The AWS keys of the environment are never sent to a store
+with a section of its own. Without `[r2]` or `[gcs]`, those paths are read with `[s3]`.
+
 A remote database is read from object storage again each time the server starts. To keep its blocks on local disk
 instead, so a restarted server reads them from there, give a `[remote_block_cache]` section:
 
@@ -257,7 +288,7 @@ memory_limit = "4GB"            # per database, before queries spill to disk; de
 threads = 8                     # per database, the threads one query runs on; default: all cores
 max_failed_logins = 20          # failed logins from one address, over both protocols, before its logins
 failed_login_window_secs = 60   # are refused, until the oldest is this old; 0 refuses none
-allow_remote_paths = true       # false: SQL can't read http(s):// and s3:// files
+allow_remote_paths = true       # false: SQL can't read files over HTTP or on object storage
 ```
 
 To give one database (a tenant) its own limits, add a `[tenants.<name>]` section. What it leaves out comes from

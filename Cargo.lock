@@ -2448,6 +2448,7 @@ dependencies = [
  "hyper-util",
  "pgwire",
  "pintaildb",
+ "pintaildb-azure",
  "pintaildb-cluster",
  "pintaildb-common",
  "pintaildb-core",
