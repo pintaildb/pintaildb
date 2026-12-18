@@ -16,7 +16,7 @@ use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::sync::Arc;
 
 /// `JSONFormat`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum JsonFormat {
     #[default]
     Auto,
@@ -26,7 +26,7 @@ pub enum JsonFormat {
 }
 
 /// `JSONScanData`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct JsonScanData {
     /// the files, found as the scan asks for them (`MultiFileList`)
     pub files: crate::execution::multi_file::FileList,

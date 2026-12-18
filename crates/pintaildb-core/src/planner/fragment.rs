@@ -81,14 +81,14 @@ thread_local! {
 }
 
 /// An error of writing, for `message`, which [`write_fragment`] reports.
-fn failed<E: serde::ser::Error>(message: impl std::fmt::Display) -> E {
+pub(crate) fn failed<E: serde::ser::Error>(message: impl std::fmt::Display) -> E {
     let message = message.to_string();
     REASON.with(|r| *r.borrow_mut() = Some(message.clone()));
     E::custom(message)
 }
 
 /// An error of reading, for `message`, which [`read_fragment`] reports.
-fn failed_read<E: serde::de::Error>(message: impl std::fmt::Display) -> E {
+pub(crate) fn failed_read<E: serde::de::Error>(message: impl std::fmt::Display) -> E {
     let message = message.to_string();
     REASON.with(|r| *r.borrow_mut() = Some(message.clone()));
     E::custom(message)
@@ -756,7 +756,46 @@ pub fn round_trip(plan: &LogicalOperator, tables: TableLookup) -> Result<RoundTr
     }
     COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
     note("ok");
+    let mut read = read;
+    carry_caches(plan, &mut read);
     Ok(RoundTrip::Read(Box::new(read)))
+}
+
+/// Gives the scans of `read`, the plan read back from the fragment of `plan`, the caches of those of `plan`: what a
+/// scan found of its files at bind (a Parquet scan's footers and statistics, the bytes CSV sniffing read). A fragment
+/// leaves them out, as a worker finds its own; the plan that runs in place of `plan` in the same process reads the
+/// files no more than `plan` would.
+fn carry_caches(plan: &LogicalOperator, read: &mut LogicalOperator) {
+    use crate::planner::logical::LogicalOperatorKind as K;
+    match (&plan.kind, &mut read.kind) {
+        (K::ParquetScan { scan, .. }, K::ParquetScan { scan: read_scan, .. }) => {
+            let read_scan = Arc::make_mut(read_scan);
+            read_scan.footers = scan.footers.clone();
+            read_scan.statistics = scan.statistics.clone();
+        }
+        (K::CsvScan { scan, .. }, K::CsvScan { scan: read_scan, .. }) => {
+            let sniffed = scan.first_data.lock().expect("not poisoned").clone();
+            *read_scan.first_data.lock().expect("not poisoned") = sniffed;
+        }
+        (
+            K::RecursiveCte {
+                recursive, unresolved, ..
+            },
+            K::RecursiveCte {
+                recursive: read_recursive,
+                unresolved: read_unresolved,
+                ..
+            },
+        ) => {
+            carry_caches(recursive, read_recursive);
+            carry_caches(unresolved, read_unresolved);
+        }
+        (K::LateralJoin { right, .. }, K::LateralJoin { right: read_right, .. }) => carry_caches(right, read_right),
+        _ => {}
+    }
+    for (child, read_child) in plan.children.iter().zip(&mut read.children) {
+        carry_caches(child, read_child);
+    }
 }
 
 /// Counts a plan [`round_trip`] did not write, for `why`.

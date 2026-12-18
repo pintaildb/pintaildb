@@ -37,7 +37,7 @@ const TIMESTAMP_TEMPLATES: [&str; 7] = [
 ];
 
 /// How values of a file are written: what casting needs on top of a type.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Parsing {
     pub date_format: Option<String>,
     pub timestamp_format: Option<String>,

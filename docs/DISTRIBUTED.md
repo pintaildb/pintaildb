@@ -131,13 +131,17 @@ carry no serialization code, and workers resolve functions against their own reg
   made for its arguments (`struct_extract` of a key, `date_part` of a constant part, `list_sort` with its options,
   `finalize` of a state, ...) by its name, bound again by its binder with the children read, and checked to give the
   same callback, name and types (phase 719); an AGGREGATE_STATE type with its overload and result, which storage
-  leaves for the catalog to bind again (a state nested in another type is not written yet); an unchecked operator
+  leaves for the catalog to bind again (a state nested in another type is not written yet); a Parquet, CSV or JSON
+  scan with its options, its columns and filters, and its files as the files found so far and the patterns still to
+  list, which the worker lists as it is asked (phase 726; a glob part way through a remote listing is not written,
+  nor a CSV scan that stores rejects, which writes to the catalog). What a scan found of its files at bind (Parquet
+  footers and statistics, the bytes CSV sniffing read) is not written: a worker finds its own, and verification gives
+  the plan read back those of the plan it replaces, so it reads the files no more often; an unchecked operator
   that statistics chose by name; rows that operators share (a materialized CTE and its references, a delim join
   and its gets) by an id in the fragment. Aggregates are plain data and are written whole. The C++ baseline's
   format of `storage/serialization/plan.rs` (what `json_serialize_plan` writes) was planned first, but it drops
   much of a PintailDB plan (file reader options, column selections, the optimizer's choices) and has no reader;
-  it stays for `json_serialize_plan`. What has no form yet fails the write with an error that names it: file
-  scans, writes and DDL, subquery and sequence expressions, parameters, runtime join filters, user-defined
+  it stays for `json_serialize_plan`. What has no form yet fails the write with an error that names it: writes and DDL, subquery and sequence expressions, parameters, runtime join filters, user-defined
   functions, functions bound to client state, and functions whose binder does not give them back from their
   children (`variant_extract`, `variant_comparator`, `stats`, the JSON functions, ...). The distributed plan fails with that error, never a
   silent fallback.
@@ -1036,6 +1040,10 @@ parts, but a full pool did it without them too. Such a build now spills when the
    expressions 501, `variant_comparator` 410, `random` 218, `stats` 150, `union_extract` 84, `to_aggregate_state`
    74, the JSON functions, `list_sum` and other list aggregates (their binders are not reached by name); then the
    file scans.
+   Phase 726 gives Parquet, CSV and JSON scans their form (§3): ok plans went from 68,831 to 73,317, no regressions (laptop, 2026-12-18; the HTTP tests that time out under load pass alone). Left for query fragments, by count:
+   `variant_extract` 793, sequences 736, `MatchRecognize` 562, subquery expressions 501, `variant_comparator` 447,
+   `random` 218, `stats` 150, CSV scans that store rejects 113, user table functions 107; then the fragment envelope
+   (exchange contract, splits) and the capability check.
 
 **Learned on the way.**
 
