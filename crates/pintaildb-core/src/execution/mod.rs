@@ -1188,12 +1188,7 @@ fn physical_of(
             children,
             build: Mutex::default(),
         }),
-        LogicalOperatorKind::PositionalJoin => Box::new(special_joins::PhysicalPositionalJoin {
-            types,
-            children,
-            rows: Mutex::default(),
-            position: Mutex::default(),
-        }),
+        LogicalOperatorKind::PositionalJoin => Box::new(special_joins::PhysicalPositionalJoin::new(types, children)),
         LogicalOperatorKind::MarkJoin {
             conditions, predicate, ..
         } if !conditions.is_empty() => Box::new(join::PhysicalJoin::new(
