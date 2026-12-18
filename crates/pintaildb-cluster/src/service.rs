@@ -1,6 +1,7 @@
 //! The Flight service of a coordinator or a worker ([`Service`]), which checks the secret of every call, and the calls
 //! of its clients.
 
+use crate::security::Security;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::{
@@ -28,7 +29,7 @@ pub(crate) trait Answers: Send + Sync + 'static {
 
 pub(crate) struct Service<T> {
     pub answers: T,
-    pub secret: String,
+    pub security: Security,
 }
 
 /// Whether the two are the same, in a time that tells only whether their lengths are.
@@ -40,7 +41,7 @@ impl<T> Service<T> {
     fn authorize<R>(&self, request: &Request<R>) -> Result<(), Status> {
         let given = request.metadata().get("authorization").map(|value| value.as_bytes());
         match given.and_then(|value| value.strip_prefix(b"Bearer ")) {
-            Some(secret) if same_secret(secret, self.secret.as_bytes()) => Ok(()),
+            Some(secret) if same_secret(secret, self.security.secret().as_bytes()) => Ok(()),
             _ => Err(Status::unauthenticated("the cluster secret is missing or wrong")),
         }
     }
@@ -49,10 +50,15 @@ impl<T> Service<T> {
 impl<T: Answers> Service<T> {
     /// Serves on `listener` for as long as it is polled.
     pub async fn serve(self, listener: tokio::net::TcpListener) -> Result<(), tonic::transport::Error> {
+        let tls = self.security.server();
         let service = FlightServiceServer::new(self)
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX);
-        Server::builder()
+        let mut server = Server::builder();
+        if let Some(tls) = tls {
+            server = server.tls_config(tls)?;
+        }
+        server
             // one request for each stream of each running query: one that waited for another to end could wait for ever
             .max_concurrent_streams(Some(u32::MAX))
             .add_service(service)
@@ -127,8 +133,8 @@ pub(crate) struct Peer {
 
 impl Peer {
     /// The process at `address`, which is connected to when it is first called.
-    pub fn new(address: &str, secret: &str) -> Result<Self, Status> {
-        let endpoint = Endpoint::from_shared(format!("http://{address}"))
+    pub fn new(address: &str, security: &Security) -> Result<Self, Status> {
+        let mut endpoint = Endpoint::from_shared(format!("{}://{address}", security.scheme()))
             .map_err(|error| Status::invalid_argument(format!("{address}: {error}")))?
             .connect_timeout(Duration::from_secs(5))
             // what a stream may send before it is read; the connection's window is all it may have, as a stream that
@@ -138,10 +144,15 @@ impl Peer {
             // a peer that is gone without a word is noticed
             .http2_keep_alive_interval(Duration::from_secs(5))
             .keep_alive_timeout(Duration::from_secs(10));
+        if let Some(tls) = security.client() {
+            endpoint = endpoint
+                .tls_config(tls)
+                .map_err(|error| Status::invalid_argument(format!("the cluster's TLS: {}", reason(&error))))?;
+        }
         let client = FlightServiceClient::new(endpoint.connect_lazy())
             .max_decoding_message_size(usize::MAX)
             .max_encoding_message_size(usize::MAX);
-        let mut authorization = tonic::metadata::MetadataValue::try_from(format!("Bearer {secret}"))
+        let mut authorization = tonic::metadata::MetadataValue::try_from(format!("Bearer {}", security.secret()))
             .map_err(|_| Status::invalid_argument("the cluster secret is not printable ASCII"))?;
         authorization.set_sensitive(true);
         Ok(Self { client, authorization })
@@ -176,6 +187,23 @@ impl Peer {
         };
         Ok(self.client.clone().do_get(self.request(ticket)).await?.into_inner())
     }
+}
+
+/// What `error` says, down to its cause: that of a connection that failed is several errors deep.
+pub(crate) fn reason(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut said = match error.downcast_ref::<Status>() {
+        Some(status) => status.message().to_string(),
+        None => error.to_string(),
+    };
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let more = error.to_string();
+        if !said.contains(&more) {
+            said = format!("{said}: {more}");
+        }
+        cause = error.source();
+    }
+    said
 }
 
 /// Whether `status` says that the process called is gone, or cannot be reached.

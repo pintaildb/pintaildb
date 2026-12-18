@@ -8,45 +8,21 @@
 //! from the worker that wrote them to the process that reads them, which takes them as it has room. A request that
 //! its caller gives up on (the query was interrupted, or the coordinator died) stops what it started.
 //!
-//! Both sides share a secret, and every call carries it. The connections are not encrypted yet, so both sides listen
-//! on loopback addresses only.
+//! Both sides share a secret, which every call carries, and with TLS each shows the other a certificate of the
+//! cluster's CA ([`TlsFiles`]). Without TLS, both listen on loopback addresses only.
 
 mod coordinator;
+mod security;
 mod service;
 mod stream;
 pub mod wire;
 mod worker;
 
 pub use coordinator::Cluster;
+pub use security::{MIN_SECRET_BYTES, SecurityOptions, TlsFiles};
 pub use worker::{WorkerOptions, run_worker};
 
-use pintaildb_common::{Error, ErrorKind, Result};
-use std::net::SocketAddr;
-
-/// The shortest secret a cluster takes.
-pub const MIN_SECRET_BYTES: usize = 16;
-
-fn check_secret(secret: &str) -> Result<()> {
-    if secret.len() < MIN_SECRET_BYTES || !secret.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(Error::new(
-            ErrorKind::InvalidConfiguration,
-            format!(
-                "the cluster secret must be at least {MIN_SECRET_BYTES} printable ASCII characters, without spaces"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn check_loopback(address: SocketAddr) -> Result<()> {
-    if !address.ip().is_loopback() {
-        return Err(Error::new(
-            ErrorKind::InvalidConfiguration,
-            format!("{address} is not a loopback address: the connections of a cluster are not encrypted yet"),
-        ));
-    }
-    Ok(())
-}
+use pintaildb_common::{Error, ErrorKind};
 
 fn io_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Io, message)

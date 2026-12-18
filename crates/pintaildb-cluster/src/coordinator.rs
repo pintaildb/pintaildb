@@ -1,12 +1,13 @@
 //! The coordinator's side of a cluster: the workers that registered, and the runs it sends them.
 
-use crate::service::{Answers, FrameStream, Peer, Service, is_gone};
+use crate::io_error;
+use crate::security::{Security, SecurityOptions};
+use crate::service::{Answers, FrameStream, Peer, Service, is_gone, reason};
 use crate::stream::{WAIT_SLICE, pump};
 use crate::wire::{
     HEARTBEAT, Heartbeat, HeartbeatAnswer, Input, Outcome, Output, REGISTER, RUN, Register, Registered, Run,
     RunFragment, StreamTicket,
 };
-use crate::{check_loopback, check_secret, io_error};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -37,7 +38,9 @@ const CAUSE_ARRIVES: Duration = Duration::from_secs(5);
 /// The workers that registered with this process, which the fragments of its queries run on: a connection is given
 /// them with `Connection::set_workers`. Copy `i` of each fragment runs on worker `i` modulo their number. They are
 /// processes of their own, so they run only cuts that read no tables, and no files but those they see as this process
-/// does: regular files on this machine, for now, by an absolute path or from the same working directory.
+/// does: regular files on this machine, for now, by an absolute path or from the same working directory. Once a worker
+/// that is called at another address than a loopback one has registered, it may be on another machine, so no cut that
+/// reads files goes to the workers.
 #[derive(Debug)]
 pub struct Cluster {
     /// none once the cluster is dropped
@@ -63,6 +66,8 @@ struct Members {
 #[derive(Debug, Clone)]
 struct Member {
     peer: Peer,
+    /// whether it surely runs on this machine: it is called at a loopback address
+    here: bool,
     directory: PathBuf,
     heard: Instant,
 }
@@ -83,10 +88,20 @@ impl Members {
 }
 
 impl Cluster {
-    /// A cluster without workers yet, which register at `listen` (port 0 takes a free one) with `secret`.
-    pub fn listen(listen: SocketAddr, secret: &str) -> Result<Arc<Self>> {
-        check_secret(secret)?;
-        check_loopback(listen)?;
+    /// A cluster without workers yet, which register at `listen` (port 0 takes a free one) with the
+    /// secret and the TLS of `security`.
+    pub fn listen(listen: SocketAddr, security: &SecurityOptions) -> Result<Arc<Self>> {
+        let security = Security::read(security)?;
+        security.check_address(listen)?;
+        if let Some(tls) = security.server() {
+            // a listener that failed later would only be missed
+            tonic::transport::Server::builder().tls_config(tls).map_err(|error| {
+                Error::new(
+                    ErrorKind::InvalidConfiguration,
+                    format!("the cluster's TLS: {}", reason(&error)),
+                )
+            })?;
+        }
         let directory = std::env::current_dir().map_err(|error| io_error(format!("the working directory: {error}")))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -104,13 +119,13 @@ impl Cluster {
         let service = Service {
             answers: CoordinatorAnswers {
                 members: Arc::clone(&members),
-                secret: secret.to_string(),
+                security: security.clone(),
             },
-            secret: secret.to_string(),
+            security,
         };
         runtime.spawn(async move {
             if let Err(error) = service.serve(listener).await {
-                tracing::error!("the cluster's listener stopped: {error}");
+                tracing::error!("the cluster's listener stopped: {}", reason(&error));
             }
         });
         let started = std::time::SystemTime::now()
@@ -271,7 +286,7 @@ impl Cluster {
                         }
                         Err(Error::new(
                             ErrorKind::Connection,
-                            format!("the worker at {address} failed: {}", status.message()),
+                            format!("the worker at {address} failed: {}", reason(&status)),
                         ))
                     }
                 }
@@ -315,11 +330,12 @@ impl Workers for Cluster {
             return false;
         }
         let members = self.members.alive();
+        let here = members.values().all(|member| member.here);
         let same_directory = members.values().all(|member| member.directory == self.directory);
         !members.is_empty()
             && scanned_paths(plan)
                 .iter()
-                .all(|path| seen_by_workers(path, same_directory))
+                .all(|path| here && seen_by_workers(path, same_directory))
     }
 
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
@@ -363,7 +379,7 @@ fn seen_by_workers(path: &str, same_directory: bool) -> bool {
 
 struct CoordinatorAnswers {
     members: Arc<Members>,
-    secret: String,
+    security: Security,
 }
 
 #[tonic::async_trait]
@@ -407,9 +423,12 @@ impl CoordinatorAnswers {
             .address
             .parse()
             .map_err(|_| Status::failed_precondition(format!("{} is not an address", register.address)))?;
-        check_loopback(address).map_err(|error| Status::failed_precondition(error.message))?;
+        self.security
+            .check_address(address)
+            .map_err(|error| Status::failed_precondition(error.message))?;
         let member = Member {
-            peer: Peer::new(&register.address, &self.secret)?,
+            peer: Peer::new(&register.address, &self.security)?,
+            here: address.ip().is_loopback(),
             directory: register.directory.into(),
             heard: Instant::now(),
         };
@@ -427,11 +446,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cluster_takes_only_a_secret_and_a_loopback_address() {
-        let secret = "0123456789abcdef";
-        assert!(Cluster::listen("127.0.0.1:0".parse().unwrap(), "short").is_err());
-        assert!(Cluster::listen("0.0.0.0:0".parse().unwrap(), secret).is_err());
-        let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), secret).unwrap();
+    fn a_cluster_without_tls_takes_only_a_loopback_address() {
+        let security = SecurityOptions {
+            secret: "0123456789abcdef".to_string(),
+            tls: None,
+        };
+        assert!(Cluster::listen("0.0.0.0:0".parse().unwrap(), &security).is_err());
+        let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
         assert_eq!(cluster.worker_count(), 0);
         assert!(!cluster.wait_for_workers(1, Duration::from_millis(1)));
     }

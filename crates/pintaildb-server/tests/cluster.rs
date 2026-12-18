@@ -1,12 +1,13 @@
 //! A cluster of worker processes (`pintaildb-server worker`): the fragments of a query run on them with the rows and
-//! the errors the query has in one process, a query that is interrupted stops on them, and one that dies is an error,
-//! not a wait.
+//! the errors the query has in one process, a query that is interrupted stops on them, one that dies is an error, not
+//! a wait, and with TLS only the cluster's own processes take part.
 
 use pintaildb::{Connection, Database};
-use pintaildb_cluster::Cluster;
+use pintaildb_cluster::{Cluster, SecurityOptions, TlsFiles};
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
 use pintaildb_core::execution::exchange::workers::Workers;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,20 +19,73 @@ fn secret() -> String {
     SECRET.replace(' ', "-")
 }
 
+fn plain(secret: &str) -> SecurityOptions {
+    SecurityOptions {
+        secret: secret.to_string(),
+        tls: None,
+    }
+}
+
+/// TLS with the certificate `cert` and the CA `ca` of `tests/tls`.
+fn tls(cert: &str, ca: &str, name: Option<&str>) -> SecurityOptions {
+    let file = |name: String| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tls").join(name);
+    SecurityOptions {
+        secret: secret(),
+        tls: Some(TlsFiles {
+            ca: file(format!("{ca}.crt")),
+            cert: file(format!("{cert}.crt")),
+            key: file(format!("{cert}.key")),
+            name: name.map(str::to_string),
+        }),
+    }
+}
+
 /// A worker process, which ends with the test.
 struct WorkerProcess(Child);
 
 impl WorkerProcess {
-    fn start(coordinator: SocketAddr, secret: &str) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_pintaildb-server"))
+    fn start(coordinator: SocketAddr, security: &SecurityOptions, more: &[&str]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pintaildb-server"));
+        command
             .args(["worker", "--threads", "2", "--coordinator", &coordinator.to_string()])
-            .env("PINTAILDB_CLUSTER_SECRET", secret)
+            .args(more)
+            .env("PINTAILDB_CLUSTER_SECRET", &security.secret);
+        if let Some(tls) = &security.tls {
+            command.arg("--tls-ca").arg(&tls.ca);
+            command.arg("--tls-cert").arg(&tls.cert);
+            command.arg("--tls-key").arg(&tls.key);
+            if let Some(name) = &tls.name {
+                command.arg("--tls-name").arg(name);
+            }
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         Self(child)
+    }
+
+    /// What the worker said until it ended by itself, with an error.
+    fn fails(mut self) -> String {
+        let until = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < until, "the worker still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(1));
+        self.said()
+    }
+
+    /// What the worker, which has ended, said.
+    fn said(&mut self) -> String {
+        let mut said = String::new();
+        std::io::Read::read_to_string(self.0.stderr.as_mut().unwrap(), &mut said).unwrap();
+        said
     }
 }
 
@@ -42,10 +96,10 @@ impl Drop for WorkerProcess {
     }
 }
 
-fn cluster(workers: usize) -> (Arc<Cluster>, Vec<WorkerProcess>) {
-    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &secret()).unwrap();
+fn cluster_with(workers: usize, security: &SecurityOptions) -> (Arc<Cluster>, Vec<WorkerProcess>) {
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), security).unwrap();
     let processes = (0..workers)
-        .map(|_| WorkerProcess::start(cluster.address(), &secret()))
+        .map(|_| WorkerProcess::start(cluster.address(), security, &[]))
         .collect();
     assert!(
         cluster.wait_for_workers(workers, Duration::from_secs(60)),
@@ -53,6 +107,10 @@ fn cluster(workers: usize) -> (Arc<Cluster>, Vec<WorkerProcess>) {
         cluster.worker_count()
     );
     (cluster, processes)
+}
+
+fn cluster(workers: usize) -> (Arc<Cluster>, Vec<WorkerProcess>) {
+    cluster_with(workers, &plain(&secret()))
 }
 
 fn connection(cluster: &Arc<Cluster>) -> Connection {
@@ -214,19 +272,119 @@ fn a_query_fails_when_its_worker_dies_and_the_next_runs_on_those_left() {
 
 #[test]
 fn a_worker_with_another_secret_is_refused() {
-    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &secret()).unwrap();
-    let mut worker = WorkerProcess::start(cluster.address(), "not-the-secret-of-the-cluster");
-    let until = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = worker.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < until, "the worker still runs");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(status.code(), Some(1));
-    let mut said = String::new();
-    std::io::Read::read_to_string(worker.0.stderr.as_mut().unwrap(), &mut said).unwrap();
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &plain(&secret())).unwrap();
+    let worker = WorkerProcess::start(cluster.address(), &plain("not-the-secret-of-the-cluster"), &[]);
+    let said = worker.fails();
     assert!(said.contains("the cluster secret is missing or wrong"), "{said}");
     assert_eq!(cluster.worker_count(), 0);
+}
+
+#[test]
+fn a_cluster_with_tls_runs_queries_between_its_processes() {
+    // the certificates are for a name that every process goes by, or for the address it is called at
+    for name in [Some("pintaildb-cluster"), None] {
+        let (cluster, _processes) = cluster_with(2, &tls("cluster", "cluster-ca", name));
+        let mut connection = connection(&cluster);
+        // the two workers read from each other, and this process from both
+        for sql in [
+            "SELECT i % 1000 AS g, count(*), sum(i) FROM range(200000) r(i) GROUP BY g",
+            "SELECT i, 'row ' || i FROM range(100000) r(i) GROUP BY ALL",
+        ] {
+            let expected = run(&mut connection, sql).unwrap();
+            let sent = cluster.fragments_sent();
+            assert!(
+                distributed(&mut connection, sql).unwrap() == expected,
+                "{sql}: other rows"
+            );
+            assert!(cluster.fragments_sent() > sent);
+        }
+    }
+}
+
+#[test]
+fn tls_lets_in_only_the_certificates_of_the_clusters_ca() {
+    let security = tls("cluster", "cluster-ca", Some("pintaildb-cluster"));
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+    let mut refused = [
+        // no TLS at all, with the right secret
+        ("no TLS", plain(&secret())),
+        // a certificate of another CA, from a worker that trusts the coordinator's
+        (
+            "another CA's certificate",
+            tls("other-cluster", "cluster-ca", Some("pintaildb-cluster")),
+        ),
+        // a worker that does not trust the coordinator
+        (
+            "another CA trusted",
+            tls("cluster", "other-cluster-ca", Some("pintaildb-cluster")),
+        ),
+        // a coordinator by another name than its certificate's
+        ("another name", tls("cluster", "cluster-ca", Some("another-cluster"))),
+        // a certificate for servers only, of yet another CA
+        (
+            "a server's certificate",
+            tls("server", "cluster-ca", Some("pintaildb-cluster")),
+        ),
+    ]
+    .map(|(what, security)| (what, WorkerProcess::start(cluster.address(), &security, &[])));
+    // one of the cluster's own, started last, gets in, so the others had their time
+    let _member = WorkerProcess::start(cluster.address(), &security, &[]);
+    assert!(cluster.wait_for_workers(1, Duration::from_secs(60)));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(cluster.worker_count(), 1);
+    for (what, worker) in &mut refused {
+        worker.0.kill().unwrap();
+        worker.0.wait().unwrap();
+        let said = worker.said();
+        assert!(said.contains("does not answer"), "{what}: {said}");
+    }
+}
+
+#[test]
+fn a_worker_checks_its_addresses_and_its_tls_before_it_starts() {
+    let nowhere: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let said = WorkerProcess::start(nowhere, &plain(&secret()), &["--listen", "0.0.0.0:0"]).fails();
+    assert!(said.contains("not a loopback address"), "{said}");
+    let said = WorkerProcess::start("10.0.0.1:1".parse().unwrap(), &plain(&secret()), &[]).fails();
+    assert!(said.contains("not a loopback address"), "{said}");
+    let security = tls("cluster", "cluster-ca", None);
+    let said = WorkerProcess::start(nowhere, &security, &["--listen", "0.0.0.0:0"]).fails();
+    assert!(said.contains("at which address it is called"), "{said}");
+    let elsewhere = "10.0.0.1:1".parse().unwrap();
+    let said = WorkerProcess::start(elsewhere, &security, &[]).fails();
+    assert!(said.contains("may be on another machine"), "{said}");
+    let said = WorkerProcess::start(nowhere, &tls("no-such", "cluster-ca", None), &[]).fails();
+    assert!(said.contains("no-such.crt"), "{said}");
+}
+
+#[test]
+fn files_are_read_here_when_a_worker_may_be_on_another_machine() {
+    // an address of this machine, but not a loopback one, as a worker elsewhere would have
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // connecting a UDP socket sends nothing: it only picks the address
+    if socket.connect("192.0.2.1:9").is_err() {
+        return;
+    }
+    let own = SocketAddr::new(socket.local_addr().unwrap().ip(), 0).to_string();
+    let security = tls("cluster", "cluster-ca", Some("pintaildb-cluster"));
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+    let _worker = WorkerProcess::start(cluster.address(), &security, &["--listen", &own]);
+    assert!(cluster.wait_for_workers(1, Duration::from_secs(60)));
+    let mut connection = connection(&cluster);
+    let file = std::env::temp_dir().join(format!("pintaildb-cluster-here-{}.csv", std::process::id()));
+    connection
+        .query(&format!("COPY (SELECT i FROM range(100) r(i)) TO '{}'", file.display()))
+        .unwrap();
+    let sql = format!("SELECT i % 2 AS g, count(*) FROM '{}' GROUP BY g", file.display());
+    assert_eq!(distributed(&mut connection, &sql).unwrap(), [["0", "50"], ["1", "50"]]);
+    assert_eq!(cluster.fragments_sent(), 0);
+    // what reads no file goes there
+    let rows = distributed(
+        &mut connection,
+        "SELECT i % 2 AS g, count(*) FROM range(1000) r(i) GROUP BY g",
+    )
+    .unwrap();
+    assert_eq!(rows, [["0", "500"], ["1", "500"]]);
+    assert!(cluster.fragments_sent() > 0);
+    std::fs::remove_file(&file).unwrap();
 }

@@ -15,7 +15,7 @@ pintaildb-main = { path = "../pintaildb-main", version = "=0.1.3", default-featu
 parking_lot.workspace = true
 postcard.workspace = true
 arrow-flight = { version = "60", default-features = false }
-tonic = "0.14"
+tonic = { version = "0.14", features = ["tls-ring"] }
 prost = "0.14"
 futures = "0.3"
 bytes.workspace = true

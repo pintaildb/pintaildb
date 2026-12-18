@@ -1,12 +1,13 @@
 //! A worker: it registers with the coordinator, runs the fragments it is sent, and gives the frames they wrote to the
 //! processes that read them.
 
-use crate::service::{Answers, FrameStream, Peer, Service};
+use crate::io_error;
+use crate::security::{Security, SecurityOptions};
+use crate::service::{Answers, FrameStream, Peer, Service, reason};
 use crate::stream::{WAIT_SLICE, pump, serve};
 use crate::wire::{
     HEARTBEAT, Heartbeat, HeartbeatAnswer, Outcome, REGISTER, RUN, Register, Registered, Run, RunFragment, StreamTicket,
 };
-use crate::{check_loopback, check_secret, io_error};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 use pintaildb_common::interrupt::{InterruptHandle, InterruptState};
@@ -29,8 +30,11 @@ pub struct WorkerOptions {
     pub coordinator: SocketAddr,
     /// where the worker listens; port 0 takes a free one
     pub listen: SocketAddr,
-    /// the secret of the cluster
-    pub secret: String,
+    /// where the coordinator and the other workers call it, if that is not where it listens; with port 0, the port it
+    /// listens on
+    pub advertise: Option<SocketAddr>,
+    /// the secret and the TLS of the cluster
+    pub security: SecurityOptions,
     /// the most threads each fragment runs on
     pub threads: usize,
 }
@@ -44,9 +48,27 @@ const RETRY: Duration = Duration::from_millis(500);
 /// Runs a worker until it fails: the coordinator refused it, say. A coordinator that cannot be reached is called
 /// again until it can. `ready` is told where the worker listens, once it does.
 pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Result<()> {
-    check_secret(&options.secret)?;
-    check_loopback(options.listen)?;
-    check_loopback(options.coordinator)?;
+    let security = Security::read(&options.security)?;
+    security.check_address(options.listen)?;
+    security.check_address(options.coordinator)?;
+    let called_at = options.advertise.unwrap_or(options.listen);
+    if called_at.ip().is_unspecified() {
+        return Err(Error::new(
+            ErrorKind::InvalidConfiguration,
+            format!("a worker that listens on {called_at} has to say at which address it is called"),
+        ));
+    }
+    if called_at.ip().is_loopback() && !options.coordinator.ip().is_loopback() {
+        // there it would be the coordinator's own machine
+        return Err(Error::new(
+            ErrorKind::InvalidConfiguration,
+            format!(
+                "the coordinator at {} may be on another machine, where {called_at} is not this worker: it has to \
+                 listen at, or say, an address it can be called at from there",
+                options.coordinator
+            ),
+        ));
+    }
     // the worker's own database has no tables: it gives its fragments a file system, memory and a place to spill
     let database = DatabaseInstance::new();
     // ICU's collations and time zones, which a coordinator's fragments may use
@@ -57,6 +79,12 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
         .max_blocking_threads(1 << 14)
         .build()
         .map_err(|error| io_error(format!("starting a worker: {error}")))?;
+    // a connection is made within the runtime it runs on
+    let within = runtime.enter();
+    // the files of the TLS are looked at before anything waits for a connection
+    Peer::new(&options.coordinator.to_string(), &security)
+        .map_err(|status| Error::new(ErrorKind::InvalidConfiguration, status.message()))?;
+    drop(within);
     let directory = std::env::current_dir().map_err(|error| io_error(format!("the working directory: {error}")))?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(options.listen)
@@ -65,9 +93,14 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
         let address = listener
             .local_addr()
             .map_err(|error| io_error(format!("listening on {}: {error}", options.listen)))?;
+        let port = match called_at.port() {
+            0 => address.port(),
+            port => port,
+        };
+        let called_at = SocketAddr::new(called_at.ip(), port);
         let worker = Arc::new(database.fragment_worker(options.threads.max(1)));
         let register = Register {
-            address: address.to_string(),
+            address: called_at.to_string(),
             build: worker.capabilities.build.clone(),
             directory: directory.to_string_lossy().into_owned(),
             threads: worker.threads as u64,
@@ -75,25 +108,24 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
         let service = Service {
             answers: WorkerAnswers(Arc::new(Shared {
                 worker,
-                secret: options.secret.clone(),
+                security: security.clone(),
                 runs: Mutex::default(),
                 arrived: tokio::sync::Notify::new(),
                 peers: Mutex::default(),
             })),
-            secret: options.secret.clone(),
+            security: security.clone(),
         };
         ready(address);
         tokio::select! {
-            served = service.serve(listener) => served.map_err(|error| io_error(format!("serving fragments: {error}"))),
-            refused = stay_registered(&options, register) => Err(refused),
+            served = service.serve(listener) => served.map_err(|error| io_error(format!("serving fragments: {}", reason(&error)))),
+            refused = stay_registered(options.coordinator, &security, register) => Err(refused),
         }
     })
 }
 
 /// Registers the worker and keeps telling the coordinator that it is alive, until the coordinator refuses it.
-async fn stay_registered(options: &WorkerOptions, register: Register) -> Error {
-    let coordinator = options.coordinator.to_string();
-    let peer = match Peer::new(&coordinator, &options.secret) {
+async fn stay_registered(coordinator: SocketAddr, security: &Security, register: Register) -> Error {
+    let peer = match Peer::new(&coordinator.to_string(), security) {
         Ok(peer) => peer,
         Err(status) => return io_error(status.message()),
     };
@@ -112,7 +144,7 @@ async fn stay_registered(options: &WorkerOptions, register: Register) -> Error {
             }
             Err(status) => {
                 if !std::mem::replace(&mut unreachable, true) {
-                    tracing::warn!("the coordinator at {coordinator} does not answer: {}", status.message());
+                    tracing::warn!("the coordinator at {coordinator} does not answer: {}", reason(&status));
                 }
                 tokio::time::sleep(RETRY).await;
                 continue;
@@ -135,7 +167,7 @@ async fn stay_registered(options: &WorkerOptions, register: Register) -> Error {
 
 struct Shared {
     worker: Arc<Worker>,
-    secret: String,
+    security: Security,
     /// the runs of this worker, by coordinator and run
     runs: Mutex<HashMap<(u64, u64), Arc<Running>>>,
     /// told of each run that arrives
@@ -320,7 +352,7 @@ impl Shared {
         if let Some(peer) = peers.get(address) {
             return Ok(peer.clone());
         }
-        let peer = Peer::new(address, &self.secret).map_err(|status| io_error(status.message()))?;
+        let peer = Peer::new(address, &self.security).map_err(|status| io_error(status.message()))?;
         peers.insert(address.to_string(), peer.clone());
         Ok(peer)
     }
