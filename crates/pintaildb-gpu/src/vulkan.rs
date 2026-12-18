@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -101,7 +101,7 @@ pub struct Timing {
     pub gpu: Option<Duration>,
 }
 
-/// The loaded library and an instance.
+/// The loaded library and the process's one instance ([`instance`]).
 struct Instance {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -115,7 +115,8 @@ impl Instance {
             .application_name(c"pintaildb-gpu")
             .api_version(vk::API_VERSION_1_2);
         let info = vk::InstanceCreateInfo::default().application_info(&app);
-        // SAFETY: a valid create info whose pointers live across the call; the instance is destroyed in `Drop`.
+        // SAFETY: a valid create info whose pointers live across the call; the instance lives as long as the process
+        // ([`instance`]), so it outlives every device made from it.
         let instance = unsafe { entry.create_instance(&info, None) }.map_err(failed("vkCreateInstance"))?;
         Ok(Self {
             _entry: entry,
@@ -187,19 +188,25 @@ impl Instance {
     }
 }
 
-impl Drop for Instance {
-    fn drop(&mut self) {
-        // SAFETY: every device made from it is gone: `Inner` holds the instance and drops its device first.
-        unsafe { self.instance.destroy_instance(None) };
-    }
+/// The process's one instance and its physical devices, made the first time they are asked for and kept until the
+/// process ends, so that an index of [`devices`] is the same device for [`Device::open`] (a new instance can list
+/// devices otherwise: on the box, a third instance found fewer of them). `None` where the machine has no Vulkan.
+fn instance() -> Option<&'static (Instance, Vec<vk::PhysicalDevice>)> {
+    static INSTANCE: OnceLock<Option<(Instance, Vec<vk::PhysicalDevice>)>> = OnceLock::new();
+    INSTANCE
+        .get_or_init(|| {
+            let instance = Instance::new().ok()?;
+            let physical = instance.physical_devices().ok()?;
+            Some((instance, physical))
+        })
+        .as_ref()
 }
 
 /// The Vulkan devices of the machine, or none where it has no Vulkan.
 pub fn devices() -> Vec<Info> {
-    let Ok(instance) = Instance::new() else {
+    let Some((instance, physical)) = instance() else {
         return Vec::new();
     };
-    let physical = instance.physical_devices().unwrap_or_default();
     physical.iter().enumerate().map(|(i, &p)| instance.info(i, p)).collect()
 }
 
@@ -208,8 +215,6 @@ struct Inner {
     device: ash::Device,
     host: Option<ash::ext::external_memory_host::Device>,
     memory: vk::PhysicalDeviceMemoryProperties,
-    // kept alive for the device, and dropped after `Drop` destroyed it
-    _instance: Instance,
 }
 
 impl Drop for Inner {
@@ -334,11 +339,8 @@ pub struct Device {
 impl Device {
     /// Physical device `index` of [`devices`], with the kernels made.
     pub fn open(index: usize) -> Result<Self> {
-        let instance = Instance::new()?;
-        let physical = *instance
-            .physical_devices()?
-            .get(index)
-            .ok_or_else(|| format!("no Vulkan device {index}"))?;
+        let (instance, physical) = instance().ok_or("no Vulkan")?;
+        let physical = *physical.get(index).ok_or_else(|| format!("no Vulkan device {index}"))?;
         let info = instance.info(index, physical);
         let (family, _) = instance.compute_family(physical).ok_or("no compute queue")?;
         let priorities = [1.0f32];
@@ -351,7 +353,7 @@ impl Device {
             create = create.enabled_extension_names(&extensions);
         }
         // SAFETY: a physical device of `instance`, and a create info whose pointers live across the call; the device
-        // is destroyed by `Inner`'s `Drop`, before `instance`.
+        // is destroyed by `Inner`'s `Drop`; the instance lives as long as the process.
         let device =
             unsafe { instance.instance.create_device(physical, &create, None) }.map_err(failed("vkCreateDevice"))?;
         let host = info
@@ -361,12 +363,7 @@ impl Device {
         let memory = unsafe { instance.instance.get_physical_device_memory_properties(physical) };
         // SAFETY: the device made above, which has this queue family with one queue.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        let inner = Arc::new(Inner {
-            device,
-            host,
-            memory,
-            _instance: instance,
-        });
+        let inner = Arc::new(Inner { device, host, memory });
         let d = &inner.device;
         let bindings: Vec<_> = (0..BINDINGS)
             .map(|b| {
