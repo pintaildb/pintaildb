@@ -29,6 +29,9 @@
   external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
   unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
   `enable_external_file_cache = false` turns it off.
+- The first read of a remote Parquet file sends two requests fewer: the checks of its footer asked the server for the
+  footer again, and now use what was already read. Over a slow connection, a query on a small file took about twice
+  as long as it had to.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
