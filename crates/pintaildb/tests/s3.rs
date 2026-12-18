@@ -700,6 +700,76 @@ fn the_log_of_a_remote_database_is_cached_on_local_disk() {
 }
 
 #[test]
+fn the_disk_cache_of_remote_databases_is_listed() {
+    let dir = std::env::temp_dir().join(format!("pintail-remote-cache-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("x.pintaildb");
+    let server = TestServer::start();
+    // of the file as it is served: closing the database checkpoints it
+    let size;
+    {
+        let database = Database::open(path.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE t AS SELECT range AS i FROM range(1000); CHECKPOINT; INSERT INTO t VALUES (-1)")
+            .unwrap();
+        let file = std::fs::read(&path).unwrap();
+        size = file.len();
+        server.put("a.pintaildb", file.clone());
+        server.put("b.pintaildb", file);
+        let log = std::fs::read(dir.join("x.pintaildb.wal")).unwrap();
+        server.put("b.pintaildb.wal", log);
+    }
+    let cache = dir.join("cache");
+    let on = format!("SET remote_block_cache_directory = '{}'", cache.display());
+    let connect = |sql: &str| {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        connection.query(sql).unwrap();
+        (database, connection)
+    };
+    let count = "SELECT count(*) FROM pintaildb_remote_block_cache()";
+    let paths = "SELECT string_agg(path, ' ' ORDER BY path) FROM pintaildb_remote_block_cache()";
+    let (a, b) = (server.url("a.pintaildb"), server.url("b.pintaildb"));
+    {
+        // nothing while the cache is off, or empty
+        let (_database, mut connection) = connect("SELECT 1");
+        assert_eq!(text(&mut connection, count), "0");
+        connection.query(&on).unwrap();
+        assert_eq!(text(&mut connection, count), "0");
+        for (url, name) in [(&a, "a"), (&b, "b")] {
+            connection.query(&format!("ATTACH '{url}' AS {name}")).unwrap();
+            text(&mut connection, &format!("SELECT sum(i) FROM {name}.t"));
+        }
+        assert_eq!(text(&mut connection, paths), format!("{a} {b}"));
+        // a's has no log; the sizes are those of the files in their folders
+        assert_eq!(
+            text(
+                &mut connection,
+                &format!(
+                    "SELECT string_agg(concat_ws(',', etag, file_size = {size}, blocks > 0, \
+                     block_bytes = blocks * 262144, log_bytes > 0, last_used > now() - INTERVAL 1 HOUR, \
+                     starts_with(directory, '{}')), ' ' ORDER BY path) FROM pintaildb_remote_block_cache()",
+                    cache.display()
+                )
+            ),
+            "\"v1\",true,true,true,false,true,true \"v1\",true,true,true,true,true,true"
+        );
+    }
+    // a later instance lists them all, right after the SET
+    let (_database, mut connection) = connect(&on);
+    assert_eq!(text(&mut connection, paths), format!("{a} {b}"));
+    // without external access, only the files it has attached: the folder may be shared
+    connection
+        .query(&format!("ATTACH '{a}' AS a; SET enable_external_access = false"))
+        .unwrap();
+    assert_eq!(text(&mut connection, paths), a);
+    drop((connection, _database));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn opens_remote_databases_with_their_own_credentials() {
     let dir = std::env::temp_dir().join(format!("pintail-s3-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

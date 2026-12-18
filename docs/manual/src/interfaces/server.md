@@ -198,6 +198,10 @@ A remote file that changed (its ETag, modification time or size) is read afresh,
 Users' statements cannot move the folder while `external_access` is off. The same cache outside the server is the
 `remote_block_cache_directory` and `remote_block_cache_max_size` settings.
 
+`SELECT * FROM pintaildb_remote_block_cache()` lists what the cache holds: a row per remote database file, with its
+size, how many of its blocks are cached, the bytes they and its write-ahead log take, when it was last opened, and
+its folder. While `external_access` is off, it lists only the database the client is connected to.
+
 ### Users
 
 ```toml
