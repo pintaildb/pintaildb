@@ -1228,6 +1228,11 @@ impl GroupTable {
         ordered.chain(data.into_iter().flatten()).chain(partitioned)
     }
 
+    /// Whether some of its groups came in order and have no hash or row yet ([`Self::store_ordered`]).
+    pub fn has_ordered(&self) -> bool {
+        !self.ordered.is_empty()
+    }
+
     /// The hash of each group, by its id; of a table whose groups are in rows ([`Self::store_ordered`]).
     pub fn hashes(&self) -> &[u64] {
         debug_assert!(self.ordered.is_empty(), "groups without hashes");
