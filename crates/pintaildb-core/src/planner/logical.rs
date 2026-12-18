@@ -433,19 +433,16 @@ pub enum LogicalOperatorKind {
     /// rows, split into `partitions` by `partitioning`, or gathered into one. Its rows and columns are its child's. The
     /// operators between a split and the gather above it run once for each partition (`execution/exchange/plan.rs`).
     /// With a `source`, it is a placeholder for one partition of the exchange, which has no child.
-    #[serde(skip_serializing)]
     Exchange {
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
         partitioning: ExchangePartitioning,
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
         partitions: usize,
-        #[serde(deserialize_with = "crate::planner::fragment::never")]
+        /// a fragment holds only placeholders: an exchange that is not cut is not written
+        #[serde(with = "crate::planner::fragment::placeholder")]
         source: Option<ExchangeSource>,
     },
     /// The share of its child's rows, a scan's, that partition `partition` of `partitions` reads: the distributed
     /// planner (`optimizer/distribute.rs`) splits a scan into its units (row groups, morsels), and each copy of the
     /// region above it reads every `partitions`-th of them. Its rows and columns are its child's.
-    #[serde(skip_serializing)]
     ScanSplit { partition: usize, partitions: usize },
     /// `LogicalComparisonJoin` and `LogicalAnyJoin`: the pairs of rows of its two children with
     /// equal `conditions` for which `predicate`, which sees both sides, holds.

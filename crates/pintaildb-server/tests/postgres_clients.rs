@@ -27,6 +27,7 @@ fn test_config() -> Config {
         shutdown_grace_ms: 5_000,
         log: Default::default(),
         backup: None,
+        remote_block_cache: None,
         audit: None,
         tenants: Default::default(),
         oidc: None,
@@ -2648,6 +2649,58 @@ async fn a_remote_database_is_served_read_only_with_the_servers_keys() {
     // a read-only database is not checkpointed at shutdown
     let report = server.shutdown(Duration::from_millis(100)).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
+    drop(s3_server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_restarted_server_reads_a_remote_databases_blocks_from_its_disk_cache() {
+    let (s3_server, s3, dir) = remote_database("block-cache", 0o600);
+    let mut config = test_config();
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    config.remote_block_cache = Some(pintaildb_server::config::RemoteBlockCache {
+        directory: dir.join("cache"),
+        max_size: Some("1GB".into()),
+    });
+    let gets = || s3_server.behaviour.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let mut read = Vec::new();
+    for _ in 0..2 {
+        let before = gets();
+        let (server, address) = start_server(config.clone()).await;
+        let client = connect(address).await;
+        assert_eq!(
+            simple_rows(&client, "SELECT sum(i) FROM t").await,
+            vec![vec![Some("4999950000".to_string())]]
+        );
+        // the client cannot move the cache: the server's configuration is locked
+        let error = client
+            .simple_query("SET remote_block_cache_directory = '/tmp'")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("Cannot change configuration option remote_block_cache_directory"),
+            "{error:?}"
+        );
+        drop(client);
+        let report = server.shutdown(Duration::from_millis(100)).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        read.push(gets() - before);
+    }
+    // the restarted server reads only the file's headers from the server, not its blocks
+    assert!(read[1] < read[0], "{read:?}");
+    let cached = std::fs::read_dir(dir.join("cache").join("pintaildb_remote_blocks"))
+        .unwrap()
+        .flatten()
+        .map(|folder| std::fs::read_dir(folder.path()).unwrap().count())
+        .sum::<usize>();
+    assert!(cached > 1, "{cached}");
+    // a size with more than letters, digits, dots and spaces is refused at start
+    config.remote_block_cache.as_mut().unwrap().max_size = Some("1GB'; x".into());
+    assert_eq!(
+        config.check().unwrap_err(),
+        "remote_block_cache.max_size \"1GB'; x\" is not a size such as \"10GB\""
+    );
     drop(s3_server);
     let _ = std::fs::remove_dir_all(&dir);
 }

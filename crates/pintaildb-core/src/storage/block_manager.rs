@@ -344,6 +344,8 @@ pub struct SingleFileBlockManager {
     logger: Option<std::sync::Arc<crate::logging::LogTarget>>,
     /// whether closing the file is logged: not of the file `create` makes, which `open` takes over
     log_close: bool,
+    /// of a remote file: where its blocks are cached on local disk (`remote_block_cache_directory`)
+    disk_cache: std::sync::OnceLock<super::remote_block_cache::RemoteBlockFile>,
 }
 
 thread_local! {
@@ -465,6 +467,7 @@ impl SingleFileBlockManager {
             _lock: lock,
             logger,
             log_close,
+            disk_cache: std::sync::OnceLock::new(),
         })
     }
 
@@ -678,6 +681,11 @@ impl SingleFileBlockManager {
     /// `Read`: the block without its checksum, which is verified.
     pub fn read_block(&self, block_id: u64) -> Result<Vec<u8>> {
         let location = self.location(block_id)?;
+        if self.is_remote() {
+            // one range request for the block, not two, or the disk cache
+            let mut blocks = self.read_remote_blocks(block_id, 1, location)?;
+            return Ok(blocks.pop().expect("one block was read"));
+        }
         if let Some(encryption) = &self.encryption {
             let mut block = vec![0; self.block_alloc_size()];
             self.read_at(location, &mut block)?;
@@ -687,16 +695,8 @@ impl SingleFileBlockManager {
         }
         let mut sum = [0; BLOCK_HEADER_SIZE];
         let mut buffer = vec![0; self.block_alloc_size() - BLOCK_HEADER_SIZE];
-        if self.is_remote() {
-            // one range request for the block, not two
-            let mut block = vec![0; self.block_alloc_size()];
-            self.read_at(location, &mut block)?;
-            sum.copy_from_slice(&block[..BLOCK_HEADER_SIZE]);
-            buffer.copy_from_slice(&block[BLOCK_HEADER_SIZE..]);
-        } else {
-            self.read_at(location, &mut sum)?;
-            self.read_at(location + BLOCK_HEADER_SIZE as u64, &mut buffer)?;
-        }
+        self.read_at(location, &mut sum)?;
+        self.read_at(location + BLOCK_HEADER_SIZE as u64, &mut buffer)?;
         let (stored, computed) = (u64::from_le_bytes(sum), checksum(&buffer));
         if stored != computed {
             return Err(corrupt(format!(
@@ -715,9 +715,18 @@ impl SingleFileBlockManager {
         let location = self.location(first)?;
         // the last block has to be in the file too
         self.location(first + count as u64 - 1)?;
-        let size = self.block_alloc_size();
-        let mut run = vec![0; size * count];
+        if self.is_remote() {
+            return self.read_remote_blocks(first, count, location);
+        }
+        let mut run = vec![0; self.block_alloc_size() * count];
         self.read_at(location, &mut run)?;
+        self.decode_run(&run, location)
+    }
+
+    /// The blocks of `run`, read from `location`, each without its checksum, which is verified (and decrypted first
+    /// in an encrypted file).
+    fn decode_run(&self, run: &[u8], location: u64) -> Result<Vec<Vec<u8>>> {
+        let size = self.block_alloc_size();
         run.chunks_exact(size)
             .enumerate()
             .map(|(index, block)| {
@@ -739,6 +748,45 @@ impl SingleFileBlockManager {
                 Ok(buffer.to_vec())
             })
             .collect()
+    }
+
+    /// Blocks `first..first + count` of a remote file, at `location`: from the disk cache where it has all of them,
+    /// otherwise with one read of the file, whose blocks the cache then keeps. Cached blocks that do not verify are
+    /// dropped and read from the file.
+    fn read_remote_blocks(&self, first: u64, count: usize, location: u64) -> Result<Vec<Vec<u8>>> {
+        let size = self.block_alloc_size();
+        let cache = self.disk_cache.get();
+        if let Some(run) = cache.and_then(|cache| cache.get(first, count, size)) {
+            match self.decode_run(&run, location) {
+                Ok(blocks) => return Ok(blocks),
+                Err(_) => cache.expect("the blocks came from it").forget(first, count),
+            }
+        }
+        let mut run = vec![0; size * count];
+        self.read_at(location, &mut run)?;
+        let blocks = self.decode_run(&run, location)?;
+        if let Some(cache) = cache {
+            cache.put(first, &run, size);
+        }
+        Ok(blocks)
+    }
+
+    /// Caches the blocks this remote file reads in `cache`, while `remote_block_cache_directory` names a folder. Not
+    /// a local file, nor a remote one whose file system gives neither an ETag nor a modification time: a change to it
+    /// could not be seen. The cache keeps one version of the file apart from the next by those, its size and its
+    /// block size.
+    pub fn use_disk_cache(&self, cache: &std::sync::Arc<super::remote_block_cache::RemoteBlockCache>) {
+        let Source::Remote(handle) = &self.reader else {
+            return;
+        };
+        let tag = handle.version_tag().unwrap_or_default();
+        let modified = handle.last_modified().ok().flatten();
+        let (Some(size), false) = (self.reader.len().ok(), tag.is_empty() && modified.is_none()) else {
+            return;
+        };
+        let modified = modified.map_or(String::new(), |modified| modified.to_string());
+        let version = format!("{tag}\n{modified}\n{size}\n{}", self.block_alloc_size());
+        let _ = self.disk_cache.set(cache.file(&self.path.to_string_lossy(), version));
     }
 
     /// The bytes of the file at `location`, read with no lock held.

@@ -471,6 +471,143 @@ fn attaches_remote_database_files_read_only() {
 }
 
 #[test]
+fn remote_database_blocks_are_cached_on_local_disk() {
+    let dir = std::env::temp_dir().join(format!("pintail-remote-block-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, step: u64| {
+        let path = dir.join(name);
+        let database = Database::open(path.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!(
+                "CREATE TABLE t AS SELECT range * {step} AS i, 'value ' || range AS s FROM range(300000); CHECKPOINT"
+            ))
+            .unwrap();
+        drop((connection, database));
+        std::fs::read(&path).unwrap()
+    };
+    let server = TestServer::start();
+    server.put("db/x.pintaildb", write("one.pintaildb", 1));
+    let url = server.url("db/x.pintaildb");
+    let cache = dir.join("cache");
+    let gets = || server.behaviour.gets.load(Ordering::SeqCst);
+    // a new instance each time, as a later process: nothing of the file in memory
+    let scan = |settings: &str| {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        if !settings.is_empty() {
+            connection.query(settings).unwrap();
+        }
+        connection.query(&format!("ATTACH '{url}' AS r")).unwrap();
+        let before = gets();
+        let sum = text(&mut connection, "SELECT sum(i) FROM r.t WHERE s LIKE '%7'");
+        (sum, gets() - before)
+    };
+    let on = format!("SET remote_block_cache_directory = '{}'", cache.display());
+
+    // off by default: every instance reads the blocks from the server
+    let (sum, first) = scan("");
+    assert_eq!(sum, "4500060000");
+    assert!(first > 0);
+    assert!(scan("").1 > 0);
+    assert!(!cache.exists());
+    // on: the first instance reads them from the server and keeps them; the next reads none
+    let (cached, read) = scan(&on);
+    assert_eq!(cached, sum);
+    assert!(read > 0);
+    assert_eq!(scan(&on), (sum.clone(), 0));
+    let folders = || {
+        std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
+            .unwrap()
+            .count()
+    };
+    assert_eq!(folders(), 1);
+
+    // a block damaged on disk is read from the server again, and kept again
+    let folder = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(&folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap() != "meta" {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[100] ^= 0xff;
+            std::fs::write(&path, bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0);
+    let (again, read) = scan(&on);
+    assert_eq!(again, sum);
+    assert!(read > 0, "the damaged blocks are read from the server");
+    assert_eq!(scan(&on), (sum.clone(), 0));
+
+    // the file changes: its new version is read from the server, not the old one's blocks, and replaces them
+    server.put("db/x.pintaildb", write("two.pintaildb", 2));
+    server
+        .behaviour
+        .etags
+        .lock()
+        .unwrap()
+        .insert("/db/x.pintaildb".to_string(), "\"v2\"".to_string());
+    let (changed, read) = scan(&on);
+    assert_eq!(changed, "9000120000");
+    assert!(read > 0);
+    assert_eq!(folders(), 1);
+    assert_eq!(scan(&on), (changed.clone(), 0));
+
+    // turned off again, it is not read
+    assert!(scan(&format!("{on}; SET remote_block_cache_directory = ''")).1 > 0);
+
+    // a file with neither an ETag nor a modification time is not cached: a change to it could not be seen
+    server.behaviour.no_validators.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&cache);
+    assert!(scan(&on).1 > 0);
+    assert!(scan(&on).1 > 0);
+    assert!(!cache.join("pintaildb_remote_blocks").exists() || folders() == 0);
+    server.behaviour.no_validators.store(false, Ordering::SeqCst);
+
+    // a limit too small for the file caches what fits, and reads the rest from the server
+    let small = format!("{on}; SET remote_block_cache_max_size = '300KiB'");
+    let _ = std::fs::remove_dir_all(&cache);
+    assert!(scan(&small).1 > 0);
+    let read = scan(&small).1;
+    assert!(read > 0, "the blocks past the limit are read from the server");
+    let kept = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
+        .unwrap()
+        .flatten()
+        .map(|entry| std::fs::read_dir(entry.path()).unwrap().count())
+        .sum::<usize>();
+    assert!(kept > 1, "what fits is kept: {kept} files");
+
+    // the settings as SET shows them
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT current_setting('remote_block_cache_directory')"
+        ),
+        ""
+    );
+    let shown = text(&mut connection, "SELECT current_setting('remote_block_cache_max_size')");
+    assert_eq!(shown, "9.3 GiB");
+    connection.query("SET remote_block_cache_max_size = '1GB'").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('remote_block_cache_max_size')"),
+        "953.6 MiB"
+    );
+    assert!(error(&mut connection, "SET remote_block_cache_max_size = 'lots'").contains("Memory must have a number"));
+    drop((connection, database));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn opens_remote_databases_with_their_own_credentials() {
     let dir = std::env::temp_dir().join(format!("pintail-s3-open-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
