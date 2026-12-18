@@ -86,7 +86,8 @@
 ### Performance
 
 - On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
-  sums, averages and counts of integers, decimals and dates, with filters on them, for all rows or by a few groups. It
+  sums, averages and counts of integers, decimals and dates, with filters on them, for all rows or by a few groups,
+  also where the columns are stored as differences (ids that rise, for example). It
   starts with the second run or so of a query, once its GPU code is compiled in the background. TPC-H at scale 10 with
   8 threads: Q1 125 ms to 26, Q6 about twice as fast. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
   'off'` turns it off.

@@ -4,7 +4,8 @@
 //! for it. The rows come in batches of *vectors* of up to 2048 rows, and each column of a vector is a [`Tile`]: where
 //! its bit-packed values are in a storage block and what to add to them. Every encoding the GPU reads is the same
 //! formula, `base + row * delta + packed[row]`, with no bits for constants and no delta for most, so the kernel has no
-//! branch on it. Strings of a small dictionary are their packed codes looked up in a table.
+//! branch on it. Values stored as differences to the value before are the same formula with the sum of the packed values
+//! up to the row's instead of the row's own ([`Running`]). Strings of a small dictionary are their packed codes looked up in a table.
 //!
 //! Two ways to add a row to its group. With few sums in all, every thread keeps those of all groups and adds the row to
 //! each group under a mask. With more, they no longer fit its registers, and the kernel gets many times slower at once
@@ -40,6 +41,20 @@ pub struct ScanQuery {
     pub sums: Vec<Program>,
 }
 
+/// Whether a kernel adds up the packed values of a column before it uses them, for tiles stored as differences. Then each
+/// SIMD group takes vectors of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Running {
+    #[default]
+    No,
+    /// differences of at most [`NARROW_RUNNING_BITS`] bits, whose sums fit 32 bits
+    Narrow,
+    Wide,
+}
+
+/// 2048 values of so many bits add up to less than 2^32.
+const NARROW_RUNNING_BITS: u32 = 21;
+
 /// What a batch's kernel depends on besides the query.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Shape {
@@ -49,6 +64,8 @@ pub struct Shape {
     pub wide: Vec<bool>,
     /// per column, whether a tile has a delta
     pub delta: Vec<bool>,
+    /// per column, what its tiles of differences need
+    pub running: Vec<Running>,
 }
 
 impl Shape {
@@ -58,11 +75,21 @@ impl Shape {
             dims: Vec::new(),
             wide: vec![false; columns],
             delta: vec![false; columns],
+            running: vec![Running::No; columns],
         }
     }
 
-    /// Makes it one for a tile of `column` too.
-    pub fn add_tile(&mut self, column: usize, bits: u32, delta: i64) {
+    /// Makes it one for a tile of `column` too, whose packed values are differences if `running`.
+    pub fn add_tile(&mut self, column: usize, bits: u32, delta: i64, running: bool) {
+        // no bits add up to nothing
+        if running && bits > 0 {
+            let needs = if bits > NARROW_RUNNING_BITS {
+                Running::Wide
+            } else {
+                Running::Narrow
+            };
+            self.running[column] = self.running[column].max(needs);
+        }
         self.wide[column] |= bits > 32;
         self.delta[column] |= delta != 0;
     }
@@ -74,6 +101,23 @@ impl Shape {
                 *own |= other;
             }
         }
+        for (own, other) in self.running.iter_mut().zip(&other.running) {
+            *own = (*own).max(*other);
+        }
+    }
+
+    /// Vectors a threadgroup should have at least: 16 rows a thread, or reducing the sums costs more than the rows
+    /// (`query::ROWS_PER_THREAD`); and where each SIMD group has its own, one for each.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only Metal runs these kernels so far")
+    )]
+    pub(crate) fn vectors_per_threadgroup(&self) -> usize {
+        if self.running.iter().all(|&r| r == Running::No) {
+            2
+        } else {
+            SIMDS
+        }
     }
 
     pub fn groups(&self) -> usize {
@@ -82,7 +126,7 @@ impl Shape {
 }
 
 /// A column of a vector: value `row` is `base + row * delta + packed[row]`, wrapping, where `packed[row]` is the `bits`
-/// bits from bit `first + row * bits` at `address`.
+/// bits from bit `first + row * bits` at `address`; with `running`, all of `packed[0..=row]` added up.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(
@@ -97,7 +141,8 @@ pub(crate) struct Tile {
     pub first: u32,
     /// of a lookup, where its table starts
     pub table: u32,
-    pub unused: u32,
+    /// 0 or 1
+    pub running: u32,
 }
 
 impl ScanQuery {
@@ -188,7 +233,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
 
 const HEAD: &str = "#include <metal_stdlib>
 using namespace metal;
-struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint unused; };
+struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint running; };
 static inline ulong narrow(Tile t, uint i) {
     uint at = t.first + i * t.bits, shift = at & 31;
     device const uint *p = t.data + (at >> 5);
@@ -204,7 +249,55 @@ static inline ulong wide(Tile t, uint i) {
     if (shift + t.bits > 64) x |= ulong(p[2]) << (64 - shift);
     return t.bits < 64 ? x & ((1ul << t.bits) - 1) : x;
 }
+static inline ulong upto(ulong x) {
+    return ulong(simd_prefix_inclusive_sum(uint(x) & 0x3FFFFFu))
+        + (ulong(simd_prefix_inclusive_sum(uint(x >> 22) & 0x1FFFFFu)) << 22)
+        + (ulong(simd_prefix_inclusive_sum(uint(x >> 43))) << 43);
+}
 ";
+
+/// SIMD groups of a threadgroup.
+const SIMDS: usize = THREADS / LANES;
+
+/// Opens the loop over a vector's rows in a kernel with `running` columns, where each SIMD group has vectors of its own: so
+/// what comes before its 32 rows is the sum it had after the 32 before. `live` are the rows `i` before `count` (the other
+/// lanes read row 0). `r0`, `r1`, ... are the running sums of the columns, or the packed values alone in tiles that are of no
+/// differences.
+fn running_head(s: &mut String, shape: &Shape, running: &[usize]) {
+    let word = |c: usize| match shape.running[c] {
+        Running::Wide => "ulong",
+        _ => "uint",
+    };
+    for &c in running {
+        let _ = writeln!(s, "        {} carry{c} = 0;", word(c));
+    }
+    let _ = writeln!(
+        s,
+        "        for (uint start = 0; start < count; start += {LANES}) {{
+            bool live = start + lane < count; uint i = live ? start + lane : 0;"
+    );
+    for &c in running {
+        let unpack = if shape.wide[c] { "wide" } else { "narrow" };
+        let (prefix, last) = match shape.running[c] {
+            // Metal hands 32 bits from lane to lane
+            Running::Wide => (
+                "upto",
+                format!("as_type<ulong>(simd_broadcast(as_type<uint2>(sum{c}), {}))", LANES - 1),
+            ),
+            _ => (
+                "simd_prefix_inclusive_sum",
+                format!("simd_broadcast(sum{c}, {})", LANES - 1),
+            ),
+        };
+        let _ = writeln!(
+            s,
+            "            {0} d{c} = live ? {0}({unpack}(t{c}, i)) : 0;
+            {0} sum{c} = carry{c} + {prefix}(d{c}); carry{c} = {last};
+            ulong r{c} = t{c}.running ? ulong(sum{c}) : ulong(d{c});",
+            word(c)
+        );
+    }
+}
 
 /// The name of the generated kernel.
 pub const KERNEL: &str = "scan";
@@ -216,8 +309,16 @@ pub const KERNEL: &str = "scan";
 pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     query.check()?;
     let n = query.columns;
-    if shape.dims.len() != query.keys.len() || shape.wide.len() != n || shape.delta.len() != n {
+    if shape.dims.len() != query.keys.len()
+        || shape.wide.len() != n
+        || shape.delta.len() != n
+        || shape.running.len() != n
+    {
         return Err("a shape of another query".into());
+    }
+    let running: Vec<usize> = (0..n).filter(|&c| shape.running[c] != Running::No).collect();
+    if running.iter().any(|&c| query.lookup[c]) {
+        return Err("codes stored as differences".into());
     }
     let groups = shape.groups();
     let per_group = query.per_group();
@@ -273,11 +374,23 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             2 * slots
         );
     }
-    s.push_str("    for (uint v = tg; v < vectors; v += ntg) {\n        uint count = rows[v];\n");
+    if running.is_empty() {
+        s.push_str("    for (uint v = tg; v < vectors; v += ntg) {\n");
+    } else {
+        let _ = writeln!(
+            s,
+            "    for (uint v = tg * {SIMDS} + simd; v < vectors; v += ntg * {SIMDS}) {{"
+        );
+    }
+    s.push_str("        uint count = rows[v];\n");
     for c in 0..n {
         let _ = writeln!(s, "        Tile t{c} = tiles[v * {n} + {c}];");
     }
-    let _ = writeln!(s, "        for (uint i = tid; i < count; i += {THREADS}) {{");
+    if running.is_empty() {
+        let _ = writeln!(s, "        for (uint i = tid; i < count; i += {THREADS}) {{");
+    } else {
+        running_head(&mut s, shape, &running);
+    }
     for c in 0..n {
         let unpack = if shape.wide[c] { "wide" } else { "narrow" };
         if query.lookup[c] {
@@ -291,13 +404,19 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             } else {
                 String::new()
             };
-            let _ = writeln!(s, "            ulong c{c} = t{c}.base{delta} + {unpack}(t{c}, i);");
+            let packed = match shape.running[c] {
+                Running::No => format!("{unpack}(t{c}, i)"),
+                // `running_head` has it
+                _ => format!("r{c}"),
+            };
+            let _ = writeln!(s, "            ulong c{c} = t{c}.base{delta} + {packed};");
         }
     }
     let _ = writeln!(
         s,
-        "            bool pass = {};",
-        filter.map_or("true".into(), |f| format!("{f} != 0"))
+        "            bool pass = {}{};",
+        filter.map_or("true".into(), |f| format!("{f} != 0")),
+        if running.is_empty() { "" } else { " && live" }
     );
     // a key outside its values must not land in another group: the row then is in none, and the counts tell
     let mut stride = groups;
@@ -352,7 +471,7 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     let total = slots - 1;
     if masked {
         // each SIMD group adds its lanes up in parts of at most 22 bits, which 32 lanes cannot overflow
-        let simds = THREADS / LANES;
+        let simds = SIMDS;
         let _ = writeln!(s, "    threadgroup ulong sums[{}];", simds * slots);
         let mut count = |name: &str, slot: usize| {
             let _ = writeln!(

@@ -215,7 +215,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
             "CREATE TABLE big AS SELECT i, (hash(i) % 5000)::INTEGER AS v, \
                  CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END AS s, \
                  CASE WHEN i = 77 THEN NULL ELSE (hash(i) % 900)::INTEGER END AS n, \
-                 (i + (i * 7919) % 3)::BIGINT AS d \
+                 (i + (i * 7919) % 3)::BIGINT AS d, (hash(i // 50) % 1000)::INTEGER AS runs \
              FROM range(5000000) r(i)",
             "CREATE TABLE small AS SELECT * FROM big LIMIT 1000000",
             "CHECKPOINT",
@@ -229,7 +229,8 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         return;
     }
     let planned = |context: &mut ClientContext, sql: &str| explain(context, sql).contains("Gpu Scan Aggregate");
-    let sql = "SELECT s, sum(v * 2), count(*) FROM big WHERE v < 4000 GROUP BY s";
+    // `d` is stored as differences, which the GPU adds up itself
+    let sql = "SELECT s, sum(v * 2), sum(d), count(*) FROM big WHERE v < 4000 GROUP BY s";
     let cpu = {
         gpu(&mut context, "off");
         rows(&mut context, sql)
@@ -253,12 +254,12 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     // another constant is the same kernel
     assert!(planned(&mut context, &sql.replace("4000", "3999")));
     // these stay on the CPU however often they run: few rows, few rows the zone maps leave, a NULL, and a column stored
-    // as deltas, which the CPU would have to decode
+    // as runs, which the CPU would have to decode
     for sql in [
         "SELECT sum(v) FROM small",
         "SELECT sum(v) FROM big WHERE i < 1000000",
         "SELECT sum(n) FROM big",
-        "SELECT sum(d) FROM big",
+        "SELECT sum(runs) FROM big",
     ] {
         for _ in 0..5 {
             assert!(!planned(&mut context, sql), "{sql}");
@@ -266,7 +267,9 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         }
     }
     // rows after the file's are the CPU's to decode, the rest still the GPU's
-    context.query("INSERT INTO big VALUES (5000000, 1, 'a', 1, 1)").unwrap();
+    context
+        .query("INSERT INTO big VALUES (5000000, 1, 'a', 1, 1, 1)")
+        .unwrap();
     gpu(&mut context, "off");
     let cpu = rows(&mut context, sql);
     gpu(&mut context, "auto");
@@ -275,4 +278,67 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     assert!(error.contains("GpuMode"), "{error}");
     drop(context);
     let _ = std::fs::remove_file(&path);
+}
+
+/// Integers stored as differences to the value before: every type, up and down, also where a type has no sign but the
+/// differences do, and in groups of rows that are shorter than the others.
+#[cfg(target_os = "macos")]
+#[test]
+fn gpu_reads_differences() {
+    for mode in ["delta_for", "constant_delta", "auto"] {
+        let path = std::env::temp_dir().join(format!("pintaildb-gpu-delta-{mode}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // the constant ones have steps that are all the same
+        let step = |of: &str| {
+            if mode == "constant_delta" {
+                "0".into()
+            } else {
+                format!("(hash(i) % {of})")
+            }
+        };
+        {
+            let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+            context
+                .query(&format!("SET debug_force_bitpacking_mode = '{mode}'"))
+                .unwrap();
+            let sql = format!(
+                "CREATE TABLE t AS SELECT i, (i // 2048 % 3)::INTEGER AS g, \
+                     (i * 4 + {})::BIGINT AS up, (5000000000 - i * 10000 - {})::BIGINT AS down, \
+                     (i * 3 - 900000 + {})::INTEGER AS across, (4294967295 - i * 5 - {})::UINTEGER AS u32, \
+                     (3000000000 + i * 2 + {})::UINTEGER AS high, (i % 2048 * 15 - 16000 + {})::SMALLINT AS s, \
+                     (65000 - i % 2048 * 30 - {})::USMALLINT AS u16, (255 - i % 2048 // 9)::UTINYINT AS u8, \
+                     DATE '1992-01-01' + (i // 150 + {})::INTEGER AS day \
+                 FROM range(400123) r(i)",
+                step("4"),
+                step("9000"),
+                step("3"),
+                step("5"),
+                step("2"),
+                step("15"),
+                step("30"),
+                step("3"),
+            );
+            context.query(&sql).unwrap();
+            context.query("CHECKPOINT").unwrap();
+        }
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "SELECT g, sum(up), sum(down), count(*) FROM t WHERE across > 0 GROUP BY g",
+            "SELECT sum(across), sum(u32), sum(high), count(*) FROM t WHERE up BETWEEN 100000 AND 1200000",
+            "SELECT g, sum(s::INTEGER), sum(u16), sum(u8), sum(u32) FROM t WHERE day > DATE '1993-03-04' GROUP BY g",
+            "SELECT count(*) FROM t WHERE u32 < 4293967295 AND high > 3000300000 AND s < 0 AND u16 > 40000",
+            "SELECT sum(u16::INTEGER * 2 - s), sum(u8) FROM t WHERE i % 2 = 0 OR down < 3800000000",
+        ] {
+            gpu(&mut context, "off");
+            let cpu = rows(&mut context, sql);
+            gpu(&mut context, "force");
+            assert_eq!(rows(&mut context, sql), cpu, "{mode}: {sql}");
+            if gpu_name().is_ok() && !sql.contains('%') {
+                let analyzed = explain(&mut context, &format!("ANALYZE {sql}"));
+                assert!(analyzed.contains("GPU Time"), "{mode}: {sql}: {analyzed}");
+            }
+        }
+        drop(context);
+        let _ = std::fs::remove_file(&path);
+    }
 }

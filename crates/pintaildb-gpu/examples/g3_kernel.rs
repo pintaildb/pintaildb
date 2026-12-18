@@ -72,8 +72,17 @@ fn main() {
         ("Q1, 6 groups", &q1, vec![3, 2]),
         ("Q1, 16 groups", &q1, vec![4, 4]),
         ("Q6", &q6, vec![]),
+        // columns of which the packed values are taken as differences: `running`, from the first on
+        ("Q6, 1 column of differences", &q6, vec![]),
+        ("Q6, 2 columns of differences", &q6, vec![]),
+        ("Q6, 4 columns of differences", &q6, vec![]),
+        ("Q1, 6 groups, 1 column of differences", &q1, vec![3, 2]),
     ];
     for (name, query, dims) in shapes {
+        let running = name
+            .find(" column")
+            .and_then(|end| name[..end].rsplit(' ').next()?.parse().ok())
+            .unwrap_or(0);
         let mut times = Vec::new();
         let mut last = None;
         let mut shape = Shape::new(query.columns);
@@ -94,7 +103,15 @@ fn main() {
                     let base = if c == 2 { 90_000 } else { 0 };
                     let table = if c == 6 { status } else { flag };
                     batch
-                        .tile(place, v % per_block * size(bits[c]), bits[c], base, 0, table)
+                        .tile(
+                            place,
+                            v % per_block * size(bits[c]),
+                            bits[c],
+                            base,
+                            0,
+                            c < running,
+                            table,
+                        )
                         .unwrap();
                 }
             }

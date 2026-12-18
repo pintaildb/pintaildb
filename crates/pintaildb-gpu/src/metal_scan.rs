@@ -24,9 +24,6 @@ use crate::PAGE;
 use crate::metal::{GpuBuffer, Result, Shared};
 use crate::scan::{self, LANES, ScanQuery, Shape, THREADS, Tile, VECTOR_ROWS};
 
-/// Vectors a threadgroup should have at least: 16 rows a thread, or reducing the sums costs more than the rows
-/// (`query::ROWS_PER_THREAD`).
-const VECTORS_PER_THREADGROUP: usize = 2;
 const MAX_THREADGROUPS: usize = 1024;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -97,7 +94,7 @@ impl Batch {
 
     /// Starts a vector of `rows` rows, whose tiles (one a column, in order) come next.
     pub fn vector(&mut self, rows: usize) -> Result<()> {
-        if rows > VECTOR_ROWS || self.tiles.len() != self.rows.len() * self.columns() {
+        if rows == 0 || rows > VECTOR_ROWS || self.tiles.len() != self.rows.len() * self.columns() {
             return Err(format!("a vector of {rows} rows after {} tiles", self.tiles.len()));
         }
         self.rows.push(rows as u32);
@@ -105,7 +102,8 @@ impl Batch {
     }
 
     /// The next column of the vector: `bits` bits a value, packed one after another from byte `byte` of `place` (none
-    /// for no bits), to which `base` and `delta` times the row are added; of a lookup, codes of the table at `table`.
+    /// for no bits), to which `base` and `delta` times the row are added; if they are `running`, each is the difference to
+    /// the value before and they are added up first; of a lookup, codes of the table at `table`.
     #[allow(clippy::too_many_arguments, reason = "the parts of a tile")]
     pub fn tile(
         &mut self,
@@ -114,6 +112,7 @@ impl Batch {
         bits: u32,
         base: i64,
         delta: i64,
+        running: bool,
         table: u32,
     ) -> Result<()> {
         let columns = self.columns();
@@ -139,7 +138,7 @@ impl Batch {
             // set to somewhere the GPU can read when the batch goes
             _ => (0, 0),
         };
-        self.shape.add_tile(column, bits, delta);
+        self.shape.add_tile(column, bits, delta, running);
         self.tiles.push(Tile {
             address,
             base,
@@ -147,7 +146,7 @@ impl Batch {
             bits,
             first,
             table,
-            unused: 0,
+            running: u32::from(running),
         });
         Ok(())
     }
@@ -364,7 +363,7 @@ impl Scanner {
         shape.add(&batch.shape);
         let pipeline = self.pipeline(query, shape)?;
         let slots = query.slots(shape.groups());
-        let threadgroups = (vectors / VECTORS_PER_THREADGROUP).clamp(1, MAX_THREADGROUPS);
+        let threadgroups = (vectors / shape.vectors_per_threadgroup()).clamp(1, MAX_THREADGROUPS);
 
         let constants = query.constants();
         let mut tiles = self.buffer(batch.tiles.len() * size_of::<Tile>())?;

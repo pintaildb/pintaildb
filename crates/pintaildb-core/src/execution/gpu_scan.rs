@@ -7,7 +7,7 @@
 //! integers, decimals and dates, and groups of a string column, or of any expression of one, by its dictionary.
 //!
 //! Running it, the CPU walks the row groups the zone maps leave and tells the GPU for each vector of each column where
-//! its packed values are ([`crate::catalog::PackedVector`]). Columns stored in a way the GPU does not read (deltas, RLE)
+//! its packed values are ([`crate::catalog::PackedVector`]). Columns stored in a way the GPU does not read (RLE, for one)
 //! and rows in memory are decoded by the CPU into memory the GPU shares. A batch of row groups goes to the GPU while
 //! the CPU gathers the next.
 //!
@@ -31,7 +31,7 @@ use pintaildb_gpu::scan::{self, ScanQuery, Shape};
 use pintaildb_parser::ast::ComparisonOp;
 
 use super::expression_executor::execute;
-use super::gpu_aggregate::{compile, copy_i64s, readable, scale, vector_of};
+use super::gpu_aggregate::{compile, copy_i64s, magnitude, readable, scale, vector_of};
 use super::physical::{PhysicalOperator, PhysicalResultCollector, SourceState};
 use super::temporary::GpuMode;
 use super::{execute_plan_with, profiler, temporary, workers, zone_map};
@@ -231,8 +231,21 @@ fn of_first(mut expr: BoundExpr) -> BoundExpr {
 }
 
 /// An integer group column as a program: the column, or what the optimizer made of it to take fewer bytes (its
-/// distance from its smallest value).
-fn integer_key(expr: &BoundExpr, inputs: &mut Vec<usize>, ops: &mut Vec<Op>) -> Option<()> {
+/// distance from its smallest value, or a cast to a narrower type). `most` is the largest value that is in a group.
+fn integer_key(expr: &BoundExpr, most: Option<i128>, inputs: &mut Vec<usize>, ops: &mut Vec<Op>) -> Option<()> {
+    if let BoundExprKind::Cast {
+        child, try_cast: false, ..
+    } = &expr.kind
+        && matches!(child.kind, BoundExprKind::Reference(_))
+        && let (Some(from), Some(to)) = (magnitude(&child.return_type), magnitude(&expr.return_type))
+        && to < from
+        && scale(&expr.return_type) == 0
+        && scale(&child.return_type) == 0
+        && most.is_some_and(|most| most <= to)
+    {
+        // a value the narrower type does not have is in no group, which sends the query to the CPU, whose cast fails
+        return operand(child, inputs, ops);
+    }
     if let BoundExprKind::Function { function, children, .. } = &expr.kind
         && function.name.starts_with("__internal_compress_integral_")
         && let [value, min] = children.as_slice()
@@ -364,7 +377,11 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
     for (at, group) in groups.iter().enumerate() {
         let expr = of_table(group, below)?;
         let mut ops = Vec::new();
-        if integer_key(&expr, &mut inputs, &mut ops).is_some() {
+        let range = perfect_hash.as_ref().and_then(|ranges| ranges.get(at));
+        let most = range
+            .filter(|range| range.bits <= 10)
+            .map(|range| range.min + (1i128 << range.bits) - 1);
+        if integer_key(&expr, most, &mut inputs, &mut ops).is_some() {
             let range = perfect_hash.as_ref()?.get(at)?;
             if range.bits > 10 {
                 return None;
@@ -492,11 +509,11 @@ impl Scan {
                     if input.of_entry.is_some() || unreadable * MAX_UNREADABLE > sampled * self.inputs.len() {
                         return Ok(None);
                     }
-                    start.shape.add_tile(c, 64, 0);
+                    start.shape.add_tile(c, 64, 0, false);
                     continue;
                 };
                 for vector in &column.vectors {
-                    start.shape.add_tile(c, vector.bits, vector.delta);
+                    start.shape.add_tile(c, vector.bits, vector.delta, vector.running);
                 }
                 if let Some(of_entry) = &input.of_entry {
                     for dictionary in &column.dictionaries {
@@ -833,9 +850,9 @@ impl GpuScanPlan {
                         let at = column.vectors[v];
                         let place = (at.bits > 0).then(|| places[at.block]);
                         let table = tables.get(at.dictionary).copied().unwrap_or(0);
-                        batch.tile(place, at.byte, at.bits, at.base, at.delta, table)
+                        batch.tile(place, at.byte, at.bits, at.base, at.delta, at.running, table)
                     }
-                    Placed::Values(place) => batch.tile(Some(*place), first * 8, 64, 0, 0, 0),
+                    Placed::Values(place) => batch.tile(Some(*place), first * 8, 64, 0, 0, false, 0),
                 }
                 .map_err(Stop::Gpu)?;
             }

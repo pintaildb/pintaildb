@@ -1279,7 +1279,7 @@ impl<'a> BitpackedGroups<'a> {
 
 /// Per group of [`METADATA_GROUP_SIZE`] rows of a bitpacked segment of `count` integers of `width` bytes, where its
 /// values are, as a [`crate::catalog::PackedVector`] whose `byte` is in the segment (its block and dictionary are the
-/// caller's to set); `None` where a group is of deltas to the value before, which no value can be read of alone.
+/// caller's to set); `None` where a group is of a mode not known here.
 pub fn packed_vectors(
     segment: &[u8],
     count: usize,
@@ -1287,41 +1287,63 @@ pub fn packed_vectors(
     signed: bool,
 ) -> Result<Option<Vec<crate::catalog::PackedVector>>> {
     let groups = BitpackedGroups::new(segment, count)?;
-    let number = |data: &[u8], at: usize| -> Result<i64> {
+    let extend = |value: u64, signed: bool| -> i64 {
+        let shift = 64 - 8 * width as u32;
+        if signed {
+            ((value << shift) as i64) >> shift
+        } else {
+            ((value << shift) >> shift) as i64
+        }
+    };
+    let raw = |data: &[u8], at: usize| -> Result<u64> {
         let mut value = [0u8; 8];
         value[..width].copy_from_slice(bytes(data, at * width, width, "a bitpacked group")?);
-        let shift = 64 - 8 * width as u32;
-        let value = u64::from_le_bytes(value) << shift;
-        Ok(if signed {
-            (value as i64) >> shift
-        } else {
-            (value >> shift) as i64
-        })
+        Ok(u64::from_le_bytes(value))
     };
     let mut vectors = Vec::with_capacity(groups.group_count);
     for index in 0..groups.group_count {
         let (mode, data, rows) = groups.group(index)?;
-        let base = number(data, 0)?;
         let mut vector = crate::catalog::PackedVector {
-            base,
+            base: extend(raw(data, 0)?, signed),
             ..Default::default()
         };
+        // the group's numbers before its packed values
+        let header = if mode == BITPACKING_DELTA_FOR { 3 } else { 2 };
         match mode {
             BITPACKING_CONSTANT => {}
-            BITPACKING_CONSTANT_DELTA => vector.delta = number(data, 1)?,
-            BITPACKING_FOR => {
-                let bits = number(data, 1)? as u64;
+            // differences have a sign in every type
+            BITPACKING_CONSTANT_DELTA => vector.delta = extend(raw(data, 1)?, true),
+            BITPACKING_FOR | BITPACKING_DELTA_FOR => {
+                let bits = extend(raw(data, 1)?, false) as u64;
                 if bits > 8 * width as u64 {
                     return Err(corrupted("Corrupted bitpacking segment: invalid width"));
                 }
                 bytes(
                     data,
-                    2 * width,
+                    header * width,
                     packed_size(rows, bits as usize).min(data.len()),
                     "a bitpacked group",
                 )?;
                 vector.bits = bits as u32;
-                vector.byte = groups.entry(index)?.0 + 2 * width;
+                vector.byte = groups.entry(index)?.0 + header * width;
+                if mode == BITPACKING_DELTA_FOR {
+                    // value `row` is the offset, `row + 1` times the frame, and the packed values up to `row`, at the
+                    // type's width: what is added to the first value's is set so that it comes out in 64 bits too, and
+                    // the differences to the next ones are right at any width
+                    let packed = &data[header * width..];
+                    let mut first = [0u8; 8];
+                    let known = packed.len().min(8);
+                    first[..known].copy_from_slice(&packed[..known]);
+                    let first = match bits {
+                        64 => u64::from_le_bytes(first),
+                        bits => u64::from_le_bytes(first) & ((1 << bits) - 1),
+                    };
+                    let frame = raw(data, 0)?;
+                    let value = extend(raw(data, 2)?.wrapping_add(frame).wrapping_add(first), signed);
+                    vector.base = value.wrapping_sub(first as i64);
+                    vector.delta = extend(frame, true);
+                    vector.running = true;
+                }
             }
             _ => return Ok(None),
         }

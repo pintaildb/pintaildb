@@ -122,17 +122,33 @@ fn generated_kernels_give_the_cpus_sums() {
             let place = scanner.block(&mut batch, &block).unwrap();
             let base = random.next() as i32 as i64;
             let delta = (random.next() % 5) as i64 - 2;
+            // columns stored as differences to the value before, in some vectors, and never in some kernels
+            let sum_one = bits % 4 != 1 && !random.next().is_multiple_of(3);
+            let sum_three = bits % 4 == 2 && random.next().is_multiple_of(2);
+            let step = if sum_one { random.next() as i8 as i64 } else { 0 };
+            let (mut before_one, mut before_three) = (0i64, 0i64);
             batch.vector(count).unwrap();
-            batch.tile(Some(place), starts[0], 6, 0, 0, table_at).unwrap();
-            batch.tile(Some(place), starts[1], bits, base, 0, 0).unwrap();
-            batch.tile(None, 0, 0, 1000, delta, 0).unwrap();
-            batch.tile(Some(place), starts[2], other, -3, 0, 0).unwrap();
+            batch.tile(Some(place), starts[0], 6, 0, 0, false, table_at).unwrap();
+            batch
+                .tile(Some(place), starts[1], bits, base, step, sum_one, 0)
+                .unwrap();
+            batch.tile(None, 0, 0, 1000, delta, false, 0).unwrap();
+            batch.tile(Some(place), starts[2], other, -3, 0, sum_three, 0).unwrap();
             for i in 0..count {
+                let (mut one, mut three) = (one[i] as i64, three[i] as i64);
+                if sum_one {
+                    before_one = before_one.wrapping_add(one);
+                    one = before_one.wrapping_add(step * i as i64);
+                }
+                if sum_three {
+                    before_three = before_three.wrapping_add(three);
+                    three = before_three;
+                }
                 rows.push(vec![
                     i64::from(table[codes[i] as usize]),
-                    base.wrapping_add(one[i] as i64),
+                    base.wrapping_add(one),
                     1000 + delta * i as i64,
-                    three[i] as i64 - 3,
+                    three - 3,
                 ]);
             }
             blocks.push(block);
@@ -150,7 +166,7 @@ fn generated_kernels_give_the_cpus_sums() {
         drop(blocks);
         let (got, _) = pending.wait().unwrap();
         let low = |sums: &[i128]| sums.iter().map(|&s| s as i64).collect::<Vec<_>>();
-        if bits < 48 {
+        if bits < 32 {
             assert_eq!(got, expected, "{bits} bits");
         } else {
             assert_eq!(low(&got), low(&expected), "{bits} bits");
@@ -167,12 +183,15 @@ fn values_outside_their_block_are_refused() {
     let block = Arc::new(vec![0u8; 100]);
     let place = gpu.scanner().block(&mut batch, &block).unwrap();
     batch.vector(100).unwrap();
-    assert!(batch.tile(Some(place), 1, 8, 0, 0, 0).is_err(), "a byte past the end");
-    assert!(batch.tile(None, 0, 8, 0, 0, 0).is_err(), "bits from nowhere");
-    assert!(batch.tile(Some(place), 0, 65, 0, 0, 0).is_err(), "65 bits");
-    batch.tile(Some(place), 0, 8, 0, 0, 0).unwrap();
     assert!(
-        batch.tile(Some(place), 0, 8, 0, 0, 0).is_err(),
+        batch.tile(Some(place), 1, 8, 0, 0, false, 0).is_err(),
+        "a byte past the end"
+    );
+    assert!(batch.tile(None, 0, 8, 0, 0, false, 0).is_err(), "bits from nowhere");
+    assert!(batch.tile(Some(place), 0, 65, 0, 0, false, 0).is_err(), "65 bits");
+    batch.tile(Some(place), 0, 8, 0, 0, false, 0).unwrap();
+    assert!(
+        batch.tile(Some(place), 0, 8, 0, 0, false, 0).is_err(),
         "more tiles than columns"
     );
     assert!(batch.vector(VECTOR_ROWS + 1).is_err());

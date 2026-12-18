@@ -460,6 +460,79 @@ mod tests {
         assert!(all.iter().all(|mode| modes.contains(mode)), "modes {modes:?}");
     }
 
+    /// Every value is what [`crate::catalog::PackedVector`] says, added up in 64 bits: of types with and without a sign,
+    /// rising and falling, up to the ends of their range.
+    #[test]
+    fn packed_vectors_say_what_the_values_are() {
+        use crate::storage::compression::packed_vectors;
+        /// a value by its row
+        type Shape = Box<dyn Fn(u64) -> u64>;
+        let rows = 5000usize;
+        let mut modes = std::collections::BTreeSet::new();
+        for width in [1usize, 2, 4, 8] {
+            for signed in [true, false] {
+                let kind = Kind { width, signed };
+                let bits = 8 * width as u32;
+                let range = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+                let lowest = if signed { i64::MIN >> (64 - bits) } else { 0 };
+                // places in the type's range, from its lowest value on; of 64 bits without a sign, as far as an i64 goes
+                let range = if bits == 64 && !signed { range >> 1 } else { range };
+                let step = (range / rows as u64).max(1);
+                let shapes: Vec<(&str, Shape)> = vec![
+                    ("constant", Box::new(move |_| range / 3)),
+                    ("rising", Box::new(move |i| (i * step).min(range))),
+                    ("falling", Box::new(move |i| range - (i * step).min(range))),
+                    ("rising unevenly", Box::new(move |i| (i * step + i * 7 % 3).min(range))),
+                    (
+                        "falling unevenly",
+                        Box::new(move |i| range - (i * step + i * 7 % 3).min(range)),
+                    ),
+                    (
+                        "anything",
+                        Box::new(move |i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & range),
+                    ),
+                ];
+                for (name, shape) in &shapes {
+                    let values: Vec<i64> = (0..rows as u64).map(|i| lowest.wrapping_add(shape(i) as i64)).collect();
+                    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()[..width].to_vec()).collect();
+                    for mode in [Mode::Auto, Mode::DeltaFor] {
+                        let Some(groups) = groups(&bytes, &vec![true; rows], kind, mode, 262144) else {
+                            continue;
+                        };
+                        modes.extend(groups.iter().map(|group| group.mode));
+                        let mut read = Vec::new();
+                        for (segment, count) in segments(groups, 262144) {
+                            for (at, vector) in packed_vectors(&segment, count, width, signed)
+                                .unwrap()
+                                .unwrap()
+                                .iter()
+                                .enumerate()
+                            {
+                                let mut sum = 0u64;
+                                for row in 0..GROUP_ROWS.min(count - at * GROUP_ROWS) {
+                                    let packed = (0..vector.bits as usize).fold(0u64, |packed, bit| {
+                                        let place = vector.byte * 8 + row * vector.bits as usize + bit;
+                                        packed | u64::from(segment[place / 8] >> (place % 8) & 1) << bit
+                                    });
+                                    sum = if vector.running {
+                                        sum.wrapping_add(packed)
+                                    } else {
+                                        packed
+                                    };
+                                    let value = vector.base.wrapping_add(vector.delta.wrapping_mul(row as i64));
+                                    read.push(value.wrapping_add(sum as i64));
+                                }
+                            }
+                        }
+                        assert!(read == values, "{name}, {width} bytes, signed: {signed}");
+                    }
+                }
+            }
+        }
+        let all = [MODE_CONSTANT, MODE_CONSTANT_DELTA, MODE_DELTA_FOR, MODE_FOR];
+        assert!(all.iter().all(|mode| modes.contains(mode)), "modes {modes:?}");
+    }
+
     #[test]
     fn modes_as_cpp_chooses_them() {
         let valid = vec![true; 5];

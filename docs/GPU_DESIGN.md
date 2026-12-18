@@ -6,7 +6,8 @@ built and measured (§12), and both gates are met. Step G1 is done (phase 739): 
 runs whole aggregates on the GPU with the CPU's results, and is slower than the CPU while the CPU still decodes
 (§12.3). Step G3 is done (phase 752): on the laptop the GPU decodes the storage's blocks itself with kernels generated
 for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU's 8 threads, which meets its gate
-(§12.5). `gpu = 'auto'` sends queries there where it is expected to be faster (phase 757, §12.6). The design covers
+(§12.5). `gpu = 'auto'` sends queries there where it is expected to be faster (phase 757, §12.6), and
+the GPU adds up columns stored as differences itself (phase 761, §12.7). The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
 vendor pages or memory and need checking before anything depends on them.
@@ -529,7 +530,8 @@ How it works:
 - The storage says where values are and decodes nothing (`TableSource::packed_column`): per vector of 2048 rows a block,
   a byte, a width, a base and a delta. Constant, constant-delta, frame-of-reference and uncompressed integers, and the
   codes of `DICT_FSST` strings, are all `base + row * delta + packed[row]`, so the kernel has no branch on the mode.
-  Columns in other forms (deltas, RLE) and rows in memory are decoded by the CPU into shared memory.
+  Columns in other forms (RLE; deltas until phase 761, §12.7) and rows in memory are decoded by the CPU into shared
+  memory.
 - A string group, or an expression of one string column, is worked out by the CPU once per dictionary entry; the kernel
   looks codes up in that table. Zone maps skip row groups as they do for the CPU.
 - The kernel is Metal source written for the query (`pintaildb_gpu::scan`), kept by its text; constants are arguments.
@@ -606,3 +608,43 @@ At SF10, 8 threads, 6 shells each way in turn, with other sessions at work (load
 
 Not done: a query that runs once never gets the GPU, however large it is. Nothing says why a query stayed on the CPU. The
 4 million rows were measured on one machine, an M1 Pro.
+
+### 12.7 Columns stored as differences (2026-12-18, phase 761)
+
+In the mode `DELTA_FOR` a value is the one before it, a frame, and its packed bits: rising columns such as `l_orderkey`
+are stored so, and `l_linenumber`. Counted from the first value, value `row` of a vector is `base + row * frame` and the sum
+of `packed[0..=row]`. That is the formula of the other modes with a running sum in place of the packed value, so a tile
+has one more field that says which (`PackedVector::running`, `Running` in `pintaildb-gpu/src/scan.rs`).
+
+- **Each SIMD group takes vectors of its own** in a kernel with such a column, and reads one 32 rows at a time from the
+  first to the last: `simd_prefix_inclusive_sum` adds up the 32, and the last lane's sum goes on to the next. Nothing is
+  shared between SIMD groups, so there is no barrier. The first try kept the threadgroup on one vector, adding up each
+  SIMD group's 256 rows first to know where the next one starts; with one such column Q6's kernel took 1.9 ms for 3.9
+  million rows, instead of 0.8. With vectors of their own it took 0.46 to 0.59, instead of 0.46.
+- Metal's prefix sums are of 32 bits. Differences of up to 21 bits cannot pass that in 2048 rows; wider ones are summed in
+  three parts.
+- Kernels without such columns stay as they were. The new way of dealing out rows made Q1's kernel about 15% faster and
+  Q6's 20% slower.
+- Storage gives the base in 64 bits, so that types without a sign, whose differences do have one, come out right at any
+  width. `CONSTANT_DELTA` lacked that: a `UINTEGER` column falling by a constant step was read wrongly with `force` or
+  `auto` in phases 752 to 757, which were never merged. A unit test now rebuilds every value of every integer type from
+  what storage says.
+- A small integer group column whose values start at 0 is narrowed by the optimizer with a cast, which kept such
+  aggregates off the GPU. It is read through now, where no value the narrower type lacks could land in a group.
+
+`lineitem` at SF10, milliseconds, medians of 4 shells each in turn (load 7 to 10). "Before" is phase 757 with `force`, where
+the CPU decoded the differences:
+
+| Query | CPU, 8 threads | before | now | CPU, 1 thread | before | now |
+|---|---|---|---|---|---|---|
+| sum by `l_linenumber` | 35 | 252 | 6 | 229 | 553 | 8 |
+| Q6 and `l_orderkey < 50000000` | 33.5 | 51.5 | 14 | 133 | 118 | 15 |
+| sum of `l_orderkey` | 8 | 32 | 4 | 58 | 90 | 5 |
+| count, a range of `l_orderkey` and a filter | 12 | 23 | 8 | 71 | 60 | 9 |
+| Q6 | 23 | 12 | 11 | 97 | 15 | 13 |
+| Q1 | 119.5 | 26 | 23 | 642 | 26 | 23 |
+
+(One thread: one shell.) `auto`'s rule stays as it is, and now takes these queries, as their columns can be read. Of TPC-H
+it still takes only Q1 and Q6, the others being joins. Over tables of 1 to 16 million rows the GPU was level or faster in
+all eight shapes of §12.6: by `l_linenumber`, 3 / 1 ms at 4 million and 10 / 2 at 16. So `AUTO_MIN_ROWS` could be lower,
+for a gain of a few milliseconds. What the CPU still has to decode: RLE, and columns with NULLs, which `auto` leaves to it.

@@ -230,7 +230,8 @@ pub enum ColumnPlace {
 }
 
 /// Value `row` of a vector of a [`PackedColumn`]: `base + row * delta` and the `bits` bits of it packed from byte
-/// `byte` of block `block` on, lowest bit first; added up in 64 bits, wrapping.
+/// `byte` of block `block` on, lowest bit first; added up in 64 bits, wrapping. If it is `running`, the bits of all rows
+/// of the vector up to `row` are added, as each is the difference to the value before.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PackedVector {
     pub block: usize,
@@ -238,6 +239,7 @@ pub struct PackedVector {
     pub bits: u32,
     pub base: i64,
     pub delta: i64,
+    pub running: bool,
     /// which of the dictionaries its values are places in
     pub dictionary: usize,
 }
