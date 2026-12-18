@@ -14,6 +14,8 @@ path = "src/main.rs"
 pintaildb.workspace = true
 # the notebook in the browser, for the server's users ([notebook])
 pintaildb-notebook.workspace = true
+# `pintaildb-server worker`: runs the fragments a cluster's coordinator sends
+pintaildb-cluster.workspace = true
 pgwire = { version = "0.42", default-features = false, features = ["server-api-ring"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "sync", "signal", "time"] }
 futures = "0.3"
