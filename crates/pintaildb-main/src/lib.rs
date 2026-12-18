@@ -726,18 +726,14 @@ impl DatabaseInstance {
         threads: usize,
     ) -> pintaildb_core::execution::exchange::workers::LocalWorkers {
         use pintaildb_core::execution::exchange::{InMemoryTransport, forced::forced_encoding, workers::LocalWorkers};
-        let workers = (0..count).map(|_| self.fragment_worker(threads, None)).collect();
+        let workers = (0..count).map(|_| self.fragment_worker(threads)).collect();
         LocalWorkers::new(workers, Arc::new(InMemoryTransport::encoded(forced_encoding())))
     }
 
     /// A worker that runs fragments on `threads` threads: it finds tables in the committed catalogs of this database
-    /// and those attached to it, reads files with what `files` gives, or as the query's statement does, takes memory from its
-    /// buffer pool, and spills where it spills. It holds the database only weakly, as what uses the worker holds it.
-    pub fn fragment_worker(
-        self: &Arc<Self>,
-        threads: usize,
-        files: Option<pintaildb_core::execution::exchange::workers::WorkerFiles>,
-    ) -> pintaildb_core::execution::exchange::workers::Worker {
+    /// and those attached to it, reads files as its thread's statement does, takes memory from its buffer pool, and spills
+    /// where it spills. It holds the database only weakly, as what uses the worker holds it.
+    pub fn fragment_worker(self: &Arc<Self>, threads: usize) -> pintaildb_core::execution::exchange::workers::Worker {
         use pintaildb_core::execution::temporary::{QueryMemory, forced_spill_from_environment, parse_setting_bytes};
         let db = Arc::downgrade(self);
         let tables: pintaildb_core::planner::fragment::TableLookup =
@@ -772,7 +768,6 @@ impl DatabaseInstance {
                 memory.set_force_spill(forced_spill_from_environment());
                 memory
             }),
-            files,
         }
     }
 

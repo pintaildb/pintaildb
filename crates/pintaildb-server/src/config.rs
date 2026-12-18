@@ -115,7 +115,7 @@ pub struct S3 {
 }
 
 /// The text of the file `path` that `what` names, which holds credentials, so others must not be able to read it.
-pub fn private_file(what: &str, path: &Path) -> Result<String, String> {
+fn private_file(what: &str, path: &Path) -> Result<String, String> {
     let shown = path.display();
     #[cfg(unix)]
     {
