@@ -2655,6 +2655,57 @@ async fn a_remote_database_is_served_read_only_with_the_servers_keys() {
 }
 
 #[tokio::test]
+async fn a_remote_database_is_read_on_with_the_keys_that_replace_its_own() {
+    let (s3_server, s3, dir) = remote_database("rotated", 0o600);
+    let credentials = s3.credentials_file.clone().unwrap();
+    // hashes do not compress: the table has blocks that opening the database does not read
+    let file = dir.join("big.pintaildb");
+    {
+        let database = pintaildb::Database::open(&file, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE t AS SELECT hash(range) AS i FROM range(200000); CHECKPOINT")
+            .unwrap();
+    }
+    s3_server.put("bucket/sales.pintaildb", std::fs::read(&file).unwrap());
+    let mut config = test_config();
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    let (server, address) = start_server(config).await;
+    let client = connect(address).await;
+    let sum = "SELECT sum(i) FROM t";
+    // the database is open, and none of the table's rows read yet, as the keys expire
+    let expected = simple_rows(&client, "SELECT sum(hash(range)) FROM range(200000)").await;
+    s3_server.behaviour.credentials.lock().unwrap().as_mut().unwrap().key_id = "next".into();
+    *s3_server.behaviour.stale_key_code.lock().unwrap() = Some("ExpiredToken".into());
+    // with the old file, and one that is written in part, the client gets S3's refusal, and nothing of the file
+    for file in [None, Some("access_key_id = \"next\"\nsecret_acc")] {
+        if let Some(file) = file {
+            std::fs::write(&credentials, file).unwrap();
+        }
+        let error = client.simple_query(sum).await.unwrap_err();
+        let message = error.as_db_error().unwrap().message().to_string();
+        assert!(message.contains("HTTP 400"), "{message}");
+        assert!(!message.contains("credentials"), "{message}");
+    }
+    // replaced as it should be, the same session reads on
+    let next = dir.join("next.toml");
+    std::fs::write(&next, "access_key_id = \"next\"\nsecret_access_key = \"secret\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::rename(&next, &credentials).unwrap();
+    assert_eq!(simple_rows(&client, sum).await, expected);
+    drop(client);
+    let report = server.shutdown(Duration::from_millis(100)).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    drop(s3_server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_restarted_server_reads_a_remote_databases_blocks_from_its_disk_cache() {
     let (s3_server, s3, dir) = remote_database("block-cache", 0o600);
     let mut config = test_config();

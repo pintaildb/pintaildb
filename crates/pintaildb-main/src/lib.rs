@@ -459,10 +459,16 @@ fn secret_values(
     Ok(None)
 }
 
+/// Gives the settings a remote database's file is read with as they are now (`s3_access_key_id`,
+/// `s3_secret_access_key`, `s3_session_token`), asked when S3 refuses the ones it has; `None` where there are none to be
+/// had. It is called by whichever thread S3 refused, by several at once if so.
+pub type RemoteSettingsRefresh = Arc<dyn Fn() -> Option<Vec<(String, Value)>> + Send + Sync>;
+
 /// The opener of a database that opens its own file, outside any statement: the settings it was given, and the
 /// counters of its file system.
 struct FixedOpener {
     settings: Vec<(String, Value)>,
+    refresh: Option<RemoteSettingsRefresh>,
     stats: Arc<pintaildb_common::file_system::RemoteStats>,
 }
 
@@ -472,6 +478,36 @@ impl pintaildb_common::file_system::FileOpener for FixedOpener {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
+    }
+
+    /// The keys of the settings as they are now, as a secret that was refreshed. It has all three, as the file system
+    /// takes what a secret lacks from the settings it started with: the session token of the old key is not the new
+    /// one's.
+    fn secret_refresher(&self) -> Option<pintaildb_common::file_system::SecretRefresher> {
+        let refresh = self.refresh.clone()?;
+        Some(Arc::new(move |_path: &str, _types: &[&str]| {
+            let Some(settings) = refresh() else {
+                return Ok(None);
+            };
+            let values = [
+                ("key_id", "s3_access_key_id"),
+                ("secret", "s3_secret_access_key"),
+                ("session_token", "s3_session_token"),
+            ]
+            .map(|(key, setting)| {
+                let value = settings
+                    .iter()
+                    .find(|(name, value)| name.eq_ignore_ascii_case(setting) && !value.is_null())
+                    .map_or_else(|| Value::varchar(""), |(_, value)| value.clone());
+                (key.to_string(), value)
+            });
+            Ok(Some(pintaildb_common::file_system::SecretValues {
+                name: "settings".to_string(),
+                secret_type: "s3".to_string(),
+                provider: "config".to_string(),
+                values: values.to_vec(),
+            }))
+        }))
     }
 
     fn remote_stats(&self) -> Option<Arc<pintaildb_common::file_system::RemoteStats>> {
@@ -854,7 +890,7 @@ impl DatabaseInstance {
         if pintaildb_common::file_system::is_remote(&path.to_string_lossy())
             && pintaildb_core::execution::file_system::current_file_system().is_none()
         {
-            return Self::open_remote_file(path, read_only, Vec::new());
+            return Self::open_remote_file(path, read_only, Vec::new(), None);
         }
         let options = AttachOptions {
             read_only,
@@ -872,12 +908,19 @@ impl DatabaseInstance {
 
     /// A database in the remote file `path` (`s3://`, `https://`, ...), read with a file system of its own and
     /// `settings` (`s3_region`, `s3_access_key_id`, ...) in place of a client's: what a server opens with credentials
-    /// that its users' statements never see. The file's handle keeps them for the blocks it reads later.
-    pub fn open_remote_file(path: &Path, read_only: bool, settings: Vec<(String, Value)>) -> Result<Arc<Self>> {
+    /// that its users' statements never see. The file's handle keeps them for the blocks it reads later, until S3
+    /// refuses its keys and `refresh` gives others.
+    pub fn open_remote_file(
+        path: &Path,
+        read_only: bool,
+        settings: Vec<(String, Value)>,
+        refresh: Option<RemoteSettingsRefresh>,
+    ) -> Result<Arc<Self>> {
         use pintaildb_core::execution::file_system::{StatementFiles, with_file_system};
         let file_system = new_file_system();
         let opener = Arc::new(FixedOpener {
             settings,
+            refresh,
             stats: file_system.remote_stats().clone(),
         });
         let options = AttachOptions {
@@ -963,7 +1006,14 @@ impl DatabaseInstance {
     /// a local file go through the file system.
     fn open_remote(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
         let text = path.to_string_lossy();
-        let exists = pintaildb_core::execution::file_system::file_stats(&text);
+        use pintaildb_common::file_system::FileSystem as _;
+        use pintaildb_core::execution::file_system::{file_stats, file_system, opener};
+        let exists = if options.read_only {
+            // a store that refuses the request has not said that there is no file: its error is the open's
+            file_system().stats(&text, &*opener())?
+        } else {
+            file_stats(&text)
+        };
         if exists.is_none() && options.read_only {
             return Err(Error::new(
                 ErrorKind::Io,
