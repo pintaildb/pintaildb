@@ -333,3 +333,46 @@ fn positional_joins_keep_the_order_of_both_sides() {
         assert_eq!(result.value(0, 0).try_to_string().unwrap(), expected, "{sql}");
     }
 }
+
+/// The gathered side of a positional and of a lateral join goes to a temporary file past the memory it may hold,
+/// and comes back in its order.
+#[test]
+fn gathered_sides_spill() {
+    for threads in [1, 4] {
+        let db = Database::open_in_memory().unwrap();
+        let mut connection = db.connect().unwrap();
+        for sql in [
+            &format!("SET threads = {threads}"),
+            "SET debug_force_external = true",
+            "CREATE TABLE big AS SELECT r, r % 1000 AS k, 'row number ' || r AS s FROM range(300000) t(r)",
+            "CREATE TABLE small AS SELECT r AS k, r * 2 AS v FROM range(900) t(r)",
+        ] {
+            connection.query(sql).unwrap();
+        }
+        for (sql, expected) in [
+            (
+                "SELECT count(*) FROM big x POSITIONAL JOIN (SELECT r, s FROM big WHERE r >= 100000) y \
+                 WHERE y.r = x.r + 100000 AND y.s = 'row number ' || (x.r + 100000)",
+                "200000",
+            ),
+            (
+                "SELECT count(*) FROM (SELECT r FROM big WHERE r < 5) x POSITIONAL JOIN big y WHERE x.r IS NULL",
+                "299995",
+            ),
+            (
+                "SELECT count(*) FROM big, LATERAL (SELECT v FROM small WHERE small.k = big.k ORDER BY v LIMIT 1) x \
+                 WHERE x.v = (big.r % 1000) * 2 AND big.s = 'row number ' || big.r",
+                "270000",
+            ),
+            (
+                "SELECT count(*) FROM big LEFT JOIN LATERAL (SELECT v FROM small WHERE small.k = big.k LIMIT 1) x \
+                 ON true WHERE x.v IS NULL AND big.s = 'row number ' || big.r",
+                "30000",
+            ),
+        ] {
+            let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let count = result.value(0, 0).try_to_string().unwrap();
+            assert_eq!(count, expected, "{sql} on {threads} threads");
+        }
+    }
+}
