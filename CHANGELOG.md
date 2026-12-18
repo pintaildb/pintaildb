@@ -4,6 +4,10 @@
 
 ### Server
 
+- Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
+  than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
+  need no keys: they read S3 with URLs that the server signs for each object with the secret of the user's session.
+  `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
   on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
