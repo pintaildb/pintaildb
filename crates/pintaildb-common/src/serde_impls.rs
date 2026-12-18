@@ -23,14 +23,24 @@ fn from_stored<T: crate::serializer::Deserialize>(bytes: &[u8]) -> crate::Result
 }
 
 /// A type as storage writes it, and what storage leaves for the catalog to bind again: the overload and result of an
-/// AGGREGATE_STATE.
-type TypeForm = (serde_bytes_buf::Bytes, Option<(u32, LogicalType)>);
+/// AGGREGATE_STATE, and its constants as they are (storage writes none for constants that are all NULL); and the state of a partial aggregate (`LogicalType::aggregate_state`), which storage keeps nothing
+/// of but its kind.
+type TypeForm = (
+    serde_bytes_buf::Bytes,
+    Option<(u32, LogicalType, Vec<Option<Value>>)>,
+    Option<(String, u32, Vec<LogicalType>, LogicalType)>,
+);
 
-/// The type `bytes` and `state` give.
-fn read_type((bytes, state): TypeForm) -> crate::Result<LogicalType> {
+/// The type `bytes` and the states give.
+fn read_type((bytes, state, partial): TypeForm) -> crate::Result<LogicalType> {
+    if let Some((function, overload, arguments, result)) = partial {
+        return Ok(LogicalType::aggregate_state(&function, overload, arguments, result));
+    }
     let ty: LogicalType = from_stored(&bytes.0)?;
     Ok(match state {
-        Some((overload, result)) => ty.with_state_resolution(overload, result),
+        Some((overload, result, constants)) => ty
+            .with_state_resolution(overload, result)
+            .with_state_constants(constants),
         None => ty,
     })
 }
@@ -61,8 +71,14 @@ impl serde::Serialize for LogicalType {
         let state = self
             .aggregate_state_info()
             .filter(|_| self.is_aggregate_state())
-            .map(|(_, overload, _, result)| (overload, result.clone()));
-        let form: TypeForm = (serde_bytes_buf::Bytes(stored(self)), state);
+            .map(|(_, overload, _, result)| (overload, result.clone(), self.aggregate_state_constants().to_vec()));
+        let partial = self
+            .aggregate_state_info()
+            .filter(|_| self.id() == crate::types::LogicalTypeId::LegacyAggregateState && !self.is_aggregate_state())
+            .map(|(function, overload, arguments, result)| {
+                (function.to_string(), overload, arguments.to_vec(), result.clone())
+            });
+        let form: TypeForm = (serde_bytes_buf::Bytes(stored(self)), state, partial);
         // a type that would not read back as it is, such as a state nested in another type, is not written
         if !read_type(form.clone()).is_ok_and(|read| same_type(&read, self)) {
             return Err(S::Error::custom(format!("the type {self} does not keep all it holds")));
@@ -162,6 +178,10 @@ mod tests {
     fn types_values_and_chunks_round_trip() {
         let ty = LogicalType::decimal(18, 3);
         assert_eq!(round_trip(&ty), ty);
+        // the state of a partial aggregate keeps its function, overload and types
+        let state = LogicalType::aggregate_state("avg", 3, vec![LogicalType::BIGINT], LogicalType::DOUBLE);
+        let back = round_trip(&state);
+        assert_eq!(back.aggregate_state_info(), state.aggregate_state_info());
         let value = Value::varchar("pintail".to_string());
         assert_eq!(round_trip(&value), value);
         let list = Value::list(LogicalType::INTEGER, vec![Value::integer(1), Value::integer(2)]).unwrap();
