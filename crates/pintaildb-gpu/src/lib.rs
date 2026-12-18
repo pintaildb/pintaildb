@@ -1,0 +1,29 @@
+//! GPU kernels of PintailDB for GPUs that share memory with the CPU (`docs/GPU_DESIGN.md`).
+//!
+//! Step G0: Metal on Apple silicon ([`metal`]), and the bit-packed storage format the kernels read ([`bitpack`]),
+//! measured by `examples/g0.rs`. Nothing in the engine uses this crate yet.
+//!
+//! `unsafe` is allowed here at the FFI boundary only (`CLAUDE.md` §3): calls into Metal, buffers over memory the
+//! process already has, and reading what the GPU wrote. Everything else is safe Rust.
+
+pub mod bitpack;
+#[cfg(target_os = "macos")]
+pub mod metal;
+
+/// The page size of Apple silicon, a multiple of x86's: GPU buffers over memory the process has start on a page and
+/// cover whole pages.
+pub const PAGE: usize = 16 * 1024;
+
+/// `len` elements of `T` in a vector whose slice `[offset..offset + len]` starts on a page and covers whole pages
+/// (`len` is rounded up to them), so that a GPU can be given it without a copy. The vector holds a page more than that,
+/// so the offset can always be found; it is safe Rust, whatever the allocator.
+pub fn page_aligned<T: Copy + Default>(len: usize) -> (Vec<T>, usize, usize) {
+    let size = size_of::<T>();
+    assert!(size > 0 && PAGE.is_multiple_of(size), "an element divides a page");
+    let per_page = PAGE / size;
+    let rounded = len.div_ceil(per_page).max(1) * per_page;
+    let vec = vec![T::default(); rounded + per_page];
+    let offset = vec.as_ptr().align_offset(PAGE);
+    assert!(offset < per_page, "a page of slack holds the offset");
+    (vec, offset, rounded)
+}
