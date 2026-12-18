@@ -42,7 +42,9 @@ use auth::AuthParams;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use pintaildb_common::file_system::metadata_cache::now_micros;
-use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, FoundFiles, GlobFiles, OpenFlags};
+use pintaildb_common::file_system::{
+    FileHandle, FileOpener, FileStats, FileSystem, FoundFiles, GlobFiles, OpenFlags, ReadGrant,
+};
 use pintaildb_common::{Error, ErrorKind, Result};
 use url::ParsedUrl;
 
@@ -866,6 +868,80 @@ impl S3FileSystem {
     }
 }
 
+/// The regions buckets were found in, by the host and the bucket they were asked of: what a client learns by looking at
+/// an object, for the grants it signs after.
+static REGIONS: Mutex<std::collections::BTreeMap<(String, String), String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+impl S3FileSystem {
+    /// [`FileSystem::read_grants`]: a presigned URL of each object, with the keys of its own secret.
+    fn grants(
+        paths: &[String],
+        lifetime: std::time::Duration,
+        look: bool,
+        opener: &dyn FileOpener,
+    ) -> Result<Option<Vec<ReadGrant>>> {
+        // by what the parameters of a path come from: its secret, scheme and bucket
+        let mut places: std::collections::HashMap<(Option<String>, &str), AuthParams> =
+            std::collections::HashMap::new();
+        let (date, datetime) = auth::now_stamps();
+        let mut grants = Vec::with_capacity(paths.len());
+        for path in paths {
+            let secret = opener.secret(path, &auth::SECRET_TYPES)?.map(|secret| secret.name);
+            let authority = path.find("://").map_or(0, |at| at + 3);
+            let place = &path[..path[authority..].find('/').map_or(path.len(), |at| authority + at)];
+            let mut seen = None;
+            let params = match places.entry((secret, place)) {
+                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    let requester = Requester::new(path, opener)?;
+                    if !crate::grants::grantable(&requester.http) {
+                        return Ok(None);
+                    }
+                    let parsed = ParsedUrl::parse(path, &requester.params())?;
+                    let bucket = (parsed.host, parsed.bucket);
+                    let region = REGIONS.lock().get(&bucket).cloned();
+                    if let Some(region) = region {
+                        requester.set_region(&region)?;
+                    }
+                    if look {
+                        seen = requester.file_info(path, false)?.map(|info| info.seen());
+                        if let Some(region) = requester.redirected_region() {
+                            let mut regions = REGIONS.lock();
+                            if regions.len() >= 10_000 {
+                                regions.clear();
+                            }
+                            regions.insert(bucket, region);
+                        }
+                    }
+                    new.insert(requester.params())
+                }
+            };
+            // parameters in the URL can be credentials of its own
+            if params.url_parameters && path.contains('?') {
+                return Ok(None);
+            }
+            let parsed = ParsedUrl::parse(path, params)?;
+            let url = |method: Method| {
+                let (host, path) = (&parsed.host, &parsed.encoded_path);
+                let stamps = (date.as_str(), datetime.as_str());
+                auth::presigned_query(params, method.name(), host, path, lifetime.as_secs(), stamps)
+                    .map(|query| parsed.object_url(&query))
+            };
+            let (Some(get), Some(head)) = (url(Method::Get), url(Method::Head)) else {
+                return Ok(None);
+            };
+            grants.push(ReadGrant {
+                path: path.clone(),
+                get,
+                head,
+                seen,
+            });
+        }
+        Ok(Some(grants))
+    }
+}
+
 impl FileSystem for S3FileSystem {
     fn name(&self) -> &str {
         "S3FileSystem"
@@ -977,6 +1053,16 @@ impl FileSystem for S3FileSystem {
             whole: crate::WholeFile::new(whole, opener, false, expect),
             freshness,
         }))
+    }
+
+    fn read_grants(
+        &self,
+        paths: &[String],
+        lifetime: std::time::Duration,
+        look: bool,
+        opener: &dyn FileOpener,
+    ) -> Result<Option<Vec<ReadGrant>>> {
+        Self::grants(paths, lifetime, look, opener)
     }
 
     /// `S3GlobResult`: the objects whose keys match `pattern`, in key order.

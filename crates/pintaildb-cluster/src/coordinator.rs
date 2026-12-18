@@ -6,22 +6,23 @@ use crate::security::{Security, SecurityOptions};
 use crate::service::{Answers, FrameStream, Peer, Service, is_gone, reason};
 use crate::stream::{WAIT_SLICE, pump};
 use crate::wire::{
-    HEARTBEAT, Heartbeat, HeartbeatAnswer, Input, LOOK, Look, Looked, Outcome, Output, PING, REGISTER, RUN, Register,
-    Registered, Run, RunFragment, Seen, StreamTicket,
+    Grant, HEARTBEAT, Heartbeat, HeartbeatAnswer, Input, LOOK, Look, Looked, Outcome, Output, PING, REGISTER, RENEW,
+    RUN, Register, Registered, Renew, Run, RunFragment, Seen, StreamTicket,
 };
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Condvar, Mutex};
-use pintaildb_common::file_system::{has_glob, is_remote};
+use pintaildb_common::file_system::{ReadGrant, has_glob, is_remote};
 use pintaildb_common::interrupt::{self, InterruptState};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::exchange::workers::{Work, Workers};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport, InMemoryTransport, is_echo};
+use pintaildb_core::execution::file_system::{StatementFiles, current_file_system, with_file_system};
 use pintaildb_core::planner::envelope::{build_id, find_files, scanned_paths};
 use pintaildb_core::planner::logical::LogicalOperator;
 use prost::Message;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -70,14 +71,12 @@ const CAUSE_ARRIVES: Duration = Duration::from_secs(5);
 /// processes of their own, so they run only cuts that read no tables, and no files but those they see as this process
 /// does:
 ///
-/// - Files of object stores and web servers, which each worker reads with its own credentials
-///   ([`crate::WorkerOptions::init`]), not those of the session. A query goes to the workers if each of them finds, of
-///   a file of every bucket or host it reads, the version this process does.
+/// - Files of object stores (S3 and what speaks it) and web servers. The workers have no credentials: with a query
+///   goes, for each file, a URL signed with those of its session, which is good for that file and some minutes, and is
+///   renewed while the query runs. A query whose session cannot give such rights (Azure, bearer tokens, a key of the
+///   client's own, a proxy) runs here, and so does one that reads a server a worker does not find as this process does.
 /// - Regular files on this machine, by an absolute path or from the same working directory, as long as every worker is
 ///   called at a loopback address: another may be on another machine.
-///
-/// Only one file of a bucket is compared, and nothing checks that the session may read the others. So the workers'
-/// credentials should read no more than every user of this process may.
 #[derive(Debug)]
 pub struct Cluster {
     /// none once the cluster is dropped
@@ -89,6 +88,8 @@ pub struct Cluster {
     coordinator: u64,
     next_run: AtomicU64,
     sent: AtomicUsize,
+    /// how long workers may read what they are granted, in seconds
+    granted_for: AtomicU64,
     /// the gathers, which this process reads
     transport: Arc<InMemoryTransport>,
 }
@@ -98,15 +99,13 @@ struct Members {
     workers: Mutex<BTreeMap<String, Member>>,
     /// told of each worker that registers
     registered: Condvar,
-    /// what the workers were last found to see of remote files, by address and path
+    /// what the workers were last found to see of remote files, by address and server
     looked: Mutex<HashMap<(String, String), LastLook>>,
 }
 
 #[derive(Debug, Clone)]
 struct LastLook {
-    /// as this process saw the file then
-    here: Seen,
-    /// whether the worker saw the same
+    /// whether the worker saw the same as this process
     same: bool,
     at: Instant,
 }
@@ -193,6 +192,7 @@ impl Cluster {
             coordinator: started ^ (u64::from(std::process::id()) << 32),
             next_run: AtomicU64::new(0),
             sent: AtomicUsize::new(0),
+            granted_for: AtomicU64::new(objects::GRANTED_FOR.as_secs()),
             transport: Arc::new(InMemoryTransport::new()),
         }))
     }
@@ -229,43 +229,58 @@ impl Cluster {
         self.sent.load(Ordering::Relaxed)
     }
 
-    /// Whether each of `members` sees the remote files of `paths` as this thread's statement does, by a sample of each
-    /// bucket or host, which those that did not lately are asked to open.
-    fn all_see_remote(&self, members: &BTreeMap<String, Member>, paths: &[String]) -> bool {
-        let Some(samples) = objects::samples(paths.iter()) else {
-            return false;
-        };
-        if samples.is_empty() {
-            return true;
+    /// The rights of this thread's statement to read the remote files of `paths`, for workers; none where it has no
+    /// such files, and None where it can't pass them on to `members`.
+    fn grants(
+        &self,
+        members: &BTreeMap<String, Member>,
+        paths: &[String],
+        look: bool,
+    ) -> Result<Option<Vec<ReadGrant>>> {
+        if paths.is_empty() {
+            return Ok(Some(Vec::new()));
         }
-        if !objects::one_secret_each(paths.iter()) {
-            return false;
+        let here = members.values().all(|member| member.here);
+        let grants = objects::grants(paths, self.granted_for(), look)?;
+        Ok(grants.filter(|grants| here || !grants.iter().any(|grant| objects::of_this_machine(&grant.get))))
+    }
+
+    fn granted_for(&self) -> Duration {
+        Duration::from_secs(self.granted_for.load(Ordering::Relaxed))
+    }
+
+    /// Sets how long the rights to read remote files that workers are given are good for, in seconds (15 minutes):
+    /// for tests of their renewal, which comes after a third of it.
+    #[doc(hidden)]
+    pub fn set_granted_seconds(&self, seconds: u64) {
+        self.granted_for.store(seconds.max(1), Ordering::Relaxed);
+    }
+
+    /// Whether each of `members` finds the files of `grants` as this process does, by one of each server that this
+    /// process looked at, which those that did not lately are asked to open.
+    fn all_see_remote(&self, members: &BTreeMap<String, Member>, grants: &[ReadGrant]) -> bool {
+        let mut samples: BTreeMap<&str, (&ReadGrant, Seen)> = BTreeMap::new();
+        for grant in grants {
+            if let Some(seen) = &grant.seen {
+                samples
+                    .entry(objects::server(&grant.get))
+                    .or_insert_with(|| (grant, seen.clone().into()));
+            }
         }
-        let here: Vec<(&str, &str, Seen)> = samples
-            .iter()
-            .map(|(&place, &path)| (place, path, objects::look(path)))
-            .collect();
-        if here.iter().any(|(_, _, seen)| !seen.error.is_empty()) {
-            return false;
-        }
-        let key = |address: &String, path: &str| (address.clone(), path.to_string());
+        let key = |address: &String, server: &str| (address.clone(), server.to_string());
         let asked: Vec<(String, Peer)> = {
             let looked = self.members.looked.lock();
-            let knows = |address: &String, path: &str, seen: &Seen| {
-                looked
-                    .get(&key(address, path))
-                    .is_some_and(|last| last.holds() && last.here == *seen)
-            };
+            let knows = |address: &String, server: &str| looked.get(&key(address, server)).is_some_and(LastLook::holds);
             let asked = members
                 .iter()
-                .filter(|(address, _)| !here.iter().all(|(_, path, seen)| knows(address, path, seen)));
+                .filter(|(address, _)| !samples.keys().all(|server| knows(address, server)));
             asked
                 .map(|(address, member)| (address.clone(), member.peer.clone()))
                 .collect()
         };
         if !asked.is_empty() {
             let look = Look {
-                paths: here.iter().map(|(_, path, _)| path.to_string()).collect(),
+                grants: samples.values().map(|(grant, _)| (*grant).into()).collect(),
             };
             // asked on the cluster's runtime, waited for on this thread, which may belong to another runtime
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -283,7 +298,7 @@ impl Cluster {
             drop(sender);
             for (address, answer) in receiver {
                 let files = match answer {
-                    Ok(Ok(answer)) if answer.files.len() == here.len() => answer.files,
+                    Ok(Ok(answer)) if answer.files.len() == samples.len() => answer.files,
                     _ => {
                         tracing::warn!("the worker at {address} did not say what it sees of remote files");
                         return false;
@@ -291,39 +306,36 @@ impl Cluster {
                 };
                 let mut looked = self.members.looked.lock();
                 looked.retain(|_, last| last.at.elapsed() < SAME_HOLDS * 10);
-                for ((place, path, seen), there) in here.iter().zip(files) {
+                for ((server, (_, seen)), there) in samples.iter().zip(files) {
                     let same = objects::same(seen, &there);
                     if !same {
-                        // not the path, nor an error that may quote it: a URL can carry a signature
+                        // not the file, nor an error that may quote a URL: that is a right to read it
                         let why = if there.error.is_empty() {
                             "finds another version of a file"
                         } else {
                             "cannot open a file"
                         };
-                        tracing::warn!("the worker at {address} {why} of {place}: queries that read it run here");
+                        tracing::warn!("the worker at {address} {why} of {server}: queries that read it run here");
                     }
                     let last = LastLook {
-                        here: seen.clone(),
                         same,
                         at: Instant::now(),
                     };
-                    looked.insert(key(&address, path), last);
+                    looked.insert(key(&address, server), last);
                 }
             }
         }
-        self.all_saw(members, paths.iter())
+        self.all_saw(members, grants)
     }
 
-    /// Whether each of `members` was found to see the remote files of `paths` as this process does.
-    fn all_saw<'a>(&self, members: &BTreeMap<String, Member>, paths: impl Iterator<Item = &'a String>) -> bool {
-        let Some(samples) = objects::samples(paths) else {
-            return false;
-        };
+    /// Whether each of `members` was found to see the files of the servers of `grants` as this process does.
+    fn all_saw(&self, members: &BTreeMap<String, Member>, grants: &[ReadGrant]) -> bool {
+        let servers: BTreeSet<&str> = grants.iter().map(|grant| objects::server(&grant.get)).collect();
         let looked = self.members.looked.lock();
         members.keys().all(|address| {
-            samples.values().all(|path| {
+            servers.iter().all(|server| {
                 looked
-                    .get(&(address.clone(), path.to_string()))
+                    .get(&(address.clone(), server.to_string()))
                     .is_some_and(|last| last.same)
             })
         })
@@ -338,7 +350,13 @@ impl Cluster {
     }
 
     /// The share of `work` of each worker of `members`, by address.
-    fn shares(&self, work: &Work, members: &BTreeMap<String, Member>) -> Result<BTreeMap<String, Run>> {
+    /// each with the rights to the files it reads, of `grants`.
+    fn shares(
+        &self,
+        work: &Work,
+        members: &BTreeMap<String, Member>,
+        grants: &[ReadGrant],
+    ) -> Result<BTreeMap<String, Run>> {
         let addresses: Vec<&String> = members.keys().collect();
         let place = |copy: usize| addresses[copy % addresses.len()];
         let spec = |exchange: u32| {
@@ -362,6 +380,7 @@ impl Cluster {
             query: work.query,
             fragments: Vec::new(),
             outputs: Vec::new(),
+            grants: Vec::new(),
         };
         for (&exchange, by_worker) in &writers {
             let spec = spec(exchange)?;
@@ -378,7 +397,9 @@ impl Cluster {
                     });
             }
         }
+        let mut reads: BTreeMap<&String, BTreeSet<&String>> = BTreeMap::new();
         for fragment in &work.fragments {
+            reads.entry(place(fragment.copy)).or_default().extend(&fragment.files);
             let inputs = fragment.reads.iter().map(|&(exchange, partition)| {
                 let spec = spec(exchange)?;
                 let writers = writers.get(&exchange).ok_or_else(|| {
@@ -402,7 +423,53 @@ impl Cluster {
                     inputs,
                 });
         }
+        for (address, share) in &mut shares {
+            let files = reads.get(address);
+            let granted = grants
+                .iter()
+                .filter(|grant| files.is_some_and(|files| files.contains(&grant.path)));
+            share.grants = granted.map(Grant::from).collect();
+        }
         Ok(shares)
+    }
+
+    /// Renews the rights of `shares` while the run goes on: with the credentials the statement's session has then, as
+    /// those it began with may have ended too.
+    async fn keep_granted(runs: Vec<(Peer, Renew)>, files: Option<StatementFiles>, granted_for: Duration) {
+        let paths = objects::remote(
+            runs.iter()
+                .flat_map(|(_, run)| run.grants.iter().map(|grant| &grant.path)),
+        );
+        let mut wait = granted_for / 3;
+        loop {
+            tokio::time::sleep(wait).await;
+            let (asked, files) = (paths.clone(), files.clone());
+            let signed = tokio::task::spawn_blocking(move || {
+                with_file_system(files, || objects::grants(&asked, granted_for, true))
+            });
+            let Ok(Ok(Some(grants))) = signed.await else {
+                // of the error, only that there was one: it may quote what it should not
+                tracing::warn!("the rights of a query to its remote files could not be renewed: trying again");
+                wait = granted_for / 12;
+                continue;
+            };
+            let by_path: HashMap<&String, &ReadGrant> = grants.iter().map(|grant| (&grant.path, grant)).collect();
+            let sent = runs.iter().map(|(peer, run)| {
+                let own = run.grants.iter().filter_map(|grant| by_path.get(&grant.path));
+                let renew = Renew {
+                    grants: own.map(|grant| Grant::from(*grant)).collect(),
+                    ..run.clone()
+                };
+                async move { peer.act::<()>(RENEW, &renew).await }
+            });
+            let sent = futures::future::join_all(sent).await;
+            // a worker whose share has ended knows of no run
+            let failed = sent.iter().any(|sent| {
+                sent.as_ref()
+                    .is_err_and(|status| status.code() != tonic::Code::NotFound)
+            });
+            wait = if failed { granted_for / 12 } else { granted_for / 3 };
+        }
     }
 
     /// Sends each worker its share, reads the gather, and waits until every share has ended. Returning before that
@@ -419,6 +486,23 @@ impl Cluster {
             exchange: work.gather,
         };
         let transport: Arc<dyn ExchangeTransport> = Arc::<InMemoryTransport>::clone(&self.transport);
+        let granted: Vec<(Peer, Renew)> = shares
+            .iter()
+            .filter(|(_, share)| !share.grants.is_empty())
+            .map(|(address, share)| {
+                let renew = Renew {
+                    coordinator: share.coordinator,
+                    run: share.run,
+                    grants: share.grants.clone(),
+                };
+                (members[address].peer.clone(), renew)
+            })
+            .collect();
+        // ends with the run, however that ends
+        let mut renewals = tokio::task::JoinSet::new();
+        if !granted.is_empty() {
+            renewals.spawn(Self::keep_granted(granted, current_file_system(), self.granted_for()));
+        }
         let mut parts: FuturesUnordered<BoxFuture<'_, std::result::Result<(), Failed>>> = FuturesUnordered::new();
         for (address, share) in shares {
             let peer = members[&address].peer.clone();
@@ -515,7 +599,11 @@ impl Workers for Cluster {
             return true;
         }
         // a listing that fails does so again where the scan asks for its files
-        find_files(plan).is_ok() && self.all_see_remote(&members, &scanned_paths(plan))
+        find_files(plan).is_ok()
+            && self
+                .grants(&members, &objects::remote(scanned_paths(plan).iter()), true)
+                // what it may not read is an error here too
+                .is_ok_and(|grants| grants.is_some_and(|grants| self.all_see_remote(&members, &grants)))
     }
 
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
@@ -527,16 +615,21 @@ impl Workers for Cluster {
         let files = || work.fragments.iter().flat_map(|fragment| &fragment.files);
         let result = if members.is_empty() {
             Err(Error::new(ErrorKind::Connection, "the cluster has no workers left"))
-        } else if !self.all_see(&members, files()) || !self.all_saw(&members, files()) {
-            // one came since the query was planned; elsewhere, the same path may be another file
-            Err(Error::new(
-                ErrorKind::Connection,
-                "a worker that does not see the files of the query joined the cluster as it started: run it again",
-            ))
         } else {
-            self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
-            self.shares(work, &members)
-                .and_then(|shares| runtime.block_on(self.run_shares(work, &members, shares, &interrupt)))
+            self.grants(&members, &objects::remote(files()), false)
+                .and_then(|grants| match grants {
+                    Some(grants) if self.all_see(&members, files()) && self.all_saw(&members, &grants) => {
+                        self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
+                        let shares = self.shares(work, &members, &grants)?;
+                        runtime.block_on(self.run_shares(work, &members, shares, &interrupt))
+                    }
+                    // one came since the query was planned; elsewhere, the same path may be another file
+                    _ => Err(Error::new(
+                        ErrorKind::Connection,
+                        "a worker that does not see the files of the query joined the cluster as it started: run it \
+                         again",
+                    )),
+                })
         };
         if let Err(error) = &result {
             for (id, _) in &work.exchanges {
@@ -626,7 +719,7 @@ impl CoordinatorAnswers {
             heard: Instant::now(),
         };
         tracing::info!("a worker registered: {address}, {} threads", register.threads);
-        // it may have started again, with other credentials
+        // it may have started again, elsewhere
         self.members
             .looked
             .lock()

@@ -12,7 +12,7 @@ use super::{
     ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, Partitioning, PhysicalExchangeSink,
     run_fragments_in,
 };
-use crate::execution::file_system::{StatementFiles, current_file_system, with_file_system};
+use crate::execution::file_system::{current_file_system, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
 use crate::execution::{create_physical, execute_plan_with};
 use crate::planner::envelope::{Capabilities, bind_placeholders, envelope_session, read_envelope};
@@ -117,9 +117,6 @@ pub(crate) fn partitioning_of(partitioning: ExchangePartitioning) -> Partitionin
     }
 }
 
-/// What gives the file system of each fragment a worker runs ([`Worker::files`]).
-pub type WorkerFiles = Arc<dyn Fn() -> StatementFiles + Send + Sync>;
-
 /// One worker: what it can run, where it finds tables, and what its fragments run with.
 pub struct Worker {
     pub capabilities: Capabilities,
@@ -128,9 +125,6 @@ pub struct Worker {
     pub threads: usize,
     /// the memory of one fragment's run
     pub memory: Arc<dyn Fn() -> Arc<QueryMemory> + Send + Sync>,
-    /// the file system of one fragment's run, with this worker's own settings and secrets, as a fragment carries none;
-    /// none for a worker in the process of the query, which reads files as the query's statement does
-    pub files: Option<WorkerFiles>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -163,32 +157,26 @@ impl Worker {
         };
         let memory = (self.memory)();
         memory.set_threads(threads);
-        let files = match &self.files {
-            Some(files) => Some(files()),
-            None => current_file_system(),
-        };
-        with_file_system(files, || {
-            pintaildb_common::timezone::with_zone(zone, || {
-                with_state(interrupt, || {
-                    with_memory(memory, || {
-                        let mut envelope = read_envelope(bytes, Arc::clone(&self.tables), &self.capabilities)?;
-                        let location = ExchangeLocation::bound(Arc::clone(input), envelope.query);
-                        bind_placeholders(&mut envelope.plan, &location);
-                        let writes = envelope.output;
-                        let plan = envelope.plan;
-                        let sink = PhysicalExchangeSink::new(
-                            // the plan the coordinator prepared, which is not prepared again (split, given join filters)
-                            without_verification(|| create_physical(plan)),
-                            Arc::clone(output),
-                            ExchangeId {
-                                query: envelope.query,
-                                exchange: writes.exchange,
-                            },
-                            partitioning_of(writes.partitioning),
-                            writes.partitions,
-                        );
-                        execute_plan_with(&sink, threads)
-                    })
+        pintaildb_common::timezone::with_zone(zone, || {
+            with_state(interrupt, || {
+                with_memory(memory, || {
+                    let mut envelope = read_envelope(bytes, Arc::clone(&self.tables), &self.capabilities)?;
+                    let location = ExchangeLocation::bound(Arc::clone(input), envelope.query);
+                    bind_placeholders(&mut envelope.plan, &location);
+                    let writes = envelope.output;
+                    let plan = envelope.plan;
+                    let sink = PhysicalExchangeSink::new(
+                        // the plan the coordinator prepared, which is not prepared again (split, given join filters)
+                        without_verification(|| create_physical(plan)),
+                        Arc::clone(output),
+                        ExchangeId {
+                            query: envelope.query,
+                            exchange: writes.exchange,
+                        },
+                        partitioning_of(writes.partitioning),
+                        writes.partitions,
+                    );
+                    execute_plan_with(&sink, threads)
                 })
             })
         })

@@ -588,19 +588,25 @@ which nobody else reads.
   - **What goes to workers**: cuts that read no tables, and only files the workers see as the coordinator does:
     objects of a store (next point), and regular files, by an absolute path or from the same working directory.
     Everything else runs in the coordinator's process.
-  - **Object stores** (phase 758): a worker reads S3, Azure and web servers with credentials of its own, and a
-    fragment carries none: those of its environment (`AWS_ACCESS_KEY_ID`, ...), its user's persistent secrets, and
-    what the SQL of `--init` creates (`CREATE SECRET`, also with the `credential_chain` provider), a file that only
-    its owner may read. The same path can then be refused to a worker, or be an object of another store. So before a
-    cut goes out, every worker opens one file of each bucket, container or host it reads, and has to find the size and
-    the ETag (or the modification time) that the session finds; else the query runs in the coordinator's process. What
-    was found holds for 30 s. Where the session reads parts of a bucket with different secrets, the query also runs
-    here. The coordinator finishes the listing of a glob before it cuts, because the copies of a split scan count the
-    same morsels of the same files, which processes that list on their own need not find.
-  - **Whose rights**: one file of a bucket is compared, and nothing checks that the session may read the others, so
-    the workers' credentials should read no more than every user of the coordinator may. A server that is a
-    coordinator for users of different rights needs more than this: credentials for a query, made from the session's
-    secrets and short of life, or a check of every file.
+  - **Object stores** (phase 763): a worker has no credentials, and reads with the rights of the session whose query it
+    is. The coordinator signs a URL for a GET and one for a HEAD of each file with the secret the session reads that
+    file with (a presigned URL of SigV4, so any store that speaks S3 takes it, and no token service is asked), and
+    sends each worker those of the files it reads. A URL reads one object, for 15 minutes, and does not hold the key, so
+    the store checks each file against the rights of the user, and a worker that is broken into has what its queries
+    read. While a query runs, the coordinator signs new ones every 5 minutes, with the credentials the session has
+    then, and the files already open go on with them. A worker opens no remote file it has no URL for, and no error or
+    log shows one.
+  - **What is not granted** runs in the coordinator's process: Azure and Hugging Face, GCS with a bearer token, a customer's
+    encryption key (`SSE_C_KEY`), and whatever needs the session's own headers, proxy, CA or web secret. A web file
+    that needs none of these is read by its own URL. Azure can follow with SAS URLs.
+  - **The same store**: a worker may be where the store cannot be reached, or where its name is another server's. So before a
+    cut goes out, every worker opens one file of each server it reads, and has to find the size and the ETag (or the
+    modification time) the session finds; else the query runs in the coordinator's process. What was found holds for
+    30 s. A store at a loopback or link-local address is never read on another machine. A worker's cache keeps the
+    blocks of a file with the object they came from, as the same path can be an object of another store to another
+    user, and each open asks the store, so cached blocks give nobody a right. The coordinator finishes the listing of a
+    glob before it cuts, because the copies of a split scan count the same morsels of the same files, which processes
+    that list on their own need not find.
   - **Security**: every call carries the cluster's secret (`PINTAILDB_CLUSTER_SECRET`). With TLS (phase 751;
     `--tls-ca`, `--tls-cert`, `--tls-key`) each process shows the same certificate as a server and as a client, and
     takes only one signed by the cluster's CA, so both sides of every connection are checked, between workers too. That
@@ -769,7 +775,7 @@ that runs real queries on several nodes. Track A runs before phase 4 and pays in
 | 1 (phases 698, 719, 726, 733, §3) | Native fragment format and its gaps; fragment envelope; round-trip verification; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
 | 2 (in progress: §5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintaildb-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
 | 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; cost model for distribute-or-not and N; co-partition awareness; estimated-vs-actual logging; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode; on TPC-H and TPC-DS the chosen N is within 1.25× of the best N found by sweeping, in node-seconds | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB, Leis & Kuschewski, AutoExecutor |
-| 4 (in progress: phases 737, 748, 751, 758, §7) | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
+| 4 (in progress: phases 737, 748, 751, 758, 763, §7) | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
 | 5 | Partitioned hash join; distributed sort; window; DISTINCT and set operations; holistic aggregates; partitioned-join runtime filters merged at the coordinator; predicate transfer over the join graph; heavy-hitter sketch at shuffle write; local rebalancing after shuffles; per-node memory pool with exchange budget; differential runner in CI | All 22 TPC-H queries and a TPC-DS subset distributed; bytes shuffled per query lower than in phase 4; a one-hot-key skew test completes without OOM | Greenplum Motions, Doris runtime filters and Local Exchange, Predicate Transfer, Flow-Join, Ray range sampling |
 | 6 | Cost-triggered materialization (Salama formula), local NVMe first, one file plus index per map task, reducer cap and coalesced reads ≥ 8 MiB; task retry with placeholder rollback; indeterminate stages; hierarchical state machines; adaptive execution at stage boundaries; memory arbitrator and coordinator killer | Killing a worker re-runs only lost tasks; normal-operation overhead 0% for queries the model keeps on whole-query retry and ≤ 15% for persisted runs; AQE median overhead < 1% and no regressions; forced-spill mode passes the corpus | Salama et al., Quokka, Ballista shuffle, Trino fault-tolerant execution, Databricks AQE, Dremel, Polaris, Velox, Magnet, Riffle |
 | 7 | Iceberg REST catalog as the shared catalog, REST scan planning as the split source; distributed `COPY TO`; Iceberg append and overwrite through one coordinator commit with conflict validation; write layout of §6.2; Delta through `delta_kernel` second | Concurrent-writer tests lose no commits; Puffin NDV statistics feed the cost model; Iceberg v2/v3 delete files are honoured in scans | Iceberg spec and REST protocol, iceberg-rust, Delta, Snowflake pruning |
@@ -1121,9 +1127,9 @@ parts, but a full pool did it without them too. Such a build now spills when the
    service, tested with real processes (`crates/pintaildb-server/tests/cluster.rs`). The control plane uses Flight
    actions rather than a gRPC service of its own, so there is one port and no `.proto` compiler in the build. Phase
    751 adds TLS with certificates on both sides, so workers may be on other machines. Phase 758 lets workers read
-   object stores with their own credentials, checked against what the session sees. Next, in no order: the server as a
-   coordinator (`[cluster]` in its configuration; now only a program that uses the crate is one), which has to settle
-   whose rights a fragment reads with; staged starts for gathers below a region; tables of a shared file.
+   object stores, at first with credentials of their own; since phase 763 they have none, and read with URLs signed for
+   the query with the session's. Next, in no order: the server as a coordinator (`[cluster]` in its configuration; now
+   only a program that uses the crate is one); staged starts for gathers below a region; tables of a shared file.
 
 **Learned on the way.**
 
