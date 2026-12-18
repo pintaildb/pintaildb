@@ -16,6 +16,10 @@
 //! that file alone fills the limit, its further blocks are not cached. The size is what this process counted when it
 //! first used the folder, plus what it wrote since; other processes' writes are seen at the next count.
 //!
+//! The folder of a database file also holds its write-ahead logs (`wal`, `wal.checkpoint`), each whole, with the URL
+//! and version of the log before it and a checksum after it: replay takes a log that ends early for one a crash cut
+//! off, so a damaged copy has to be told here. They go and are counted with the blocks of their database.
+//!
 //! The cache is best effort: an error of the local disk leaves the block to be read from the remote file.
 
 use std::path::{Path, PathBuf};
@@ -23,6 +27,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
+use pintaildb_common::file_system::FileHandle;
+
+use super::checksum::checksum;
 
 /// The folder of the cache under `remote_block_cache_directory`.
 pub const FOLDER: &str = "pintaildb_remote_blocks";
@@ -68,6 +75,12 @@ impl RemoteBlockCache {
         self.config.read().0.clone()
     }
 
+    /// [`Self::file`] of the remote file at `url` that `handle` opened, whose blocks are `block_size` bytes; none
+    /// where its file system gives no version of it ([`version_of`]).
+    pub fn open(self: &Arc<Self>, url: &str, handle: &dyn FileHandle, block_size: usize) -> Option<RemoteBlockFile> {
+        Some(self.file(url, format!("{}\n{block_size}", version_of(handle)?)))
+    }
+
     /// The blocks of the remote file at `url`, whose `version` (its ETag, modification time, size and block size)
     /// tells one state of the file from the next.
     pub fn file(self: &Arc<Self>, url: &str, version: String) -> RemoteBlockFile {
@@ -85,6 +98,9 @@ impl RemoteBlockCache {
     /// there is room.
     fn reserve(&self, folder: &Path, keep: &Path, bytes: u64) -> bool {
         let limit = self.config.read().1;
+        if bytes > limit {
+            return false;
+        }
         let mut used = self.used.lock();
         if !matches!(&*used, Some((counted, _)) if counted == folder) {
             *used = Some((folder.to_path_buf(), folder_size(folder)));
@@ -123,6 +139,15 @@ impl RemoteBlockCache {
         true
     }
 
+    /// Counts `bytes` of `folder` as deleted.
+    fn release(&self, folder: &Path, bytes: u64) {
+        if let Some((counted, count)) = &mut *self.used.lock()
+            && counted == folder
+        {
+            *count = count.saturating_sub(bytes);
+        }
+    }
+
     /// Forgets the count of `folder`, to count it again before the next write.
     fn recount(&self) {
         *self.used.lock() = None;
@@ -144,6 +169,11 @@ pub struct RemoteBlockFile {
 }
 
 impl RemoteBlockFile {
+    /// Whether the cache is on (`remote_block_cache_directory` names a folder).
+    pub fn enabled(&self) -> bool {
+        self.cache.folder().is_some()
+    }
+
     /// The file's folder in the cache, made and its `meta` written if it is new, and its `meta` touched as used when
     /// first seen; none while the cache is off, or where the folder is another file's or the disk failed.
     fn folder(&self) -> Option<PathBuf> {
@@ -240,6 +270,43 @@ impl RemoteBlockFile {
         }
     }
 
+    /// The log cached as `name`, if it is that of `url` at `version` and undamaged.
+    pub fn get_log(&self, name: &str, url: &str, version: &str) -> Option<Vec<u8>> {
+        let mut log = std::fs::read(self.folder()?.join(name)).ok()?;
+        let (kept, stored) = log.split_last_chunk::<8>()?;
+        if u64::from_le_bytes(*stored) != checksum(kept) {
+            return None;
+        }
+        let head = log_head(url, version);
+        if !kept.starts_with(head.as_bytes()) {
+            return None;
+        }
+        log.truncate(kept.len());
+        log.drain(..head.len());
+        Some(log)
+    }
+
+    /// Caches the log `data` of `url` at `version` as `name`, in place of the one before, while the limit leaves
+    /// room.
+    pub fn put_log(&self, name: &str, url: &str, version: &str, data: &[u8]) {
+        let Some(folder) = self.folder() else {
+            return;
+        };
+        let all = folder.parent().unwrap_or(&folder);
+        let path = folder.join(name);
+        if let Ok(old) = std::fs::metadata(&path)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            self.cache.release(all, old.len());
+        }
+        let mut log = log_head(url, version).into_bytes();
+        log.extend_from_slice(data);
+        log.extend_from_slice(&checksum(&log).to_le_bytes());
+        if self.cache.reserve(all, &folder, log.len() as u64) {
+            let _ = self.write(&folder, name, &log);
+        }
+    }
+
     /// Writes `bytes` to `name` in `folder` whole or not at all: to a temporary file, renamed to it.
     fn write(&self, folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         let temporary = folder.join(format!(
@@ -252,6 +319,23 @@ impl RemoteBlockFile {
             let _ = std::fs::remove_file(&temporary);
         })
     }
+}
+
+/// What tells one state of the remote file `handle` opened from the next: its ETag, modification time and size. None
+/// where its file system gives neither of the first two, as a change to the file could not be seen.
+pub fn version_of(handle: &dyn FileHandle) -> Option<String> {
+    let tag = handle.version_tag().unwrap_or_default();
+    let modified = handle.last_modified().ok().flatten();
+    if tag.is_empty() && modified.is_none() {
+        return None;
+    }
+    let modified = modified.map_or(String::new(), |modified| modified.to_string());
+    Some(format!("{tag}\n{modified}\n{}", handle.size().ok()?))
+}
+
+/// What a cached log starts with: which log it is.
+fn log_head(url: &str, version: &str) -> String {
+    format!("{url}\n{version}\n")
 }
 
 /// The bytes of the files in `folder` and the folders in it.
@@ -326,6 +410,44 @@ mod tests {
         // off again: nothing is read
         cache.configure("", DEFAULT_MAX_SIZE);
         assert_eq!(v2.get(4, 1, 4), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_is_kept_with_its_database_and_checked() {
+        let dir = folder("log");
+        let cache = RemoteBlockCache::new();
+        cache.configure(dir.to_str().unwrap(), 400);
+        let db = cache.file("s3://b/x.db", "1".to_string());
+        db.put(0, &[1; 20], 20);
+        let url = "s3://b/x.db.wal";
+        db.put_log("wal", url, "a", &[5; 100]);
+        assert_eq!(db.get_log("wal", url, "a"), Some(vec![5; 100]));
+        // not another version of it, nor another log
+        assert_eq!(db.get_log("wal", url, "b"), None);
+        assert_eq!(db.get_log("wal.checkpoint", url, "a"), None);
+        // cut short or changed on disk
+        let path = dir.join(FOLDER).join(&db.name).join("wal");
+        let whole = std::fs::read(&path).unwrap();
+        for damaged in [&whole[..whole.len() - 30], &whole[..3], &[]] {
+            std::fs::write(&path, damaged).unwrap();
+            assert_eq!(db.get_log("wal", url, "a"), None);
+        }
+        let mut flipped = whole.clone();
+        flipped[60] ^= 1;
+        std::fs::write(&path, flipped).unwrap();
+        assert_eq!(db.get_log("wal", url, "a"), None);
+        // the next versions take its place, and its room
+        for version in ["b", "c", "d", "e"] {
+            db.put_log("wal", url, version, &[6; 100]);
+            assert_eq!(db.get_log("wal", url, version), Some(vec![6; 100]));
+        }
+        // one larger than the limit is not kept, and costs neither these blocks nor another file's
+        let other = cache.file("s3://b/y.db", "1".to_string());
+        other.put(0, &[2; 20], 20);
+        db.put_log("wal", url, "f", &[7; 1000]);
+        assert_eq!(db.get_log("wal", url, "f"), None);
+        assert!(db.get(0, 1, 20).is_some() && other.get(0, 1, 20).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
