@@ -146,7 +146,20 @@ carry no serialization code, and workers resolve functions against their own reg
   children (`variant_extract`, `variant_comparator`, `stats`, the JSON functions, ...). The distributed plan fails with that error, never a
   silent fallback.
 - Fragment envelope: the logical subtree, the exchange contract (§5: partitioning, keys, order), and the
-  split parameters (which files or row groups this task scans).
+  split parameters (which files or row groups this task scans). Built in phase 733 (`planner/envelope.rs`):
+  `cut` cuts the plan below a gather at its exchanges into fragments, a copy for each partition of the split
+  exchanges and scans at a fragment's frontier, each exchange a placeholder (exchange, partition, columns) in the
+  fragments that read it. An envelope is one copy: its build, its fragment and copy, the `ExchangeContract` of the
+  exchange it writes (partitioning with its keys, partitions, producers, columns), and its plan, whose placeholders
+  and split scans read that copy's partition (so the split parameters are the copy and the number of copies; order
+  in the contract waits for a gather that merges sorted runs). The physical planner of one process
+  (`execution/exchange/plan.rs`) now runs the envelopes of the cut, binding their placeholders to its transport, the
+  path a worker will take. Not cut: a gather below a region (a Top-N's late materialization, a delim join's
+  right side), which starts its fragments when it runs, after what is above it has its rows, as fragments that start
+  at once would not; that needs the coordinator's stages (phase 4). With verification on, each cut's envelopes are
+  written and read back and the read ones run, all or none: none where one cannot be written, or where fragments
+  share rows with each other or with the plan around the cut (a CTE buffer across an exchange, a delim join above
+  the gather and its gets below), which separate workers could not.
 - The worker's physical planner may choose differently from the coordinator. That is fine except where
   partitioning or order is part of the exchange contract, so the contract is stated on the exchange
   operator, never inferred.
@@ -155,7 +168,11 @@ carry no serialization code, and workers resolve functions against their own reg
   hit protobuf nesting limits.
 - Capability check: workers register with build ID and extension names and versions (through
   `pintaildb-ext-host`); the coordinator refuses to send a fragment a worker can't run. Prestissimo's
-  experience is that this check is what prevents coordinator–worker skew.
+  experience is that this check is what prevents coordinator–worker skew. Built in phase 733: `Capabilities`
+  (build, extensions) and `check`, which reads only an envelope's header (its build comes first), so a worker of
+  another build refuses an envelope rather than misreading it. The build is `PINTAILDB_BUILD_ID` where a build sets
+  it at compile time, else version, target and fragment layout version; extensions are recorded for registration,
+  and checked once fragments can hold what extensions add.
 - Acceptance: round-trip verification of every optimized plan before execution, and the whole SQL logic corpus
   passing with it on. It is the variable `PINTAILDB_VERIFY_FRAGMENTS` (and `sqllogictest --verify-fragments`), not
   a setting, so that `duckdb_settings()` stays as the C++ baseline's: each plan, once its column bindings are
@@ -546,10 +563,42 @@ which nobody else reads.
 ## 7. Cluster runtime
 
 - Roles: **coordinator** (parse, plan, schedule, gather) and **worker** (run fragments). Every system
-  surveyed uses a central coordinator, not gossip.
+  surveyed uses a central coordinator, not gossip. Phase 737 (`execution/exchange/workers.rs`) gives the roles
+  their seam: a connection given `Workers` sends each cut it can write as envelope bytes, and a `Worker` checks its
+  build, reads it against its own catalog, binds its placeholders to the shared transport and runs it with its own
+  memory, file system and the time zone the envelope carries (`SessionSettings`). A cut goes to workers only where
+  each of its tables is, in the workers' catalog, the entry the coordinator planned with (not one changed in an open
+  transaction); any other cut runs in the coordinator's process. `LocalWorkers` are workers in one process, which get
+  nothing of the coordinator's but the bytes; `PINTAILDB_WORKERS=N` (`sqllogictest --workers N`) gives every
+  connection N of them. The exchanges of every cut carry a query number of their own, as workers share one transport.
 - Membership: workers register with a shared secret, a capability descriptor (§3), cores and memory;
   heartbeats carry per-query memory use. Workers may join mid-query; work is handed out by split, so
   workers need not be identical.
+
+- **Worker processes** (phase 748, `crates/pintaildb-cluster`): `pintaildb-server worker --coordinator ADDRESS`
+  registers with the coordinator's `Cluster`, which a connection takes as its `Workers`. Each process serves one Flight
+  service. Its actions, with Protobuf bodies, are the control plane: register (a worker of another build is refused),
+  heartbeat (each second; a worker silent for 5 s is given up), and run, which carries a worker's share of a cut and is
+  answered once that has ended. Its `DoGet` streams are the data plane: the frames of one partition, as the chunk codec
+  wrote them, from the process that wrote them to the one that reads them. What a fragment writes stays in its own
+  process; a reader opens one stream for each process that writes the exchange, and HTTP/2's window for each stream is
+  the backpressure. Copy `i` of every fragment runs on the same worker.
+  - **Cancelling** is dropping the run request: the query was interrupted, another worker failed, or the coordinator
+    died. A worker that dies fails the query at once, and the next one runs on those left.
+  - **What goes to workers**: cuts that read no tables, and only files the workers see as the coordinator does (regular
+    files, by an absolute path or from the same working directory). Everything else runs in the coordinator's process.
+  - **Security**: every call carries the cluster's secret (`PINTAILDB_CLUSTER_SECRET`). With TLS (phase 751;
+    `--tls-ca`, `--tls-cert`, `--tls-key`) each process shows the same certificate as a server and as a client, and
+    takes only one signed by the cluster's CA, so both sides of every connection are checked, between workers too. That
+    CA should sign for this cluster only: whoever has a certificate of it, and the secret, is a member. Certificates
+    are for the address each process is called at, or all for one name (`--tls-name`), which needs no certificate for
+    each address. They are read at start: a renewed one takes a restart. Without TLS, both sides refuse any address
+    that is not loopback.
+  - **On other machines**: the coordinator calls a worker back before it takes it, as one that cannot be called (a
+    firewall) would fail every query; the worker says so and tries again. A worker called at an address that is not
+    loopback may be on another machine (`--listen`, and `--advertise` where the two differ), so from then on cuts that
+    read files stay in the coordinator's process, until workers can read object stores. Only what reads no file, such
+    as `range`, goes to them.
 
 ### 7.1 Scheduling
 
@@ -704,10 +753,10 @@ that runs real queries on several nodes. Track A runs before phase 4 and pays in
 |---|---|---|---|
 | A (before 4) | Object-store reader (§6.1); decode improvements (§6.2); join filters pruning splits, row groups and pages, sized from actual counts, LIP order (§4.1); top-k and LIMIT pruning; adaptive pre-aggregation (§4.2); stride scheduler (§7.1) | Single-node TPC-H on S3 at SF100 within 2.5× of the in-memory run (Durner: 2.42×); average GET ≥ 8 MiB; pruning measured on a skewed workload; single-mode TPC-H not slower | Durner et al., BtrBlocks, Snowflake pruning, LIP, Umbra scheduler |
 | 0 | Crate split of `pintaildb-core`. Move process-wide and thread-local state (`RANDOM_STATE`, optimizer thread-locals, others found) onto the database instance | Clippy gate clean; two engine instances in one process with different settings and extensions give independent results; TPC-H timings unchanged | Doris (per-task local state) |
-| 1 (in progress: phase 698, §3) | Native fragment format and its gaps; fragment envelope; round-trip verification; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
+| 1 (phases 698, 719, 726, 733, §3) | Native fragment format and its gaps; fragment envelope; round-trip verification; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
 | 2 (in progress: §5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintaildb-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
 | 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; cost model for distribute-or-not and N; co-partition awareness; estimated-vs-actual logging; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode; on TPC-H and TPC-DS the chosen N is within 1.25× of the best N found by sweeping, in node-seconds | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB, Leis & Kuschewski, AutoExecutor |
-| 4 | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
+| 4 (in progress: phases 737, 748, 751, §7) | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
 | 5 | Partitioned hash join; distributed sort; window; DISTINCT and set operations; holistic aggregates; partitioned-join runtime filters merged at the coordinator; predicate transfer over the join graph; heavy-hitter sketch at shuffle write; local rebalancing after shuffles; per-node memory pool with exchange budget; differential runner in CI | All 22 TPC-H queries and a TPC-DS subset distributed; bytes shuffled per query lower than in phase 4; a one-hot-key skew test completes without OOM | Greenplum Motions, Doris runtime filters and Local Exchange, Predicate Transfer, Flow-Join, Ray range sampling |
 | 6 | Cost-triggered materialization (Salama formula), local NVMe first, one file plus index per map task, reducer cap and coalesced reads ≥ 8 MiB; task retry with placeholder rollback; indeterminate stages; hierarchical state machines; adaptive execution at stage boundaries; memory arbitrator and coordinator killer | Killing a worker re-runs only lost tasks; normal-operation overhead 0% for queries the model keeps on whole-query retry and ≤ 15% for persisted runs; AQE median overhead < 1% and no regressions; forced-spill mode passes the corpus | Salama et al., Quokka, Ballista shuffle, Trino fault-tolerant execution, Databricks AQE, Dremel, Polaris, Velox, Magnet, Riffle |
 | 7 | Iceberg REST catalog as the shared catalog, REST scan planning as the split source; distributed `COPY TO`; Iceberg append and overwrite through one coordinator commit with conflict validation; write layout of §6.2; Delta through `delta_kernel` second | Concurrent-writer tests lose no commits; Puffin NDV statistics feed the cost model; Iceberg v2/v3 delete files are honoured in scans | Iceberg spec and REST protocol, iceberg-rust, Delta, Snowflake pruning |
@@ -1044,6 +1093,24 @@ parts, but a full pool did it without them too. Such a build now spills when the
    `variant_extract` 793, sequences 736, `MatchRecognize` 562, subquery expressions 501, `variant_comparator` 447,
    `random` 218, `stats` 150, CSV scans that store rejects 113, user table functions 107; then the fragment envelope
    (exchange contract, splits) and the capability check.
+   Phase 733 adds the envelope and the capability check (§3). The corpus with `--force-exchange 3
+   --verify-fragments` has no regressions (laptop, 2026-12-18; two that time out under load pass alone), with
+   344,200 plans and envelopes read back and run. Not written, by reason: recursive CTEs over exchanges 149,194
+   (counted again for each round), rows shared between fragments 59,045, gathers below a region 14,838, then
+   writes and DDL and the gaps of plain plans (`__string_length` of compressed materialization 5,216). Found on
+   the way: storage keeps nothing of a partial aggregate's state type (`LogicalType::aggregate_state`), nor all-NULL
+   constants of a state, so the fragment form writes them. Next: phase 4's coordinator, which runs envelopes on
+   workers and starts the stages that gathers below a region need.
+   Phase 737 starts phase 4 (§7): workers that run envelopes they get only as bytes, in one process for now. A
+   worker must not prepare the plan again (`create_physical`, not `create_plan`): the distributed planner's pass would
+   split a fragment a second time.
+   Phase 748 makes the workers processes (§7): registration, heartbeats, runs and exchange streams over one Flight
+   service, tested with real processes (`crates/pintaildb-server/tests/cluster.rs`). The control plane uses Flight
+   actions rather than a gRPC service of its own, so there is one port and no `.proto` compiler in the build. Phase
+   751 adds TLS with certificates on both sides, so workers may be on other machines. Next, in no order: object
+   stores, with the workers' own credentials, so that they have data to read there; the server as a coordinator
+   (`[cluster]` in its configuration; now only a program that uses the crate is one); staged starts for gathers below
+   a region; tables of a shared file.
 
 **Learned on the way.**
 

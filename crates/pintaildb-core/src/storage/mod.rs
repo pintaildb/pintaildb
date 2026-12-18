@@ -24,6 +24,7 @@ pub mod layered;
 pub mod log_writer;
 pub mod metadata;
 mod old_string_analyze;
+pub mod remote_block_cache;
 pub mod roaring;
 pub mod serialization;
 pub mod snappy;
@@ -83,6 +84,7 @@ pub fn load_database(
     pool: &Arc<buffer_pool::BufferPool>,
 ) -> Result<Arc<BufferManager>> {
     let blocks = Arc::new(SingleFileBlockManager::open(path, read_only, encryption)?);
+    blocks.use_disk_cache(&pool.remote_block_cache());
     let buffer = BufferManager::new(blocks, pool.clone());
     use crate::execution::profiler::time_metric;
     metadata::load_free_list(&buffer)?;

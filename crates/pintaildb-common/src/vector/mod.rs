@@ -1282,6 +1282,7 @@ impl UnifiedFormat {
     }
 
     /// The underlying values; index them with `sel.get(i)`.
+    #[inline]
     pub fn data<T: NativeType>(&self) -> &[T] {
         assert_eq!(T::PHYSICAL, self.physical, "type mismatch reading a unified format");
         self.data.as_slice()
@@ -1293,6 +1294,7 @@ impl UnifiedFormat {
     }
 
     /// The string at logical row `i` (which must be valid) of a VARCHAR/BLOB format.
+    #[inline]
     pub fn str_at(&self, i: usize) -> &[u8] {
         let s = &self.data::<StringT>()[self.sel.get(i)];
         // SAFETY: the format holds the vector's string buffer (`_strings`), which keeps every

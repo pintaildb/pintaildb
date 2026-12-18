@@ -37,6 +37,12 @@
   again), and an answer marked `no-store`, `no-cache` or `private`, or one that varies by a header in
   `extra_http_headers`, is not kept. Setting `enable_external_file_cache = true`, or `validate_external_file_cache =
   'NO_VALIDATION'`, ignores what servers say.
+- Remote database files (`ATTACH 's3://…'` or `http(s)://`) can keep their blocks in a local disk cache, so a
+  database read again, also by a later process, reads them from disk instead of the network:
+  `SET remote_block_cache_directory = '/path'` turns it on (off by default), and `remote_block_cache_max_size`
+  (10 GB by default) limits it, deleting the blocks of the files used least recently. A changed file is read afresh.
+  The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
+  restarted server does not read them from object storage again.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -79,6 +85,23 @@
 
 ### Performance
 
+- Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
+  on one thread, and while the build side went to files its threads waited for each other: they now write their own
+  rows and join the partitions at once.
+- A FULL join builds its hash table on the side with the narrower rows, as LEFT and RIGHT joins do.
+- A join on integer keys that are close together, such as a primary key, finds its rows through an array for builds
+  of more than 8 million rows too, and VARCHAR keys of 8 to 31 bytes are compared as four words.
+- Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
+  found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
+- A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
+  a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
+  are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
+  more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged
+  (phase 734).
+- A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
+  table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
+  the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a
+  million groups on an M1 Pro: 1.05 s → 0.37 s, and system time 1.7 s → 0.2 s, as fewer rows reach the merge (phase 724).
 - A grouped aggregate on several threads copies its sums less. A thread's table whose groups pass 8,192 gives
   each list of states room for all the groups the table holds before it goes out, where the lists grew by
   doubling and were copied each time. TPC-DS Q78 at 8 threads: 10% less time, 7% fewer cycles and 60% fewer page
@@ -437,6 +460,10 @@
 
 ### Fixes
 
+- A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
+  of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
+  Each join puts its columns under new names when it compresses them; the operators above now read the last join's
+  (phase 741).
 - A hash join, aggregate or sort gives the memory it holds back when it is done with, not only at the end of the
   query. The recursive part of a recursive CTE is planned again each round, so a recursive CTE with joins in it kept
   the builds of every round counted against `memory_limit`: a query of a few hundred rows (issue 15483's) ran out of
