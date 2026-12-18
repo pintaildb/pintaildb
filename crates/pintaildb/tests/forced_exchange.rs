@@ -362,13 +362,14 @@ fn sums_proven_to_fit_run_in_two_phases() {
              4000000000000000000 AS huge FROM range(300000) r(i)",
         )
         .unwrap();
+    let phases = |plan: &str| plan.matches("Ungrouped Aggregate ").count() + plan.matches("Group By ").count();
     let sums = "count(*), sum(narrow), sum(wide), sum(price), sum(holes), sum(wide) FILTER (WHERE many < 100)";
     for sql in [
         format!("SELECT {sums} FROM s"),
         format!("SELECT few, {sums} FROM s GROUP BY few"),
         format!("SELECT many, {sums} FROM s GROUP BY many"),
         // no rows, and only NULLs
-        format!("SELECT {sums} FROM s WHERE wide < -600000000"),
+        format!("SELECT {sums} FROM s WHERE hash(many) = 1"),
         "SELECT few, sum(holes) FROM s WHERE few = 2 GROUP BY few".to_string(),
     ] {
         let expected = sorted(rows(&mut connection, &sql));
@@ -378,8 +379,8 @@ fn sums_proven_to_fit_run_in_two_phases() {
             let plan = with_forced_partitions(Some(partitions), || rows(&mut connection, &format!("EXPLAIN {sql}")));
             let plan = plan.concat().concat();
             assert!(
-                partitions == 1 || plan.contains("combine_aggr"),
-                "{sql}: one phase\n{plan}"
+                partitions == 1 || phases(&plan) == 2,
+                "{sql} on {partitions}: not two phases\n{plan}"
             );
             let split = with_forced_partitions(Some(partitions), || rows(&mut connection, &sql));
             assert!(sorted(split) == expected, "{sql}: other rows on {partitions}");
@@ -393,6 +394,8 @@ fn sums_proven_to_fit_run_in_two_phases() {
     let here = connection.query(own).unwrap_err();
     with_forced_partitions(Some(3), || {
         assert_eq!(rows(&mut connection, sum), expected);
+        let plan = rows(&mut connection, &format!("EXPLAIN {own}")).concat().concat();
+        assert_eq!(phases(&plan), 1, "{plan}");
         assert_eq!(connection.query(own).unwrap_err().message, here.message);
     });
 }
