@@ -2,12 +2,13 @@
 //! processes that read them.
 
 use crate::io_error;
+use crate::objects;
 use crate::security::{Security, SecurityOptions};
 use crate::service::{Answers, FrameStream, Peer, Service, reason};
 use crate::stream::{WAIT_SLICE, pump, serve};
 use crate::wire::{
-    HEARTBEAT, Heartbeat, HeartbeatAnswer, Outcome, PING, REGISTER, RUN, Register, Registered, Run, RunFragment,
-    StreamTicket,
+    HEARTBEAT, Heartbeat, HeartbeatAnswer, LOOK, Look, Looked, Outcome, PING, REGISTER, RUN, Register, Registered, Run,
+    RunFragment, StreamTicket,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -16,6 +17,7 @@ use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::exchange::forced::forced_encoding;
 use pintaildb_core::execution::exchange::workers::Worker;
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeSpec, ExchangeTransport, InMemoryTransport, is_echo};
+use pintaildb_core::execution::file_system::with_file_system;
 use pintaildb_main::{ClientContext, DatabaseInstance};
 use prost::Message;
 use std::collections::HashMap;
@@ -36,6 +38,10 @@ pub struct WorkerOptions {
     pub advertise: Option<SocketAddr>,
     /// the secret and the TLS of the cluster
     pub security: SecurityOptions,
+    /// SQL the worker runs on its own database as it starts. The session it leaves is the one that fragments read
+    /// files in: `CREATE SECRET` gives the worker credentials for object stores, `SET` its settings. A fragment
+    /// brings neither.
+    pub init: Option<String>,
     /// the most threads each fragment runs on
     pub threads: usize,
 }
@@ -72,8 +78,19 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
     }
     // the worker's own database has no tables: it gives its fragments a file system, memory and a place to spill
     let database = DatabaseInstance::new();
-    // ICU's collations and time zones, which a coordinator's fragments may use
-    ClientContext::new(Arc::clone(&database)).query("LOAD icu")?;
+    let mut session = ClientContext::new(Arc::clone(&database));
+    // ICU's collations and time zones, which a coordinator's fragments may use, and the settings of S3, which start
+    // at what the environment says (AWS_ACCESS_KEY_ID, ...)
+    session.query("LOAD icu")?;
+    session.query("LOAD httpfs")?;
+    if let Some(init) = &options.init {
+        session.query(init).map_err(|error| {
+            // what follows the message quotes the statement, which may hold a key
+            let message = error.message.split("\n\nLINE ").next().unwrap_or_default();
+            Error::new(error.kind, format!("the SQL the worker starts with failed: {message}"))
+        })?;
+    }
+    let session = Mutex::new(session);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // a thread for each stream it gives, and for each run: one that waited for another to end could wait for ever
@@ -99,7 +116,10 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
             port => port,
         };
         let called_at = SocketAddr::new(called_at.ip(), port);
-        let worker = Arc::new(database.fragment_worker(options.threads.max(1)));
+        let worker = Arc::new(database.fragment_worker(
+            options.threads.max(1),
+            Arc::new(move || session.lock().statement_files()),
+        ));
         let register = Register {
             address: called_at.to_string(),
             build: worker.capabilities.build.clone(),
@@ -248,6 +268,19 @@ impl Answers for WorkerAnswers {
     async fn act(&self, kind: &str, body: Bytes) -> std::result::Result<Vec<u8>, Status> {
         if kind == PING {
             return Ok(Vec::new());
+        }
+        if kind == LOOK {
+            let look =
+                Look::decode(body).map_err(|error| Status::invalid_argument(format!("an unreadable look: {error}")))?;
+            let worker = Arc::clone(&self.0.worker);
+            let files = tokio::task::spawn_blocking(move || {
+                with_file_system(Some((worker.files)()), || {
+                    look.paths.iter().map(|path| objects::look(path)).collect()
+                })
+            })
+            .await
+            .map_err(|_| Status::internal("a worker's look at files panicked"))?;
+            return Ok(Looked { files }.encode_to_vec());
         }
         if kind != RUN {
             return Err(Status::unimplemented(format!("a worker has no action {kind}")));

@@ -125,7 +125,8 @@ pub struct Worker {
     pub threads: usize,
     /// the memory of one fragment's run
     pub memory: Arc<dyn Fn() -> Arc<QueryMemory> + Send + Sync>,
-    pub files: Option<StatementFiles>,
+    /// the file system of one fragment's run, with this worker's own settings and secrets: a fragment carries none
+    pub files: Arc<dyn Fn() -> StatementFiles + Send + Sync>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -158,7 +159,7 @@ impl Worker {
         };
         let memory = (self.memory)();
         memory.set_threads(threads);
-        with_file_system(self.files.clone(), || {
+        with_file_system(Some((self.files)()), || {
             pintaildb_common::timezone::with_zone(zone, || {
                 with_state(interrupt, || {
                     with_memory(memory, || {
