@@ -94,6 +94,24 @@ listen = "127.0.0.1:31337"
 #                                # SASL OAUTHBEARER, as libpq 18's oauth_issuer/oauth_client_id (it runs the device flow)
 # scope = "openid"               # the scopes an OAUTHBEARER client asks the provider for
 
+# Workers (experimental): processes, here or on other machines, that run parts of the queries this server expects to
+# take longer than target_ms on its own. It takes two or more; start each with
+#   PINTAILDB_CLUSTER_SECRET=... pintaildb-server worker --coordinator <this server's cluster.listen>
+# They run queries of Parquet, CSV and JSON files (so external_access must be on); what reads a table runs here. They
+# need no keys: this server signs a URL for each S3 object a query reads, with the secret of its session.
+# The secret, 16 characters or more, is in secret_file (readable by its owner only), or in PINTAILDB_CLUSTER_SECRET.
+# Without [cluster.tls] every address must be one of this machine. With it, every process has a certificate signed by
+# a CA that signs for this cluster only, and the worker takes the same files as --tls-ca, --tls-cert and --tls-key.
+# [cluster]
+# listen = "127.0.0.1:31338"
+# secret_file = "/etc/pintaildb/cluster-secret"
+# target_ms = 1000
+# [cluster.tls]
+# ca = "/etc/pintaildb/cluster-ca.crt"
+# cert = "/etc/pintaildb/cluster-server.crt"
+# key = "/etc/pintaildb/cluster-server.key"
+# name = "pintaildb-cluster"    # the name the certificates are for; default the address each process is called at
+
 # Databases at paths of their own, in place of <data_dir>/<name>.db: a local file, or a remote one (s3://, gs://,
 # r2://, http(s)://), which must be read_only. A remote database's blocks are read as queries need them, with the
 # keys of [s3] below; its users' statements never get those keys. One entry per database.

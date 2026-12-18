@@ -7,17 +7,19 @@ use crate::security::{Security, SecurityOptions};
 use crate::service::{Answers, FrameStream, Peer, Service, reason};
 use crate::stream::{WAIT_SLICE, pump, serve};
 use crate::wire::{
-    HEARTBEAT, Heartbeat, HeartbeatAnswer, LOOK, Look, Looked, Outcome, PING, REGISTER, RUN, Register, Registered, Run,
-    RunFragment, StreamTicket,
+    HEARTBEAT, Heartbeat, HeartbeatAnswer, LOOK, Look, Looked, Outcome, PING, REGISTER, RENEW, RUN, Register,
+    Registered, Renew, Run, RunFragment, Seen, StreamTicket,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
+use pintaildb_common::file_system::ReadGrant;
 use pintaildb_common::interrupt::{InterruptHandle, InterruptState};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::exchange::forced::forced_encoding;
 use pintaildb_core::execution::exchange::workers::Worker;
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeSpec, ExchangeTransport, InMemoryTransport, is_echo};
-use pintaildb_core::execution::file_system::with_file_system;
+use pintaildb_core::execution::file_system::{StatementFiles, with_file_system};
+use pintaildb_httpfs::GrantedFiles;
 use pintaildb_main::{ClientContext, DatabaseInstance};
 use prost::Message;
 use std::collections::HashMap;
@@ -38,10 +40,6 @@ pub struct WorkerOptions {
     pub advertise: Option<SocketAddr>,
     /// the secret and the TLS of the cluster
     pub security: SecurityOptions,
-    /// SQL the worker runs on its own database as it starts. The session it leaves is the one that fragments read
-    /// files in: `CREATE SECRET` gives the worker credentials for object stores, `SET` its settings. A fragment
-    /// brings neither.
-    pub init: Option<String>,
     /// the most threads each fragment runs on
     pub threads: usize,
 }
@@ -79,18 +77,8 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
     // the worker's own database has no tables: it gives its fragments a file system, memory and a place to spill
     let database = DatabaseInstance::new();
     let mut session = ClientContext::new(Arc::clone(&database));
-    // ICU's collations and time zones, which a coordinator's fragments may use, and the settings of S3, which start
-    // at what the environment says (AWS_ACCESS_KEY_ID, ...)
+    // ICU's collations and time zones, which a coordinator's fragments may use
     session.query("LOAD icu")?;
-    session.query("LOAD httpfs")?;
-    if let Some(init) = &options.init {
-        session.query(init).map_err(|error| {
-            // what follows the message quotes the statement, which may hold a key
-            let message = error.message.split("\n\nLINE ").next().unwrap_or_default();
-            Error::new(error.kind, format!("the SQL the worker starts with failed: {message}"))
-        })?;
-    }
-    let session = Mutex::new(session);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // a thread for each stream it gives, and for each run: one that waited for another to end could wait for ever
@@ -116,10 +104,7 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
             port => port,
         };
         let called_at = SocketAddr::new(called_at.ip(), port);
-        let worker = Arc::new(database.fragment_worker(
-            options.threads.max(1),
-            Some(Arc::new(move || session.lock().statement_files())),
-        ));
+        let worker = Arc::new(database.fragment_worker(options.threads.max(1)));
         let register = Register {
             address: called_at.to_string(),
             build: worker.capabilities.build.clone(),
@@ -129,6 +114,7 @@ pub fn run_worker(options: WorkerOptions, ready: impl FnOnce(SocketAddr)) -> Res
         let service = Service {
             answers: WorkerAnswers(Arc::new(Shared {
                 worker,
+                files: session.statement_files(),
                 security: security.clone(),
                 runs: Mutex::default(),
                 arrived: tokio::sync::Notify::new(),
@@ -191,6 +177,8 @@ async fn stay_registered(coordinator: SocketAddr, security: &Security, register:
 
 struct Shared {
     worker: Arc<Worker>,
+    /// the files of a session of its own, which has default settings; the remote ones of a run are those it is granted
+    files: StatementFiles,
     security: Security,
     /// the runs of this worker, by coordinator and run
     runs: Mutex<HashMap<(u64, u64), Arc<Running>>>,
@@ -203,6 +191,8 @@ struct Shared {
 /// A run and the exchanges its fragments write.
 struct Running {
     query: u64,
+    /// the remote files its fragments may read
+    granted: Arc<GrantedFiles>,
     written: Arc<dyn ExchangeTransport>,
     outputs: Vec<(ExchangeId, ExchangeSpec)>,
     interrupt: InterruptHandle,
@@ -272,15 +262,32 @@ impl Answers for WorkerAnswers {
         if kind == LOOK {
             let look =
                 Look::decode(body).map_err(|error| Status::invalid_argument(format!("an unreadable look: {error}")))?;
-            let worker = Arc::clone(&self.0.worker);
+            let shared = Arc::clone(&self.0);
             let files = tokio::task::spawn_blocking(move || {
-                with_file_system(worker.files.as_ref().map(|files| files()), || {
-                    look.paths.iter().map(|path| objects::look(path)).collect()
-                })
+                let paths: Vec<String> = look.grants.iter().map(|grant| grant.path.clone()).collect();
+                let granted = GrantedFiles::new(look.grants.into_iter().map(ReadGrant::from));
+                let found = paths
+                    .iter()
+                    .map(|path| match granted.look(path, &*shared.files.opener) {
+                        Ok(seen) => Seen::from(seen),
+                        Err(error) => Seen {
+                            error: format!("{:?}", error.kind),
+                            ..Seen::default()
+                        },
+                    });
+                found.collect()
             })
             .await
             .map_err(|_| Status::internal("a worker's look at files panicked"))?;
             return Ok(Looked { files }.encode_to_vec());
+        }
+        if kind == RENEW {
+            let renew = Renew::decode(body)
+                .map_err(|error| Status::invalid_argument(format!("an unreadable renewal: {error}")))?;
+            let running = self.0.runs.lock().get(&(renew.coordinator, renew.run)).cloned();
+            let running = running.ok_or_else(|| Status::not_found("the worker has no such run"))?;
+            running.granted.grant(renew.grants.into_iter().map(ReadGrant::from));
+            return Ok(Vec::new());
         }
         if kind != RUN {
             return Err(Status::unimplemented(format!("a worker has no action {kind}")));
@@ -364,6 +371,7 @@ impl Shared {
         }
         Ok(Running {
             query: run.query,
+            granted: Arc::new(GrantedFiles::new(run.grants.iter().cloned().map(ReadGrant::from))),
             written,
             untaken: Mutex::new(outputs.iter().map(|(_, spec)| spec.partitions).sum()),
             outputs,
@@ -481,7 +489,10 @@ impl Shared {
                 streams.0.push(runtime.spawn(stream));
             }
         }
-        self.worker
-            .run_envelope(&fragment.envelope, &read, &running.written, running.state())
+        let files = objects::granted_files(self.files.clone(), Arc::clone(&running.granted))?;
+        with_file_system(Some(files), || {
+            self.worker
+                .run_envelope(&fragment.envelope, &read, &running.written, running.state())
+        })
     }
 }
