@@ -13,7 +13,7 @@ use crate::planner::expression::{BoundExpr, BoundExprKind};
 use pintaildb_common::string_util::{candidates_message, similarity_rating, top_n_strings};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, Vector};
+use pintaildb_common::vector::{DataChunk, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::sync::Arc;
 
@@ -135,8 +135,32 @@ fn map_function(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-/// `struct_extract` with the (0-based) field index as the second argument.
+/// `struct_extract` with the (0-based) field index as the second argument: the field's vector, NULL where the STRUCT
+/// is, for a constant index (as the binder makes it); a value a row otherwise.
 fn struct_extract(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let count = args.len();
+    let index = args.column(1);
+    if index.vector_type() == VectorType::Constant
+        && let Some(index) = index.get_value(0).as_i128().and_then(|i| usize::try_from(i).ok())
+    {
+        let mut input = args.column(0).clone();
+        input.flatten(count);
+        if let Some(field) = input.struct_children().get(index)
+            && field.logical_type() == result.logical_type()
+        {
+            let mut field = field.clone();
+            field.flatten(count);
+            if !input.validity().all_valid() {
+                for row in 0..count {
+                    if !input.validity().is_valid(row) {
+                        field.set_null(row, true);
+                    }
+                }
+            }
+            *result = field;
+            return Ok(());
+        }
+    }
     let ty = result.logical_type().clone();
     row_wise(args, result, |row| {
         let index = row[1].as_i128().expect("a field index") as usize;
