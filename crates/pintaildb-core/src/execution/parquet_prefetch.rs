@@ -71,7 +71,7 @@ impl Strategy {
 }
 
 /// `ParquetPrefetchStrategyOption`: the `prefetch_strategy` option of `read_parquet`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum StrategyOption {
     #[default]
     Auto,
@@ -79,7 +79,7 @@ pub enum StrategyOption {
 }
 
 /// What the scan prefetches with: the settings and options it was bound with.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct PrefetchOptions {
     /// `disable_parquet_prefetching`
     pub disabled: bool,

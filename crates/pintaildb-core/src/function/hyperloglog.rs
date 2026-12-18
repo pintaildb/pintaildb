@@ -10,7 +10,7 @@ const Q: usize = 64 - PRECISION;
 pub const M: usize = 1 << PRECISION;
 const ALPHA: f64 = 0.721_347_520_444_481_7;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct HyperLogLog {
     pub registers: Vec<u8>,
 }

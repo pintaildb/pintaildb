@@ -959,6 +959,36 @@ impl GroupTable {
         }
     }
 
+    /// Every row of `groups` as a group of its own, looked up nowhere (`AddChunk` with `LookupsSkipped`): a group the
+    /// table has already gets a second one, which whatever puts the groups together again finds by its hash. Its ids,
+    /// and the rows that made a group, all of them.
+    pub fn append_unlooked(&mut self, groups: &DataChunk) -> Result<(Vec<usize>, Vec<u32>)> {
+        if self.ordered_len > 0 {
+            self.store_ordered()?;
+        }
+        let count = groups.len();
+        let first = self.rows.len();
+        let hashes = Self::hash(groups)?;
+        // a table that has entries puts the new groups in them too, without comparing: a lookup that follows finds
+        // one of the groups of a value
+        if !self.unindexed && (self.rows.len() + count) * 2 > self.entries.len() {
+            self.resize((self.rows.len() + count) * 2)?;
+        }
+        self.hashes.extend_from_slice(&hashes);
+        self.push_rows(groups);
+        if !self.unindexed {
+            let mask = self.mask();
+            for (i, &hash) in hashes.iter().enumerate() {
+                let mut slot = hash as usize & mask;
+                while self.entries[slot] != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                self.entries[slot] = (Self::salt(hash) << SALT_SHIFT) | ((first + i) as u64 + 1);
+            }
+        }
+        Ok(((first..first + count).collect(), (0..count as u32).collect()))
+    }
+
     /// The lookups of [`Self::find_or_create`] where the hash of a row tells its group (`hash_is_key`), none of them
     /// [`NULL_HASH`]: the group of each row into `ids`, and the rows that made one into `new_rows`. The table has room
     /// for every row to make one.

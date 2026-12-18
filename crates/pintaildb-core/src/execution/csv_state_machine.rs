@@ -35,7 +35,7 @@ pub enum State {
 const STATES: usize = 19;
 
 /// `NewLineIdentifier`
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NewLine {
     /// `\n`
     SingleN,
@@ -79,7 +79,7 @@ pub fn detect_new_line(data: &[u8]) -> NewLine {
 }
 
 /// The dialect of a file (`DialectOptions` and `CSVStateMachineOptions`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Dialect {
     pub delimiter: Vec<u8>,
     pub quote: Option<u8>,

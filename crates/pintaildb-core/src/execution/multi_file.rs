@@ -9,7 +9,7 @@ use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, Vector};
 
 /// A column every file of a multi-file scan has (`MultiFileReader::GetVirtualColumns`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VirtualColumn {
     /// the path of the file of the row (`COLUMN_IDENTIFIER_FILENAME`)
     Filename,
@@ -202,6 +202,21 @@ fn bind_offered_columns(
 #[derive(Debug, Clone, Default)]
 pub struct ColumnOrder(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
 
+/// A plan fragment writes the order as it is now, and the reader keeps its own.
+impl serde::Serialize for ColumnOrder {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let order = self.0.lock().expect("not poisoned").clone();
+        order.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ColumnOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let order = Vec::<usize>::deserialize(d)?;
+        Ok(Self(std::sync::Arc::new(std::sync::Mutex::new(order))))
+    }
+}
+
 impl ColumnOrder {
     /// The binder read column `column` of the scan.
     pub fn note(&self, column: usize) {
@@ -331,6 +346,66 @@ fn no_files(pattern: &str) -> pintaildb_common::Error {
         pintaildb_common::ErrorKind::Io,
         format!("No files found that match the pattern \"{pattern}\""),
     )
+}
+
+/// What a plan fragment writes of a [`FileList`]: the files found so far and the patterns still to list, which the
+/// reader lists as it is asked, as this list would have.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FileListForm {
+    given: Vec<(String, bool)>,
+    files: Vec<String>,
+    patterns: Vec<(String, bool)>,
+    extension: String,
+    allow_empty: bool,
+}
+
+impl serde::Serialize for FileList {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let form = {
+            let state = self.0.lock();
+            // a glob listed part way has a listing that can't be written; a list that failed fails when it is asked
+            if state.current.is_some() || state.failed.is_some() {
+                return Err(crate::planner::fragment::failed(format!(
+                    "{} a file list in the middle of listing",
+                    crate::planner::fragment::UNSUPPORTED
+                )));
+            }
+            FileListForm {
+                given: state.given.clone(),
+                files: state.files.clone(),
+                patterns: state.patterns.iter().cloned().collect(),
+                extension: state.extension.to_string(),
+                allow_empty: state.allow_empty,
+            }
+        };
+        form.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FileList {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let form = FileListForm::deserialize(d)?;
+        let extension = match form.extension.as_str() {
+            "" => "",
+            "parquet" => "parquet",
+            "csv" => "csv",
+            "json" => "json",
+            other => {
+                return Err(crate::planner::fragment::failed_read(format!(
+                    "a file list for files of the extension {other}"
+                )));
+            }
+        };
+        Ok(Self::with_state(FileListState {
+            given: form.given,
+            files: form.files,
+            patterns: form.patterns.into(),
+            current: None,
+            extension,
+            allow_empty: form.allow_empty,
+            failed: None,
+        }))
+    }
 }
 
 impl Default for FileList {

@@ -413,7 +413,7 @@ const MINIMUM_JOB_IO_CHARGE: usize = 16 << 20;
 const PRODUCER_YIELD: Duration = Duration::from_micros(1000);
 
 /// What the settings make of read-ahead for a scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadAheadConfig {
     /// `read_ahead_depth`: -1 automatic, 0 off, else how many jobs
     pub depth: i64,

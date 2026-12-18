@@ -699,7 +699,7 @@ impl TableStatistics {
 }
 
 /// What a row group holds of a column (the zone map of `SegmentStatistics`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ColumnZone {
     /// the bounds of its values that are not NULL; `None` without any
     pub min: Option<pintaildb_common::value::Value>,
@@ -726,7 +726,7 @@ pub struct TableDistinctCounts {
 }
 
 /// What is known about the values of a column (`BaseStatistics`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ColumnStatistics {
     /// the bounds of its values that are not NULL, if known
     pub min: Option<pintaildb_common::value::Value>,
@@ -751,7 +751,7 @@ pub struct ColumnStatistics {
 
 /// `ListStatsData`: the shortest, longest and total length of the lists that are not NULL, each `None` when not
 /// known. Of no lists yet (`ResetLengthData`), the shortest is `u64::MAX`, which merges as none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ListLengths {
     pub min: Option<u64>,
     pub max: Option<u64>,
@@ -809,6 +809,7 @@ impl ListLengths {
     clippy::large_enum_variant,
     reason = "always behind the `Box` of `ColumnStatistics::variant`"
 )]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum VariantStatistics {
     /// what a checkpoint that shredded nothing leaves
     Uninitialized,
@@ -857,7 +858,7 @@ impl ListLengths {
 }
 
 /// `StringStatsData`: what is known of the strings of a column besides their bounds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StringStatistics {
     /// the bounds as `StatsWriter<string_t>` keeps them, cut to 12 bytes (`CURRENT_MAX_STRING_MINMAX_SIZE`), or
     /// exact for a constant; `None` without any (`NO_STATS`)
