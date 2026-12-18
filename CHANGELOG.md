@@ -79,6 +79,11 @@
 
 ### Performance
 
+- `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
+  each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
+  radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
+  x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 36% less
+  time (phases 728, 730).
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
