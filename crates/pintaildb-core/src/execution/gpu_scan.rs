@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use pintaildb_common::types::LogicalType;
@@ -26,14 +27,15 @@ use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE, interrupt
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::metal_scan::{Batch, Pending, Place};
 use pintaildb_gpu::query::{Op, Program};
-use pintaildb_gpu::scan::{self, ScanQuery};
+use pintaildb_gpu::scan::{self, ScanQuery, Shape};
 use pintaildb_parser::ast::ComparisonOp;
 
 use super::expression_executor::execute;
 use super::gpu_aggregate::{compile, copy_i64s, readable, scale, vector_of};
 use super::physical::{PhysicalOperator, PhysicalResultCollector, SourceState};
+use super::temporary::GpuMode;
 use super::{execute_plan_with, profiler, temporary, workers, zone_map};
-use crate::catalog::{PackedColumn, TableCatalogEntry, TableCursor, TableSource};
+use crate::catalog::{ColumnPlace, PackedColumn, TableCatalogEntry, TableCursor, TableSource};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 
@@ -45,6 +47,11 @@ const IN_FLIGHT: usize = 3;
 const MAX_ENTRIES: usize = 256;
 /// The most bits of a code of such a dictionary.
 const CODE_BITS: u32 = MAX_ENTRIES.ilog2() + 1;
+/// `gpu = 'auto'`: the fewest rows worth the GPU, how many row groups are looked at to tell whether it can read them, and
+/// of how many of their columns the CPU may have to decode one.
+const AUTO_MIN_ROWS: usize = 4_000_000;
+const SAMPLE_GROUPS: usize = 8;
+const MAX_UNREADABLE: usize = 16;
 /// What a code no row should have is in a lookup table: a group that is not there, which the counts tell.
 const NO_GROUP: u32 = u32::MAX;
 
@@ -74,8 +81,8 @@ enum Aggregate {
     Sum(usize),
 }
 
-/// What [`plan`] found, over the plan made without a GPU.
-pub(super) struct GpuScanPlan {
+/// What the GPU has to do in place of an aggregate and all below it.
+struct Scan {
     types: Vec<LogicalType>,
     table: Arc<TableCatalogEntry>,
     column_ids: Vec<usize>,
@@ -84,7 +91,23 @@ pub(super) struct GpuScanPlan {
     query: ScanQuery,
     keys: Vec<Key>,
     aggregates: Vec<Aggregate>,
+}
+
+/// What [`plan`] found.
+pub(super) struct GpuScanPlan {
+    scan: Scan,
     gpu: &'static Gpu,
+    start: Start,
+    /// `gpu = 'auto'`: where the GPU fails, the CPU runs the query
+    auto: bool,
+}
+
+/// What a scan starts from: nothing, or what a sample of its row groups needs, so that its batches run the kernel that
+/// was compiled for those.
+struct Start {
+    /// the values of string groups met so far, per input
+    entries: Vec<Entries>,
+    shape: Shape,
 }
 
 /// `expr`, an expression of the columns `op` gives, as one of the table's columns that `op` scans.
@@ -223,8 +246,25 @@ fn integer_key(expr: &BoundExpr, inputs: &mut Vec<usize>, ops: &mut Vec<Op>) -> 
     operand(expr, inputs, ops)
 }
 
-/// What the GPU would do in place of `op`, if it is an aggregate it can run over a table, and there is a GPU.
+/// What the GPU does in place of `op`, if it is an aggregate it can run over a table, there is a GPU, and the `gpu`
+/// setting wants it to.
 pub(super) fn plan(op: &LogicalOperator) -> Option<Box<GpuScanPlan>> {
+    let auto = match temporary::current().gpu() {
+        GpuMode::Off => return None,
+        GpuMode::Auto => true,
+        GpuMode::Force => false,
+    };
+    let scan = scan_of(op)?;
+    let (gpu, start) = if auto {
+        scan.where_faster()?
+    } else {
+        (Gpu::get()?, scan.start())
+    };
+    Some(Box::new(GpuScanPlan { scan, gpu, start, auto }))
+}
+
+/// What a GPU would have to do in place of `op`, if it is an aggregate over a table that it can run.
+fn scan_of(op: &LogicalOperator) -> Option<Scan> {
     let LogicalOperatorKind::Aggregate {
         groups,
         aggregates,
@@ -380,7 +420,7 @@ pub(super) fn plan(op: &LogicalOperator) -> Option<Box<GpuScanPlan>> {
         .chain(optional_filters)
         .cloned()
         .collect();
-    Some(Box::new(GpuScanPlan {
+    Some(Scan {
         types: op.types(),
         table: table.clone(),
         column_ids: column_ids.clone(),
@@ -389,8 +429,115 @@ pub(super) fn plan(op: &LogicalOperator) -> Option<Box<GpuScanPlan>> {
         query,
         keys,
         aggregates: made,
-        gpu: Gpu::get()?,
-    }))
+    })
+}
+
+/// Set once the GPU fails a query of `gpu = 'auto'`: the process goes on without it.
+static GPU_FAILED: AtomicBool = AtomicBool::new(false);
+/// Whether a thread is compiling a kernel for a query to come.
+static PREPARING: AtomicBool = AtomicBool::new(false);
+
+/// `gpu = 'auto'`: whether to run a scan on the GPU. Measured (`docs/GPU_DESIGN.md` §12.6), it is as fast as the CPU's
+/// threads or faster from [`AUTO_MIN_ROWS`] rows on, where it can read the columns as they are stored, the blocks are in
+/// memory, and the kernel is compiled; it is much slower where the CPU has to decode a column for it.
+impl Scan {
+    /// The GPU and what the scan starts from, where it is expected to be faster; `None` where it is not. Where only the
+    /// kernel is missing, a thread compiles it meanwhile, for the next time: no query waits for that.
+    fn where_faster(&self) -> Option<(&'static Gpu, Start)> {
+        if GPU_FAILED.load(Ordering::Relaxed) || self.table.row_count() < AUTO_MIN_ROWS {
+            return None;
+        }
+        let source = self.table.source()?;
+        let statistics = source.column_statistics()?;
+        if self
+            .inputs
+            .iter()
+            .any(|input| statistics.get(input.column).is_none_or(|s| s.can_be_null))
+        {
+            return None;
+        }
+        let groups = self.groups(&*source);
+        if groups.iter().map(|&g| source.group_rows(g)).sum::<usize>() < AUTO_MIN_ROWS {
+            return None;
+        }
+        // an error is the query's to find
+        let (start, place) = self.sample(&*source, &groups).ok()??;
+        match Gpu::opened() {
+            Some(gpu) if gpu.scanner().is_compiled(&self.query, &start.shape).ok()? => {
+                (place == ColumnPlace::Memory).then_some((gpu, start))
+            }
+            _ => {
+                self.prepare(start.shape);
+                None
+            }
+        }
+    }
+
+    /// What a few of the row groups `groups`, spread over them, need, and where they are, if the GPU can read nearly
+    /// all their columns as they are.
+    fn sample(&self, source: &dyn TableSource, groups: &[usize]) -> Result<Option<(Start, ColumnPlace)>> {
+        let mut start = self.start();
+        let mut place = ColumnPlace::Memory;
+        let sampled = SAMPLE_GROUPS.min(groups.len());
+        let mut unreadable = 0;
+        for at in 0..sampled {
+            let group = groups[at * groups.len() / sampled];
+            for (c, input) in self.inputs.iter().enumerate() {
+                place = place.max(source.column_place(group, input.column)?);
+                if place == ColumnPlace::Remote {
+                    return Ok(None);
+                }
+                let Some(column) = self.packed(source, group, input)? else {
+                    unreadable += 1;
+                    if input.of_entry.is_some() || unreadable * MAX_UNREADABLE > sampled * self.inputs.len() {
+                        return Ok(None);
+                    }
+                    start.shape.add_tile(c, 64, 0);
+                    continue;
+                };
+                for vector in &column.vectors {
+                    start.shape.add_tile(c, vector.bits, vector.delta);
+                }
+                if let Some(of_entry) = &input.of_entry {
+                    for dictionary in &column.dictionaries {
+                        lookup_table(dictionary, of_entry, &mut start.entries[c])?;
+                    }
+                }
+            }
+        }
+        start.shape.dims = self.dims(&start.entries);
+        Ok((self.query.slots(start.shape.groups()) <= scan::MAX_SLOTS).then_some((start, place)))
+    }
+
+    /// Opens the GPU and compiles the kernel for batches of `shape` on a thread of its own, one at a time.
+    fn prepare(&self, shape: Shape) {
+        if PREPARING.swap(true, Ordering::Acquire) {
+            return;
+        }
+        let query = self.query.clone();
+        let started = std::thread::Builder::new()
+            .name("pintail-gpu-compile".into())
+            .spawn(move || {
+                let compiled = Gpu::get().is_some_and(|gpu| gpu.scanner().compile(&query, &shape).is_ok());
+                if !compiled {
+                    GPU_FAILED.store(true, Ordering::Relaxed);
+                }
+                PREPARING.store(false, Ordering::Release);
+            });
+        if started.is_err() {
+            PREPARING.store(false, Ordering::Release);
+        }
+    }
+
+    /// The column of `input` in a row group as it is stored, where the GPU can read it.
+    fn packed(&self, source: &dyn TableSource, group: usize, input: &Input) -> Result<Option<PackedColumn>> {
+        let vectors = source.group_rows(group).div_ceil(STANDARD_VECTOR_SIZE);
+        let column = source.packed_column(group, input.column, MAX_ENTRIES)?;
+        Ok(column.filter(|column| {
+            column.vectors.len() == vectors
+                && (input.of_entry.is_none() || column.vectors.iter().all(|v| v.bits <= CODE_BITS))
+        }))
+    }
 }
 
 /// Makes the positions in `column_ids` that `expr` reads the table's columns.
@@ -411,6 +558,7 @@ impl GpuScanPlan {
             plan: *self,
             fallback: Mutex::new(Some(fallback)),
             result: Mutex::new(None),
+            ran: Mutex::new(None),
         })
     }
 }
@@ -420,20 +568,32 @@ pub struct PhysicalGpuScan {
     fallback: Mutex<Option<Box<dyn PhysicalOperator>>>,
     /// the aggregate's rows, once it ran: a plan may read it again
     result: Mutex<Option<Arc<Vec<DataChunk>>>>,
+    /// how that went, for `EXPLAIN ANALYZE`
+    ran: Mutex<Option<Ran>>,
+}
+
+enum Ran {
+    OnGpu {
+        batches: usize,
+        /// of the GPU's clock
+        seconds: f64,
+    },
+    /// by the plan made without a GPU, and why
+    OnCpu(String),
 }
 
 impl std::fmt::Debug for PhysicalGpuScan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PhysicalGpuScan")
-            .field("table", &self.plan.table.name)
-            .field("inputs", &self.plan.inputs)
-            .field("query", &self.plan.query)
+            .field("table", &self.plan.scan.table.name)
+            .field("inputs", &self.plan.scan.inputs)
+            .field("query", &self.plan.scan.query)
             .finish()
     }
 }
 
 /// The values of a string group column met so far, whose places are the GPU's group numbers.
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct Entries {
     values: Vec<Value>,
 }
@@ -467,64 +627,43 @@ enum Placed {
     Values(Place),
 }
 
-/// What a GPU's error is here.
-fn failed(message: String) -> Error {
-    Error::new(ErrorKind::Internal, format!("GPU scan: {message}"))
+/// Why a scan has no result of the GPU.
+enum Stop {
+    /// the query fails
+    Error(Error),
+    /// the data is not for the GPU
+    Unfit(&'static str),
+    /// the GPU failed
+    Gpu(String),
 }
 
-impl GpuScanPlan {
-    /// The aggregate's rows; `None` where the GPU can't have them.
-    fn run(&self) -> Result<Option<DataChunk>> {
-        let Some(source) = self.table.source() else {
-            return Ok(None);
-        };
-        let scanner = self.gpu.scanner();
-        scanner.forget_dead_blocks();
-        let mut entries: Vec<Entries> = self.inputs.iter().map(|_| Entries::default()).collect();
-        // by each key's number (its place in the key's range or values), the group's rows and sums
-        let mut totals: BTreeMap<Vec<u32>, Vec<i128>> = BTreeMap::new();
-        let mut pending: VecDeque<(Vec<u32>, Pending<'_>)> = VecDeque::new();
-        let threads = temporary::current().threads();
-        for groups in self.groups(&*source).chunks(BATCH_GROUPS) {
-            interrupt::check()?;
-            // where the values are is in the blocks, so finding it reads a little of each: on all threads, as it takes
-            // the CPU longer than adding up takes the GPU
-            let found = workers::parts(threads, groups.len(), |at| self.find(&*source, groups[at]))?;
-            let mut batch = Batch::new(self.inputs.len());
-            for (&group, found) in groups.iter().zip(found) {
-                let Some(found) = found else { return Ok(None) };
-                self.add_group(source.group_rows(group), found, &mut batch, &mut entries)?;
-            }
-            if batch.vectors() == 0 {
-                continue;
-            }
-            let dims: Vec<u32> = self
-                .keys
-                .iter()
-                .map(|key| match key {
-                    Key::Range { count, .. } => *count,
-                    Key::Entries(input) => entries[*input].values.len().max(1) as u32,
-                })
-                .collect();
-            let numbers: usize = dims.iter().map(|&d| d as usize).product();
-            if self.query.slots(numbers) > scan::MAX_SLOTS {
-                return Ok(None);
-            }
-            if pending.len() >= IN_FLIGHT
-                && let Some((dims, done)) = pending.pop_front()
-                && !self.add_up(&dims, done, &mut totals)?
-            {
-                return Ok(None);
-            }
-            let running = scanner.submit(&self.query, dims.clone(), batch).map_err(failed)?;
-            pending.push_back((dims, running));
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Stop::Error(error)
+    }
+}
+
+type Scanned<T> = std::result::Result<T, Stop>;
+
+const NOT_FOR_GPU: &str = "NULLs, or a string column without a small dictionary";
+const MANY_GROUPS: &str = "more groups than the GPU has sums for";
+
+impl Scan {
+    /// Every scan's start that knows nothing of the data.
+    fn start(&self) -> Start {
+        Start {
+            entries: vec![Entries::default(); self.inputs.len()],
+            shape: Shape::new(self.inputs.len()),
         }
-        while let Some((dims, done)) = pending.pop_front() {
-            if !self.add_up(&dims, done, &mut totals)? {
-                return Ok(None);
-            }
-        }
-        self.rows_of(totals, &entries).map(Some)
+    }
+
+    /// How many values each key has, with the strings met so far.
+    fn dims(&self, entries: &[Entries]) -> Vec<u32> {
+        let dims = self.keys.iter().map(|key| match key {
+            Key::Range { count, .. } => *count,
+            Key::Entries(input) => entries[*input].values.len().max(1) as u32,
+        });
+        dims.collect()
     }
 
     /// The row groups to read: those the zone maps do not rule out.
@@ -551,10 +690,7 @@ impl GpuScanPlan {
         let rows = source.group_rows(group);
         let mut columns = Vec::with_capacity(self.inputs.len());
         for input in &self.inputs {
-            if let Some(column) = source.packed_column(group, input.column, MAX_ENTRIES)?
-                && column.vectors.len() == rows.div_ceil(STANDARD_VECTOR_SIZE)
-                && (input.of_entry.is_none() || column.vectors.iter().all(|v| v.bits <= CODE_BITS))
-            {
+            if let Some(column) = self.packed(source, group, input)? {
                 columns.push(Found::Packed(column));
                 continue;
             }
@@ -573,70 +709,10 @@ impl GpuScanPlan {
         Ok(Some(columns))
     }
 
-    /// Adds the vectors of a row group of `rows` rows to `batch`.
-    fn add_group(&self, rows: usize, found: Vec<Found>, batch: &mut Batch, entries: &mut [Entries]) -> Result<()> {
-        let columns = self.inputs.iter().zip(entries).zip(found);
-        let columns = columns.map(|((input, entries), found)| self.place(input, found, batch, entries));
-        let columns = columns.collect::<Result<Vec<_>>>()?;
-        for (v, first) in (0..rows).step_by(STANDARD_VECTOR_SIZE).enumerate() {
-            batch.vector(STANDARD_VECTOR_SIZE.min(rows - first)).map_err(failed)?;
-            for column in &columns {
-                match column {
-                    Placed::Packed { column, places, tables } => {
-                        let at = column.vectors[v];
-                        let place = (at.bits > 0).then(|| places[at.block]);
-                        let table = tables.get(at.dictionary).copied().unwrap_or(0);
-                        batch.tile(place, at.byte, at.bits, at.base, at.delta, table)
-                    }
-                    Placed::Values(place) => batch.tile(Some(*place), first * 8, 64, 0, 0, 0),
-                }
-                .map_err(failed)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Makes `batch` hold a column of a row group.
-    fn place(&self, input: &Input, found: Found, batch: &mut Batch, entries: &mut Entries) -> Result<Placed> {
-        let scanner = self.gpu.scanner();
-        let column = match found {
-            Found::Packed(column) => column,
-            Found::Values(values) => return Ok(Placed::Values(scanner.values(batch, &values).map_err(failed)?)),
-        };
-        let places = column.blocks.iter().map(|block| scanner.block(batch, block));
-        let places = places.collect::<std::result::Result<Vec<_>, _>>().map_err(failed)?;
-        let mut tables = Vec::new();
-        if let Some(of_entry) = &input.of_entry {
-            for dictionary in &column.dictionaries {
-                tables.push(self.lookup_table(dictionary, of_entry, batch, entries)?);
-            }
-        }
-        Ok(Placed::Packed { column, places, tables })
-    }
-
-    /// The group numbers of a dictionary's entries as a lookup table of the batch, and where that starts.
-    fn lookup_table(
-        &self,
-        dictionary: &DataChunk,
-        of_entry: &BoundExpr,
-        batch: &mut Batch,
-        entries: &mut Entries,
-    ) -> Result<u32> {
-        // entry 0 is the NULL's, which no row has; codes past the last entry are in the table too, as the GPU does
-        // not check them
-        let count = dictionary.len();
-        let mut table = vec![NO_GROUP; 1 << CODE_BITS];
-        let values = execute(of_entry, dictionary)?;
-        for (code, number) in table.iter_mut().enumerate().take(count).skip(1) {
-            *number = entries.number(values.get_value(code));
-        }
-        Ok(batch.table(&table))
-    }
-
-    /// Adds a batch's sums to the totals; `false` where rows that passed the filter are in no group.
-    fn add_up(&self, dims: &[u32], done: Pending<'_>, totals: &mut BTreeMap<Vec<u32>, Vec<i128>>) -> Result<bool> {
-        let (sums, _) = done.wait().map_err(failed)?;
-        let (passed, groups) = sums.split_last().ok_or_else(|| failed("no sums".into()))?;
+    /// Adds a batch's sums to the totals, and gives the seconds it took the GPU.
+    fn add_up(&self, dims: &[u32], done: Pending<'_>, totals: &mut BTreeMap<Vec<u32>, Vec<i128>>) -> Scanned<f64> {
+        let (sums, seconds) = done.wait().map_err(Stop::Gpu)?;
+        let (passed, groups) = sums.split_last().ok_or_else(|| Stop::Gpu("no sums".into()))?;
         let mut counted = 0;
         for (group, sums) in groups.chunks(self.query.per_group()).enumerate() {
             if sums[0] == 0 {
@@ -654,7 +730,10 @@ impl GpuScanPlan {
                 *total += sum;
             }
         }
-        Ok(counted == *passed)
+        if counted != *passed {
+            return Err(Stop::Unfit("rows in no group the GPU knows"));
+        }
+        Ok(seconds)
     }
 
     /// The aggregate's rows.
@@ -693,23 +772,137 @@ impl GpuScanPlan {
     }
 }
 
+impl GpuScanPlan {
+    /// The aggregate's rows, and the batches and seconds it took the GPU.
+    fn run(&self) -> Scanned<(DataChunk, usize, f64)> {
+        let scan = &self.scan;
+        let source = scan.table.source().ok_or(Stop::Unfit("the rows are in memory"))?;
+        let scanner = self.gpu.scanner();
+        scanner.forget_dead_blocks();
+        let mut entries = self.start.entries.clone();
+        let mut shape = self.start.shape.clone();
+        // by each key's number (its place in the key's range or values), the group's rows and sums
+        let mut totals: BTreeMap<Vec<u32>, Vec<i128>> = BTreeMap::new();
+        let mut pending: VecDeque<(Vec<u32>, Pending<'_>)> = VecDeque::new();
+        let (mut batches, mut seconds) = (0, 0.0);
+        let threads = temporary::current().threads();
+        for groups in scan.groups(&*source).chunks(BATCH_GROUPS) {
+            interrupt::check()?;
+            // where the values are is in the blocks, so finding it reads a little of each: on all threads, as it takes
+            // the CPU longer than adding up takes the GPU
+            let found = workers::parts(threads, groups.len(), |at| scan.find(&*source, groups[at]))?;
+            let mut batch = Batch::new(scan.inputs.len());
+            for (&group, found) in groups.iter().zip(found) {
+                let found = found.ok_or(Stop::Unfit(NOT_FOR_GPU))?;
+                self.add_group(source.group_rows(group), found, &mut batch, &mut entries)?;
+            }
+            if batch.vectors() == 0 {
+                continue;
+            }
+            shape.dims = scan.dims(&entries);
+            if scan.query.slots(shape.groups()) > scan::MAX_SLOTS {
+                return Err(Stop::Unfit(MANY_GROUPS));
+            }
+            if pending.len() >= IN_FLIGHT
+                && let Some((dims, done)) = pending.pop_front()
+            {
+                seconds += scan.add_up(&dims, done, &mut totals)?;
+            }
+            let running = scanner.submit(&scan.query, &mut shape, batch).map_err(Stop::Gpu)?;
+            batches += 1;
+            pending.push_back((shape.dims.clone(), running));
+        }
+        while let Some((dims, done)) = pending.pop_front() {
+            seconds += scan.add_up(&dims, done, &mut totals)?;
+        }
+        Ok((scan.rows_of(totals, &entries)?, batches, seconds))
+    }
+
+    /// Adds the vectors of a row group of `rows` rows to `batch`.
+    fn add_group(&self, rows: usize, found: Vec<Found>, batch: &mut Batch, entries: &mut [Entries]) -> Scanned<()> {
+        let columns = self.scan.inputs.iter().zip(entries).zip(found);
+        let columns = columns.map(|((input, entries), found)| self.place(input, found, batch, entries));
+        let columns = columns.collect::<Scanned<Vec<_>>>()?;
+        for (v, first) in (0..rows).step_by(STANDARD_VECTOR_SIZE).enumerate() {
+            batch
+                .vector(STANDARD_VECTOR_SIZE.min(rows - first))
+                .map_err(Stop::Gpu)?;
+            for column in &columns {
+                match column {
+                    Placed::Packed { column, places, tables } => {
+                        let at = column.vectors[v];
+                        let place = (at.bits > 0).then(|| places[at.block]);
+                        let table = tables.get(at.dictionary).copied().unwrap_or(0);
+                        batch.tile(place, at.byte, at.bits, at.base, at.delta, table)
+                    }
+                    Placed::Values(place) => batch.tile(Some(*place), first * 8, 64, 0, 0, 0),
+                }
+                .map_err(Stop::Gpu)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes `batch` hold a column of a row group.
+    fn place(&self, input: &Input, found: Found, batch: &mut Batch, entries: &mut Entries) -> Scanned<Placed> {
+        let scanner = self.gpu.scanner();
+        let column = match found {
+            Found::Packed(column) => column,
+            Found::Values(values) => return Ok(Placed::Values(scanner.values(batch, &values).map_err(Stop::Gpu)?)),
+        };
+        let places = column.blocks.iter().map(|block| scanner.block(batch, block));
+        let places = places.collect::<std::result::Result<Vec<_>, _>>().map_err(Stop::Gpu)?;
+        let mut tables = Vec::new();
+        if let Some(of_entry) = &input.of_entry {
+            for dictionary in &column.dictionaries {
+                tables.push(batch.table(&lookup_table(dictionary, of_entry, entries)?));
+            }
+        }
+        Ok(Placed::Packed { column, places, tables })
+    }
+}
+
+/// The group numbers of a dictionary's entries, by code.
+fn lookup_table(dictionary: &DataChunk, of_entry: &BoundExpr, entries: &mut Entries) -> Result<Vec<u32>> {
+    // entry 0 is the NULL's, which no row has; codes past the last entry are in the table too, as the GPU does not
+    // check them
+    let mut table = vec![NO_GROUP; 1 << CODE_BITS];
+    let values = execute(of_entry, dictionary)?;
+    for (code, number) in table.iter_mut().enumerate().take(dictionary.len()).skip(1) {
+        *number = entries.number(values.get_value(code));
+    }
+    Ok(table)
+}
+
+fn internal(message: &str) -> Error {
+    Error::new(ErrorKind::Internal, format!("GPU scan: {message}"))
+}
+
 impl PhysicalGpuScan {
     fn result(&self) -> Result<Arc<Vec<DataChunk>>> {
         let mut result = self.result.lock();
         if let Some(chunks) = &*result {
             return Ok(chunks.clone());
         }
-        let chunks = match self.plan.run()? {
-            Some(chunk) => vec![chunk],
-            None => self.run_fallback()?,
+        let (chunks, ran) = match self.plan.run() {
+            Ok((chunk, batches, seconds)) => (vec![chunk], Ran::OnGpu { batches, seconds }),
+            Err(Stop::Error(error)) => return Err(error),
+            Err(Stop::Unfit(why)) => (self.run_fallback()?, Ran::OnCpu(why.into())),
+            // a GPU that failed once is not tried again
+            Err(Stop::Gpu(why)) if self.plan.auto => {
+                GPU_FAILED.store(true, Ordering::Relaxed);
+                (self.run_fallback()?, Ran::OnCpu(format!("the GPU failed: {why}")))
+            }
+            Err(Stop::Gpu(why)) => return Err(internal(&why)),
         };
+        *self.ran.lock() = Some(ran);
         Ok(result.insert(Arc::new(chunks)).clone())
     }
 
     /// Runs the plan made without this operator.
     fn run_fallback(&self) -> Result<Vec<DataChunk>> {
         let plan = self.fallback.lock().take();
-        let plan = plan.ok_or_else(|| failed("its plan for the CPU ran already".into()))?;
+        let plan = plan.ok_or_else(|| internal("its plan for the CPU ran already"))?;
         let collector = PhysicalResultCollector::new(plan);
         let threads = temporary::current().threads();
         profiler::with_profiler(None, || execute_plan_with(&collector, threads))?;
@@ -722,13 +915,22 @@ impl PhysicalOperator for PhysicalGpuScan {
         "GPU_SCAN_AGGREGATE"
     }
     fn explain_details(&self) -> Vec<String> {
-        vec![
+        let mut details = vec![
             format!("GPU: {}", self.plan.gpu.name()),
-            format!("Table: {}", self.plan.table.name),
-        ]
+            format!("Table: {}", self.plan.scan.table.name),
+        ];
+        match &*self.ran.lock() {
+            Some(Ran::OnGpu { batches, seconds }) => {
+                details.push(format!("Batches: {batches}"));
+                details.push(format!("GPU Time: {:.1} ms", seconds * 1e3));
+            }
+            Some(Ran::OnCpu(why)) => details.push(format!("Ran on the CPU: {why}")),
+            None => {}
+        }
+        details
     }
     fn types(&self) -> &[LogicalType] {
-        &self.plan.types
+        &self.plan.scan.types
     }
     fn is_source(&self) -> bool {
         true

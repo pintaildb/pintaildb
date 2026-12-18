@@ -66,9 +66,9 @@ const UNHONORED: &[&str] = &[
     "search_path",
 ];
 
-/// `config.AddExtensionOption` of the Parquet extension, which is compiled in, and `trusted_extension_keys`, a
-/// setting of PintailDB's own. The descriptions are PintailDB's own.
-static EXTENSION_SETTINGS: [SettingDefinition; 13] = [
+/// `config.AddExtensionOption` of the Parquet extension, which is compiled in, and settings of PintailDB's
+/// own. The descriptions are PintailDB's own.
+static EXTENSION_SETTINGS: [SettingDefinition; 14] = [
     extension_setting(
         "binary_as_string",
         "BOOLEAN",
@@ -162,6 +162,18 @@ static EXTENSION_SETTINGS: [SettingDefinition; 13] = [
         enum_name: None,
         enum_values: &[],
         description: "How large the cache of remote database blocks in remote_block_cache_directory may grow, given as a size such as '10GB'; past it, the blocks of the files used least recently are deleted.",
+        is_debug: false,
+        is_deprecated: false,
+    },
+    SettingDefinition {
+        name: "gpu",
+        aliases: &[],
+        input_type: "VARCHAR",
+        scope: SettingScope::LocalDefault,
+        default_value: Some("auto"),
+        enum_name: Some("GpuMode"),
+        enum_values: &["off", "auto", "force"],
+        description: "Whether large aggregates over a table run on a GPU that shares the CPU's memory: 'auto' where that is expected to be faster (Apple silicon only), 'off' never, 'force' wherever it can, for tests. The environment variable PINTAILDB_GPU changes what 'auto' means.",
         is_debug: false,
         is_deprecated: false,
     },

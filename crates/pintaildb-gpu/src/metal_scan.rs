@@ -71,8 +71,8 @@ pub struct Batch {
     rows: Vec<u32>,
     tiles: Vec<Tile>,
     tables: Vec<u32>,
-    wide: Vec<bool>,
-    delta: Vec<bool>,
+    /// what its tiles need of the kernel
+    shape: Shape,
     blocks: Vec<Arc<Vec<u8>>>,
     buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     values: Vec<Shared>,
@@ -81,10 +81,13 @@ pub struct Batch {
 impl Batch {
     pub fn new(columns: usize) -> Self {
         Self {
-            wide: vec![false; columns],
-            delta: vec![false; columns],
+            shape: Shape::new(columns),
             ..Self::default()
         }
+    }
+
+    fn columns(&self) -> usize {
+        self.shape.wide.len()
     }
 
     /// How many vectors it has.
@@ -94,7 +97,7 @@ impl Batch {
 
     /// Starts a vector of `rows` rows, whose tiles (one a column, in order) come next.
     pub fn vector(&mut self, rows: usize) -> Result<()> {
-        if rows > VECTOR_ROWS || self.tiles.len() != self.rows.len() * self.wide.len() {
+        if rows > VECTOR_ROWS || self.tiles.len() != self.rows.len() * self.columns() {
             return Err(format!("a vector of {rows} rows after {} tiles", self.tiles.len()));
         }
         self.rows.push(rows as u32);
@@ -113,7 +116,7 @@ impl Batch {
         delta: i64,
         table: u32,
     ) -> Result<()> {
-        let columns = self.wide.len();
+        let columns = self.columns();
         let column = self.tiles.len() % columns;
         let rows = *self.rows.last().ok_or("a tile before any vector")? as usize;
         if self.tiles.len() >= self.rows.len() * columns || bits > 64 {
@@ -136,8 +139,7 @@ impl Batch {
             // set to somewhere the GPU can read when the batch goes
             _ => (0, 0),
         };
-        self.wide[column] |= bits > 32;
-        self.delta[column] |= delta != 0;
+        self.shape.add_tile(column, bits, delta);
         self.tiles.push(Tile {
             address,
             base,
@@ -341,18 +343,26 @@ impl Scanner {
         Ok(pipeline)
     }
 
-    /// Hands `batch` to the GPU, with keys of `dims` values, and returns while it runs.
-    pub fn submit(&self, query: &ScanQuery, dims: Vec<u32>, batch: Batch) -> Result<Pending<'_>> {
+    /// Whether the kernel of `query` for batches of `shape` is compiled: if not, the first batch waits for it.
+    pub fn is_compiled(&self, query: &ScanQuery, shape: &Shape) -> Result<bool> {
+        let source = scan::source(query, shape)?;
+        Ok(self.cache().pipelines.contains_key(&source))
+    }
+
+    /// Compiles the kernel of `query` for batches of `shape`, if it is not yet.
+    pub fn compile(&self, query: &ScanQuery, shape: &Shape) -> Result<()> {
+        self.pipeline(query, shape).map(|_| ())
+    }
+
+    /// Hands `batch` to the GPU, and returns while it runs. `shape` has the number of values of each key, and is made
+    /// one for this batch too: batches that share it share a kernel once it has all they need.
+    pub fn submit(&self, query: &ScanQuery, shape: &mut Shape, batch: Batch) -> Result<Pending<'_>> {
         let vectors = batch.rows.len();
-        if vectors == 0 || batch.wide.len() != query.columns || batch.tiles.len() != vectors * query.columns {
+        if vectors == 0 || batch.columns() != query.columns || batch.tiles.len() != vectors * query.columns {
             return Err(format!("{vectors} vectors with {} tiles", batch.tiles.len()));
         }
-        let shape = Shape {
-            dims,
-            wide: batch.wide.clone(),
-            delta: batch.delta.clone(),
-        };
-        let pipeline = self.pipeline(query, &shape)?;
+        shape.add(&batch.shape);
+        let pipeline = self.pipeline(query, shape)?;
         let slots = query.slots(shape.groups());
         let threadgroups = (vectors / VECTORS_PER_THREADGROUP).clamp(1, MAX_THREADGROUPS);
 

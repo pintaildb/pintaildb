@@ -220,6 +220,15 @@ pub struct PackedColumn {
     pub dictionaries: Vec<DataChunk>,
 }
 
+/// Where the blocks of a column of a row group are ([`TableSource::column_place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ColumnPlace {
+    Memory,
+    Disk,
+    /// some are to be fetched over a network
+    Remote,
+}
+
 /// Value `row` of a vector of a [`PackedColumn`]: `base + row * delta` and the `bits` bits of it packed from byte
 /// `byte` of block `block` on, lowest bit first; added up in 64 bits, wrapping.
 #[derive(Debug, Clone, Copy, Default)]
@@ -293,6 +302,10 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     /// are not given.
     fn packed_column(&self, _group: usize, _column: usize, _max_entries: usize) -> Result<Option<PackedColumn>> {
         Ok(None)
+    }
+    /// Where `column` of a group is, for what [`Self::packed_column`] would read.
+    fn column_place(&self, _group: usize, _column: usize) -> Result<ColumnPlace> {
+        Ok(ColumnPlace::Memory)
     }
     /// All of it.
     fn read_all(&self) -> Result<ColumnDataCollection>;

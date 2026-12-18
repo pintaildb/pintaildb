@@ -52,6 +52,30 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// Of `columns` columns, none of which has had a tile yet.
+    pub fn new(columns: usize) -> Self {
+        Self {
+            dims: Vec::new(),
+            wide: vec![false; columns],
+            delta: vec![false; columns],
+        }
+    }
+
+    /// Makes it one for a tile of `column` too.
+    pub fn add_tile(&mut self, column: usize, bits: u32, delta: i64) {
+        self.wide[column] |= bits > 32;
+        self.delta[column] |= delta != 0;
+    }
+
+    /// Makes it one for the tiles of `other` too. The kernel of a shape also runs batches that need less of it.
+    pub fn add(&mut self, other: &Shape) {
+        for (own, other) in [(&mut self.wide, &other.wide), (&mut self.delta, &other.delta)] {
+            for (own, other) in own.iter_mut().zip(other) {
+                *own |= other;
+            }
+        }
+    }
+
     pub fn groups(&self) -> usize {
         self.dims.iter().map(|&d| d as usize).product()
     }

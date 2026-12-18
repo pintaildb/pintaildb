@@ -18,9 +18,6 @@
 //! The GPU is used only where `PINTAILDB_GPU=force` (a test and measuring mode, as `docs/GPU_DESIGN.md` §8 has it) and
 //! a GPU could be opened.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
-
 use parking_lot::Mutex;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{DataChunk, Vector};
@@ -36,25 +33,11 @@ use crate::planner::logical::PerfectHashGroup;
 /// Rows of a batch: what a thread's region holds before the GPU adds them up.
 const BATCH: usize = 1 << 18;
 
-/// Whether aggregates go to the GPU: [`set_forced`], else `PINTAILDB_GPU=force`; anything else, or nothing, is off.
+/// Whether aggregates go to the GPU wherever they can (`gpu = 'force'`). Fed by the CPU's scan, as here, the GPU has been
+/// slower than the CPU alone (`docs/GPU_DESIGN.md` §12.3), so `auto` never does so.
 pub fn forced() -> bool {
-    match FORCED.load(Ordering::Relaxed) {
-        FROM_ENV => {
-            static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| std::env::var("PINTAILDB_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("force")))
-        }
-        forced => forced == 1,
-    }
+    super::temporary::current().gpu() == super::temporary::GpuMode::Force
 }
-
-/// Sends aggregates planned from now on to the GPU (or not) whatever `PINTAILDB_GPU` says, for the whole process: for
-/// tests that compare the two.
-pub fn set_forced(forced: bool) {
-    FORCED.store(u8::from(forced), Ordering::Relaxed);
-}
-
-const FROM_ENV: u8 = 2;
-static FORCED: AtomicU8 = AtomicU8::new(FROM_ENV);
 
 /// The GPU the aggregates would go to, or why there is none.
 pub fn gpu_name() -> std::result::Result<&'static str, &'static str> {

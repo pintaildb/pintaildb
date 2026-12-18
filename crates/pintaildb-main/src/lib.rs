@@ -3184,7 +3184,13 @@ impl ClientContext {
             text("debug_force_external").is_some_and(|value| value == "true")
                 || pintaildb_core::execution::temporary::forced_spill_from_environment(),
         );
+        memory.set_gpu(self.gpu_mode());
         Ok(memory)
+    }
+
+    /// The `gpu` setting.
+    fn gpu_mode(&self) -> pintaildb_core::execution::temporary::GpuMode {
+        pintaildb_core::execution::temporary::GpuMode::of_setting(&self.setting_text("gpu"))
     }
 
     /// The `threads` setting: all the machine has, unless someone said otherwise.
@@ -6963,7 +6969,9 @@ impl ClientContext {
                 logical_optimized = explain::cost_model_node(&choice, logical_optimized);
             }
         }
-        let physical_plan = pintaildb_core::execution::create_prepared_plan(plan);
+        let physical_plan = pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), || {
+            pintaildb_core::execution::create_prepared_plan(plan)
+        });
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
         Ok(([logical, logical_optimized, physical], names, types))
     }
@@ -8168,7 +8176,7 @@ impl ClientContext {
             plan
         };
         let creating = profiling.map(|_| std::time::Instant::now());
-        let plan = create_plan(plan);
+        let plan = pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), || create_plan(plan));
         let physical = profiling.map(|_| std::time::Instant::now());
         // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved
         let physical_steps = match (binding_start, bound_columns, creating, physical) {

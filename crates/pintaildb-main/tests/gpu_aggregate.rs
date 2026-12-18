@@ -2,13 +2,13 @@
 //! query here, run both ways in this process. Where there is no GPU to use (a box without one, CI), the queries run on
 //! the CPU both times and the test says so.
 
-use std::sync::{Mutex, PoisonError};
-
-use pintaildb_core::execution::gpu_aggregate::{gpu_name, set_forced};
+use pintaildb_core::execution::gpu_aggregate::gpu_name;
 use pintaildb_main::{ClientContext, DatabaseInstance};
 
-/// What [`set_forced`] sets is the process's: one test at a time.
-static FORCED: Mutex<()> = Mutex::new(());
+/// Sets `gpu`.
+fn gpu(context: &mut ClientContext, mode: &str) {
+    context.query(&format!("SET gpu = '{mode}'")).unwrap();
+}
 
 /// The rows of `sql`, as text, sorted.
 fn rows(context: &mut ClientContext, sql: &str) -> Vec<String> {
@@ -34,9 +34,8 @@ fn explain(context: &mut ClientContext, sql: &str) -> String {
 
 #[test]
 fn gpu_sums_match_the_cpu() {
-    let _alone = FORCED.lock().unwrap_or_else(PoisonError::into_inner);
-    let gpu = gpu_name();
-    eprintln!("GPU: {gpu:?}");
+    let name = gpu_name();
+    eprintln!("GPU: {name:?}");
     let db = DatabaseInstance::new();
     let mut context = ClientContext::new(db);
     for sql in [
@@ -69,12 +68,12 @@ fn gpu_sums_match_the_cpu() {
     ];
     let mut on_gpu = 0;
     for sql in queries {
-        set_forced(false);
+        gpu(&mut context, "off");
         let cpu = rows(&mut context, sql);
-        set_forced(true);
+        gpu(&mut context, "force");
         let plan = explain(&mut context, sql);
         let gpu_rows = rows(&mut context, sql);
-        set_forced(false);
+        gpu(&mut context, "off");
         assert_eq!(cpu, gpu_rows, "{sql}");
         if plan.contains("Gpu Aggregate") {
             on_gpu += 1;
@@ -91,14 +90,14 @@ fn gpu_sums_match_the_cpu() {
         "SELECT i, sum(v) FROM t GROUP BY i ORDER BY i LIMIT 5",
     ] {
         let cpu = rows(&mut context, sql);
-        set_forced(true);
+        gpu(&mut context, "force");
         let gpu_rows = rows(&mut context, sql);
         let plan = explain(&mut context, sql);
-        set_forced(false);
+        gpu(&mut context, "off");
         assert_eq!(cpu, gpu_rows, "{sql}");
         assert!(!plan.contains("Gpu Aggregate"), "{sql}: {plan}");
     }
-    if gpu.is_ok() {
+    if name.is_ok() {
         assert_eq!(on_gpu, queries.len(), "every query here runs on the GPU");
     } else {
         assert_eq!(on_gpu, 0);
@@ -110,7 +109,6 @@ fn gpu_sums_match_the_cpu() {
 #[cfg(target_os = "macos")]
 #[test]
 fn gpu_scans_of_a_file_match_the_cpu() {
-    let _alone = FORCED.lock().unwrap_or_else(PoisonError::into_inner);
     let path = std::env::temp_dir().join(format!("pintaildb-gpu-scan-{}.db", std::process::id()));
     let path = path.to_str().unwrap();
     let _ = std::fs::remove_file(path);
@@ -121,8 +119,8 @@ fn gpu_scans_of_a_file_match_the_cpu() {
                 "CREATE TABLE t AS SELECT i, (i % 7)::TINYINT AS k, \
                      CASE i % 5 WHEN 0 THEN 'A' WHEN 1 THEN 'N' ELSE 'R' END AS flag, \
                      'status ' || (i // 200000) AS status, ((i % 100000) / 100)::DECIMAL(15,2) AS price, \
-                     ((i * 37) % 11)::DECIMAL(15,2) / 100 AS unused, ((i * 37) % 2001 - 1000)::INTEGER AS v, \
-                     DATE '1992-01-01' + ((i * 7919) % 2500)::INTEGER AS day, 42 AS same, \
+                     ((i * 37) % 11)::DECIMAL(15,2) / 100 AS unused, ((hash(i) % 2001)::INTEGER - 1000) AS v, \
+                     DATE '1992-01-01' + (hash(i + 1) % 2500)::INTEGER AS day, 42 AS same, \
                      CASE WHEN i = 400000 THEN NULL ELSE i % 13 END AS n, (i % 300)::SMALLINT AS many, \
                      'name ' || (i % 1000) AS name, (i % 3)::UTINYINT AS third \
                  FROM range(600000) r(i)",
@@ -154,15 +152,19 @@ fn gpu_scans_of_a_file_match_the_cpu() {
     ];
     let has_gpu = gpu_name().is_ok();
     let check = |context: &mut ClientContext, planned: bool, sql: &str| {
-        set_forced(false);
+        gpu(context, "off");
         let cpu = rows(context, sql);
-        set_forced(true);
+        gpu(context, "force");
         let plan = explain(context, sql);
-        let gpu = rows(context, sql);
-        set_forced(false);
-        assert_eq!(cpu, gpu, "{sql}");
+        let on_gpu = rows(context, sql);
+        gpu(context, "off");
+        assert_eq!(cpu, on_gpu, "{sql}");
         if planned && has_gpu {
             assert!(plan.contains("Gpu Scan Aggregate"), "{sql}: {plan}");
+            gpu(context, "force");
+            let analyzed = explain(context, &format!("ANALYZE {sql}"));
+            gpu(context, "off");
+            assert!(analyzed.contains("GPU Time"), "{sql}: {analyzed}");
         } else if has_gpu {
             eprintln!("planned for the GPU: {}: {sql}", plan.contains("Gpu Scan Aggregate"));
         }
@@ -198,4 +200,79 @@ fn gpu_scans_of_a_file_match_the_cpu() {
     }
     drop(context);
     let _ = std::fs::remove_file(path);
+}
+
+/// `gpu = 'auto'`: a query runs on the GPU once its kernel is compiled, which happens while the CPU runs it, and only
+/// where the GPU can read many rows as they are stored.
+#[cfg(target_os = "macos")]
+#[test]
+fn auto_picks_the_gpu_where_it_is_faster() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-auto-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TABLE big AS SELECT i, (hash(i) % 5000)::INTEGER AS v, \
+                 CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END AS s, \
+                 CASE WHEN i = 77 THEN NULL ELSE (hash(i) % 900)::INTEGER END AS n, \
+                 (i + (i * 7919) % 3)::BIGINT AS d \
+             FROM range(5000000) r(i)",
+            "CREATE TABLE small AS SELECT * FROM big LIMIT 1000000",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    if gpu_name().is_err() || std::env::var_os("PINTAILDB_GPU").is_some() {
+        eprintln!("no GPU, or auto is something else here");
+        return;
+    }
+    let planned = |context: &mut ClientContext, sql: &str| explain(context, sql).contains("Gpu Scan Aggregate");
+    let sql = "SELECT s, sum(v * 2), count(*) FROM big WHERE v < 4000 GROUP BY s";
+    let cpu = {
+        gpu(&mut context, "off");
+        rows(&mut context, sql)
+    };
+    assert!(!planned(&mut context, sql));
+    context.query("RESET gpu").unwrap();
+    let mode = context.query("SELECT current_setting('gpu')").unwrap();
+    assert_eq!(mode.value(0, 0).try_to_string().unwrap(), "auto");
+    // the first time nothing is compiled; some time after that it is
+    assert!(!planned(&mut context, sql), "no query waits for its kernel");
+    let mut tries = 0;
+    while !planned(&mut context, sql) {
+        assert_eq!(rows(&mut context, sql), cpu);
+        tries += 1;
+        assert!(tries < 1000, "the kernel is never ready");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(rows(&mut context, sql), cpu);
+    let analyzed = explain(&mut context, &format!("ANALYZE {sql}"));
+    assert!(analyzed.contains("GPU Time"), "{analyzed}");
+    // another constant is the same kernel
+    assert!(planned(&mut context, &sql.replace("4000", "3999")));
+    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, a NULL, and a column stored
+    // as deltas, which the CPU would have to decode
+    for sql in [
+        "SELECT sum(v) FROM small",
+        "SELECT sum(v) FROM big WHERE i < 1000000",
+        "SELECT sum(n) FROM big",
+        "SELECT sum(d) FROM big",
+    ] {
+        for _ in 0..5 {
+            assert!(!planned(&mut context, sql), "{sql}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    // rows after the file's are the CPU's to decode, the rest still the GPU's
+    context.query("INSERT INTO big VALUES (5000000, 1, 'a', 1, 1)").unwrap();
+    gpu(&mut context, "off");
+    let cpu = rows(&mut context, sql);
+    gpu(&mut context, "auto");
+    assert_eq!(rows(&mut context, sql), cpu);
+    let error = context.query("SET gpu = 'on'").unwrap_err().to_string();
+    assert!(error.contains("GpuMode"), "{error}");
+    drop(context);
+    let _ = std::fs::remove_file(&path);
 }

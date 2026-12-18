@@ -63,6 +63,11 @@ impl Gpu {
         opened().as_ref().ok()
     }
 
+    /// The GPU, if [`Self::get`] has opened it already: opening takes tens of milliseconds.
+    pub fn opened() -> Option<&'static Gpu> {
+        GPU.get()?.as_ref().ok()
+    }
+
     /// Why there is no GPU to use, if there is none.
     pub fn open_error() -> Option<&'static str> {
         opened().as_ref().err().map(String::as_str)
@@ -103,8 +108,9 @@ impl Gpu {
     }
 }
 
+static GPU: OnceLock<Result<Gpu>> = OnceLock::new();
+
 fn opened() -> &'static Result<Gpu> {
-    static GPU: OnceLock<Result<Gpu>> = OnceLock::new();
     GPU.get_or_init(open)
 }
 

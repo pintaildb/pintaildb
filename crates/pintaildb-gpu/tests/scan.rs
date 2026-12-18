@@ -7,7 +7,7 @@ use std::sync::Arc;
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::metal_scan::Batch;
 use pintaildb_gpu::query::{Op, Program};
-use pintaildb_gpu::scan::{ScanQuery, VECTOR_ROWS};
+use pintaildb_gpu::scan::{ScanQuery, Shape, VECTOR_ROWS};
 
 struct Random(u64);
 
@@ -139,7 +139,13 @@ fn generated_kernels_give_the_cpus_sums() {
         }
         // a partial sum is of 64 bits and wraps as the CPU's 128-bit one does not: compare the low 64 of the widest
         let expected = reference(&query, &dims, &rows);
-        let pending = scanner.submit(&query, dims.clone(), batch).unwrap();
+        let mut shape = Shape::new(4);
+        shape.dims.clone_from(&dims);
+        // a kernel for more than the batch needs gives the same
+        shape.wide[3] = bits % 5 == 0;
+        shape.delta[1] = bits % 7 == 0;
+        let pending = scanner.submit(&query, &mut shape, batch).unwrap();
+        assert!(scanner.is_compiled(&query, &shape).unwrap());
         // the batch holds the blocks until it is done
         drop(blocks);
         let (got, _) = pending.wait().unwrap();

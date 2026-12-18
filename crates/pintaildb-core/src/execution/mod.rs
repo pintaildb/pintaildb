@@ -628,9 +628,7 @@ struct Build {
 fn create_physical(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     // an aggregate of a table the GPU can scan itself; what it is planned as without one is kept, for where it can't
     #[cfg(target_os = "macos")]
-    if gpu_aggregate::forced()
-        && let Some(scan) = gpu_scan::plan(&op)
-    {
+    if let Some(scan) = gpu_scan::plan(&op) {
         return scan.over(create_physical_on_cpu(op));
     }
     create_physical_on_cpu(op)

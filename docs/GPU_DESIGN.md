@@ -6,9 +6,10 @@ built and measured (§12), and both gates are met. Step G1 is done (phase 739): 
 runs whole aggregates on the GPU with the CPU's results, and is slower than the CPU while the CPU still decodes
 (§12.3). Step G3 is done (phase 752): on the laptop the GPU decodes the storage's blocks itself with kernels generated
 for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU's 8 threads, which meets its gate
-(§12.5). The design covers Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
-design leaves open for them. Figures marked *(unverified)* come from vendor pages or memory and need checking before
-anything depends on them.
+(§12.5). `gpu = 'auto'` sends queries there where it is expected to be faster (phase 757, §12.6). The design covers
+Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
+own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
+vendor pages or memory and need checking before anything depends on them.
 
 ## 1. Goal
 
@@ -230,14 +231,14 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 
 ## 7. Settings and how a user sees it
 
-- `SET gpu = 'auto' | 'off' | 'force'`. `auto` (default once released) uses the GPU for a pipeline when it can run
-  all of it and the scan has more than a threshold of rows (several million; set from G3's measurements, as the 0.2–0.4
-  ms per command buffer is lost below that). `force` uses it wherever it can, for tests.
-- `pintaildb_gpus()` lists the devices found: name, API, shared memory or not, and whether PintailDB would use it.
+- `SET gpu = 'auto' | 'off' | 'force'`, built in phase 757. `auto`, the default, uses the GPU for a scan and its
+  aggregate by the rule of §12.6. `force` uses it wherever it can, for tests. The environment variable `PINTAILDB_GPU`,
+  of the same values, stands in for `auto`.
+- Not built: `pintaildb_gpus()` lists the devices found: name, API, shared memory or not, and whether PintailDB would use it.
 - `EXPLAIN` shows `GPU_AGGREGATE` with the scan, filters and aggregates it covers; `EXPLAIN ANALYZE` adds GPU time and
   batches.
-- A device that fails (driver error, lost device) turns the GPU off for the process with one warning, and the
-  pipeline reruns on the CPU.
+- A device that fails (driver error, lost device) turns `auto` off for the process, and the query runs on the CPU;
+  `EXPLAIN ANALYZE` says why. There is no warning yet.
 
 ## 8. Testing
 
@@ -550,7 +551,58 @@ What was learned on the way:
 
 Not done or not known:
 
-- Only macOS, and only when forced. `gpu = 'auto'` needs a threshold, which has to count the first run's costs.
+- Only macOS.
 - NULLs send the whole query back to the CPU, after what the GPU did by then. So do strings outside group keys.
 - `MIN` and `MAX` are not taken, nor sums the optimizer has not proven to fit 64 bits.
 - The blocks of a batch are pinned; nothing was measured with a file larger than memory, or on battery.
+
+### 12.6 `gpu = 'auto'` (2026-12-18, phase 757)
+
+Eight shapes of query were timed on the CPU and on the GPU over tables of 0.25 to 16 million rows of `lineitem` (stored by
+PintailDB; warm, 8 threads and 1; load about 7). Milliseconds, CPU / GPU, 8 threads:
+
+| Query | 1M rows | 4M | 8M | 16M |
+|---|---|---|---|---|
+| one sum | 1 / 1 | 1 / 1 | 2 / 1 | 3 / 2 |
+| three sums | 1.5 / 1 | 2 / 2 | 4.2 / 3 | 7.7 / 5.4 |
+| count with two filters | 1 / 1 | 2 / 1 | 4 / 2 | 7 / 3 |
+| Q6 | 1 / 1 | 2.9 / 3 | 4.6 / 4.1 | 7.6 / 8 |
+| sum of a product of three | 2.9 / 1.4 | 6.4 / 3 | 11.2 / 4.8 | 18.5 / 8 |
+| sum by a string of 3 values | 3 / 1 | 8 / 2 | 17 / 2.8 | 28.5 / 4 |
+| Q1 | 5 / 2 | 12.6 / 6 | 21.7 / 6.2 | 42.5 / 8.6 |
+| sum by `l_linenumber` (stored as deltas) | 2 / 11 | 4.9 / 24 | 8.8 / 41 | 14.7 / 75 |
+
+The row count hardly matters, but how a column is stored does. Where the GPU reads the columns as they are, it is level
+or faster, and under 4M rows there are only a few milliseconds to win. Where the CPU first has to decode one, the GPU is 5
+times slower at any size. Q6 at SF10 with one more filter, on `l_orderkey` (deltas), took 48 ms on the GPU and 35 on the
+CPU, instead of 11 and 19. At one thread the picture is the same, with more to win.
+
+So there is no model of costs. `auto` takes the GPU where all of this holds (`Scan::where_faster`):
+
+1. At least 4 million rows are left to scan after the zone maps, and the file's statistics say no column read has a NULL.
+2. Eight row groups, spread over those, are looked at: the GPU can read their columns as stored (the CPU may decode one
+   in 16), and their blocks are in memory. Blocks on disk go to the CPU, those on a network are not even looked at.
+3. The GPU is open and the kernel for the sampled row groups is compiled. If not, the CPU runs the query and a thread
+   opens the one and compiles the other, for the next time. The scan then starts from the sample's strings and widths,
+   so that its batches use that kernel.
+
+Where a check on the way still rules the GPU out (a dictionary grown too large, say), the CPU's plan runs, as in §12.5.
+
+At SF10, 8 threads, 6 shells each way in turn, with other sessions at work (load 24 to 30). The runs of a shell, medians:
+
+| | 1st run | 2nd | 3rd | 4th | 5th | from the 13th on |
+|---|---|---|---|---|---|---|
+| Q1 `off` | 150 | 128 | 128 | 126 | 122 | 125 |
+| Q1 `auto` | 164 | 39 | 26 | 26 | 26 | 26 |
+| Q6 `off` | 78 | 31 | 30 | 38 | 36 | 36 |
+| Q6 `auto` | 86 | 39 | 38 | 36 | 22 | 17 |
+| Q6 `force` | 165 | 26 | 18 | 19 | 18 | 20 |
+
+- The first run of Q6 costs 86 ms, not the 165 of `force`: opening and compiling are on no query's bill. Whether the 8 to
+  14 ms over `off` are the sample or noise was not settled.
+- All 22 TPC-H queries at SF10 gave the same rows with `auto` as with `off`; `auto` took the GPU for Q1 and Q6 only.
+- Four processes at once, medians: Q1 1364 ms on the CPU and 132 with `auto`, Q6 196 and 60.
+- 60 processes that ended while their kernel was being compiled all ended cleanly.
+
+Not done: a query that runs once never gets the GPU, however large it is. Nothing says why a query stayed on the CPU. The
+4 million rows were measured on one machine, an M1 Pro.

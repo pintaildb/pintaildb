@@ -192,6 +192,27 @@ impl TableSource for AppendedTable {
         }
     }
 
+    fn packed_column(
+        &self,
+        group: usize,
+        column: usize,
+        max_entries: usize,
+    ) -> Result<Option<crate::catalog::PackedColumn>> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.packed_column(inner, column, max_entries),
+            _ => Ok(None),
+        }
+    }
+
+    fn column_place(&self, group: usize, column: usize) -> Result<crate::catalog::ColumnPlace> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.column_place(inner, column),
+            _ => Ok(crate::catalog::ColumnPlace::Memory),
+        }
+    }
+
     fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {

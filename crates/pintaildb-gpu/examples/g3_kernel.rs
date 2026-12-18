@@ -9,7 +9,7 @@ fn main() {
     use pintaildb_gpu::metal_scan::Batch;
     use pintaildb_gpu::query::Op::{Add, And, Column, Constant, Ge, Le, Lt, Mul, Sub};
     use pintaildb_gpu::query::Program;
-    use pintaildb_gpu::scan::{ScanQuery, VECTOR_ROWS};
+    use pintaildb_gpu::scan::{ScanQuery, Shape, VECTOR_ROWS};
 
     const VECTORS: usize = 1920;
     const BLOCK: usize = 262_136;
@@ -76,6 +76,8 @@ fn main() {
     for (name, query, dims) in shapes {
         let mut times = Vec::new();
         let mut last = None;
+        let mut shape = Shape::new(query.columns);
+        shape.dims.clone_from(&dims);
         for _ in 0..RUNS {
             let mut batch = Batch::new(query.columns);
             let flag = batch.table(&[0, 1, 2, 1].map(|g: u32| g.min(dims.first().map_or(0, |d| d - 1))));
@@ -96,7 +98,7 @@ fn main() {
                         .unwrap();
                 }
             }
-            let (sums, seconds) = scanner.submit(query, dims.clone(), batch).unwrap().wait().unwrap();
+            let (sums, seconds) = scanner.submit(query, &mut shape, batch).unwrap().wait().unwrap();
             assert!(last.is_none_or(|l| l == sums), "the same rows give the same sums");
             last = Some(sums);
             times.push(seconds);

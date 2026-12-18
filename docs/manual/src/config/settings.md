@@ -97,11 +97,11 @@ Reading and writing files. See [Parquet](../data/parquet.md) and [COPY](../data/
 | `external_file_cache_spill` | BOOLEAN | `false` | GLOBAL | Whether remote-file blocks evicted from the external file cache are written to the temporary directory, to be read back from there rather than fetched again. Accepted for compatibility; has no effect. |
 | `file_search_path` | VARCHAR | empty | GLOBAL | Directories, separated by commas, in which relative paths of input files are looked up. |
 | `ignore_unknown_crs` | BOOLEAN | `false` | GLOBAL | Whether a coordinate reference system that cannot be identified is dropped from a GEOMETRY type instead of raising an error. Accepted for compatibility; has no effect. |
-| `parquet_can_have_nan` | BOOLEAN | `false` | GLOBAL | Treat `FLOAT` and `DOUBLE` columns of Parquet files that do not record a NaN count as possibly holding NaN, so their min/max statistics are not used to skip row groups. The default of the `can_have_nan` option of Parquet scans. |
 | `parquet_aggregate_in_scan` | BOOLEAN | `true` | GLOBAL | Have a Parquet scan work out the GROUP BY above it by group for the row groups whose group columns are dictionary-encoded, rather than give out their rows. |
+| `parquet_can_have_nan` | BOOLEAN | `false` | GLOBAL | Treat `FLOAT` and `DOUBLE` columns of Parquet files that do not record a NaN count as possibly holding NaN, so their min/max statistics are not used to skip row groups. The default of the `can_have_nan` option of Parquet scans. |
 | `parquet_metadata_cache` | BOOLEAN | `false` | GLOBAL | Keep the metadata of Parquet files in memory, so reading the same files again skips parsing their footers. |
-| `parquet_prefetch_column_gap` | UBIGINT | not set | GLOBAL | When reading ahead, byte ranges of a Parquet file closer than this many bytes are fetched in one request. `NULL` lets PintailDB choose. |
 | `parquet_native_decoder` | BOOLEAN | `true` | GLOBAL | Read Parquet files with PintailDB's own page decoder where it supports every column read; `false` reads every file with the Arrow reader. |
+| `parquet_prefetch_column_gap` | UBIGINT | not set | GLOBAL | When reading ahead, byte ranges of a Parquet file closer than this many bytes are fetched in one request. `NULL` lets PintailDB choose. |
 | `parquet_use_page_index` | BOOLEAN | `true` | GLOBAL | Use the page index of Parquet files, when they have one, to skip pages that cannot hold rows matching a query's filters. |
 | `partitioned_write_flush_threshold` | UBIGINT | `524288` | GLOBAL | How many rows a thread collects before it flushes them, when writing with PARTITION_BY. |
 | `partitioned_write_max_open_files` | UBIGINT | `100` | GLOBAL | How many files may be open at once when writing with PARTITION_BY, before data is flushed to disk. |
@@ -207,6 +207,7 @@ The query optimizer and the choice of join and scan methods.
 | `dynamic_or_filter_threshold` | UBIGINT | `50` | GLOBAL | The most distinct build-side keys a hash join turns into an IN-list filter pushed down to the probe-side scan. |
 | `enable_optimizer` | BOOLEAN | `true` | GLOBAL | Whether queries are run through the optimizer. |
 | `explain_output` | VARCHAR | `PHYSICAL_ONLY` | GLOBAL | Which plans EXPLAIN prints: 'PHYSICAL_ONLY' (the physical plan), 'OPTIMIZED_ONLY' (the optimized logical plan) or 'ALL' (every stage). |
+| `gpu` | VARCHAR | `auto` | GLOBAL | Whether large aggregates over a table run on a GPU that shares the CPU's memory: 'auto' where that is expected to be faster (Apple silicon only), 'off' never, 'force' wherever it can, for tests. The environment variable PINTAILDB_GPU changes what 'auto' means. |
 | `index_scan_max_count` | UBIGINT | `2048` | GLOBAL | The row count up to which an index scan is chosen over a table scan. The limit used is the larger of this and 'index_scan_percentage' times the table's row count. |
 | `index_scan_percentage` | DOUBLE | `0.001` | GLOBAL | The fraction of a table's rows up to which an index scan is chosen over a table scan. The limit used is the larger of this fraction of the rows and 'index_scan_max_count'. |
 | `late_materialization_max_rows` | UBIGINT | `50` | GLOBAL | The largest LIMIT or SAMPLE row count for which the other columns are fetched only for the rows that survive (late materialization). |

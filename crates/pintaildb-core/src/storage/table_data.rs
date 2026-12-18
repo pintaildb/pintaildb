@@ -1490,6 +1490,22 @@ impl TableSource for DiskTable {
         super::packed_column::packed_column(&self.buffer, &stored, &self.table.columns[column].ty, max_entries)
     }
 
+    fn column_place(&self, group: usize, column: usize) -> Result<crate::catalog::ColumnPlace> {
+        use crate::catalog::ColumnPlace;
+        let stored = self.persistent_column(group, column)?;
+        // a constant segment has no block
+        let mut blocks = stored.pointers.iter().filter(|p| p.compression != COMPRESSION_CONSTANT);
+        Ok(
+            if blocks.all(|p| u64::try_from(p.block_id).is_ok_and(|id| self.buffer.is_cached(id))) {
+                ColumnPlace::Memory
+            } else if self.buffer.block_manager().is_remote() {
+                ColumnPlace::Remote
+            } else {
+                ColumnPlace::Disk
+            },
+        )
+    }
+
     fn group_vectors(&self, group: usize, columns: &[usize]) -> Result<Option<Box<dyn crate::catalog::GroupVectors>>> {
         if self.alive[group].is_some() {
             return Ok(None);
