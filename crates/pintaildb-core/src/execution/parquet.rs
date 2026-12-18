@@ -49,14 +49,16 @@ fn unsupported(what: impl std::fmt::Display) -> Error {
 pub type FileZones = Arc<std::collections::HashMap<String, Vec<(usize, crate::catalog::ColumnZone)>>>;
 
 /// What `read_parquet` found and was told.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParquetScanData {
     /// the files, found as they are asked for: see [`crate::execution::multi_file::FileList`]
     pub files: crate::execution::multi_file::FileList,
     /// the footers of the files, each parsed once for the query: see [`Footers`]
+    #[serde(skip)]
     pub footers: Footers,
     /// the statistics of the columns from those footers, each worked out once for the query: see
     /// [`StatisticsMemo`]
+    #[serde(skip)]
     pub statistics: StatisticsMemo,
     /// the columns that come from the files
     pub names: Vec<String>,
@@ -145,7 +147,7 @@ pub struct ParquetScanData {
 /// What a Parquet scan works out by group for the aggregate above it ([`ParquetScanData::aggregate`]): the scan's
 /// own columns (of [`ParquetScanData::types`]) that it groups by, those whose values it adds up, and by aggregate,
 /// the one of those it reads (none for `count(*)`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScanAggregate {
     pub groups: Vec<usize>,
     pub values: Vec<usize>,
@@ -156,7 +158,7 @@ pub struct ScanAggregate {
 
 /// Whether a scan that works out the aggregate above it by group is to give rows instead, from the next row group on:
 /// the same switch for every reader of the scan and the totals they give. Not part of what the plan is.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RowsOnly(pub Arc<std::sync::atomic::AtomicBool>);
 
 impl PartialEq for RowsOnly {
@@ -168,7 +170,7 @@ impl PartialEq for RowsOnly {
 impl Eq for RowsOnly {}
 
 /// `parquet_use_page_index`, and `can_have_nan` (or `parquet_can_have_nan`): how the statistics of a file may prune.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PagePruning {
     pub use_page_index: bool,
     /// FLOAT and DOUBLE columns without a `nan_count` may hold NaN beyond their max
@@ -933,7 +935,7 @@ fn time_tz_value(micros: i64) -> Value {
 }
 
 /// `StringColumnReader::Utf8ValidationOption`: what reading invalid UTF-8 into a VARCHAR does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Utf8Validation {
     /// an error
     #[default]
@@ -980,7 +982,7 @@ fn with_utf8_validation<T>(mode: Utf8Validation, f: impl FnOnce() -> T) -> T {
 }
 
 /// What `read_parquet` makes of INT96 columns (`int96_as`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Int96As {
     /// microseconds, the nanoseconds cut off
     #[default]

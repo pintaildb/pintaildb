@@ -952,7 +952,7 @@ mod tests {
 }
 
 /// `GeometryExtent`: the bounds of the vertices, in X, Y, Z and M.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Extent {
     pub x_min: f64,
     pub y_min: f64,
@@ -1137,7 +1137,7 @@ pub fn extent(wkb: &[u8]) -> Result<(Extent, u32)> {
 }
 
 /// `GeometryStatsData`: the types, the extent and the kinds of emptiness of some GEOMETRYs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GeometryStats {
     /// per vertex type (XY, XYZ, XYM, XYZM), a bit for each geometry type
     pub types: [u8; 4],

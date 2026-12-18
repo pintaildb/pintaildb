@@ -8,14 +8,14 @@ use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::{Error, ErrorKind, Result};
 
 /// How a column of `schema` finds the column of a file.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SchemaKey {
     FieldId(i32),
     Name(String),
 }
 
 /// `MultiFileColumnDefinition`, as `schema` defines it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SchemaColumn {
     pub key: SchemaKey,
     pub name: String,
