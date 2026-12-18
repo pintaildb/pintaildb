@@ -490,6 +490,16 @@
 
 ### Fixes
 
+- A filter on a table in a database file no longer loses rows that pass it. A scan skips vectors by the statistics of
+  the file's segments, and went wrong in four ways. `UPDATE`, `DELETE` and Top-N queries use the same scan, so an
+  `UPDATE` or `DELETE` with such a filter left out rows too. The files themselves were right.
+  - After a checkpoint dropped a row group whose rows were all deleted, the rows after it were checked by the statistics
+    of other rows.
+  - Where row groups don't start at a multiple of 2,048 rows (several `INSERT`s with checkpoints), only the statistics
+    of some of a vector's rows were checked, when a segment (of strings, mostly) ended within the vector.
+  - Segments of strings whose largest value begins with 12 bytes of letters outside ASCII (`'ééééééé'`) were taken for
+    segments of only NULLs.
+  - In a file that DuckDB wrote, comparisons of LISTs (`l = [1]`) took every segment for one of only NULLs.
 - Planning a query with a subquery in an aggregate's argument no longer takes seconds once the subquery's tables are in
   memory: the planner compared such expressions by a text that had all rows of the tables in it (8 s for a table of 20
   million rows, at every run but the first).
