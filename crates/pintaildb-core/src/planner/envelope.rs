@@ -97,9 +97,53 @@ pub struct FragmentEnvelope {
     pub fragment: u32,
     pub copy: usize,
     pub copies: usize,
+    /// the query its exchanges belong to, which tells them from those of other queries on the same transport
+    pub query: u64,
+    /// the settings of the session that the plan reads as it runs
+    pub session: SessionSettings,
     /// the exchange it writes
     pub output: ExchangeContract,
     pub plan: LogicalOperator,
+}
+
+/// What a fragment reads of its session as it runs, which a worker sets before it runs the fragment: the time zone
+/// (`TimeZone`) with its calendar and `disable_timestamptz_casts`, and the threads the query may use.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSettings {
+    pub time_zone: Option<String>,
+    pub calendar: String,
+    pub disable_timestamptz_casts: bool,
+    /// the most threads a copy of a fragment runs on (`threads` of the session); 0 for no limit
+    pub threads: usize,
+}
+
+impl SessionSettings {
+    /// The settings of the session this thread runs a statement for.
+    pub fn of_this_session() -> Self {
+        match pintaildb_common::timezone::current() {
+            Some(zone) => Self {
+                time_zone: Some(zone.name.clone()),
+                calendar: zone.calendar.to_string(),
+                disable_timestamptz_casts: zone.disable_timestamptz_casts,
+                threads: 0,
+            },
+            None => Self::default(),
+        }
+    }
+
+    /// The time zone of these settings, as the session had it.
+    pub fn zone(&self) -> Result<Option<Arc<pintaildb_common::timezone::Zone>>> {
+        let Some(name) = &self.time_zone else {
+            return Ok(None);
+        };
+        let mut zone = pintaildb_common::timezone::find_zone(name)?;
+        crate::function::icu::calendared::register();
+        let calendar = pintaildb_common::timezone::find_calendar(&self.calendar).unwrap_or("gregorian");
+        let zone_mut = Arc::make_mut(&mut zone);
+        zone_mut.calendar = calendar;
+        zone_mut.disable_timestamptz_casts = self.disable_timestamptz_casts;
+        Ok(Some(zone))
+    }
 }
 
 /// What [`cut`] makes of a region.
@@ -125,6 +169,7 @@ pub struct CutPlan {
 pub fn cut(region: LogicalOperator) -> Cut {
     let mut cutter = Cutter {
         build: build_id(),
+        session: SessionSettings::of_this_session(),
         exchanges: Vec::new(),
         fragments: Vec::new(),
         next_fragment: 0,
@@ -145,6 +190,7 @@ pub fn cut(region: LogicalOperator) -> Cut {
 
 struct Cutter {
     build: String,
+    session: SessionSettings,
     exchanges: Vec<ExchangeContract>,
     fragments: Vec<FragmentEnvelope>,
     next_fragment: u32,
@@ -181,6 +227,8 @@ impl Cutter {
                 fragment,
                 copy,
                 copies: count,
+                query: 0,
+                session: self.session.clone(),
                 output: output.clone(),
                 plan,
             });
@@ -294,6 +342,39 @@ pub fn bind_placeholders(plan: &mut LogicalOperator, location: &Arc<dyn std::any
     }
 }
 
+/// The exchanges the placeholders of `plan` read, each with its partition, once each.
+pub fn placeholder_reads(plan: &LogicalOperator) -> Vec<(u32, usize)> {
+    fn collect(op: &LogicalOperator, reads: &mut Vec<(u32, usize)>) {
+        if let LogicalOperatorKind::Exchange {
+            source: Some(source), ..
+        } = &op.kind
+            && !reads.contains(&(source.exchange, source.partition))
+        {
+            reads.push((source.exchange, source.partition));
+        }
+        for child in &op.children {
+            collect(child, reads);
+        }
+    }
+    let mut reads = Vec::new();
+    collect(plan, &mut reads);
+    reads
+}
+
+/// The files and patterns of files the scans of `plan` read.
+pub fn scanned_paths(plan: &LogicalOperator) -> Vec<String> {
+    let mut paths = match &plan.kind {
+        LogicalOperatorKind::ParquetScan { scan, .. } => scan.files.paths(),
+        LogicalOperatorKind::CsvScan { scan, .. } => scan.files.paths(),
+        LogicalOperatorKind::JsonScan { scan, .. } => scan.files.paths(),
+        _ => Vec::new(),
+    };
+    for child in &plan.children {
+        paths.extend(scanned_paths(child));
+    }
+    paths
+}
+
 /// The bytes of `envelope`: its build, its place in the cut and the contract of its exchange, and its plan in the
 /// native format of fragments. Fails, naming it, where the plan holds what the format cannot.
 pub fn write_envelope(envelope: &FragmentEnvelope) -> Result<Vec<u8>> {
@@ -304,6 +385,33 @@ pub fn write_envelope(envelope: &FragmentEnvelope) -> Result<Vec<u8>> {
 pub fn read_envelope(bytes: &[u8], tables: TableLookup, capabilities: &Capabilities) -> Result<FragmentEnvelope> {
     capabilities.check(bytes)?;
     fragment::read_with(MAGIC, "fragment envelope", bytes, tables)
+}
+
+/// The session settings the envelope `bytes` carries, read from its header alone: a worker sets them before it reads
+/// the plan, whose functions of a time zone bind in them.
+pub fn envelope_session(bytes: &[u8]) -> Result<SessionSettings> {
+    /// the fields of [`FragmentEnvelope`] up to its session, in their order
+    #[derive(Deserialize)]
+    struct Head {
+        _build: String,
+        _fragment: u32,
+        _copy: usize,
+        _copies: usize,
+        _query: u64,
+        session: SessionSettings,
+    }
+    let invalid = || {
+        Error::new(
+            ErrorKind::Serialization,
+            "a fragment envelope without its session".to_string(),
+        )
+    };
+    let body = bytes
+        .strip_prefix(MAGIC.as_slice())
+        .and_then(|body| body.get(4..))
+        .ok_or_else(invalid)?;
+    let (head, _) = postcard::take_from_bytes::<Head>(body).map_err(|_| invalid())?;
+    Ok(head.session)
 }
 
 /// The build that wrote the envelope `bytes`.
@@ -327,6 +435,39 @@ pub fn envelope_build(bytes: &[u8]) -> Result<String> {
 /// the envelopes of separate workers are, and read back, each would have rows of its own. Rows are shared with what
 /// is not in the cut where more hold them than the envelopes do.
 pub fn verify_cut(envelopes: Vec<FragmentEnvelope>) -> Result<Vec<FragmentEnvelope>> {
+    let Some(written) = write_cut(&envelopes)? else {
+        return Ok(envelopes);
+    };
+    let capabilities = Capabilities::of_this_build(Vec::new());
+    envelopes
+        .into_iter()
+        .zip(written)
+        .map(|(envelope, bytes)| {
+            let Some(tables) = own_tables(&envelope.plan) else {
+                fragment::not_written(&format!(
+                    "{} a plan with two tables of the same name",
+                    fragment::UNSUPPORTED
+                ));
+                return Ok(envelope);
+            };
+            let round_trip = fragment::round_trip_with(
+                &envelope.plan,
+                || Ok(bytes),
+                |bytes| read_envelope(bytes, tables, &capabilities),
+                write_envelope,
+            )?;
+            Ok(match round_trip {
+                RoundTrip::Read(read) => *read,
+                RoundTrip::Unsupported(_) => envelope,
+            })
+        })
+        .collect()
+}
+
+/// The bytes of every envelope of one cut, to send to workers; none where the format cannot hold the plan of one of
+/// them, or where they share rows with each other or with the plan around the cut, as [`verify_cut`] says, each
+/// counted as not written.
+pub fn write_cut(envelopes: &[FragmentEnvelope]) -> Result<Option<Vec<Vec<u8>>>> {
     let mut written = Vec::with_capacity(envelopes.len());
     // of each collection of shared rows: the envelope that wrote it, how often the cut holds it, and how many hold it
     let mut seen: std::collections::HashMap<usize, (usize, usize, usize)> = std::collections::HashMap::new();
@@ -351,36 +492,17 @@ pub fn verify_cut(envelopes: Vec<FragmentEnvelope>) -> Result<Vec<FragmentEnvelo
         None => (!apart).then(|| format!("{} rows shared between fragments", fragment::UNSUPPORTED)),
     };
     if let Some(why) = why {
-        for _ in &envelopes {
+        for _ in envelopes {
             fragment::not_written(&why);
         }
-        return Ok(envelopes);
+        return Ok(None);
     }
-    let capabilities = Capabilities::of_this_build(Vec::new());
-    envelopes
-        .into_iter()
-        .zip(written)
-        .map(|(envelope, written)| {
-            let bytes = written.expect("every envelope was written");
-            let Some(tables) = own_tables(&envelope.plan) else {
-                fragment::not_written(&format!(
-                    "{} a plan with two tables of the same name",
-                    fragment::UNSUPPORTED
-                ));
-                return Ok(envelope);
-            };
-            let round_trip = fragment::round_trip_with(
-                &envelope.plan,
-                || Ok(bytes),
-                |bytes| read_envelope(bytes, tables, &capabilities),
-                write_envelope,
-            )?;
-            Ok(match round_trip {
-                RoundTrip::Read(read) => *read,
-                RoundTrip::Unsupported(_) => envelope,
-            })
-        })
-        .collect()
+    Ok(Some(
+        written
+            .into_iter()
+            .map(|w| w.expect("every envelope was written"))
+            .collect(),
+    ))
 }
 
 impl fragment::HoldsPlan for FragmentEnvelope {
@@ -421,6 +543,13 @@ mod tests {
             fragment: 2,
             copy: 1,
             copies: 3,
+            query: 7,
+            session: SessionSettings {
+                time_zone: Some("Asia/Kolkata".to_string()),
+                calendar: "gregorian".to_string(),
+                disable_timestamptz_casts: false,
+                threads: 2,
+            },
             output: ExchangeContract {
                 exchange: 4,
                 partitioning: ExchangePartitioning::Hash(vec![0]),
@@ -443,6 +572,9 @@ mod tests {
         let read = read_envelope(&bytes, no_tables(), &Capabilities::of_this_build(Vec::new())).unwrap();
         assert_eq!((read.fragment, read.copy, read.copies), (2, 1, 3));
         assert_eq!(read.output, envelope("").output);
+        assert_eq!((read.query, &read.session), (7, &envelope("").session));
+        assert_eq!(read.session.zone().unwrap().unwrap().name, "Asia/Kolkata");
+        assert_eq!(envelope_session(&bytes).unwrap(), read.session);
         assert_eq!(write_envelope(&read).unwrap(), bytes);
     }
 

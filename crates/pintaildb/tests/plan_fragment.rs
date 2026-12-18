@@ -166,6 +166,57 @@ fn fragments_cut_at_exchanges_run_from_their_envelopes() {
 }
 
 #[test]
+fn workers_run_the_envelopes_they_are_sent() {
+    use pintaildb_core::execution::exchange::workers::Workers;
+    use std::sync::Arc;
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i AS id, i % 7 AS g, i % 13 AS v, 'x' || (i % 11) AS s, \
+             to_timestamp(1699999200 + i * 3600) AS ts FROM range(30000) r(i)",
+        )
+        .unwrap();
+    connection.query("LOAD icu").unwrap();
+    connection.query("SET TimeZone = 'Asia/Kolkata'").unwrap();
+    // instants on whole hours of UTC, at half past in Kolkata
+    assert_eq!(
+        rows(&mut connection, "SELECT DISTINCT minute(ts) FROM t"),
+        vec![vec!["30".to_string()]]
+    );
+    let workers = Arc::new(database.local_workers(2, 2));
+    let queries = [
+        "SELECT g, count(*), sum(v), max(s) FROM t GROUP BY g",
+        "SELECT a.g, count(*) FROM t a JOIN t b ON a.id = b.v GROUP BY a.g",
+        "SELECT s, avg(v) FROM t WHERE g IN (1, 2) GROUP BY s",
+        // the session's time zone goes with the envelope
+        "SELECT minute(ts) AS m, count(*) FROM t GROUP BY m",
+    ];
+    for sql in queries {
+        let expected = with_forced_partitions(Some(3), || rows(&mut connection, sql));
+        let sent = workers.envelopes_sent();
+        connection.set_workers(Some(Arc::clone(&workers) as Arc<dyn Workers>));
+        let run = with_forced_partitions(Some(3), || rows(&mut connection, sql));
+        connection.set_workers(None);
+        assert_eq!(run, expected, "{sql}");
+        assert!(workers.envelopes_sent() > sent, "{sql}: the workers ran its fragments");
+    }
+    // a table changed in the open transaction is not the one the workers find: that cut runs here, and sees the change
+    connection.set_workers(Some(Arc::clone(&workers) as Arc<dyn Workers>));
+    connection.query("BEGIN").unwrap();
+    connection
+        .query("INSERT INTO t (id, g, v, s) SELECT i, 100, 1, 'y' FROM range(500) r(i)")
+        .unwrap();
+    let sent = workers.envelopes_sent();
+    let in_transaction = with_forced_partitions(Some(3), || {
+        rows(&mut connection, "SELECT count(*) FROM t WHERE g = 100")
+    });
+    assert_eq!(in_transaction, vec![vec!["500".to_string()]]);
+    assert_eq!(workers.envelopes_sent(), sent);
+    connection.query("COMMIT").unwrap();
+}
+
+#[test]
 fn a_plan_the_format_cannot_hold_runs_as_it_is() {
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
