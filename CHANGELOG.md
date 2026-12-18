@@ -90,6 +90,8 @@
   does: `INSERT INTO t SELECT v.a::BIGINT FROM s` scans `v.a`. Before, it read the whole column of a table or
   Parquet file and took the field out of it (phase 764).
 - `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
+- So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
+  use; before, it read and joined every column of both tables (phase 767).
 - Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
   left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
   (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
