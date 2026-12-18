@@ -1,14 +1,17 @@
 //! GPU kernels of PintailDB for GPUs that share memory with the CPU (`docs/GPU_DESIGN.md`).
 //!
-//! Step G0: Metal on Apple silicon ([`metal`]), and the bit-packed storage format the kernels read ([`bitpack`]),
-//! measured by `examples/g0.rs`. Nothing in the engine uses this crate yet.
+//! Step G0: Metal on Apple silicon (`metal`), Vulkan elsewhere (`vulkan`), and the bit-packed storage format the kernels
+//! read ([`bitpack`]), measured by `examples/g0.rs` and `examples/g0_vulkan.rs`. Nothing in the engine uses this crate
+//! yet.
 //!
-//! `unsafe` is allowed here at the FFI boundary only (`CLAUDE.md` §3): calls into Metal, buffers over memory the
-//! process already has, and reading what the GPU wrote. Everything else is safe Rust.
+//! `unsafe` is allowed here at the FFI boundary only (`CLAUDE.md` §3): calls into Metal and Vulkan, buffers over memory
+//! the process already has, and reading what the GPU wrote. Everything else is safe Rust.
 
 pub mod bitpack;
 #[cfg(target_os = "macos")]
 pub mod metal;
+#[cfg(not(target_os = "macos"))]
+pub mod vulkan;
 
 /// The page size of Apple silicon, a multiple of x86's: GPU buffers over memory the process has start on a page and
 /// cover whole pages.

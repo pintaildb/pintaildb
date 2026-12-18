@@ -17,5 +17,12 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLBuffer", "MTLResource", "MTLAllocation", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLLibrary", "MTLTypes", "MTLGPUAddress", "block2", "objc2-core-foundation"] }
 libc.workspace = true
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+
+[build-dependencies]
+# the Vulkan kernels, WGSL compiled to SPIR-V when the crate is built: no shader compiler needed on any machine
+naga = { version = "31", default-features = false, features = ["wgsl-in", "spv-out"] }
+
 [lints]
 workspace = true
