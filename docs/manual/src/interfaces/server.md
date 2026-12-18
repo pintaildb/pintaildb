@@ -22,13 +22,14 @@ cargo build --release -p pintaildb-server
 target/release/pintaildb-server --help
 ```
 
-The binary has four commands:
+The binary has five commands:
 
 | Command | What it does |
 |---|---|
 | `serve --config <file>` | Loads the configuration and serves its databases. |
 | `hash-password <name> [--database <db>]...` | Reads a password from standard input and prints a `[[users]]` entry for the configuration file. Without `--database`, the user may open every database. |
 | `healthcheck [--config <file>] [--address <host:port>]` | Asks a running server's `/readyz` whether it takes clients; exits 0 if so, 1 if not. |
+| `worker --coordinator <host:port>` | Runs parts of the large queries of a server with a [`[cluster]`](#workers) section. Experimental. |
 | `help` | Prints the help of a command. |
 
 ### Docker
@@ -320,6 +321,51 @@ their own. The Connections section is not offered: the server's credentials for 
 With `trusted_header`, a request from one of `trusted_proxies` that carries the header is logged in as the user it
 names, with no password, if that name is one of `[[users]]` (a user without a password, for token logins, is fine).
 From any other address the header is ignored, so a client can't name itself.
+
+### Workers
+
+This is experimental. A server can send its large queries to worker processes, on its own machine or on others:
+
+```toml
+external_access = true          # queries may read files
+
+[cluster]
+listen = "10.0.0.1:31338"       # where the workers register; default 127.0.0.1:31338
+secret_file = "/etc/pintaildb/cluster-secret"  # 16 characters or more, readable by its owner only
+target_ms = 1000                # queries expected to take longer than this go to the workers
+
+[cluster.tls]                   # needed unless every process is on this machine
+ca = "/etc/pintaildb/cluster-ca.crt"
+cert = "/etc/pintaildb/cluster-server.crt"
+key = "/etc/pintaildb/cluster-server.key"
+```
+
+`external_access` is a key of the top level, so it goes above the first section. Start two or more workers of the same
+version, each with the secret in its environment:
+
+```bash
+PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
+  --coordinator 10.0.0.1:31338 --listen 10.0.0.2:31339 \
+  --tls-ca cluster-ca.crt --tls-cert worker.crt --tls-key worker.key
+```
+
+- **What they run.** Queries of Parquet, CSV and JSON files on S3 and web servers, and of local files when every worker
+  is on the server's machine. A query that reads a table runs on the server. `EXPLAIN` shows which it is, and why.
+- **What they may read.** Workers have no credentials. For each S3 object a query reads, the server signs a URL with the
+  secret of the user's session. It reads that object only, and for 15 minutes; the server sends new ones while the
+  query runs. So the store lets a query read on the workers what it lets the user read. Files on Azure, and those read
+  with a bearer token, an encryption key of yours or a proxy, are read by the server.
+- **TLS.** `[cluster.tls]` is apart from the `[tls]` of the clients. Every process has a certificate, for TLS servers and
+  clients, of a CA that signs for this cluster only: whoever has one, and the secret, is a member. Certificates are for
+  the address each process is called at, or all for one `name` (`--tls-name`).
+- **Limits.** A worker's memory and `--threads` are shared by the queries it runs; the limits of `[limits]` and
+  `[tenants]` on memory hold on the server only. `statement_timeout_ms` and cancel requests stop a query on the
+  workers too.
+- **When a worker dies**, the queries it ran fail, and the next run on those left, or on the server when fewer than two
+  are.
+
+`/metrics` has the workers (`pintaildb_cluster_workers`) and the query parts sent to them
+(`pintaildb_cluster_fragments_total`).
 
 ### Logs, audit log and backups
 

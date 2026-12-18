@@ -688,3 +688,135 @@ fn the_rights_of_a_long_query_are_renewed() {
     // else it shows nothing
     assert!(begun.elapsed() > Duration::from_secs(3), "{:?}", begun.elapsed());
 }
+
+/// A server of databases `one` and `two`, each with a user of its name, that is the coordinator of a cluster.
+async fn server(target_ms: u64) -> (Arc<pintaildb_server::Server>, SocketAddr, Folder) {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new(&format!("server-{target_ms}"));
+    let secret_file = folder.0.join("secret");
+    std::fs::write(&secret_file, secret()).unwrap();
+    std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut text = format!(
+        "listen = \"127.0.0.1:0\"\nplaintext = true\nexternal_access = true\n\
+         [cluster]\nlisten = \"127.0.0.1:0\"\nsecret_file = {secret_file:?}\ntarget_ms = {target_ms}\n"
+    );
+    for name in ["one", "two"] {
+        let (salt, salted) = pintaildb_server::hash_password(name);
+        let hex = pintaildb_server::config::to_hex;
+        text += &format!(
+            "[[users]]\nname = \"{name}\"\nsalt = \"{}\"\nsalted_password = \"{}\"\ndatabases = [\"{name}\"]\n",
+            hex(&salt),
+            hex(&salted)
+        );
+    }
+    let file = folder.0.join("server.toml");
+    std::fs::write(&file, text).unwrap();
+    let config = pintaildb_server::Config::load(&file).unwrap();
+    let listener = tokio::net::TcpListener::bind(config.listen).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = pintaildb_server::Server::new(config).unwrap();
+    tokio::spawn(server.clone().serve(listener));
+    (server, address, folder)
+}
+
+async fn client(address: SocketAddr, name: &str) -> tokio_postgres::Client {
+    let login = format!(
+        "host=127.0.0.1 port={} user={name} password={name} dbname={name}",
+        address.port()
+    );
+    let (client, connection) = tokio_postgres::connect(&login, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+}
+
+async fn ask(client: &tokio_postgres::Client, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    let messages = client.simple_query(sql).await.map_err(|error| {
+        error
+            .as_db_error()
+            .map_or(error.to_string(), |e| e.message().to_string())
+    })?;
+    let mut rows: Vec<Vec<String>> = messages
+        .iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|at| row.get(at).unwrap_or("NULL").to_string())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_each_user() {
+    let files = Folder::new("server-files");
+    let store = object_store();
+    for part in 0..3 {
+        let name = format!("bucket/t/{part}.parquet");
+        store.put(&name, files.parquet(part * 10_000, 10_000));
+    }
+    let (server, address, _folder) = server(100).await;
+    let cluster = server.cluster().unwrap().clone();
+    let [one, two] = [client(address, "one").await, client(address, "two").await];
+    ask(&one, &s3_secret("s", &store, "")).await.unwrap();
+    let wrong = s3_secret("s", &store, "").replace("the-secret-key", "another-key");
+    ask(&two, &wrong).await.unwrap();
+    let sql = "SELECT g, count(*), max(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
+    // without workers it runs here
+    let expected = ask(&one, sql).await.unwrap();
+    assert_eq!(expected.len(), 7);
+    let processes: Vec<WorkerProcess> = (0..2)
+        .map(|_| WorkerProcess::start(cluster.address(), &plain(&secret()), &[]))
+        .collect();
+    let waiting = cluster.clone();
+    let registered = tokio::task::spawn_blocking(move || waiting.wait_for_workers(2, Duration::from_secs(60)));
+    assert!(registered.await.unwrap());
+    // and so it does with them, as this server takes far less than the target for it
+    assert_eq!(ask(&one, sql).await.unwrap(), expected);
+    assert_eq!(cluster.fragments_sent(), 0);
+    // on a machine that is slow enough for the query to miss the target, the workers run it
+    cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
+        scan_bytes_per_second: 1e5,
+        target_seconds: 0.1,
+        ..Default::default()
+    }));
+    ask(&one, "SET explain_output = 'optimized_only'").await.unwrap();
+    let plan = ask(&one, &format!("EXPLAIN {sql}")).await.unwrap().concat().concat();
+    assert_eq!(cluster.fragments_sent(), 0);
+    let read = granted(&store);
+    assert_eq!(ask(&one, sql).await.unwrap(), expected, "{plan}");
+    let sent = cluster.fragments_sent();
+    assert!(sent > 0, "{plan}");
+    assert!(granted(&store) > read);
+    let metrics = server.render_metrics();
+    assert!(metrics.contains("pintaildb_cluster_workers 2\n"), "{metrics}");
+    assert!(metrics.contains(&format!("pintaildb_cluster_fragments_total {sent}\n")));
+    // a user whose secret the store refuses reads nothing, though the workers have just read the files for another
+    let error = ask(&two, sql).await.unwrap_err();
+    assert!(error.contains("403"), "{error}");
+    assert_eq!(cluster.fragments_sent(), sent);
+    // what reads a table runs here, without exchanges
+    ask(
+        &one,
+        "CREATE TABLE names AS SELECT i AS g, 'n' || i AS name FROM range(7) r(i)",
+    )
+    .await
+    .unwrap();
+    let mixed = "SELECT name, count(*) FROM 's3://bucket/t/*.parquet' JOIN names USING (g) GROUP BY name";
+    let plan = ask(&one, &format!("EXPLAIN {mixed}")).await.unwrap().concat().concat();
+    assert!(plan.contains("the workers cannot run this query"), "{plan}");
+    assert_eq!(ask(&one, mixed).await.unwrap().len(), 7);
+    assert_eq!(cluster.fragments_sent(), sent);
+    // without workers again, the server goes on alone
+    drop(processes);
+    let until = Instant::now() + Duration::from_secs(30);
+    while cluster.worker_count() > 0 {
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ask(&one, sql).await.unwrap(), expected);
+    assert_eq!(cluster.fragments_sent(), sent);
+}

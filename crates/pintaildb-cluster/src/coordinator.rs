@@ -19,6 +19,7 @@ use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::exchange::workers::{Work, Workers};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport, InMemoryTransport, is_echo};
 use pintaildb_core::execution::file_system::{StatementFiles, current_file_system, with_file_system};
+use pintaildb_core::optimizer::distribute_cost::ClusterProfile;
 use pintaildb_core::planner::envelope::{build_id, find_files, scanned_paths};
 use pintaildb_core::planner::logical::LogicalOperator;
 use prost::Message;
@@ -90,6 +91,8 @@ pub struct Cluster {
     sent: AtomicUsize,
     /// how long workers may read what they are granted, in seconds
     granted_for: AtomicU64,
+    /// what the cost model plans with ([`Cluster::set_profile`])
+    profile: Mutex<Option<ClusterProfile>>,
     /// the gathers, which this process reads
     transport: Arc<InMemoryTransport>,
 }
@@ -162,12 +165,15 @@ impl Cluster {
             .enable_all()
             .build()
             .map_err(|error| io_error(format!("starting a cluster: {error}")))?;
-        let listener = runtime
-            .block_on(tokio::net::TcpListener::bind(listen))
-            .map_err(|error| io_error(format!("listening on {listen}: {error}")))?;
-        let address = listener
-            .local_addr()
-            .map_err(|error| io_error(format!("listening on {listen}: {error}")))?;
+        let failed = |error: std::io::Error| io_error(format!("listening on {listen}: {error}"));
+        // not bound by a task of the runtime: this may be called on a thread of another, which must not wait for one
+        let listener = std::net::TcpListener::bind(listen).map_err(failed)?;
+        listener.set_nonblocking(true).map_err(failed)?;
+        let address = listener.local_addr().map_err(failed)?;
+        let listener = {
+            let _runtime = runtime.enter();
+            tokio::net::TcpListener::from_std(listener).map_err(failed)?
+        };
         let members = Arc::new(Members::default());
         let service = Service {
             answers: CoordinatorAnswers {
@@ -193,8 +199,16 @@ impl Cluster {
             next_run: AtomicU64::new(0),
             sent: AtomicUsize::new(0),
             granted_for: AtomicU64::new(objects::GRANTED_FOR.as_secs()),
+            profile: Mutex::new(None),
             transport: Arc::new(InMemoryTransport::new()),
         }))
+    }
+
+    /// Lets the cost model send queries to the workers, with `profile` for what each is like and how long a query
+    /// should take; its `nodes` are the workers there are when a query is planned. Without a profile, as at first,
+    /// only the test modes of the distributed planner send them any.
+    pub fn set_profile(&self, profile: Option<ClusterProfile>) {
+        *self.profile.lock() = profile;
     }
 
     /// Where the workers register.
@@ -604,6 +618,13 @@ impl Workers for Cluster {
                 .grants(&members, &objects::remote(scanned_paths(plan).iter()), true)
                 // what it may not read is an error here too
                 .is_ok_and(|grants| grants.is_some_and(|grants| self.all_see_remote(&members, &grants)))
+    }
+
+    fn profile(&self) -> Option<ClusterProfile> {
+        let profile = (*self.profile.lock())?;
+        // one worker would only do what this process can
+        let nodes = self.worker_count();
+        (nodes > 1).then_some(ClusterProfile { nodes, ..profile })
     }
 
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {

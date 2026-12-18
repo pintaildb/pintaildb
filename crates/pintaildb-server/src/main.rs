@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use pintaildb_cluster::{SecurityOptions, TlsFiles};
-use pintaildb_server::config::{LogFormat, LogLevel};
+use pintaildb_server::config::{CLUSTER_SECRET, LogFormat, LogLevel};
 use pintaildb_server::{Config, Server, config};
 use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -38,12 +38,11 @@ enum Command {
         #[arg(long)]
         address: Option<SocketAddr>,
     },
-    /// Runs the fragments of queries that a cluster's coordinator sends (experimental). The secret of the cluster is
-    /// read from the environment variable PINTAILDB_CLUSTER_SECRET. Without TLS, every address has to be a loopback one.
-    // not in the help until a server can be a coordinator
-    #[command(hide = true)]
+    /// Runs parts of the large queries of a server with a [cluster] section, which registers it (experimental). The
+    /// secret of the cluster is read from the environment variable PINTAILDB_CLUSTER_SECRET. Without TLS, every
+    /// address has to be a loopback one.
     Worker {
-        /// Where the coordinator listens for workers.
+        /// Where the server listens for workers: the `listen` of its [cluster].
         #[arg(long)]
         coordinator: SocketAddr,
         /// Where the worker listens; port 0 takes a free one.
@@ -109,9 +108,6 @@ fn main() {
     }
 }
 
-/// The environment variable a worker reads the secret of its cluster from: arguments show in the list of processes.
-const CLUSTER_SECRET: &str = "PINTAILDB_CLUSTER_SECRET";
-
 fn worker(
     coordinator: SocketAddr,
     listen: SocketAddr,
@@ -156,6 +152,14 @@ fn serve(path: &Path) -> Result<(), String> {
             "with TLS"
         };
         tracing::info!("listening on {}, {security}", config.listen);
+        if let Some(cluster) = server.cluster() {
+            tracing::info!("workers register on {}", cluster.address());
+            if !config.external_access {
+                tracing::warn!(
+                    "[cluster] without external_access: workers run queries of files, which SQL may not read"
+                );
+            }
+        }
         let http = match &config.http {
             Some(http) => {
                 let listener = tokio::net::TcpListener::bind(http.listen)

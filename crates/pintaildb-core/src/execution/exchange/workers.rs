@@ -15,6 +15,7 @@ use super::{
 use crate::execution::file_system::{current_file_system, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
 use crate::execution::{create_physical, execute_plan_with};
+use crate::optimizer::distribute_cost::ClusterProfile;
 use crate::planner::envelope::{Capabilities, bind_placeholders, envelope_session, read_envelope};
 use crate::planner::fragment::{TableLookup, without_verification};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator};
@@ -33,6 +34,12 @@ pub trait Workers: Send + Sync + std::fmt::Debug {
     /// planned it (not one changed in the coordinator's open transaction, say), and each file. A cut goes to them only
     /// where they can run every fragment of it.
     fn can_run(&self, plan: &LogicalOperator) -> bool;
+
+    /// What the workers are like, for the cost model to say which queries go to them, and to how many. With none, only
+    /// the test modes (forced exchanges, `PINTAILDB_COST_MODEL`) send them any.
+    fn profile(&self) -> Option<ClusterProfile> {
+        None
+    }
 
     /// Runs the fragments of `work` at once, each on a worker, until each has ended. When one fails, the others stop,
     /// as do the readers of the gather; the first error is the result. `interrupt` is the query's deadline and
