@@ -4,7 +4,7 @@ Status, 2026-12-18: a draft (phase 729). Step G0 is done (phase 731): Metal on t
 built and measured (§12), and both gates are met. Step G1 is done (phase 739): the scan, filter and grouped sums of
 §5.5 run on both backends and match the CPU on every device at hand (§12.2). Step G2 is done (phase 746): the engine
 runs whole aggregates on the GPU with the CPU's results, and is slower than the CPU while the CPU still decodes
-(§12.3). The design covers Apple silicon (Metal) first, then Intel and AMD
+(§12.3). A prototype of kernels compiled for the query puts G3's gate within reach (§12.4). The design covers Apple silicon (Metal) first, then Intel and AMD
 integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
 design leaves open for them. Figures marked *(unverified)* come from vendor pages or memory and need checking before
 anything depends on them.
@@ -468,3 +468,37 @@ time and each caller holds it until its batch is done. What this means for G3:
 Not checked: Linux. The operator's Vulkan side type-checks, but the box did not answer on 2026-12-18, so neither the
 operator nor the new workgroup rule has run there. `pintaildb-core` now depends on `pintaildb-gpu`, which is not
 published; that has to be settled (published, or behind a feature) before this branch can merge.
+
+### 12.4 Before G3: kernels compiled for the query (2026-12-18, phase 746)
+
+A prototype outside this repository (`../gpu-experiment/q1_kernels.swift`) generates Metal source for Q1 and compares
+it with the crate's interpreted kernel, in one process, taking turns on the same made-up rows (Q1's value ranges and
+group shares), each result checked against the CPU. Million rows per second by the GPU's clock, median of 21 runs; a
+second run gave the same from 2^22 rows up, and at 2^18 was about three times slower for every kernel:
+
+| Kernel | 2^18 | 2^20 | 2^22 | 2^24 |
+|---|---|---|---|---|
+| G2's query (flat columns), interpreted | 434 | 479 | 528 | 598 |
+| the same, compiled | 943 | 1058 | 1108 | 1143 |
+| and one `simd_sum` pass in place of a barrier tree per sum | 1254 | 1112 | 1119 | 1151 |
+| and every group's sums masked, with no indexing by the group | 4280 | 3145 | 3772 | 3703 |
+| all of Q1 (filter, both products) over bit-packed columns, compiled, indexed by the group | 882 | 1108 | 1178 | 1251 |
+| the same, masked | 1428 | 1780 | 1917 | 1529 |
+
+- Compiling alone gives 2x. Indexing each thread's sums by the group is the next limit: adding to all four groups
+  under a mask is 3x faster again on flat columns. It costs more with every group, so it suits a handful of them; where
+  it stops paying was not measured.
+- All of Q1 at about 1.5 G rows/s makes about 40 ms for SF10's 60M rows, against 118 ms for the CPU at 8 threads
+  (§12.3). The gate (1.5x) allows 79 ms, so about 40 ms are left for submitting, mapping blocks and reading results.
+  This is worked out from 2^24 rows, not measured at SF10.
+- A kernel never seen before took 24 ms to compile, so compiled kernels have to be kept by the shape of the query, and
+  compiling belongs in the threshold of `gpu = 'auto'`.
+
+In `pt_sf10.db`, written by the C++ baseline, `l_quantity`, `l_extendedprice`, `l_discount`, `l_tax` and `l_shipdate` are all
+`BitPacking`, with no NULLs. `l_returnflag` and `l_linestatus` are `DICT_FSST`: the prototype had them as bit-packed
+numbers, and G3 needs their dictionary codes read on the GPU and mapped to groups. The prototype also used one width per
+column, only the frame-of-reference mode, and memory the GPU had already read.
+
+So G3 starts from generated kernels (MSL from a `Query`'s programs and column sources), with the interpreted one kept
+to check them against. Generating the same for Vulkan needs WGSL compiled at run time, which puts naga in the
+shipped library rather than only in `build.rs`; that is G4's to decide.
