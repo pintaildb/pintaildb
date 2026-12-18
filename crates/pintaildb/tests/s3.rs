@@ -660,10 +660,9 @@ fn the_log_of_a_remote_database_is_cached_on_local_disk() {
     // a copy cut short would replay as a log a crash cut off, without its last rows: it is read again
     let folder = std::fs::read_dir(cache.join("pintaildb_remote_blocks"))
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
     let cached = folder.join("wal");
     let whole = std::fs::read(&cached).unwrap();
     std::fs::write(&cached, &whole[..whole.len() / 2]).unwrap();
