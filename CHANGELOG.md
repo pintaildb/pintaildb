@@ -87,10 +87,10 @@
 
 - Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
   left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
-  (a top-3 per outer row over 20M rows: 109 s to about 0.1 s). A subquery in an aggregate's argument, its FILTER or
+  (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
   ORDER BY, or in GROUP BY is planned as a join under the aggregate, as one in the select list or WHERE already was
-  (`sum(CASE WHEN k IN (SELECT ...) ...)`: a MARK hash join, 5.3 s to about 0.2 s). A POSITIONAL JOIN reads only the
-  columns the query uses and copies whole vectors instead of single values (20M x 20M rows: 16.8 s to about 0.5 s).
+  (`sum(CASE WHEN k IN (SELECT ...) ...)`: a MARK hash join, 5.3 s to under 0.5 s). A POSITIONAL JOIN reads only the
+  columns the query uses and copies whole vectors instead of single values (20M x 20M rows: 16.8 s to under 1 s).
 - Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
   on one thread, and while the build side went to files its threads waited for each other: they now write their own
   rows and join the partitions at once.
