@@ -945,18 +945,29 @@ mod tests {
             })
             .collect();
         let all = dir.join(FOLDER);
-        let mut most = 0;
+        // the bytes there at one moment, and the count: with it locked, nothing is deleted or added meanwhile but the
+        // blocks already on their way. Without the lock, what is seen before it is deleted adds to what replaced it.
+        let look = || {
+            let file = File::open(all.join(SIZE)).ok()?;
+            file.lock().unwrap();
+            Some((Count::of(&all).bytes, Count::read(&file)?.bytes))
+        };
+        // each process may have a block on its way, and the `meta` of its files is not counted
+        let slack = 4 * BLOCK as u64 + 80 * 40;
+        let (mut looks, mut most) = (0, 0);
         while writers.iter_mut().any(|writer| writer.try_wait().unwrap().is_none()) {
-            most = most.max(Count::of(&all).bytes);
+            if let Some((there, counted)) = look() {
+                assert!(counted <= LIMIT, "{counted} counted");
+                assert!(there <= counted + slack, "{there} there, {counted} counted");
+                looks += 1;
+                most = most.max(there);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         for writer in &mut writers {
             assert!(writer.wait().unwrap().success());
         }
-        // each process may have a block on its way, and the `meta` of its files is not counted
-        let slack = 4 * BLOCK as u64 + 80 * 40;
-        assert!(most > LIMIT / 2 && most <= LIMIT + slack, "{most}");
-        let (counted, there) = (shared_count(&dir).unwrap().bytes, Count::of(&all).bytes);
-        assert!(there <= counted + slack, "{there} there, {counted} counted");
+        assert!(most > LIMIT / 2, "{most} at most in {looks} looks");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
