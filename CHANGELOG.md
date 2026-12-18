@@ -50,7 +50,12 @@
   and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
   Several processes may share the folder: `remote_block_cache_max_size` is the limit of all of them together.
 - The server reads its `[s3]` `credentials_file` again when S3 refuses its keys, so session tokens that expire can be
-  replaced without a restart. In Rust, `Database::open_remote_refreshed` does this with a function of your own.
+  replaced without a restart. In Rust, `Database::open_remote_with` does this with a function of your own.
+- The server reads databases on Cloudflare R2, Google Cloud Storage and Azure with sections of their own: `[r2]`,
+  `[gcs]` and `[azure]`. On Azure it can use its managed identity. A credentials file that was replaced is read again
+  when the store refuses the old credentials.
+- `allow_remote_paths = false` keeps the statements of the server's users from Azure paths too. Before, it allowed them.
+- What is wrong with a server's credentials file is said by its line. The message quoted the line, with the key in it.
 - Opening a remote database read-only with keys that the store refuses gives the store's error. It said that the
   database does not exist.
 

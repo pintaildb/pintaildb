@@ -74,7 +74,7 @@ impl FileSystemClient {
     }
 
     fn send(&self, method: Method, url: &str, body: Bytes) -> std::result::Result<Response, RequestFailure> {
-        rest::send(method, url, &[], body, &self.account.credential, &self.account.params)
+        self.account.send(method, url, &[], body)
     }
 
     fn path_url(&self, path: &str) -> String {

@@ -133,8 +133,10 @@ let db = Database::open_remote(
 )?;
 ```
 
-For keys that expire while the database is open, `Database::open_remote_refreshed` also takes a function that gives
-the settings as they are now. It is called when S3 refuses the keys in use.
+`Database::open_remote_with` takes a `RemoteAccess`: the same settings, and optionally a secret (for R2, Google Cloud
+Storage and Azure, which take more from a secret than from settings) and a function that gives the secret as it is
+now. The function is called when the store refuses the keys in use, so keys that expire can be replaced while the
+database is open.
 
 There is no separate configuration object. Change settings with SQL after you connect, as in any other client:
 
