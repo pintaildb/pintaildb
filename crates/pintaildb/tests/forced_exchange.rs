@@ -387,8 +387,8 @@ fn sums_proven_to_fit_run_in_two_phases() {
         }
     }
     // past an int64: `sum` gives the sum; the query's own `sum_no_overflow` fails, though no partition has three rows
-    let sum = "SELECT sum(huge) FROM s WHERE many < 3 AND wide < 0";
-    let own = "SELECT sum_no_overflow(huge) FROM s WHERE many < 3 AND wide < 0";
+    let sum = "SELECT sum(huge) FROM s WHERE many < 3 AND wide < -490000000";
+    let own = "SELECT sum_no_overflow(huge) FROM s WHERE many < 3 AND wide < -490000000";
     let expected = rows(&mut connection, sum);
     assert_eq!(expected, [["12000000000000000000"]]);
     let here = connection.query(own).unwrap_err();
