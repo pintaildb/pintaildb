@@ -376,3 +376,26 @@ fn gathered_sides_spill() {
         }
     }
 }
+
+/// An expression with a subquery is compared by its text, which names the tables it reads and leaves out their rows:
+/// planning a query again once its tables are in memory takes no longer than the first time.
+#[test]
+fn a_table_prints_without_its_rows() {
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    for sql in [
+        "CREATE TABLE big AS SELECT r AS k FROM range(3000000) t(r)",
+        "CREATE TABLE keys AS SELECT r AS k FROM range(1000) t(r)",
+    ] {
+        connection.query(sql).unwrap();
+    }
+    let query = "SELECT sum(CASE WHEN k IN (SELECT k FROM big WHERE k % 2 = 0) THEN 1 ELSE 0 END) FROM keys";
+    let result = connection.query(query).unwrap();
+    assert_eq!(result.value(0, 0).try_to_string().unwrap(), "500");
+    let start = std::time::Instant::now();
+    for _ in 0..3 {
+        connection.query(&format!("EXPLAIN {query}")).unwrap();
+    }
+    // printing the rows takes far longer than planning, also in an optimized build (8 s for 20 million)
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}

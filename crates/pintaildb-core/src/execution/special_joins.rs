@@ -348,46 +348,142 @@ pub struct PhysicalPositionalJoin {
 struct PositionalReader {
     /// from `finalize` on
     rows: Option<ResultCollection>,
-    /// the chunk after `current`
+    /// the chunk after the cursor's
     next: usize,
-    /// the chunk the next right row is in, and its row there
+    cursor: RowCursor,
+}
+
+impl PositionalReader {
+    /// The cursor, and what reads the chunks after its own.
+    fn parts(&mut self) -> (&mut RowCursor, impl FnMut() -> Result<Option<DataChunk>>) {
+        let (rows, next) = (self.rows.as_ref(), &mut self.next);
+        (&mut self.cursor, move || {
+            let Some(rows) = rows.filter(|rows| *next < rows.chunk_count()) else {
+                return Ok(None);
+            };
+            *next += 1;
+            Ok(Some(rows.chunk(*next - 1)?.into_owned()))
+        })
+    }
+}
+
+/// Where a side of a positional join or scan is in its rows, which come in chunks of any size.
+#[derive(Debug, Default)]
+struct RowCursor {
+    /// the chunk the next row is in, and its row there
     current: Option<DataChunk>,
     offset: usize,
 }
 
-impl PositionalReader {
-    /// The chunk with the next right row, and that row in it.
-    fn current(&mut self) -> Result<Option<(&DataChunk, usize)>> {
-        while self.current.as_ref().is_none_or(|chunk| self.offset == chunk.len()) {
-            let Some(rows) = self.rows.as_ref().filter(|rows| self.next < rows.chunk_count()) else {
-                return Ok(None);
-            };
-            self.current = Some(rows.chunk(self.next)?.into_owned());
-            self.next += 1;
+impl RowCursor {
+    /// The rows left of the current chunk, after reading the next one if it has none; 0 at the end of the side.
+    fn rest(&mut self, next: &mut dyn FnMut() -> Result<Option<DataChunk>>) -> Result<usize> {
+        loop {
+            let rest = self.current.as_ref().map_or(0, |chunk| chunk.len() - self.offset);
+            if rest > 0 {
+                return Ok(rest);
+            }
+            pintaildb_common::interrupt::check()?;
             self.offset = 0;
+            self.current = next()?;
+            if self.current.is_none() {
+                return Ok(0);
+            }
         }
-        Ok(self.current.as_ref().map(|chunk| (chunk, self.offset)))
     }
 
-    /// Copies the next right rows into rows `0..count` of `columns` (flat vectors), and NULLs where the right side
-    /// has run out.
-    fn copy_next(&mut self, columns: &mut [Vector], count: usize) -> Result<()> {
-        let mut target = 0;
-        while target < count
-            && let Some((chunk, offset)) = self.current()?
-        {
-            let take = (chunk.len() - offset).min(count - target);
-            for (column, source) in columns.iter_mut().zip(chunk.columns()) {
-                column.copy_range_from(source, offset, take, target, StringCopy::Reference);
+    /// The next `count` rows as columns of `types`, with NULLs where the side has run out. Rows that are a whole
+    /// chunk keep its vectors; others are copied.
+    fn take(
+        &mut self,
+        types: &[LogicalType],
+        count: usize,
+        next: &mut dyn FnMut() -> Result<Option<DataChunk>>,
+    ) -> Result<Vec<Vector>> {
+        let rest = self.rest(next)?;
+        if rest == 0 {
+            return Ok(types.iter().map(|t| Vector::constant_null(t.clone())).collect());
+        }
+        if rest == count && self.offset == 0 {
+            return Ok(self.current.take().expect("rows are left").into_columns());
+        }
+        let mut columns: Vec<Vector> = types.iter().map(|t| Vector::new(t.clone(), count)).collect();
+        let mut filled = 0;
+        while filled < count {
+            let take = self.rest(next)?.min(count - filled);
+            if take == 0 {
+                break;
             }
-            target += take;
+            let chunk = self.current.as_ref().expect("rows are left");
+            for (column, source) in columns.iter_mut().zip(chunk.columns()) {
+                column.copy_range_from(source, self.offset, take, filled, StringCopy::Reference);
+            }
+            filled += take;
             self.offset += take;
         }
         for column in columns.iter_mut() {
-            (target..count).for_each(|row| column.set_null(row, true));
+            (filled..count).for_each(|row| column.set_null(row, true));
         }
-        Ok(())
+        Ok(columns)
     }
+}
+
+/// `PhysicalPositionalScan`: a positional join whose sides are all scans of tables, read side by side by one thread
+/// without gathering either.
+#[derive(Debug)]
+pub struct PhysicalPositionalScan {
+    types: Vec<LogicalType>,
+    /// the scans, which run inside this operator and are no children of it, as in C++
+    tables: Vec<Box<dyn PhysicalOperator>>,
+}
+
+impl PhysicalOperator for PhysicalPositionalScan {
+    fn name(&self) -> &'static str {
+        "POSITIONAL_SCAN"
+    }
+    fn types(&self) -> &[LogicalType] {
+        &self.types
+    }
+    fn is_source(&self) -> bool {
+        true
+    }
+    fn source_state(&self) -> SourceState {
+        let sides: Vec<(SourceState, RowCursor)> = self
+            .tables
+            .iter()
+            .map(|table| (table.source_state(), RowCursor::default()))
+            .collect();
+        Box::new(sides)
+    }
+    fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
+        let sides: &mut Vec<(SourceState, RowCursor)> = state.downcast_mut().expect("positional scan state");
+        let mut count = 0;
+        for (table, (state, cursor)) in self.tables.iter().zip(sides.iter_mut()) {
+            count = count.max(cursor.rest(&mut || table.get_data(state))?);
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        let mut columns = Vec::with_capacity(self.types.len());
+        for (table, (state, cursor)) in self.tables.iter().zip(sides.iter_mut()) {
+            columns.extend(cursor.take(table.types(), count, &mut || table.get_data(state))?);
+        }
+        Ok(Some(DataChunk::from_columns(columns, count)))
+    }
+}
+
+/// The operator of a positional join (`CreatePlan(LogicalPositionalJoin)`).
+pub fn positional_join(types: Vec<LogicalType>, children: Vec<Box<dyn PhysicalOperator>>) -> Box<dyn PhysicalOperator> {
+    if children
+        .iter()
+        .all(|child| matches!(child.name(), "TABLE_SCAN" | "POSITIONAL_SCAN"))
+    {
+        return Box::new(PhysicalPositionalScan {
+            types,
+            tables: children,
+        });
+    }
+    Box::new(PhysicalPositionalJoin::new(types, children))
 }
 
 impl PhysicalPositionalJoin {
@@ -440,12 +536,10 @@ impl PhysicalOperator for PhysicalPositionalJoin {
     }
     fn execute_stateful(&self, input: &DataChunk, _state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
         let count = input.len();
-        let left_width = input.column_count();
-        let right_types = &self.types[left_width..];
-        let mut right: Vec<Vector> = right_types.iter().map(|t| Vector::new(t.clone(), count)).collect();
-        self.right.lock().copy_next(&mut right, count)?;
+        let mut reader = self.right.lock();
+        let (cursor, mut next) = reader.parts();
         let mut columns = input.columns().to_vec();
-        columns.extend(right);
+        columns.extend(cursor.take(&self.types[columns.len()..], count, &mut next)?);
         Ok((DataChunk::from_columns(columns, count), OperatorResult::NeedMoreInput))
     }
     fn has_unmatched_source(&self) -> bool {
@@ -456,18 +550,14 @@ impl PhysicalOperator for PhysicalPositionalJoin {
     }
     fn get_data(&self, _state: &mut SourceState) -> Result<Option<DataChunk>> {
         let mut reader = self.right.lock();
-        let Some((chunk, offset)) = reader.current()? else {
+        let (cursor, mut next) = reader.parts();
+        let rest = cursor.rest(&mut next)?;
+        if rest == 0 {
             return Ok(None);
-        };
-        let rest = chunk.len() - offset;
-        let right = chunk.range(offset, rest);
-        reader.offset += rest;
-        let left_width = self.types.len() - right.column_count();
-        let mut columns: Vec<Vector> = self.types[..left_width]
-            .iter()
-            .map(|t| Vector::constant_null(t.clone()))
-            .collect();
-        columns.extend(right.into_columns());
+        }
+        let (left, right) = self.types.split_at(self.children[0].types().len());
+        let mut columns: Vec<Vector> = left.iter().map(|t| Vector::constant_null(t.clone())).collect();
+        columns.extend(cursor.take(right, rest, &mut next)?);
         Ok(Some(DataChunk::from_columns(columns, rest)))
     }
 }
