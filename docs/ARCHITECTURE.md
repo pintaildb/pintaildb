@@ -165,7 +165,8 @@ error passes because a feature is missing.
   the source with one row, which leaves the source's bindings alone.
 - **ASOF, POSITIONAL and MARK joins** are in `execution/special_joins.rs`. ASOF and MARK work row by row. POSITIONAL
   gathers its right side on all threads (`GatheredSide`, which spills as results do) and copies it beside the left
-  side's chunks; one thread reads the left side, as in C++.
+  side's chunks; one thread reads the left side, as in C++. Two table scans are read side by side by
+  `PhysicalPositionalScan`, which gathers neither.
 - **LATERAL joins** with columns of the left side become delim joins where the right side can be decorrelated
   (`flatten_lateral` in `planner/subquery.rs`); the others run their right side once per row (`LateralJoin`).
   NEAREST is a lateral join with ORDER BY and LIMIT, as in C++.
