@@ -12,10 +12,11 @@
 //!
 //! A query stays on one node when that meets the latency target and its largest hash table or sort fits in a node's
 //! memory. Otherwise it takes the smallest N that meets both; failing that, from the smallest N where the memory fits
-//! it adds nodes while each one still speeds it up by at least `alpha`.
+//! it adds nodes, one or several at once, while they still speed it up by at least `alpha` each.
 //!
 //! The default rates are guesses, not measurements: no cluster runs yet (phase 4). Until then it is on only where a
-//! test or `PINTAILDB_COST_MODEL` asks for it, and "nodes" are the copies of each fragment in one process.
+//! test or `PINTAILDB_COST_MODEL` asks for it, where "nodes" are the copies of each fragment in one process, and where
+//! a connection's workers come with a profile (`Workers::profile`), as those of a server's cluster do.
 
 use super::distribute::{BROADCAST_CAP_BYTES, JoinStrategy, distribute_with, estimated_bytes};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind as K};
@@ -132,6 +133,8 @@ pub enum Reason {
     Target,
     /// no number of nodes meets the target: as many as still pay for themselves
     BestEffort,
+    /// more nodes would pay, but the cluster's workers cannot run the plan (it reads a table, say)
+    OnlyHere,
 }
 
 impl Reason {
@@ -140,6 +143,7 @@ impl Reason {
             Self::OneNode => "one node meets the target",
             Self::Target => "fewest nodes that meet the target",
             Self::BestEffort => "target out of reach: nodes while each pays",
+            Self::OnlyHere => "the workers cannot run this query",
         }
     }
 }
@@ -172,8 +176,13 @@ pub fn take_last_choice() -> Option<Choice> {
 }
 
 /// The nodes `plan` runs on, with `profile`, and `plan` with the exchanges for them: as it is on one node. Its
-/// operators should have estimates ([`crate::optimizer::join_order::stamp_estimates`]).
-pub fn plan_nodes(plan: LogicalOperator, profile: &ClusterProfile) -> (LogicalOperator, Choice) {
+/// operators should have estimates ([`crate::optimizer::join_order::stamp_estimates`]). `takes` says whether the nodes
+/// can run the plan for them; where they can't, it stays on one.
+pub fn plan_nodes(
+    plan: LogicalOperator,
+    profile: &ClusterProfile,
+    takes: impl FnOnce(&LogicalOperator) -> bool,
+) -> (LogicalOperator, Choice) {
     let strategy = JoinStrategy::Cap(BROADCAST_CAP_BYTES);
     let one = estimate(&plan, 1, profile);
     let mut estimates = vec![one];
@@ -190,7 +199,12 @@ pub fn plan_nodes(plan: LogicalOperator, profile: &ClusterProfile) -> (LogicalOp
             }
         }
     }
-    let (at, reason) = choose(&estimates, profile);
+    let (mut at, mut reason) = choose(&estimates, profile);
+    if let Some(distributed) = &plans[at]
+        && !takes(distributed)
+    {
+        (at, reason) = (0, Reason::OnlyHere);
+    }
     let choice = Choice {
         nodes: estimates[at].nodes,
         reason,
@@ -213,12 +227,14 @@ pub fn choose(estimates: &[Estimate], profile: &ClusterProfile) -> (usize, Reaso
     }
     // from the fewest nodes that hold the query, more while one more is worth it
     let mut at = estimates.iter().position(fits).unwrap_or(estimates.len() - 1);
-    while let Some(next) = estimates.get(at + 1) {
-        let speedup = estimates[at].seconds / next.seconds - 1.0;
-        if speedup < profile.alpha {
-            break;
-        }
-        at += 1;
+    // (several at once where one alone doesn't: the second node can cost more than it brings, as an aggregate then
+    // has two phases)
+    let pays = |from: usize, to: usize| {
+        let speedup = estimates[from].seconds / estimates[to].seconds - 1.0;
+        speedup > 0.0 && speedup >= profile.alpha * (to - from) as f64
+    };
+    while let Some(next) = (at + 1..estimates.len()).find(|&next| pays(at, next)) {
+        at = next;
     }
     (at, Reason::BestEffort)
 }
@@ -375,6 +391,15 @@ mod tests {
         assert_eq!(
             choose(&[at(1, 5.0, 10.0), at(2, 4.0, 5.0), at(3, 3.8, 4.0)], &profile),
             (1, Reason::BestEffort)
+        );
+        // out of reach: the second node alone costs more than it brings, but with a third they pay for both
+        assert_eq!(
+            choose(&[at(1, 9.0, 10.0), at(2, 9.5, 5.0), at(3, 6.5, 4.0)], &profile),
+            (2, Reason::BestEffort)
+        );
+        assert_eq!(
+            choose(&[at(1, 9.0, 10.0), at(2, 9.5, 5.0), at(3, 8.0, 4.0)], &profile),
+            (0, Reason::BestEffort)
         );
         // out of reach, and only 3 nodes hold it
         assert_eq!(

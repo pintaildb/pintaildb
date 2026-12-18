@@ -82,6 +82,8 @@ pub struct Server {
     audit: Option<Arc<audit::AuditLog>>,
     /// the token logins of `config.oidc`
     oidc: Option<Arc<oidc::Verifier>>,
+    /// `[cluster]`: the workers that large queries go to
+    cluster: Option<Arc<pintaildb_cluster::Cluster>>,
     /// whether the tasks of the server's own (fetching `[oidc]` keys) were started
     background: std::sync::Once,
     /// the quotas of `config.tenants` that hold sessions and queries, by database
@@ -164,6 +166,7 @@ impl Server {
             .transpose()?
             .map(Arc::new);
         let oidc = config.oidc.as_ref().map(oidc::Verifier::new).transpose()?.map(Arc::new);
+        let cluster = config.cluster.as_ref().map(start_cluster).transpose()?;
         let semaphore = |permits: Option<usize>| permits.map(|permits| Arc::new(Semaphore::new(permits)));
         let tenants = config
             .tenants
@@ -195,6 +198,7 @@ impl Server {
             flight_sessions: Mutex::default(),
             audit,
             oidc,
+            cluster,
             background: std::sync::Once::new(),
             tenants,
             users: std::sync::RwLock::new(config.users.clone().into()),
@@ -306,6 +310,11 @@ impl Server {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The workers of `[cluster]`, if the server has the section.
+    pub fn cluster(&self) -> Option<&Arc<pintaildb_cluster::Cluster>> {
+        self.cluster.as_ref()
     }
 
     /// Starts the server's own tasks, once, on the runtime that serves it: fetching the keys of `[oidc]
@@ -516,6 +525,9 @@ impl Server {
         if !settings.is_empty() {
             database.connect()?.query(&settings.join("; "))?;
         }
+        if let Some(cluster) = &self.cluster {
+            database.set_workers(Some(cluster.clone()));
+        }
         let database = Arc::new(database);
         databases.insert(name.to_string(), database.clone());
         Ok(database)
@@ -633,6 +645,10 @@ impl Server {
             uptime: self.started.elapsed(),
             memory,
             remote,
+            cluster: self
+                .cluster
+                .as_ref()
+                .map(|cluster| (cluster.worker_count(), cluster.fragments_sent())),
         })
     }
 
@@ -739,6 +755,17 @@ impl Server {
         }
         report
     }
+}
+
+/// The cluster of `[cluster]`, listening for its workers.
+fn start_cluster(config: &config::Cluster) -> Result<Arc<pintaildb_cluster::Cluster>, String> {
+    let cluster = pintaildb_cluster::Cluster::listen(config.listen, &config.security()?)
+        .map_err(|error| format!("[cluster]: {}", error.message))?;
+    cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
+        target_seconds: config.target_ms as f64 / 1e3,
+        ..Default::default()
+    }));
+    Ok(cluster)
 }
 
 /// The salt and SCRAM-SHA-256 salted password of `password`, as a `[[users]]` entry of the configuration holds them.

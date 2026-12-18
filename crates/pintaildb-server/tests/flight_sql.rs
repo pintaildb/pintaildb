@@ -29,6 +29,7 @@ fn config() -> Config {
         shutdown_grace_ms: 5_000,
         log: Default::default(),
         backup: None,
+        cluster: None,
         remote_block_cache: None,
         audit: None,
         tenants: Default::default(),

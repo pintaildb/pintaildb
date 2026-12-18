@@ -84,6 +84,8 @@ pub struct Gauges {
     pub memory: Vec<DatabaseMemory>,
     /// what the remote file systems of each open database did, by its name
     pub remote: Vec<(String, std::sync::Arc<pintaildb::RemoteStats>)>,
+    /// the workers of `[cluster]` now, and the fragments sent to them
+    pub cluster: Option<(usize, usize)>,
 }
 
 /// One of a database's remote counters, by its label.
@@ -240,6 +242,20 @@ impl Metrics {
             "Queries waiting for their turn now.",
             &one(self.queued.load(Ordering::Relaxed).max(0).to_string()),
         );
+        if let Some((workers, fragments)) = gauges.cluster {
+            metric(
+                "pintaildb_cluster_workers",
+                "gauge",
+                "Workers of [cluster] heard of lately.",
+                &one(workers.to_string()),
+            );
+            metric(
+                "pintaildb_cluster_fragments_total",
+                "counter",
+                "Fragments of queries sent to the workers.",
+                &one(fragments.to_string()),
+            );
+        }
         let per_database = |value: fn(&DatabaseMemory) -> Option<u64>| -> Vec<(String, String)> {
             gauges
                 .memory
@@ -389,6 +405,7 @@ mod tests {
             uptime: Duration::from_secs(3),
             memory: Vec::new(),
             remote: Vec::new(),
+            cluster: None,
         }
     }
 

@@ -184,10 +184,27 @@ pub(crate) fn create_exchange(
     })
 }
 
+/// Whether `workers` can run all that `plan` splits: the cut of each of its gathers ([`create_exchange`]).
+pub(crate) fn workers_take(workers: &dyn Workers, plan: &LogicalOperator) -> bool {
+    let LogicalOperatorKind::Exchange { partitioning, .. } = &plan.kind else {
+        return plan.children.iter().all(|child| workers_take(workers, child));
+    };
+    let region = match partitioning {
+        ExchangePartitioning::Gather => plan.children[0].clone(),
+        _ => plan.clone(),
+    };
+    match crate::planner::envelope::cut(region) {
+        Cut::Whole(_) => true,
+        Cut::Fragments(cut) => to_workers(workers, &cut.fragments).is_some(),
+    }
+}
+
 /// The fragments of a cut, for `workers` to run: none where the workers cannot run one of them, the format cannot
 /// hold them, or they share rows ([`crate::planner::envelope::write_cut`]).
 fn to_workers(workers: &dyn Workers, envelopes: &[FragmentEnvelope]) -> Option<Vec<WorkFragment>> {
-    if !envelopes.iter().all(|envelope| workers.can_run(&envelope.plan)) {
+    // the copies of a fragment read the same files
+    let mut first = envelopes.iter().filter(|envelope| envelope.copy == 0);
+    if !first.all(|envelope| workers.can_run(&envelope.plan)) {
         return None;
     }
     let written = crate::planner::envelope::write_cut(envelopes).ok()??;
