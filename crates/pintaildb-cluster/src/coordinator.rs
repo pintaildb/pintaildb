@@ -1,12 +1,13 @@
 //! The coordinator's side of a cluster: the workers that registered, and the runs it sends them.
 
 use crate::io_error;
+use crate::objects;
 use crate::security::{Security, SecurityOptions};
 use crate::service::{Answers, FrameStream, Peer, Service, is_gone, reason};
 use crate::stream::{WAIT_SLICE, pump};
 use crate::wire::{
-    HEARTBEAT, Heartbeat, HeartbeatAnswer, Input, Outcome, Output, PING, REGISTER, RUN, Register, Registered, Run,
-    RunFragment, StreamTicket,
+    HEARTBEAT, Heartbeat, HeartbeatAnswer, Input, LOOK, Look, Looked, Outcome, Output, PING, REGISTER, RUN, Register,
+    Registered, Run, RunFragment, Seen, StreamTicket,
 };
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -17,10 +18,10 @@ use pintaildb_common::interrupt::{self, InterruptState};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::exchange::workers::{Work, Workers};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport, InMemoryTransport, is_echo};
-use pintaildb_core::planner::envelope::{build_id, scanned_paths};
+use pintaildb_core::planner::envelope::{build_id, find_files, scanned_paths};
 use pintaildb_core::planner::logical::LogicalOperator;
 use prost::Message;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,15 +56,28 @@ impl Failed {
     }
 }
 
+/// How long a look at remote files may take, and how long what it found holds: that a worker sees them as this process
+/// does, and that it doesn't.
+const LOOK_ENDS: Duration = Duration::from_secs(10);
+const SAME_HOLDS: Duration = Duration::from_secs(30);
+const OTHER_HOLDS: Duration = Duration::from_secs(5);
+
 /// How long a failure that only repeats another worker's waits for that one to say why.
 const CAUSE_ARRIVES: Duration = Duration::from_secs(5);
 
 /// The workers that registered with this process, which the fragments of its queries run on: a connection is given
 /// them with `Connection::set_workers`. Copy `i` of each fragment runs on worker `i` modulo their number. They are
 /// processes of their own, so they run only cuts that read no tables, and no files but those they see as this process
-/// does: regular files on this machine, for now, by an absolute path or from the same working directory. Once a worker
-/// that is called at another address than a loopback one has registered, it may be on another machine, so no cut that
-/// reads files goes to the workers.
+/// does:
+///
+/// - Files of object stores and web servers, which each worker reads with its own credentials
+///   ([`crate::WorkerOptions::init`]), not those of the session. A query goes to the workers if each of them finds, of
+///   a file of every bucket or host it reads, the version this process does.
+/// - Regular files on this machine, by an absolute path or from the same working directory, as long as every worker is
+///   called at a loopback address: another may be on another machine.
+///
+/// Only one file of a bucket is compared, and nothing checks that the session may read the others. So the workers'
+/// credentials should read no more than every user of this process may.
 #[derive(Debug)]
 pub struct Cluster {
     /// none once the cluster is dropped
@@ -84,6 +98,23 @@ struct Members {
     workers: Mutex<BTreeMap<String, Member>>,
     /// told of each worker that registers
     registered: Condvar,
+    /// what the workers were last found to see of remote files, by address and path
+    looked: Mutex<HashMap<(String, String), LastLook>>,
+}
+
+#[derive(Debug, Clone)]
+struct LastLook {
+    /// as this process saw the file then
+    here: Seen,
+    /// whether the worker saw the same
+    same: bool,
+    at: Instant,
+}
+
+impl LastLook {
+    fn holds(&self) -> bool {
+        self.at.elapsed() < if self.same { SAME_HOLDS } else { OTHER_HOLDS }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,8 +229,109 @@ impl Cluster {
         self.sent.load(Ordering::Relaxed)
     }
 
-    /// Whether each of `members` sees every file of `paths` as this process does.
-    fn all_see<'a>(&self, members: &BTreeMap<String, Member>, mut paths: impl Iterator<Item = &'a String>) -> bool {
+    /// Whether each of `members` sees the remote files of `paths` as this thread's statement does, by a sample of each
+    /// bucket or host, which those that did not lately are asked to open.
+    fn all_see_remote(&self, members: &BTreeMap<String, Member>, paths: &[String]) -> bool {
+        let Some(samples) = objects::samples(paths.iter()) else {
+            return false;
+        };
+        if samples.is_empty() {
+            return true;
+        }
+        if !objects::one_secret_each(paths.iter()) {
+            return false;
+        }
+        let here: Vec<(&str, &str, Seen)> = samples
+            .iter()
+            .map(|(&place, &path)| (place, path, objects::look(path)))
+            .collect();
+        if here.iter().any(|(_, _, seen)| !seen.error.is_empty()) {
+            return false;
+        }
+        let key = |address: &String, path: &str| (address.clone(), path.to_string());
+        let asked: Vec<(String, Peer)> = {
+            let looked = self.members.looked.lock();
+            let knows = |address: &String, path: &str, seen: &Seen| {
+                looked
+                    .get(&key(address, path))
+                    .is_some_and(|last| last.holds() && last.here == *seen)
+            };
+            let asked = members
+                .iter()
+                .filter(|(address, _)| !here.iter().all(|(_, path, seen)| knows(address, path, seen)));
+            asked
+                .map(|(address, member)| (address.clone(), member.peer.clone()))
+                .collect()
+        };
+        if !asked.is_empty() {
+            let look = Look {
+                paths: here.iter().map(|(_, path, _)| path.to_string()).collect(),
+            };
+            // asked on the cluster's runtime, waited for on this thread, which may belong to another runtime
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let runtime = self
+                .runtime
+                .as_ref()
+                .expect("a cluster has a runtime until it is dropped");
+            for (address, peer) in asked {
+                let (look, sender) = (look.clone(), sender.clone());
+                runtime.spawn(async move {
+                    let answer = tokio::time::timeout(LOOK_ENDS, peer.act::<Looked>(LOOK, &look)).await;
+                    let _ = sender.send((address, answer));
+                });
+            }
+            drop(sender);
+            for (address, answer) in receiver {
+                let files = match answer {
+                    Ok(Ok(answer)) if answer.files.len() == here.len() => answer.files,
+                    _ => {
+                        tracing::warn!("the worker at {address} did not say what it sees of remote files");
+                        return false;
+                    }
+                };
+                let mut looked = self.members.looked.lock();
+                looked.retain(|_, last| last.at.elapsed() < SAME_HOLDS * 10);
+                for ((place, path, seen), there) in here.iter().zip(files) {
+                    let same = objects::same(seen, &there);
+                    if !same {
+                        // not the path, nor an error that may quote it: a URL can carry a signature
+                        let why = if there.error.is_empty() {
+                            "finds another version of a file"
+                        } else {
+                            "cannot open a file"
+                        };
+                        tracing::warn!("the worker at {address} {why} of {place}: queries that read it run here");
+                    }
+                    let last = LastLook {
+                        here: seen.clone(),
+                        same,
+                        at: Instant::now(),
+                    };
+                    looked.insert(key(&address, path), last);
+                }
+            }
+        }
+        self.all_saw(members, paths.iter())
+    }
+
+    /// Whether each of `members` was found to see the remote files of `paths` as this process does.
+    fn all_saw<'a>(&self, members: &BTreeMap<String, Member>, paths: impl Iterator<Item = &'a String>) -> bool {
+        let Some(samples) = objects::samples(paths) else {
+            return false;
+        };
+        let looked = self.members.looked.lock();
+        members.keys().all(|address| {
+            samples.values().all(|path| {
+                looked
+                    .get(&(address.clone(), path.to_string()))
+                    .is_some_and(|last| last.same)
+            })
+        })
+    }
+
+    /// Whether each of `members` sees every file of `paths` that is not remote as this process does.
+    fn all_see<'a>(&self, members: &BTreeMap<String, Member>, paths: impl Iterator<Item = &'a String>) -> bool {
+        let mut paths = paths.filter(|path| !is_remote(path));
         let here = members.values().all(|member| member.here);
         let same_directory = members.values().all(|member| member.directory == self.directory);
         paths.all(|path| here && seen_by_workers(path, same_directory))
@@ -375,7 +507,15 @@ impl Workers for Cluster {
             return false;
         }
         let members = self.members.alive();
-        !members.is_empty() && self.all_see(&members, scanned_paths(plan).iter())
+        let paths = scanned_paths(plan);
+        if members.is_empty() || !self.all_see(&members, paths.iter()) {
+            return false;
+        }
+        if !paths.iter().any(|path| is_remote(path)) {
+            return true;
+        }
+        // a listing that fails does so again where the scan asks for its files
+        find_files(plan).is_ok() && self.all_see_remote(&members, &scanned_paths(plan))
     }
 
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
@@ -384,9 +524,10 @@ impl Workers for Cluster {
             .as_ref()
             .expect("a cluster has a runtime until it is dropped");
         let members = self.members.alive();
+        let files = || work.fragments.iter().flat_map(|fragment| &fragment.files);
         let result = if members.is_empty() {
             Err(Error::new(ErrorKind::Connection, "the cluster has no workers left"))
-        } else if !self.all_see(&members, work.fragments.iter().flat_map(|fragment| &fragment.files)) {
+        } else if !self.all_see(&members, files()) || !self.all_saw(&members, files()) {
             // one came since the query was planned; elsewhere, the same path may be another file
             Err(Error::new(
                 ErrorKind::Connection,
@@ -415,11 +556,9 @@ impl Drop for Cluster {
     }
 }
 
-/// Whether workers on this machine see `path` as this process does: a file of its file system, not one of a service,
-/// whose credentials they don't have, nor a pipe or a device, which gives its bytes only once.
+/// Whether workers on this machine see `path` as this process does: a regular file of its file system, not a pipe or a device, which gives its bytes only once.
 fn seen_by_workers(path: &str, same_directory: bool) -> bool {
-    !is_remote(path)
-        && (same_directory || Path::new(path).is_absolute())
+    (same_directory || Path::new(path).is_absolute())
         && (has_glob(path) || std::fs::metadata(path).is_ok_and(|file| file.is_file()))
 }
 
@@ -487,6 +626,11 @@ impl CoordinatorAnswers {
             heard: Instant::now(),
         };
         tracing::info!("a worker registered: {address}, {} threads", register.threads);
+        // it may have started again, with other credentials
+        self.members
+            .looked
+            .lock()
+            .retain(|(address, _), _| *address != register.address);
         self.members.workers.lock().insert(register.address, member);
         self.members.registered.notify_all();
         Ok(Registered {
@@ -517,7 +661,6 @@ mod tests {
         assert!(seen_by_workers(here, false));
         assert!(seen_by_workers("Cargo.toml", true));
         assert!(!seen_by_workers("Cargo.toml", false));
-        assert!(!seen_by_workers("s3://bucket/a.parquet", true));
         assert!(!seen_by_workers("/dev/null", true));
         assert!(!seen_by_workers("/no/such/file.parquet", true));
     }

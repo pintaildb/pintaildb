@@ -86,6 +86,12 @@
 
 ### Performance
 
+- Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
+  left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
+  (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
+  ORDER BY, or in GROUP BY is planned as a join under the aggregate, as one in the select list or WHERE already was
+  (`sum(CASE WHEN k IN (SELECT ...) ...)`: a MARK hash join, 5.3 s to under 0.5 s). A POSITIONAL JOIN reads only the
+  columns the query uses and copies whole vectors instead of single values (20M x 20M rows: 16.8 s to under 1 s).
 - Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
   on one thread, and while the build side went to files its threads waited for each other: they now write their own
   rows and join the partitions at once.
@@ -466,6 +472,15 @@
 
 ### Fixes
 
+- A correlated subquery in an ON clause whose own FROM has a subquery that filters a column of the outer query
+  (`EXISTS (SELECT 1 FROM b JOIN (SELECT a.i AS c WHERE a.i > 1) s ON b.k = s.c)`) no longer fails with "Attempted
+  to execute an unresolved column reference".
+- LATERAL joins and POSITIONAL joins keep the side they gather in a temporary file past the memory limit, instead of
+  failing at about 2 GiB.
+- `INSERT INTO t SELECT ... FROM t WHERE ...` no longer fails with `INTERNAL Error: index out of bounds` when the
+  rows of `t` are still in the database file. The filtered scan looked up the table's row groups again for each one it
+  read, and found those the INSERT had added meanwhile; it now reads the rows the table had when the scan started
+  (phase 756).
 - A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
   of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
   Each join puts its columns under new names when it compresses them; the operators above now read the last join's
