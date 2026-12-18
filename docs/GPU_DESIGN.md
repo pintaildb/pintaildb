@@ -2,7 +2,9 @@
 
 Status, 2026-12-18: a draft (phase 729). Step G0 is done (phase 731): Metal on the laptop and Vulkan on the box are
 built and measured (§12), and both gates are met. Step G1 is done (phase 739): the scan, filter and grouped sums of
-§5.5 run on both backends and match the CPU on every device at hand (§12.2). It covers Apple silicon (Metal) first, then Intel and AMD
+§5.5 run on both backends and match the CPU on every device at hand (§12.2). Step G2 is done (phase 746): the engine
+runs whole aggregates on the GPU with the CPU's results, and is slower than the CPU while the CPU still decodes
+(§12.3). The design covers Apple silicon (Metal) first, then Intel and AMD
 integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its own memory) are out of scope: §10 says what the
 design leaves open for them. Figures marked *(unverified)* come from vendor pages or memory and need checking before
 anything depends on them.
@@ -219,7 +221,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 |---|---|---|---|
 | **G0** | Redo the experiment from Rust: `objc2-metal` on the laptop, `ash` on the box's iGPU and on lavapipe. Measure bandwidth, dispatch latency, the cost of `newBufferWithBytesNoCopy` and of a Vulkan import, and a kernel that decodes bit-packed blocks | laptop, box | Rust reaches the Swift numbers on Metal (**met**, §12); Vulkan gives right answers on both box devices (**met**: RADV, lavapipe and the NVIDIA card, §12) |
 | **G1** | `pintaildb-gpu`: backends, registered regions, the kernels of §5.5 on flat typed buffers; tests against the CPU | laptop, box | every kernel matches the CPU on random inputs and edge cases (**met**: M1 Pro, RADV, lavapipe and the NVIDIA card, §12.2) |
-| **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results |
+| **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results (**done**: results the same, 1.2–4.4x slower than the CPU, §12.3) |
 | **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why |
 | **G4** | Vulkan: the buffer manager's block provider (§5.2), the same operator on Linux and Windows | box (RADV, lavapipe) | right answers; times recorded but not a gate, as the box's iGPU is small |
 | **G5** | Wider coverage: NULLs (validity bitmaps), more types, hash GROUP BY with a table in device memory (the experiment's `group_global`) for groups the perfect hash does not cover | laptop, box | each piece gains on the laptop or is not merged |
@@ -407,4 +409,62 @@ kept mappings would need theirs kept too to save it on reuse). That is G3's to b
 Still open:
 
 - A quiet laptop rerun of the numbers above (`tpch-timing` rules: load below 2).
-- Timing the G1 kernels on whole queries: G2 does that, with the operator.
+
+### 12.3 G2: the operator, fed by the CPU scan (2026-12-18, phase 746)
+
+`PhysicalGpuAggregate` (`pintaildb-core/src/execution/gpu_aggregate.rs`, `GPU_AGGREGATE` in plans) takes the place of
+an aggregate when `PINTAILDB_GPU=force` and the GPU can run all of it. `SET gpu` (§7) is not there yet. The pipeline
+below is the CPU's; each thread copies the columns the aggregates read into a region it keeps for the query, and
+sends 2^18 rows at a time.
+
+It is planned for one grouping set whose groups are none or a perfect hash's, with `count(*)`, `count` of a column,
+and sums of integer and decimal `+`, `-`, `*` and widening casts. Everything else stays on the CPU. Points the design
+had left open:
+
+- **Overflow.** A sum must carry the optimizer's proof that it fits 64 bits (`proven_no_overflow`). The proof is the
+  rows times the largest magnitude, so it holds for any part of the rows, and no partial can overflow. The name
+  `sum_no_overflow` alone is not enough, as a query may call that function itself. Tables without that proof (empty,
+  all NULL, or no statistics) stay on the CPU.
+- **Groups.** Q1's 4 groups are in 2^11 perfect hash slots, more than the kernel's table holds with Q1's sums. Each
+  thread numbers the groups as it meets them, and the GPU gets the numbers. A batch with more groups than the table
+  holds is added up on the CPU by `Query::reference`, which is right but slow.
+- **NULLs.** A batch with NULLs in a column gets a validity column of 0 and 1 that the sums are multiplied by.
+- **Workgroups.** The kernel ran 1024 workgroups for any batch, so 2^18 rows gave each GPU thread one row and the
+  cost was all in reducing the sums. Workgroups now have 16 rows a thread (`ROWS_PER_THREAD`): Q1's kernel over 2^18
+  rows went from 2.0 to 0.63 ms (417 M rows/s; about 490 M at 2^20), Q6's from 0.59 to 0.19 ms.
+  Those are from one sweep in one process; a later run on its own, at load 49, took 1.5 and 0.47 ms for this batch
+  size and the same 8.6 ms for 2^22 rows, so short batches vary a lot.
+
+`pintaildb-main/tests/gpu_aggregate.rs` runs the same queries both ways and checks from the plan which ran on the GPU.
+Q1 and Q6 give the CPU's results at SF1 and SF10. Times on the M1 Pro in ms, the median of the queries after the first
+in a shell, the same build both ways (one-minute load 18 falling to 12, as other sessions' builds had
+just ended, so not yet a quiet laptop; the rounds agreed closely at SF1, less so at SF10):
+
+| Query | Threads | CPU | GPU | GPU / CPU |
+|---|---|---|---|---|
+| Q1 SF1 | 8 | 14 | 62 | 4.4 |
+| Q1 SF1 | 1 | 64 | 155 | 2.4 |
+| Q6 SF1 | 8 | 3 | 10 | 3.3 |
+| Q6 SF1 | 1 | 10 | 12 | 1.2 |
+| Q1 SF10 | 8 | 118 | 377 | 3.2 |
+| Q1 SF10 | 1 | 702 | 1706 | 2.4 |
+| Q6 SF10 | 8 | 32 | 46 | 1.4 |
+| Q6 SF10 | 1 | 107 | 135 | 1.3 |
+
+The first query of a process also pays 60–100 ms more at SF1, most likely for opening the device and compiling the
+kernels.
+
+Where Q1's time goes at SF1 (a traced build, under load): the GPU computes for 37–47 ms, the calls around it take
+70–95 ms, and at 8 threads the threads together wait about 500 ms for each other, as the device takes one batch at a
+time and each caller holds it until its batch is done. What this means for G3:
+
+- Decoding on the GPU removes the CPU's scan and the copy, but not the waiting: batches have to overlap (several
+  command buffers in flight, the next one filled while the last runs).
+- At about 490 M rows/s, Q1's 60M rows at SF10 need about 120 ms in this kernel, which is what the CPU takes for the
+  whole query. The gate asks for 1.5x faster, so the programs have to be compiled into kernels rather than
+  interpreted op by op, or the gate cannot be met on Q1. That is cheap to try first, with `examples/g2_kernel.rs`.
+- Opening the device has to happen outside the first query, or the compiled kernels have to be cached.
+
+Not checked: Linux. The operator's Vulkan side type-checks, but the box did not answer on 2026-12-18, so neither the
+operator nor the new workgroup rule has run there. `pintaildb-core` now depends on `pintaildb-gpu`, which is not
+published; that has to be settled (published, or behind a feature) before this branch can merge.

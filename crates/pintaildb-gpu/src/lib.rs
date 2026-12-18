@@ -9,6 +9,7 @@
 //! the process already has, and reading what the GPU wrote. Everything else is safe Rust.
 
 pub mod bitpack;
+pub mod device;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod query;
@@ -31,4 +32,16 @@ pub fn page_aligned<T: Copy + Default>(len: usize) -> (Vec<T>, usize, usize) {
     let offset = vec.as_ptr().align_offset(PAGE);
     assert!(offset < per_page, "a page of slack holds the offset");
     (vec, offset, rounded)
+}
+
+#[cfg(test)]
+mod send {
+    /// The engine keeps the GPU in a static and regions in threads' states.
+    #[test]
+    fn the_gpu_and_regions_go_between_threads() {
+        fn sync<T: Sync + Send>() {}
+        fn send<T: Send>() {}
+        sync::<crate::device::Gpu>();
+        send::<crate::device::Region>();
+    }
 }

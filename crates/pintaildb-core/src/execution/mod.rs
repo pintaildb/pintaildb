@@ -20,6 +20,7 @@ pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
 pub mod glob_scan;
+pub mod gpu_aggregate;
 pub mod group_table;
 pub mod gzip_writer;
 pub mod interrupt;
@@ -935,6 +936,19 @@ fn physical_of(
                 ))
             }
             None => {
+                // `PINTAILDB_GPU=force`: a GPU adds up the aggregates it can run whole (`gpu_aggregate.rs`)
+                let (types, groups, aggregates, children) = if gpu_aggregate::forced()
+                    && grouping_sets.len() <= 1
+                    && grouping_functions.is_empty()
+                    && !partitioned
+                {
+                    match gpu_aggregate::plan(types, groups, aggregates, perfect_hash.as_deref(), children) {
+                        Ok(gpu) => return gpu,
+                        Err(back) => (back.types, back.groups, back.aggregates, back.children),
+                    }
+                } else {
+                    (types, groups, aggregates, children)
+                };
                 let mut aggregate =
                     PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
                 aggregate.perfect_hash = perfect_hash;

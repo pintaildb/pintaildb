@@ -27,6 +27,9 @@ use crate::bitpack::{GROUP_ROWS, GroupRef};
 pub const THREADS: u32 = 256;
 /// The most workgroups `aggregate` runs: each adds up its share of the rows, a grid stride apart.
 pub const MAX_WORKGROUPS: u32 = 1024;
+/// The rows each thread adds up before a small batch gets more workgroups: a workgroup's sums cost the same to reduce
+/// however few its rows (Q1 over 2^18 rows on an M1 Pro: 2.0 ms at 1 row a thread, 0.63 ms at 16, 0.92 ms at 64).
+pub const ROWS_PER_THREAD: u32 = 16;
 /// The deepest a program's stack may be.
 pub const MAX_STACK: usize = 8;
 /// Groups times aggregates up to which each thread keeps its own sums (a handful of groups: TPC-H Q1 has 4 times 6).
@@ -163,7 +166,7 @@ pub struct Program(pub Vec<Op>);
 
 impl Program {
     /// Checks that it leaves one value on a stack no deeper than [`MAX_STACK`] and reads columns that exist.
-    fn check(&self, columns: usize) -> Result<(), String> {
+    pub fn check(&self, columns: usize) -> Result<(), String> {
         let mut depth = 0usize;
         for op in &self.0 {
             if let Op::Column(c) = op
@@ -370,7 +373,7 @@ impl Query {
             let at = HEADER + i * COLUMN_WORDS;
             words[at..at + COLUMN_WORDS].copy_from_slice(&entry);
         }
-        let workgroups = self.rows.div_ceil(THREADS).clamp(1, MAX_WORKGROUPS);
+        let workgroups = self.rows.div_ceil(THREADS * ROWS_PER_THREAD).clamp(1, MAX_WORKGROUPS);
         Ok(Plan {
             words,
             slots,

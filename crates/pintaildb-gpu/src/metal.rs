@@ -111,6 +111,12 @@ pub struct Shared {
     bytes: usize,
 }
 
+// SAFETY: a Metal buffer may be used from any thread (Metal's resources are thread-safe objects; objc2 leaves
+// `MTLBuffer` unmarked only because it marks no protocol object so). `Shared` hands out its contents only through
+// `&self`/`&mut self`, so moving it to another thread moves those borrows' rules with it, and the GPU writes it only
+// inside `Device::run`, which borrows it exclusively.
+unsafe impl Send for Shared {}
+
 impl GpuBuffer for Shared {
     fn buffer(&self) -> &Buffer {
         &self.buffer

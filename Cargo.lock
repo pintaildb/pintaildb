@@ -2362,6 +2362,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "parquet",
  "pintaildb-common",
+ "pintaildb-gpu",
  "pintaildb-parser",
  "pintaildb-tpcds",
  "pintaildb-tpch",

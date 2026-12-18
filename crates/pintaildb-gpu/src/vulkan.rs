@@ -290,6 +290,12 @@ pub struct Shared {
     bytes: usize,
 }
 
+// SAFETY: `mapped` points into memory the driver mapped for this buffer, which lives as long as `self.buffer` and
+// belongs to no thread; Vulkan objects may be used from any thread as long as uses are externally synchronized,
+// which `&self`/`&mut self` do here (and `Device::run` borrows the buffers it gives the GPU, exclusively those it
+// writes, until it has waited for them).
+unsafe impl Send for Shared {}
+
 impl GpuBuffer for Shared {
     fn vk_buffer(&self) -> vk::Buffer {
         self.buffer.buffer
