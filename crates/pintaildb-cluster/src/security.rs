@@ -25,7 +25,7 @@ pub struct TlsFiles {
 }
 
 /// The secret of a cluster, and its TLS, if it has any.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SecurityOptions {
     pub secret: String,
     pub tls: Option<TlsFiles>,
@@ -43,6 +43,15 @@ struct Tls {
     ca: Certificate,
     identity: Identity,
     name: Option<String>,
+}
+
+impl std::fmt::Debug for SecurityOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // not the secret
+        f.debug_struct("SecurityOptions")
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for Security {
@@ -142,6 +151,6 @@ mod tests {
         assert!(security.check_address("[::1]:1".parse().unwrap()).is_ok());
         assert!(security.check_address("0.0.0.0:1".parse().unwrap()).is_err());
         assert!(security.check_address("10.0.0.1:1".parse().unwrap()).is_err());
-        assert!(!format!("{security:?}").contains("0123456789abcdef"));
+        assert!(!format!("{security:?} {:?}", options("0123456789abcdef")).contains("0123456789abcdef"));
     }
 }

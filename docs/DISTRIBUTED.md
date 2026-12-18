@@ -594,9 +594,11 @@ which nobody else reads.
     are for the address each process is called at, or all for one name (`--tls-name`), which needs no certificate for
     each address. They are read at start: a renewed one takes a restart. Without TLS, both sides refuse any address
     that is not loopback.
-  - **On other machines**: a worker called at an address that is not loopback may be on another machine (`--listen`,
-    and `--advertise` where the two differ), so from then on cuts that read files stay in the coordinator's process,
-    until workers can read object stores. Only what reads no file, such as `range`, goes to them.
+  - **On other machines**: the coordinator calls a worker back before it takes it, as one that cannot be called (a
+    firewall) would fail every query; the worker says so and tries again. A worker called at an address that is not
+    loopback may be on another machine (`--listen`, and `--advertise` where the two differ), so from then on cuts that
+    read files stay in the coordinator's process, until workers can read object stores. Only what reads no file, such
+    as `range`, goes to them.
 
 ### 7.1 Scheduling
 

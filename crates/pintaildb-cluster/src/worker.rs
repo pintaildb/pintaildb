@@ -6,7 +6,8 @@ use crate::security::{Security, SecurityOptions};
 use crate::service::{Answers, FrameStream, Peer, Service, reason};
 use crate::stream::{WAIT_SLICE, pump, serve};
 use crate::wire::{
-    HEARTBEAT, Heartbeat, HeartbeatAnswer, Outcome, REGISTER, RUN, Register, Registered, Run, RunFragment, StreamTicket,
+    HEARTBEAT, Heartbeat, HeartbeatAnswer, Outcome, PING, REGISTER, RUN, Register, Registered, Run, RunFragment,
+    StreamTicket,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -129,7 +130,7 @@ async fn stay_registered(coordinator: SocketAddr, security: &Security, register:
         Ok(peer) => peer,
         Err(status) => return io_error(status.message()),
     };
-    let mut unreachable = false;
+    let mut failed = String::new();
     loop {
         let every = match peer.act::<Registered>(REGISTER, &register).await {
             Ok(registered) => Duration::from_millis(registered.heartbeat_milliseconds.max(1)),
@@ -143,14 +144,17 @@ async fn stay_registered(coordinator: SocketAddr, security: &Security, register:
                 );
             }
             Err(status) => {
-                if !std::mem::replace(&mut unreachable, true) {
-                    tracing::warn!("the coordinator at {coordinator} does not answer: {}", reason(&status));
+                let why = reason(&status);
+                // said once for each reason, not with each try
+                if why != failed {
+                    tracing::warn!("could not register with the coordinator at {coordinator}, trying again: {why}");
+                    failed = why;
                 }
                 tokio::time::sleep(RETRY).await;
                 continue;
             }
         };
-        unreachable = false;
+        failed.clear();
         tracing::info!("registered with the coordinator at {coordinator}");
         let heartbeat = Heartbeat {
             address: register.address.clone(),
@@ -242,6 +246,9 @@ struct WorkerAnswers(Arc<Shared>);
 #[tonic::async_trait]
 impl Answers for WorkerAnswers {
     async fn act(&self, kind: &str, body: Bytes) -> std::result::Result<Vec<u8>, Status> {
+        if kind == PING {
+            return Ok(Vec::new());
+        }
         if kind != RUN {
             return Err(Status::unimplemented(format!("a worker has no action {kind}")));
         }
@@ -358,7 +365,7 @@ impl Shared {
     }
 
     /// Runs the fragments of `run` at once, and waits until what they wrote was taken.
-    fn run(&self, running: &Running, run: Run) -> Result<()> {
+    fn run(&self, running: &Arc<Running>, run: Run) -> Result<()> {
         let runtime = tokio::runtime::Handle::current();
         std::thread::scope(|scope| {
             for fragment in &run.fragments {
@@ -391,7 +398,7 @@ impl Shared {
     /// Runs one fragment, with the exchanges it reads taken from the workers that write them.
     fn run_fragment(
         &self,
-        running: &Running,
+        running: &Arc<Running>,
         run: &Run,
         fragment: &RunFragment,
         runtime: &tokio::runtime::Handle,
@@ -428,7 +435,16 @@ impl Shared {
                     partition: input.partition,
                 };
                 let partition = input.partition as usize;
-                let stream = pump(self.peer(writer)?, ticket, Arc::clone(&read), id, partition, 1);
+                let broken = {
+                    let (running, writer) = (Arc::clone(running), writer.clone());
+                    move |why: &str| {
+                        running.fail(Error::new(
+                            ErrorKind::Connection,
+                            format!("a worker could not read from the worker at {writer}: {why}"),
+                        ));
+                    }
+                };
+                let stream = pump(self.peer(writer)?, ticket, Arc::clone(&read), id, partition, 1, broken);
                 streams.0.push(runtime.spawn(stream));
             }
         }

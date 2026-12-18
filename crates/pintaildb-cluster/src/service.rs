@@ -136,7 +136,8 @@ impl Peer {
     pub fn new(address: &str, security: &Security) -> Result<Self, Status> {
         let mut endpoint = Endpoint::from_shared(format!("{}://{address}", security.scheme()))
             .map_err(|error| Status::invalid_argument(format!("{address}: {error}")))?
-            .connect_timeout(Duration::from_secs(5))
+            // with the TLS handshake, also on a machine that is busy with queries
+            .connect_timeout(Duration::from_secs(15))
             // what a stream may send before it is read; the connection's window is all it may have, as a stream that
             // is not read yet must not hold up the others
             .initial_stream_window_size(Some(2 << 20))

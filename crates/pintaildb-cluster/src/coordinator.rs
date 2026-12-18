@@ -5,7 +5,7 @@ use crate::security::{Security, SecurityOptions};
 use crate::service::{Answers, FrameStream, Peer, Service, is_gone, reason};
 use crate::stream::{WAIT_SLICE, pump};
 use crate::wire::{
-    HEARTBEAT, Heartbeat, HeartbeatAnswer, Input, Outcome, Output, REGISTER, RUN, Register, Registered, Run,
+    HEARTBEAT, Heartbeat, HeartbeatAnswer, Input, Outcome, Output, PING, REGISTER, RUN, Register, Registered, Run,
     RunFragment, StreamTicket,
 };
 use bytes::Bytes;
@@ -31,6 +31,29 @@ use tonic::Status;
 /// How often the coordinator hears from each worker, and after how long without a word it gives one up.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
 const GIVEN_UP_AFTER: Duration = Duration::from_secs(5);
+
+/// Why a part of a run failed.
+struct Failed {
+    error: Error,
+    /// whether another part most likely failed first, and says more
+    cause_follows: bool,
+}
+
+impl Failed {
+    fn itself(error: Error) -> Self {
+        Self {
+            error,
+            cause_follows: false,
+        }
+    }
+
+    fn of_another(error: Error) -> Self {
+        Self {
+            error,
+            cause_follows: true,
+        }
+    }
+}
 
 /// How long a failure that only repeats another worker's waits for that one to say why.
 const CAUSE_ARRIVES: Duration = Duration::from_secs(5);
@@ -175,6 +198,13 @@ impl Cluster {
         self.sent.load(Ordering::Relaxed)
     }
 
+    /// Whether each of `members` sees every file of `paths` as this process does.
+    fn all_see<'a>(&self, members: &BTreeMap<String, Member>, mut paths: impl Iterator<Item = &'a String>) -> bool {
+        let here = members.values().all(|member| member.here);
+        let same_directory = members.values().all(|member| member.directory == self.directory);
+        paths.all(|path| here && seen_by_workers(path, same_directory))
+    }
+
     /// The share of `work` of each worker of `members`, by address.
     fn shares(&self, work: &Work, members: &BTreeMap<String, Member>) -> Result<BTreeMap<String, Run>> {
         let addresses: Vec<&String> = members.keys().collect();
@@ -257,7 +287,7 @@ impl Cluster {
             exchange: work.gather,
         };
         let transport: Arc<dyn ExchangeTransport> = Arc::<InMemoryTransport>::clone(&self.transport);
-        let mut parts: FuturesUnordered<BoxFuture<'_, Result<()>>> = FuturesUnordered::new();
+        let mut parts: FuturesUnordered<BoxFuture<'_, std::result::Result<(), Failed>>> = FuturesUnordered::new();
         for (address, share) in shares {
             let peer = members[&address].peer.clone();
             if let Some(output) = share.outputs.iter().find(|output| output.exchange == work.gather) {
@@ -268,26 +298,36 @@ impl Cluster {
                     partition: 0,
                 };
                 let producers = output.producers as usize;
-                parts.push(Box::pin(pump(
+                let frames = pump(
                     peer.clone(),
                     ticket,
                     Arc::clone(&transport),
                     gather,
                     0,
                     producers,
-                )));
+                    |_| {},
+                );
+                // the request of the run ends with the reason
+                parts.push(Box::pin(async move { frames.await.map_err(Failed::of_another) }));
             }
             parts.push(Box::pin(async move {
                 match peer.act::<Outcome>(RUN, &share).await {
-                    Ok(outcome) => outcome.into_result(),
+                    Ok(outcome) => outcome.into_result().map_err(|error| {
+                        // a worker that could not read from another says less than what became of that one
+                        if is_echo(&error) || error.kind == ErrorKind::Connection {
+                            Failed::of_another(error)
+                        } else {
+                            Failed::itself(error)
+                        }
+                    }),
                     Err(status) => {
                         if is_gone(&status) {
                             self.members.workers.lock().remove(&address);
                         }
-                        Err(Error::new(
+                        Err(Failed::itself(Error::new(
                             ErrorKind::Connection,
                             format!("the worker at {address} failed: {}", reason(&status)),
-                        ))
+                        )))
                     }
                 }
             }));
@@ -300,10 +340,15 @@ impl Cluster {
                 part = parts.next() => match part {
                     None => return echo.map_or(Ok(()), |(error, _)| Err(error)),
                     Some(Ok(())) => {}
-                    Some(Err(error)) if is_echo(&error) => {
-                        echo.get_or_insert_with(|| (error, Instant::now()));
-                    }
-                    Some(Err(error)) => return Err(error),
+                    Some(Err(Failed { error, cause_follows: false })) => return Err(error),
+                    Some(Err(Failed { error, .. })) => match &mut echo {
+                        None => echo = Some((error, Instant::now())),
+                        Some((first, _)) => {
+                            if is_echo(first) && !is_echo(&error) {
+                                *first = error;
+                            }
+                        }
+                    },
                 },
                 _ = tick.tick() => {
                     interrupt::with_state(interrupt.clone(), interrupt::check)?;
@@ -330,12 +375,7 @@ impl Workers for Cluster {
             return false;
         }
         let members = self.members.alive();
-        let here = members.values().all(|member| member.here);
-        let same_directory = members.values().all(|member| member.directory == self.directory);
-        !members.is_empty()
-            && scanned_paths(plan)
-                .iter()
-                .all(|path| here && seen_by_workers(path, same_directory))
+        !members.is_empty() && self.all_see(&members, scanned_paths(plan).iter())
     }
 
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
@@ -346,6 +386,12 @@ impl Workers for Cluster {
         let members = self.members.alive();
         let result = if members.is_empty() {
             Err(Error::new(ErrorKind::Connection, "the cluster has no workers left"))
+        } else if !self.all_see(&members, work.fragments.iter().flat_map(|fragment| &fragment.files)) {
+            // one came since the query was planned; elsewhere, the same path may be another file
+            Err(Error::new(
+                ErrorKind::Connection,
+                "a worker that does not see the files of the query joined the cluster as it started: run it again",
+            ))
         } else {
             self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
             self.shares(work, &members)
@@ -389,7 +435,7 @@ impl Answers for CoordinatorAnswers {
         match kind {
             REGISTER => {
                 let register = Register::decode(body).map_err(unreadable)?;
-                self.register(register).map(|answer| answer.encode_to_vec())
+                self.register(register).await.map(|answer| answer.encode_to_vec())
             }
             HEARTBEAT => {
                 let heartbeat = Heartbeat::decode(body).map_err(unreadable)?;
@@ -411,7 +457,7 @@ impl Answers for CoordinatorAnswers {
 }
 
 impl CoordinatorAnswers {
-    fn register(&self, register: Register) -> std::result::Result<Registered, Status> {
+    async fn register(&self, register: Register) -> std::result::Result<Registered, Status> {
         if register.build != build_id() {
             return Err(Status::failed_precondition(format!(
                 "its build is {}, and the coordinator's is {}",
@@ -426,8 +472,16 @@ impl CoordinatorAnswers {
         self.security
             .check_address(address)
             .map_err(|error| Status::failed_precondition(error.message))?;
+        let peer = Peer::new(&register.address, &self.security)?;
+        // a worker that can call, but cannot be called (behind a firewall, say), would fail every query
+        peer.act::<()>(PING, &()).await.map_err(|status| {
+            Status::unavailable(format!(
+                "the coordinator cannot call the worker at {address}: {}",
+                reason(&status)
+            ))
+        })?;
         let member = Member {
-            peer: Peer::new(&register.address, &self.security)?,
+            peer,
             here: address.ip().is_loopback(),
             directory: register.directory.into(),
             heard: Instant::now(),

@@ -11,6 +11,8 @@ pub const REGISTER: &str = "pintaildb.register";
 pub const HEARTBEAT: &str = "pintaildb.heartbeat";
 /// The action that runs a worker's share of a cut: [`Run`], answered by [`Outcome`] once it has ended.
 pub const RUN: &str = "pintaildb.run";
+/// the action the coordinator calls a worker with before it takes it: without a body, and an empty answer
+pub const PING: &str = "ping";
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Register {

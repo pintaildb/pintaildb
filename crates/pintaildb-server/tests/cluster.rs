@@ -81,6 +81,23 @@ impl WorkerProcess {
         self.said()
     }
 
+    /// Waits until the worker, which goes on, says `what`.
+    fn says(&mut self, what: &str) {
+        let mut lines = std::io::BufRead::lines(std::io::BufReader::new(self.0.stderr.take().unwrap()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let wanted = what.to_string();
+        std::thread::spawn(move || {
+            let mut said = String::new();
+            let found = lines.by_ref().map_while(Result::ok).any(|line| {
+                said = format!("{said}{line}\n");
+                line.contains(&wanted)
+            });
+            let _ = sender.send((found, said));
+        });
+        let (found, said) = receiver.recv_timeout(Duration::from_secs(60)).unwrap_or_default();
+        assert!(found, "not {what:?}, but: {said}");
+    }
+
     /// What the worker, which has ended, said.
     fn said(&mut self) -> String {
         let mut said = String::new();
@@ -327,17 +344,14 @@ fn tls_lets_in_only_the_certificates_of_the_clusters_ca() {
         ),
     ]
     .map(|(what, security)| (what, WorkerProcess::start(cluster.address(), &security, &[])));
-    // one of the cluster's own, started last, gets in, so the others had their time
+    for (what, worker) in &mut refused {
+        eprintln!("{what}");
+        worker.says("could not register");
+    }
+    assert_eq!(cluster.worker_count(), 0);
+    // one of the cluster's own gets in
     let _member = WorkerProcess::start(cluster.address(), &security, &[]);
     assert!(cluster.wait_for_workers(1, Duration::from_secs(60)));
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(cluster.worker_count(), 1);
-    for (what, worker) in &mut refused {
-        worker.0.kill().unwrap();
-        worker.0.wait().unwrap();
-        let said = worker.said();
-        assert!(said.contains("does not answer"), "{what}: {said}");
-    }
 }
 
 #[test]
@@ -357,6 +371,18 @@ fn a_worker_checks_its_addresses_and_its_tls_before_it_starts() {
     assert!(said.contains("no-such.crt"), "{said}");
 }
 
+#[test]
+fn a_worker_that_cannot_be_called_is_not_taken() {
+    let security = plain(&secret());
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+    // nothing listens there
+    let mut worker = WorkerProcess::start(cluster.address(), &security, &["--advertise", "127.0.0.1:1"]);
+    worker.says("cannot call the worker at 127.0.0.1:1");
+    assert_eq!(cluster.worker_count(), 0);
+}
+
+// elsewhere, the firewall of the machine may ask its user whether the worker may be called
+#[cfg(target_os = "linux")]
 #[test]
 fn files_are_read_here_when_a_worker_may_be_on_another_machine() {
     // an address of this machine, but not a loopback one, as a worker elsewhere would have

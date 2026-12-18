@@ -1,7 +1,7 @@
 //! The frames of an exchange between processes: [`serve`] gives those a worker wrote, [`pump`] puts them into the
 //! exchange of the process that reads them.
 
-use crate::service::{FrameStream, Peer};
+use crate::service::{FrameStream, Peer, reason};
 use crate::wire::StreamTicket;
 use arrow_flight::FlightData;
 use bytes::Bytes;
@@ -9,7 +9,7 @@ use pintaildb_common::{Result, vector::codec::EncodedFrame};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport, Fetch, Frame};
 use std::sync::Arc;
 use std::time::Duration;
-use tonic::Status;
+use tonic::{Code, Status};
 
 /// How long a wait lasts before it looks again whether it still makes sense.
 pub(crate) const WAIT_SLICE: Duration = Duration::from_millis(10);
@@ -91,7 +91,8 @@ pub(crate) fn serve(
 }
 
 /// Takes the frames of `ticket` from `peer` and puts them into partition `partition` of exchange `id` of `into`, as
-/// it has room, then ends `producers` of its producers. A stream that fails fails the exchange.
+/// it has room, then ends `producers` of its producers. A stream that fails fails the exchange; `broken` is told
+/// before that of one that broke, rather than say that the fragments behind it failed.
 pub(crate) async fn pump(
     peer: Peer,
     ticket: StreamTicket,
@@ -99,13 +100,19 @@ pub(crate) async fn pump(
     id: ExchangeId,
     partition: usize,
     producers: usize,
+    broken: impl Fn(&str) + Send + Sync,
 ) -> Result<()> {
     let failed = |status: Status| {
-        into.fail(id, status.message());
+        let why = reason(&status);
+        // what `serve` says of an exchange that failed
+        if status.code() != Code::Aborted {
+            broken(&why);
+        }
+        into.fail(id, &why);
         // what the exchange's readers get, and so an echo of the failure of the fragment behind the stream
         into.fetch(id, partition, u64::MAX)
             .err()
-            .unwrap_or_else(|| crate::io_error(status.message()))
+            .unwrap_or_else(|| crate::io_error(why))
     };
     let mut frames = peer.frames(&ticket).await.map_err(failed)?;
     while let Some(data) = frames.message().await.map_err(failed)? {

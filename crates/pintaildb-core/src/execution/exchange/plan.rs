@@ -191,6 +191,7 @@ fn to_workers(workers: &dyn Workers, envelopes: &[FragmentEnvelope]) -> Option<V
     }
     let written = crate::planner::envelope::write_cut(envelopes).ok()??;
     let fragments = envelopes.iter().zip(written).map(|(envelope, bytes)| WorkFragment {
+        files: crate::planner::envelope::scanned_paths(&envelope.plan),
         bytes,
         copy: envelope.copy,
         writes: envelope.output.exchange,

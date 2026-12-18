@@ -66,6 +66,8 @@ impl Work {
 /// One copy of a fragment, for a worker to run.
 #[derive(Debug)]
 pub struct WorkFragment {
+    /// the files it scans, as the coordinator sees them ([`crate::planner::envelope::scanned_paths`])
+    pub files: Vec<String>,
     /// its envelope
     pub bytes: Vec<u8>,
     /// which of the copies of its fragment it is
