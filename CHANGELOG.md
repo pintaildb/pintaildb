@@ -460,6 +460,10 @@
 
 ### Fixes
 
+- `INSERT INTO t SELECT ... FROM t WHERE ...` no longer fails with `INTERNAL Error: index out of bounds` when the
+  rows of `t` are still in the database file. The filtered scan looked up the table's row groups again for each one it
+  read, and found those the INSERT had added meanwhile; it now reads the rows the table had when the scan started
+  (phase 756).
 - A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
   of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
   Each join puts its columns under new names when it compresses them; the operators above now read the last join's
