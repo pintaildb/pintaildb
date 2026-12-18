@@ -115,8 +115,8 @@ some subgroup operations) *(unverified)*.
 - Behind a cargo feature `gpu`, off by default until step G3 shows a gain. A build without it has no GPU code.
 - `unsafe`: Metal and Vulkan calls are FFI. `CLAUDE.md` allows new `unsafe` only in named crates. This crate needs the
   same exception as `pintaildb-capi`: `unsafe` at the FFI boundary only (creating buffers over memory, encoding and
-  committing commands, waiting on them), each block with its `// SAFETY:` comment, and safe Rust behind it. **To be
-  agreed before step G1.**
+  committing commands, waiting on them), each block with its `// SAFETY:` comment, and safe Rust behind it.
+  **Agreed 2026-12-18** and written into `CLAUDE.md` §3.
 
 ```rust
 pub trait GpuBackend: Send + Sync {
@@ -261,7 +261,7 @@ VRAM. That is a cache design of its own, and a measurement on the box would come
 
 ## 11. Decisions needed
 
-1. The `unsafe` exception for `crates/pintaildb-gpu`, FFI boundary only (§5.1), before G1.
+1. ~~The `unsafe` exception for `crates/pintaildb-gpu`, FFI boundary only (§5.1).~~ Agreed 2026-12-18.
 2. Whether a `DOUBLE` sum whose last bits differ from the CPU's is acceptable (§5.4); until then `DOUBLE` sums stay on
    the CPU.
 3. Whether the gate of G3 (1.5x on Q1 and Q6 at SF10) is the right bar to go on with G4 onwards.
