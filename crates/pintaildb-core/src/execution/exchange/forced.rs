@@ -22,7 +22,7 @@ pub const FORCED_BYTE_CAP: usize = 1 << 20;
 /// vectors of real plans. Smaller than the 256 KB of a real transport, so that the corpus's small tables still fill
 /// several frames. `PINTAILDB_FORCE_EXCHANGE_LZ4=1` compresses them all; `PINTAILDB_FORCE_EXCHANGE_LINK=G` lets each
 /// stream choose, as for a link of `G` Gbit/s ([`StreamCompression::Adaptive`]).
-pub(super) fn forced_encoding() -> FrameEncoding {
+pub fn forced_encoding() -> FrameEncoding {
     static COMPRESSION: OnceLock<StreamCompression> = OnceLock::new();
     let compression = *COMPRESSION.get_or_init(|| {
         let link = std::env::var("PINTAILDB_FORCE_EXCHANGE_LINK")

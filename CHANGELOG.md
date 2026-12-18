@@ -85,6 +85,14 @@
 
 ### Performance
 
+- Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
+  on one thread, and while the build side went to files its threads waited for each other: they now write their own
+  rows and join the partitions at once.
+- A FULL join builds its hash table on the side with the narrower rows, as LEFT and RIGHT joins do.
+- A join on integer keys that are close together, such as a primary key, finds its rows through an array for builds
+  of more than 8 million rows too, and VARCHAR keys of 8 to 31 bytes are compared as four words.
+- Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
+  found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
@@ -457,6 +465,10 @@
 
 ### Fixes
 
+- A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
+  of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
+  Each join puts its columns under new names when it compresses them; the operators above now read the last join's
+  (phase 741).
 - A hash join, aggregate or sort gives the memory it holds back when it is done with, not only at the end of the
   query. The recursive part of a recursive CTE is planned again each round, so a recursive CTE with joins in it kept
   the builds of every round counted against `memory_limit`: a query of a few hundred rows (issue 15483's) ran out of

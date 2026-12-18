@@ -11,8 +11,9 @@
 //! each copy reading its share of the scan ([`PhysicalScanSplit`]).
 
 use super::forced::{FORCED_BYTE_CAP, forced_encoding};
+use super::workers::{Work, WorkFragment, Workers, partitioning_of};
 use super::{
-    ExchangeId, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport, Partitioning,
+    ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport,
     PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
 };
 use crate::execution::execute_plan_with;
@@ -38,15 +39,15 @@ pub(crate) fn create_exchange(
         unreachable!("the caller checked")
     };
     if let Some(source) = source {
-        let transport = source
+        let location = source
             .location
-            .downcast_ref::<Arc<dyn ExchangeTransport>>()
+            .downcast_ref::<ExchangeLocation>()
             .expect("a placeholder is bound to the transport of its fragments");
         return Box::new(PhysicalExchangeSource {
             types: source.types.clone(),
-            transport: Arc::clone(transport),
+            transport: Arc::clone(&location.transport),
             id: ExchangeId {
-                query: 0,
+                query: location.query,
                 exchange: source.exchange,
             },
             partition: source.partition,
@@ -58,14 +59,28 @@ pub(crate) fn create_exchange(
         _ => op,
     };
     let region_types = region.types();
-    let cut = match crate::planner::envelope::cut(region) {
+    let mut cut = match crate::planner::envelope::cut(region) {
         // nothing below is split: the region runs as it is
         Cut::Whole(region) => return create(*region),
         Cut::Fragments(cut) => cut,
     };
-    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::encoded(forced_encoding()));
-    let location: Arc<dyn Any + Send + Sync> = Arc::new(Arc::clone(&transport));
-    let id = |exchange: u32| ExchangeId { query: 0, exchange };
+    let query = super::workers::next_query();
+    let threads = crate::execution::temporary::current().threads();
+    for envelope in &mut cut.fragments {
+        envelope.query = query;
+        envelope.session.threads = threads;
+    }
+    // with workers, the envelopes they can run go to them as bytes
+    let remote = super::workers::current().and_then(|workers| {
+        let fragments = to_workers(workers.as_ref(), &cut.fragments)?;
+        Some((workers, fragments))
+    });
+    let transport: Arc<dyn ExchangeTransport> = match &remote {
+        Some((workers, _)) => workers.transport(),
+        None => Arc::new(InMemoryTransport::encoded(forced_encoding())),
+    };
+    let location: Arc<dyn Any + Send + Sync> = ExchangeLocation::bound(Arc::clone(&transport), query);
+    let id = |exchange: u32| ExchangeId { query, exchange };
     let exchanges: Vec<(ExchangeId, ExchangeSpec)> = cut
         .exchanges
         .iter()
@@ -83,8 +98,10 @@ pub(crate) fn create_exchange(
     let mut shown_writes: Vec<u32> = Vec::new();
     let mut rest: Vec<Box<dyn PhysicalOperator>> = Vec::new();
     let mut rest_writes: Vec<u32> = Vec::new();
-    // with verification on, what runs is the envelopes a worker of this build reads back
-    let envelopes = if crate::planner::fragment::verify_enabled() {
+    // with verification on, what runs is the envelopes a worker of this build reads back; workers read them anyway
+    let envelopes = if remote.is_some() {
+        cut.fragments
+    } else if crate::planner::fragment::verify_enabled() {
         match crate::planner::envelope::verify_cut(cut.fragments) {
             Ok(envelopes) => envelopes,
             Err(error) => {
@@ -101,13 +118,12 @@ pub(crate) fn create_exchange(
         let FragmentEnvelope {
             copy, output, mut plan, ..
         } = envelope;
+        // with workers, the coordinator plans only the fragments a plan shows; the workers plan what they run
+        if remote.is_some() && copy != 0 {
+            continue;
+        }
         crate::planner::envelope::bind_placeholders(&mut plan, &location);
-        let partitioning = match output.partitioning {
-            ExchangePartitioning::Gather => Partitioning::Gather,
-            ExchangePartitioning::Hash(keys) => Partitioning::Hash(keys),
-            ExchangePartitioning::RoundRobin => Partitioning::RoundRobin,
-            ExchangePartitioning::Broadcast => Partitioning::Broadcast,
-        };
+        let partitioning = partitioning_of(output.partitioning);
         let sink: Box<dyn PhysicalOperator> = Box::new(PhysicalExchangeSink::new(
             crate::planner::fragment::without_verification(|| create(plan)),
             Arc::clone(&transport),
@@ -150,12 +166,38 @@ pub(crate) fn create_exchange(
         },
         types,
         transport,
-        exchanges,
         shown: shown_count,
         copy_of,
         fragments: Arc::new(all),
+        remote: remote.map(|(workers, fragments)| {
+            let work = Work {
+                query,
+                fragments,
+                gather: cut.gather,
+                exchanges: exchanges.clone(),
+            };
+            (workers, Arc::new(work))
+        }),
+        exchanges,
         running: Arc::new(AtomicBool::new(false)),
     })
+}
+
+/// The fragments of a cut, for `workers` to run: none where the workers cannot run one of them, the format cannot
+/// hold them, or they share rows ([`crate::planner::envelope::write_cut`]).
+fn to_workers(workers: &dyn Workers, envelopes: &[FragmentEnvelope]) -> Option<Vec<WorkFragment>> {
+    if !envelopes.iter().all(|envelope| workers.can_run(&envelope.plan)) {
+        return None;
+    }
+    let written = crate::planner::envelope::write_cut(envelopes).ok()??;
+    let fragments = envelopes.iter().zip(written).map(|(envelope, bytes)| WorkFragment {
+        files: crate::planner::envelope::scanned_paths(&envelope.plan),
+        bytes,
+        copy: envelope.copy,
+        writes: envelope.output.exchange,
+        reads: crate::planner::envelope::placeholder_reads(&envelope.plan),
+    });
+    Some(fragments.collect())
 }
 
 /// What runs in place of fragments that verification found wrong ([`crate::planner::envelope::verify`]): their
@@ -310,6 +352,8 @@ pub struct PhysicalFragmentGather {
     /// of each fragment after the first `shown`, the one of those it is a copy of: a profile shows the shown one with
     /// what all of its copies did
     copy_of: Vec<usize>,
+    /// with workers: they run the envelopes, and `fragments` are only the shown ones, which do not run
+    remote: Option<(Arc<dyn Workers>, Arc<Work>)>,
     /// reads the gather exchange
     reader: PhysicalExchangeSource,
     /// whether a run has the exchanges open: they are opened by one at a time
@@ -369,7 +413,9 @@ impl PhysicalFragmentGather {
             ));
         }
         let exchanges: Vec<ExchangeId> = self.exchanges.iter().map(|(id, _)| *id).collect();
-        if let Some(profiler) = crate::execution::profiler::current() {
+        if let Some(profiler) = crate::execution::profiler::current()
+            && self.remote.is_none()
+        {
             for (copy, &of) in self.fragments[self.shown..].iter().zip(&self.copy_of) {
                 profiler.add_copy(self.fragments[of].as_ref(), copy.as_ref());
             }
@@ -387,9 +433,14 @@ impl PhysicalFragmentGather {
         let threads = crate::execution::temporary::current().threads();
         let context = FragmentContext::capture();
         let (transport, fragments) = (Arc::clone(&self.transport), Arc::clone(&self.fragments));
+        let remote = self.remote.clone();
+        let interrupt = pintaildb_common::interrupt::state();
         let handle = std::thread::Builder::new()
             .name("pintaildb-fragments".into())
             .spawn(move || {
+                if let Some((workers, work)) = remote {
+                    return workers.run(&work, interrupt);
+                }
                 context.enter(|| {
                     let fragments: Vec<Fragment<'_>> = fragments
                         .iter()

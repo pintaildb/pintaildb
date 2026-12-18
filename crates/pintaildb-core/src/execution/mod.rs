@@ -696,7 +696,7 @@ struct Build {
 /// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
 /// before and after the children is in [`prepare`] and [`physical_of`], which are not inlined, as their locals take
 /// kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
-fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+pub(crate) fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     loop {
         match prepare(op) {
             Prepared::Planned(plan) => return plan,
