@@ -124,6 +124,9 @@ fn sorted<T: Ord + Copy + Send + Sync>(mut entries: Vec<T>, parallel: bool, id: 
 
 /// The order of rows whose keys have the same few bytes each: an entry is the key and the row, as one number.
 fn fixed_order(rows: &ChunkRows, orders: &[(usize, OrderModifiers)], parallel: bool) -> Result<Vec<u32>> {
+    if let Some(order) = packed_order(rows, orders, parallel)? {
+        return Ok(order);
+    }
     let mut entries = vec![0u128; rows.len()];
     fill_entries(rows, &mut entries, parallel, |index, chunk, entries| {
         for (column, flip) in key_columns(chunk, orders)? {
@@ -135,6 +138,132 @@ fn fixed_order(rows: &ChunkRows, orders: &[(usize, OrderModifiers)], parallel: b
         Ok(())
     })?;
     Ok(sorted(entries, parallel, |entry| entry as u32))
+}
+
+/// The values of one key column, as [`KeyColumn::for_each_bits`] gives them: the least and the most, and whether any
+/// is NULL. (`min > max` where none is valid.)
+#[derive(Clone, Copy)]
+struct Span {
+    min: u64,
+    max: u64,
+    nulls: bool,
+}
+
+impl Span {
+    const NONE: Self = Self {
+        min: u64::MAX,
+        max: 0,
+        nulls: false,
+    };
+
+    fn with(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+            nulls: self.nulls || other.nulls,
+        }
+    }
+}
+
+/// How a column's values are written into an entry of [`packed_order`]: `bits` bits, a valid value as itself less
+/// `min` plus `above`, a NULL as `null`.
+#[derive(Clone, Copy)]
+struct Packing {
+    bits: u32,
+    min: u64,
+    above: u64,
+    null: u64,
+}
+
+impl Packing {
+    /// Codes for a column of `span` whose NULLs come first or last, with no code between two values left unused at
+    /// either end; `None` where they take more than 64 bits.
+    fn of(span: Span, nulls_first: bool) -> Option<Self> {
+        let values = if span.min <= span.max {
+            u128::from(span.max - span.min) + 1
+        } else {
+            0
+        };
+        let codes = values + u128::from(span.nulls);
+        let bits = 128 - (codes.max(1) - 1).leading_zeros();
+        if bits > u64::BITS {
+            return None;
+        }
+        let first = span.nulls && nulls_first;
+        let null = if first { 0 } else { values as u64 };
+        Some(Self {
+            bits,
+            min: span.min,
+            above: u64::from(first),
+            null,
+        })
+    }
+
+    #[inline(always)]
+    fn code(&self, bits: Option<u64>) -> u64 {
+        match bits {
+            Some(bits) => bits - self.min + self.above,
+            None => self.null,
+        }
+    }
+}
+
+/// [`fixed_order`] with an entry of 64 bits where the keys and the rows fit: each column takes as many bits as the
+/// values it holds span, not its type's width and a byte for NULL, and the row as many as the last one's place.
+/// Sorting half the bytes takes about half the time. `None` where they do not fit.
+fn packed_order(rows: &ChunkRows, orders: &[(usize, OrderModifiers)], parallel: bool) -> Result<Option<Vec<u32>>> {
+    let Some(last) = rows.chunks().len().checked_sub(1) else {
+        return Ok(Some(Vec::new()));
+    };
+    let spans_of = |chunk: &DataChunk| -> Result<Vec<Span>> {
+        let spans = key_columns(chunk, orders)?.into_iter().map(|(column, flip)| {
+            let mut span = Span::NONE;
+            column.for_each_bits(flip, chunk.len(), |_, bits| match bits {
+                Some(bits) => {
+                    span.min = span.min.min(bits);
+                    span.max = span.max.max(bits);
+                }
+                None => span.nulls = true,
+            });
+            span
+        });
+        Ok(spans.collect())
+    };
+    let chunk_spans: Vec<Vec<Span>> = if parallel {
+        rows.chunks().par_iter().map(spans_of).collect::<Result<_>>()?
+    } else {
+        rows.chunks().iter().map(spans_of).collect::<Result<_>>()?
+    };
+    let mut packings = Vec::with_capacity(orders.len());
+    for (column, &(_, modifiers)) in orders.iter().enumerate() {
+        let span = chunk_spans
+            .iter()
+            .fold(Span::NONE, |span, spans| span.with(spans[column]));
+        let Some(packing) = Packing::of(span, modifiers.nulls == super::NullOrder::NullsFirst) else {
+            return Ok(None);
+        };
+        packings.push(packing);
+    }
+    let last_id = ChunkRows::id(last, rows.chunks()[last].len().saturating_sub(1));
+    let id_bits = u32::BITS - last_id.leading_zeros();
+    if packings.iter().map(|packing| packing.bits).sum::<u32>() + id_bits > u64::BITS {
+        return Ok(None);
+    }
+    let mut entries = vec![0u64; rows.len()];
+    fill_entries(rows, &mut entries, parallel, |index, chunk, entries| {
+        for ((column, flip), packing) in key_columns(chunk, orders)?.iter().zip(&packings) {
+            column.for_each_bits(*flip, chunk.len(), |row, bits| {
+                let entry = &mut entries[row];
+                *entry = entry.checked_shl(packing.bits).unwrap_or(0) | packing.code(bits);
+            });
+        }
+        for (row, entry) in entries.iter_mut().enumerate() {
+            *entry = entry.checked_shl(id_bits).unwrap_or(0) | u64::from(ChunkRows::id(index, row));
+        }
+        Ok(())
+    })?;
+    let mask = u64::MAX.checked_shr(u64::BITS - id_bits).unwrap_or(0);
+    Ok(Some(sorted(entries, parallel, |entry| (entry & mask) as u32)))
 }
 
 /// The order of rows by keys of any length. The first bytes of each, zero-padded, are in its entry, which decides most
@@ -230,6 +359,42 @@ impl KeyColumn {
             PhysicalType::Int64 | PhysicalType::UInt64 | PhysicalType::Double => 8,
             _ => return None,
         })
+    }
+
+    /// Calls `each` with each of the first `count` rows and its value's bits as [`Self::push_fixed`] writes them
+    /// (flipped where `flip`), or `None` where it is NULL.
+    #[inline(always)]
+    fn for_each_bits(&self, flip: bool, count: usize, mut each: impl FnMut(usize, Option<u64>)) {
+        let format = &self.format;
+        macro_rules! each {
+            ($t:ty, $bits:ty, $encode:expr) => {{
+                let data = format.data::<$t>();
+                let encode = $encode;
+                let flipped: $bits = if flip { <$bits>::MAX } else { 0 };
+                for row in 0..count {
+                    let index = format.sel.get(row);
+                    let bits = format
+                        .validity
+                        .is_valid(index)
+                        .then(|| u64::from(encode(data[index]) ^ flipped));
+                    each(row, bits);
+                }
+            }};
+        }
+        match self.physical {
+            PhysicalType::Bool => each!(bool, u8, |v: bool| u8::from(v)),
+            PhysicalType::Int8 => each!(i8, u8, |v: i8| v as u8 ^ (1 << 7)),
+            PhysicalType::Int16 => each!(i16, u16, |v: i16| v as u16 ^ (1 << 15)),
+            PhysicalType::Int32 => each!(i32, u32, |v: i32| v as u32 ^ (1 << 31)),
+            PhysicalType::Int64 => each!(i64, u64, |v: i64| v as u64 ^ (1 << 63)),
+            PhysicalType::UInt8 => each!(u8, u8, |v: u8| v),
+            PhysicalType::UInt16 => each!(u16, u16, |v: u16| v),
+            PhysicalType::UInt32 => each!(u32, u32, |v: u32| v),
+            PhysicalType::UInt64 => each!(u64, u64, |v: u64| v),
+            PhysicalType::Float => each!(f32, u32, encode_float),
+            PhysicalType::Double => each!(f64, u64, encode_double),
+            other => unreachable!("{other} has no fixed key"),
+        }
     }
 
     /// `encode` of each row, put after what is in its entry. A NULL has bytes for a value too, all zero, so that the
@@ -369,6 +534,81 @@ mod tests {
                 for (row, (_, values)) in expected.iter().enumerate() {
                     assert_eq!(&sorted.row(row), values, "row {row} of {orders:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_entries_order_as_the_keys_do() {
+        // a narrow BIGINT with NULLs, one of the whole range, a column all NULL, a UTINYINT and a DOUBLE
+        let types = vec![
+            LogicalType::BIGINT,
+            LogicalType::BIGINT,
+            LogicalType::INTEGER,
+            LogicalType::UTINYINT,
+            LogicalType::DOUBLE,
+        ];
+        let length = if cfg!(miri) { 50 } else { 2000 };
+        let mut chunks = Vec::new();
+        for part in 0..3 {
+            let mut chunk = DataChunk::with_capacity(&types, length);
+            for i in 0..length {
+                let v = ((i + part * length) * 7919) % 1009;
+                let row = vec![
+                    if v % 7 == 0 {
+                        Value::null(LogicalType::BIGINT)
+                    } else {
+                        Value::bigint(v as i64 - 500)
+                    },
+                    Value::bigint(match v % 3 {
+                        0 => i64::MIN,
+                        1 => i64::MAX,
+                        _ => v as i64,
+                    }),
+                    Value::null(LogicalType::INTEGER),
+                    Value::utinyint((v % 4) as u8),
+                    Value::double(v as f64 / 8.0 - 60.0),
+                ];
+                chunk.append_row(&row).unwrap();
+            }
+            chunks.push(chunk);
+        }
+        let rows = ChunkRows::new(chunks.clone(), &types, false);
+        let modifiers = [
+            OrderModifiers::ASC_NULLS_LAST,
+            OrderModifiers::new(OrderType::Ascending, NullOrder::NullsFirst),
+            OrderModifiers::new(OrderType::Descending, NullOrder::NullsFirst),
+            OrderModifiers::new(OrderType::Descending, NullOrder::NullsLast),
+        ];
+        for m in modifiers {
+            let cases: Vec<(Vec<(usize, OrderModifiers)>, bool)> = vec![
+                (vec![(0, m)], true),
+                (vec![(2, m), (0, m)], true),
+                (vec![(3, m), (0, m), (4, m)], false),
+                (vec![(3, m), (0, OrderModifiers::ASC_NULLS_LAST)], true),
+                (vec![(1, m)], false),
+            ];
+            for (orders, packs) in cases {
+                assert_eq!(
+                    packed_order(&rows, &orders, false).unwrap().is_some(),
+                    packs,
+                    "{orders:?}"
+                );
+                let mut expected: Vec<(Vec<u8>, u32)> = Vec::new();
+                for (index, chunk) in chunks.iter().enumerate() {
+                    let columns: Vec<(&Vector, OrderModifiers)> =
+                        orders.iter().map(|&(c, m)| (chunk.column(c), m)).collect();
+                    let keys = create_sort_keys(&columns, chunk.len()).unwrap();
+                    expected.extend(
+                        keys.into_iter()
+                            .enumerate()
+                            .map(|(row, key)| (key, ChunkRows::id(index, row))),
+                    );
+                }
+                expected.sort();
+                let expected: Vec<u32> = expected.into_iter().map(|(_, id)| id).collect();
+                let sorted = SortedRows::new(chunks.clone(), &types, &orders, false).unwrap();
+                assert_eq!(sorted.order, expected, "{orders:?}");
             }
         }
     }
