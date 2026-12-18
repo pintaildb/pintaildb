@@ -50,6 +50,10 @@ pub struct Config {
     /// Backups of the database files on a schedule; none without the section.
     #[serde(default)]
     pub backup: Option<Backup>,
+    /// A local disk cache of the blocks of the remote databases, which a restarted server reads instead of the
+    /// network; none without the section.
+    #[serde(default)]
+    pub remote_block_cache: Option<RemoteBlockCache>,
     /// The audit log of logins, sessions and statements; none without the section.
     #[serde(default)]
     pub audit: Option<Audit>,
@@ -307,6 +311,33 @@ fn default_session_idle_secs() -> u64 {
 
 fn default_max_message_mb() -> usize {
     256
+}
+
+/// The `[remote_block_cache]` section: the blocks of every remote database are cached in `directory`
+/// (`remote_block_cache_directory`), up to `max_size` (`remote_block_cache_max_size`, as `"10GB"`, its default).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteBlockCache {
+    pub directory: PathBuf,
+    #[serde(default)]
+    pub max_size: Option<String>,
+}
+
+impl RemoteBlockCache {
+    /// The settings that turn the cache on.
+    pub fn settings(&self) -> Vec<(String, pintaildb::Value)> {
+        let mut settings = vec![(
+            "remote_block_cache_directory".to_string(),
+            pintaildb::Value::varchar(self.directory.display().to_string()),
+        )];
+        if let Some(size) = &self.max_size {
+            settings.push((
+                "remote_block_cache_max_size".to_string(),
+                pintaildb::Value::varchar(size.clone()),
+            ));
+        }
+        settings
+    }
 }
 
 /// The `[backup]` section: every `interval_minutes`, each database file changed since its last backup is copied,
@@ -589,6 +620,16 @@ impl Config {
             && !is_size(limit)
         {
             return Err(format!("limits.memory_limit {limit:?} is not a size such as \"4GB\""));
+        }
+        if let Some(size) = self
+            .remote_block_cache
+            .as_ref()
+            .and_then(|cache| cache.max_size.as_ref())
+            && !is_size(size)
+        {
+            return Err(format!(
+                "remote_block_cache.max_size {size:?} is not a size such as \"10GB\""
+            ));
         }
         if let Some(oidc) = &self.oidc {
             match (&oidc.jwks_path, &oidc.jwks_uri) {

@@ -486,6 +486,27 @@ fn block_prefetch_mode(value: Option<Value>) -> pintaildb_core::storage::buffer_
         .unwrap_or_default()
 }
 
+/// `remote_block_cache_directory` and `remote_block_cache_max_size` (as `SET` shows it, a size such as "9.3 GiB"), as
+/// the pool's disk cache of remote blocks takes them: off, and 10 GB, where they are not set.
+fn configure_remote_block_cache(
+    pool: &pintaildb_core::storage::buffer_pool::BufferPool,
+    directory: Option<Value>,
+    max_size: Option<Value>,
+) {
+    let text = |value: Option<Value>| {
+        value
+            .filter(|value| !value.is_null())
+            .and_then(|value| value.try_to_string().ok())
+    };
+    let max_size = text(max_size)
+        .and_then(|size| pintaildb_core::execution::temporary::parse_memory_limit(&size).ok())
+        .map_or(pintaildb_core::storage::remote_block_cache::DEFAULT_MAX_SIZE, |size| {
+            size.unwrap_or(u64::MAX)
+        });
+    pool.remote_block_cache()
+        .configure(&text(directory).unwrap_or_default(), max_size);
+}
+
 /// `VirtualFileSystem` of a new database: the local files, with the `httpfs` feature `http(s)://` and S3 ones, and
 /// with the `azure` feature `az://`, `azure://` and `abfss://` ones.
 fn new_file_system() -> Arc<pintaildb_common::file_system::VirtualFileSystem> {
@@ -1035,6 +1056,18 @@ impl DatabaseInstance {
         let prefetch =
             settings::current_value("storage_block_prefetch", &db.settings.read(), &SettingValues::default());
         db.buffer_pool.set_block_prefetch(block_prefetch_mode(prefetch));
+        // and where the blocks of a remote file are cached on disk: as set, or as the opener of a remote file says
+        // (`open_remote_file`, the server's `[remote_block_cache]`)
+        let current = |name| {
+            settings::current_value(name, &db.settings.read(), &SettingValues::default())
+                .filter(|value| !value.is_null() && value.try_to_string().is_ok_and(|text| !text.is_empty()))
+                .or_else(|| pintaildb_core::execution::file_system::opener().setting(name))
+        };
+        configure_remote_block_cache(
+            &db.buffer_pool,
+            current("remote_block_cache_directory"),
+            current("remote_block_cache_max_size"),
+        );
         let buffer = storage::load_database(
             path,
             &db.catalog,
@@ -3235,6 +3268,11 @@ impl ClientContext {
             pool.set_limit(limit);
         }
         pool.set_block_prefetch(block_prefetch_mode(self.setting("storage_block_prefetch")));
+        configure_remote_block_cache(
+            pool,
+            self.setting("remote_block_cache_directory"),
+            self.setting("remote_block_cache_max_size"),
+        );
         let memory = QueryMemory::new(self.home.buffer_pool.clone(), directory, max_temp_size);
         memory.set_encrypt_files(text("temp_file_encryption").is_some_and(|value| value == "true"));
         memory.set_force_spill(
