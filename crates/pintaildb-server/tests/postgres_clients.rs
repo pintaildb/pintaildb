@@ -2693,6 +2693,8 @@ async fn a_restarted_server_reads_a_remote_databases_blocks_from_its_disk_cache(
     let cached = std::fs::read_dir(dir.join("cache").join("pintaildb_remote_blocks"))
         .unwrap()
         .flatten()
+        // a folder for each file, beside the count of their bytes
+        .filter(|entry| entry.path().is_dir())
         .map(|folder| std::fs::read_dir(folder.path()).unwrap().count())
         .sum::<usize>();
     assert!(cached > 1, "{cached}");
