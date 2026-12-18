@@ -4664,6 +4664,14 @@ const GROW_STRATEGY_THREAD_THRESHOLD: usize = 2;
 /// entries would take grown (`RadixHTAdaptivity::GROWTH_DUPLICATE_BYTES_FACTOR`).
 const GROWTH_DUPLICATE_BYTES_FACTOR: usize = 4;
 
+/// How many rows a thread's table takes before its lookups may be skipped, and then before they are tried again
+/// (`RadixHTAdaptivity::LOOKUP_SAMPLE_SIZE`).
+const LOOKUP_SAMPLE_ROWS: usize = 1 << 20;
+
+/// A thread's table that put together fewer than this part of the rows of a fill takes the rows of the next ones
+/// as groups without looking them up (`RadixHTAdaptivity::MINIMUM_SMALL_TABLE_REDUCTION`).
+const MINIMUM_SMALL_TABLE_REDUCTION: f64 = 0.05;
+
 /// How far the count of a [`HyperLogLog`] of [`crate::function::hyperloglog::PRECISION`] may be under the truth.
 const SEEN_GROUPS_ERROR_RATE: f64 = 1.04 / 32.0;
 
@@ -4850,6 +4858,15 @@ struct AggregateSinkState {
     /// for a thread's state, the hashes of the groups its table gave `parts`, counted roughly
     /// (`AggregateHTAdaptivityState::hll`): how many of those were the same group
     seen_groups: Option<Box<crate::function::hyperloglog::HyperLogLog>>,
+    /// for a thread's state, the rows its table took (`AggregateHTAdaptivityState::sink_count`), and how many of
+    /// those since it last went into `parts`
+    sink_rows: usize,
+    cycle_rows: usize,
+    /// for a thread's state whose table put together few of its rows: `sink_rows` when it began to take rows as
+    /// groups without looking them up, which the merge puts together ([`GroupTable::append_unlooked`])
+    lookups_skipped_at: Option<usize>,
+    /// whether `parts` may have a group more than once, which the merge then has to find
+    unlooked: bool,
     /// by partition of their hash, the groups of tables that went out, with their states
     /// (`PartitionedTupleData` of `RadixPartitionedHashTable`): empty, or one per merge partition
     parts: Vec<Vec<PartData>>,
@@ -4940,6 +4957,10 @@ impl AggregateSinkState {
             may_flush: false,
             sink_groups: SINK_GROUPS,
             seen_groups: None,
+            sink_rows: 0,
+            cycle_rows: 0,
+            lookups_skipped_at: None,
+            unlooked: false,
             parts: Vec::new(),
             runs: Vec::new(),
             part_groups: 0,
@@ -5823,14 +5844,32 @@ impl PhysicalAggregate {
                 .is_some_and(|table| table.len() >= state.sink_groups)
             {
                 let grown = self.grown_sink_groups(state);
+                if grown.is_none() {
+                    Self::maybe_skip_lookups(state);
+                }
                 self.flush_table(state, true)?;
-                if let Some(groups) = grown {
-                    state.sink_groups = groups;
-                    if let Some(table) = state.table.as_mut() {
-                        table.reserve(groups + STANDARD_VECTOR_SIZE)?;
+                state.cycle_rows = 0;
+                match grown {
+                    Some(groups) => {
+                        state.sink_groups = groups;
+                        state.lookups_skipped_at = None;
+                        if let Some(table) = state.table.as_mut() {
+                            table.reserve(groups + STANDARD_VECTOR_SIZE)?;
+                        }
+                    }
+                    // `MaybeResumeLookups`: after as many rows as before they were skipped, they are tried again
+                    None => {
+                        if state
+                            .lookups_skipped_at
+                            .is_some_and(|at| state.sink_rows - at >= LOOKUP_SAMPLE_ROWS)
+                        {
+                            state.lookups_skipped_at = None;
+                        }
                     }
                 }
             }
+            state.sink_rows += count;
+            state.cycle_rows += count;
         }
         let columns: Vec<&Vector> = set.groups.iter().map(|&g| &vectors[g]).collect();
         // groups of small dictionaries that are the same from chunk to chunk (a Parquet column chunk's): their
@@ -5875,6 +5914,12 @@ impl PhysicalAggregate {
             }
             let (ids, new_rows) = match found {
                 Some(found) => found,
+                // a table that put together few of the rows so far takes them as they are, for the merge to put
+                // together
+                None if state.lookups_skipped_at.is_some() => {
+                    state.unlooked = true;
+                    table.append_unlooked(&groups)?
+                }
                 // hashed there: of a run of rows with the same group, only the first is
                 None => table.find_or_create_runs(&groups)?,
             };
@@ -5953,6 +5998,31 @@ impl PhysicalAggregate {
             next /= 2;
         }
         (next >= minimum).then(|| next - STANDARD_VECTOR_SIZE)
+    }
+
+    /// Whether a thread's table that just filled, and is not to grow, takes the rows that follow as groups without
+    /// looking them up (`RadixHTAdaptivity::MaybeSkipLookups`): after [`LOOKUP_SAMPLE_ROWS`] rows, when it put
+    /// together fewer than [`MINIMUM_SMALL_TABLE_REDUCTION`] of those of this fill. Looking them up then costs more
+    /// than what it saves the merge.
+    fn maybe_skip_lookups(state: &mut AggregateSinkState) {
+        let threads = super::temporary::current().threads();
+        if threads <= GROW_STRATEGY_THREAD_THRESHOLD
+            || state.full
+            || state.lookups_skipped_at.is_some()
+            || state.sink_groups != SINK_GROUPS
+            || state.sink_rows < LOOKUP_SAMPLE_ROWS
+            || state.cycle_rows == 0
+        {
+            return;
+        }
+        let Some(table) = state.table.as_ref() else {
+            return;
+        };
+        let groups = table.len();
+        let reduction = state.cycle_rows.saturating_sub(groups) as f64 / state.cycle_rows as f64;
+        if reduction < MINIMUM_SMALL_TABLE_REDUCTION {
+            state.lookups_skipped_at = Some(state.sink_rows);
+        }
     }
 
     fn flush_table(&self, state: &mut AggregateSinkState, filled: bool) -> Result<()> {
@@ -6790,7 +6860,13 @@ impl PhysicalOperator for PhysicalAggregate {
                 && states[0].table.as_ref().is_none_or(GroupTable::is_empty)
                 && states[0].parts.is_empty()
                 && states[0].runs.is_empty();
-            if serial && empty && locals.len() == 1 && locals[0].flushes == 1 && locals[0].runs.is_empty() {
+            if serial
+                && empty
+                && locals.len() == 1
+                && locals[0].flushes == 1
+                && locals[0].runs.is_empty()
+                && !locals[0].unlooked
+            {
                 let local = locals.pop().expect("one state");
                 let output = self.output_parts(local)?;
                 if let Some(spill) = &self.spill {

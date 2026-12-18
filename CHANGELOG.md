@@ -79,6 +79,11 @@
 
 ### Performance
 
+- A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
+  a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
+  are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
+  more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged
+  (phase 734).
 - A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
   table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
   the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a
