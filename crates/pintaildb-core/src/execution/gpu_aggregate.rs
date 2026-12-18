@@ -15,7 +15,7 @@
 //! wraps on the GPU where the CPU would fail on an overflow; within such a sum the statistics that proved it rule that
 //! out. NULLs are counted out with validity columns, written only for batches that have NULLs.
 //!
-//! The GPU is used only where `PINTAILDB_GPU=force` (a test and measuring mode, as `docs/GPU_DESIGN.md` §8 has it) and
+//! The GPU is used only where `gpu` is 'force' (a test and measuring mode, as `docs/GPU_DESIGN.md` §8 has it) and
 //! a GPU could be opened.
 
 use parking_lot::Mutex;

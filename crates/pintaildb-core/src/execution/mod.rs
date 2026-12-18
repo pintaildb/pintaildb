@@ -947,7 +947,7 @@ fn physical_of(
                 ))
             }
             None => {
-                // `PINTAILDB_GPU=force`: a GPU adds up the aggregates it can run whole (`gpu_aggregate.rs`)
+                // `gpu = 'force'`: a GPU adds up the aggregates it can run whole (`gpu_aggregate.rs`)
                 let (types, groups, aggregates, children) = if gpu_aggregate::forced()
                     && grouping_sets.len() <= 1
                     && grouping_functions.is_empty()

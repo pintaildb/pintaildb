@@ -415,7 +415,7 @@ Still open:
 ### 12.3 G2: the operator, fed by the CPU scan (2026-12-18, phase 746)
 
 `PhysicalGpuAggregate` (`pintaildb-core/src/execution/gpu_aggregate.rs`, `GPU_AGGREGATE` in plans) takes the place of
-an aggregate when `PINTAILDB_GPU=force` and the GPU can run all of it. `SET gpu` (§7) is not there yet. The pipeline
+an aggregate when `PINTAILDB_GPU=force` and the GPU can run all of it. `SET gpu` (§7) came in phase 757. The pipeline
 below is the CPU's; each thread copies the columns the aggregates read into a region it keeps for the query, and
 sends 2^18 rows at a time.
 
