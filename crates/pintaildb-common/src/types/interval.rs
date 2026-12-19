@@ -64,15 +64,25 @@ impl Interval {
         Self { months, days, micros }
     }
 
+    /// All of it in microseconds, months being 30 days. The days and microseconds of a normalized interval are
+    /// within a month and a day, so these numbers are equal and order as the normalized intervals do, without the
+    /// divisions those take.
+    #[inline]
+    pub fn total_micros(self) -> i128 {
+        let days = i64::from(self.months) * Self::DAYS_PER_MONTH + i64::from(self.days);
+        i128::from(days) * i128::from(Self::MICROS_PER_DAY) + i128::from(self.micros)
+    }
+
     /// Equality after normalization (`interval_t::operator==`).
+    #[inline]
     pub fn equals(self, other: Self) -> bool {
-        (self.months == other.months && self.days == other.days && self.micros == other.micros)
-            || self.normalize() == other.normalize()
+        self.total_micros() == other.total_micros()
     }
 
     /// Ordering after normalization (`interval_t::operator>` and friends).
+    #[inline]
     pub fn compare(self, other: Self) -> std::cmp::Ordering {
-        self.normalize().cmp(&other.normalize())
+        self.total_micros().cmp(&other.total_micros())
     }
 }
 
@@ -359,6 +369,7 @@ impl std::fmt::Display for Interval {
 }
 
 impl PartialEq for Interval {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.equals(*other)
     }
@@ -367,12 +378,14 @@ impl PartialEq for Interval {
 impl Eq for Interval {}
 
 impl PartialOrd for Interval {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Interval {
+    #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.compare(*other)
     }
@@ -471,5 +484,39 @@ mod tests {
             Interval::new(0, 0, -1).normalize(),
             (-1, 29, Interval::MICROS_PER_DAY - 1)
         );
+    }
+
+    /// Intervals are equal and order as their normalized forms, up to the ends of every field.
+    #[test]
+    fn totals_order_as_normalized() {
+        let months = [i32::MIN, -13, -1, 0, 1, 2, i32::MAX];
+        let days = [i32::MIN, -61, -30, -29, -1, 0, 1, 29, 30, 31, i32::MAX];
+        let day = Interval::MICROS_PER_DAY;
+        let micros = [
+            i64::MIN,
+            -30 * day,
+            -day - 1,
+            -day,
+            -1,
+            0,
+            1,
+            day - 1,
+            day,
+            30 * day,
+            i64::MAX,
+        ];
+        let mut all = Vec::new();
+        for months in months {
+            for days in days {
+                all.extend(micros.map(|micros| Interval::new(months, days, micros)));
+            }
+        }
+        for &a in &all {
+            for &b in &all {
+                let expected = a.normalize().cmp(&b.normalize());
+                assert_eq!(a.compare(b), expected, "{a:?} and {b:?}");
+                assert_eq!(a.equals(b), expected.is_eq(), "{a:?} and {b:?}");
+            }
+        }
     }
 }

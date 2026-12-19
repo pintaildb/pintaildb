@@ -1630,6 +1630,19 @@ fn to_intervals<A: NativeType>(
     value: impl Fn(A) -> Option<Interval>,
     failed: impl Fn(A) -> Error,
 ) -> Result<()> {
+    // all of them first, only noting that one has none: a result that may be an error passed on for each takes longer
+    // than making it
+    let mut all = true;
+    executor::unary(args.column(0), result, args.len(), |number| {
+        value(number).unwrap_or_else(|| {
+            all = false;
+            Interval::new(0, 0, 0)
+        })
+    });
+    if all {
+        return Ok(());
+    }
+    // for the error of the first that has none
     executor::unary_fallible::<A, Interval>(args.column(0), result, args.len(), |number| match value(number) {
         Some(interval) => Ok(Some(interval)),
         None => Err(failed(number)),

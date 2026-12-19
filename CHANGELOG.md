@@ -134,6 +134,8 @@
   is read, as one on an integer key does (phase 817).
 - Dates become years, months and days, and these dates, without a branch that depends on the date, so that adding
   months to timestamps in no order is faster (phase 817).
+- Intervals are compared by their length in microseconds, without the divisions that normalize them: comparing,
+  `min` and `max` of intervals are faster (phase 817).
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
   TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).

@@ -5960,13 +5960,13 @@ impl AggregateFunction {
         let least = self.kind == AggregateKind::Min;
         let u = input.to_unified(count);
         let data = u.data::<Interval>();
-        let mut best: Option<(usize, (i64, i64, i64))> = None;
+        let mut best: Option<(usize, i128)> = None;
         for row in 0..count {
             let index = u.sel.get(row);
             if !u.validity.is_valid(index) {
                 continue;
             }
-            let value = data[index].normalize();
+            let value = data[index].total_micros();
             if best.is_none_or(|(_, have)| if least { value < have } else { value > have }) {
                 best = Some((row, value));
             }
