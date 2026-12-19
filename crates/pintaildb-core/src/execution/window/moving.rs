@@ -56,7 +56,7 @@ impl<R: Rows> Moving<R> {
         if hole == self.hole {
             return;
         }
-        let before = std::mem::replace(&mut self.hole, (0, 0));
+        let before = std::mem::take(&mut self.hole);
         self.rows.hole((0, 0));
         self.cut(before).for_each(|position| self.rows.add(position));
         self.rows.hole(hole);

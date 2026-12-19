@@ -495,7 +495,7 @@ impl PhysicalOperator for PhysicalWindow {
             }
             starts
         };
-        let has_empty = chunks.iter().any(|chunk| chunk.len() == 0);
+        let has_empty = chunks.iter().any(|chunk| chunk.is_empty());
         let input = if first_order.in_order && !has_empty {
             Input::Chunks(chunks.clone(), starts_of(&chunks))
         } else if first_order.backwards && !has_empty {

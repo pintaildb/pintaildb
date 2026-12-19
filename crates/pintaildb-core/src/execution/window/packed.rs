@@ -73,6 +73,8 @@ impl Values {
     fn of(column: &Vector, count: usize) -> Self {
         let validity = column.validity();
         let nulls = !validity.all_valid() && (0..count).any(|row| !validity.is_valid(row));
+        // `T` is `i128` itself for some columns
+        #[allow(clippy::unnecessary_cast)]
         let bounds = with_integer!(column, T => {
             let data = &column.data::<T>()[..count];
             if nulls {
@@ -488,6 +490,8 @@ impl Codes {
         with_integer!(column, T => {
             let data = &column.data::<T>()[..entries.len()];
             let code = |value: T| {
+                // `T` is `i128` itself for some columns
+                #[allow(clippy::unnecessary_cast)]
                 let value = value as i128;
                 (if descending { first - value } else { value - first }) as u128 + base
             };
