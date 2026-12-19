@@ -21,7 +21,7 @@ use crate::catalog::{PackedColumn, PackedRuns, PackedVector};
 fn integer(physical: PhysicalType) -> Option<(usize, bool)> {
     Some(match physical {
         PhysicalType::Int8 => (1, true),
-        PhysicalType::UInt8 => (1, false),
+        PhysicalType::UInt8 | PhysicalType::Bool => (1, false),
         PhysicalType::Int16 => (2, true),
         PhysicalType::UInt16 => (2, false),
         PhysicalType::Int32 => (4, true),
@@ -238,6 +238,24 @@ pub(super) fn packed_column(
                         byte: starts + v * STANDARD_VECTOR_SIZE / 32 * 8,
                         values: runs,
                     }),
+                    ..PackedVector::default()
+                }));
+            }
+            // only a BOOLEAN's: its values as bits
+            (COMPRESSION_ROARING, Some(_)) => {
+                let data = segment(buffer, pointer)?;
+                let mut values = ValidityBits::default();
+                scan_roaring(
+                    data.get(pointer.offset..).unwrap_or_default(),
+                    pointer.tuple_count,
+                    &mut values,
+                )?;
+                let start = packed.made.len() * 8;
+                packed.made.extend(values.words);
+                packed.vectors.extend((0..vectors).map(|v| PackedVector {
+                    block: PackedVector::MADE,
+                    byte: start + v * bytes_of(1),
+                    bits: 1,
                     ..PackedVector::default()
                 }));
             }

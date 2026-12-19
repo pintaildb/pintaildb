@@ -396,6 +396,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Add => format!("({a} + {b})"),
                     Op::Sub => format!("({a} - {b})"),
                     Op::Mul => format!("({a} * {b})"),
+                    Op::Div => format!("floor_div(as_type<long>({a}), as_type<long>({b}))"),
                     Op::Lt => compare("<"),
                     Op::Le => compare("<="),
                     Op::Gt => compare(">"),
@@ -420,6 +421,7 @@ const HEAD: &str = "#include <metal_stdlib>
 using namespace metal;
 struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint running;
     device const uint2 *runs; };
+static inline ulong floor_div(long a, long b) { return as_type<ulong>(a / b - long(a % b < 0)); }
 static inline ulong narrow(Tile t, uint i) {
     uint at = t.first + i * t.bits, shift = at & 31;
     device const uint *p = t.data + (at >> 5);

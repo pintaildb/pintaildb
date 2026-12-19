@@ -33,7 +33,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use pintaildb_common::memory_tag::MemoryTag;
-use pintaildb_common::types::{LogicalType, PhysicalType};
+use pintaildb_common::types::{
+    DatePart, LogicalType, LogicalTypeId, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SEC,
+    PhysicalType,
+};
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE, interrupt};
@@ -53,6 +56,7 @@ use crate::catalog::{
 };
 use crate::function::aggregates::AggregateKind;
 use crate::function::cast::int_to_double;
+use crate::optimizer::rewriter::expressions_equal;
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 
@@ -85,6 +89,38 @@ const NO_GROUP: u32 = u32::MAX;
 
 /// In a list of the columns the GPU reads, marks one that says which rows of the column are not NULL.
 const VALIDITY: usize = 1 << (usize::BITS - 1);
+/// And one that says which rows a condition on a string column holds for: the one at this place of [`Strings::tests`].
+const TEST: usize = 1 << (usize::BITS - 2);
+
+/// The conditions on string columns that the CPU works out per entry of their dictionaries, for the GPU to look up.
+struct Strings {
+    /// which of the table's columns are strings
+    are: Vec<bool>,
+    /// each a column and an expression of it, as `Reference(0)`
+    tests: Vec<(usize, BoundExpr)>,
+}
+
+impl Strings {
+    /// The place in `inputs` of `expr`, if it is a condition on a string column and nothing else: 1 where it holds, 0 where
+    /// it does not or is NULL.
+    fn test(&mut self, expr: &BoundExpr, inputs: &mut Vec<usize>) -> Option<Op> {
+        let mut column = None;
+        if expr.return_type.id() != LogicalTypeId::Boolean || !only_column(expr, &mut column) {
+            return None;
+        }
+        let column = column.filter(|&column| self.are.get(column) == Some(&true))?;
+        if expr.is_volatile() {
+            return None;
+        }
+        let test = of_first(expr.clone());
+        let same = |(of, t): &(usize, BoundExpr)| *of == column && expressions_equal(t, &test);
+        let at = self.tests.iter().position(same).unwrap_or_else(|| {
+            self.tests.push((column, test));
+            self.tests.len() - 1
+        });
+        input_at(TEST | at, inputs)
+    }
+}
 
 /// A column the GPU reads.
 #[derive(Debug, Clone)]
@@ -97,13 +133,21 @@ struct Input {
     nullable: bool,
     /// of a string column, what is grouped by: an expression of the string (`Reference(0)`)
     of_entry: Option<BoundExpr>,
+    /// whether that is a condition, and what the GPU looks up 1 where it holds, not a group
+    test: bool,
 }
 
 /// A group column.
 #[derive(Debug, Clone)]
 enum Key {
-    /// integers from `min`, of this many, and after them NULL if there can be one
-    Range { min: i128, count: u64, nullable: bool },
+    /// integers from `min`, of this many, and after them NULL if there can be one; they are the group's values divided by
+    /// `step`
+    Range {
+        min: i128,
+        count: u64,
+        nullable: bool,
+        step: i64,
+    },
     /// the values of the lookup at this place of [`PhysicalGpuScan::inputs`]
     Entries(usize),
 }
@@ -226,7 +270,7 @@ fn valid(ops: &[Op], nullable: &[bool], inputs: &mut Vec<usize>) -> Option<Vec<O
     for op in ops {
         if let Op::Column(at) = op {
             let column = inputs[usize::from(*at)];
-            if column & VALIDITY == 0 && *nullable.get(column)? && !columns.contains(&column) {
+            if column & (VALIDITY | TEST) == 0 && *nullable.get(column)? && !columns.contains(&column) {
                 columns.push(column);
             }
         }
@@ -283,13 +327,41 @@ fn compare(
     Some(())
 }
 
+/// Where the `BOOLEAN` column `expr` is `wanted`, and so not NULL.
+fn truth(expr: &BoundExpr, wanted: bool, nullable: &[bool], inputs: &mut Vec<usize>, ops: &mut Vec<Op>) -> Option<()> {
+    if expr.return_type.id() != LogicalTypeId::Boolean || !matches!(expr.kind, BoundExprKind::Reference(_)) {
+        return None;
+    }
+    let start = ops.len();
+    operand(expr, inputs, ops)?;
+    let valid = valid(&ops[start..], nullable, inputs)?;
+    if !wanted {
+        ops.push(Op::Not);
+    }
+    if !valid.is_empty() {
+        ops.extend(valid);
+        ops.push(Op::And);
+    }
+    Some(())
+}
+
 /// A condition as ops that leave 1 where it holds, and 0 where it does not or is NULL. (Nothing here turns a condition
 /// around, which would have to tell those two apart.)
-fn condition(expr: &BoundExpr, nullable: &[bool], inputs: &mut Vec<usize>, ops: &mut Vec<Op>) -> Option<()> {
+fn condition(
+    expr: &BoundExpr,
+    nullable: &[bool],
+    strings: &mut Strings,
+    inputs: &mut Vec<usize>,
+    ops: &mut Vec<Op>,
+) -> Option<()> {
+    if let Some(test) = strings.test(expr, inputs) {
+        ops.push(test);
+        return Some(());
+    }
     match &expr.kind {
         BoundExprKind::Conjunction { and, children } if !children.is_empty() => {
             for (at, child) in children.iter().enumerate() {
-                condition(child, nullable, inputs, ops)?;
+                condition(child, nullable, strings, inputs, ops)?;
                 if at > 0 {
                     ops.push(if *and { Op::And } else { Op::Or });
                 }
@@ -345,6 +417,14 @@ fn condition(expr: &BoundExpr, nullable: &[bool], inputs: &mut Vec<usize>, ops: 
             }
             Some(())
         }
+        BoundExprKind::Operator {
+            op: BoundOperator::Not,
+            children,
+        } => {
+            let [child] = children.as_slice() else { return None };
+            truth(child, false, nullable, inputs, ops)
+        }
+        BoundExprKind::Reference(_) => truth(expr, true, nullable, inputs, ops),
         _ => None,
     }
 }
@@ -494,6 +574,11 @@ fn key_range(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Optio
         BoundExprKind::Reference(column) => bounds(statistics, *column),
         _ => None,
     };
+    match expr.return_type.id() {
+        LogicalTypeId::Boolean => return Some((0, 2)),
+        LogicalTypeId::Enum => return Some((0, expr.return_type.enum_values().len() as u64)),
+        _ => {}
+    }
     let ((least, most), from) = match &expr.kind {
         BoundExprKind::Function { children, .. } => {
             let [value, min] = children.as_slice() else { return None };
@@ -507,6 +592,69 @@ fn key_range(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Optio
     };
     let count = u64::try_from(i128::from(most) - i128::from(least) + 1).ok()?;
     Some((i128::from(least) - from, count))
+}
+
+/// Timestamps grouped by the day, hour, minute or second they are in.
+struct Truncated<'a> {
+    /// the column
+    of: &'a BoundExpr,
+    /// microseconds of a group
+    every: i64,
+    /// what the group's number is multiplied by to give its value: 1 if that is a `DATE`
+    step: i64,
+    /// the first group's number, and how many there are
+    first: i64,
+    count: u64,
+}
+
+/// `expr` as [`Truncated`], if it is that of a column whose bounds `statistics` know.
+fn truncated<'a>(expr: &'a BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Option<Truncated<'a>> {
+    let (of, every) = match &expr.kind {
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } => (&**child, MICROS_PER_DAY),
+        BoundExprKind::Function { function, children, .. }
+            if matches!(function.name.as_str(), "date_trunc" | "datetrunc") =>
+        {
+            let [part, of] = children.as_slice() else { return None };
+            let BoundExprKind::Constant(part) = &part.kind else {
+                return None;
+            };
+            let every = match DatePart::parse(&part.try_to_string().ok()?)? {
+                DatePart::Day => MICROS_PER_DAY,
+                DatePart::Hour => MICROS_PER_HOUR,
+                DatePart::Minute => MICROS_PER_MINUTE,
+                DatePart::Second => MICROS_PER_SEC,
+                _ => return None,
+            };
+            (of, every)
+        }
+        _ => return None,
+    };
+    let step = match expr.return_type.id() {
+        LogicalTypeId::Date if every == MICROS_PER_DAY => 1,
+        LogicalTypeId::Timestamp => every,
+        _ => return None,
+    };
+    let BoundExprKind::Reference(column) = of.kind else {
+        return None;
+    };
+    if of.return_type.id() != LogicalTypeId::Timestamp {
+        return None;
+    }
+    let (least, most) = bounds(statistics, column)?;
+    // infinity is in no day
+    if least <= -i64::MAX || most == i64::MAX {
+        return None;
+    }
+    let first = least.div_euclid(every);
+    Some(Truncated {
+        of,
+        every,
+        step,
+        first,
+        count: u64::try_from(most.div_euclid(every) - first + 1).ok()?,
+    })
 }
 
 /// Whether no value of the column that `expr` casts is below `min` or past what the cast's type holds, by the column's
@@ -598,6 +746,12 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
             of_column.is_none_or(|s| s.can_be_null)
         })
         .collect();
+    let mut strings = Strings {
+        are: (table.columns.iter())
+            .map(|column| column.ty.id() == LogicalTypeId::Varchar)
+            .collect(),
+        tests: Vec::new(),
+    };
     // the row id and other columns a table does not store come after those it has
     let is_column = |column: usize| column < table.columns.len();
     for filter in filters {
@@ -611,7 +765,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
     let mut query = ScanQuery::default();
     let mut filter = Vec::new();
     for (at, each) in conditions.iter().enumerate() {
-        condition(each, &nullable, &mut inputs, &mut filter)?;
+        condition(each, &nullable, &mut strings, &mut inputs, &mut filter)?;
         if at > 0 {
             filter.push(Op::And);
         }
@@ -630,7 +784,18 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
             match (aggregate.function.name.as_str(), aggregate.children.as_slice()) {
                 ("count_star", []) => Aggregate::Rows,
                 ("count", [child]) => {
-                    let valid = validity_of(&of_table(child, below)?, &nullable, &mut inputs)?;
+                    let child = of_table(child, below)?;
+                    let valid = match validity_of(&child, &nullable, &mut inputs) {
+                        Some(valid) => valid,
+                        // a string's NULLs are in its dictionary
+                        None => {
+                            let op = BoundOperator::IsNotNull;
+                            let children = vec![child];
+                            let has_value =
+                                BoundExpr::new(BoundExprKind::Operator { op, children }, LogicalType::BOOLEAN);
+                            strings.test(&has_value, &mut inputs)?
+                        }
+                    };
                     Aggregate::Count(sum_at(vec![valid], &mut query.sums))
                 }
                 ("sum_no_overflow", [child]) if aggregate.proven_no_overflow => {
@@ -679,16 +844,29 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
             Some(range) if range.bits <= 10 => Some(range.min + (1i128 << range.bits) - 1),
             _ => key_range(&expr, statistics.as_deref()).map(|(min, count)| min + i128::from(count) - 1),
         };
-        if integer_key(&expr, most, &mut inputs, &mut ops).is_some() {
-            let (min, count) = match range {
-                Some(range) if range.bits <= 10 => (range.min, 1u64 << range.bits),
+        let of_time = truncated(&expr, statistics.as_deref());
+        let integers = match &of_time {
+            Some(of_time) => {
+                operand(of_time.of, &mut inputs, &mut ops)?;
+                ops.extend([Op::Constant(of_time.every), Op::Div]);
+                true
+            }
+            None => integer_key(&expr, most, &mut inputs, &mut ops).is_some(),
+        };
+        if integers {
+            let (min, count) = match (&of_time, range) {
+                (Some(of_time), _) => (of_time.first.into(), of_time.count),
+                (None, Some(range)) if range.bits <= 10 => (range.min, 1u64 << range.bits),
                 _ => key_range(&expr, statistics.as_deref())?,
             };
             ops.extend([Op::Constant(i64::try_from(min).ok()?), Op::Sub]);
             let valid = valid(&ops, &nullable, &mut inputs)?;
             let nullable = !valid.is_empty();
             if nullable {
-                if matches!(expr.kind, BoundExprKind::Cast { .. }) && !casts_fit(&expr, statistics.as_deref(), min) {
+                if of_time.is_none()
+                    && matches!(expr.kind, BoundExprKind::Cast { .. })
+                    && !casts_fit(&expr, statistics.as_deref(), min)
+                {
                     return None;
                 }
                 // a NULL's place is after the values'
@@ -697,7 +875,12 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
                 ops.extend(&valid);
                 ops.extend([Op::Not, Op::Constant(i64::try_from(count).ok()?), Op::Mul, Op::Add]);
             }
-            let key = Key::Range { min, count, nullable };
+            let key = Key::Range {
+                min,
+                count,
+                nullable,
+                step: of_time.map_or(1, |of_time| of_time.step),
+            };
             keys[at] = Some((key, Program(ops)));
         } else {
             entries.push((at, expr));
@@ -705,12 +888,24 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
     }
     let mut all: Vec<Input> = Vec::with_capacity(inputs.len());
     for &input in &inputs {
+        if input & VALIDITY == 0 && input & TEST != 0 {
+            let (column, expr) = strings.tests[input & !TEST].clone();
+            all.push(Input {
+                column,
+                validity: false,
+                nullable: nullable[column],
+                of_entry: Some(expr),
+                test: true,
+            });
+            continue;
+        }
         let column = input & !VALIDITY;
         all.push(Input {
             column,
             validity: input & VALIDITY != 0,
             nullable: input & VALIDITY == 0 && *nullable.get(column)?,
             of_entry: None,
+            test: false,
         });
     }
     for (at, expr) in entries {
@@ -719,7 +914,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
             return None;
         }
         let column = column.filter(|&c| is_column(c))?;
-        if table.columns[column].ty.id() != pintaildb_common::types::LogicalTypeId::Varchar {
+        if !strings.are[column] {
             return None;
         }
         let place = u8::try_from(all.len()).ok()?;
@@ -729,6 +924,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
             validity: false,
             nullable: nullable[column],
             of_entry: Some(of_first(expr)),
+            test: false,
         });
     }
     if all.is_empty() || !all.iter().all(|input| is_column(input.column)) {
@@ -878,10 +1074,8 @@ impl Scan {
                 for vector in &column.vectors {
                     start.shape.add_tile(c, vector.bits, vector.delta, vector.running);
                 }
-                if let Some(of_entry) = &input.of_entry {
-                    for dictionary in &column.dictionaries {
-                        lookup_table(dictionary, of_entry, column.nulls, &mut start.entries[c])?;
-                    }
+                for dictionary in &column.dictionaries {
+                    lookup_table(dictionary, input, column.nulls, &mut start.entries[c])?;
                 }
             }
         }
@@ -1175,9 +1369,14 @@ impl Scan {
         let mut columns = Vec::with_capacity(self.types.len());
         for (at, (key, ty)) in self.keys.iter().zip(&self.types).enumerate() {
             columns.push(match key {
-                Key::Range { min, count: values, .. } => vector_of(ty, count, |row| {
+                Key::Range {
+                    min,
+                    count: values,
+                    step,
+                    ..
+                } => vector_of(ty, count, |row| {
                     let number = number(row, at);
-                    (number < *values).then(|| min + i128::from(number))
+                    (number < *values).then(|| (min + i128::from(number)) * i128::from(*step))
                 })?,
                 Key::Entries(input) => {
                     let values = &entries[*input].values;
@@ -1580,10 +1779,12 @@ impl GpuScanPlan {
         let made = (!column.made.is_empty()).then(|| scanner.values(batch, &column.made));
         let made = made.transpose().map_err(Stop::Gpu)?;
         let mut tables = Vec::new();
-        if let Some(of_entry) = &input.of_entry {
-            for dictionary in &column.dictionaries {
-                tables.push(batch.table(&lookup_table(dictionary, of_entry, column.nulls, entries)?));
-            }
+        for dictionary in &column.dictionaries {
+            // the string it fails for may be in no row the filter leaves: the CPU tells
+            let table = lookup_table(dictionary, input, column.nulls, entries);
+            tables.push(
+                batch.table(&table.map_err(|_| Stop::Unfit("an expression fails for a string of a dictionary"))?),
+            );
         }
         Ok(Placed::Packed {
             column,
@@ -1622,18 +1823,26 @@ fn validity(source: &dyn TableSource, group: usize, column: usize) -> Result<Pac
     })
 }
 
-/// The group numbers of a dictionary's entries, by code.
-fn lookup_table(dictionary: &DataChunk, of_entry: &BoundExpr, nulls: bool, entries: &mut Entries) -> Result<Vec<u32>> {
+/// What the GPU looks up for the entries of a dictionary of `input`, by code: their group numbers, or whether they pass its
+/// test.
+fn lookup_table(dictionary: &DataChunk, input: &Input, nulls: bool, entries: &mut Entries) -> Result<Vec<u32>> {
+    let Some(of_entry) = &input.of_entry else {
+        return Err(internal("a dictionary of no strings"));
+    };
     // entry 0 is the NULL's; codes past the last entry are in the table too, as the GPU does not check them
-    let mut table = vec![NO_GROUP; 1 << CODE_BITS];
+    let mut table = vec![if input.test { 0 } else { NO_GROUP }; 1 << CODE_BITS];
     let values = execute(of_entry, dictionary)?;
-    for (code, number) in table
-        .iter_mut()
-        .enumerate()
-        .take(dictionary.len())
-        .skip(usize::from(!nulls))
-    {
-        *number = entries.number(values.get_value(code));
+    let codes = usize::from(!nulls)..dictionary.len();
+    if input.test {
+        let format = values.to_unified(dictionary.len());
+        let holds = format.data::<bool>();
+        for code in codes {
+            table[code] = (format.is_valid(code) && holds[format.sel.get(code)]).into();
+        }
+    } else {
+        for code in codes {
+            table[code] = entries.number(values.get_value(code));
+        }
     }
     Ok(table)
 }

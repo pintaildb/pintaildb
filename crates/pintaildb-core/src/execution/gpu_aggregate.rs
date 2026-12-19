@@ -20,6 +20,7 @@
 
 use parking_lot::Mutex;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
+use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_gpu::device::{Gpu, Region};
@@ -106,9 +107,34 @@ pub(super) fn scale(ty: &LogicalType) -> u32 {
     ty.decimal_properties().map_or(0, |(_, s)| u32::from(s))
 }
 
-/// Whether the GPU can read a column of `ty` as 64-bit integers (dates as their days).
+/// Whether the GPU can read a column of `ty` as 64-bit integers that compare as its values do: dates as their days, times
+/// as what they count, an `ENUM` as the place of its value and a `BOOLEAN` as 0 or 1.
 pub(super) fn readable(ty: &LogicalType) -> bool {
-    magnitude(ty).is_some() || ty.id() == LogicalTypeId::Date
+    use LogicalTypeId::{
+        Boolean, Date, Enum, Time, Timestamp, TimestampMs, TimestampNs, TimestampSec, TimestampTz, TimestampTzNs,
+    };
+    magnitude(ty).is_some()
+        || matches!(
+            ty.id(),
+            Boolean
+                | Date
+                | Enum
+                | Time
+                | Timestamp
+                | TimestampMs
+                | TimestampNs
+                | TimestampSec
+                | TimestampTz
+                | TimestampTzNs
+        )
+}
+
+/// A constant of a [`readable`] type as the integer the GPU reads it as.
+fn integer_of(value: &Value) -> Option<i64> {
+    match value.data() {
+        ValueData::Bool(value) => Some((*value).into()),
+        _ => i64::try_from(value.as_i128()?).ok(),
+    }
 }
 
 /// `expr` as ops on the inputs (`Op::Column(i)` is `inputs[i]`), or `None` where the GPU can't compute it as the CPU
@@ -133,7 +159,7 @@ pub(super) fn compile(expr: &BoundExpr, inputs: &mut Vec<usize>, ops: &mut Vec<O
             if !readable(ty) {
                 return None;
             }
-            ops.push(Op::Constant(i64::try_from(value.as_i128()?).ok()?));
+            ops.push(Op::Constant(integer_of(value)?));
         }
         BoundExprKind::Cast {
             child, try_cast: false, ..
@@ -142,7 +168,11 @@ pub(super) fn compile(expr: &BoundExpr, inputs: &mut Vec<usize>, ops: &mut Vec<O
             let from = &child.return_type;
             let up = scale(ty).checked_sub(scale(from))?;
             let factor = 10i128.pow(up);
-            if magnitude(from)?.checked_mul(factor)? > magnitude(ty)? {
+            let most = match from.id() {
+                LogicalTypeId::Boolean => 1,
+                _ => magnitude(from)?,
+            };
+            if most.checked_mul(factor)? > magnitude(ty)? {
                 return None;
             }
             compile(child, inputs, ops)?;
@@ -402,7 +432,7 @@ macro_rules! add_keys {
 /// The `count` values of `format` into `out` as 64-bit integers.
 pub(super) fn copy_i64s(format: &pintaildb_common::vector::UnifiedFormat, count: usize, out: &mut [i64]) -> Result<()> {
     copy_values!(format, count, out,
-        UInt8 => u8, Int8 => i8, UInt16 => u16, Int16 => i16, UInt32 => u32, Int32 => i32, Int64 => i64);
+        Bool => bool, UInt8 => u8, Int8 => i8, UInt16 => u16, Int16 => i16, UInt32 => u32, Int32 => i32, Int64 => i64);
     Ok(())
 }
 
@@ -483,8 +513,7 @@ impl PhysicalGpuAggregate {
             let format = chunk.column(column).to_unified(count);
             let at = (base + k) * BATCH + rows;
             let values = &mut region.i64s_mut()[at..at + count];
-            copy_values!(format, count, values,
-                UInt8 => u8, Int8 => i8, UInt16 => u16, Int16 => i16, UInt32 => u32, Int32 => i32, Int64 => i64);
+            copy_i64s(&format, count, values)?;
             let has_null = !format.validity.all_valid() && (0..count).any(|i| !format.is_valid(i));
             let valid_at = 2 * (base + inputs + k) * BATCH;
             let valid = &mut region.i32s_mut()[valid_at..valid_at + BATCH];
@@ -710,6 +739,14 @@ pub(super) fn vector_of(ty: &LogicalType, count: usize, value: impl Fn(usize) ->
                         }
                     }
                 })*
+                PhysicalType::Bool => {
+                    for (row, out) in vector.data_mut::<bool>()[..count].iter_mut().enumerate() {
+                        match value(row) {
+                            Some(value) => *out = value != 0,
+                            None => nulls.push(row),
+                        }
+                    }
+                }
                 other => return Err(Error::new(ErrorKind::Internal, format!("GPU aggregate result of {}", other.name()))),
             }
         };

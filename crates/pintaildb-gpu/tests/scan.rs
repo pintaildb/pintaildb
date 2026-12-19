@@ -689,3 +689,58 @@ fn batches_add_into_a_hash_table() {
         assert_eq!(met, expected.len());
     }
 }
+
+/// Division rounds down, below 0 too, as a group key and in a sum.
+#[test]
+fn division_rounds_down() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0x1CE_B00DA);
+    use Op::{Add, Column, Constant, Div};
+    for (by, base, bits) in [
+        (86_400_000_000i64, -3_000_000_000_000i64, 43),
+        (3_600_000_000, 1_577_836_800_000_000, 38),
+        (1, -5, 4),
+        (7, -100, 8),
+        (1 << 40, i64::MIN, 64),
+        (i64::MAX, i64::MIN, 64),
+    ] {
+        let of = |row: i64| row.div_euclid(by);
+        let mut batch = Batch::new(1);
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let mut rows = Vec::new();
+        for count in [VECTOR_ROWS, 333] {
+            let mut values: Vec<u64> = (0..count).map(|_| random.next() & mask).collect();
+            values[..2].copy_from_slice(&[0, mask]);
+            let block = Arc::new([pack(&values, bits), vec![0; 8]].concat());
+            let place = scanner.block(&mut batch, &block).unwrap();
+            batch.vector(count).unwrap();
+            batch.tile(Some(place), 0, bits, base, 0, false, 0).unwrap();
+            rows.extend(values.iter().map(|&v| vec![base.wrapping_add(v as i64)]));
+        }
+        let (least, most) = (
+            rows.iter().map(|r| of(r[0])).min().unwrap(),
+            rows.iter().map(|r| of(r[0])).max().unwrap(),
+        );
+        // where that is few groups, also by them
+        let groups = most.abs_diff(least) + 1;
+        let by_group = groups <= 200;
+        let quotient = [Column(0), Constant(by), Div];
+        let query = ScanQuery {
+            columns: 1,
+            lookup: vec![false],
+            filter: None,
+            keys: (by_group.then(|| Program([&quotient[..], &[Constant(least.wrapping_neg()), Add]].concat())))
+                .into_iter()
+                .collect(),
+            sums: vec![Program(quotient.to_vec())],
+            largest: Vec::new(),
+        };
+        let dims = if by_group { vec![groups] } else { Vec::new() };
+        let mut shape = Shape::new(1);
+        shape.dims.clone_from(&dims);
+        let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
+        let low = |sums: &[i128]| sums.iter().map(|&s| s as i64).collect::<Vec<_>>();
+        assert_eq!(low(&got), low(&reference(&query, &dims, &rows)), "by {by}");
+    }
+}

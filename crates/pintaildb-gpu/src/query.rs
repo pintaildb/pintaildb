@@ -127,6 +127,8 @@ pub enum Op {
     And,
     Or,
     Not,
+    /// rounded down, by a number above 0 (only in a [`crate::scan::ScanQuery`])
+    Div,
 }
 
 impl Op {
@@ -147,6 +149,7 @@ impl Op {
             Op::And => 13,
             Op::Or => 14,
             Op::Not => 15,
+            Op::Div => 16,
         }
     }
 
@@ -204,6 +207,7 @@ impl Program {
                         Op::Add => a.wrapping_add(b),
                         Op::Sub => a.wrapping_sub(b),
                         Op::Mul => a.wrapping_mul(b),
+                        Op::Div => a.checked_div_euclid(b).unwrap_or(0),
                         Op::Lt => i64::from(a < b),
                         Op::Le => i64::from(a <= b),
                         Op::Gt => i64::from(a > b),

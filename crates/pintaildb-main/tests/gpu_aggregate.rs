@@ -718,3 +718,101 @@ fn gpu_groups_by_many_values() {
     drop(context);
     let _ = std::fs::remove_file(&path);
 }
+
+/// Conditions on strings and counts of them, booleans, times, enums, and timestamps grouped by the day or hour they are in.
+#[test]
+fn gpu_reads_more_types() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-types-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy', 'elated')",
+            "CREATE TABLE t AS SELECT i, (hash(i) % 2001)::INTEGER - 1000 AS v, \
+                 CASE hash(i, 1) % 6 WHEN 0 THEN 'x' WHEN 1 THEN '1' WHEN 2 THEN '2' WHEN 3 THEN '33' WHEN 4 THEN '' END AS s, \
+                 'mode ' || (hash(i, 2) % 7) AS mode, NULL::VARCHAR AS nothing, 'name ' || (hash(i, 2) % 3000) AS name, \
+                 hash(i, 3) % 3 = 0 AS b, i % 1000 = 0 AS rare, i < 300000 AS half, \
+                 CASE WHEN hash(i, 4) % 7 > 0 THEN hash(i, 5) % 2 = 0 END AS nb, \
+                 TIMESTAMP '1969-12-01 10:00:00' + to_seconds((i * 13)::BIGINT) AS up, \
+                 TIMESTAMP '1969-12-25 01:02:03.456789' + to_microseconds((hash(i, 6) % 1000000000000)::BIGINT) AS mixed, \
+                 CASE WHEN hash(i, 7) % 5 > 0 THEN TIMESTAMP '2020-01-01' + to_minutes((hash(i, 8) % 9000)::BIGINT) END AS nt, \
+                 CASE WHEN i = 5 THEN TIMESTAMP 'infinity' ELSE TIMESTAMP '2020-01-01' END AS endless, \
+                 TIME '00:00:00' + to_seconds((hash(i, 9) % 86400)::BIGINT) AS tm, \
+                 (TIMESTAMP '2021-03-04' + to_minutes((hash(i, 10) % 90000)::BIGINT))::TIMESTAMP_S AS ts_s, \
+                 (['sad', 'ok', 'happy'])[(hash(i, 11) % 3)::INTEGER + 1]::mood AS m \
+             FROM range(600123) r(i)",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let queries = [
+        "SELECT sum(v), count(*) FROM t WHERE mode = 'mode 3'",
+        "SELECT sum(v), count(*) FROM t WHERE mode IN ('mode 1', 'mode 4', 'no such') AND v > 0",
+        "SELECT mode, sum(v), count(s) FROM t WHERE s <> 'x' GROUP BY mode",
+        "SELECT sum(v), count(s), count(nothing), count(*) FROM t",
+        "SELECT sum(v), count(*) FROM t WHERE s IS NULL OR mode > 'mode 5'",
+        "SELECT sum(v), count(*) FROM t WHERE s IS NOT NULL AND NOT (s = '1' OR s = '2')",
+        "SELECT sum(v), count(*) FROM t WHERE mode LIKE '%4' OR v < -900 OR length(s) = 2",
+        "SELECT sum(v), count(*) FROM t WHERE coalesce(s, 'x') = 'x' AND upper(mode) BETWEEN 'MODE 2' AND 'MODE 5'",
+        "SELECT sum(v), count(*) FROM t WHERE nothing = 'x' OR v = 3",
+        "SELECT sum(v), count(*) FROM t WHERE b",
+        "SELECT sum(v), count(*), count(nb) FROM t WHERE NOT nb AND v < 100",
+        "SELECT sum(v), count(*) FROM t WHERE rare OR (half AND nb)",
+        "SELECT sum(v), count(*) FROM t WHERE nb IS NULL AND b = half",
+        "SELECT b, nb, half, sum(v), count(*) FROM t GROUP BY ALL",
+        "SELECT rare, mode, sum(v) FROM t GROUP BY ALL",
+        "SELECT sum(v), count(*), count(nt) FROM t WHERE up >= TIMESTAMP '1970-01-03' AND up < TIMESTAMP '1970-02-01 11:12:13'",
+        "SELECT sum(v), count(*) FROM t WHERE nt BETWEEN TIMESTAMP '2020-01-02' AND TIMESTAMP '2020-01-04' OR mixed < up",
+        "SELECT sum(v), count(*) FROM t WHERE tm > TIME '12:30:00' AND ts_s < TIMESTAMP_S '2021-04-04 00:00:00'",
+        "SELECT up::DATE AS day, sum(v), count(*) FROM t GROUP BY day",
+        "SELECT mixed::DATE AS day, b, sum(v), count(nt) FROM t GROUP BY ALL",
+        "SELECT nt::DATE AS day, sum(v), count(*) FROM t GROUP BY day",
+        "SELECT date_trunc('hour', mixed) AS h, sum(v), min(v), count(*) FROM t GROUP BY h",
+        "SELECT date_trunc('day', mixed) AS d, date_trunc('minute', nt) AS n, count(*) FROM t WHERE v > 0 GROUP BY ALL",
+        "SELECT m, sum(v), count(*) FROM t GROUP BY m",
+        "SELECT sum(v), count(*) FROM t WHERE m >= 'ok'::mood",
+    ];
+    // the CPU's: strings of too many values, an expression that fails for a string of no row that is left, infinity
+    let others = [
+        "SELECT sum(v), count(*) FROM t WHERE name = 'name 7'",
+        "SELECT s::INTEGER AS k, sum(v) FROM t WHERE s IN ('1', '2', '33') GROUP BY k",
+        "SELECT sum(v) FROM t WHERE s <> 'x' AND s <> '' AND s::INTEGER > 1",
+        "SELECT endless::DATE AS day, sum(v) FROM t GROUP BY day",
+        "SELECT date_trunc('month', mixed) AS d, sum(v) FROM t GROUP BY d",
+        "SELECT min(m), max(m), min(b), max(nb), min(mode), max(up), min(tm), max(ts_s) FROM t WHERE v > 5",
+        "SELECT sum(b::INTEGER), sum(nb::INTEGER * v) FROM t WHERE v <> 7",
+        "SELECT ts_s::DATE AS day, sum(v) FROM t GROUP BY day",
+    ];
+    let has_gpu = gpu_name().is_ok();
+    let mut not_on_gpu = Vec::new();
+    for changed in [false, true] {
+        if changed {
+            for sql in [
+                "UPDATE t SET mode = 'mode 9', nb = NOT nb WHERE i % 5000 = 7",
+                "DELETE FROM t WHERE i BETWEEN 200000 AND 210000",
+                "INSERT INTO t SELECT * FROM t WHERE i < 3000",
+            ] {
+                context.query(sql).unwrap();
+            }
+        }
+        for (at, sql) in queries.iter().chain(&others).enumerate() {
+            gpu(&mut context, "off");
+            let cpu = rows(&mut context, sql);
+            gpu(&mut context, "force");
+            assert!(rows(&mut context, sql) == cpu, "changed: {changed}: {sql}");
+            if has_gpu && !changed {
+                let analyzed = explain(&mut context, &format!("ANALYZE {sql}"));
+                if at >= queries.len() {
+                    eprintln!("GPU scan: {}: {sql}", analyzed.contains("GPU Time"));
+                } else if !analyzed.contains("GPU Time") {
+                    not_on_gpu.push(format!("{sql}: {analyzed}"));
+                }
+            }
+        }
+    }
+    assert!(not_on_gpu.is_empty(), "{}", not_on_gpu.join("\n"));
+    drop(context);
+    let _ = std::fs::remove_file(&path);
+}

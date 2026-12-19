@@ -34,6 +34,7 @@ struct Words { w: array<u32>, }
 @group(0) @binding(1) var<storage, read> rows: array<u32>;
 @group(0) @binding(2) var<storage, read> k: array<u64>;
 @group(0) @binding(3) var<storage, read> lookups: array<u32>;
+fn floor_div(a: i64, b: i64) -> u64 { return bitcast<u64>(a / b - select(0li, 1li, a % b < 0li)); }
 fn narrow(t: Tile, i: u32) -> u64 {
     let at = t.first + i * t.bits; let shift = at & 31u; let p = (t.at >> 2u) + (at >> 5u);
     var x = u64(buffers[t.buffer].w[p]);
@@ -83,6 +84,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Add => format!("({a} + {b})"),
                     Op::Sub => format!("({a} - {b})"),
                     Op::Mul => format!("({a} * {b})"),
+                    Op::Div => format!("floor_div(bitcast<i64>({a}), bitcast<i64>({b}))"),
                     Op::Lt => compare("<"),
                     Op::Le => compare("<="),
                     Op::Gt => compare(">"),
