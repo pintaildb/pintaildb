@@ -7,7 +7,7 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<String> {
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let text = |row, column| {
         result
-            .value(row, column)
+            .value(column, row)
             .try_to_string()
             .unwrap_or_else(|_| "NULL".into())
     };
