@@ -24,6 +24,10 @@
 #   PINTAILDB_REMOTE_MIN_FREE_GB the free space kept on the disk of the copies there, in GB (default 30; 0: no check). With
 #                         less, a command is not started there (nor here: the laptop's disk is smaller), and
 #                         tools/disk_guard.sh, running there, stops commands that go on writing to that disk.
+#   PINTAILDB_REMOTE_MIN_FREE_MEM_GB the free memory a command waits for there before it starts, in GB (default 8; 0: no
+#                         wait). Commands that start together are let in one after another, see below.
+#   PINTAILDB_REMOTE_MEM_WAIT how many minutes it waits for that memory (default 30); after them the command is not run,
+#                         and the exit status is 75
 #   PINTAILDB_REMOTE_DIR  the folder there that holds the copies, as an absolute path, such as
 #                         /mnt/data/Projects/pintaildb-builds. It has no default, so that nothing lands in the home
 #                         folder there by mistake; it is made if its parent folder exists. When it is not set, or its
@@ -37,7 +41,7 @@ if [ -f "$config" ]; then
     while IFS='=' read -r name value; do
         case "$name" in
             PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS | PINTAILDB_REMOTE_PRUNE \
-                | PINTAILDB_REMOTE_MIN_FREE_GB)
+                | PINTAILDB_REMOTE_MIN_FREE_GB | PINTAILDB_REMOTE_MIN_FREE_MEM_GB | PINTAILDB_REMOTE_MEM_WAIT)
                 # the environment wins over the file
                 [ -z "${!name+set}" ] && export "$name=$value" ;;
         esac
@@ -180,8 +184,39 @@ prune='find target/*/deps target/*/examples -maxdepth 1 -type f -regextype posix
 prune+=" -regex '.*/[A-Za-z0-9_]+-[0-9a-f]{16}' -printf '%T@ %p\n' 2>/dev/null | sort -rn"
 prune+=" | awk '{ n = \$2; sub(/-[0-9a-f]+\$/, \"\", n); if (seen[n]++) print \$2 }' | xargs -r rm -f --"
 [ "${PINTAILDB_REMOTE_PRUNE:-1}" = 0 ] && prune=true
+# Several sessions building at once filled the box's memory, and it restarted twice (2026-12-19). So a command waits there
+# until enough memory is free. A build takes a while to reach its full size, so a command that gets in keeps the lock for
+# 20 s more (or until it ends): the next one then sees the memory it uses. The wait ends when the ssh connection does.
+min_mem="${PINTAILDB_REMOTE_MIN_FREE_MEM_GB:-8}"
+mem_wait="${PINTAILDB_REMOTE_MEM_WAIT:-30}"
+case "$min_mem$mem_wait" in
+    *[!0-9]*) say "PINTAILDB_REMOTE_MIN_FREE_MEM_GB and PINTAILDB_REMOTE_MEM_WAIT take whole numbers"; exit 2 ;;
+esac
+gate=
+[ "$min_mem" -gt 0 ] && gate='
+exec 9>>'"$base"'/.memory-lock || exit 1
+parent=$PPID; told=-60
+while :; do
+    free=$(awk "/^MemAvailable:/ { print int(\$2 / 1048576) }" /proc/meminfo)
+    flock -n 9 && { [ "$free" -ge '"$min_mem"' ] && break; flock -u 9; }
+    [ "$(ps -o ppid= -p $$ | tr -d " ")" = "$parent" ] || exit 1
+    if [ $SECONDS -ge '"$((mem_wait * 60))"' ]; then
+        echo "remote.sh: gave up after '"$mem_wait"' minutes with $free GB of memory free there: the command did not run" >&2
+        exit 75
+    fi
+    if [ $((SECONDS - told)) -ge 60 ]; then
+        told=$SECONDS
+        echo "remote.sh: waiting for '"$min_mem"' GB of free memory there, and for commands just started ($free GB free)" >&2
+    fi
+    sleep 3
+done
+sleep 20 </dev/null >/dev/null 2>&1 & holder=$!
+exec 9>&-
+trap "kill $holder 2>/dev/null" EXIT
+'
 ssh "${ssh_options[@]}" "$host" \
-    "bash -lc $(printf %q "cd $copy || exit 1; export $env_vars; $quoted; status=\$?; $prune; exit \$status")"
+    "bash -lc $(printf %q "cd $copy || exit 1; $gate
+export $env_vars; $quoted; status=\$?; $prune; exit \$status")"
 status=$?
 if [ "$status" != 0 ] && low_space; then
     say "$base on $host has $free GB free, under $min_free GB: tools/disk_guard.sh there may have stopped the command"

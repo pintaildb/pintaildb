@@ -264,8 +264,10 @@ turns it on (the "nodes" are copies of each fragment in one process until phase 
 Model` node with the choice and each N's time, memory and bytes sent above the plan. Its rates (4 GB/s of scan and
 200 M rows/s a node, 10 Gbit/s of network, 16 GB) are guesses: fitting them and the check against a sweep of N on
 TPC-H and TPC-DS (within 1.25× of the best N in node-seconds) wait for real runs on several nodes. It found that the
-pass cannot split an aggregate in two phases with `sum` of integers (`sum_no_overflow`, which must fail when a
-state overflows), so such a query reads its scan whole and gains nothing from nodes; the model sees that.
+pass did not split an aggregate with a `sum` of integers that statistics had made a `sum_no_overflow`, so such a query
+read its scan whole and gained nothing from nodes. Since phase 772 it does: the proof that the sum of all rows fits in 64
+bits holds for any of them. A `sum_no_overflow` that a query calls itself still runs in one phase, as it must fail
+when a state overflows.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -1136,8 +1138,7 @@ parts, but a full pool did it without them too. Such a build now spills when the
    751 adds TLS with certificates on both sides, so workers may be on other machines. Phase 758 lets workers read
    object stores, at first with credentials of their own; since phase 763 they have none, and read with URLs signed for
    the query with the session's. Phase 765 makes the server a coordinator (`[cluster]` in its
-   configuration). Next, in no order: `sum` of integers in two phases (§1.1), without which such an aggregate gains
-   nothing from workers; the rates of the cost model measured on a cluster, with S3's own; staged starts
+   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Next, in no order: the rates of the cost model measured on a cluster, with S3's own; staged starts
    for gathers below a region; tables of a shared file; SAS URLs for Azure.
 
 **Learned on the way.**
