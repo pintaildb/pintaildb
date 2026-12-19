@@ -40,6 +40,11 @@ for (const scheme of ['light', 'dark'] as const) {
     found.push(...(await problems(page, 'shortcuts dialog')));
     await page.keyboard.press('Escape');
 
+    await page.getByRole('button', { name: 'Notebook menu' }).click();
+    await page.getByRole('menuitem', { name: 'Stop the notebook server…' }).click();
+    found.push(...(await problems(page, 'stop dialog')));
+    await page.keyboard.press('Escape');
+
     await page.getByRole('button', { name: 'New', exact: true }).click();
     found.push(...(await problems(page, 'new notebook dialog')));
 
