@@ -143,7 +143,8 @@
 - `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
   the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
   than have a table of all groups each and then put those together (phases 801 and 804). For text,
-  from about 85,000 groups on (phase 811).
+  from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
+  those to a table of its own (phase 812).
 - `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
   once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:

@@ -439,18 +439,7 @@ impl SlotRows {
                     continue;
                 }
                 to[0] += from[0];
-                for cell in &first.cells {
-                    let at = cell.at;
-                    match cell.kind {
-                        CellKind::Count => {}
-                        CellKind::Narrow => to[at] = to[at].wrapping_add(from[at]),
-                        CellKind::Wide => add_wide(&mut to[at..at + 2], wide(&from[at..at + 2])),
-                        CellKind::Double => {
-                            to[at] = (f64::from_bits(to[at]) + f64::from_bits(from[at])).to_bits();
-                        }
-                        CellKind::Extreme(_) => to[at] = to[at].max(from[at]),
-                    }
-                }
+                add_states(to, from, &first.cells);
                 for &(to_at, from_at) in &nulls {
                     to[to_at] += from[from_at];
                 }
@@ -499,6 +488,20 @@ impl SlotRows {
                 }
             })
             .collect()
+    }
+}
+
+/// Adds the states of the slot `from` to those of `to`, but for the rows and the NULLs of each.
+fn add_states(to: &mut [u64], from: &[u64], cells: &[Cell]) {
+    for cell in cells {
+        let at = cell.at;
+        match cell.kind {
+            CellKind::Count => {}
+            CellKind::Narrow => to[at] = to[at].wrapping_add(from[at]),
+            CellKind::Wide => add_wide(&mut to[at..at + 2], wide(&from[at..at + 2])),
+            CellKind::Double => to[at] = (f64::from_bits(to[at]) + f64::from_bits(from[at])).to_bits(),
+            CellKind::Extreme(_) => to[at] = to[at].max(from[at]),
+        }
     }
 }
 
@@ -797,7 +800,20 @@ fn read_text<'a>(
     }
     const K: u64 = 0xd6e8_feb8_6659_fd93;
     let mut fits = true;
+    // the text of the last row that was read in full, its words and the hash it was taken into, and gave: the rows of
+    // one entry of a dictionary have their text at one place
+    let mut last: (&[u8], [u64; 2], [u64; 2]) = (&[], [0; 2], [0; 2]);
     column.each_str(hashes.len(), |row, text| {
+        if let Some(text) = text
+            && text.len() > 12
+            && std::ptr::eq(text, last.0)
+            && hashes[row] == last.2[0]
+        {
+            first.push(last.1[0]);
+            second.push(last.1[1]);
+            hashes[row] = last.2[1];
+            return;
+        }
         let Some(text) = text else {
             hashes[row] = hash_key([hashes[row], NULL_KEY].into_iter());
             first.push(0);
@@ -830,7 +846,13 @@ fn read_text<'a>(
             Some(last) => (hash.rotate_left(23) ^ word(last)).wrapping_mul(K),
             None => hash,
         };
-        hashes[row] = hash_key([hashes[row] ^ hash, len as u64].into_iter());
+        let before = hashes[row];
+        hashes[row] = hash_key([before ^ hash, len as u64].into_iter());
+        last = (
+            text,
+            [low, len as u64 | (texts.len() as u64 - 1) << 32],
+            [before, hashes[row]],
+        );
     });
     fits
 }
@@ -1127,6 +1149,98 @@ impl KeyTable {
         let stride = self.rows.stride;
         for (slot, _) in targets {
             self.rows.words[slot as usize * stride] -= 1;
+        }
+    }
+
+    /// Adds the rows `rows` of those with the keys `keys`, whose long texts are `texts`, and the values `values`.
+    pub fn add_rows(&mut self, keys: &Keys, texts: &[&[u8]], values: &RowValues, rows: &[u32]) {
+        self.reserve(rows.len());
+        if values.has_nulls() {
+            let nullable: Vec<bool> = values.values.iter().map(|values| !values.nulls.is_empty()).collect();
+            self.rows.make_nullable(&nullable);
+        }
+        let width = self.shape.words;
+        let stride = self.rows.stride;
+        let (mut key, mut last) = (vec![0; width], vec![0; width]);
+        let mut bytes = Vec::new();
+        self.ids.clear();
+        for &row in rows {
+            for (word, column) in key.iter_mut().zip(&keys.words) {
+                *word = column[row as usize];
+            }
+            // the same words are the same key, as the place of a long text is one of them
+            if let Some(&slot) = self.ids.last()
+                && key == last
+            {
+                self.rows.words[slot as usize * stride] += 1;
+                self.ids.push(slot);
+                continue;
+            }
+            last.copy_from_slice(&key);
+            match (self.shape.texts, width) {
+                (true, _) => {
+                    bytes.clear();
+                    self.shape.take_texts(&mut key, texts, &mut bytes);
+                    let slot = self.find_texts(&key, &bytes);
+                    self.ids.push(slot);
+                }
+                (false, 1) => self.find_numbers::<1>(&key, width),
+                (false, 2) => self.find_numbers::<2>(&key, width),
+                (false, 3) => self.find_numbers::<3>(&key, width),
+                (false, _) => self.find_numbers::<4>(&key, width),
+            }
+        }
+        for (cell, values) in self.rows.cells.iter().zip(&values.values) {
+            let ids = self.ids.iter().copied().zip(rows);
+            if let Some(at) = cell.nulls
+                && !values.nulls.is_empty()
+            {
+                for (id, &row) in ids.clone() {
+                    self.rows.words[id as usize * stride + at] += values.nulls[row as usize];
+                }
+            }
+            if cell.kind != CellKind::Count {
+                let rows = ids.map(|(id, &row)| (id, values.words[row as usize]));
+                add_values(&mut self.rows.words, stride, cell, rows);
+            }
+        }
+    }
+
+    /// Adds the groups of `other`, a table like this one.
+    pub fn merge(&mut self, other: &KeyTable) {
+        self.reserve(other.groups);
+        let nullable: Vec<bool> = other.rows.nullable().collect();
+        self.rows.make_nullable(&nullable);
+        // the words of the NULLs may have come in another order
+        let cells = self.rows.cells.iter().zip(&other.rows.cells);
+        let nulls: Vec<(usize, usize)> = cells.filter_map(|(to, from)| to.nulls.zip(from.nulls)).collect();
+        let width = self.shape.words;
+        for from in other
+            .rows
+            .words
+            .chunks_exact(other.rows.stride)
+            .filter(|row| row[0] > 0)
+        {
+            let key = &from[1..1 + width];
+            // (which counts a row of it)
+            self.ids.clear();
+            match (self.shape.texts, width) {
+                (true, _) => {
+                    let slot = self.find_texts(key, &other.bytes);
+                    self.ids.push(slot);
+                }
+                (false, 1) => self.find_numbers::<1>(key, width),
+                (false, 2) => self.find_numbers::<2>(key, width),
+                (false, 3) => self.find_numbers::<3>(key, width),
+                (false, _) => self.find_numbers::<4>(key, width),
+            }
+            let stride = self.rows.stride;
+            let to = &mut self.rows.words[self.ids[0] as usize * stride..][..stride];
+            to[0] += from[0] - 1;
+            add_states(to, from, &self.rows.cells);
+            for &(to_at, from_at) in &nulls {
+                to[to_at] += from[from_at];
+            }
         }
     }
 
@@ -1435,5 +1549,101 @@ mod tests {
         found.sort();
         expected.sort();
         assert!(found == expected);
+    }
+
+    /// Two tables put together have what one has of the rows of both, NULLs that only one of them saw included.
+    #[test]
+    fn merged_key_tables_have_the_groups_of_both() {
+        let types = [LogicalType::VARCHAR, LogicalType::INTEGER];
+        let shape = KeyShape::new(&types).unwrap();
+        let cells = || {
+            let cell = |kind, at| Cell { kind, at, nulls: None };
+            vec![
+                cell(CellKind::Count, 5),
+                cell(CellKind::Narrow, 5),
+                cell(CellKind::Wide, 6),
+            ]
+        };
+        let table = || KeyTable {
+            rows: SlotRows {
+                words: vec![0; 2 * BLOCK * 8],
+                stride: 8,
+                cells: cells(),
+                values: Vec::new(),
+            },
+            shape: shape.clone(),
+            groups: 0,
+            bytes: Vec::new(),
+            ids: Vec::new(),
+        };
+        // the key's words are its hash, the text's two and the number
+        assert_eq!(shape.words(), 4);
+        let block = |rows: std::ops::Range<usize>, nulls: bool| {
+            let count = rows.len();
+            let mut texts = Vector::new(LogicalType::VARCHAR, count);
+            for (at, row) in rows.clone().enumerate() {
+                let text = format!(
+                    "{}{}",
+                    if row % 2 == 0 { "a text of some length " } else { "" },
+                    row % 700
+                );
+                texts.set_str(at, text.as_bytes());
+            }
+            let number = Vector::from_fn::<i32>(LogicalType::INTEGER, count, |at| (rows.start + at) as i32 % 3);
+            let mut long = Vec::new();
+            let mut keys = Keys::new(&shape);
+            assert!(keys.read([&texts, &number].into_iter(), count, &mut long));
+            let mut block = RowBlock {
+                nulls,
+                ..RowBlock::default()
+            };
+            for (at, row) in rows.enumerate() {
+                let mut key: Vec<u64> = keys.columns().map(|column| column[at]).collect();
+                keys.shape().take_texts(&mut key, &long, &mut block.bytes);
+                block.words.extend(key);
+                let null = nulls && row % 5 == 0;
+                block
+                    .words
+                    .extend([if null { 0 } else { row as u64 }, (row as u64).wrapping_neg()]);
+                if nulls {
+                    block.words.push(u64::from(null) << 1);
+                }
+            }
+            block
+        };
+        let (first, second) = (block(0..5000, false), block(4000..9000, true));
+        let (mut all, mut one, mut other) = (table(), table(), table());
+        all.add(&first);
+        all.add(&second);
+        one.add(&first);
+        other.add(&second);
+        let groups = |table: &KeyTable| {
+            let slots = table.found();
+            let [texts, numbers] = [0, 1].map(|i| table.key_column(i, &types[i], &slots));
+            let lists = table.lists(&slots);
+            let mut groups: Vec<String> = (0..slots.len())
+                .map(|row| {
+                    let states: Vec<String> = lists
+                        .iter()
+                        .map(|list| match list {
+                            StateList::Counts(counts) => format!("{}", counts[row]),
+                            StateList::NarrowSums(sums) => format!("{} {}", sums[row].sum, sums[row].count),
+                            StateList::IntegerSums(sums) => format!("{} {}", sums[row].sum, sums[row].count),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    format!("{:?} {} {states:?}", texts.str_at(row), numbers.data::<i32>()[row])
+                })
+                .collect();
+            groups.sort();
+            groups
+        };
+        let expected = groups(&all);
+        let mut turned = table();
+        turned.merge(&other);
+        turned.merge(&one);
+        one.merge(&other);
+        assert!(groups(&one) == expected);
+        assert!(groups(&turned) == expected);
     }
 }

@@ -150,6 +150,48 @@ fn groups_of_texts_are_those_looked_up() {
     assert_eq!(one(&mut c, groups), distinct);
 }
 
+/// One group with half of the rows or most of them, from the start, only later or only for a while, and two such groups:
+/// each thread has a table of its own for those.
+#[test]
+fn groups_with_many_rows_are_those_looked_up() {
+    let mut c = database();
+    for busy in [
+        "big % 2 = 0",
+        "big % 10 < 9",
+        "big > 600000 AND big % 10 < 9",
+        "big BETWEEN 600000 AND 1200000",
+        "big > 600000 AND big % 4 > 0",
+    ] {
+        let text =
+            format!("CASE WHEN {busy} THEN 'the text that most rows have ' || big % 2 ELSE 'a text of few ' || h END");
+        let number = format!("CASE WHEN {busy} THEN 7 ELSE h * 1000 END");
+        let null = format!("CASE WHEN {busy} THEN NULL ELSE h * 1000 END");
+        let no_text = format!("CASE WHEN {busy} THEN NULL ELSE 'a text of few rows ' || h END");
+        for keys in [
+            &[text.as_str()][..],
+            &[number.as_str()],
+            &[null.as_str()],
+            &[no_text.as_str()],
+            &[number.as_str(), "big % 3"],
+            &[text.as_str(), number.as_str()],
+        ] {
+            same(&mut c, keys, MANY, "t");
+        }
+        // NULLs that come once a thread has its own tables
+        let late = "a: sum(CASE WHEN big % 3 = 0 THEN NULL ELSE v + 1 END), b: min(nullif(big, 1900007)), c: count(v)";
+        same(&mut c, &[&number], late, "t");
+        same(&mut c, &[&text], late, "t");
+    }
+    run(&mut c, "SET memory_limit = '150MB'");
+    same(&mut c, &["CASE WHEN big % 2 = 0 THEN 7 ELSE h * 1000 END"], MANY, "t");
+    same(
+        &mut c,
+        &["CASE WHEN big % 2 = 0 THEN 'the text of most' ELSE 'a text of few ' || h END"],
+        MANY,
+        "t",
+    );
+}
+
 /// Rows without a match of a FULL or RIGHT JOIN come from one thread once the others are done.
 #[test]
 fn groups_of_unmatched_rows_join_the_shared_ones() {

@@ -4706,6 +4706,9 @@ const SHARED_GROUPS_FROM: f64 = 160_000.0;
 /// with that of its group, which is anywhere in memory.
 const SHARED_TEXTS_FROM: f64 = 85_000.0;
 
+/// The part of the rows that one group has from which on the groups stay in a table of each thread.
+const MOST_OF_ONE_GROUP: f64 = 0.7;
+
 /// How many groups are too many for shared tables, whose partitions are then too large for the caches as well: hardly
 /// any of the rows of a thread are of the same group, which the threads' tables then don't look up.
 const SHARED_GROUPS_TO: f64 = 64_000_000.0;
@@ -7530,7 +7533,20 @@ impl PhysicalAggregate {
         {
             return Ok(false);
         }
-        let expected = expected_groups(table.len(), state.sink_rows);
+        let Some(shape) = KeyShape::new(state.group_values.types()) else {
+            return Ok(false);
+        };
+        let keys = set.groups.iter().map(|&group| &vectors[group]);
+        let Some(busy) = super::shared_groups::part_of_one_group(&shape, keys, count) else {
+            return Ok(false);
+        };
+        // (where one has nearly all, each thread finds it at once in its own table, and few rows are of others)
+        if busy > MOST_OF_ONE_GROUP {
+            return Ok(false);
+        }
+        // the rows of a group that has many of them say nothing of how many others there are
+        let rows = (state.sink_rows as f64 * (1.0 - busy)) as usize;
+        let expected = expected_groups(table.len(), rows.max(table.len() + 1));
         let dense =
             |ranges: &Vec<PerfectHashGroup>| expected * DENSE_GROUPS_PART as f64 >= (1u64 << ranges[0].bits) as f64;
         // (texts are compared where they are, far from the table, so that a table of each thread that fills costs more)
@@ -7541,14 +7557,6 @@ impl PhysicalAggregate {
             .any(|ty| ty.physical_type() == pintaildb_common::types::PhysicalType::Varchar);
         let from = if texts { SHARED_TEXTS_FROM } else { SHARED_GROUPS_FROM };
         if !(from..=SHARED_GROUPS_TO).contains(&expected) || self.dense.as_ref().is_some_and(dense) {
-            return Ok(false);
-        }
-        let Some(shape) = KeyShape::new(state.group_values.types()) else {
-            return Ok(false);
-        };
-        // a group with a large part of the rows would have the threads wait for the one that adds them to its table
-        let keys = set.groups.iter().map(|&group| &vectors[group]);
-        if super::shared_groups::most_of_a_partition(&shape, keys, count).is_none_or(|most| most > count / 8 + 32) {
             return Ok(false);
         }
         let shared = {
