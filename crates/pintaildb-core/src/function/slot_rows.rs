@@ -786,6 +786,24 @@ impl Keys {
         self.words[0].len()
     }
 
+    /// Leaves only the rows `rows`, which go up.
+    pub fn keep(&mut self, rows: &[u32]) {
+        self.words.iter_mut().for_each(|words| keep_rows(words, rows));
+    }
+
+    /// The word of each row, where a key is one number.
+    pub fn numbers(&self) -> Option<&[u64]> {
+        (!self.shape.texts && self.shape.words == 1).then(|| self.words[0].as_slice())
+    }
+
+    /// The key of row `row`, whose long texts are in `texts`, with the bytes of its own.
+    pub fn key(&self, row: usize, texts: &[&[u8]]) -> (Vec<u64>, Vec<u8>) {
+        let mut key: Vec<u64> = self.words.iter().map(|words| words[row]).collect();
+        let mut bytes = Vec::new();
+        self.shape.take_texts(&mut key, texts, &mut bytes);
+        (key, bytes)
+    }
+
     #[inline(always)]
     pub fn hash(&self, row: usize) -> u64 {
         self.shape.hash(|word| self.words[word][row])
@@ -811,6 +829,14 @@ impl Keys {
     pub fn shape(&self) -> &KeyShape {
         &self.shape
     }
+}
+
+/// Leaves only the values of `rows`, which go up, in `words`.
+fn keep_rows(words: &mut Vec<u64>, rows: &[u32]) {
+    for (to, &from) in rows.iter().enumerate() {
+        words[to] = words[from as usize];
+    }
+    words.truncate(rows.len());
 }
 
 /// The words of the texts of `column`, a row for each of `hashes`, which then take them in, into `first` and `second`,
@@ -951,6 +977,18 @@ impl RowValues {
             .zip(&self.kinds)
             .zip(inputs)
             .all(|((values, kind), input)| values.read(kind, input, count))
+    }
+
+    /// Leaves only the rows `rows`, which go up.
+    pub fn keep(&mut self, rows: &[u32]) {
+        for values in &mut self.values {
+            // (a count has no words, and most have no NULLs)
+            for words in [&mut values.words, &mut values.nulls] {
+                if !words.is_empty() {
+                    keep_rows(words, rows);
+                }
+            }
+        }
     }
 
     pub fn has_nulls(&self) -> bool {
@@ -1355,6 +1393,56 @@ impl KeyTable {
             if cell.kind != CellKind::Count {
                 let rows = ids.map(|(id, &row)| (id, values.words[row as usize]));
                 add_values(&mut self.rows.words, stride, cell, rows);
+            }
+        }
+    }
+
+    /// Adds the rows `rows` of those with the values `values`, which all have the key `key` with the bytes `bytes`
+    /// ([`Keys::key`]): its state is found once, and gets what they come to.
+    pub fn add_to_group(&mut self, key: &[u64], bytes: &[u8], values: &RowValues, rows: &[u32]) {
+        if rows.is_empty() {
+            return;
+        }
+        self.reserve(1);
+        if values.has_nulls() {
+            let nullable: Vec<bool> = values.values.iter().map(|values| !values.nulls.is_empty()).collect();
+            self.rows.make_nullable(&nullable);
+        }
+        // (which counts a row of it)
+        self.ids.clear();
+        match (self.shape.texts, self.shape.words) {
+            (true, _) => {
+                let slot = self.find_texts(key, bytes);
+                self.ids.push(slot);
+            }
+            (false, 1) => self.find_numbers::<1>(key, 1),
+            (false, 2) => self.find_numbers::<2>(key, 2),
+            (false, 3) => self.find_numbers::<3>(key, 3),
+            (false, _) => self.find_numbers::<4>(key, 4),
+        }
+        let stride = self.rows.stride;
+        let state = &mut self.rows.words[self.ids[0] as usize * stride..][..stride];
+        state[0] += rows.len() as u64 - 1;
+        for (cell, values) in self.rows.cells.iter().zip(&values.values) {
+            if let Some(at) = cell.nulls
+                && !values.nulls.is_empty()
+            {
+                state[at] += rows.iter().map(|&row| values.nulls[row as usize]).sum::<u64>();
+            }
+            let at = cell.at;
+            let words = rows.iter().map(|&row| values.words[row as usize]);
+            match cell.kind {
+                CellKind::Count => {}
+                CellKind::Narrow => state[at] = words.fold(state[at], u64::wrapping_add),
+                CellKind::Wide => {
+                    let sum: i128 = words.map(|word| i128::from(word as i64)).sum();
+                    add_wide(&mut state[at..at + 2], sum as u128);
+                }
+                CellKind::Double => {
+                    let sum = words.fold(f64::from_bits(state[at]), |sum, word| sum + f64::from_bits(word));
+                    state[at] = sum.to_bits();
+                }
+                CellKind::Extreme(_) => state[at] = words.fold(state[at], u64::max),
             }
         }
     }

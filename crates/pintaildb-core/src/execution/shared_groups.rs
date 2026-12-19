@@ -7,7 +7,7 @@
 use crate::function::aggregates::StateList;
 use crate::function::slot_rows::{KeyShape, KeyTable, Keys, RowBlock, RowValues};
 use parking_lot::Mutex;
-use pintaildb_common::vector::{DataChunk, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -95,6 +95,30 @@ struct OwnTable {
     rows: Vec<u32>,
 }
 
+/// The group that most rows of a thread's own table are of: its rows are told from the others at one look, and add up
+/// in its state.
+#[derive(Debug)]
+struct Dominant {
+    sign: Sign,
+    partition: usize,
+    /// as [`Keys::key`] gives it
+    key: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+/// What tells the rows of a [`Dominant`] group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sign {
+    /// the entry of a stored dictionary: its id, and which one
+    Entry(u64, u32),
+    /// the word of a key of one number
+    Number(u64),
+}
+
+/// The part of a chunk's rows that the [`Dominant`] group has at least for them to be taken out of it, which goes
+/// through the others once more.
+const DOMINANT_PART: usize = 4;
+
 /// The rows of one thread on their way to [`SharedGroups`].
 #[derive(Debug)]
 pub(super) struct SharedRows {
@@ -121,6 +145,7 @@ pub(super) struct SharedRows {
     own: Vec<Option<Box<OwnTable>>>,
     /// the partitions that have one
     busy: Vec<usize>,
+    dominant: Option<Dominant>,
 }
 
 impl SharedRows {
@@ -196,6 +221,7 @@ impl SharedGroups {
             window: 0,
             own: (0..PARTITIONS).map(|_| None).collect(),
             busy: Vec::new(),
+            dominant: None,
         }
     }
 
@@ -210,19 +236,69 @@ impl SharedGroups {
     ) -> bool {
         rows.keys.clear();
         let mut texts = Vec::new();
-        if !rows.keys.read(keys, count, &mut texts) {
+        let keys: Vec<&Vector> = keys.collect();
+        // the rows of the dominant group and the others, whose texts are then the only ones read
+        let mut apart = None;
+        if let Some(Dominant {
+            sign: Sign::Entry(dictionary, entry),
+            ..
+        }) = rows.dominant
+            && let Some((codes, id)) = entries_of(&keys, count)
+            && id == dictionary
+        {
+            apart = split_rows(codes, entry);
+        }
+        let mut few;
+        let (keys, read) = match &apart {
+            Some((_, others)) => {
+                few = keys[0].clone();
+                few.slice(&SelectionVector::from_vec(others.clone()), others.len());
+                (vec![&few], others.len())
+            }
+            None => (keys, count),
+        };
+        if !rows.keys.read(keys.iter().copied(), read, &mut texts) {
             return false;
         }
         if !rows.values.read(inputs, count) {
             return false;
         }
+        if let Some(Dominant {
+            sign: Sign::Number(number),
+            ..
+        }) = rows.dominant
+            && let Some(numbers) = rows.keys.numbers()
+        {
+            apart = split_rows(numbers, number);
+            if let Some((_, others)) = &apart {
+                rows.keys.keep(others);
+            }
+        }
+        let all = count;
+        let split = apart.is_some();
+        let count = match apart {
+            Some((of_dominant, others)) => {
+                if let Some(Dominant {
+                    partition, key, bytes, ..
+                }) = &rows.dominant
+                    && let Some(own) = &mut rows.own[*partition]
+                {
+                    let before = own.table.bytes();
+                    own.table.add_to_group(key, bytes, &rows.values, &of_dominant);
+                    self.bytes.fetch_add(own.table.bytes() - before, Ordering::Relaxed);
+                }
+                rows.values.keep(&others);
+                others.len()
+            }
+            None => count,
+        };
         if rows.values.has_nulls() && !rows.nulls {
             self.flush(rows);
             rows.nulls = true;
             rows.width += 1;
             rows.words = vec![0; (PARTITIONS * BLOCK_ROWS + 1) * rows.width];
         }
-        rows.window += count;
+        rows.window += all;
         if rows.window >= BUSY_WINDOW {
             rows.window = 0;
             rows.filled.fill(0);
@@ -235,6 +311,23 @@ impl SharedGroups {
             if let Some(own) = &mut rows.own[partition]
                 && !own.rows.is_empty()
             {
+                // (nearly all rows of a partition that has too many are of one group, so that any of them tells it)
+                let some = own.rows[own.rows.len() / 2] as usize;
+                if !split && own.rows.len() >= count / DOMINANT_PART {
+                    let sign = match rows.keys.numbers() {
+                        Some(numbers) => Some(Sign::Number(numbers[some])),
+                        None => entries_of(&keys, count).map(|(codes, id)| Sign::Entry(id, codes[some])),
+                    };
+                    if let Some(sign) = sign.filter(|&sign| rows.dominant.as_ref().is_none_or(|d| d.sign != sign)) {
+                        let (key, bytes) = rows.keys.key(some, &texts);
+                        rows.dominant = Some(Dominant {
+                            sign,
+                            partition,
+                            key,
+                            bytes,
+                        });
+                    }
+                }
                 let before = own.table.bytes();
                 own.table.add_rows(&rows.keys, &texts, &rows.values, &own.rows);
                 own.rows.clear();
@@ -392,6 +485,7 @@ impl SharedGroups {
             }
         }
         rows.busy.clear();
+        rows.dominant = None;
         rows.filled.fill(0);
     }
 
@@ -469,6 +563,36 @@ impl FinishedPartition {
         table.add_many(&self.waiting);
         (table, many.then_some(self.spare))
     }
+}
+
+/// The entry that each of the `count` rows of a key of one column has in the column's stored dictionary, with the id of
+/// that; `None` for other keys.
+fn entries_of<'a>(keys: &[&'a Vector], count: usize) -> Option<(&'a [u32], u64)> {
+    let [column] = keys else {
+        return None;
+    };
+    let (entries, _, cache) = column.dictionary_hashes()?;
+    Some((entries.indices()?.get(..count)?, cache.id()))
+}
+
+/// The rows whose sign is `sign`, and the others; `None` if those are few.
+fn split_rows<T: Copy + PartialEq>(signs: &[T], sign: T) -> Option<(Vec<u32>, Vec<u32>)> {
+    let found = signs.iter().filter(|&&of_row| of_row == sign).count();
+    if found * DOMINANT_PART < signs.len() || found == 0 {
+        return None;
+    }
+    // every row is written to both, and stays in one, so that there is no branch on the signs, which come in no order
+    let (mut with, mut others) = (vec![0; found + 1], vec![0; signs.len() - found + 1]);
+    let (mut next_with, mut next_other) = (0, 0);
+    for (row, &of_row) in signs.iter().enumerate() {
+        with[next_with] = row as u32;
+        others[next_other] = row as u32;
+        next_with += usize::from(of_row == sign);
+        next_other += usize::from(of_row != sign);
+    }
+    with.truncate(next_with);
+    others.truncate(next_other);
+    Some((with, others))
 }
 
 /// The part of the `count` rows with the keys `keys` that one group has, as far as the partitions tell, or 0 where no
@@ -551,6 +675,18 @@ mod tests {
             let found: usize = shared.into_partitions().map(|p| p.into_table().0.found().len()).sum();
             assert_eq!(found, groups, "{times}");
         }
+    }
+
+    #[test]
+    fn rows_are_split_by_their_sign() {
+        let signs = [3, 1, 3, 3, 2, 1, 3];
+        assert_eq!(split_rows(&signs, 3), Some((vec![0, 2, 3, 6], vec![1, 4, 5])));
+        assert_eq!(split_rows(&signs, 1), Some((vec![1, 5], vec![0, 2, 3, 4, 6])));
+        // too few, and none
+        assert_eq!(split_rows(&signs, 2), None);
+        assert_eq!(split_rows(&signs, 9), None);
+        assert_eq!(split_rows(&[], 9), None);
+        assert_eq!(split_rows(&[9; 3], 9), Some((vec![0, 1, 2], vec![])));
     }
 
     /// Rows of as many groups are spread over the partitions, and those of one group are in one, texts or not.

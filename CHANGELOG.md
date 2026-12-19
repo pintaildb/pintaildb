@@ -147,7 +147,8 @@
   the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
   than have a table of all groups each and then put those together (phases 801 and 804). For text,
   from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
-  those to a table of its own (phase 812). With some ten million groups, the places of the next rows
+  those to a table of its own (phase 812), and tells them by their entry in a stored dictionary or by their number,
+  without reading or looking up each (phase 827). With some ten million groups, the places of the next rows
   are asked for ahead of time, and threads don't wait for each other's tables (phase 813); long texts are compared in
   place and go into the result without another copy (phase 814).
 - `GROUP BY` where nearly every row is a group of its own, in no order: the rows wait, by partition and as they are, until

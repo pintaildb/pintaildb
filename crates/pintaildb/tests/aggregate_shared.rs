@@ -192,7 +192,6 @@ fn groups_with_many_rows_are_those_looked_up() {
     );
 }
 
-/// Rows without a match of a FULL or RIGHT JOIN come from one thread once the others are done.
 /// Where no two of the first rows are of the same group, the rows wait for the end: also where others are later.
 #[test]
 fn groups_of_a_row_each_are_those_looked_up() {
@@ -224,6 +223,7 @@ fn groups_of_a_row_each_are_those_looked_up() {
     same(&mut c, &[number], "a: count(*)", "t");
 }
 
+/// Rows without a match of a FULL or RIGHT JOIN come from one thread once the others are done.
 #[test]
 fn groups_of_unmatched_rows_join_the_shared_ones() {
     let mut c = database();
