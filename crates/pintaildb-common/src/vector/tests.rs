@@ -442,3 +442,43 @@ fn rows_that_repeat_a_string_share_its_copy() {
         assert!(target.string_buffer().allocated() < 100_000);
     }
 }
+
+/// `each_str` gives what `str_at` gives for each row: of a flat vector, of a dictionary whole, sliced and over another
+/// one, and of a constant, with NULLs and both inlined and longer strings.
+#[test]
+fn each_string_is_that_at_its_row() {
+    let mut flat = Vector::new(LogicalType::VARCHAR, 6);
+    for (row, text) in [
+        Some(""),
+        Some("short"),
+        None,
+        Some("a text longer than 12"),
+        None,
+        Some("twelve bytes"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match text {
+            Some(text) => flat.set_str(row, text.as_bytes()),
+            None => flat.set_null(row, true),
+        }
+    }
+    let mut dictionary = flat.clone();
+    dictionary.slice(&SelectionVector::from_vec(vec![3, 3, 2, 0, 5, 1, 4, 3]), 8);
+    let mut twice = dictionary.clone();
+    twice.slice(&SelectionVector::from_vec(vec![7, 2, 4]), 3);
+    let constant = Vector::constant(&Value::varchar("the same text in each row"));
+    for (vector, rows) in [
+        (&flat, 6),
+        (&dictionary, 8),
+        (&dictionary, 5),
+        (&twice, 3),
+        (&constant, 4),
+    ] {
+        let mut seen = Vec::new();
+        vector.each_str(rows, |row, text| seen.push((row, text)));
+        let expected: Vec<_> = (0..rows).map(|row| (row, vector.str_at(row))).collect();
+        assert_eq!(seen, expected);
+    }
+}
