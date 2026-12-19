@@ -20,6 +20,11 @@
   made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
   back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
   outside the input's range.
+- **Stop the notebook server…** in the notebook's **⋯** menu and in Commands stops `pintaildb notebook` from the page,
+  with no Ctrl+C in the terminal. It asks first and saves the open notebook. `--no-stop` turns it off for a server that
+  others use too, and the notebook of `pintaildb-server` never has it.
+- Stopping the notebook, with Ctrl+C too, waits at most about 10 seconds for a request that can't be interrupted, and
+  ends the runs still queued.
 
 ### Python
 
@@ -29,6 +34,12 @@
 
 ### Object storage
 
+- Azure requests go through an HTTP proxy: `azure_http_proxy` with `azure_proxy_user_name` and `azure_proxy_password`, or
+  a secret's `HTTP_PROXY`, `PROXY_USER_NAME` and `PROXY_PASSWORD`. Setting one was an error. The `HTTP_PROXY` environment
+  variable, which Azure requests ignored, is now used for them too.
+- The HTTP log hides of Azure requests what `azure_http_logging_redact_query_params` and
+  `azure_http_logging_redact_headers` name, and shows the rest. `azure_http_logging = false` leaves them out, and requests
+  that sign in are never logged. These settings had no effect.
 - Remote files read by `read_parquet`, `read_csv`, `read_json`, `read_text` and `read_blob` are kept in the
   external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
   unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
@@ -36,6 +47,10 @@
 - The first read of a remote Parquet file sends two requests fewer: the checks of its footer asked the server for the
   footer again, and now use what was already read. Over a slow connection, a query on a small file took about twice
   as long as it had to.
+- Filters on remote Parquet files send far fewer requests. A bloom filter is read with one request, also for an `IN`
+  list and again for `EXPLAIN ANALYZE`, where it took two for each value looked up. A filter that uses a file's page
+  index sends no request for the header of each page it reads: on a file of 11 MB that was about 400. `strlen` of a
+  column, `parquet_metadata`, `parquet_schema` and `parquet_file_metadata` no longer ask for the footer again.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
@@ -109,6 +124,9 @@
 - `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
 - So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
   use; before, it read and joined every column of both tables (phase 767).
+- On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
+  side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
+  Q17 20%).
 - ASOF joins run on all threads and compare typed keys. They kept the right side as single values, and looked up and
   wrote one row at a time behind a lock: they now sort the right side by key on all threads and look up a chunk of
   left rows at once. 5 million trades against 5 million quotes took 37 times as long as the C++ baseline on an x86

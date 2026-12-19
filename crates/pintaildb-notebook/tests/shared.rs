@@ -173,6 +173,14 @@ async fn users_log_in_and_each_get_a_kernel_of_their_own() {
         serde_json::json!({ "user": "asha", "databases": ["sales"] })
     );
     assert_eq!(info["keeps_state"], true);
+    // one user can't stop the server for the others: it has no such route
+    assert_eq!(info["can_stop"], false);
+    let stop = send(address, "POST", "/api/stop", &[("Cookie", &asha)], "").await;
+    assert_eq!(stop.status, 404);
+    assert_eq!(
+        send(address, "GET", "/api/info", &[("Cookie", &asha)], "").await.status,
+        200
+    );
 
     // ben picks one of his two
     let ben = log_in(address, "ben", "neb").await.cookie();
