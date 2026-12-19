@@ -130,9 +130,9 @@
 - Such a `GROUP BY` with several aggregates (`sum`, `avg`, `count`, `min` and `max` of numbers, dates and times) keeps
   the states of a group side by side, so that a row finds them in one place: with five aggregates and 1 million groups
   it takes about 0.4 of the time it took (phase 800).
-- `GROUP BY` of up to four integer, date or time columns with hundreds of thousands of groups or more takes about half
+- `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
   the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
-  than have a table of all groups each and then put those together (phase 801).
+  than have a table of all groups each and then put those together (phases 801 and 804).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
   each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on

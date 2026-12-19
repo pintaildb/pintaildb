@@ -5,7 +5,7 @@
 //! small enough for the caches. There is nothing to merge, and each group is in memory once.
 
 use crate::function::aggregates::StateList;
-use crate::function::slot_rows::{KeyTable, RowBlock, RowValues, hash_key, read_key};
+use crate::function::slot_rows::{KeyTable, Keys, RowBlock, RowValues};
 use parking_lot::Mutex;
 use pintaildb_common::vector::{DataChunk, Vector};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,10 +21,14 @@ const BLOCK_ROWS: usize = 256;
 /// those of another each time, which a few rows are not worth.
 const WAITING_BLOCKS: usize = 64;
 
+/// How many bytes of texts a thread has for a partition before its rows wait for the table, however few they are, and
+/// how many wait before they are added: long texts would take any amount of memory until the rows are enough.
+const BLOCK_BYTES: usize = 16 << 10;
+const WAITING_BYTES: usize = 512 << 10;
+
 #[derive(Debug)]
 pub(super) struct SharedGroups {
     partitions: Vec<Partition>,
-    keys: usize,
     /// what the rows that wait and the tables take
     pub bytes: AtomicUsize,
     /// what of that was taken from the memory limit
@@ -35,8 +39,15 @@ pub(super) struct SharedGroups {
 
 #[derive(Debug)]
 struct Partition {
-    waiting: Mutex<Vec<RowBlock>>,
+    waiting: Mutex<Waiting>,
     table: Mutex<KeyTable>,
+}
+
+#[derive(Debug, Default)]
+struct Waiting {
+    blocks: Vec<RowBlock>,
+    /// what their texts take
+    bytes: usize,
 }
 
 /// The rows of one thread on their way to [`SharedGroups`].
@@ -49,25 +60,26 @@ pub(super) struct SharedRows {
     width: usize,
     /// whether the rows have a word for their NULLs, from the first chunk with one on
     nulls: bool,
+    /// the bytes of the texts in the keys each partition has there
+    bytes: Vec<Vec<u8>>,
     values: RowValues,
-    keys: Vec<Vec<u64>>,
+    keys: Keys,
     /// the partition and the place in `words` of the rows being added
     places: Vec<u32>,
 }
 
 impl SharedGroups {
-    /// Tables like `table`, of keys of `keys` columns.
-    pub fn new(table: KeyTable, keys: usize) -> Self {
+    /// Tables like `table`.
+    pub fn new(table: KeyTable) -> Self {
         let bytes = table.bytes() * PARTITIONS;
         let partition = |table| Partition {
-            waiting: Mutex::new(Vec::new()),
+            waiting: Mutex::default(),
             table: Mutex::new(table),
         };
         let mut partitions: Vec<Partition> = (1..PARTITIONS).map(|_| partition(table.empty_like())).collect();
         partitions.push(partition(table));
         Self {
             partitions,
-            keys,
             bytes: AtomicUsize::new(bytes),
             reserved: Mutex::new(bytes),
             closed: AtomicBool::new(false),
@@ -75,21 +87,25 @@ impl SharedGroups {
     }
 
     /// What the rows on their way take at most, of `values` values each, with those `threads` threads have.
-    pub fn waiting_bytes(keys: usize, values: usize, threads: usize) -> usize {
-        let block = BLOCK_ROWS * (keys + values + 1) * std::mem::size_of::<u64>();
+    pub fn waiting_bytes(table: &KeyTable, values: usize, threads: usize) -> usize {
+        // (texts of 32 bytes, if any: more take no more than the bounds for them)
+        let texts = if table.shape().texts() { 4 } else { 0 };
+        let block = BLOCK_ROWS * (table.shape().words() + texts + values + 1) * std::mem::size_of::<u64>();
         block * PARTITIONS * (WAITING_BLOCKS + threads)
     }
 
     pub fn start_rows(&self) -> SharedRows {
-        let values = self.partitions[0].table.lock().row_values();
-        let width = self.keys + values.width();
+        let table = self.partitions[0].table.lock();
+        let (values, keys) = (table.row_values(), Keys::new(table.shape()));
+        let width = table.shape().words() + values.width();
         SharedRows {
             words: vec![0; PARTITIONS * BLOCK_ROWS * width],
             lens: vec![0; PARTITIONS],
             width,
             nulls: false,
+            bytes: vec![Vec::new(); PARTITIONS],
             values,
-            keys: vec![Vec::new(); self.keys],
+            keys,
             places: Vec::new(),
         }
     }
@@ -103,11 +119,9 @@ impl SharedGroups {
         inputs: impl Iterator<Item = Option<&'a Vector>>,
         count: usize,
     ) -> bool {
-        for (column, words) in keys.zip(&mut rows.keys) {
-            words.clear();
-            if !read_key(column, count, words) {
-                return false;
-            }
+        rows.keys.clear();
+        if !rows.keys.read(keys, count) {
+            return false;
         }
         if !rows.values.read(inputs, count) {
             return false;
@@ -129,13 +143,8 @@ impl SharedGroups {
     fn add_until_full(&self, rows: &mut SharedRows, start: usize, count: usize) -> usize {
         rows.places.clear();
         let mut full = None;
-        let single = rows.keys.len() == 1;
         for row in start..count {
-            let hash = match single {
-                true => hash_key(std::iter::once(rows.keys[0][row])),
-                false => hash_key(rows.keys.iter().map(|column| column[row])),
-            };
-            let partition = partition_of(hash);
+            let partition = partition_of(rows.keys.hash(row));
             let len = &mut rows.lens[partition];
             rows.places.push((partition * BLOCK_ROWS) as u32 + *len);
             *len += 1;
@@ -146,7 +155,7 @@ impl SharedGroups {
         }
         let end = start + rows.places.len();
         let width = rows.width;
-        let columns = rows.keys.iter().map(Vec::as_slice).chain(rows.values.columns());
+        let columns = rows.keys.columns().chain(rows.values.columns());
         for (column, values) in columns.enumerate() {
             for (&place, &value) in rows.places.iter().zip(&values[start..end]) {
                 rows.words[place as usize * width + column] = value;
@@ -157,8 +166,24 @@ impl SharedGroups {
                 rows.words[place as usize * width + width - 1] = rows.values.null_bits(row);
             }
         }
+        if !rows.keys.bytes().is_empty() {
+            let shape = rows.keys.shape();
+            for &place in &rows.places {
+                let key = &mut rows.words[place as usize * width..][..shape.words()];
+                let bytes = &mut rows.bytes[place as usize / BLOCK_ROWS];
+                shape.move_texts(key, rows.keys.bytes(), bytes);
+            }
+        }
         if let Some(partition) = full {
             self.flush_partition(rows, partition);
+        }
+        if !rows.keys.bytes().is_empty() {
+            for at in 0..rows.places.len() {
+                let partition = rows.places[at] as usize / BLOCK_ROWS;
+                if rows.bytes[partition].len() >= BLOCK_BYTES {
+                    self.flush_partition(rows, partition);
+                }
+            }
         }
         end
     }
@@ -173,16 +198,21 @@ impl SharedGroups {
         let block = RowBlock {
             words: rows.words[start..start + len * rows.width].to_vec(),
             nulls: rows.nulls,
+            bytes: rows.bytes[partition].as_slice().to_vec(),
         };
-        let blocks = {
+        // (as much room as it took stays for the next ones, but not what a few long texts took)
+        rows.bytes[partition].clear();
+        rows.bytes[partition].shrink_to(BLOCK_BYTES);
+        let waiting = {
             let mut waiting = self.partitions[partition].waiting.lock();
-            waiting.push(block);
-            if waiting.len() < WAITING_BLOCKS {
+            waiting.bytes += block.bytes.len();
+            waiting.blocks.push(block);
+            if waiting.blocks.len() < WAITING_BLOCKS && waiting.bytes < WAITING_BYTES {
                 return;
             }
             std::mem::take(&mut *waiting)
         };
-        self.add_blocks(partition, &blocks);
+        self.add_blocks(partition, &waiting.blocks);
     }
 
     fn add_blocks(&self, partition: usize, blocks: &[RowBlock]) {
@@ -204,21 +234,24 @@ impl SharedGroups {
     /// Puts groups in that a thread looked up itself, their values in `chunks` and their states, by aggregate, in
     /// `lists`. False, with nothing done, if they can't be here.
     pub fn absorb(&self, chunks: &[DataChunk], lists: &[StateList]) -> bool {
-        let mut keys = vec![Vec::new(); self.keys];
+        let mut keys = {
+            let table = self.partitions[0].table.lock();
+            if !table.takes(lists) {
+                return false;
+            }
+            Keys::new(table.shape())
+        };
         for chunk in chunks {
-            for (column, words) in keys.iter_mut().enumerate() {
-                if !read_key(chunk.column(column), chunk.len(), words) {
-                    return false;
-                }
+            if !keys.read(
+                (0..chunk.column_count()).map(|column| chunk.column(column)),
+                chunk.len(),
+            ) {
+                return false;
             }
         }
-        if !self.partitions[0].table.lock().takes(lists) {
-            return false;
-        }
         let mut groups = vec![Vec::new(); PARTITIONS];
-        for group in 0..keys[0].len() {
-            let hash = hash_key(keys.iter().map(|column| column[group]));
-            groups[partition_of(hash)].push(group as u32);
+        for group in 0..keys.len() {
+            groups[partition_of(keys.hash(group))].push(group as u32);
         }
         for (partition, groups) in self.partitions.iter().zip(groups) {
             if !groups.is_empty() {
@@ -234,7 +267,7 @@ impl SharedGroups {
     /// The table of each partition, once no thread adds rows any more but those that wait are still to be added.
     pub fn into_partitions(self) -> impl Iterator<Item = FinishedPartition> {
         self.partitions.into_iter().map(|partition| FinishedPartition {
-            waiting: partition.waiting.into_inner(),
+            waiting: partition.waiting.into_inner().blocks,
             table: partition.table.into_inner(),
         })
     }

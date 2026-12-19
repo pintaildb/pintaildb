@@ -1,6 +1,7 @@
 //! A GROUP BY of integers with more groups than the caches hold: threads put their rows into tables they share. Its
-//! groups are those the same rows have when their group is a string, which each thread looks up by itself: with NULLs,
-//! several columns, one group of half of the rows, behind joins, and with little memory.
+//! groups are those the same rows have when a list is one of the columns they are grouped by, which each thread looks up
+//! by itself: numbers and texts, with NULLs, several columns, one group of half of the rows, behind joins, and with
+//! little memory.
 
 use pintaildb::{Connection, Database};
 
@@ -30,22 +31,24 @@ fn database() -> Connection {
 }
 
 /// The number of groups `keys` of `from`, and a hash of them all with what they have for `aggregates`.
-fn digest(c: &mut Connection, keys: &[&str], as_text: bool, aggregates: &str, from: &str) -> Vec<String> {
-    let list = |each: &dyn Fn(usize, &str) -> String| {
-        let each: Vec<String> = keys.iter().enumerate().map(|(i, key)| each(i, key)).collect();
-        each.join(", ")
+fn digest(c: &mut Connection, keys: &[&str], with_list: bool, aggregates: &str, from: &str) -> Vec<String> {
+    let columns: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| format!("{key} AS g{i}"))
+        .collect();
+    let groups: Vec<String> = (0..keys.len()).map(|i| format!("g{i}")).collect();
+    let (columns, groups) = (columns.join(", "), groups.join(", "));
+    let list = if with_list {
+        ", [v IS NULL AND v IS NOT NULL]"
+    } else {
+        ""
     };
-    let columns = list(&|i, key| match as_text {
-        true => format!("({key})::VARCHAR AS g{i}"),
-        false => format!("{key} AS g{i}"),
-    });
-    let text = list(&|i, _| format!("g{i}::VARCHAR"));
-    let groups = list(&|i, _| format!("g{i}"));
     one(
         c,
         &format!(
-            "SELECT count(*), sum(hash({text}, x)) FROM (SELECT {columns}, {{{aggregates}}} AS x FROM {from} \
-             GROUP BY {groups})"
+            "SELECT count(*), sum(hash({groups}, x)) FROM (SELECT {columns}, {{{aggregates}}} AS x FROM {from} \
+             GROUP BY {groups}{list})"
         ),
     )
 }
@@ -109,6 +112,37 @@ fn groups_of_shared_tables_are_those_looked_up() {
     same(&mut c, &key, MANY, "t");
 }
 
+/// Texts short enough for their words and longer ones, beside numbers, with NULLs and empty ones, and some so long that
+/// they wait by their bytes rather than by their number.
+#[test]
+fn groups_of_texts_are_those_looked_up() {
+    let mut c = database();
+    let far = "'a prefix that all of them have ' || h";
+    for keys in [
+        &["h::VARCHAR"][..],
+        &[far],
+        &["CASE h % 4 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN h::VARCHAR ELSE repeat('x', h % 30) || h END"],
+        &["'user-' || h % 1000", "h // 1000"],
+        &[
+            "h % 3",
+            "md5(h::VARCHAR)",
+            "CASE WHEN h % 5 = 0 THEN NULL ELSE 's' || h % 7 END",
+            "DATE '2000-01-01' + (h % 9)::INTEGER",
+        ],
+        &["md5(h::VARCHAR)::BLOB"],
+        &["CASE WHEN h % 1000 = 0 THEN repeat('long', 5000) || h % 5000 ELSE h::VARCHAR END"],
+    ] {
+        same(&mut c, keys, MANY, "t");
+    }
+    same(&mut c, &[far], "a: max(s), b: sum(v)", "t");
+    same(&mut c, &[far], "a: 1", "t WHERE big % 3 = 0");
+    // a collation makes one group of texts that are not the same
+    let groups = "SELECT count(*) FROM (SELECT x COLLATE NOCASE AS g, count(*) FROM (SELECT CASE WHEN big % 2 = 0 THEN \
+                  'Text ' ELSE 'tEXT ' END || h AS x FROM t) GROUP BY g)";
+    let distinct = one(&mut c, "SELECT count(DISTINCT h) FROM t");
+    assert_eq!(one(&mut c, groups), distinct);
+}
+
 /// Rows without a match of a FULL or RIGHT JOIN come from one thread once the others are done.
 #[test]
 fn groups_of_unmatched_rows_join_the_shared_ones() {
@@ -131,11 +165,14 @@ fn shared_groups_within_a_memory_limit() {
     std::fs::create_dir_all(&directory).unwrap();
     let mut c = database();
     run(&mut c, &format!("SET temp_directory = '{}'", directory.display()));
-    let expected = digest(&mut c, &["h * 1000"], true, MANY, "t");
+    let keys = ["h * 1000", "'a text of some length ' || h"];
+    let expected = keys.map(|key| digest(&mut c, &[key], true, MANY, "t"));
     // from room for no shared tables, by way of some that can't grow, to enough for them
     for limit in ["60MB", "120MB", "200MB", "300MB", "400MB", "600MB", "900MB", "1500MB"] {
         run(&mut c, &format!("SET memory_limit = '{limit}'"));
-        assert_eq!(digest(&mut c, &["h * 1000"], false, MANY, "t"), expected, "{limit}");
+        for (key, expected) in keys.iter().zip(&expected) {
+            assert_eq!(&digest(&mut c, &[key], false, MANY, "t"), expected, "{key}: {limit}");
+        }
     }
     run(&mut c, "RESET memory_limit");
     std::fs::remove_dir_all(&directory).unwrap();

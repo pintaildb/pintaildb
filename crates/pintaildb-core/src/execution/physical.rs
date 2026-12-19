@@ -28,7 +28,7 @@ use crate::execution::run_plan;
 use crate::execution::shared_groups::{SharedGroups, SharedRows};
 use crate::execution::temporary::{self, Buffered, PartitionedSpill, SpillFile};
 use crate::function::aggregates::{AggregateState, ClusteredRows, StateList, combine_states, value_keys};
-use crate::function::slot_rows::{KeyTable, SlotRows, is_key};
+use crate::function::slot_rows::{KeyShape, KeyTable, SlotRows, is_key};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
@@ -7459,18 +7459,20 @@ impl PhysicalAggregate {
         let shared = {
             let mut shared = self.shared.lock();
             if shared.is_none() {
-                let keys = state.group_values.types().len();
+                let Some(shape) = KeyShape::new(state.group_values.types()) else {
+                    return Ok(false);
+                };
                 let groups = (expected * 1.1) as usize / super::shared_groups::PARTITIONS;
                 let functions = self
                     .aggregates
                     .iter()
                     .map(|a| (&*a.function, a.children.first().map(|child| &child.return_type)));
                 let lists: Vec<StateList> = self.aggregates.iter().map(state_list).collect();
-                let Some(table) = KeyTable::new(functions, &lists, keys, groups) else {
+                let Some(table) = KeyTable::new(functions, &lists, shape, groups) else {
                     return Ok(false);
                 };
                 let memory = super::temporary::current();
-                let waiting = SharedGroups::waiting_bytes(keys, 2 * self.aggregates.len(), memory.threads());
+                let waiting = SharedGroups::waiting_bytes(&table, 2 * self.aggregates.len(), memory.threads());
                 let bytes = table.bytes() * super::shared_groups::PARTITIONS + waiting;
                 if bytes > memory.limit() / 4 {
                     return Ok(false);
@@ -7479,7 +7481,7 @@ impl PhysicalAggregate {
                     return Ok(false);
                 };
                 spill.reserved.fetch_add(taken, Ordering::Relaxed);
-                *shared = Some(Arc::new(SharedGroups::new(table, keys)));
+                *shared = Some(Arc::new(SharedGroups::new(table)));
             }
             match &*shared {
                 Some(shared) if !shared.closed.load(Ordering::Relaxed) => Arc::clone(shared),
