@@ -6,7 +6,7 @@
 
 use crate::function::aggregates::StateList;
 use crate::function::slot_rows::{KeyShape, KeyTable, Keys, RowBlock, RowValues};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -510,14 +510,21 @@ impl SharedGroups {
         for group in 0..keys.len() {
             groups[partition_of(keys.hash(group))].push(group as u32);
         }
-        for partition in self.in_turn() {
-            let (partition, groups) = (&self.partitions[partition], &groups[partition]);
-            if !groups.is_empty() {
-                let mut table = partition.table.lock();
-                let before = table.bytes();
-                table.absorb(&keys, &texts, lists, groups);
-                self.bytes.fetch_add(table.bytes() - before, Ordering::Relaxed);
+        let add = |partition: usize, mut table: MutexGuard<KeyTable>| {
+            let before = table.bytes();
+            table.absorb(&keys, &texts, lists, &groups[partition]);
+            self.bytes.fetch_add(table.bytes() - before, Ordering::Relaxed);
+        };
+        // the threads mostly do this at the same time: a table that another adds to now is for later
+        let mut left = Vec::new();
+        for partition in self.in_turn().filter(|&partition| !groups[partition].is_empty()) {
+            match self.partitions[partition].table.try_lock() {
+                Some(table) => add(partition, table),
+                None => left.push(partition),
             }
+        }
+        for partition in left {
+            add(partition, self.partitions[partition].table.lock());
         }
         true
     }

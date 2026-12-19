@@ -4711,16 +4711,17 @@ const SHARED_GROUPS_FROM: f64 = 160_000.0;
 /// with that of its group, which is anywhere in memory.
 const SHARED_TEXTS_FROM: f64 = 85_000.0;
 
-/// The part of a thread's first full table, as one over this, from which on the threads share tables where it is clear
-/// by then that they are to: each group that is in a thread's own table when they start is added to the shared ones, by
-/// every thread that has it, which costs several times what a row does. It is clear where one group has nearly all rows,
-/// as a thread has few of others then, and where [`SURE_AGAIN`] rows were of groups it had.
-const SHARED_EARLY: usize = 8;
-
-/// How many of a thread's rows were of groups it had, at least, for their number to tell how many groups there are while
-/// its table is not full: that of 32 is off by a sixth or so. Where there are more than about a million groups, the full
-/// table tells.
-const SURE_AGAIN: usize = 32;
+/// Each group that is in a thread's own table when the threads start to share tables is added to the shared ones, by every
+/// thread that has it, which costs several times what a row does: they start before that table is full where it is clear
+/// by then that they are to, as [`SHARED_SURE`] tells, or as one group has nearly all rows, so that a thread has few of
+/// others.
+///
+/// When a thread asks before its table is full whether it is clear that the threads are to share tables: from which part
+/// of a full table on, as one over the first number, and how many of its rows were of groups it had then, at least, for
+/// their number to tell how many groups there are. That of 32 is off by a sixth or so, where there are up to about a
+/// million groups; that of 7 by up to a half, up to some 20 million, which is enough to tell them from more than tables
+/// are for. Rows of which none was of a group the thread had don't tell anything: the groups may come in turn.
+const SHARED_SURE: [(usize, usize); 2] = [(8, 32), (4, 7)];
 
 /// How many times the groups a thread's first full table has are expected at most where one group has many of the rows.
 const GROUPS_BESIDE_DOMINANT: usize = 16;
@@ -4956,8 +4957,8 @@ struct AggregateSinkState {
     entries: Option<Box<EntryStates>>,
     /// whether those turned out not to be worth it
     entries_off: bool,
-    /// whether it was asked already if its groups go to the shared tables before its own is full ([`SHARED_EARLY`])
-    asked_early: bool,
+    /// how many times it was asked if its groups go to the shared tables before its own is full ([`SHARED_SURE`])
+    asked_early: usize,
 }
 
 /// The states of the rows a thread read so far with one stored dictionary, which go to the groups once it reads another.
@@ -5147,7 +5148,7 @@ impl AggregateSinkState {
             shared: None,
             entries: None,
             entries_off: false,
-            asked_early: false,
+            asked_early: 0,
         }
     }
 
@@ -7705,12 +7706,16 @@ impl PhysicalAggregate {
         let Some(table) = state.table.as_ref() else {
             return Ok(false);
         };
-        // asked once before the table is full, for a group that has nearly all rows
+        // asked a few times before the table is full
         let full = table.len() >= state.sink_groups;
-        if !full && (state.asked_early || table.len() < state.sink_groups / SHARED_EARLY) {
+        let asks = SHARED_SURE
+            .iter()
+            .filter(|(part, _)| table.len() >= state.sink_groups / part)
+            .count();
+        if !full && asks <= state.asked_early {
             return Ok(false);
         }
-        state.asked_early = true;
+        state.asked_early = asks;
         let Some(spill) = self.spill.as_ref().filter(|_| !table.has_ordered()) else {
             return Ok(false);
         };
@@ -7739,7 +7744,7 @@ impl PhysicalAggregate {
         }
         // (rows of a group with many are told from one chunk, too few to know how often the others come again)
         let again = state.sink_rows.saturating_sub(table.len());
-        if !full && busy <= MOST_OF_ONE_GROUP && (busy > 0.0 || again < SURE_AGAIN) {
+        if !full && busy <= MOST_OF_ONE_GROUP && (busy > 0.0 || again < SHARED_SURE[asks - 1].1) {
             return Ok(false);
         }
         // the rows of a group that has many of them say nothing of how many others there are
