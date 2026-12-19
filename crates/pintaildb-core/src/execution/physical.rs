@@ -4702,10 +4702,6 @@ const SHARED_GROUPS_FROM: f64 = 160_000.0;
 /// any of the rows of a thread are of the same group, which the threads' tables then don't look up.
 const SHARED_GROUPS_TO: f64 = 64_000_000.0;
 
-/// A thread whose table filled more than once goes on to shared tables only if the groups it had are fewer than this
-/// part of its rows, as they are counted roughly.
-const SHARED_SEEN_PART: f64 = 0.8;
-
 /// How many slots of a range the threads of the merge put together at once ([`PhysicalAggregate::merge_dense`]).
 const DENSE_MERGE_SLOTS: usize = 1 << 15;
 
@@ -7434,12 +7430,7 @@ impl PhysicalAggregate {
     /// more than it has, but not too many for shared tables either, and not most of a range to keep them by
     /// ([`Self::starts_dense`]). Its groups so far go there first. Asked for every chunk, so first what costs nothing.
     fn start_shared(&self, state: &mut AggregateSinkState) -> Result<bool> {
-        if !state.may_flush
-            || state.full
-            || state.lookups_skipped_at.is_some()
-            || state.slots.is_some()
-            || !state.runs.is_empty()
-        {
+        if !state.may_flush || state.full || state.flushes > 0 || state.slots.is_some() || !state.runs.is_empty() {
             return Ok(false);
         }
         let Some(table) = state.table.as_ref().filter(|table| table.len() >= state.sink_groups) else {
@@ -7459,19 +7450,7 @@ impl PhysicalAggregate {
         {
             return Ok(false);
         }
-        let expected = match &state.seen_groups {
-            // a table that filled before: rows of a few groups, or of groups close together, let expect too few then,
-            // but not once the groups it had are counted, as long as enough rows are of one it had
-            Some(seen) if state.flushes > 0 => {
-                let seen = seen.count().max(0) as f64;
-                match seen < state.sink_rows as f64 * SHARED_SEEN_PART {
-                    true => seen,
-                    false => return Ok(false),
-                }
-            }
-            _ if state.flushes > 0 => return Ok(false),
-            _ => expected_groups(table.len(), state.sink_rows),
-        };
+        let expected = expected_groups(table.len(), state.sink_rows);
         let dense =
             |ranges: &Vec<PerfectHashGroup>| expected * DENSE_GROUPS_PART as f64 >= (1u64 << ranges[0].bits) as f64;
         if !(SHARED_GROUPS_FROM..=SHARED_GROUPS_TO).contains(&expected) || self.dense.as_ref().is_some_and(dense) {

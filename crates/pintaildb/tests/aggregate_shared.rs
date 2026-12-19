@@ -63,7 +63,7 @@ const MANY: &str = "a: count(*), b: count(v), c: sum(v), d: avg(v), e: min(v), f
 fn groups_of_shared_tables_are_those_looked_up() {
     let mut c = database();
     // the number in the fourth is the word a NULL has in a key, which then can't be one
-    let taken = "CASE h WHEN 7 THEN NULL WHEN 8 THEN -7799030863364077660 ELSE h * 1000 END";
+    let taken = "CASE h WHEN 7 THEN NULL WHEN 8 THEN -7798994427934881884 ELSE h * 1000 END";
     for (keys, groups) in [
         (&["h * 1000 - 200000000"][..], "400000"),
         (&["CASE WHEN h % 3 = 0 THEN NULL ELSE h * 9000000000007 END"], "266667"),
