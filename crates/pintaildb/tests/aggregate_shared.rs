@@ -102,6 +102,11 @@ fn groups_of_shared_tables_are_those_looked_up() {
         "a: count(DISTINCT v)",
         "a: sum(v) FILTER (big % 3 = 0)",
         "a: sum(9223372036854775807 - big), b: avg(d)",
+        "a: min(d - 30), b: max(d - 30), c: min(v::FLOAT / 7), d: max(v::FLOAT / 7), e: count(v)",
+        "a: max(CASE big % 5 WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN NULL WHEN 2 THEN '-inf'::DOUBLE ELSE -d END)",
+        "a: min(big % 3 = 0), b: max(v > 600), c: max(CASE WHEN big % 4 = 0 THEN big % 8 = 0 END)",
+        "a: min(to_days(v) + to_microseconds(big)), b: max(to_months(v) - to_days((big % 99)::INTEGER)), c: sum(v)",
+        "a: count(*), b: max(CASE WHEN big > 1900000 THEN to_seconds(-big) END), c: min(v)",
         // NULLs that come late
         "a: sum(CASE WHEN big < 1900000 THEN v END), b: min(CASE WHEN big > 1900000 THEN big END)",
     ] {

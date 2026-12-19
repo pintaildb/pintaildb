@@ -139,6 +139,8 @@
 - `min` and `max` of texts keep those of up to 30 bytes without an allocation for each group in each thread, and the
   first longer one of each group in an allocation for many: with many groups on several threads, these took most of the
   time (phase 817).
+- `min` and `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL columns go to the tables that threads share when the groups are
+  many, as those of integers do (phase 821).
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
   TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).

@@ -7,8 +7,8 @@
 //! nothing as zero: sums as they are, a least value as the complement of its key, of which the greatest is kept. What
 //! tells a NULL from a value are the rows less the NULLs, whose word an aggregate gets with its first NULL.
 
-use super::aggregates::{AggregateFunction, AggregateKind, DoubleSum, ExtremeOf, IntegerSum, StateList};
-use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
+use super::aggregates::{AggregateFunction, AggregateKind, DoubleSum, ExtremeOf, IntegerSum, StateList, ValueList};
+use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, Vector};
 
 /// How many rows go into all their states before the next ones: few enough that what the first aggregate brought into
@@ -39,14 +39,29 @@ enum CellKind {
     Double,
     /// the greatest key, of a `min` the greatest complement of one
     Extreme(ExtremeOf),
+    /// the greatest [`word_of_double`] of a FLOAT or DOUBLE, as `Extreme`
+    Real(ExtremeOf),
+    /// 1 for true, as `Extreme`
+    Boolean(ExtremeOf),
+    /// the [`words_of_interval`] that are longest, as `Extreme`
+    Interval(ExtremeOf),
 }
 
 impl CellKind {
     fn words(&self) -> usize {
         match self {
             Self::Count => 0,
-            Self::Narrow | Self::Double | Self::Extreme(_) => 1,
-            Self::Wide => 2,
+            Self::Narrow | Self::Double | Self::Extreme(_) | Self::Real(_) | Self::Boolean(_) => 1,
+            Self::Wide | Self::Interval(_) => 2,
+        }
+    }
+
+    /// How many words a value of a row is.
+    fn value_words(&self) -> usize {
+        match self {
+            Self::Count => 0,
+            Self::Interval(_) => 2,
+            _ => 1,
         }
     }
 
@@ -78,8 +93,74 @@ impl CellKind {
                 Some(Self::Double)
             }
             (StateList::Extremes(_, of), _) if is_signed(&of.ty).is_some() => Some(Self::Extreme(of.clone())),
+            (StateList::Values(ValueList::Floats(_) | ValueList::Doubles(_), of), _) => Some(Self::Real(of.clone())),
+            (StateList::Values(ValueList::Booleans(_), of), _) => Some(Self::Boolean(of.clone())),
+            (StateList::Values(ValueList::Intervals(_), of), _) => Some(Self::Interval(of.clone())),
             _ => None,
         }
+    }
+}
+
+/// What the words of a least value are those of a greatest with: their complement, of which the greatest is kept.
+fn flip(of: &ExtremeOf) -> u64 {
+    if of.least { u64::MAX } else { 0 }
+}
+
+/// A number as a word that orders as it does, a NaN, of which there is one, as the greatest. No number has the word zero
+/// or its complement, and those of -0.0 and 0.0 follow each other.
+#[inline]
+fn word_of_double(value: f64) -> u64 {
+    let bits = if value.is_nan() { f64::NAN } else { value }.to_bits();
+    if bits & SIGN == 0 { bits | SIGN } else { !bits }
+}
+
+fn double_of_word(word: u64) -> f64 {
+    f64::from_bits(if word & SIGN == 0 { !word } else { word ^ SIGN })
+}
+
+/// The word of a number as it compares: that of -0.0 and 0.0, which are equal, is the same. They are the two in the
+/// middle, also as complements.
+#[inline]
+fn compared(word: u64) -> u64 {
+    word + u64::from(word == !SIGN)
+}
+
+/// The first word of an interval has its months and days, the second its microseconds, each from its least value on, so
+/// that zeros are the shortest interval of all, and the complements of the words are shorter the longer it is.
+#[inline]
+fn words_of_interval(value: Interval) -> [u64; 2] {
+    let from_least = |value: i32| u64::from(value as u32 ^ 1 << 31);
+    [
+        from_least(value.months) << 32 | from_least(value.days),
+        value.micros as u64 ^ SIGN,
+    ]
+}
+
+fn interval_of_words([first, second]: [u64; 2]) -> Interval {
+    let value = |word: u64| (word as u32 ^ 1 << 31) as i32;
+    Interval::new(value(first >> 32), value(first), (second ^ SIGN) as i64)
+}
+
+/// How long the interval of the words is, from that of zeros on ([`Interval::total_micros`]).
+#[inline]
+fn interval_length([first, second]: [u64; 2]) -> u128 {
+    let days = (first >> 32) * Interval::DAYS_PER_MONTH as u64 + u64::from(first as u32);
+    u128::from(days) * Interval::MICROS_PER_DAY as u128 + u128::from(second)
+}
+
+/// The words of `value` into `most` if it is longer.
+#[inline]
+fn keep_longer(most: &mut [u64], value: [u64; 2]) {
+    if interval_length(value) > interval_length([most[0], most[1]]) {
+        most.copy_from_slice(&value);
+    }
+}
+
+/// `value` into `most` if it is a greater number.
+#[inline]
+fn keep_greater(most: &mut u64, value: u64) {
+    if compared(value) > compared(*most) {
+        *most = value;
     }
 }
 
@@ -114,6 +195,8 @@ fn key_of_word(of: &ExtremeOf, word: u64) -> u128 {
 #[derive(Debug, Default)]
 struct Values {
     words: Vec<u64>,
+    /// the second words, of values of two
+    second: Vec<u64>,
     /// 1 for a row without a value, else 0; empty if every row has one
     nulls: Vec<u64>,
 }
@@ -122,6 +205,7 @@ impl Values {
     /// Those of the first `count` rows of `input`; false if it isn't of a type `kind` reads.
     fn read(&mut self, kind: &CellKind, input: Option<&Vector>, count: usize) -> bool {
         self.words.clear();
+        self.second.clear();
         self.nulls.clear();
         let Some(input) = input else {
             return *kind == CellKind::Count;
@@ -180,10 +264,37 @@ impl Values {
                     _ => return false,
                 }
             }
+            CellKind::Real(of) => {
+                let flip = flip(of);
+                match input.physical_type() {
+                    PhysicalType::Float => read!(f32, |value: f32| word_of_double(f64::from(value)) ^ flip),
+                    PhysicalType::Double => read!(f64, |value: f64| word_of_double(value) ^ flip),
+                    _ => return false,
+                }
+            }
+            CellKind::Boolean(of) => {
+                let flip = flip(of);
+                match input.physical_type() {
+                    PhysicalType::Bool => read!(bool, |value: bool| u64::from(value) ^ flip),
+                    _ => return false,
+                }
+            }
+            CellKind::Interval(of) => {
+                if input.physical_type() != PhysicalType::Interval {
+                    return false;
+                }
+                let flip = flip(of);
+                read!(Interval, |value: Interval| words_of_interval(value)[0] ^ flip);
+                let data = unified.data::<Interval>();
+                let second = |index: usize| words_of_interval(data[index])[1] ^ flip;
+                self.second.extend((0..count).map(|row| second(unified.sel.get(row))));
+            }
         }
         // what a NULL has for a value is no value: zero changes nothing
-        for (word, null) in self.words.iter_mut().zip(&self.nulls) {
-            *word &= null.wrapping_sub(1);
+        for words in [&mut self.words, &mut self.second] {
+            for (word, null) in words.iter_mut().zip(&self.nulls) {
+                *word &= null.wrapping_sub(1);
+            }
         }
         true
     }
@@ -306,11 +417,14 @@ impl SlotRows {
             if cell.kind == CellKind::Count {
                 continue;
             }
-            let rows = ids
-                .iter()
-                .copied()
-                .zip(values.words[start..start + ids.len()].iter().copied());
-            add_values(words, stride, cell, rows);
+            let rows = ids.iter().copied();
+            let of_rows = start..start + ids.len();
+            if matches!(cell.kind, CellKind::Interval(_)) {
+                let pairs = values.words[of_rows.clone()].iter().zip(&values.second[of_rows]);
+                add_intervals(words, stride, cell.at, rows.zip(pairs.map(|(&a, &b)| [a, b])));
+                continue;
+            }
+            add_values(words, stride, cell, rows.zip(values.words[of_rows].iter().copied()));
         }
     }
 
@@ -324,6 +438,12 @@ impl SlotRows {
                     | (CellKind::Wide, StateList::IntegerSums(_))
                     | (CellKind::Double, StateList::DoubleSums(_))
                     | (CellKind::Extreme(_), StateList::Extremes(..))
+                    | (
+                        CellKind::Real(_),
+                        StateList::Values(ValueList::Floats(_) | ValueList::Doubles(_), _)
+                    )
+                    | (CellKind::Boolean(_), StateList::Values(ValueList::Booleans(_), _))
+                    | (CellKind::Interval(_), StateList::Values(ValueList::Intervals(_), _))
             )
         })
     }
@@ -350,6 +470,10 @@ impl SlotRows {
         };
         let missing = |list: &StateList, i: usize, rows: u64| match list {
             StateList::Extremes(keys, _) if keys[i].is_some() => 0,
+            StateList::Values(ValueList::Floats(values), _) if values[i].is_some() => 0,
+            StateList::Values(ValueList::Doubles(values), _) if values[i].is_some() => 0,
+            StateList::Values(ValueList::Booleans(values), _) if values[i].is_some() => 0,
+            StateList::Values(ValueList::Intervals(values), _) if values[i].is_some() => 0,
             list => rows - counted(list, i).unwrap_or(0),
         };
         let mut nullable = vec![false; lists.len()];
@@ -381,6 +505,27 @@ impl SlotRows {
                     (CellKind::Extreme(of), StateList::Extremes(keys, _)) => {
                         if let Some(key) = keys[i] {
                             row[at] = row[at].max(word_of_key(of, key));
+                        }
+                    }
+                    (CellKind::Real(of), StateList::Values(ValueList::Floats(values), _)) => {
+                        if let Some(value) = values[i] {
+                            keep_greater(&mut row[at], word_of_double(f64::from(value)) ^ flip(of));
+                        }
+                    }
+                    (CellKind::Real(of), StateList::Values(ValueList::Doubles(values), _)) => {
+                        if let Some(value) = values[i] {
+                            keep_greater(&mut row[at], word_of_double(value) ^ flip(of));
+                        }
+                    }
+                    (CellKind::Boolean(of), StateList::Values(ValueList::Booleans(values), _)) => {
+                        if let Some(value) = values[i] {
+                            row[at] = row[at].max(u64::from(value) ^ flip(of));
+                        }
+                    }
+                    (CellKind::Interval(of), StateList::Values(ValueList::Intervals(values), _)) => {
+                        if let Some(value) = values[i] {
+                            let words = words_of_interval(value).map(|word| word ^ flip(of));
+                            keep_longer(&mut row[at..at + 2], words);
                         }
                     }
                     _ => {}
@@ -485,6 +630,25 @@ impl SlotRows {
                             .collect(),
                         of.clone(),
                     ),
+                    CellKind::Real(of) => {
+                        let values = rows.map(|row| (count(row) > 0).then(|| double_of_word(row[at] ^ flip(of))));
+                        let list = match of.ty.physical_type() {
+                            PhysicalType::Float => {
+                                ValueList::Floats(values.map(|value| value.map(|value| value as f32)).collect())
+                            }
+                            _ => ValueList::Doubles(values.collect()),
+                        };
+                        StateList::Values(list, of.clone())
+                    }
+                    CellKind::Boolean(of) => {
+                        let values = rows.map(|row| (count(row) > 0).then(|| row[at] ^ flip(of) == 1));
+                        StateList::Values(ValueList::Booleans(values.collect()), of.clone())
+                    }
+                    CellKind::Interval(of) => {
+                        let value = |row: &[u64]| interval_of_words([row[at] ^ flip(of), row[at + 1] ^ flip(of)]);
+                        let values = rows.map(|row| (count(row) > 0).then(|| value(row)));
+                        StateList::Values(ValueList::Intervals(values.collect()), of.clone())
+                    }
                 }
             })
             .collect()
@@ -500,7 +664,9 @@ fn add_states(to: &mut [u64], from: &[u64], cells: &[Cell]) {
             CellKind::Narrow => to[at] = to[at].wrapping_add(from[at]),
             CellKind::Wide => add_wide(&mut to[at..at + 2], wide(&from[at..at + 2])),
             CellKind::Double => to[at] = (f64::from_bits(to[at]) + f64::from_bits(from[at])).to_bits(),
-            CellKind::Extreme(_) => to[at] = to[at].max(from[at]),
+            CellKind::Extreme(_) | CellKind::Boolean(_) => to[at] = to[at].max(from[at]),
+            CellKind::Real(_) => keep_greater(&mut to[at], from[at]),
+            CellKind::Interval(_) => keep_longer(&mut to[at..at + 2], [from[at], from[at + 1]]),
         }
     }
 }
@@ -528,12 +694,26 @@ fn add_values(words: &mut [u64], stride: usize, cell: &Cell, rows: impl Iterator
                 *sum = (f64::from_bits(*sum) + f64::from_bits(value)).to_bits();
             }
         }
-        CellKind::Extreme(_) => {
+        CellKind::Extreme(_) | CellKind::Boolean(_) => {
             for (id, value) in rows {
                 let most = &mut words[id as usize * stride + at];
                 *most = (*most).max(value);
             }
         }
+        CellKind::Real(_) => {
+            for (id, value) in rows {
+                keep_greater(&mut words[id as usize * stride + at], value);
+            }
+        }
+        CellKind::Interval(_) => unreachable!("values of two words"),
+    }
+}
+
+/// [`add_values`] of intervals, whose state is at `at` of a slot.
+fn add_intervals(words: &mut [u64], stride: usize, at: usize, rows: impl Iterator<Item = (u32, [u64; 2])>) {
+    for (id, value) in rows {
+        let at = id as usize * stride + at;
+        keep_longer(&mut words[at..at + 2], value);
     }
 }
 
@@ -930,17 +1110,17 @@ impl RowValues {
         self.values.iter().any(|values| !values.nulls.is_empty())
     }
 
-    /// The words of each aggregate that has some.
+    /// The words of each aggregate that has some, the second ones of values of two after the first.
     pub fn columns(&self) -> impl Iterator<Item = &[u64]> {
-        let with_words = self.kinds.iter().zip(&self.values);
-        with_words
-            .filter(|(kind, _)| **kind != CellKind::Count)
-            .map(|(_, values)| values.words.as_slice())
+        self.kinds.iter().zip(&self.values).flat_map(|(kind, values)| {
+            let words = [values.words.as_slice(), values.second.as_slice()];
+            words.into_iter().take(kind.value_words())
+        })
     }
 
     /// How many columns a row has.
     pub fn width(&self) -> usize {
-        self.kinds.iter().filter(|kind| **kind != CellKind::Count).count()
+        self.kinds.iter().map(CellKind::value_words).sum()
     }
 
     /// The aggregates that have no value in `row`, a bit each.
@@ -1037,8 +1217,8 @@ impl KeyTable {
 
     /// Adds the rows of `block`.
     pub fn add(&mut self, block: &RowBlock) {
-        let values = self.rows.cells.iter().filter(|cell| cell.kind != CellKind::Count);
-        let width = self.shape.words + values.count() + usize::from(block.nulls);
+        let values = self.rows.cells.iter().map(|cell| cell.kind.value_words());
+        let width = self.shape.words + values.sum::<usize>() + usize::from(block.nulls);
         for rows in block.words.chunks(BLOCK * width) {
             self.reserve(rows.len() / width);
             if block.nulls {
@@ -1068,11 +1248,19 @@ impl KeyTable {
             let stride = self.rows.stride;
             let mut from = self.shape.words;
             for (i, cell) in self.rows.cells.iter().enumerate() {
-                if cell.kind != CellKind::Count {
-                    let column = rows[from..].iter().step_by(width).copied();
-                    add_values(&mut self.rows.words, stride, cell, self.ids.iter().copied().zip(column));
-                    from += 1;
+                let (ids, words) = (self.ids.iter().copied(), &mut self.rows.words);
+                match cell.kind.value_words() {
+                    0 => {}
+                    1 => {
+                        let column = rows[from..].iter().step_by(width).copied();
+                        add_values(words, stride, cell, ids.zip(column));
+                    }
+                    _ => {
+                        let values = rows.chunks_exact(width).map(|row| [row[from], row[from + 1]]);
+                        add_intervals(words, stride, cell.at, ids.zip(values));
+                    }
                 }
+                from += cell.kind.value_words();
                 if let (Some(at), true) = (cell.nulls, block.nulls) {
                     for (&id, bits) in self.ids.iter().zip(rows[width - 1..].iter().step_by(width)) {
                         self.rows.words[id as usize * stride + at] += bits >> i & 1;
@@ -1199,9 +1387,21 @@ impl KeyTable {
                     self.rows.words[id as usize * stride + at] += values.nulls[row as usize];
                 }
             }
-            if cell.kind != CellKind::Count {
-                let rows = ids.map(|(id, &row)| (id, values.words[row as usize]));
-                add_values(&mut self.rows.words, stride, cell, rows);
+            match cell.kind.value_words() {
+                0 => {}
+                1 => {
+                    let rows = ids.map(|(id, &row)| (id, values.words[row as usize]));
+                    add_values(&mut self.rows.words, stride, cell, rows);
+                }
+                _ => {
+                    let value = |row: u32| [values.words[row as usize], values.second[row as usize]];
+                    add_intervals(
+                        &mut self.rows.words,
+                        stride,
+                        cell.at,
+                        ids.map(|(id, &row)| (id, value(row))),
+                    );
+                }
             }
         }
     }
@@ -1343,6 +1543,70 @@ mod tests {
                 assert!(words.is_sorted_by(|a, b| if least { a > b } else { a < b }));
                 let back: Vec<u128> = words.iter().map(|&word| key_of_word(&of, word)).collect();
                 assert_eq!(back, keys);
+            }
+        }
+    }
+
+    /// The words of numbers, booleans and intervals order as they do, and they come back as they were, up to the ends of
+    /// their ranges; of equal ones that are not the same, zeros of both signs and a month and 30 days, the first stays,
+    /// and a NaN is the greatest number.
+    #[test]
+    fn values_come_back_from_their_words_in_order() {
+        use pintaildb_common::comparison::DuckOrd;
+        let doubles = [
+            f64::NEG_INFINITY,
+            f64::MIN,
+            -1.5,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            5e-324,
+            1.5,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+            -f64::NAN,
+        ];
+        let ends = |least: i64, most: i64| [least, -1, 0, 1, 30, most];
+        let mut intervals = Vec::new();
+        for months in ends(i32::MIN.into(), i32::MAX.into()) {
+            for days in ends(i32::MIN.into(), i32::MAX.into()) {
+                for micros in ends(i64::MIN, i64::MAX) {
+                    intervals.push(Interval::new(months as i32, days as i32, micros));
+                }
+            }
+        }
+        for flip in [0, u64::MAX] {
+            let beats = |order: std::cmp::Ordering| if flip == 0 { order.is_gt() } else { order.is_lt() };
+            for a in doubles {
+                let word = word_of_double(a) ^ flip;
+                assert!(word != 0);
+                let back = double_of_word(word ^ flip);
+                assert!(back.to_bits() == a.to_bits() || back.is_nan() && a.is_nan());
+                for b in doubles {
+                    let mut most = word_of_double(b) ^ flip;
+                    let before = most;
+                    keep_greater(&mut most, word);
+                    assert_eq!(most, if beats(a.duck_cmp(&b)) { word } else { before }, "{a} and {b}");
+                }
+            }
+            for &a in &intervals {
+                let words = words_of_interval(a).map(|word| word ^ flip);
+                let back = interval_of_words(words.map(|word| word ^ flip));
+                assert_eq!((back.months, back.days, back.micros), (a.months, a.days, a.micros));
+                let mut none = [0; 2];
+                keep_longer(&mut none, words);
+                assert_eq!(none, words, "{a:?}");
+                for &b in &intervals {
+                    let before = words_of_interval(b).map(|word| word ^ flip);
+                    let mut most = before;
+                    keep_longer(&mut most, words);
+                    assert_eq!(
+                        most,
+                        if beats(a.compare(b)) { words } else { before },
+                        "{a:?} and {b:?}"
+                    );
+                }
             }
         }
     }
