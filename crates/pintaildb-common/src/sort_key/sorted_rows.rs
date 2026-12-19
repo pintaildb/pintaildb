@@ -34,13 +34,11 @@ impl SortedRows {
         orders: &[(usize, OrderModifiers)],
         parallel: bool,
     ) -> Result<Self> {
-        let mut rows = ChunkRows::new(input, types, parallel);
+        let rows = ChunkRows::new(input, types, parallel);
         let order = match fixed_key_width(types, orders).filter(|&width| width <= ONE_WORD_KEY) {
             Some(_) => fixed_order(&rows, orders, parallel)?,
             None => encoded_order(&rows, orders, parallel)?,
         };
-        // the rows are gathered in an order of no use to the chunks: a row's values together cost one read of memory
-        rows.make_rows_if_faster(parallel);
         Ok(Self { rows, order })
     }
 
