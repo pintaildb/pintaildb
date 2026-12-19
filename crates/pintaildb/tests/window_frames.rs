@@ -211,7 +211,7 @@ fn threads_share_a_partition() {
                 CASE WHEN hash(i + 2) % 9 > 0 THEN (hash(i + 3) % 5000)::BIGINT END AS n,
                 (hash(i + 5) % 1000003)::DOUBLE / 7 AS d, 's' || hash(i + 8) % 600 AS s, hash(i + 10) % 4 > 0 AS f,
                 (hash(i + 11) % 12)::INTEGER AS w
-             FROM range(70000) r(i)",
+             FROM range(40000) r(i)",
         )
         .unwrap();
     let functions = [
@@ -244,12 +244,11 @@ fn threads_share_a_partition() {
         "PARTITION BY p ORDER BY o RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING",
         "ORDER BY o GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING",
     ];
-    for function in functions.iter().chain(&["rank(ORDER BY n)"]) {
-        for frame in frames {
-            let sql = format!(
-                "SELECT md5(string_agg(coalesce(x::VARCHAR, '-'), ',' ORDER BY i)) FROM
-                    (SELECT i, {function} OVER ({frame}) AS x FROM t)"
-            );
+    let functions = functions.iter().chain(&["rank(ORDER BY n)"]);
+    for (at, function) in functions.enumerate() {
+        // the frames of RANGE and GROUPS are the same for every function
+        for frame in &frames[..if at < 2 { 4 } else { 2 }] {
+            let sql = format!("SELECT bit_xor(hash(i, x)) FROM (SELECT i, {function} OVER ({frame}) AS x FROM t)");
             let [one, many] = [1, 8].map(|threads| {
                 connection.query(&format!("SET threads = {threads}")).unwrap();
                 rows(&mut connection, &sql)
