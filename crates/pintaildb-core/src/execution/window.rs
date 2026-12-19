@@ -1,13 +1,17 @@
 // Ported from the semantics of cpp-baseline/src/execution/operator/aggregate/physical_window.cpp and
 // cpp-baseline/src/function/window/*.cpp @ rust-port-baseline
 //
-//! `PhysicalWindow`. C++ answers frames with segment and merge sort trees, streams and works in
-//! parallel. This operator gathers its input, sorts it per window and walks each frame row by
-//! row, which is right in all cases and quadratic in the worst ones. Phases 8 and 13 bring the
-//! fast paths; only frames that grow from a fixed start are incremental here.
+//! `PhysicalWindow`. This operator gathers its input and sorts it per window. Frames are answered by what
+//! [`frame_index`] builds over the sorted rows ([`indexed`]), as C++ does with its segment and merge sort trees: for
+//! counts, sums, averages, variances, `min`, `max`, `first`, `last`, `any_value`, quantiles and `mad`, the values at a
+//! place of a frame and the ranks in it. The other aggregates go through the rows of each frame, which is quadratic
+//! where the frames slide and not where they only grow.
 //!
 //! Many rows are worked on by all threads: ranges of rows for the keys and the arguments, the sort, and then parts of
 //! whole partitions ([`Part`]), each with results of its own. The rows leave in the same order as on one thread.
+
+mod frame_index;
+mod indexed;
 
 use super::expression_executor::{evaluate_scalar, execute};
 use super::ordered_rows::OrderedRows;
@@ -23,6 +27,7 @@ use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, UnifiedFo
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{WindowBoundary, WindowExclude};
 use rayon::prelude::*;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -33,6 +38,8 @@ pub struct PhysicalWindow {
     types: Vec<LogicalType>,
     windows: Vec<BoundWindow>,
     children: Vec<Box<dyn PhysicalOperator>>,
+    /// `debug_window_mode = 'separate'`: each frame is gone through row by row (`WindowNaiveAggregator`)
+    naive: bool,
     rows: OrderedRows,
     output: Mutex<Option<Arc<Output>>>,
 }
@@ -154,6 +161,7 @@ impl PhysicalWindow {
             types,
             windows,
             children,
+            naive: NAIVE.get(),
             rows: OrderedRows::unlimited(input),
         }
     }
@@ -162,6 +170,15 @@ impl PhysicalWindow {
 thread_local! {
     /// `enable_optimizer`: without it, no window streams
     static STREAMING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+thread_local! {
+    static NAIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the windows planned next go through each frame row by row, from `debug_window_mode`.
+pub fn set_naive(enabled: bool) {
+    NAIVE.set(enabled);
 }
 
 /// Whether windows can stream, from `enable_optimizer`.
@@ -359,7 +376,7 @@ impl PhysicalOperator for PhysicalWindow {
             let parts = workers::parts(threads, sorted.parts.len(), |part| {
                 let part = &sorted.parts[part];
                 Ok((
-                    Evaluation::new(window, &sorted, part, &inputs)?.run()?,
+                    Evaluation::new(window, &sorted, part, &inputs)?.run(self.naive)?,
                     part.range.len(),
                 ))
             })?;
@@ -794,7 +811,7 @@ impl Sorted {
 /// One boundary of the frame, ready to use: its value by row ([`Inputs`]) or by position ([`Evaluation`]).
 enum Boundary {
     /// `ROWS` and `GROUPS` offsets.
-    Offsets(Vec<Value>),
+    Offsets(Vec<Option<i64>>),
     /// The sort keys of the values `RANGE` searches for; `None` where they are NULL.
     RangeKeys(Vec<Option<Vec<u8>>>),
     Fixed,
@@ -820,11 +837,18 @@ fn is_running_extreme(window: &BoundWindow) -> bool {
         )
 }
 
+/// Whether the result of `function` is the first argument of a row of the frame.
+fn gives_value(function: WindowFunction) -> bool {
+    use WindowFunction::*;
+    matches!(function, FirstValue | LastValue | NthValue)
+}
+
 /// What a window is of, by row, for all parts of it.
 struct Inputs {
-    /// by child; none for an aggregate, which has its argument below
+    /// by child; none for an aggregate, which has its argument below, and an empty one for the first of a function
+    /// that gives a value of the frame, which is below too
     children: Vec<Vec<Value>>,
-    /// an aggregate's argument
+    /// an aggregate's argument, or the values of `first_value`, `last_value` and `nth_value`
     input: Option<Vector>,
     /// whether FILTER lets the row in
     filter: Option<Vec<bool>>,
@@ -840,7 +864,10 @@ impl Inputs {
         let mut children = Vec::new();
         let mut input = None;
         for (at, child) in window.children.iter().enumerate() {
-            if window.aggregate.is_none() {
+            if at == 0 && gives_value(window.function) {
+                input = Some(evaluate_vector(child, chunks, count, threads)?);
+                children.push(Vec::new());
+            } else if window.aggregate.is_none() {
                 children.push(evaluate(child, chunks, threads)?);
             } else if at == 0 {
                 input = Some(evaluate_vector(child, chunks, count, threads)?);
@@ -850,12 +877,11 @@ impl Inputs {
             }
         }
         let filter = match &window.filter {
-            Some(filter) => Some(
-                evaluate(filter, chunks, threads)?
-                    .iter()
-                    .map(|v| matches!(v.data(), ValueData::Bool(true)))
-                    .collect(),
-            ),
+            Some(filter) => {
+                let passes = evaluate_vector(filter, chunks, count, threads)?;
+                let data = passes.data::<bool>();
+                Some((0..count).map(|row| passes.is_valid(row) && data[row]).collect())
+            }
             None => None,
         };
         let arg_keys = if window.arg_orders.is_empty() {
@@ -875,7 +901,12 @@ impl Inputs {
                 return Ok(Boundary::Fixed);
             };
             if !is_range(kind) {
-                return Ok(Boundary::Offsets(evaluate(expr, chunks, threads)?));
+                // the binder casts them to BIGINT
+                let offsets = evaluate_vector(expr, chunks, count, threads)?;
+                let data = offsets.data::<i64>();
+                return Ok(Boundary::Offsets(
+                    (0..count).map(|row| offsets.is_valid(row).then(|| data[row])).collect(),
+                ));
             }
             // evaluated once: the offset may have effects, as `nextval` does
             let modifiers = window.orders[0].1;
@@ -911,6 +942,31 @@ impl Inputs {
     }
 }
 
+/// The parts of a frame, which follow each other.
+#[derive(Default)]
+struct SubFrames {
+    parts: [(usize, usize); 3],
+    len: usize,
+}
+
+impl SubFrames {
+    /// Adds a part, unless it is empty.
+    fn push(&mut self, part: (usize, usize)) {
+        if part.0 < part.1 {
+            self.parts[self.len] = part;
+            self.len += 1;
+        }
+    }
+}
+
+impl std::ops::Deref for SubFrames {
+    type Target = [(usize, usize)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.parts[..self.len]
+    }
+}
+
 /// A window over the partitions of a part, whose positions count from its first.
 struct Evaluation<'a> {
     window: &'a BoundWindow,
@@ -920,14 +976,14 @@ struct Evaluation<'a> {
     order_keys: &'a SortKeys,
     partitions: &'a [(usize, usize)],
     peers: &'a [(usize, usize)],
-    /// by child, by position; none for an aggregate, which has its argument below
+    /// by child, by position, as [`Inputs::children`]
     children: Vec<Vec<Value>>,
-    /// an aggregate's argument, by position: partitions share it, so it is built once
+    /// [`Inputs::input`], by position: partitions share it, so it is built once
     input: Option<Vector>,
     /// `input`, to read a row at a time
     unified: Option<UnifiedFormat>,
-    /// `value_key_buffer` of `input`, for what compares it: DISTINCT, `min` and `max`
-    input_keys: Option<SortKeys>,
+    /// `value_key_buffer` of `input`, for what compares it: DISTINCT, `min` and `max`. Made when first asked for.
+    input_keys: OnceCell<SortKeys>,
     /// by position: whether FILTER lets the row in
     filtered_in: Vec<bool>,
     arg_keys: Option<Vec<Vec<u8>>>,
@@ -941,7 +997,12 @@ impl<'a> Evaluation<'a> {
     fn new(window: &'a BoundWindow, sorted: &'a Sorted, part: &'a Part, inputs: &Inputs) -> Result<Self> {
         let rows = &sorted.rows[part.range.clone()];
         let count = rows.len();
-        let by_position = |values: &Vec<Value>| -> Vec<Value> { rows.iter().map(|r| values[*r].clone()).collect() };
+        let by_position = |values: &Vec<Value>| -> Vec<Value> {
+            if values.is_empty() {
+                return Vec::new();
+            }
+            rows.iter().map(|r| values[*r].clone()).collect()
+        };
         let input = inputs.input.as_ref().map(|input| {
             let mut input = input.clone();
             let sel = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
@@ -950,22 +1011,12 @@ impl<'a> Evaluation<'a> {
             input
         });
         let unified = input.as_ref().map(|input| input.to_unified(count));
-        let compares = !is_running_extreme(window)
-            && (window.distinct
-                || window
-                    .aggregate
-                    .as_ref()
-                    .is_some_and(|f| matches!(f.kind, AggregateKind::Min | AggregateKind::Max)));
-        let input_keys = match &input {
-            Some(input) if compares => Some(value_key_buffer(input, count)?),
-            _ => None,
-        };
         let filtered_in = match &inputs.filter {
             Some(filter) => rows.iter().map(|r| filter[*r]).collect(),
             None => vec![true; count],
         };
         let boundary = |boundary: &Boundary| match boundary {
-            Boundary::Offsets(values) => Boundary::Offsets(by_position(values)),
+            Boundary::Offsets(values) => Boundary::Offsets(rows.iter().map(|r| values[*r]).collect()),
             Boundary::RangeKeys(keys) => Boundary::RangeKeys(rows.iter().map(|r| keys[*r].clone()).collect()),
             Boundary::Fixed => Boundary::Fixed,
         };
@@ -983,7 +1034,7 @@ impl<'a> Evaluation<'a> {
             children: inputs.children.iter().map(by_position).collect(),
             input,
             unified,
-            input_keys,
+            input_keys: OnceCell::new(),
             filtered_in,
             arg_keys: (inputs.arg_keys.as_ref()).map(|keys| rows.iter().map(|r| keys[*r].to_vec()).collect()),
             start: boundary(&inputs.start),
@@ -992,7 +1043,17 @@ impl<'a> Evaluation<'a> {
         })
     }
 
-    fn run(&self) -> Result<Vector> {
+    /// `value_key_buffer` of the input.
+    fn input_keys(&self) -> Result<&SortKeys> {
+        if let Some(keys) = self.input_keys.get() {
+            return Ok(keys);
+        }
+        let input = self.input.as_ref().expect("what compares its argument has one");
+        let keys = value_key_buffer(input, self.rows.len())?;
+        Ok(self.input_keys.get_or_init(|| keys))
+    }
+
+    fn run(&self, naive: bool) -> Result<Vector> {
         let count = self.rows.len();
         if is_running_extreme(self.window) {
             return match self.window.return_type.physical_type() {
@@ -1024,15 +1085,20 @@ impl<'a> Evaluation<'a> {
                 | WindowFunction::CumeDist
         ) || self.arg_keys.is_some()
             || !matches!((&self.start, &self.end), (Boundary::Fixed, Boundary::Fixed));
+        let mut frames = Vec::with_capacity(if framed { count } else { 0 });
+        if framed {
+            for &(begin, end) in self.partitions {
+                self.frames(begin, end, &self.peer_groups(begin, end), &mut frames)?;
+            }
+            if !naive && let Some(result) = self.indexed(&frames)? {
+                return Ok(result);
+            }
+        }
         for &(begin, end) in self.partitions {
             check_at(begin)?;
             let groups = self.peer_groups(begin, end);
-            let frames = if framed {
-                self.frames(begin, end, &groups)?
-            } else {
-                Vec::new()
-            };
-            self.run_partition(begin, end, &groups, &frames, &mut result)?;
+            let frames = if framed { &frames[begin..end] } else { &[] };
+            self.run_partition(begin, end, &groups, frames, &mut result)?;
         }
         result.flush(self.window)?;
         Ok(result.column)
@@ -1103,8 +1169,14 @@ impl<'a> Evaluation<'a> {
         groups
     }
 
-    /// The frame of each position of a partition, `WindowBoundariesState`.
-    fn frames(&self, begin: usize, end: usize, groups: &[(usize, usize)]) -> Result<Vec<(usize, usize)>> {
+    /// Adds the frame of each position of a partition to `frames`, `WindowBoundariesState`.
+    fn frames(
+        &self,
+        begin: usize,
+        end: usize,
+        groups: &[(usize, usize)],
+        frames: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
         let window = self.window;
         // RANGE only looks at the rows with an order
         let (valid_begin, valid_end) = if self.null_order.is_empty() {
@@ -1115,7 +1187,6 @@ impl<'a> Evaluation<'a> {
             (first, last)
         };
         let keys = self.order_keys;
-        let mut frames = Vec::with_capacity(end - begin);
         let mut group = 0;
         for position in begin..end {
             check_at(position)?;
@@ -1127,13 +1198,11 @@ impl<'a> Evaluation<'a> {
                 let Boundary::Offsets(values) = boundary else {
                     unreachable!("the binder gives this boundary an expression");
                 };
-                let value = &values[position];
-                if value.is_null() {
+                let Some(offset) = values[position] else {
                     return Err(invalid_input(&format!(
                         "Window {kind} {name} expression cannot be NULL"
                     )));
-                }
-                let offset = value.as_i128().expect("cast to BIGINT") as i64;
+                };
                 if offset < 0 {
                     return Err(invalid_input(&format!(
                         "Window {kind} {name} expression cannot be negative"
@@ -1145,11 +1214,9 @@ impl<'a> Evaluation<'a> {
                 let Boundary::Offsets(values) = boundary else {
                     unreachable!("the binder gives this boundary an expression");
                 };
-                let value = &values[position];
-                if value.is_null() {
+                let Some(offset) = values[position] else {
                     return Ok(None);
-                }
-                let offset = value.as_i128().expect("cast to BIGINT");
+                };
                 if offset < 0 {
                     return Err(out_of_range(&format!("Invalid GROUPS {name} value")));
                 }
@@ -1224,7 +1291,7 @@ impl<'a> Evaluation<'a> {
             };
             frames.push((frame_begin.clamp(begin, end), frame_end.clamp(begin, end)));
         }
-        Ok(frames)
+        Ok(())
     }
 
     /// What a RANGE boundary searches for at `position`, `FindOrderedRangeBound`.
@@ -1245,31 +1312,46 @@ impl<'a> Evaluation<'a> {
         Ok(key)
     }
 
-    /// The parts of a frame that EXCLUDE leaves, `WindowAggregator::EvaluateSubFrames`.
-    fn sub_frames(&self, frame: (usize, usize), position: usize) -> Vec<(usize, usize)> {
+    /// The parts of a frame that EXCLUDE leaves, `WindowAggregator::EvaluateSubFrames`: none of them empty, and three
+    /// at most.
+    fn sub_frames(&self, frame: (usize, usize), position: usize) -> SubFrames {
+        let mut parts = SubFrames::default();
         let (begin, end) = frame;
         if begin >= end {
-            return Vec::new();
+            return parts;
         }
         let peers = self.peers[position];
-        let cut = |from: usize, to: usize| (from.clamp(begin, end), to.clamp(begin, end));
-        let parts = match self.window.exclude {
-            WindowExclude::NoOther => return vec![frame],
-            WindowExclude::CurrentRow => vec![cut(begin, position), cut(position + 1, end)],
-            WindowExclude::Group => vec![cut(begin, peers.0), cut(peers.1, end)],
-            WindowExclude::Ties => vec![cut(begin, peers.0), cut(position, position + 1), cut(peers.1, end)],
-        };
-        parts.into_iter().filter(|(from, to)| from < to).collect()
+        let mut cut = |from: usize, to: usize| parts.push((from.clamp(begin, end), to.clamp(begin, end)));
+        match self.window.exclude {
+            WindowExclude::NoOther => cut(begin, end),
+            WindowExclude::CurrentRow => {
+                cut(begin, position);
+                cut(position + 1, end);
+            }
+            WindowExclude::Group => {
+                cut(begin, peers.0);
+                cut(peers.1, end);
+            }
+            WindowExclude::Ties => {
+                cut(begin, peers.0);
+                cut(position, position + 1);
+                cut(peers.1, end);
+            }
+        }
+        parts
     }
 
     /// The positions of a frame the function sees, in the order it sees them.
     fn frame_rows(&self, frame: (usize, usize), position: usize, skip_nulls: bool) -> Vec<usize> {
-        let nulls = self.children.first().filter(|_| skip_nulls);
+        let is_null = |p: usize| match &self.input {
+            Some(input) => !input.is_valid(p),
+            None => self.children.first().is_some_and(|values| values[p].is_null()),
+        };
         let mut rows: Vec<usize> = self
             .sub_frames(frame, position)
-            .into_iter()
-            .flat_map(|(from, to)| from..to)
-            .filter(|p| self.filtered_in[*p] && !nulls.is_some_and(|values| values[*p].is_null()))
+            .iter()
+            .flat_map(|&(from, to)| from..to)
+            .filter(|&p| self.filtered_in[p] && !(skip_nulls && is_null(p)))
             .collect();
         if let Some(keys) = &self.arg_keys {
             rows.sort_by(|a, b| keys[*a].cmp(&keys[*b]).then(a.cmp(b)));
@@ -1357,7 +1439,8 @@ impl<'a> Evaluation<'a> {
                             n.and_then(|n| rows.get(usize::try_from(n - 1).ok()?))
                         }
                     };
-                    result.push(&row.map_or_else(null, |row| self.children[0][*row].clone()))?;
+                    let input = self.input.as_ref().expect("a function of values has an argument");
+                    result.push(&row.map_or_else(null, |row| input.get_value(*row)))?;
                 }
                 Ok(())
             }
@@ -1446,13 +1529,54 @@ impl<'a> Evaluation<'a> {
         Ok(target.map_or_else(default, |row| self.children[0][row].clone()))
     }
 
+    /// Adds the rows an aggregate takes of a frame to `rows`, each of group 0. `keys` are those of its argument, for
+    /// DISTINCT.
+    fn aggregated_rows(
+        &self,
+        frame: (usize, usize),
+        position: usize,
+        keys: Option<&SortKeys>,
+        rows: &mut Vec<(usize, usize)>,
+    ) {
+        rows.extend(self.frame_rows(frame, position, false).into_iter().map(|p| (p, 0)));
+        if let Some(keys) = keys.filter(|_| self.window.distinct) {
+            let mut seen = HashSet::new();
+            let is_null = |p: usize| self.input.as_ref().is_some_and(|input| !input.is_valid(p));
+            rows.retain(|(p, _)| !is_null(*p) && seen.insert(&keys[*p]));
+        }
+    }
+
+    /// The state of a frame from its rows one by one, for the errors of sums that overflow on the way.
+    fn naive_state(&self, frame: (usize, usize), position: usize) -> Result<AggregateState> {
+        let function = self
+            .window
+            .aggregate
+            .as_ref()
+            .expect("an aggregate window has a function");
+        let keys = if self.window.distinct {
+            Some(self.input_keys()?)
+        } else {
+            None
+        };
+        let mut rows = Vec::new();
+        self.aggregated_rows(frame, position, keys, &mut rows);
+        let mut states = [function.kind.initial_state()];
+        function.update_keyed(self.input.as_ref(), self.rows.len(), &rows, &mut states, keys)?;
+        let [state] = states;
+        Ok(state)
+    }
+
     fn run_aggregate(&self, begin: usize, frames: &[(usize, usize)], result: &mut Results) -> Result<()> {
         let window = self.window;
         let function = window.aggregate.as_ref().expect("an aggregate window has a function");
         let count = self.rows.len();
         let input = self.input.as_ref();
         let input_type = window.children.first().map(|c| &c.return_type);
-        let keys = self.input_keys.as_ref();
+        let extreme = matches!(function.kind, AggregateKind::Min | AggregateKind::Max);
+        let keys = match input {
+            Some(_) if window.distinct || extreme => Some(self.input_keys()?),
+            _ => None,
+        };
         let incremental = window.exclude == WindowExclude::NoOther && !window.distinct && self.arg_keys.is_none();
         let mut states = [function.kind.initial_state()];
         let mut previous: Option<(usize, usize)> = None;
@@ -1477,12 +1601,7 @@ impl<'a> Evaluation<'a> {
                 previous = Some(*frame);
             } else {
                 states = [function.kind.initial_state()];
-                rows.extend(self.frame_rows(*frame, position, false).into_iter().map(|p| (p, 0)));
-                if let Some(keys) = keys.filter(|_| window.distinct) {
-                    let mut seen = HashSet::new();
-                    let is_null = |p: usize| input.is_some_and(|input| !input.is_valid(p));
-                    rows.retain(|(p, _)| !is_null(*p) && seen.insert(&keys[*p]));
-                }
+                self.aggregated_rows(*frame, position, keys, &mut rows);
             }
             // the check goes by the rows summed, not by the frames: a frame that slides is summed again at each row
             work.add(rows.len())?;

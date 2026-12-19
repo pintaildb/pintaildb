@@ -390,22 +390,144 @@ fn discrete_index(count: usize, q: f64) -> usize {
     (ceiled as usize).max(1) - 1
 }
 
-/// `QuantileInterpolator`: the value at fraction `q` of `values`, sorted in the quantile's order.
-fn quantile(values: &[Value], q: f64, continuous: bool, ty: &LogicalType) -> Result<Value> {
+/// `QuantileInterpolator`: the value at fraction `q` of `count` values, which `value` gives by their place in the
+/// quantile's order.
+fn quantile_of(
+    count: usize,
+    q: f64,
+    continuous: bool,
+    ty: &LogicalType,
+    value: &mut dyn FnMut(usize) -> Value,
+) -> Result<Value> {
     if !continuous {
-        return cast(
-            values[discrete_index(values.len(), q).min(values.len() - 1)].clone(),
-            ty,
-        );
+        return cast(value(discrete_index(count, q).min(count - 1)), ty);
     }
-    let rank = (values.len() as f64 - 1.0) * q;
+    let rank = (count as f64 - 1.0) * q;
     let (low, high) = (rank.floor(), rank.ceil());
-    let lo = cast(values[low as usize].clone(), ty)?;
+    let lo = cast(value(low as usize), ty)?;
     if low == high {
         return Ok(lo);
     }
-    let hi = cast(values[high as usize].clone(), ty)?;
+    let hi = cast(value(high as usize), ty)?;
     interpolate(&lo, rank - low, &hi, ty)
+}
+
+/// [`quantile_of`] `values`, sorted in the quantile's order.
+fn quantile(values: &[Value], q: f64, continuous: bool, ty: &LogicalType) -> Result<Value> {
+    quantile_of(values.len(), q, continuous, ty, &mut |at| values[at].clone())
+}
+
+/// A quantile of values someone else keeps in order, for windows: what [`finish`] computes from the rows.
+pub(crate) struct Quantile {
+    /// the first row, for what its arguments after the first are
+    row: Value,
+    fractions: Vec<f64>,
+    is_list: bool,
+    descending: bool,
+    continuous: bool,
+}
+
+impl Quantile {
+    /// `None` if `kind` is not one; `row` is one of its rows, all of which have the same fractions.
+    pub(crate) fn new(kind: Holistic, row: Value, ty: &LogicalType) -> Result<Option<Self>> {
+        let (row, continuous) = match kind {
+            // a STRUCT value is not the arguments of a quantile
+            Holistic::Median => (
+                Value::struct_value(vec![("a0".into(), Value::null(LogicalType::DOUBLE))]),
+                can_interpolate(ty),
+            ),
+            Holistic::QuantileCont => (row, true),
+            Holistic::QuantileDisc => (row, false),
+            _ => return Ok(None),
+        };
+        let (fractions, is_list, descending) = fractions(&row)?;
+        Ok(Some(Self {
+            row,
+            fractions,
+            is_list,
+            descending,
+            continuous,
+        }))
+    }
+
+    /// The place from the least value on of one at place `at` in the quantile's order.
+    fn ascending(&self, count: usize, at: usize) -> usize {
+        if self.descending { count - 1 - at } else { at }
+    }
+
+    /// Whether the result is one of the values, whose place [`Self::place`] gives.
+    pub(crate) fn is_discrete(&self) -> bool {
+        !self.continuous && !self.is_list
+    }
+
+    pub(crate) fn place(&self, count: usize) -> Result<usize> {
+        check_decimal_rank(&self.row, count)?;
+        let at = discrete_index(count, self.fractions[0]).min(count - 1);
+        Ok(self.ascending(count, at))
+    }
+
+    /// Whether the result is a DOUBLE between two of the values, which [`Self::double`] computes.
+    pub(crate) fn is_double(&self, ty: &LogicalType) -> bool {
+        self.continuous && !self.is_list && *ty == LogicalType::DOUBLE
+    }
+
+    /// [`Self::value`] of numbers, as `quantile_of` and `interpolate` compute it.
+    pub(crate) fn double(&self, count: usize, value: impl Fn(usize) -> f64) -> f64 {
+        let rank = (count as f64 - 1.0) * self.fractions[0];
+        let (low, high) = (rank.floor(), rank.ceil());
+        let lo = value(self.ascending(count, low as usize));
+        if low == high {
+            return lo;
+        }
+        let d = rank - low;
+        lo * (1.0 - d) + value(self.ascending(count, high as usize)) * d
+    }
+
+    /// The result, of type `ty`, of `count` values, at least one, which `value` gives by their place from the least on.
+    pub(crate) fn value(&self, count: usize, ty: &LogicalType, mut value: impl FnMut(usize) -> Value) -> Result<Value> {
+        if !self.continuous {
+            check_decimal_rank(&self.row, count)?;
+        }
+        let mut value = |at| value(self.ascending(count, at));
+        if !self.is_list {
+            return quantile_of(count, self.fractions[0], self.continuous, ty, &mut value);
+        }
+        let child = ty.child_type().expect("a list of quantiles");
+        let items = self
+            .fractions
+            .iter()
+            .map(|q| quantile_of(count, *q, self.continuous, child, &mut value))
+            .collect::<Result<Vec<_>>>()?;
+        Value::new(ty.clone(), ValueData::List(items))
+    }
+}
+
+/// The `mad` of `count` finite numbers, at least one, which `value` gives by their place from the least on, as
+/// [`finish`] computes it: the numbers nearest to the median lie next to each other, so a search finds where those
+/// nearer than the middle deviation start.
+pub(crate) fn mad_of(count: usize, value: impl Fn(usize) -> f64) -> f64 {
+    let median_at = |at: &dyn Fn(usize) -> f64| {
+        let middle = count / 2;
+        if count % 2 == 1 {
+            at(middle)
+        } else {
+            (at(middle - 1) + at(middle)) / 2.0
+        }
+    };
+    let median = median_at(&value);
+    let deviation = |nth: usize| {
+        let (mut low, mut high) = (0, count - 1 - nth);
+        while low < high {
+            let middle = (low + high) / 2;
+            if median - value(middle) > value(middle + nth + 1) - median {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        (value(low) - median).abs().max((value(low + nth) - median).abs())
+    };
+    median_at(&deviation)
 }
 
 /// `NegatePercentileFractions`: a descending ordered-set aggregate is a negative fraction. The

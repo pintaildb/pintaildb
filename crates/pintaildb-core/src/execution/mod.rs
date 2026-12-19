@@ -73,6 +73,7 @@ mod streaming_window;
 mod text_copy;
 mod upsert;
 mod window;
+pub use window::set_naive as set_naive_windows;
 pub use window::set_streaming as set_streaming_windows;
 
 /// A projection does not compute what is dropped right after it.
