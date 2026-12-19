@@ -1400,6 +1400,8 @@ pub enum UncountedValues<'a> {
     /// a count, which the rows by slot keep
     Nothing,
     Integers(&'a [i64], &'a mut [IntegerSum]),
+    /// of a sum proven to stay in 64 bits
+    Narrow(&'a [i64], &'a mut [IntegerSum<i64>]),
     Doubles(&'a [f64], &'a mut [DoubleSum]),
 }
 
@@ -1637,7 +1639,7 @@ impl StateList {
     /// An empty list for the states of `function`, of an argument of type `argument` and a result of type
     /// `return_type` (the bound ones: `min` and `max` are declared of any type), with room for `capacity` states: as
     /// [`Self::with_capacity`] of its kind, with the sums of the arguments [`narrow_sum`] names in 64 bits, and the
-    /// `min`s and `max`es of numbers, dates and times as keys ([`Self::Extremes`]).
+    /// `min`s and `max`es of numbers, dates and times as keys ([`Self::Extremes`]); sums proven to fit are in 64 bits too.
     pub fn for_function(
         function: &AggregateFunction,
         argument: Option<&LogicalType>,
@@ -1648,6 +1650,11 @@ impl StateList {
         if function.user.is_none()
             && matches!(function.kind, SumInteger | SumDecimal | AvgInteger | AvgDecimal)
             && narrow_sum(function.arguments.first())
+        {
+            return Self::NarrowSums(Vec::with_capacity(capacity));
+        }
+        // a sum that statistics proved stays in an `int64_t`, whatever rows of the input it is of
+        if function.user.is_none() && function.proven_no_overflow && matches!(function.kind, SumNoOverflow | SumDecimal)
         {
             return Self::NarrowSums(Vec::with_capacity(capacity));
         }
@@ -1871,6 +1878,19 @@ impl StateList {
             let mut keep = keep.iter();
             list.retain(|_| keep.next().copied().unwrap_or(false));
         })
+    }
+
+    /// Whether its states are numbers it keeps as they are, which hold nothing apart.
+    pub fn is_plain(&self) -> bool {
+        matches!(
+            self,
+            Self::Counts(_) | Self::IntegerSums(_) | Self::NarrowSums(_) | Self::DoubleSums(_) | Self::Extremes(..)
+        )
+    }
+
+    /// A list of the states of `range`.
+    pub fn range(&self, range: std::ops::Range<usize>) -> StateList {
+        map_list!(self, list => list[range].to_vec())
     }
 
     /// The states, by value.
@@ -4888,6 +4908,21 @@ impl AggregateFunction {
                     sums[group].sum += i64::from(value);
                 }
             }
+            (StateList::NarrowSums(sums), SumNoOverflow | SumDecimal) if self.proven_no_overflow => {
+                let sums = sums.as_mut_slice();
+                macro_rules! add {
+                    ($t:ty) => {{
+                        for (&group, &value) in groups.iter().zip(&u.data::<$t>()[..count]) {
+                            sums[group].sum.add_proven(i64::from(value));
+                        }
+                    }};
+                }
+                match input.physical_type() {
+                    PhysicalType::Int32 => add!(i32),
+                    PhysicalType::Int64 => add!(i64),
+                    _ => return Ok(false),
+                }
+            }
             (StateList::DoubleSums(sums), SumDouble | AvgDouble) => {
                 let sums = sums.as_mut_slice();
                 for (&group, &value) in groups.iter().zip(&u.data::<f64>()[..count]) {
@@ -4936,6 +4971,11 @@ impl AggregateFunction {
             StateList::Counts(_) if self.kind == Count => Some(UncountedValues::Nothing),
             StateList::IntegerSums(sums) if integer_sum => {
                 Some(UncountedValues::Integers(integers?, sums.as_mut_slice()))
+            }
+            StateList::NarrowSums(sums)
+                if self.proven_no_overflow && matches!(self.kind, SumNoOverflow | SumDecimal) =>
+            {
+                Some(UncountedValues::Narrow(integers?, sums.as_mut_slice()))
             }
             StateList::DoubleSums(sums) if double_sum => Some(UncountedValues::Doubles(doubles?, sums.as_mut_slice())),
             _ => None,

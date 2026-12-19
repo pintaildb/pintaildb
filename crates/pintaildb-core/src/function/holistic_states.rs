@@ -150,20 +150,20 @@ pub fn layout(kind: Holistic, arguments: &[LogicalType], result: &LogicalType) -
 /// `StddevState`, of the variances and the standard deviations
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dev {
-    pub(super) count: u64,
+    pub(crate) count: u64,
     pub(super) mean: f64,
     pub(super) dsquared: f64,
 }
 
 /// The aggregates whose state is a [`Dev`].
-pub(super) fn is_deviation(kind: Holistic) -> bool {
+pub(crate) fn is_deviation(kind: Holistic) -> bool {
     use Holistic::*;
     matches!(kind, StddevSamp | StddevPop | VarSamp | VarPop | Sem)
 }
 
 impl Dev {
     /// `STDDevBaseOperation::Execute`
-    pub(super) fn update(&mut self, input: f64) {
+    pub(crate) fn update(&mut self, input: f64) {
         self.count += 1;
         let differential = (input - self.mean) / self.count as f64;
         let mean = self.mean + differential;
@@ -172,7 +172,7 @@ impl Dev {
     }
 
     /// `STDDevBaseOperation::Combine`
-    pub(super) fn combine(&mut self, source: &Dev) -> Result<()> {
+    pub(crate) fn combine(&mut self, source: &Dev) -> Result<()> {
         if self.count == 0 {
             *self = *source;
         } else if source.count > 0 {

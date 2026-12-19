@@ -73,6 +73,7 @@ mod streaming_window;
 mod text_copy;
 mod upsert;
 mod window;
+pub use window::set_naive as set_naive_windows;
 pub use window::set_streaming as set_streaming_windows;
 
 /// A projection does not compute what is dropped right after it.
@@ -1058,7 +1059,11 @@ fn physical_of(
             None => {
                 let mut aggregate =
                     PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
-                aggregate.perfect_hash = perfect_hash;
+                match perfect_hash {
+                    Some(ranges) if ranges.perfect => aggregate.perfect_hash = Some(ranges.groups),
+                    Some(ranges) => aggregate.dense = Some(ranges.groups),
+                    None => {}
+                }
                 aggregate.partitioned = partitioned;
                 Box::new(aggregate)
             }
