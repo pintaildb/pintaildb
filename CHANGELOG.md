@@ -20,6 +20,11 @@
   made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
   back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
   outside the input's range.
+- **Stop the notebook server…** in the notebook's **⋯** menu and in Commands stops `pintaildb notebook` from the page,
+  with no Ctrl+C in the terminal. It asks first and saves the open notebook. `--no-stop` turns it off for a server that
+  others use too, and the notebook of `pintaildb-server` never has it.
+- Stopping the notebook, with Ctrl+C too, waits at most about 10 seconds for a request that can't be interrupted, and
+  ends the runs still queued.
 
 ### Python
 
@@ -29,6 +34,12 @@
 
 ### Object storage
 
+- Azure requests go through an HTTP proxy: `azure_http_proxy` with `azure_proxy_user_name` and `azure_proxy_password`, or
+  a secret's `HTTP_PROXY`, `PROXY_USER_NAME` and `PROXY_PASSWORD`. Setting one was an error. The `HTTP_PROXY` environment
+  variable, which Azure requests ignored, is now used for them too.
+- The HTTP log hides of Azure requests what `azure_http_logging_redact_query_params` and
+  `azure_http_logging_redact_headers` name, and shows the rest. `azure_http_logging = false` leaves them out, and requests
+  that sign in are never logged. These settings had no effect.
 - Remote files read by `read_parquet`, `read_csv`, `read_json`, `read_text` and `read_blob` are kept in the
   external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
   unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.

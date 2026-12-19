@@ -193,6 +193,8 @@ impl TestServer {
             let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
                 return;
             };
+            // a proxy passes the target on whole
+            let target = target.strip_prefix(&self.origin()).unwrap_or(target);
             let (method, target) = (method.to_string(), target.to_string());
             let mut headers = Vec::new();
             let mut length = 0usize;
