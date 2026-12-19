@@ -352,9 +352,9 @@ pub fn binary_simple<A: NativeType, B: NativeType, R: NativeType>(
         _ => (Operand::Same(a[0]), Operand::Rows(&b[..count])),
     };
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, the one feature `fill_binary_avx2` is compiled for.
-        unsafe { fill_binary_avx2(out, a, b, &f) };
+    if crate::simd::has_x86_64_v3() {
+        // SAFETY: the processor has x86-64-v3, all that `fill_binary_v3` is compiled for.
+        unsafe { fill_binary_v3(out, a, b, &f) };
         *result.validity_mut() = validity;
         return;
     }
@@ -397,11 +397,11 @@ fn fill_binary<A: NativeType, B: NativeType, R: NativeType>(
     }
 }
 
-/// [`fill_binary`] compiled for AVX2: the x86 builds are for any x86-64, whose SSE2 multiplies no 64-bit lanes and
-/// has half the width (TPC-H Q1's DECIMAL products and differences at one thread: ~2 ms of 54 without it).
+/// [`fill_binary`] compiled for x86-64-v3: the x86 builds are for any x86-64, whose SSE2 multiplies no 64-bit lanes
+/// and has half the width (TPC-H Q1's DECIMAL products and differences at one thread: ~2 ms of 54 without it).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[target_feature(enable = "avx2")]
-fn fill_binary_avx2<A: NativeType, B: NativeType, R: NativeType>(
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
+fn fill_binary_v3<A: NativeType, B: NativeType, R: NativeType>(
     out: &mut [R],
     a: Operand<'_, A>,
     b: Operand<'_, B>,
