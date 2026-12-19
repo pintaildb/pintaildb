@@ -57,6 +57,20 @@ const AGGREGATES: &[&str] = &[
     "a: sum(v)",
     "a: count(*), b: count(v), c: sum(v), d: avg(v), e: min(v), f: max(v)",
     "a: sum(big), b: sum(d), c: avg(d), d: sum(m), e: max(big), f: min(d)",
+    // every width of integer, with the values at the ends of its range, and types stored as one
+    "a: min((v % 100)::TINYINT), b: max((big % 256)::UTINYINT), c: min((big % 65536)::USMALLINT), \
+     d: sum((big % 30000)::SMALLINT), e: max((big % 65536 - 32768)::SMALLINT), f: avg((big % 30000)::SMALLINT)",
+    "a: min(CASE big % 3 WHEN 0 THEN -9223372036854775808 WHEN 1 THEN 9223372036854775807 ELSE big END), \
+     b: max(CASE big % 3 WHEN 0 THEN 0 ELSE 18446744073709551615 END::UBIGINT), c: max((big * 2000)::UINTEGER), \
+     d: min(CASE big % 3 WHEN 0 THEN 9223372036854775807 END), e: max(CASE big % 3 WHEN 0 THEN 0 END::UBIGINT)",
+    "a: min(DATE '2000-01-01' + v), b: max(TIMESTAMP '2000-01-01' + to_seconds(big)), c: min(m), d: max(m)",
+    // sums past 64 bits, and doubles that are no numbers
+    "a: sum(9223372036854775807 - big), b: avg(-9223372036854775807 + big), c: sum(v)",
+    "a: sum(CASE WHEN big % 900 = 0 THEN 'nan' WHEN big % 800 = 0 THEN 'inf' ELSE d END::DOUBLE), b: count(d)",
+    // NULLs that come late, and groups that have nothing else
+    "a: sum(CASE WHEN big < 1900000 THEN v ELSE NULL END), b: max(CASE WHEN big % 100003 <> 1 THEN big END), \
+     c: count(CASE WHEN big < 10000 THEN 1 END), d: min(CASE WHEN big < 10000 THEN big END), \
+     e: sum(CASE WHEN big < 10000 THEN d END), f: avg(CASE WHEN big < 10000 THEN big END)",
     "a: count(*) FILTER (v > 100), b: sum(v) FILTER (big % 3 = 0), c: sum(v)",
     // states that are not numbers, or rows kept apart: these look their groups up
     "a: max(s), b: sum(v)",

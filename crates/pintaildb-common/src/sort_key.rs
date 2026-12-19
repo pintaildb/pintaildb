@@ -420,12 +420,18 @@ pub struct KeyHasher(u64);
 const KEY_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
 impl KeyHasher {
+    #[inline]
     fn add(&mut self, word: u64) {
         self.0 = (self.0.rotate_left(23) ^ word).wrapping_mul(KEY_HASH_MULTIPLIER);
     }
 }
 
 impl std::hash::Hasher for KeyHasher {
+    /// As [`Self::write`] of the bytes of `word` from the lowest on, without a loop over them.
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        self.add(word);
+    }
     fn write(&mut self, bytes: &[u8]) {
         let mut chunks = bytes.chunks_exact(8);
         for chunk in &mut chunks {
@@ -438,6 +444,7 @@ impl std::hash::Hasher for KeyHasher {
             self.add(u64::from_le_bytes(word));
         }
     }
+    #[inline]
     fn finish(&self) -> u64 {
         // the table reads the low bits, and the multiplication moves entropy to the high ones
         let hash = self.0 ^ (self.0 >> 32);
