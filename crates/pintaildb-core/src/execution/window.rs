@@ -1396,6 +1396,9 @@ impl<'a> Evaluation<'a> {
                 Ok((column, count))
             });
         }
+        if !framed && self.window.function == WindowFunction::DenseRank {
+            return self.dense_ranks();
+        }
         if self.splits() {
             let compares = self.window.distinct || self.extreme();
             if self.window.aggregate.is_some() && self.input.is_some() && compares {
@@ -1759,6 +1762,40 @@ impl<'a> Evaluation<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// `dense_rank`: which group of peers of its partition each row is in.
+    fn dense_ranks(&self) -> Result<Pieces> {
+        let starts_group = |position: usize| self.peers.at(position).0 == position;
+        let ranges = morsels(self.rows.len(), self.threads, 1);
+        // how many groups of its last partition start in each range, and whether that partition does too
+        let started = workers::parts(self.threads, ranges.len() - 1, |range| {
+            let (begin, _, positions) = (self.partitions_in(ranges[range].clone()).last()).expect("a range has rows");
+            let starts_here = begin == positions.start;
+            Ok((
+                positions.filter(|&position| starts_group(position)).count(),
+                starts_here,
+            ))
+        })?;
+        // and so how many groups of the partition that goes on into a range start before it
+        let mut before = vec![0];
+        for (groups, starts_here) in started {
+            let earlier = if starts_here { 0 } else { before[before.len() - 1] };
+            before.push(earlier + groups);
+        }
+        workers::parts(self.threads, ranges.len(), |range| {
+            let (first, count) = (ranges[range].start, ranges[range].len());
+            let mut column = Results::new(self.window, count).column;
+            let out = &mut column.data_mut::<i64>()[..count];
+            for (begin, _, positions) in self.partitions_in(ranges[range].clone()) {
+                let mut rank = if begin < first { before[range] as i64 } else { 0 };
+                for position in positions {
+                    rank += i64::from(starts_group(position));
+                    out[position - first] = rank;
+                }
+            }
+            Ok((column, count))
+        })
     }
 
     /// Writes the numbers or ranks of the `positions` of a partition to the `places` of `column`.

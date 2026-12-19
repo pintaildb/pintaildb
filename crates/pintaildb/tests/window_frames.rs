@@ -286,6 +286,7 @@ fn rows_in_order_give_the_results_of_sorted_ones() {
                 ("sum(n)", "GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING"),
                 ("row_number()", ""),
                 ("rank()", ""),
+                ("dense_rank()", ""),
                 ("cume_dist()", ""),
             ] {
                 for partition in ["", "PARTITION BY p "] {
@@ -313,5 +314,29 @@ fn rows_in_order_give_the_results_of_sorted_ones() {
                 }
             }
         }
+    }
+}
+
+/// Groups of peers and partitions that go on from one thread's rows to the next ones' are counted once.
+#[test]
+fn dense_ranks_go_on_between_threads() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection.query("SET threads = 8").unwrap();
+    // groups of a few rows, one of most of them, one of all, and a partition that ends within a thread's rows
+    for (order, partition) in [
+        ("i // 7", "0"),
+        ("greatest(i, 90000)", "0"),
+        ("0", "0"),
+        ("i // 40000", "0"),
+        ("i // 7", "CASE WHEN i < 3000 THEN 0 ELSE 1 END"),
+    ] {
+        // by its definition: one more than the groups before its own
+        let sql = format!(
+            "WITH t AS (SELECT i, {order} AS o, {partition} AS p FROM range(100000) r(i)),
+                groups AS (SELECT p, o, row_number() OVER (PARTITION BY p ORDER BY o) AS rank FROM t GROUP BY p, o),
+                ranked AS (SELECT p, o, dense_rank() OVER (PARTITION BY p ORDER BY o) AS rank FROM t)
+             SELECT count(*) FROM ranked JOIN groups USING (p, o) WHERE ranked.rank = groups.rank"
+        );
+        assert_eq!(rows(&mut connection, &sql), ["100000"], "{order} {partition}");
     }
 }
