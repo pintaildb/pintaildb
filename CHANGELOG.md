@@ -124,7 +124,7 @@
 ### Performance
 
 - Casts to `VARCHAR` of numbers, `BOOLEAN`, dates, times, timestamps, `INTERVAL`, `UUID`, `ENUM`, `BLOB` and `BIT`, and
-  `||`, work on whole columns instead of one value at a time (phase 817).
+  `||`, `concat` and `concat_ws`, work on whole columns instead of one value at a time (phase 817).
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
   TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).

@@ -9,6 +9,7 @@
 //! They run row by row over values.
 
 use super::bit_functions::{bit_length, strict_rows};
+use super::cast::{CastMode, cast_vector};
 use super::combine_types::normalize_type;
 use super::dates::{bind_date_function, is_date_function};
 use super::lists::{bind_list_function, is_list_function};
@@ -20,9 +21,9 @@ use crate::planner::expression::{BoundExpr, BoundExprKind};
 use parking_lot::Mutex;
 use pintaildb_common::hash::{combine_hash, hash_vector};
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
-use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId};
+use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result};
 
 fn binder_error(message: impl Into<String>) -> Error {
@@ -248,24 +249,39 @@ fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
+/// The rows of `columns` that a function reading them by row has to work out: one where they are all constants, whose
+/// result is one too.
+fn rows_of(args: &DataChunk) -> (usize, bool) {
+    let constant = args.columns().iter().all(|c| c.vector_type() == VectorType::Constant);
+    (if constant { 1 } else { args.len() }, constant)
+}
+
+/// `ConcatFunction`: the texts of the arguments one after another, a NULL as none.
 fn concat(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let is_blob = result.logical_type().id() == LogicalTypeId::Blob;
-    row_wise(args, result, |row| {
-        let mut out = Vec::new();
-        for value in row.iter().filter(|v| !v.is_null()) {
-            match value.data() {
-                ValueData::Bytes(bytes) if is_blob || value.logical_type().id() == LogicalTypeId::Varchar => {
-                    out.extend_from_slice(bytes)
-                }
-                _ => out.extend_from_slice(value.try_to_string()?.as_bytes()),
+    let (rows, constant) = rows_of(args);
+    let mut texts = Vec::with_capacity(args.column_count());
+    for column in args.columns() {
+        if column.logical_type().id() == LogicalTypeId::Varchar {
+            texts.push(column.to_unified(rows));
+        } else {
+            let mut text = Vector::new(LogicalType::VARCHAR, rows.max(1));
+            cast_vector(column, &mut text, rows, CastMode::Strict)?;
+            texts.push(text.to_unified(rows));
+        }
+    }
+    result.prepare_flat(rows.max(1));
+    result.write_strs(rows, |row, out| {
+        for text in &texts {
+            if text.is_valid(row) {
+                out.extend_from_slice(text.str_at(row));
             }
         }
-        Ok(if is_blob {
-            Value::blob(out)
-        } else {
-            Value::varchar(String::from_utf8_lossy(&out).into_owned())
-        })
-    })
+        true
+    });
+    if constant {
+        result.set_constant();
+    }
+    Ok(())
 }
 
 /// `error`: fails with the given message.
@@ -275,22 +291,61 @@ fn error_function(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
+/// `ConcatWSFunction`: the texts of the arguments after the first, and those in its lists, with the first between them;
+/// NULLs are left out, and only a NULL separator makes a NULL.
 fn concat_ws(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    row_wise(args, result, |row| {
-        if row[0].is_null() {
-            return Ok(Value::null(LogicalType::VARCHAR));
+    enum Part {
+        Text(UnifiedFormat),
+        /// the lists of VARCHAR and their elements
+        Lists(UnifiedFormat, UnifiedFormat),
+    }
+    let (rows, constant) = rows_of(args);
+    let separators = args.column(0).to_unified(rows);
+    let parts: Vec<Part> = args.columns()[1..]
+        .iter()
+        .map(|column| {
+            if column.logical_type().id() != LogicalTypeId::List {
+                return Part::Text(column.to_unified(rows));
+            }
+            let mut lists = column.clone();
+            lists.flatten(rows);
+            let elements = lists.list_child().to_unified(lists.list_size());
+            Part::Lists(lists.to_unified(rows), elements)
+        })
+        .collect();
+    result.prepare_flat(rows.max(1));
+    result.write_strs(rows, |row, out| {
+        if !separators.is_valid(row) {
+            return false;
         }
-        let parts = row[1..]
-            .iter()
-            .flat_map(|v| match v.data() {
-                ValueData::List(items) => items.as_slice(),
-                _ => std::slice::from_ref(v),
-            })
-            .filter(|v| !v.is_null())
-            .map(Value::try_to_string)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Value::varchar(parts.join(&text_of(&row[0]))))
-    })
+        let separator = separators.str_at(row);
+        let mut first = true;
+        let mut add = |text: &[u8]| {
+            if !std::mem::take(&mut first) {
+                out.extend_from_slice(separator);
+            }
+            out.extend_from_slice(text);
+        };
+        for part in &parts {
+            match part {
+                Part::Text(texts) if texts.is_valid(row) => add(texts.str_at(row)),
+                Part::Lists(lists, elements) if lists.is_valid(row) => {
+                    let list = lists.data::<ListEntry>()[lists.sel.get(row)];
+                    for element in list.offset as usize..(list.offset + list.length) as usize {
+                        if elements.is_valid(element) {
+                            add(elements.str_at(element));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    });
+    if constant {
+        result.set_constant();
+    }
+    Ok(())
 }
 
 /// `ListConcatFunction`: `list_concat` skips NULLs.
