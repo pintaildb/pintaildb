@@ -815,9 +815,10 @@ async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_each_use
     // and so it does with them, as this server takes far less than the target for it
     assert_eq!(ask(&one, sql).await.unwrap(), expected);
     assert_eq!(cluster.fragments_sent(), 0);
-    // on a machine that is slow enough for the query to miss the target, the workers run it
+    // on a machine that is so slow and small that the query misses the target, the workers run it
+    ask(&one, "SET threads = 1").await.unwrap();
     cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
-        scan_bytes_per_second: 1e5,
+        scan_bytes_per_second: 1e4,
         target_seconds: 0.1,
         ..Default::default()
     }));

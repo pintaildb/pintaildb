@@ -66,7 +66,7 @@ pub(crate) fn create_exchange(
         Cut::Fragments(cut) => cut,
     };
     let query = super::workers::next_query();
-    let threads = crate::execution::temporary::current().threads();
+    let threads = super::workers::thread_limit();
     for envelope in &mut cut.fragments {
         envelope.query = query;
         envelope.session.threads = threads;

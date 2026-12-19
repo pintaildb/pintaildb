@@ -35,9 +35,14 @@ const PARALLEL_EFFICIENCY: f64 = 0.95;
 pub struct ClusterProfile {
     /// the most nodes a query may take (`nodes`)
     pub nodes: usize,
-    /// the bytes a node scans in a second, on all its cores (`scan_mbps`, in MB/s)
+    /// the threads of each node (`threads`); with several nodes, of the one with the fewest, as a run ends with its
+    /// slowest part
+    pub threads: usize,
+    /// the threads of this process, which a query on one node runs on (`threads_here`)
+    pub threads_here: usize,
+    /// the bytes a thread scans in a second (`scan_mbps`, in MB/s)
     pub scan_bytes_per_second: f64,
-    /// the rows a node's operators take in, in a second (`cpu_mrows`, in millions)
+    /// the rows a thread's operators take in, in a second (`cpu_mrows`, in millions)
     pub rows_per_second: f64,
     /// the bytes a node sends or receives in a second (`net_mbps`, in MB/s)
     pub network_bytes_per_second: f64,
@@ -57,8 +62,10 @@ impl Default for ClusterProfile {
     fn default() -> Self {
         Self {
             nodes: 8,
-            scan_bytes_per_second: 4e9,
-            rows_per_second: 200e6,
+            threads: 8,
+            threads_here: 8,
+            scan_bytes_per_second: 500e6,
+            rows_per_second: 25e6,
             // 10 Gbit/s
             network_bytes_per_second: 1.25e9,
             memory_bytes: 16e9,
@@ -80,6 +87,8 @@ impl ClusterProfile {
             let value: f64 = value.trim().parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0)?;
             match key.trim() {
                 "nodes" if value >= 1.0 => profile.nodes = value as usize,
+                "threads" if value >= 1.0 => profile.threads = value as usize,
+                "threads_here" if value >= 1.0 => profile.threads_here = value as usize,
                 "scan_mbps" if value > 0.0 => profile.scan_bytes_per_second = value * 1e6,
                 "cpu_mrows" if value > 0.0 => profile.rows_per_second = value * 1e6,
                 "net_mbps" if value > 0.0 => profile.network_bytes_per_second = value * 1e6,
@@ -246,10 +255,19 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
     let mut work = Work::default();
     walk(plan, nodes as f64, false, &mut work);
     let n = nodes as f64;
-    let mut seconds = work.serial_scan / profile.scan_bytes_per_second
-        + work.split_scan / (n * profile.scan_bytes_per_second)
-        + work.serial_rows / profile.rows_per_second
-        + work.split_rows / (n * profile.rows_per_second * if nodes > 1 { PARALLEL_EFFICIENCY } else { 1.0 });
+    let threads = if nodes > 1 {
+        profile.threads
+    } else {
+        profile.threads_here
+    } as f64;
+    let (scan, cpu) = (
+        profile.scan_bytes_per_second * threads,
+        profile.rows_per_second * threads,
+    );
+    let mut seconds = work.serial_scan / scan
+        + work.split_scan / (n * scan)
+        + work.serial_rows / cpu
+        + work.split_rows / (n * cpu * if nodes > 1 { PARALLEL_EFFICIENCY } else { 1.0 });
     if nodes > 1 {
         seconds += work.exchanged / (n * profile.network_bytes_per_second) + profile.overhead_seconds;
     }

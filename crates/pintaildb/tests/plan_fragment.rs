@@ -226,6 +226,51 @@ fn workers_run_the_envelopes_they_are_sent() {
     connection.query("COMMIT").unwrap();
 }
 
+/// A fragment runs on the threads its worker has, or on fewer where the session of its query lowered `threads`: the
+/// plan is cut before the query's memory, which knows its threads, is made.
+#[test]
+fn fragments_run_on_the_threads_of_their_worker() {
+    use pintaildb_core::execution::exchange::workers::{LocalWorkers, Workers};
+    use pintaildb_core::execution::exchange::{ExchangeTransport, InMemoryTransport};
+    use pintaildb_core::execution::temporary::QueryMemory;
+    use std::sync::{Arc, Mutex};
+    let database = pintaildb_main::DatabaseInstance::new();
+    let mut connection = pintaildb_main::ClientContext::new(Arc::clone(&database));
+    connection
+        .query("CREATE TABLE t AS SELECT i, i % 7 AS g FROM range(5000) r(i)")
+        .unwrap();
+    let machine = std::thread::available_parallelism().map_or(1, usize::from);
+    // the memory of every fragment that runs, which knows the threads it runs on
+    let ran: Arc<Mutex<Vec<Arc<QueryMemory>>>> = Arc::default();
+    let workers = (0..2)
+        .map(|_| {
+            let mut worker = database.fragment_worker(machine + 3);
+            let (memory, ran) = (Arc::clone(&worker.memory), Arc::clone(&ran));
+            worker.memory = Arc::new(move || {
+                let memory = memory();
+                ran.lock().unwrap().push(Arc::clone(&memory));
+                memory
+            });
+            worker
+        })
+        .collect();
+    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+    connection.set_workers(Some(Arc::new(LocalWorkers::new(workers, transport)) as Arc<dyn Workers>));
+    let mut threads = |setting: &str| {
+        connection.query(setting).unwrap();
+        with_forced_partitions(Some(2), || connection.query("SELECT g, count(*) FROM t GROUP BY g")).unwrap();
+        let ran = std::mem::take(&mut *ran.lock().unwrap());
+        assert!(!ran.is_empty(), "the workers ran the query");
+        let mut threads: Vec<usize> = ran.iter().map(|memory| memory.threads()).collect();
+        threads.dedup();
+        threads
+    };
+    assert_eq!(threads("RESET threads"), [machine + 3]);
+    if machine > 1 {
+        assert_eq!(threads("SET threads = 1"), [1]);
+    }
+}
+
 /// TPC-H over Parquet files, as a cluster runs it: the workers run fragments of every query, with the rows it has
 /// without them.
 #[test]
