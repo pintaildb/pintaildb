@@ -4711,6 +4711,11 @@ const SHARED_GROUPS_FROM: f64 = 160_000.0;
 /// with that of its group, which is anywhere in memory.
 const SHARED_TEXTS_FROM: f64 = 85_000.0;
 
+/// The part of a thread's first full table, as one over this, from which on the threads share tables where one group has
+/// nearly all rows: a thread has so few rows of others then that many of them would be in its own table before that is
+/// full, all to be added to the shared ones.
+const SHARED_EARLY: usize = 8;
+
 /// How many times the groups a thread's first full table has are expected at most where one group has many of the rows.
 const GROUPS_BESIDE_DOMINANT: usize = 16;
 
@@ -4945,6 +4950,8 @@ struct AggregateSinkState {
     entries: Option<Box<EntryStates>>,
     /// whether those turned out not to be worth it
     entries_off: bool,
+    /// whether it was asked already if its groups go to the shared tables before its own is full ([`SHARED_EARLY`])
+    asked_early: bool,
 }
 
 /// The states of the rows a thread read so far with one stored dictionary, which go to the groups once it reads another.
@@ -5134,6 +5141,7 @@ impl AggregateSinkState {
             shared: None,
             entries: None,
             entries_off: false,
+            asked_early: false,
         }
     }
 
@@ -7687,9 +7695,15 @@ impl PhysicalAggregate {
         if !state.may_flush || state.full || state.flushes > 0 || state.slots.is_some() || !state.runs.is_empty() {
             return Ok(false);
         }
-        let Some(table) = state.table.as_ref().filter(|table| table.len() >= state.sink_groups) else {
+        let Some(table) = state.table.as_ref() else {
             return Ok(false);
         };
+        // asked once before the table is full, for a group that has nearly all rows
+        let full = table.len() >= state.sink_groups;
+        if !full && (state.asked_early || table.len() < state.sink_groups / SHARED_EARLY) {
+            return Ok(false);
+        }
+        state.asked_early = true;
         let Some(spill) = self.spill.as_ref().filter(|_| !table.has_ordered()) else {
             return Ok(false);
         };
@@ -7714,6 +7728,9 @@ impl PhysicalAggregate {
         // (where one has nearly all, each thread finds it at once in its own table, and few rows are of others)
         let keys: Vec<&Vector> = set.groups.iter().map(|&group| &vectors[group]).collect();
         if busy > MOST_OF_ONE_GROUP && !super::shared_groups::tells_dominant(&shape, &keys) {
+            return Ok(false);
+        }
+        if !full && busy <= MOST_OF_ONE_GROUP {
             return Ok(false);
         }
         // the rows of a group that has many of them say nothing of how many others there are
