@@ -430,7 +430,7 @@ mod tests {
         let shape = |ty| KeyShape::new(&[ty]).unwrap();
         for part_of in [0, 3, 1] {
             let key = |row: usize| {
-                if part_of > 0 && row % part_of == 0 {
+                if part_of > 0 && row.is_multiple_of(part_of) {
                     0
                 } else {
                     row as i64
