@@ -42,7 +42,9 @@ use auth::AuthParams;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use pintaildb_common::file_system::metadata_cache::now_micros;
-use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, FoundFiles, GlobFiles, OpenFlags};
+use pintaildb_common::file_system::{
+    FileHandle, FileOpener, FileStats, FileSystem, FoundFiles, GlobFiles, OpenFlags, ReadGrant,
+};
 use pintaildb_common::{Error, ErrorKind, Result};
 use url::ParsedUrl;
 
@@ -476,7 +478,7 @@ impl Requester {
         let response_time = now_micros();
         if head.status == 200 {
             return Ok(Some(self.with_version(
-                FileInfo::from_response(&head, false, request_time, response_time),
+                FileInfo::from_response(&head, false, request_time, response_time, &self.http),
                 &head,
             )?));
         }
@@ -491,8 +493,8 @@ impl Requester {
         let get = self.send(url, Operation::Get, &[], &range)?;
         let response_time = now_micros();
         let info = match get.status {
-            206 | 202 => FileInfo::from_response(&get, false, request_time, response_time),
-            200 => FileInfo::from_response(&get, true, request_time, response_time),
+            206 | 202 => FileInfo::from_response(&get, false, request_time, response_time, &self.http),
+            200 => FileInfo::from_response(&get, true, request_time, response_time, &self.http),
             404 if missing_is_none => return Ok(None),
             _ => return Err(status_error(&self.params(), &get, Operation::Get, url)),
         };
@@ -521,7 +523,7 @@ impl Requester {
             return Err(status_error(&self.params(), &response, Operation::Get, url));
         }
         let mut info = self.with_version(
-            FileInfo::from_response(&response, true, request_time, response_time),
+            FileInfo::from_response(&response, true, request_time, response_time, &self.http),
             &response,
         )?;
         if info.object_version.is_none() {
@@ -585,6 +587,7 @@ struct S3File {
     version: version::VersionRead,
     /// the whole object, once S3 sent it all, or another handle of the query downloaded it
     whole: crate::WholeFile,
+    freshness: crate::Freshness,
 }
 
 fn copy(data: &[u8], buf: &mut [u8], offset: u64) -> usize {
@@ -607,13 +610,14 @@ impl FileHandle for S3File {
         let len = buf
             .len()
             .min(usize::try_from(self.info.size - offset).unwrap_or(usize::MAX));
-        if let Some(whole) = self.whole.get(&self.url) {
+        if let Some(whole) = self.whole.get(&self.url)? {
             return Ok(copy(&whole, &mut buf[..len], offset));
         }
         let end = offset + len as u64 - 1;
         let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
         headers.extend(self.check.headers());
         headers.extend(self.version.headers());
+        let request_time = now_micros();
         let response = self
             .requester
             .send(&self.url, Operation::Get, &self.version.query(), &headers)?;
@@ -623,14 +627,15 @@ impl FileHandle for S3File {
             return Err(error);
         }
         self.check.check(&self.url, &response)?;
+        self.freshness.apply(&response, request_time);
         match response.status {
             // an S3 handle does not fall back to a whole download (`auto_fallback_to_full_file_download`): C++'s error
             200 | 206 | 202 if crate::ignored_range(&response, len) => {
-                let whole =
-                    self.whole
-                        .fall_back(&self.url, response, self.info.size, &self.requester.http.logger, || {
-                            self.requester.download(&self.url, false, &self.version)
-                        })?;
+                let whole = self
+                    .whole
+                    .fall_back(&self.url, response, self.info.size, &self.requester.http, || {
+                        self.requester.download(&self.url, false, &self.version)
+                    })?;
                 Ok(copy(&whole, &mut buf[..len], offset))
             }
             200 | 206 | 202 => Ok(copy(&response.body, &mut buf[..len], 0)),
@@ -661,6 +666,10 @@ impl FileHandle for S3File {
     /// `S3FileSystem::GetVersionTag`.
     fn version_tag(&self) -> Result<String> {
         Ok(version::version_tag(self.info.object_version.as_ref(), &self.info.etag))
+    }
+
+    fn cache_valid_until(&self) -> Option<i64> {
+        self.freshness.get()
     }
 
     fn sync(&self) -> Result<()> {
@@ -859,6 +868,80 @@ impl S3FileSystem {
     }
 }
 
+/// The regions buckets were found in, by the host and the bucket they were asked of: what a client learns by looking at
+/// an object, for the grants it signs after.
+static REGIONS: Mutex<std::collections::BTreeMap<(String, String), String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+impl S3FileSystem {
+    /// [`FileSystem::read_grants`]: a presigned URL of each object, with the keys of its own secret.
+    fn grants(
+        paths: &[String],
+        lifetime: std::time::Duration,
+        look: bool,
+        opener: &dyn FileOpener,
+    ) -> Result<Option<Vec<ReadGrant>>> {
+        // by what the parameters of a path come from: its secret, scheme and bucket
+        let mut places: std::collections::HashMap<(Option<String>, &str), AuthParams> =
+            std::collections::HashMap::new();
+        let (date, datetime) = auth::now_stamps();
+        let mut grants = Vec::with_capacity(paths.len());
+        for path in paths {
+            let secret = opener.secret(path, &auth::SECRET_TYPES)?.map(|secret| secret.name);
+            let authority = path.find("://").map_or(0, |at| at + 3);
+            let place = &path[..path[authority..].find('/').map_or(path.len(), |at| authority + at)];
+            let mut seen = None;
+            let params = match places.entry((secret, place)) {
+                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    let requester = Requester::new(path, opener)?;
+                    if !crate::grants::grantable(&requester.http) {
+                        return Ok(None);
+                    }
+                    let parsed = ParsedUrl::parse(path, &requester.params())?;
+                    let bucket = (parsed.host, parsed.bucket);
+                    let region = REGIONS.lock().get(&bucket).cloned();
+                    if let Some(region) = region {
+                        requester.set_region(&region)?;
+                    }
+                    if look {
+                        seen = requester.file_info(path, false)?.map(|info| info.seen());
+                        if let Some(region) = requester.redirected_region() {
+                            let mut regions = REGIONS.lock();
+                            if regions.len() >= 10_000 {
+                                regions.clear();
+                            }
+                            regions.insert(bucket, region);
+                        }
+                    }
+                    new.insert(requester.params())
+                }
+            };
+            // parameters in the URL can be credentials of its own
+            if params.url_parameters && path.contains('?') {
+                return Ok(None);
+            }
+            let parsed = ParsedUrl::parse(path, params)?;
+            let url = |method: Method| {
+                let (host, path) = (&parsed.host, &parsed.encoded_path);
+                let stamps = (date.as_str(), datetime.as_str());
+                auth::presigned_query(params, method.name(), host, path, lifetime.as_secs(), stamps)
+                    .map(|query| parsed.object_url(&query))
+            };
+            let (Some(get), Some(head)) = (url(Method::Get), url(Method::Head)) else {
+                return Ok(None);
+            };
+            grants.push(ReadGrant {
+                path: path.clone(),
+                get,
+                head,
+                seen,
+            });
+        }
+        Ok(Some(grants))
+    }
+}
+
 impl FileSystem for S3FileSystem {
     fn name(&self) -> &str {
         "S3FileSystem"
@@ -941,6 +1024,13 @@ impl FileSystem for S3FileSystem {
                 Ok(info)
             },
             || requester.download(path, false, &version_read(seen.borrow().as_ref())),
+            // a download must be of the generation the open saw, or the URL chose
+            |whole| {
+                crate::CachedCheck::default()
+                    .with_generation(version_read(seen.borrow().as_ref()).cached_generation())
+                    .check(path, &whole.cache_entry())
+                    .inspect_err(|_| crate::forget_global(path, opener))
+            },
         )?
         .expect("a missing object is an error here");
         let whole = info.body.take();
@@ -952,14 +1042,27 @@ impl FileSystem for S3FileSystem {
         } else {
             check
         };
+        let expect = crate::CachedCheck::new(&check).with_generation(version.cached_generation());
+        let freshness = crate::Freshness::new(&info, &requester.http);
         Ok(Box::new(S3File {
             url: path.to_string(),
             requester,
             check,
             version,
             info,
-            whole: crate::WholeFile::new(whole, opener, false),
+            whole: crate::WholeFile::new(whole, opener, false, expect),
+            freshness,
         }))
+    }
+
+    fn read_grants(
+        &self,
+        paths: &[String],
+        lifetime: std::time::Duration,
+        look: bool,
+        opener: &dyn FileOpener,
+    ) -> Result<Option<Vec<ReadGrant>>> {
+        Self::grants(paths, lifetime, look, opener)
     }
 
     /// `S3GlobResult`: the objects whose keys match `pattern`, in key order.
@@ -996,6 +1099,7 @@ impl FileSystem for S3FileSystem {
             opener,
             || file_info_through_cache(path, opener, || requester.file_info(path, true)),
             || requester.download(path, true, &version::VersionRead::default()),
+            |_| Ok(()),
         )?;
         Ok(info.map(|(info, _)| FileStats {
             size: info.size,
@@ -1106,6 +1210,80 @@ impl FileSystem for S3FileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::TestServer;
+    use pintaildb_common::file_system::{DownloadCache, SecretValues};
+    use pintaildb_common::value::Value;
+    use std::sync::Arc;
+
+    /// An opener of a GCS secret for the test server, with the settings given and the downloads of one query.
+    struct GcsQuery(u16, Vec<(&'static str, &'static str)>, Arc<DownloadCache>);
+
+    impl FileOpener for GcsQuery {
+        fn setting(&self, name: &str) -> Option<Value> {
+            self.1
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| Value::varchar(*value))
+        }
+        fn secret(&self, _path: &str, _types: &[&str]) -> Result<Option<SecretValues>> {
+            let text = |key: &str, value: String| (key.to_string(), Value::varchar(value));
+            Ok(Some(SecretValues {
+                name: "g".into(),
+                secret_type: "gcs".into(),
+                provider: "config".into(),
+                values: vec![
+                    text("key_id", "key".into()),
+                    text("secret", "secret".into()),
+                    text("endpoint", format!("127.0.0.1:{}", self.0)),
+                    text("url_style", "path".into()),
+                    ("use_ssl".to_string(), Value::boolean(false)),
+                ],
+            }))
+        }
+        fn download_cache(&self) -> Option<Arc<DownloadCache>> {
+            Some(self.2.clone())
+        }
+    }
+
+    #[test]
+    fn a_download_of_another_generation_is_not_read_by_a_handle_that_opened_this_one() {
+        let server = TestServer::start();
+        server.put("bucket/g.csv", b"i\n1\n2\n".to_vec());
+        let downloads = Arc::new(DownloadCache::new());
+        let query = |settings| GcsQuery(server.port, settings, downloads.clone());
+        let fs = S3FileSystem {
+            alias_prefixes: Default::default(),
+        };
+        let url = "gs://bucket/g.csv";
+        // opened at generation 1: its reads must be of it, whatever the ETag
+        let opened = fs.open(url, OpenFlags::READ, &query(vec![])).unwrap();
+        // overwritten with the same size and ETag; another handle of the query downloads generation 2
+        server.put("bucket/g.csv", b"i\n5\n6\n".to_vec());
+        let downloaded = fs
+            .open(url, OpenFlags::READ, &query(vec![("force_download", "true")]))
+            .unwrap();
+        let mut buf = vec![0u8; 6];
+        assert_eq!(downloaded.read_at(&mut buf, 0).unwrap(), 6);
+        assert_eq!(buf, b"i\n5\n6\n");
+        assert_eq!(
+            opened.read_at(&mut buf, 0).unwrap_err().to_string(),
+            format!(
+                "HTTP Error: Cached contents of file \"{url}\" do not match the version captured when it was opened"
+            )
+        );
+        // with the check off, the generation is not checked either
+        let unchecked = GcsQuery(
+            server.port,
+            vec![("unsafe_disable_etag_checks", "true")],
+            Arc::new(DownloadCache::new()),
+        );
+        let old = fs.open(url, OpenFlags::READ, &unchecked).unwrap();
+        server.put("bucket/g.csv", b"i\n7\n8\n".to_vec());
+        let other = GcsQuery(server.port, vec![("force_download", "true")], unchecked.2.clone());
+        fs.open(url, OpenFlags::READ, &other).unwrap();
+        assert_eq!(old.read_at(&mut buf, 0).unwrap(), 6);
+        assert_eq!(buf, b"i\n7\n8\n");
+    }
 
     #[test]
     fn keys_match_by_segment() {

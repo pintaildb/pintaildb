@@ -748,8 +748,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
     the left row's columns is an UNNEST over the left side, each projection below the top one passing the left
     side's columns on after its own (`ResolveDelimSlots` through multi-projection paths,
     `lateral_unnest_intermediate_projection`)
-  - [ ] what the 4 still need: EXPLAIN of lateral domain filters (`lateral_domain_filter_shapes`,
-    `lateral_nested_domain_filter`, which times out), the correlation key plan of a correlated aggregate
+  - [ ] what the 3 still need: EXPLAIN of lateral domain filters (`lateral_domain_filter_shapes`),
+    the correlation key plan of a correlated aggregate
     (`test_correlated_aggregate_correlation_key_plan`), `TRY` of a subquery planned with HAS_ERROR
     (`test_try_subquery`)
 - [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 10 failing; phase 537)
@@ -1314,10 +1314,10 @@ the same ABI as a loaded one.
   pass, and 44 probes give what the C++ baseline 2.0.1 gives with the extension loaded, but for one: an IPv4 address
   that adds too many quibbles to an IPv6 one (`'1:2:3:4:5:6:7:1.2.3.4'`) is an error here, where the extension
   writes past its array and the C++ baseline aborts.
-  - [ ] azure: requests through an HTTP proxy (`azure_http_proxy`, the secret's `http_proxy`), and the
-    `test/sql/proxy` files with squid
-  - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`) and HTTP logging
-    (`http.test`, `fs_logs.test`, `http_log_redaction.test`)
+  - [x] azure: requests through an HTTP proxy, and HTTP logging with its redaction (phase 780)
+  - [ ] azure: the `test/sql/proxy` files with squid, and `http.test`, `fs_logs.test` and `http_log_redaction.test`
+    against Azurite
+  - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`)
   - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
 - [x] 51a. encodings (phase 378): `pintaildb-encodings`, compiled in behind the default `encodings` feature of
   `pintaildb-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with

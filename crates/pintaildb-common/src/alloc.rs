@@ -78,6 +78,44 @@ const GLIBC_MMAP_THRESHOLD: std::ffi::c_int = 32 << 20;
 #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
 const GLIBC_TOP_PAD: std::ffi::c_int = 32 << 20;
 
+/// The bytes past which a list that grows ([`grow_list`]) becomes a block that glibc maps on its own, on Linux.
+pub const GROWN_LIST_FROM: usize = 1 << 20;
+
+/// The bytes of a list that [`grow_list`] moves to a mapping of its own: as many as glibc's mmap threshold at its
+/// highest, from which it maps every block on its own, whether [`configure`] set it or glibc raised it itself.
+pub const MAPPED_LIST_BYTES: usize = 32 << 20;
+
+/// Makes room in `list` for `len` items. Past [`GROWN_LIST_FROM`] bytes, on Linux with glibc, it is given at least
+/// [`MAPPED_LIST_BYTES`] at once, a block that glibc maps on its own and grows from then on by moving its pages
+/// (`mremap`) rather than copying them; pages not yet written take no memory. Below the mmap threshold, glibc's
+/// `realloc` copies a block that grows: the sums of a GROUP BY of 500,000 groups were copied each time they doubled
+/// (TPC-DS Q78: 7% of its time in that copy). Elsewhere it grows as a `Vec` does.
+pub fn grow_list<T>(list: &mut Vec<T>, len: usize) {
+    if len <= list.capacity() {
+        return;
+    }
+    let size = std::mem::size_of::<T>().max(1);
+    if cfg!(all(target_os = "linux", target_env = "gnu", not(miri)))
+        && len.saturating_mul(size) > GROWN_LIST_FROM
+        && list.capacity() * size < MAPPED_LIST_BYTES
+    {
+        list.reserve_exact(MAPPED_LIST_BYTES.div_ceil(size).max(len) - list.len());
+    } else {
+        list.reserve(len - list.len());
+    }
+}
+
+/// The bytes that `list` holds: its capacity, but for a list that [`grow_list`] moved to a mapping of its own, of
+/// which only the pages written are held, its items.
+pub fn list_bytes<T>(list: &Vec<T>) -> usize {
+    let size = std::mem::size_of::<T>();
+    if list.capacity() * size >= MAPPED_LIST_BYTES {
+        list.len() * size
+    } else {
+        list.capacity() * size
+    }
+}
+
 /// The bytes from which a block is a mapping of its own: below this, mappings would cost more in system calls than
 /// they give back (a scan allocates buffers of 256 KiB per column as it goes).
 pub const MAPPED_FROM: usize = 512 * 1024;
@@ -319,6 +357,27 @@ unsafe impl GlobalAlloc for PintailAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grow_list_keeps_items_and_jumps_past_the_threshold() {
+        let mut list: Vec<u64> = (0..1000).collect();
+        grow_list(&mut list, 2000);
+        assert!(list.capacity() >= 2000);
+        assert!(list.capacity() * 8 < GROWN_LIST_FROM);
+        let big = GROWN_LIST_FROM / 8 + 1;
+        grow_list(&mut list, big);
+        assert!(list.capacity() >= big);
+        if cfg!(all(target_os = "linux", target_env = "gnu", not(miri))) {
+            assert!(list.capacity() * 8 >= MAPPED_LIST_BYTES);
+            assert_eq!(list_bytes(&list), list.len() * 8);
+        }
+        list.resize(big * 5, 7);
+        grow_list(&mut list, big * 9);
+        list.resize(big * 9, 9);
+        assert!(list[..1000].iter().copied().eq(0..1000));
+        assert_eq!(list[big * 5 - 1], 7);
+        assert_eq!(list[big * 9 - 1], 9);
+    }
 
     /// Writes `byte` over `size` bytes at `p` and checks they read back.
     ///

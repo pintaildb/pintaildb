@@ -9,6 +9,7 @@ readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]
+serde.workspace = true
 pintaildb-common.workspace = true
 
 [dev-dependencies]

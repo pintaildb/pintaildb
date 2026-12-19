@@ -24,7 +24,7 @@ pub const COLUMN_IDENTIFIER_ROW_ID: usize = usize::MAX;
 pub const COLUMN_IDENTIFIER_ROW_NUMBER: usize = usize::MAX - 1;
 
 /// A field of a STRUCT or VARIANT column that a scan outputs in place of the column, cast or not.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PushedExtract {
     /// the names along the path, as `column.a.b` shows it
     pub names: Vec<String>,
@@ -38,7 +38,7 @@ pub struct PushedExtract {
 /// The range of a group of a perfect hash aggregate (`group_minima` and `required_bits` of
 /// `PhysicalPerfectHashAggregate`): its smallest value, and the bits of a value's offset from it,
 /// where 0 is NULL and the smallest value is 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PerfectHashGroup {
     pub min: i128,
     pub bits: u32,
@@ -55,7 +55,7 @@ pub struct LimitFailure {
 }
 
 /// How a [`LogicalOperatorKind::Exchange`] places its rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExchangePartitioning {
     /// by the hash of these columns of its child (positions: exchanges are placed after the column bindings are
     /// resolved): rows with equal keys go to one partition
@@ -92,10 +92,11 @@ impl std::fmt::Debug for ExchangeSource {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum LogicalOperatorKind {
     /// `LogicalGet` of a table: scans `column_ids` (indexes into the table's columns).
     Get {
+        #[serde(with = "crate::planner::fragment::table")]
         table: Arc<TableCatalogEntry>,
         table_index: usize,
         column_ids: Vec<usize>,
@@ -144,21 +145,33 @@ pub enum LogicalOperatorKind {
         scan: Arc<crate::execution::parquet::ParquetScanData>,
     },
     /// `LogicalCopyToFile` with FORMAT PARQUET.
+    #[serde(skip_serializing)]
     CopyToParquet {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         path: String,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         names: Vec<String>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         options: crate::execution::parquet::ParquetWriteOptions,
     },
     /// `LogicalCopyToFile` with a copy function a client registered: its child's rows go to the function's sink.
+    #[serde(skip_serializing)]
     UserCopyTo {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         names: Vec<String>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         copy: crate::function::udf::UserCopyTo,
     },
     /// `LogicalCopyToFile`: writes the rows of its child to a CSV file.
+    #[serde(skip_serializing)]
     CopyToFile {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         path: String,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         names: Vec<String>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         options: crate::execution::csv::CsvWriteOptions,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         compression: crate::execution::file_system::Compression,
     },
     /// `LogicalEmptyResult`: no rows, with the columns of the plan it replaced.
@@ -177,9 +190,13 @@ pub enum LogicalOperatorKind {
     },
     /// `LogicalGet` of a table function the client registered ([`crate::function::udf`]): what its bind gave, scanned
     /// when the plan runs.
+    #[serde(skip_serializing)]
     UserTableScan {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         types: Vec<LogicalType>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         scan: crate::function::udf::UserTableScan,
     },
     /// `LogicalExpressionGet`: rows of expressions (VALUES), evaluated once per row.
@@ -214,8 +231,11 @@ pub enum LogicalOperatorKind {
         windows: Vec<BoundWindow>,
     },
     /// MATCH_RECOGNIZE over its child, whose expressions the operator holds already resolved.
+    #[serde(skip_serializing)]
     MatchRecognize {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         data: Arc<crate::execution::match_recognize::MatchRecognizeData>,
     },
     /// `LogicalAggregate`: one row per distinct `groups`, with the `aggregates` of its rows. With
@@ -246,6 +266,7 @@ pub enum LogicalOperatorKind {
         limit: u64,
         offset: u64,
         /// `LogicalTopN::dynamic_filter`: the filter of its boundary it gave the scans below
+        #[serde(with = "crate::planner::fragment::none")]
         dynamic: Option<Arc<crate::execution::join_filter::TopNFilter>>,
     },
     /// `LogicalLimit` with constant values: skips `offset` rows, then keeps `limit` rows (all
@@ -255,6 +276,7 @@ pub enum LogicalOperatorKind {
     Limit {
         limit: Option<u64>,
         offset: u64,
+        #[serde(with = "crate::planner::fragment::none")]
         failure: Option<Box<LimitFailure>>,
     },
     /// `LogicalLimit` with a percentage of the rows.
@@ -323,8 +345,10 @@ pub enum LogicalOperatorKind {
         table_index: usize,
         types: Vec<LogicalType>,
         union_all: bool,
+        #[serde(with = "crate::planner::fragment::shared_rows")]
         working: Arc<Mutex<ColumnDataCollection>>,
         /// what `recurring.name` reads: all rows so far
+        #[serde(with = "crate::planner::fragment::shared_rows")]
         recurring: Arc<Mutex<ColumnDataCollection>>,
         /// USING KEY: the key columns and the aggregates of the others; empty without one
         key: CteKey,
@@ -336,6 +360,7 @@ pub enum LogicalOperatorKind {
     WorkingTable {
         table_index: usize,
         types: Vec<LogicalType>,
+        #[serde(with = "crate::planner::fragment::shared_rows")]
         working: Arc<Mutex<ColumnDataCollection>>,
     },
     /// `LogicalMaterializedCTE`: runs `children[0]` once, into `data`, and is then `children[1]`,
@@ -343,6 +368,7 @@ pub enum LogicalOperatorKind {
     MaterializedCte {
         name: String,
         table_index: usize,
+        #[serde(with = "crate::planner::fragment::shared_rows")]
         data: Arc<Mutex<ColumnDataCollection>>,
         /// `CTE_MATERIALIZE_ALWAYS`: `CTEInlining` must leave it
         always: bool,
@@ -356,12 +382,14 @@ pub enum LogicalOperatorKind {
         cte_index: usize,
         types: Vec<LogicalType>,
         names: Vec<String>,
+        #[serde(with = "crate::planner::fragment::shared_rows")]
         data: Arc<Mutex<ColumnDataCollection>>,
     },
     /// `LogicalDelimGet`: the distinct values of the correlated columns of a `DelimJoin` around it.
     DelimGet {
         table_index: usize,
         types: Vec<LogicalType>,
+        #[serde(with = "crate::planner::fragment::shared_rows")]
         delim: Arc<Mutex<ColumnDataCollection>>,
     },
     /// `LogicalComparisonJoin` of type DELIM_JOIN: a flattened subquery. The left side is gathered,
@@ -373,6 +401,7 @@ pub enum LogicalOperatorKind {
         join_type: JoinType,
         conditions: Vec<JoinCondition>,
         predicate: Option<BoundExpr>,
+        #[serde(with = "crate::planner::fragment::shared_rows")]
         delim: Arc<Mutex<ColumnDataCollection>>,
         mark_index: Option<usize>,
         /// `scalar_subquery_error_on_multiple_rows`
@@ -407,6 +436,8 @@ pub enum LogicalOperatorKind {
     Exchange {
         partitioning: ExchangePartitioning,
         partitions: usize,
+        /// a fragment holds only placeholders: an exchange that is not cut is not written
+        #[serde(with = "crate::planner::fragment::placeholder")]
         source: Option<ExchangeSource>,
     },
     /// The share of its child's rows, a scan's, that partition `partition` of `partitions` reads: the distributed
@@ -446,63 +477,99 @@ pub enum LogicalOperatorKind {
     },
     /// `LogicalInsert`: appends its child's rows to `table`. `column_index_map[i]` is the child
     /// column that fills table column `i`, or `None` for the column's default (NULL).
+    #[serde(skip_serializing)]
     Insert {
+        #[serde(with = "crate::planner::fragment::table")]
         table: Arc<TableCatalogEntry>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         column_index_map: Vec<Option<usize>>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
         /// Return the rows instead of their count.
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         returning: bool,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         on_conflict: Option<Box<OnConflict>>,
     },
     /// `LogicalDelete`: removes the rows whose ids `row_id` reads from the child. Returns their count, or with
     /// `returning` the rows.
+    #[serde(skip_serializing)]
     Delete {
+        #[serde(with = "crate::planner::fragment::table")]
         table: Arc<TableCatalogEntry>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         returning: bool,
         /// `LogicalDelete::expressions`: the reference to the row id among the child's columns
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         row_id: Box<BoundExpr>,
     },
     /// `LogicalUpdate`: the child's columns are the new values of `columns`, and then the row id.
+    #[serde(skip_serializing)]
     Update {
+        #[serde(with = "crate::planner::fragment::table")]
         table: Arc<TableCatalogEntry>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         columns: Vec<usize>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         returning: bool,
     },
     /// `LogicalMergeInto`: its child is the join of the source and the target.
+    #[serde(skip_serializing)]
     MergeInto {
+        #[serde(with = "crate::planner::fragment::table")]
         table: Arc<TableCatalogEntry>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         table_index: usize,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         actions: Vec<(MergeCondition, Vec<BoundMergeAction>)>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         row_id: BoundExpr,
         /// NULL in a row without a source row; only with WHEN NOT MATCHED BY SOURCE
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         marker: Option<BoundExpr>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         returning: bool,
     },
     /// `LogicalCreateTable` with a query: creates the table with the child's rows.
+    #[serde(skip_serializing)]
     CreateTableAs {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         schema: Arc<SchemaCatalogEntry>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         name: String,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         columns: Vec<ColumnDefinition>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         on_conflict: OnCreateConflict,
     },
     /// `LogicalCreateTable`.
+    #[serde(skip_serializing)]
     CreateTable {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         schema: Arc<SchemaCatalogEntry>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         name: String,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         columns: Vec<ColumnDefinition>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         generated: Vec<GeneratedColumn>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         constraints: Vec<TableConstraint>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         on_conflict: OnCreateConflict,
         /// the user types its columns name, which it depends on, by column
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
         type_dependencies: Vec<(String, String)>,
     },
 }
 
 /// The physical operator of a join (`PlanComparisonJoin`): a hash join with equalities among its
 /// conditions, a blockwise nested loop join without conditions, and for comparisons the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum JoinAlgorithm {
     /// `PhysicalHashJoin`, or `PhysicalBlockwiseNLJoin` without conditions it can use
     #[default]
@@ -516,7 +583,7 @@ pub enum JoinAlgorithm {
 }
 
 /// The USING KEY of a recursive CTE (`LogicalRecursiveCTE::key_targets` and `payload_aggregates`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CteKey {
     /// the key columns, by position, in the order USING KEY names them
     pub keys: Vec<usize>,
@@ -545,7 +612,7 @@ impl CteKey {
 }
 
 /// `BoundMergeIntoAction`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BoundMergeAction {
     pub action_type: MergeActionType,
     pub condition: Option<BoundExpr>,
@@ -558,7 +625,7 @@ pub struct BoundMergeAction {
 }
 
 /// What an INSERT does about conflicts on keys (`OnConflictInfo`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OnConflict {
     /// DO UPDATE; otherwise DO NOTHING.
     pub do_update: bool,
@@ -576,7 +643,7 @@ pub struct OnConflict {
 /// A comparison between the two sides of a join (`JoinCondition`): `left comparison right`.
 /// The optimizer only sees equalities; the comparisons of `predicate` that are conditions in C++
 /// join them at the end of it ([`crate::optimizer::range_joins`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct JoinCondition {
     /// reads the left child
     pub left: BoundExpr,
@@ -585,8 +652,10 @@ pub struct JoinCondition {
     /// `=`, or `IS NOT DISTINCT FROM`, where NULLs are equal; past the optimizer also the others
     pub comparison: ComparisonOp,
     /// what the join tells a scan below its left side of its keys on the right
+    #[serde(with = "crate::planner::fragment::none")]
     pub filter: Option<std::sync::Arc<crate::execution::join_filter::JoinFilter>>,
     /// of an inequality, the bound of the right side's keys the join gives that scan (`CreateDynamicMinMaxFilters`)
+    #[serde(with = "crate::planner::fragment::none")]
     pub bound: Option<std::sync::Arc<crate::execution::join_filter::TopNFilter>>,
 }
 
@@ -611,20 +680,20 @@ impl JoinCondition {
 
 /// A SYSTEM sample of a table scan: whole vectors at `sample_size` percent, or about as many rows
 /// as asked for, at `rate` of them (`SampleOptions` with its `sample_rate`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TableSample {
     pub options: SampleOptions,
     pub rate: f64,
 }
 
 /// An ORDER BY term with its resolved order and NULL order (`BoundOrderByNode`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BoundOrderByNode {
     pub modifiers: OrderModifiers,
     pub expr: BoundExpr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LogicalOperator {
     pub kind: LogicalOperatorKind,
     pub children: Vec<LogicalOperator>,
@@ -1188,7 +1257,7 @@ impl LogicalOperator {
 }
 
 /// The rows of an `ExpressionGet` before unread columns were dropped, and the columns kept of them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PrunedRows {
     pub types: Vec<LogicalType>,
     pub expressions: Vec<Vec<BoundExpr>>,
@@ -1200,7 +1269,7 @@ pub type TableFunctionCall = (String, Vec<(String, pintaildb_common::value::Valu
 
 /// The columns of a `SystemCatalogScanner` function's rows that name the database, schema and entry of each row
 /// (`SystemCatalogScannerData`): by position, each `None` where the function lacks it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogScanColumns {
     pub database_name: Option<usize>,
     pub database_oid: Option<usize>,
@@ -1226,7 +1295,7 @@ impl CatalogScanColumns {
 }
 
 /// A schema a `SystemCatalogScanner` function can list, with the tables and views in it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogScanSchema {
     pub database: String,
     pub database_oid: i64,
@@ -1238,7 +1307,7 @@ pub struct CatalogScanSchema {
 
 /// What a scan of `pintaildb_tables()` and its kin knows of the catalog besides its rows, and the filters on its
 /// identity columns it was given (`TableFilterSet` of a `SystemCatalogScanner` function).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CatalogScan {
     pub columns: CatalogScanColumns,
     /// every schema of every database, as `Catalog::GetAllSchemas` orders them

@@ -9,6 +9,7 @@
 //! fetched is read when the page reader first reaches it, so the payload of a row group whose filter columns
 //! match nothing is never read.
 
+use super::page_index::ExpectedPage;
 use crate::execution::file_system::FileReader as File;
 use crate::storage::external_file_cache::{CachedFile, ExternalFileCache};
 use bytes::Bytes;
@@ -71,7 +72,7 @@ impl Strategy {
 }
 
 /// `ParquetPrefetchStrategyOption`: the `prefetch_strategy` option of `read_parquet`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum StrategyOption {
     #[default]
     Auto,
@@ -79,7 +80,7 @@ pub enum StrategyOption {
 }
 
 /// What the scan prefetches with: the settings and options it was bound with.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct PrefetchOptions {
     /// `disable_parquet_prefetching`
     pub disabled: bool,
@@ -174,7 +175,9 @@ impl CostModel {
 /// where the file is opened with a logger, and `debug_local_file_system_delay_ms` waited before each read.
 #[derive(Debug)]
 pub struct ScanHandle {
-    file: File,
+    /// opened at once, or where the external file cache holds the file and does not validate it, on the first read
+    /// that misses the cache (`CachingFileHandle::GetFileHandle`)
+    file: std::sync::OnceLock<File>,
     path: String,
     logger: Option<Arc<crate::logging::LogTarget>>,
     delay: std::time::Duration,
@@ -187,24 +190,52 @@ impl ScanHandle {
         let file = File::open(path)?;
         crate::logging::log_file_system_to(logger.as_ref(), path, "OPEN", None);
         Ok(Self {
-            file,
+            file: std::sync::OnceLock::from(file),
             path: path.to_string(),
             logger,
             delay,
         })
     }
-}
 
-impl std::ops::Deref for ScanHandle {
-    type Target = File;
-    fn deref(&self) -> &File {
-        &self.file
+    /// The handle of a file not opened yet.
+    fn unopened(path: &str, logger: Option<Arc<crate::logging::LogTarget>>) -> Self {
+        Self {
+            file: std::sync::OnceLock::new(),
+            path: path.to_string(),
+            logger,
+            delay: crate::execution::file_system::local_delay(),
+        }
+    }
+
+    /// The file, opened now if it was not.
+    fn file(&self) -> Result<&File> {
+        if let Some(file) = self.file.get() {
+            return Ok(file);
+        }
+        crate::execution::file_system::apply_local_delay(self.delay);
+        let file = File::open(&self.path)?;
+        let mut opened = false;
+        let file = self.file.get_or_init(|| {
+            opened = true;
+            file
+        });
+        if opened {
+            crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "OPEN", None);
+        }
+        Ok(file)
+    }
+
+    /// The size of the file when it was opened.
+    fn size(&self) -> Result<u64> {
+        Ok(self.file()?.size())
     }
 }
 
 impl Drop for ScanHandle {
     fn drop(&mut self) {
-        crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "CLOSE", None);
+        if self.file.get().is_some() {
+            crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "CLOSE", None);
+        }
     }
 }
 
@@ -237,7 +268,7 @@ fn timed_read(
 ) -> Result<Bytes> {
     crate::execution::file_system::apply_local_delay(file.delay);
     let start = Instant::now();
-    let data = read_range(file, &file.path, pos, len)?;
+    let data = read_range(file.file()?, &file.path, pos, len)?;
     crate::logging::log_file_system_to(logger, &file.path, "READ", Some((len as i64, pos)));
     estimator.lock().add_sample(start.elapsed().as_secs_f64(), len);
     Ok(data)
@@ -403,7 +434,9 @@ impl ReadAhead {
             // the cache counts what it keeps itself
             Some((cache, file)) => {
                 let absorb = std::mem::take(&mut self.heads[at].absorb);
-                cache.read(&file, location, size, &absorb, &mut |pos, len| self.io(pos, len))?
+                let data = cache.read(&file, location, size, &absorb, &mut |pos, len| self.io(pos, len))?;
+                crate::execution::file_system::reconcile_after_read(&cache, &file, self.file.file.get());
+                data
             }
             None => {
                 let held = self.held.get_or_insert_with(|| {
@@ -455,7 +488,11 @@ impl ReadAhead {
         let task: FetchTask = Box::new(move || {
             let mut io = |pos: u64, len: u64| timed_read(&file, logger.as_ref(), &estimator, pos, len);
             let data = match cache {
-                Some((cache, cached)) => cache.read(&cached, location, size, &absorb, &mut io)?,
+                Some((cache, cached)) => {
+                    let data = cache.read(&cached, location, size, &absorb, &mut io)?;
+                    crate::execution::file_system::reconcile_after_read(&cache, &cached, file.file.get());
+                    data
+                }
                 None => io(location, size)?,
             };
             let mut this = heads.lock();
@@ -474,10 +511,14 @@ impl ReadAhead {
     /// Reads `[pos, pos + len)` that no head holds: from the cache where it caches the file.
     fn read_direct(&mut self, pos: u64, len: u64) -> Result<Bytes> {
         match self.cache.clone() {
-            Some((cache, file)) => cache.read(&file, pos, len, &[], &mut |pos, len| self.io(pos, len)),
+            Some((cache, file)) => {
+                let data = cache.read(&file, pos, len, &[], &mut |pos, len| self.io(pos, len))?;
+                crate::execution::file_system::reconcile_after_read(&cache, &file, self.file.file.get());
+                Ok(data)
+            }
             None => {
                 crate::execution::file_system::apply_local_delay(self.file.delay);
-                let data = read_range(&self.file, &self.path, pos, len)?;
+                let data = read_range(self.file.file()?, &self.path, pos, len)?;
                 crate::logging::log_file_system_to(self.logger.as_ref(), &self.path, "READ", Some((len as i64, pos)));
                 Ok(data)
             }
@@ -517,6 +558,13 @@ impl ReadAhead {
         let head = &self.heads[at];
         let from = (pos - head.location) as usize;
         Ok(head.data.as_ref().map(|data| data.slice(from..from + len as usize)))
+    }
+
+    /// The bytes `[pos, pos + len)` from the head that holds them, if it has been fetched.
+    fn fetched_bytes(&self, pos: u64, len: u64) -> Option<Bytes> {
+        let head = &self.heads[self.find(pos, len)?];
+        let from = (pos - head.location) as usize;
+        head.data.as_ref().map(|data| data.slice(from..from + len as usize))
     }
 
     /// `ParquetLoggerPrefetchMetrics::GeneratePrefetchGroup`: the columns `requested` by the head they are read
@@ -602,6 +650,8 @@ pub struct PrefetchFile {
     pub heads: Arc<Mutex<ReadAhead>>,
     /// the page index as it was read, shared by the readers of the file
     index: Arc<Mutex<IndexBuffers>>,
+    /// by where they are in the file, the data pages to check against the OffsetIndex when they are read
+    expected: Arc<Mutex<std::collections::HashMap<u64, ExpectedPage>>>,
 }
 
 /// The page index of a file as the reader reads it: the whole of it where it fits one read
@@ -616,20 +666,35 @@ struct IndexBuffers {
 
 impl PrefetchFile {
     pub fn open(path: &str) -> Result<Self> {
-        let logger = crate::logging::current_file_logger();
-        let file = ScanHandle::open(path, logger.clone())?;
-        let mut len = file.size();
+        Self::open_with(path, crate::logging::current_file_logger())
+    }
+
+    /// The file at `path` read as [`PrefetchFile::open`] reads it, its reads not logged: for what reads again what a
+    /// query reads (the profiler, the functions of a file's metadata), from the external file cache where it holds it.
+    pub fn open_unlogged(path: &str) -> Result<Self> {
+        Self::open_with(path, None)
+    }
+
+    fn open_with(path: &str, logger: Option<Arc<crate::logging::LogTarget>>) -> Result<Self> {
+        let cache = crate::execution::file_system::external_file_cache();
+        let (file, len, cached) = match cache.open_cached(path) {
+            // a cache that does not validate the file and holds blocks of it reads it as it was cached, and opens it
+            // only for what it misses
+            Some((cached, size)) => (ScanHandle::unopened(path, logger.clone()), size, Some(cached)),
+            None => {
+                let file = ScanHandle::open(path, logger.clone())?;
+                let mut len = file.size()?;
+                // the version of a remote file is what its open found (`GetValidationInfo`)
+                let cached = cache.open(path, file.file()?.version()).map(|(cached, size)| {
+                    len = size;
+                    cached
+                });
+                (file, len, cached)
+            }
+        };
         let file = Arc::new(file);
         let mut heads = ReadAhead::new(path, Arc::clone(&file), len, logger);
-        // `CachingFileSystem::OpenFile`: the instance's cache, of the statement or of the query's pool
-        let cache = crate::storage::external_file_cache::current()
-            .unwrap_or_else(|| crate::execution::temporary::current().pool().external_file_cache());
-        if let Some((cached, size)) = cache.open(path, crate::storage::external_file_cache::file_version(path)) {
-            // a cache that is not validated reads the file as it was cached
-            len = size;
-            heads.len = size;
-            heads.cache = Some((cache, cached));
-        }
+        heads.cache = cached.map(|cached| (cache, cached));
         // `ParquetReader::LoadMetadata`: the end of the file is read ahead, a thousandth of the file, to hold the
         // footer in one read where it fits
         let tail = (len / ESTIMATED_FOOTER_RATIO)
@@ -645,19 +710,7 @@ impl PrefetchFile {
             file,
             len,
             index: Arc::default(),
-        })
-    }
-
-    /// The file at `path` read neither through the cache nor logged: for what the profiler counts.
-    pub fn open_unlogged(path: &str) -> Result<Self> {
-        let file = ScanHandle::open(path, None)?;
-        let len = file.size();
-        let file = Arc::new(file);
-        Ok(Self {
-            heads: Arc::new(Mutex::new(ReadAhead::new(path, Arc::clone(&file), len, None))),
-            file,
-            len,
-            index: Arc::default(),
+            expected: Arc::default(),
         })
     }
 
@@ -667,6 +720,19 @@ impl PrefetchFile {
             return None;
         }
         self.read(pos, len).ok()
+    }
+
+    /// [`PrefetchFile::bytes`] of something apart from the columns, read on its own where nothing holds it: a read head
+    /// not fetched yet is not fetched for it (`BloomFilterExcludes`'s `GetReadHead` and `Prefetch`).
+    pub fn bytes_apart(&self, pos: u64, len: u64) -> Option<Bytes> {
+        if pos.checked_add(len)? > self.len {
+            return None;
+        }
+        let mut heads = self.heads.lock();
+        match heads.fetched_bytes(pos, len) {
+            Some(bytes) => Some(bytes),
+            None => heads.read_direct(pos, len).ok(),
+        }
     }
 
     /// `TryAttachPageIndexBuffer`: the page index of the whole file, `[begin, begin + len)`, read once.
@@ -741,6 +807,21 @@ impl PrefetchFile {
             file: Arc::clone(&self.file),
             len: self.len,
             index: Arc::clone(&self.index),
+            expected: Arc::clone(&self.expected),
+        }
+    }
+
+    /// Has the data pages at these places of the file checked when they are read.
+    pub(super) fn expect_pages(&self, pages: impl Iterator<Item = (u64, ExpectedPage)>) {
+        self.expected.lock().extend(pages);
+    }
+
+    /// Checks `bytes`, read from `pos`, where a page to check starts there: once, as it is first read.
+    fn check_page(&self, pos: u64, bytes: &[u8]) -> parquet::errors::Result<()> {
+        let expected = self.expected.lock().remove(&pos);
+        match expected.and_then(|page| page.mismatch(bytes)) {
+            Some(error) => Err(parquet::errors::ParquetError::General(error)),
+            None => Ok(()),
         }
     }
 
@@ -769,15 +850,23 @@ impl ChunkReader for PrefetchFile {
     type T = PrefetchRead;
 
     fn get_read(&self, start: u64) -> parquet::errors::Result<PrefetchRead> {
-        Ok(PrefetchRead {
+        let mut read = PrefetchRead {
             file: self.clone(),
             pos: start,
             buffer: Bytes::new(),
-        })
+        };
+        let expected = self.expected.lock().contains_key(&start);
+        if expected {
+            read.fill()?;
+            self.check_page(start, &read.buffer)?;
+        }
+        Ok(read)
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        self.read(start, length as u64)
+        let bytes = self.read(start, length as u64)?;
+        self.check_page(start, &bytes)?;
+        Ok(bytes)
     }
 }
 
@@ -789,18 +878,25 @@ pub struct PrefetchRead {
     buffer: Bytes,
 }
 
-impl Read for PrefetchRead {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.buffer.is_empty() {
-            if self.pos >= self.file.len {
-                return Ok(0);
-            }
+impl PrefetchRead {
+    /// Reads what comes next into the buffer, which is empty: nothing at the end of the file.
+    fn fill(&mut self) -> parquet::errors::Result<()> {
+        if self.pos < self.file.len {
             let head = self.file.heads.lock().head_end(self.pos);
             let len = match head {
                 Some((_, end)) => end - self.pos,
                 None => FALLBACK_READ.min(self.file.len - self.pos),
             };
-            self.buffer = self.file.read(self.pos, len).map_err(std::io::Error::other)?;
+            self.buffer = self.file.read(self.pos, len)?;
+        }
+        Ok(())
+    }
+}
+
+impl Read for PrefetchRead {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.buffer.is_empty() {
+            self.fill().map_err(std::io::Error::other)?;
         }
         let n = out.len().min(self.buffer.len());
         out[..n].copy_from_slice(&self.buffer[..n]);

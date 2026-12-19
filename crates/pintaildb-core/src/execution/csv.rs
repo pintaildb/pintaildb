@@ -8,7 +8,7 @@
 use super::csv_sniffer::{Parsing, can_cast, line_size_error, numeric_text, sniff};
 pub use super::csv_state_machine::Dialect;
 use super::csv_state_machine::{Field, Machine, NewLine, Scanned, ScannedInto, ValueScanner, skip_rows};
-use super::file_system::{Compression, read_file};
+use super::file_system::Compression;
 use crate::catalog::TableCatalogEntry;
 use crate::function::cast::{CastMode, cast_vector, parse_strings};
 use crate::function::dates::{strftime_text, strftime_text_nanos, strptime_micros};
@@ -23,7 +23,7 @@ use std::sync::Arc;
 const CHUNK_ROWS: usize = pintaildb_common::STANDARD_VECTOR_SIZE;
 
 /// What `read_csv` was told (`CSVReaderOptions`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CsvReadOptions {
     pub delimiter: Option<Vec<u8>>,
     pub quote: Option<Option<u8>>,
@@ -120,7 +120,7 @@ pub fn register_external_encodings(encodings: Box<dyn ExternalEncodings>) {
 /// `CSVEncoder`: a file, in UTF-8. The reader's own encodings come first, then those registered from outside
 /// ([`register_external_encodings`]), then the names it also takes for its own without the dash.
 pub fn read_csv_file(path: &str, options: &CsvReadOptions) -> Result<Vec<u8>> {
-    let data = read_file(path, options.compression)?;
+    let data = super::file_system::read_file_cached(path, options.compression)?;
     let encoding = options.encoding.as_deref().unwrap_or("utf-8").to_lowercase();
     if !CORE_ENCODINGS.iter().any(|(name, ..)| *name == encoding)
         && let Some(decoded) = EXTERNAL_ENCODINGS
@@ -237,7 +237,7 @@ pub fn hive_value(path: &str, key: &str, ty: &LogicalType) -> Result<Value> {
 }
 
 /// A file of a scan, with where its columns go.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CsvFile {
     pub path: String,
     pub dialect: Dialect,
@@ -253,13 +253,13 @@ pub struct CsvFile {
 }
 
 /// The files of a CSV scan (`MultiFileList`), found as the scan asks for them, and how each is laid out.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CsvFiles {
     list: crate::execution::multi_file::FileList,
     layout: CsvLayout,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum CsvLayout {
     /// every file as the first, which the scan sniffs again as it opens it (`CSVFileScan`)
     Same(CsvFile),
@@ -277,6 +277,11 @@ impl std::fmt::Debug for CsvFiles {
 }
 
 impl CsvFiles {
+    /// [`crate::execution::multi_file::FileList::paths`]
+    pub fn paths(&self) -> Vec<String> {
+        self.list.paths()
+    }
+
     /// The files of `list`, laid out as `first`, its first file.
     pub fn same(list: crate::execution::multi_file::FileList, first: CsvFile) -> Self {
         Self {
@@ -370,7 +375,7 @@ impl CsvFiles {
 }
 
 /// What the binder found out, and what the scan needs.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct CsvScanData {
     /// the function called (`read_csv`, `read_csv_auto`), which EXPLAIN names
     pub function_name: String,
@@ -399,10 +404,12 @@ pub struct CsvScanData {
     pub filename: bool,
     /// the virtual columns, after the rest
     pub virtual_columns: Vec<crate::execution::multi_file::VirtualColumn>,
-    /// where rejected rows go (`store_rejects`)
+    /// where rejected rows go (`store_rejects`): a fragment has none, as its scan would write to the catalog
+    #[serde(with = "crate::planner::fragment::none")]
     pub rejects: Option<CsvRejects>,
     /// the bytes of the first file that sniffing read, for the first scan (the CSV reader keeps
     /// the handle it sniffed with)
+    #[serde(skip)]
     pub first_data: std::sync::Mutex<Option<Arc<Vec<u8>>>>,
     /// the columns of `output_types` the scan outputs, in order (`column_ids`); `None` for all.
     /// The others are not converted, so their values cannot fail.
@@ -633,7 +640,7 @@ fn refill(
     hold(memory, data.len() + size, stream.buffer)?;
     let mut next = Vec::with_capacity(size);
     next.extend_from_slice(&data[cut..]);
-    super::file_system::read_range_into(&stream.path, at, more, &mut next)?;
+    super::file_system::read_range_cached_into(&stream.path, at, more, &mut next)?;
     scanner.rebase(cut);
     stream.base += cut as u64;
     *data = Arc::new(next);
@@ -1113,7 +1120,7 @@ impl CsvMorsels {
         hold(memory, 0, 0)?;
         hold(memory, to - from, to - from)?;
         Ok((
-            Arc::new(super::file_system::read_range(path, from as u64, to - from)?),
+            Arc::new(super::file_system::read_range_cached(path, from as u64, to - from)?),
             from,
         ))
     }
@@ -1257,7 +1264,7 @@ pub fn parallel_morsels(scan: &CsvScanData) -> Option<CsvMorsels> {
         Some(data) => Arc::clone(data),
         None => {
             hold(&mut head_memory, head_size, buffer).ok()?;
-            Arc::new(super::file_system::read_range(&file.path, 0, head_size).ok()?)
+            Arc::new(super::file_system::read_range_cached(&file.path, 0, head_size).ok()?)
         }
     };
     let bom = if head.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
@@ -1642,7 +1649,7 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
                     let first = stream.left(0, stream.read_size());
                     hold(&mut state.memory, first, buffer)?;
                     state.stream = Some(stream);
-                    Arc::new(super::file_system::read_range(&file.path, 0, first)?)
+                    Arc::new(super::file_system::read_range_cached(&file.path, 0, first)?)
                 }
                 _ => Arc::new(read_csv_file(&file.path, &scan.options)?),
             };
@@ -1700,7 +1707,7 @@ fn scan_file_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Optio
                 hold(&mut state.memory, 2 * data.len() + more, stream.buffer)?;
                 let mut longer = Vec::with_capacity(data.len() + more);
                 longer.extend_from_slice(&data);
-                super::file_system::read_range_into(&stream.path, data.len() as u64, more, &mut longer)?;
+                super::file_system::read_range_cached_into(&stream.path, data.len() as u64, more, &mut longer)?;
                 data = Arc::new(longer);
                 hold(&mut state.memory, data.len(), stream.buffer)?;
             }

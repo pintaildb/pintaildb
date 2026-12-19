@@ -68,7 +68,7 @@ const UNHONORED: &[&str] = &[
 
 /// `config.AddExtensionOption` of the Parquet extension, which is compiled in, and `trusted_extension_keys`, a
 /// setting of PintailDB's own. The descriptions are PintailDB's own.
-static EXTENSION_SETTINGS: [SettingDefinition; 11] = [
+static EXTENSION_SETTINGS: [SettingDefinition; 13] = [
     extension_setting(
         "binary_as_string",
         "BOOLEAN",
@@ -138,6 +138,30 @@ static EXTENSION_SETTINGS: [SettingDefinition; 11] = [
         enum_name: None,
         enum_values: &[],
         description: "The public keys, each 64 hexadecimal digits, whose signed extension files LOAD accepts without allow_unsigned_extensions.",
+        is_debug: false,
+        is_deprecated: false,
+    },
+    SettingDefinition {
+        name: "remote_block_cache_directory",
+        aliases: &[],
+        input_type: "VARCHAR",
+        scope: SettingScope::GlobalOnly,
+        default_value: Some(""),
+        enum_name: None,
+        enum_values: &[],
+        description: "A local folder where the blocks of remote database files (ATTACH of s3:// or http(s)://) are cached, so they are read from local disk when needed again, also by later processes. Empty (the default) turns the cache off.",
+        is_debug: false,
+        is_deprecated: false,
+    },
+    SettingDefinition {
+        name: "remote_block_cache_max_size",
+        aliases: &[],
+        input_type: "VARCHAR",
+        scope: SettingScope::GlobalOnly,
+        default_value: Some("10GB"),
+        enum_name: None,
+        enum_values: &[],
+        description: "How large the cache of remote database blocks in remote_block_cache_directory may grow, given as a size such as '10GB'; past it, the blocks of the files used least recently are deleted.",
         is_debug: false,
         is_deprecated: false,
     },
@@ -932,6 +956,19 @@ fn on_set(setting: &SettingDefinition, value: Value) -> Result<Value> {
                 Value::varchar(format_bytes(parse_memory_limit(&input)?.unwrap_or(u64::MAX)))
             }
         }
+        // a size, shown as one, as `max_temp_directory_size`
+        "remote_block_cache_max_size" => {
+            use pintaildb_core::execution::temporary::{format_bytes, parse_memory_limit};
+            if value.is_null() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "remote_block_cache_max_size setting cannot be NULL",
+                ));
+            }
+            Value::varchar(format_bytes(
+                parse_memory_limit(&value.try_to_string()?)?.unwrap_or(u64::MAX),
+            ))
+        }
         // `DisabledCompressionMethodsSetting::GetSetting`: the methods, once each in the order of `CompressionType`,
         // as `CompressionTypeToString` names them; `none` clears them
         "disabled_compression_methods" => {
@@ -1155,6 +1192,16 @@ pub fn lookup_setting(
     database_default(index, setting?, global).map(|value| (value, SettingLookupScope::Global))
 }
 
+/// `UserSettings::TryGetSetting`: the value `SET` gave a setting, of the session or else the database; `None` where
+/// it has its default.
+pub fn user_setting(name: &str, global: &SettingValues, session: &SettingValues) -> Option<Value> {
+    let index = match find_setting(name) {
+        Some((index, _)) => index,
+        None => find_extension_option(name, global)?.0,
+    };
+    session.0.get(&index).or_else(|| global.0.get(&index)).cloned()
+}
+
 /// `PhysicalSet::GetSettingScope`: the scope `SET` without a scope uses, and the checks of an
 /// explicit one. `true` means global.
 fn resolve_scope(setting: &SettingDefinition, scope: SetScope) -> Result<bool> {
@@ -1367,7 +1414,10 @@ pub fn reset_variable(
     };
     read_only(setting.name)?;
     running_only(setting.name)?;
-    if matches!(setting.name, "allowed_directories" | "allowed_paths") {
+    if matches!(
+        setting.name,
+        "allowed_directories" | "allowed_paths" | "remote_block_cache_directory"
+    ) {
         check_external_access_enabled(setting.name, global, session)?;
     }
     if setting.name == "temp_directory" {
@@ -1570,6 +1620,11 @@ fn file_access_on_set(name: &str, value: Value, global: &SettingValues, session:
                 keys.insert(key);
             }
             Ok(varchar_list(keys))
+        }
+        // a folder PintailDB writes to, which a client locked out of the files may not choose
+        "remote_block_cache_directory" => {
+            check_external_access_enabled(name, global, session)?;
+            Ok(value)
         }
         "allowed_directories" | "allowed_paths" => {
             check_external_access_enabled(name, global, session)?;

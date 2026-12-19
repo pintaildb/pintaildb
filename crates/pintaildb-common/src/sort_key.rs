@@ -15,20 +15,20 @@ use crate::value::{Value, ValueData};
 use crate::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector};
 use crate::{Error, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OrderType {
     Ascending,
     Descending,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NullOrder {
     NullsFirst,
     NullsLast,
 }
 
 /// `ASC`/`DESC` plus `NULLS FIRST`/`NULLS LAST` (`OrderModifiers`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OrderModifiers {
     pub order: OrderType,
     pub nulls: NullOrder,

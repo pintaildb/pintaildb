@@ -366,7 +366,10 @@ struct TableScanState {
     remaining: usize,
     /// per row group, whether its rows can pass the filter
     groups: Vec<bool>,
-    /// Reads the table from its file, if its rows are still there.
+    /// The rows as they were when the scan started, if they are in a file: what the statement appends meanwhile
+    /// (`INSERT INTO t FROM t`) adds row groups to those `TableCatalogEntry::source` gives.
+    source: Option<Arc<dyn TableSource>>,
+    /// Reads the table from `source`.
     cursor: Option<FileScan>,
     /// How far an index scan got in `index_rows`.
     next_index_row: usize,
@@ -457,7 +460,6 @@ impl PhysicalTableScan {
         first_row: usize,
         count: usize,
     ) -> Option<crate::catalog::ColumnZone> {
-        let vector = first_row / STANDARD_VECTOR_SIZE;
         let fields: &[(usize, crate::planner::logical::PushedExtract)] =
             self.vector_fields().map_or(&[], |(_, fields)| fields);
         let cache = self.vector_zones.get_or_init(|| {
@@ -469,7 +471,7 @@ impl PhysicalTableScan {
             let zones = cache
                 .get(index)?
                 .get_or_init(|| super::zone_map::vector_zones_of(&self.table, *column, Some(extract)));
-            return zones.get(vector).filter(|zone| !zone.unknown).cloned();
+            return super::zone_map::zone_of_rows(zones, first_row, count).map(Cow::into_owned);
         }
         match *self.column_ids.get(index)? {
             COLUMN_IDENTIFIER_ROW_ID => Some(crate::catalog::ColumnZone {
@@ -485,7 +487,7 @@ impl PhysicalTableScan {
                 let zones = cache
                     .get(index)?
                     .get_or_init(|| super::zone_map::vector_zones_of(&self.table, column, extract));
-                zones.get(vector).filter(|zone| !zone.unknown).cloned()
+                super::zone_map::zone_of_rows(zones, first_row, count).map(Cow::into_owned)
             }
         }
     }
@@ -540,9 +542,8 @@ impl PhysicalTableScan {
             Some((op, column, constant)) => {
                 let zone = self
                     .column_zones(column)
-                    .and_then(|zones| zones.get(first_row / STANDARD_VECTOR_SIZE))
-                    .filter(|zone| !zone.unknown);
-                super::zone_map::zone_comparison_fails(op, zone, constant)
+                    .and_then(|zones| super::zone_map::zone_of_rows(zones, first_row, count));
+                super::zone_map::zone_comparison_fails(op, zone.as_deref(), constant)
             }
             None => super::zone_map::never_true(&zone, passes),
         })
@@ -877,7 +878,7 @@ impl PhysicalTableScan {
     fn parallel_file_source(&self, source: Arc<dyn TableSource>) -> Option<(SharedSourceState, usize)> {
         let group_rows = self.table.row_group_size();
         let groups = source.group_count();
-        let rows = self.table.row_count();
+        let rows = source.row_count();
         if groups == 0 || rows < MIN_PARALLEL_ROWS {
             return None;
         }
@@ -1130,9 +1131,12 @@ fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
 
 impl PhysicalTableScan {
     /// The chunks of the next row group a filtered scan reads (of those before `rows`, that the zone maps and a
-    /// top N leave), into `emit`; `false` once no group is left.
+    /// top N leave), into `emit`; `false` once no group is left. `source` is the table's as the scan started, whose
+    /// groups start at `starts`.
+    #[allow(clippy::too_many_arguments, reason = "the parts of the state of a scan")]
     fn next_filtered_group(
         &self,
+        source: &dyn TableSource,
         next_group: &mut usize,
         starts: &[usize],
         rows: usize,
@@ -1140,9 +1144,8 @@ impl PhysicalTableScan {
         ids: &RowIds,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<bool> {
-        let source = self.table.source().expect("a filtered scan reads a file");
         let group_rows = self.table.row_group_size();
-        let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(&*source, group_rows);
+        let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(source, group_rows);
         loop {
             if *next_group >= source.group_count() {
                 return Ok(false);
@@ -1157,7 +1160,7 @@ impl PhysicalTableScan {
                 continue;
             }
             let group_rows = source.group_rows(group).min(rows - first_row);
-            self.scan_group_filtered(&*source, group, first_row, group_rows, 0..group_rows, ids, emit)?;
+            self.scan_group_filtered(source, group, first_row, group_rows, 0..group_rows, ids, emit)?;
             return Ok(true);
         }
     }
@@ -1919,9 +1922,12 @@ impl PhysicalOperator for PhysicalTableScan {
     /// (so that `INSERT INTO t FROM t` ends): the next chunk and how many rows remain.
     fn source_state(&self) -> SourceState {
         self.rows_read.store(0, std::sync::atomic::Ordering::Relaxed);
-        let remaining = self.table.row_count();
-        let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), remaining);
         let source = self.table.source();
+        let remaining = match &source {
+            Some(source) => source.row_count(),
+            None => self.table.row_count(),
+        };
+        let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), remaining);
         // the VARIANT fields are read by row group, where the chunks are those of the file's groups
         let group_rows = self.table.row_group_size();
         let group_aligned = source.as_ref().is_some_and(|source| {
@@ -1942,8 +1948,9 @@ impl PhysicalOperator for PhysicalTableScan {
         let ids = self.table.row_ids(remaining);
         // a filter on a table in its file is applied while its row groups are read
         let filtered = source
+            .as_ref()
             .filter(|_| self.filter.is_some() && self.index_rows.is_none())
-            .map(|source| (0, group_starts(&*source), std::collections::VecDeque::new()));
+            .map(|source| (0, group_starts(&**source), std::collections::VecDeque::new()));
         // `TableScanState::Initialize`: a seeded sample seeds the scan's engine, and a sample of rows
         // starts at a random phase of its own engine
         let sampling = self.sample.as_ref().map(|sample| {
@@ -1961,6 +1968,7 @@ impl PhysicalOperator for PhysicalTableScan {
             next: 0,
             remaining,
             groups,
+            source,
             cursor,
             next_index_row: 0,
             filtered,
@@ -1994,6 +2002,7 @@ impl PhysicalOperator for PhysicalTableScan {
             ids,
             remaining,
             groups,
+            source,
             filtered,
             ..
         } = state.downcast_mut().expect("table scan state");
@@ -2004,7 +2013,8 @@ impl PhysicalOperator for PhysicalTableScan {
                 return Some(Err(error));
             }
         }
-        Some(self.next_filtered_group(next_group, starts, *remaining, groups, ids, emit))
+        let source = source.as_deref().expect("a filtered scan reads a file");
+        Some(self.next_filtered_group(source, next_group, starts, *remaining, groups, ids, emit))
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let TableScanState {
@@ -2012,6 +2022,7 @@ impl PhysicalOperator for PhysicalTableScan {
             next,
             remaining,
             groups,
+            source,
             cursor,
             next_index_row,
             filtered,
@@ -2025,14 +2036,16 @@ impl PhysicalOperator for PhysicalTableScan {
             return self.next_index_chunk(rows, next_index_row);
         }
         if let Some((next_group, starts, pending)) = filtered {
+            let source = source.as_deref().expect("a filtered scan reads a file");
             loop {
                 if let Some(chunk) = pending.pop_front() {
                     return Ok(Some(chunk));
                 }
-                let more = self.next_filtered_group(next_group, starts, *remaining, groups, ids, &mut |chunk| {
-                    pending.push_back(chunk);
-                    Ok(())
-                })?;
+                let more =
+                    self.next_filtered_group(source, next_group, starts, *remaining, groups, ids, &mut |chunk| {
+                        pending.push_back(chunk);
+                        Ok(())
+                    })?;
                 if !more {
                     return Ok(None);
                 }
@@ -2105,9 +2118,9 @@ impl PhysicalOperator for PhysicalTableScan {
                 let per_group = self.table.chunks_per_row_group();
                 let group = index / per_group;
                 if field_group.as_ref().is_none_or(|(at, _)| *at != group) {
-                    let source = self.table.source().expect("a scan of a file");
+                    let source = source.as_deref().expect("a scan of a file");
                     let rows = source.group_rows(group);
-                    *field_group = Some((group, self.group_fields(&*source, group, fields, rows)?));
+                    *field_group = Some((group, self.group_fields(source, group, fields, rows)?));
                 }
                 let (_, group_fields) = field_group.as_ref().expect("just set");
                 let local = (index % per_group) * STANDARD_VECTOR_SIZE;
@@ -2122,13 +2135,10 @@ impl PhysicalOperator for PhysicalTableScan {
             } else if count < chunk.len() {
                 result.slice(&SelectionVector::from_vec((0..count as u32).collect()), count);
             }
-            let source = cursor
-                .as_ref()
-                .and_then(|_| self.table.source())
-                .filter(|_| *group_aligned);
             let group = source
-                .as_ref()
-                .map(|source| (&**source, index / self.table.chunks_per_row_group()));
+                .as_deref()
+                .filter(|_| *group_aligned)
+                .map(|source| (source, index / self.table.chunks_per_row_group()));
             match self.finish_chunk_with(result, fields, group)? {
                 Some(result) => return Ok(Some(result)),
                 None => continue,
@@ -4657,6 +4667,29 @@ const PARTITIONED_MERGE_GROUPS: usize = 10_000;
 /// double its entries first.
 const SINK_GROUPS: usize = (1 << 16) - STANDARD_VECTOR_SIZE;
 
+/// Up to how many threads a thread's table never grows past [`SINK_GROUPS`] (`GROW_STRATEGY_THREAD_THRESHOLD`).
+const GROW_STRATEGY_THREAD_THRESHOLD: usize = 2;
+
+/// A thread's table grows when the bytes of groups it gave its partitions more than once are this many times what its
+/// entries would take grown (`RadixHTAdaptivity::GROWTH_DUPLICATE_BYTES_FACTOR`).
+const GROWTH_DUPLICATE_BYTES_FACTOR: usize = 4;
+
+/// How many rows a thread's table takes before its lookups may be skipped, and then before they are tried again
+/// (`RadixHTAdaptivity::LOOKUP_SAMPLE_SIZE`).
+const LOOKUP_SAMPLE_ROWS: usize = 1 << 20;
+
+/// A thread's table that put together fewer than this part of the rows of a fill takes the rows of the next ones
+/// as groups without looking them up (`RadixHTAdaptivity::MINIMUM_SMALL_TABLE_REDUCTION`).
+const MINIMUM_SMALL_TABLE_REDUCTION: f64 = 0.05;
+
+/// How far the count of a [`HyperLogLog`] of [`crate::function::hyperloglog::PRECISION`] may be under the truth.
+const SEEN_GROUPS_ERROR_RATE: f64 = 1.04 / 32.0;
+
+/// From how many groups a thread's table that may flush gives its state lists room for all it holds before it goes
+/// out (`AggregateSinkState::sink_groups`) at once, rather than growing them by doubling: a table of a few thousand
+/// groups keeps lists of its own size.
+const SIZED_LIST_FROM: usize = 8192;
+
 /// How many partitions the groups of a thread's table go into when they leave it, a power of two: many, so that
 /// a partition's table in the merge stays small enough for the caches and threads that are slower (efficiency cores)
 /// take fewer of them, as C++ grows its radix bits up to `MAXIMUM_FINAL_SINK_RADIX_BITS` as partitions fill.
@@ -4827,8 +4860,23 @@ struct AggregateSinkState {
     table: Option<GroupTable>,
     /// what the table took when `bytes` last counted it
     table_bytes: usize,
-    /// for a thread's state, whether its table goes into `parts` when it has [`SINK_GROUPS`] groups
+    /// for a thread's state, whether its table goes into `parts` when it has `sink_groups` groups
     may_flush: bool,
+    /// how many groups a thread's table holds before they go to `parts`: [`SINK_GROUPS`], more once groups come back
+    /// after they left it ([`PhysicalAggregate::grown_sink_groups`])
+    sink_groups: usize,
+    /// for a thread's state, the hashes of the groups its table gave `parts`, counted roughly
+    /// (`AggregateHTAdaptivityState::hll`): how many of those were the same group
+    seen_groups: Option<Box<crate::function::hyperloglog::HyperLogLog>>,
+    /// for a thread's state, the rows its table took (`AggregateHTAdaptivityState::sink_count`), and how many of
+    /// those since it last went into `parts`
+    sink_rows: usize,
+    cycle_rows: usize,
+    /// for a thread's state whose table put together few of its rows: `sink_rows` when it began to take rows as
+    /// groups without looking them up, which the merge puts together ([`GroupTable::append_unlooked`])
+    lookups_skipped_at: Option<usize>,
+    /// whether `parts` may have a group more than once, which the merge then has to find
+    unlooked: bool,
     /// by partition of their hash, the groups of tables that went out, with their states
     /// (`PartitionedTupleData` of `RadixPartitionedHashTable`): empty, or one per merge partition
     parts: Vec<Vec<PartData>>,
@@ -4917,6 +4965,12 @@ impl AggregateSinkState {
             table: None,
             table_bytes: 0,
             may_flush: false,
+            sink_groups: SINK_GROUPS,
+            seen_groups: None,
+            sink_rows: 0,
+            cycle_rows: 0,
+            lookups_skipped_at: None,
+            unlooked: false,
             parts: Vec::new(),
             runs: Vec::new(),
             part_groups: 0,
@@ -5794,9 +5848,38 @@ impl PhysicalAggregate {
         if state.may_flush && !state.full {
             // the table grows by doubling up to there, as C++'s does (`RadixHTAdaptivity::TryGrow`): room for all of
             // them at once would sit unused on each thread of an aggregate of a few thousand groups more
-            if state.table.as_ref().is_some_and(|table| table.len() >= SINK_GROUPS) {
+            if state
+                .table
+                .as_ref()
+                .is_some_and(|table| table.len() >= state.sink_groups)
+            {
+                let grown = self.grown_sink_groups(state);
+                if grown.is_none() {
+                    Self::maybe_skip_lookups(state);
+                }
                 self.flush_table(state, true)?;
+                state.cycle_rows = 0;
+                match grown {
+                    Some(groups) => {
+                        state.sink_groups = groups;
+                        state.lookups_skipped_at = None;
+                        if let Some(table) = state.table.as_mut() {
+                            table.reserve(groups + STANDARD_VECTOR_SIZE)?;
+                        }
+                    }
+                    // `MaybeResumeLookups`: after as many rows as before they were skipped, they are tried again
+                    None => {
+                        if state
+                            .lookups_skipped_at
+                            .is_some_and(|at| state.sink_rows - at >= LOOKUP_SAMPLE_ROWS)
+                        {
+                            state.lookups_skipped_at = None;
+                        }
+                    }
+                }
             }
+            state.sink_rows += count;
+            state.cycle_rows += count;
         }
         let columns: Vec<&Vector> = set.groups.iter().map(|&g| &vectors[g]).collect();
         // groups of small dictionaries that are the same from chunk to chunk (a Parquet column chunk's): their
@@ -5841,6 +5924,12 @@ impl PhysicalAggregate {
             }
             let (ids, new_rows) = match found {
                 Some(found) => found,
+                // a table that put together few of the rows so far takes them as they are, for the merge to put
+                // together
+                None if state.lookups_skipped_at.is_some() => {
+                    state.unlooked = true;
+                    table.append_unlooked(&groups)?
+                }
                 // hashed there: of a run of rows with the same group, only the first is
                 None => table.find_or_create_runs(&groups)?,
             };
@@ -5873,6 +5962,79 @@ impl PhysicalAggregate {
     /// Moves the groups of the table of `state` to their partitions in `parts` with their states, and starts
     /// the table again (`AbandonInternal`): their values are read out while the table is still in the caches. The
     /// groups of a table in the order of its value stay together, as a run.
+    /// How many groups the table of a thread's state that just filled holds from now on, when it is to grow
+    /// (`RadixHTAdaptivity::TryGrow`): the groups of its table are counted with those it gave before, and when many
+    /// were the same group, each a row the merge looks up again, a table with room for all of them, or twice as
+    /// many as now, takes fewer bytes than those rows, within the thread's part of the memory limit. A table that
+    /// fills with new groups only stays as small as the caches.
+    fn grown_sink_groups(&self, state: &mut AggregateSinkState) -> Option<usize> {
+        let memory = super::temporary::current();
+        let threads = memory.threads();
+        if threads <= GROW_STRATEGY_THREAD_THRESHOLD || state.full {
+            return None;
+        }
+        let table = state.table.as_ref()?;
+        let groups = table.len();
+        // groups in order ([`GroupTable::take_ordered`]) go to runs, which are not looked up again
+        if groups == 0 || table.has_ordered() || table.hashes().len() != groups {
+            return None;
+        }
+        let seen = state.seen_groups.get_or_insert_with(Default::default);
+        for &hash in table.hashes() {
+            seen.insert(hash);
+        }
+        let given = state.part_groups + groups;
+        let distinct = ((seen.count().max(0) as f64 * (1.0 + SEEN_GROUPS_ERROR_RATE)) as usize).min(given);
+        if distinct == 0 || distinct == given {
+            return None;
+        }
+        // a group's row and states, without the entries, which grow with the table
+        let entry_bytes = |groups: usize| 2 * groups * std::mem::size_of::<u64>();
+        let table_bytes = table
+            .size_in_bytes()
+            .saturating_sub(table.capacity() * std::mem::size_of::<u64>());
+        let state_bytes: usize = state.states.iter().filter_map(StateList::listed_bytes).sum();
+        let row_width = (table_bytes + state_bytes) / groups;
+        let current = state.sink_groups + STANDARD_VECTOR_SIZE;
+        let minimum = current * 2;
+        let mut next = distinct.next_power_of_two().max(minimum);
+        if (given - distinct) * row_width < GROWTH_DUPLICATE_BYTES_FACTOR * entry_bytes(next) {
+            return None;
+        }
+        // as large as the thread's part of the limit has room for, the groups it holds now counted
+        let share = memory.limit() / threads;
+        let held = table.size_in_bytes() + state_bytes;
+        while next >= minimum && held + entry_bytes(next) + next * row_width > share {
+            next /= 2;
+        }
+        (next >= minimum).then(|| next - STANDARD_VECTOR_SIZE)
+    }
+
+    /// Whether a thread's table that just filled, and is not to grow, takes the rows that follow as groups without
+    /// looking them up (`RadixHTAdaptivity::MaybeSkipLookups`): after [`LOOKUP_SAMPLE_ROWS`] rows, when it put
+    /// together fewer than [`MINIMUM_SMALL_TABLE_REDUCTION`] of those of this fill. Looking them up then costs more
+    /// than what it saves the merge.
+    fn maybe_skip_lookups(state: &mut AggregateSinkState) {
+        let threads = super::temporary::current().threads();
+        if threads <= GROW_STRATEGY_THREAD_THRESHOLD
+            || state.full
+            || state.lookups_skipped_at.is_some()
+            || state.sink_groups != SINK_GROUPS
+            || state.sink_rows < LOOKUP_SAMPLE_ROWS
+            || state.cycle_rows == 0
+        {
+            return;
+        }
+        let Some(table) = state.table.as_ref() else {
+            return;
+        };
+        let groups = table.len();
+        let reduction = state.cycle_rows.saturating_sub(groups) as f64 / state.cycle_rows as f64;
+        if reduction < MINIMUM_SMALL_TABLE_REDUCTION {
+            state.lookups_skipped_at = Some(state.sink_rows);
+        }
+    }
+
     fn flush_table(&self, state: &mut AggregateSinkState, filled: bool) -> Result<()> {
         let Some(table) = state.table.as_mut().filter(|table| !table.is_empty()) else {
             return Ok(());
@@ -6166,6 +6328,17 @@ impl PhysicalAggregate {
             // sums say what they take; for the others, an estimate per group
             let size = table.size_in_bytes();
             let listed_before: usize = state.states.iter().filter_map(StateList::listed_bytes).sum();
+            // a thread's table that got this far fills up, as most do once they pass a few thousand groups: its lists
+            // take room for all the groups it holds before it goes out now, where doubling them up to there copied
+            // each one five times more (TPC-DS Q78 at 8 threads: 118 MB of sums copied per run). After a flush the
+            // fresh lists have that room already
+            if state.may_flush && !state.full && state.group_count > SIZED_LIST_FROM {
+                for states in &mut state.states {
+                    if states.capacity() < state.sink_groups {
+                        states.reserve_exact(state.sink_groups + STANDARD_VECTOR_SIZE - states.len());
+                    }
+                }
+            }
             for (states, aggregate) in state.states.iter_mut().zip(&self.aggregates) {
                 states.resize(state.group_count, aggregate.function.kind);
             }
@@ -6697,7 +6870,13 @@ impl PhysicalOperator for PhysicalAggregate {
                 && states[0].table.as_ref().is_none_or(GroupTable::is_empty)
                 && states[0].parts.is_empty()
                 && states[0].runs.is_empty();
-            if serial && empty && locals.len() == 1 && locals[0].flushes == 1 && locals[0].runs.is_empty() {
+            if serial
+                && empty
+                && locals.len() == 1
+                && locals[0].flushes == 1
+                && locals[0].runs.is_empty()
+                && !locals[0].unlooked
+            {
                 let local = locals.pop().expect("one state");
                 let output = self.output_parts(local)?;
                 if let Some(spill) = &self.spill {

@@ -101,6 +101,21 @@ struct Args {
     #[arg(long, value_name = "SIZE")]
     force_memory_limit: Option<String>,
 
+    /// Run pintail with every plan written as a plan fragment and read back (`PINTAILDB_VERIFY_FRAGMENTS`), the plan
+    /// read back being what runs; results are checked as usual. Needs --isolate.
+    #[arg(long)]
+    verify_fragments: bool,
+
+    /// With --force-exchange: send each query's fragments to N workers in the pintail process (`PINTAILDB_WORKERS`),
+    /// which get them only as envelopes they read; results are checked as --force-exchange does.
+    #[arg(long, value_name = "N", requires = "force_exchange")]
+    workers: Option<usize>,
+
+    /// With --verify-fragments: append each plan's outcome to FILE (`PINTAILDB_VERIFY_FRAGMENTS_LOG`), one line each:
+    /// `ok`, or `unsupported` and why.
+    #[arg(long, value_name = "FILE", requires = "verify_fragments")]
+    verify_fragments_log: Option<PathBuf>,
+
     /// Run each file in a child process, so an engine crash or hang fails only that file.
     #[arg(long)]
     isolate: bool,
@@ -301,6 +316,10 @@ fn main() -> ExitCode {
     if args.forced() && !args.isolate {
         // the engine reads the setting once per process, from its environment
         eprintln!("error: --force-exchange, --cost-model, --force-spill and --force-memory-limit need --isolate");
+        return ExitCode::from(2);
+    }
+    if args.verify_fragments && !args.isolate {
+        eprintln!("error: --verify-fragments needs --isolate");
         return ExitCode::from(2);
     }
     if let Some(strategy) = &args.force_join
@@ -561,6 +580,15 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
     }
     if args.force_spill {
         command.arg("--force-spill").env("PINTAILDB_FORCE_SPILL", "1");
+    }
+    if let Some(workers) = args.workers {
+        command.env("PINTAILDB_WORKERS", workers.to_string());
+    }
+    if args.verify_fragments {
+        command.env("PINTAILDB_VERIFY_FRAGMENTS", "1");
+    }
+    if let Some(log) = &args.verify_fragments_log {
+        command.env("PINTAILDB_VERIFY_FRAGMENTS_LOG", log);
     }
     if let Some(size) = &args.force_memory_limit {
         command

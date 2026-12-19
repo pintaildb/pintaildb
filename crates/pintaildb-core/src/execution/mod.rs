@@ -7,6 +7,7 @@
 //! the calling thread.
 
 pub mod art;
+pub mod asof_join;
 pub mod asof_loop_join;
 pub mod catalog_scan;
 pub mod copy_batch;
@@ -154,6 +155,80 @@ fn drop_computed(op: Box<dyn PhysicalOperator>, columns: Option<usize>) -> Box<d
     })
 }
 
+/// `PhysicalPlanGenerator::CreatePlan(LogicalDistinct)`: a DISTINCT (ON) as a hash aggregate, grouped by its targets
+/// `keys` (columns of `child`), with `first` of the other columns of its output (the first `columns` of `child`, or
+/// all of them), ordered by `orders` for DISTINCT ON ... ORDER BY. It keeps each group once in rows rather than a key
+/// and a copy of each row, and runs on threads. Several other columns go into one `first` of a STRUCT of them, so
+/// that a group keeps one row and one key of its order, rather than one of each per column. Gives the groups, the
+/// aggregates, the aggregate's types and, when its columns are not the output as they are, the expressions of the
+/// output over them; `None` where `first` does not bind.
+#[allow(clippy::type_complexity)]
+fn distinct_aggregate(
+    keys: &[BoundExpr],
+    orders: &[crate::planner::logical::BoundOrderByNode],
+    child: &dyn PhysicalOperator,
+    columns: Option<usize>,
+) -> Option<(
+    Vec<BoundExpr>,
+    Vec<BoundAggregate>,
+    Vec<pintaildb_common::types::LogicalType>,
+    Option<Vec<BoundExpr>>,
+)> {
+    let input = child.types();
+    let output = columns.unwrap_or(input.len());
+    let first = crate::function::BuiltinFunctions::get().aggregate("first")?;
+    let group_of = |i: usize| {
+        keys.iter()
+            .position(|k| matches!(k.kind, BoundExprKind::Reference(at) if at == i))
+    };
+    // the columns of the output that are not groups
+    let others: Vec<usize> = (0..output).filter(|&i| group_of(i).is_none()).collect();
+    let reference = |i: usize| BoundExpr::new(BoundExprKind::Reference(i), input[i].clone());
+    let argument = match others.as_slice() {
+        [] => None,
+        [one] => Some(reference(*one)),
+        _ => {
+            let names = (0..others.len()).map(|i| format!("c{i}")).collect();
+            let fields = others.iter().map(|&i| reference(i)).collect();
+            Some(crate::function::nested::bind_struct_pack(names, fields).ok()?)
+        }
+    };
+    let mut types: Vec<pintaildb_common::types::LogicalType> = keys.iter().map(|k| k.return_type.clone()).collect();
+    let mut aggregates = Vec::new();
+    if let Some(argument) = argument {
+        let ty = argument.return_type.clone();
+        let mut aggregate =
+            crate::function::binder::bind_aggregate_function_unpacked(first, vec![argument], None, false).ok()?;
+        aggregate.order_by = orders.iter().map(|o| (o.expr.clone(), o.modifiers)).collect();
+        crate::optimizer::optimize_ordered_aggregate(&mut aggregate, keys);
+        if aggregate.return_type != ty {
+            return None;
+        }
+        types.push(ty);
+        aggregates.push(aggregate);
+    }
+    // the output: groups as they are, the one other column as it is, or the fields of the STRUCT
+    let packed = types
+        .get(keys.len())
+        .map(|ty| BoundExpr::new(BoundExprKind::Reference(keys.len()), ty.clone()));
+    let mut expressions = Vec::with_capacity(output);
+    let mut as_is = true;
+    for i in 0..output {
+        let expression = match group_of(i) {
+            Some(group) => BoundExpr::new(BoundExprKind::Reference(group), types[group].clone()),
+            None if others.len() == 1 => packed.clone()?,
+            None => {
+                let field = others.iter().position(|&o| o == i)?;
+                crate::function::nested::struct_extract_at_index(packed.clone()?, field)?
+            }
+        };
+        as_is &= matches!(expression.kind, BoundExprKind::Reference(at) if at == i);
+        expressions.push(expression);
+    }
+    let as_is = as_is && expressions.len() == types.len();
+    Some((keys.to_vec(), aggregates, types, (!as_is).then_some(expressions)))
+}
+
 /// An ORDER BY (or TopN) whose keys may be expressions of its input.
 fn order_plan(
     orders: Vec<crate::planner::logical::BoundOrderByNode>,
@@ -184,13 +259,20 @@ pub fn create_plan(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
 pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
     // with forced exchanges each copy of a join would set the filter from its own partition: they go without
     use crate::optimizer::distribute_cost::{cluster_profile, plan_nodes};
+    let workers = exchange::workers::current();
     match exchange::forced::forced_partitions() {
         // the test mode of forced exchanges: the distributed planner's pass splits all it can
         Some(partitions) => op = crate::optimizer::distribute::distribute(op, partitions),
-        None => match cluster_profile() {
-            // the cost model says on how many nodes, here copies of each fragment in this process
+        None => match cluster_profile().or_else(|| workers.as_ref()?.profile()) {
+            // the cost model says on how many nodes: workers, or without them copies of each fragment in this process
             Some(profile) if op.estimate.is_some() => {
-                let (plan, choice) = plan_nodes(op, &profile);
+                let (plan, choice) = plan_nodes(op, &profile, |plan| match &workers {
+                    // what they can't run goes without exchanges, which would only cost time here
+                    Some(workers) if workers.profile().is_some() => {
+                        exchange::plan::workers_take(workers.as_ref(), plan)
+                    }
+                    _ => true,
+                });
                 op = plan;
                 if choice.nodes == 1 {
                     join_filter::push_join_filters(&mut op);
@@ -203,9 +285,12 @@ pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
 }
 
 /// Whether plans are made for the distributed planner's pass, which needs their estimates written into them before
-/// the column bindings are resolved: with forced exchanges, or when the cost model is on.
+/// the column bindings are resolved: with forced exchanges, or when the cost model is on, as it is for workers that
+/// come with a profile ([`exchange::workers::with_workers`]).
 pub fn distributed_planning() -> bool {
-    exchange::forced::forced_partitions().is_some() || crate::optimizer::distribute_cost::cluster_profile().is_some()
+    exchange::forced::forced_partitions().is_some()
+        || crate::optimizer::distribute_cost::cluster_profile().is_some()
+        || exchange::workers::current().is_some_and(|workers| workers.profile().is_some())
 }
 
 /// The physical plan of `op`, as [`prepare_plan`] left it.
@@ -622,7 +707,7 @@ struct Build {
 /// Plans `op` and, first, its children. This is the only frame on the stack for each level of the plan: what is done
 /// before and after the children is in [`prepare`] and [`physical_of`], which are not inlined, as their locals take
 /// kilobytes (a chain of 48 EXCEPTs is 237 levels, and the thread of a Rust client has 2 MiB).
-fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
+pub(crate) fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     loop {
         match prepare(op) {
             Prepared::Planned(plan) => return plan,
@@ -1025,19 +1110,20 @@ fn physical_of(
                 .zip(modifiers)
                 .map(|(expr, modifiers)| crate::planner::logical::BoundOrderByNode { modifiers, expr })
                 .collect();
-            // DISTINCT of every column, as it is: a hash aggregate with them as its groups and no aggregates, as C++
-            // plans it (`PhysicalPlanGenerator::CreatePlan(LogicalDistinct)`), which keeps each group once in rows
-            // rather than a key and a copy of each row, and runs on threads
-            let all_columns = keys.len() == child.types().len()
-                && keys
-                    .iter()
-                    .enumerate()
-                    .all(|(i, key)| matches!(key.kind, BoundExprKind::Reference(at) if at == i));
-            if orders.is_empty() && columns.is_none() && all_columns {
-                let types = child.types().to_vec();
-                return Box::new(PhysicalAggregate::new(types, keys, Vec::new(), &[], &[], vec![child]));
+            match distinct_aggregate(&keys, &orders, &*child, columns) {
+                Some((groups, aggregates, types, expressions)) => {
+                    let aggregate = Box::new(PhysicalAggregate::new(types, groups, aggregates, &[], &[], vec![child]));
+                    match expressions {
+                        Some(expressions) => Box::new(PhysicalProjection {
+                            types: expressions.iter().map(|e| e.return_type.clone()).collect(),
+                            expressions,
+                            children: vec![aggregate],
+                        }),
+                        None => aggregate,
+                    }
+                }
+                None => drop_computed(Box::new(PhysicalDistinct::new(&keys, &orders, child)), columns),
             }
-            drop_computed(Box::new(PhysicalDistinct::new(&keys, &orders, child)), columns)
         }
         LogicalOperatorKind::Delete {
             table,
@@ -1179,21 +1265,15 @@ fn physical_of(
             op,
             right,
             predicate,
-        } => Box::new(special_joins::PhysicalAsOfJoin {
+        } => Box::new(asof_join::PhysicalAsOfJoin::new(
             types,
             join_type,
             conditions,
-            inequality: (left, op, right),
+            (left, op, right),
             predicate,
             children,
-            build: Mutex::default(),
-        }),
-        LogicalOperatorKind::PositionalJoin => Box::new(special_joins::PhysicalPositionalJoin {
-            types,
-            children,
-            rows: Mutex::default(),
-            position: Mutex::default(),
-        }),
+        )),
+        LogicalOperatorKind::PositionalJoin => special_joins::positional_join(types, children),
         LogicalOperatorKind::MarkJoin {
             conditions, predicate, ..
         } if !conditions.is_empty() => Box::new(join::PhysicalJoin::new(

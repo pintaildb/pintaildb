@@ -272,6 +272,8 @@ fn extra_http_headers_go_with_every_request() {
     let database = Database::open_in_memory().unwrap();
     let mut connection = database.connect().unwrap();
     connection.query("LOAD httpfs").unwrap();
+    // every query reads the file from the server, not from the external file cache
+    connection.query("SET enable_external_file_cache = false").unwrap();
     assert_eq!(
         text(&mut connection, "SELECT current_setting('extra_http_headers')::VARCHAR"),
         "{}"
@@ -600,4 +602,164 @@ fn a_csv_file_is_asked_for_once() {
         "3"
     );
     assert_eq!(heads(&server), 1);
+}
+
+#[test]
+fn a_parquet_footer_is_asked_for_once() {
+    let dir = std::env::temp_dir().join(format!("pintaildb-footer-requests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.display().to_string();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // a small file, and one whose footer is longer than what is read ahead of it (16 KiB)
+    let columns: Vec<String> = (0..400).map(|n| format!("i + {n} AS column_{n}")).collect();
+    connection
+        .query(&format!(
+            "COPY (SELECT i FROM range(6000) t(i)) TO '{local}/small.parquet'; \
+             COPY (SELECT {} FROM range(100) t(i)) TO '{local}/wide.parquet'",
+            columns.join(", ")
+        ))
+        .unwrap();
+    let server = TestServer::start();
+    for name in ["small.parquet", "wide.parquet"] {
+        server.put(name, std::fs::read(dir.join(name)).unwrap());
+    }
+    server.put("other.parquet", std::fs::read(dir.join("small.parquet")).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for (name, query, expected) in [
+        ("small.parquet", "SELECT sum(i)", "17997000"),
+        ("wide.parquet", "SELECT sum(column_399)", "44850"),
+    ] {
+        take_requests(&server, "GET");
+        assert_eq!(
+            text(&mut connection, &format!("{query} FROM '{}'", server.url(name))),
+            expected
+        );
+        // the external file cache reads a file this small whole: nothing after asks for a part of it again
+        let gets = take_requests(&server, "GET");
+        let ranges: Vec<_> = gets.iter().map(|headers| header(headers, "range")).collect();
+        assert_eq!(ranges.len(), 1, "{name}: {ranges:?}");
+    }
+
+    // without the cache, the read heads of the open file hold the small file's footer
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET enable_external_file_cache = false").unwrap();
+    take_requests(&server, "GET");
+    let url = server.url("other.parquet");
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM '{url}'")),
+        "17997000"
+    );
+    let gets = take_requests(&server, "GET");
+    let footers = gets
+        .iter()
+        .filter(|headers| {
+            // a read of the last 8 bytes alone
+            header(headers, "range").is_some_and(|range| {
+                let (from, to) = range.trim_start_matches("bytes=").split_once('-').unwrap();
+                to.parse::<u64>().unwrap() - from.parse::<u64>().unwrap() == 7
+            })
+        })
+        .count();
+    assert_eq!(footers, 0, "{gets:?}");
+}
+
+/// What is read of a remote Parquet file beside its columns (bloom filters, the page index, the footer for `strlen` and
+/// the functions of its metadata) is read once, through the open file and the external file cache.
+#[test]
+fn parts_of_a_parquet_file_are_asked_for_once() {
+    let dir = std::env::temp_dir().join(format!("pintaildb-parquet-requests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.display().to_string();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "SET threads = 1; \
+             COPY (SELECT (i * 7 % 2000) * 10 AS k, 'name' || (i * 13 % 500) AS s, hash(i) AS h \
+                   FROM range(500000) t(i)) TO '{local}/bloom.parquet' (ROW_GROUP_SIZE 50000); \
+             COPY (SELECT i AS a, hash(i)::VARCHAR AS b FROM range(200000) t(i)) \
+                   TO '{local}/pages.parquet' (ROW_GROUP_SIZE 200000, WRITE_PAGE_INDEX true, DATA_PAGE_SIZE_LIMIT 20000)"
+        ))
+        .unwrap();
+    let server = TestServer::start();
+    for name in ["bloom.parquet", "pages.parquet"] {
+        server.put(name, std::fs::read(dir.join(name)).unwrap());
+    }
+    let groups = 10;
+    assert_eq!(
+        text(
+            &mut connection,
+            &format!(
+                "SELECT count(*) FROM parquet_metadata('{local}/bloom.parquet') \
+                 WHERE path_in_schema = 'k' AND bloom_filter_offset IS NOT NULL"
+            )
+        ),
+        groups.to_string()
+    );
+    let pages: usize = text(
+        &mut connection,
+        &format!("SELECT count(*) FROM parquet_page_index('{local}/pages.parquet')"),
+    )
+    .parse()
+    .unwrap();
+    assert!(pages > 40, "{pages}");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let (bloom, paged) = (server.url("bloom.parquet"), server.url("pages.parquet"));
+    // the GETs of a query on a database that has cached nothing: no range of the file twice
+    let requests = |sql: &str, cached: bool, expected: Option<&str>| {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!("SET threads = 1; SET enable_external_file_cache = {cached}"))
+            .unwrap();
+        take_requests(&server, "GET");
+        match expected {
+            Some(expected) => assert_eq!(text(&mut connection, sql), expected, "{sql}"),
+            None => {
+                connection.query(sql).unwrap();
+            }
+        }
+        let gets = take_requests(&server, "GET");
+        let ranges: Vec<String> = gets
+            .iter()
+            .map(|headers| header(headers, "range").unwrap_or("whole").to_string())
+            .collect();
+        let distinct: std::collections::HashSet<_> = ranges.iter().collect();
+        assert_eq!(distinct.len(), ranges.len(), "{sql}: {ranges:?}");
+        ranges.len()
+    };
+    // a bloom filter is one read, however many values are looked up in it, and the footer another
+    for cached in [true, false] {
+        for filter in ["k = 12345", "k IN (12345, 777, 33)", "s = 'name1x'"] {
+            let sql = format!("SELECT count(*) FROM '{bloom}' WHERE {filter}");
+            let sent = requests(&sql, cached, Some("0"));
+            assert!(sent <= groups + 1, "{filter}, cached: {cached}: {sent}");
+        }
+    }
+    // the profiler asks which row groups were read, of filters that were read already
+    let sql = format!("EXPLAIN ANALYZE SELECT count(*) FROM '{bloom}' WHERE k = 12345");
+    assert!(requests(&sql, true, None) <= groups + 1);
+    let sql = format!("SELECT count(*) FROM parquet_bloom_probe('{bloom}', 'k', 12345)");
+    assert!(requests(&sql, true, Some("10")) <= groups + 1);
+    // `strlen` reads the footer the bind parsed: as many requests as the column takes
+    let column = requests(&format!("SELECT count(DISTINCT s) FROM '{bloom}'"), true, Some("500"));
+    assert_eq!(
+        requests(&format!("SELECT sum(strlen(s)) FROM '{bloom}'"), true, None),
+        column
+    );
+    // the functions of a file's metadata read its end once
+    for function in ["parquet_metadata", "parquet_schema", "parquet_file_metadata"] {
+        let sent = requests(&format!("SELECT count(*) FROM {function}('{bloom}')"), true, None);
+        assert_eq!(sent, 1, "{function}");
+    }
+    // the pages the page index leaves are checked against it as they are read, not with a request for each
+    for cached in [true, false] {
+        let sql = format!("SELECT count(b) FROM '{paged}' WHERE a BETWEEN 50000 AND 149999");
+        let sent = requests(&sql, cached, Some("100000"));
+        assert!(sent <= 8, "cached: {cached}: {sent} requests, {pages} pages");
+    }
 }

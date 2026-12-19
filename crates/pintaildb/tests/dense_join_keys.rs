@@ -94,3 +94,43 @@ fn dense_keys_match_hashed_keys() {
     drop(file);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// A build side of more unique keys than a cache holds (a primary key of 100,000 rows, every other value of a range,
+/// some NULL) still finds each probe row's match in one read of an array: its rows are those of the join keyed by
+/// strings, with probe keys below, above and between the build keys, on one thread and several, and with the build
+/// side spilled to files.
+#[test]
+fn unique_keys_of_a_large_build_match_hashed_keys() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    for sql in [
+        "CREATE TABLE big AS SELECT i AS bid, CASE WHEN i % 997 = 0 THEN NULL ELSE i * 2 - 1000 END::BIGINT AS k, \
+           'name ' || i AS name FROM range(100000) r(i)",
+        "CREATE TABLE probe AS SELECT i AS id, CASE WHEN i % 89 = 0 THEN NULL ELSE i % 220000 - 2000 END::BIGINT AS k \
+         FROM range(300000) r(i)",
+    ] {
+        connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let joins = [
+        "SELECT probe.id, big.bid, big.name FROM probe JOIN big ON {}",
+        "SELECT count(*), sum(probe.id), sum(big.bid) FROM probe, big WHERE {}",
+        "SELECT big.name, count(*) FROM probe JOIN big ON {} GROUP BY big.name",
+    ];
+    for settings in [
+        "SET threads = 1",
+        "SET threads = 4",
+        "SET threads = 4; SET debug_force_external = true",
+        "SET threads = 1; SET debug_force_external = true",
+    ] {
+        for setting in settings.split("; ") {
+            connection.query(setting).unwrap();
+        }
+        for join in joins {
+            let fast = join.replace("{}", "probe.k = big.k");
+            let slow = join.replace("{}", "probe.k::VARCHAR = big.k::VARCHAR");
+            let (fast_rows, slow_rows) = (rows(&mut connection, &fast), rows(&mut connection, &slow));
+            assert!(fast_rows.len() > 1 || join.contains("count(*), sum"), "{fast}");
+            assert_eq!(fast_rows, slow_rows, "{settings}: {fast}");
+        }
+    }
+}

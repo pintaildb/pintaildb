@@ -89,6 +89,36 @@ jobs:
           # the Linux wheels are built in a container, which gets only the variables named here
           docker-options: -e PINTAILDB_NOTEBOOK_REQUIRE_WEB
           sccache: "true"
+      # Linux x86_64: the module again for x86-64-v3 processors (AVX2, BMI2, FMA), into the same wheel as
+      # _pintaildb_x86_64_v3.abi3.so; pintaildb/_native.py loads it where the processor has all of v3. pip can't choose
+      # a wheel by processor level, so one wheel carries both.
+      - name: Build the module for x86-64-v3
+        if: matrix.name == 'linux-x86_64'
+        uses: PyO3/maturin-action@v1
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        with:
+          working-directory: ${{ env.PACKAGE }}
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist-v3
+          # maturin passes --target, so RUSTFLAGS reaches the module and not the build scripts
+          docker-options: -e PINTAILDB_NOTEBOOK_REQUIRE_WEB -e RUSTFLAGS
+          sccache: "true"
+      - name: Put the x86-64-v3 module into the wheel
+        if: matrix.name == 'linux-x86_64'
+        working-directory: ${{ env.PACKAGE }}
+        run: |
+          python -m pip install --quiet wheel
+          wheel=$(ls dist/*.whl)
+          python -m wheel unpack "$wheel" -d plain
+          python -m wheel unpack dist-v3/*.whl -d v3
+          module=$(cd v3/* && ls pintaildb/_pintaildb*.so)
+          cp "v3/"*/"$module" "plain/"*/pintaildb/_pintaildb_x86_64_v3.abi3.so
+          rm "$wheel"
+          # wheel pack writes the RECORD again, with the new file in it
+          python -m wheel pack plain/* -d dist
+          unzip -l dist/*.whl | grep '_pintaildb.*\.so'
       - uses: actions/upload-artifact@v4
         with:
           retention-days: 1
@@ -158,6 +188,15 @@ jobs:
         # from a folder without the package's sources, so `import pintaildb` finds the wheel
         working-directory: ${{ env.PACKAGE }}/tests
         run: python -m pytest -q -p no:cacheprovider .
+      # Linux x86_64: the runs above load the x86-64-v3 module (the runners have AVX2); this one the plain module
+      - name: Run the tests against the plain x86-64 module
+        if: matrix.name == 'linux-x86_64'
+        shell: bash
+        working-directory: ${{ env.PACKAGE }}/tests
+        run: |
+          python -c "import pintaildb, pintaildb._pintaildb as m; assert m.__file__.endswith('_pintaildb_x86_64_v3.abi3.so'), m.__file__"
+          PINTAILDB_X86_64_V3=0 python -c "import pintaildb, pintaildb._pintaildb as m; assert m.__file__.endswith('_pintaildb.abi3.so'), m.__file__"
+          PINTAILDB_X86_64_V3=0 python -m pytest -q -p no:cacheprovider .
 
   typing:
     needs: wheels

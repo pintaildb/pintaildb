@@ -5,7 +5,7 @@
 //! the structure of a sample of its records.
 
 use super::csv_sniffer::{Parsing, can_cast};
-use super::file_system::{Compression, read_file};
+use super::file_system::Compression;
 use super::physical::{PhysicalOperator, SourceState};
 use crate::function::dates::strptime_micros;
 use crate::function::json::{Json, ParseError, Structure, json_type, parse_prefix_with, transform_with};
@@ -16,7 +16,7 @@ use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::sync::Arc;
 
 /// `JSONFormat`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum JsonFormat {
     #[default]
     Auto,
@@ -26,7 +26,7 @@ pub enum JsonFormat {
 }
 
 /// `JSONScanData`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct JsonScanData {
     /// the files, found as the scan asks for them (`MultiFileList`)
     pub files: crate::execution::multi_file::FileList,
@@ -1007,7 +1007,7 @@ impl PhysicalOperator for PhysicalJsonScan {
             };
             let path = &path;
             if state.records.is_none() && state.lines.is_none() {
-                state.data = read_file(path, scan.compression)?;
+                state.data = super::file_system::read_file_cached(path, scan.compression)?;
                 // the buffers read all of the file
                 let bytes = super::file_system::file_size(path).unwrap_or(state.data.len() as u64);
                 if let Some(profiler) = super::profiler::current() {
@@ -1148,7 +1148,7 @@ impl PhysicalJsonScan {
     /// any other file whole.
     fn add_file_parts(&self, found: &mut JsonParts, file: usize, path: &str) -> Result<()> {
         let scan = &self.scan;
-        let data = read_file(path, scan.compression)?;
+        let data = super::file_system::read_file_cached(path, scan.compression)?;
         if let Some(profiler) = super::profiler::current() {
             profiler.add_bytes_scanned(self, data.len() as u64);
         }

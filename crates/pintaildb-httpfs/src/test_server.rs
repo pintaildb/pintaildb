@@ -96,6 +96,13 @@ pub struct Behaviour {
     pub refuse_head: AtomicBool,
     /// a GET with a range gets the whole file, as 200
     pub ignore_ranges: AtomicBool,
+    /// a GET with a range gets a 206 with the first half of what it asked for, with no ETag and its conditions
+    /// (`If-Match`) not checked, as a proxy that mangles ranges sends it; a GET without a range is answered as ever
+    pub short_ranges: AtomicBool,
+    /// each GET of a file waits this long before it is answered
+    pub get_delay_ms: AtomicUsize,
+    /// the requests with a signature in the URL (presigned) that were let through
+    pub presigned: AtomicUsize,
     /// the next this many requests get 503
     pub fail_next: AtomicUsize,
     /// requests by method
@@ -124,6 +131,8 @@ pub struct Behaviour {
     pub refuse_delete: Mutex<Option<String>>,
     /// a `Cache-Control` header for the answers to HEAD and GET of files
     pub cache_control: Mutex<Option<String>>,
+    /// the answers to HEAD and GET of files have neither an ETag nor a `Last-Modified`
+    pub no_validators: AtomicBool,
     /// the ETags of files by path (`/name`), `"v1"` where none is set
     pub etags: Mutex<HashMap<String, String>>,
     /// `If-Match` is not checked (the answer has the file's ETag, whatever was asked)
@@ -157,7 +166,12 @@ pub struct TestServer {
 
 impl TestServer {
     pub fn start() -> Self {
-        Self::start_with(None)
+        Self::start_with("127.0.0.1", None)
+    }
+
+    /// A server at `address` of this machine.
+    pub fn start_at(address: &str) -> Self {
+        Self::start_with(address, None)
     }
 
     /// A server that speaks TLS, with a certificate [`TEST_CA_PEM`] issued.
@@ -175,11 +189,11 @@ impl TestServer {
             .with_no_client_auth()
             .with_single_cert(certificates, key)
             .expect("the test certificate and key");
-        Self::start_with(Some(Arc::new(config)))
+        Self::start_with("127.0.0.1", Some(Arc::new(config)))
     }
 
-    fn start_with(tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    fn start_with(address: &str, tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>) -> Self {
+        let listener = TcpListener::bind((address, 0)).expect("a port");
         let port = listener.local_addr().unwrap().port();
         let server = Self {
             port,
@@ -214,6 +228,12 @@ impl TestServer {
 
     pub fn put(&self, name: &str, data: Vec<u8>) {
         self.store(format!("/{name}"), data);
+    }
+
+    /// The ETag of the file at `path`.
+    fn etag(&self, path: &str) -> String {
+        let etags = self.behaviour.etags.lock().unwrap();
+        etags.get(path).cloned().unwrap_or_else(|| "\"v1\"".to_string())
     }
 
     /// The file at `path` now has `data`, a new version of it; the number of that version.
@@ -320,6 +340,10 @@ impl TestServer {
                             generation_match: header("x-goog-if-generation-match"),
                             version_id,
                         };
+                        if !head {
+                            let delay = self.behaviour.get_delay_ms.load(Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(delay as u64));
+                        }
                         self.answer(head, &percent_decode(file), range, &conditions)
                     }
                 },
@@ -364,6 +388,59 @@ impl TestServer {
         };
         let refuse = || Some(Self::s3_error("403 Forbidden", "SignatureDoesNotMatch", "", ""));
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let hmac = |key: &[u8], data: &str| {
+            ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data.as_bytes())
+                .as_ref()
+                .to_vec()
+        };
+        if target.contains("X-Amz-Signature=") {
+            let (path, query) = target.split_once('?')?;
+            let (signature, mut query): (Vec<&str>, Vec<&str>) =
+                query.split('&').partition(|p| p.starts_with("X-Amz-Signature="));
+            query.sort_unstable();
+            let parameter = |name: &str| {
+                let found = query.iter().find_map(|p| p.strip_prefix(&format!("{name}=")));
+                found.map(percent_decode).unwrap_or_default()
+            };
+            let credential = parameter("X-Amz-Credential");
+            let Some((key_id, scope)) = credential.split_once('/') else {
+                return refuse();
+            };
+            let parts: Vec<&str> = scope.split('/').collect();
+            if key_id != credentials.key_id || parts.len() != 4 || parts[1] != credentials.region {
+                return refuse();
+            }
+            let canonical = format!(
+                "{method}\n{path}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
+                query.join("&"),
+                header("host")
+            );
+            let hash = hex(ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes()).as_ref());
+            let signed_at = parameter("X-Amz-Date");
+            let mut key = hmac(format!("AWS4{}", credentials.secret).as_bytes(), parts[0]);
+            for part in &parts[1..] {
+                key = hmac(&key, part);
+            }
+            let expected = hex(&hmac(&key, &format!("AWS4-HMAC-SHA256\n{signed_at}\n{scope}\n{hash}")));
+            if signature != [format!("X-Amz-Signature={expected}")] {
+                return refuse();
+            }
+            let seconds = |stamp: &str| {
+                let at = |from: usize, to: usize| stamp.get(from..to).and_then(|n| n.parse::<u64>().ok());
+                Some((
+                    stamp.get(..8)?.to_string(),
+                    at(9, 11)? * 3600 + at(11, 13)? * 60 + at(13, 15)?,
+                ))
+            };
+            let lifetime = parameter("X-Amz-Expires").parse::<u64>().unwrap_or(0);
+            let (then, now) = (seconds(&signed_at)?, seconds(&crate::s3::auth::now_stamps().1)?);
+            // over midnight, the day is not compared
+            if then.0 == now.0 && now.1 > then.1 + lifetime {
+                return Some(Self::s3_error("403 Forbidden", "AccessDenied", "", ""));
+            }
+            self.behaviour.presigned.fetch_add(1, Ordering::SeqCst);
+            return None;
+        }
         if header("x-amz-content-sha256") != hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
             return Some(Self::s3_error("400 Bad Request", "XAmzContentSHA256Mismatch", "", ""));
         }
@@ -404,11 +481,6 @@ impl TestServer {
             canonical += &format!("\n{name}:{}", value.join(" "));
         }
         canonical += &format!("\n\n{signed}\n{}", header("x-amz-content-sha256"));
-        let hmac = |key: &[u8], data: &str| {
-            ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data.as_bytes())
-                .as_ref()
-                .to_vec()
-        };
         let hash = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
         let string_to_sign = format!(
             "AWS4-HMAC-SHA256\n{}\n{}\n{}",
@@ -496,11 +568,12 @@ impl TestServer {
                                      xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
         );
         for (key, size) in &keys[start.min(end)..end] {
+            let etag = self.etag(&format!("{bucket}{key}")).replace('"', "&quot;");
             let key = key.replace(' ', "%20");
             body += &match size {
                 Some(size) => format!(
                     "<Contents><Key>{key}</Key><LastModified>2015-10-21T07:28:00.000Z</LastModified>\
-                     <Size>{size}</Size><ETag>&quot;v1&quot;</ETag></Contents>"
+                     <Size>{size}</Size><ETag>{etag}</ETag></Contents>"
                 ),
                 None => format!("<CommonPrefixes><Prefix>{key}</Prefix></CommonPrefixes>"),
             };
@@ -738,23 +811,24 @@ impl TestServer {
         {
             return status_only("412 Precondition Failed");
         }
-        let if_match = conditions.if_match;
-        let etag = b
-            .etags
-            .lock()
-            .unwrap()
-            .get(path)
-            .cloned()
-            .unwrap_or_else(|| "\"v1\"".to_string());
+        let short = range.is_some() && b.short_ranges.load(Ordering::SeqCst);
+        let if_match = conditions.if_match.filter(|_| !short);
+        let etag = self.etag(path);
         if let Some(wanted) = if_match
             && wanted != etag
             && !b.ignore_if_match.load(Ordering::SeqCst)
         {
             return status_only("412 Precondition Failed");
         }
+        let validators = if short {
+            "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n".to_string()
+        } else if b.no_validators.load(Ordering::SeqCst) {
+            String::new()
+        } else {
+            format!("ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n")
+        };
         let mut common = format!(
-            "ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n\
-             x-amz-version-id: v{version}\r\nx-goog-generation: {version}\r\n"
+            "{validators}Accept-Ranges: bytes\r\nx-amz-version-id: v{version}\r\nx-goog-generation: {version}\r\n"
         );
         if let Some(cache_control) = &*b.cache_control.lock().unwrap() {
             common += &format!("Cache-Control: {cache_control}\r\n");
@@ -762,6 +836,24 @@ impl TestServer {
         let (status, body, extra) = match range {
             Some((start, end)) if !b.ignore_ranges.load(Ordering::SeqCst) && start < data.len() => {
                 let end = end.min(data.len() - 1);
+                if short {
+                    let half = start + (end - start).div_ceil(2);
+                    return {
+                        let mut response = format!(
+                            "HTTP/1.1 206 Partial Content\r\n{common}Content-Range: bytes {start}-{}/{}\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            half.max(start + 1) - 1,
+                            data.len(),
+                            half - start
+                        )
+                        .into_bytes();
+                        if !head {
+                            b.body_bytes.fetch_add(half - start, Ordering::SeqCst);
+                            response.extend_from_slice(&data[start..half]);
+                        }
+                        response
+                    };
+                }
                 (
                     "206 Partial Content",
                     &data[start..=end],

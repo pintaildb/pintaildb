@@ -9,6 +9,7 @@
 
 mod aggregate_reuse;
 mod aggregate_rewriter;
+pub(crate) use aggregate_rewriter::optimize_ordered_aggregate;
 pub mod build_side;
 mod common_aggregate;
 mod common_subplan;
@@ -753,4 +754,14 @@ fn emits_all_rows(op: &LogicalOperator) -> bool {
         _ => false,
     };
     own && op.children.iter().all(emits_all_rows)
+}
+
+/// The callback of a function an optimizer pass makes, which is not in the registry of built-in functions, by its name
+/// and types: what lets a plan fragment name it (`planner::fragment::register_functions`).
+pub fn internal_function(
+    name: &str,
+    arguments: &[pintaildb_common::types::LogicalType],
+    return_type: &pintaildb_common::types::LogicalType,
+) -> Option<crate::function::ScalarCallback> {
+    compressed_materialization::internal_function(name, arguments, return_type)
 }

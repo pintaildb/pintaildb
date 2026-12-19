@@ -102,12 +102,103 @@ pub fn is_remote(path: &str) -> bool {
     .any(|prefix| lower.starts_with(prefix))
 }
 
-/// What a cached file is checked against: `CacheValidationInfo` of a local file, whose version tag
-/// (`VersionTagFromMetadata`) is its device, inode, size and modification time to the microsecond.
+/// What a cached file is checked against (`CacheValidationInfo`): its size, its version tag (of a local file its
+/// device, inode and modification time to the microsecond, `VersionTagFromMetadata`; of a remote one what its file
+/// system says, the ETag), its modification time, and until when its file system said it may be reused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileVersion {
     pub size: u64,
-    tag: (u64, u64, i64),
+    tag: String,
+    /// microseconds since 1970
+    last_modified: Option<i64>,
+    /// `cache_valid_until`, in microseconds since 1970: the freshness a server granted (`Cache-Control`, `Expires`);
+    /// `i64::MIN` where it may not be reused at all
+    valid_until: Option<i64>,
+}
+
+impl FileVersion {
+    /// The version an open handle of a file gives (`GetValidationInfo`, `Stats` of the handle).
+    pub fn of(size: u64, tag: String, last_modified: Option<i64>) -> Self {
+        Self {
+            size,
+            tag,
+            last_modified,
+            valid_until: None,
+        }
+    }
+
+    /// The version with the deadline its file system gave (`GetCacheValidUntil`).
+    pub fn with_valid_until(self, valid_until: Option<i64>) -> Self {
+        Self { valid_until, ..self }
+    }
+
+    /// `IsCacheReuseProhibited`: the file system said what was read may not be reused.
+    fn prohibited(&self) -> bool {
+        self.valid_until == Some(i64::MIN)
+    }
+
+    /// `IsExpired`: the freshness the file system granted is over.
+    fn expired(&self) -> bool {
+        self.valid_until
+            .is_some_and(|until| pintaildb_common::file_system::metadata_cache::now_micros() >= until)
+    }
+
+    /// `HasValidationMetadata`: a version tag, or a modification time that can be compared.
+    fn has_validators(&self) -> bool {
+        !self.tag.is_empty() || self.last_modified.is_some_and(|time| time != 0)
+    }
+
+    /// `TightenCacheDeadline`: the earlier of the two deadlines.
+    fn tighten(&mut self, current: Option<i64>) {
+        if let Some(current) = current
+            && self.valid_until.is_none_or(|until| current < until)
+        {
+            self.valid_until = Some(current);
+        }
+    }
+
+    /// `ExternalFileCache::IsValid` with validation on: whether blocks read from a file of version `self` are still
+    /// those of a file of version `current`, by their validators. A version tag on either side decides; else the
+    /// modification times, which must be equal and more than ten seconds ago, as some file systems keep them to the
+    /// second.
+    fn still(&self, current: &FileVersion) -> bool {
+        if !self.tag.is_empty() || !current.tag.is_empty() {
+            return self.tag == current.tag;
+        }
+        let usable = |time: Option<i64>| time.is_some_and(|time| time != 0);
+        if !usable(self.last_modified) && !usable(current.last_modified) {
+            return false;
+        }
+        if self.last_modified != current.last_modified {
+            return false;
+        }
+        const LAST_MODIFIED_THRESHOLD: i64 = 10 * 1_000_000;
+        let Some(modified) = current.last_modified else {
+            return false;
+        };
+        let now = pintaildb_common::file_system::metadata_cache::now_micros();
+        now >= modified && now - modified > LAST_MODIFIED_THRESHOLD
+    }
+}
+
+/// `ExternalFileCache::IsValid`: whether blocks read from a file of version `cached` may be read for a file of version
+/// `current`. Never where either said its bytes may not be reused; always where the cache does not `validate`; by
+/// the validators where either has one ([`FileVersion::still`]); else while the file has the same size and the
+/// freshness its file system granted when the blocks were read lasts.
+fn is_valid(validate: bool, cached: &FileVersion, current: &FileVersion) -> bool {
+    if cached.prohibited() || current.prohibited() {
+        return false;
+    }
+    if !validate {
+        return true;
+    }
+    if cached.has_validators() || current.has_validators() {
+        return cached.still(current);
+    }
+    cached.size == current.size
+        && cached
+            .valid_until
+            .is_some_and(|until| pintaildb_common::file_system::metadata_cache::now_micros() < until)
 }
 
 /// The version of the file at `path` now, if it can be read.
@@ -133,7 +224,9 @@ pub fn file_version(path: &str) -> Option<FileVersion> {
     };
     Some(FileVersion {
         size: metadata.len(),
-        tag,
+        tag: format!("{}:{}:{}", tag.0, tag.1, tag.2),
+        last_modified: Some(tag.2),
+        valid_until: None,
     })
 }
 
@@ -217,6 +310,15 @@ impl CachedFile {
     /// The size of the file the cache reads.
     pub fn size(&self) -> u64 {
         self.state.lock().version.as_ref().map_or(0, |version| version.size)
+    }
+
+    /// The modification time of the file the cache reads, in microseconds since 1970 (`GetLastModifiedTime`).
+    pub fn last_modified(&self) -> Option<i64> {
+        self.state
+            .lock()
+            .version
+            .as_ref()
+            .and_then(|version| version.last_modified)
     }
 }
 
@@ -320,9 +422,31 @@ impl ExternalFileCache {
         }
     }
 
-    /// `CachingFileHandle` of `path`, whose version is `current` now: the cached file, with its blocks dropped
-    /// if the file changed since they were read (unless the cache is not to be validated), and the size of the
-    /// file to read. `None` where the file is not cached.
+    /// The `CachingFileHandle` constructor's case where the file is not opened: the cache keeps `path`, does not
+    /// validate it and holds blocks of it, so the cached file is read as it was cached, with its size, and the file
+    /// is opened only when a read misses the cache. `None` where the file has to be opened ([`Self::open`]).
+    pub fn open_cached(&self, path: &str) -> Option<(Arc<CachedFile>, u64)> {
+        if !self.should_cache(path) || self.validates(path) {
+            return None;
+        }
+        let file = Arc::clone(self.files.lock().get(path)?);
+        let size = {
+            let state = file.state.lock();
+            let version = state.version.as_ref()?;
+            // a file whose freshness is over is opened, which reads it again (`refresh_expired_cache`)
+            if state.blocks.is_empty() || version.expired() {
+                return None;
+            }
+            version.size
+        };
+        Some((file, size))
+    }
+
+    /// `CachingFileHandle` of `path`, whose version is `current` now (`GetFileHandle`): the cached file, and the size
+    /// of the file to read; `None` where the file is not cached. Where the cache validates the file, its first open,
+    /// or the open of a file whose freshness is over, the cached version is checked ([`is_valid`]): the blocks are
+    /// dropped where it fails, and the cached version becomes `current`, which keeps the deadline it had where only
+    /// that deadline kept the blocks valid.
     pub fn open(&self, path: &str, current: Option<FileVersion>) -> Option<(Arc<CachedFile>, u64)> {
         if !self.should_cache(path) {
             return None;
@@ -336,16 +460,73 @@ impl ExternalFileCache {
         );
         let size = {
             let mut state = file.state.lock();
-            let changed = state.version != current;
-            if changed && (validate || state.blocks.is_empty() || state.version.is_none()) {
-                // `ExternalFileCache::IsValid` failed: future reads fetch the file again
-                file.drop_blocks(&mut state);
-                state.version = current.clone();
+            match &current {
+                None => {
+                    if state.version.is_some() {
+                        file.drop_blocks(&mut state);
+                        state.version = None;
+                    }
+                }
+                Some(current) => {
+                    // a cache without blocks has nothing to keep, so it takes the version as at a first open
+                    let first = state.version.is_none() || state.blocks.is_empty();
+                    let expired = !validate && state.version.as_ref().is_some_and(FileVersion::expired);
+                    if first || validate || expired {
+                        let valid = !expired
+                            && state
+                                .version
+                                .as_ref()
+                                .is_some_and(|cached| is_valid(validate, cached, current));
+                        if !valid {
+                            // future reads fetch the file again
+                            file.drop_blocks(&mut state);
+                        }
+                        // a check by validators renews the freshness; without them, the deadline stays
+                        let preserved = state.version.as_ref().and_then(|cached| cached.valid_until);
+                        let mut next = current.clone();
+                        if valid && !current.has_validators() {
+                            next.valid_until = preserved;
+                        }
+                        state.version = Some(next);
+                    }
+                }
             }
             state.version.as_ref().map(|version| version.size)
         };
         let size = size.or(current.map(|version| version.size))?;
         Some((file, size))
+    }
+
+    /// `CanUseCache`: whether reads of `file` may go through the cache. Where the cache does not validate it, while the
+    /// freshness its file system granted lasts; where it does, while that lasts, or with no deadline, where the file
+    /// has validators to check it by.
+    fn can_use(&self, file: &CachedFile) -> bool {
+        let validate = self.validates(&file.path);
+        let state = file.state.lock();
+        let Some(version) = &state.version else {
+            return true;
+        };
+        if validate && version.valid_until.is_none() {
+            return version.has_validators();
+        }
+        !version.expired()
+    }
+
+    /// `ReconcileCacheAfterRead`: after a read of `file` by a handle that now knows the file as `current` (whose
+    /// deadline the read's answer may have made earlier), the blocks are kept with the earlier deadline where they are
+    /// still valid ([`is_valid`]), and dropped where not, the cached version then being `current`.
+    pub fn reconcile(&self, file: &CachedFile, current: &FileVersion) {
+        let validate = self.validates(&file.path);
+        let mut state = file.state.lock();
+        let Some(cached) = state.version.as_mut() else {
+            return;
+        };
+        if is_valid(validate, cached, current) {
+            cached.tighten(current.valid_until);
+            return;
+        }
+        state.version = Some(current.clone());
+        file.drop_blocks(&mut state);
     }
 
     /// `CachingFileHandle::Read`: the bytes `[location, location + nr_bytes)` of `file`, from the cache where it
@@ -362,6 +543,10 @@ impl ExternalFileCache {
         let file_size = file.size();
         if nr_bytes == 0 || location >= file_size {
             return Ok(Bytes::new());
+        }
+        if !self.can_use(file) {
+            // `ReadUncached`: read from the file, and kept nowhere
+            return io(location, nr_bytes.min(file_size - location));
         }
         let max_block_size = self.max_block_size(&file.path);
         let min_block_size = self.min_block_size(&file.path).min(max_block_size);
@@ -542,6 +727,9 @@ impl ExternalFileCache {
 
     /// `IsRangeAvailable`: whether the cache holds all of `[location, location + nr_bytes)`.
     pub fn is_cached(&self, file: &CachedFile, location: u64, nr_bytes: u64) -> bool {
+        if !self.can_use(file) {
+            return false;
+        }
         let end = location + nr_bytes;
         let state = file.state.lock();
         let mut pos = location;
@@ -650,10 +838,7 @@ mod tests {
             local_max_block_size: block,
             ..CacheConfig::default()
         });
-        let version = FileVersion {
-            size: 1000,
-            tag: (1, 1, 1),
-        };
+        let version = FileVersion::of(1000, "1".into(), None);
         let (file, size) = cache.open("/tmp/x.parquet", Some(version)).expect("cached");
         assert_eq!(size, 1000);
         (pool, cache, file)
@@ -717,10 +902,7 @@ mod tests {
         let mut io = |pos: u64, len: u64| Ok(content(pos, len));
         cache.read(&file, 0, 10, &[], &mut io).unwrap();
         drop(file);
-        let changed = FileVersion {
-            size: 500,
-            tag: (1, 1, 2),
-        };
+        let changed = FileVersion::of(500, "2".into(), None);
         let (file, size) = cache.open("/tmp/x.parquet", Some(changed.clone())).unwrap();
         assert_eq!(size, 500);
         assert!(!cache.is_cached(&file, 0, 10));
@@ -731,12 +913,131 @@ mod tests {
             validation: Validation::None,
             ..cache.config()
         });
-        let newer = FileVersion {
-            size: 20,
-            tag: (1, 1, 3),
-        };
+        let newer = FileVersion::of(20, "3".into(), None);
         let (file, size) = cache.open("/tmp/x.parquet", Some(newer)).unwrap();
         assert_eq!(size, 500);
         assert!(cache.is_cached(&file, 0, 10));
+    }
+
+    #[test]
+    fn a_file_without_a_tag_is_unchanged_only_if_modified_long_ago() {
+        let now = pintaildb_common::file_system::metadata_cache::now_micros();
+        let at = |size, modified| FileVersion::of(size, String::new(), modified);
+        let old = now - 3_600_000_000;
+        assert!(at(10, Some(old)).still(&at(10, Some(old))));
+        // another time, a time within ten seconds of now, or none
+        assert!(!at(10, Some(old)).still(&at(10, Some(old + 1))));
+        assert!(!at(10, Some(now - 1_000_000)).still(&at(10, Some(now - 1_000_000))));
+        assert!(!at(10, None).still(&at(10, None)));
+        assert!(!at(10, Some(0)).still(&at(10, Some(0))));
+        // a tag decides, whatever the times say
+        assert!(FileVersion::of(10, "\"a\"".into(), None).still(&FileVersion::of(10, "\"a\"".into(), Some(now))));
+        assert!(!FileVersion::of(10, "\"a\"".into(), Some(old)).still(&FileVersion::of(10, "\"b\"".into(), Some(old))));
+    }
+
+    /// A cache of remote files (`https://`), validated as `validation` says.
+    fn remote_cache(validation: Validation) -> (Arc<BufferPool>, Arc<ExternalFileCache>) {
+        let pool = BufferPool::new(1 << 30);
+        let cache = pool.external_file_cache();
+        cache.configure(CacheConfig {
+            validation,
+            ..CacheConfig::default()
+        });
+        (pool, cache)
+    }
+
+    const URL: &str = "https://example.com/x.csv";
+
+    #[test]
+    fn the_freshness_a_server_granted_decides_for_a_file_without_validators() {
+        let now = pintaildb_common::file_system::metadata_cache::now_micros();
+        let hour = 3_600_000_000;
+        let bare = |size, until| FileVersion::of(size, String::new(), None).with_valid_until(until);
+        // `IsValid`: same size, and the deadline of the cached version not over
+        assert!(is_valid(true, &bare(10, Some(now + hour)), &bare(10, None)));
+        assert!(!is_valid(true, &bare(10, Some(now - 1)), &bare(10, None)));
+        assert!(!is_valid(true, &bare(10, Some(now + hour)), &bare(11, None)));
+        assert!(!is_valid(true, &bare(10, None), &bare(10, None)));
+        // validators decide over a deadline
+        let tagged = FileVersion::of(10, "\"a\"".into(), None).with_valid_until(Some(now + hour));
+        assert!(!is_valid(true, &tagged, &FileVersion::of(10, "\"b\"".into(), None)));
+        // an answer that may not be reused is never valid, validated or not
+        assert!(!is_valid(false, &bare(10, Some(i64::MIN)), &bare(10, None)));
+        assert!(!is_valid(false, &bare(10, None), &bare(10, Some(i64::MIN))));
+        assert!(is_valid(false, &bare(10, None), &bare(99, None)));
+
+        let (_pool, cache) = remote_cache(Validation::All);
+        let reads = std::cell::Cell::new(0);
+        let mut io = |pos: u64, len: u64| {
+            reads.set(reads.get() + 1);
+            Ok(content(pos, len))
+        };
+        // fresh for an hour: read once, then from the cache, and a later open keeps the blocks and the deadline
+        let (file, _) = cache.open(URL, Some(bare(100, Some(now + hour)))).unwrap();
+        cache.read(&file, 0, 10, &[], &mut io).unwrap();
+        cache.read(&file, 0, 10, &[], &mut io).unwrap();
+        let (file, _) = cache.open(URL, Some(bare(100, Some(now + 2 * hour)))).unwrap();
+        assert!(cache.is_cached(&file, 0, 10));
+        assert_eq!(
+            file.state.lock().version.as_ref().unwrap().valid_until,
+            Some(now + hour)
+        );
+        cache.read(&file, 0, 10, &[], &mut io).unwrap();
+        assert_eq!(reads.get(), 1);
+        // an open that got no deadline keeps the cached one, which still holds
+        let (file, _) = cache.open(URL, Some(bare(100, None))).unwrap();
+        assert!(cache.is_cached(&file, 0, 10));
+        // a file never cached, without a deadline or a validator: `CanUseCache` fails, every read goes to the file,
+        // and nothing is kept
+        let (file, _) = cache.open("https://example.com/y.csv", Some(bare(100, None))).unwrap();
+        assert!(!cache.is_cached(&file, 0, 10));
+        cache.read(&file, 0, 10, &[], &mut io).unwrap();
+        cache.read(&file, 0, 10, &[], &mut io).unwrap();
+        assert_eq!(reads.get(), 3);
+        assert!(cache.information().iter().all(|block| block.path == URL));
+    }
+
+    #[test]
+    fn a_read_whose_answer_may_not_be_reused_drops_the_blocks() {
+        let now = pintaildb_common::file_system::metadata_cache::now_micros();
+        let tagged = |until| FileVersion::of(100, "\"a\"".into(), None).with_valid_until(until);
+        let (_pool, cache) = remote_cache(Validation::All);
+        let mut io = |pos: u64, len: u64| Ok(content(pos, len));
+        let (file, _) = cache.open(URL, Some(tagged(None))).unwrap();
+        cache.read(&file, 0, 10, &[], &mut io).unwrap();
+        // `ReconcileCacheAfterRead`: a later deadline is not taken, an earlier one is
+        cache.reconcile(&file, &tagged(Some(now + 1_000_000_000)));
+        assert!(cache.is_cached(&file, 0, 10));
+        assert_eq!(
+            file.state.lock().version.as_ref().unwrap().valid_until,
+            Some(now + 1_000_000_000)
+        );
+        cache.reconcile(&file, &tagged(Some(now + 2_000_000_000)));
+        assert_eq!(
+            file.state.lock().version.as_ref().unwrap().valid_until,
+            Some(now + 1_000_000_000)
+        );
+        // the read's answer said `no-store`: the blocks go, and reads no longer use the cache
+        cache.reconcile(&file, &tagged(Some(i64::MIN)));
+        assert!(!cache.is_cached(&file, 0, 10));
+        cache.read(&file, 0, 10, &[], &mut io).unwrap();
+        assert!(cache.information().is_empty());
+    }
+
+    #[test]
+    fn an_unvalidated_file_whose_freshness_is_over_is_opened_and_read_again() {
+        let now = pintaildb_common::file_system::metadata_cache::now_micros();
+        let (_pool, cache) = remote_cache(Validation::None);
+        let mut io = |pos: u64, len: u64| Ok(content(pos, len));
+        let version = |size, until| FileVersion::of(size, "\"a\"".into(), None).with_valid_until(until);
+        let (file, _) = cache.open(URL, Some(version(100, Some(now + 3_600_000_000)))).unwrap();
+        cache.read(&file, 0, 10, &[], &mut io).unwrap();
+        assert!(cache.open_cached(URL).is_some());
+        // the deadline passed: the file is opened again (`refresh_expired_cache`), its blocks dropped
+        file.state.lock().version.as_mut().unwrap().valid_until = Some(now - 1);
+        assert!(cache.open_cached(URL).is_none());
+        let (file, size) = cache.open(URL, Some(version(50, None))).unwrap();
+        assert_eq!(size, 50);
+        assert!(!cache.is_cached(&file, 0, 10));
     }
 }

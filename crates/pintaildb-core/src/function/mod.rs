@@ -19,7 +19,7 @@ pub mod generic;
 pub(crate) mod geometry;
 pub(crate) mod holistic;
 mod holistic_states;
-mod hyperloglog;
+pub(crate) mod hyperloglog;
 // the whole of C++'s TDigest is ported; approx_quantile uses part of it
 pub mod geojson_copy;
 pub mod icu;
@@ -84,6 +84,9 @@ pub struct ScalarFunction {
     /// The callback with the function's bind data (`FunctionData`), run in place of `function`:
     /// what a function reads of the client, such as the search path of `in_search_path`.
     pub bound: Option<BoundCallback>,
+    /// what [`Self::with_unchecked`] put in `bound`, which a plan fragment writes by name
+    /// ([`crate::function::operators::unchecked_arithmetic`] gives it back)
+    pub unchecked: Option<ScalarCallback>,
     /// `FunctionStability::VOLATILE` of a function that is not one of [`crate::planner::expression::VOLATILE_FUNCTIONS`]:
     /// a user-defined one
     pub volatile: bool,
@@ -110,6 +113,7 @@ impl ScalarFunction {
             cannot_error: false,
             random: None,
             bound: None,
+            unchecked: None,
             volatile: false,
         }
     }
@@ -127,6 +131,7 @@ impl ScalarFunction {
             cannot_error: true,
             random: self.random.clone(),
             bound: self.bound.clone(),
+            unchecked: self.unchecked,
             volatile: self.volatile,
         }
     }
@@ -136,6 +141,7 @@ impl ScalarFunction {
     pub fn with_unchecked(&self, callback: ScalarCallback) -> Self {
         Self {
             bound: Some(Arc::new(callback)),
+            unchecked: Some(callback),
             ..self.infallible()
         }
     }
@@ -144,6 +150,7 @@ impl ScalarFunction {
     pub fn without_bound(&self) -> Self {
         Self {
             bound: None,
+            unchecked: None,
             cannot_error: false,
             ..self.infallible()
         }
@@ -162,6 +169,7 @@ impl ScalarFunction {
             cannot_error: self.cannot_error,
             random: self.random.clone(),
             bound: self.bound.clone(),
+            unchecked: self.unchecked,
             volatile: self.volatile,
         }
     }

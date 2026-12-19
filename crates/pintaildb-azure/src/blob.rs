@@ -77,14 +77,7 @@ impl Container {
         headers: &[(&str, String)],
         body: Bytes,
     ) -> std::result::Result<Response, RequestFailure> {
-        rest::send(
-            method,
-            url,
-            headers,
-            body,
-            &self.account.credential,
-            &self.account.params,
-        )
+        self.account.send(method, url, headers, body)
     }
 
     fn blob_url(&self, blob: &str) -> String {
