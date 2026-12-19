@@ -19,6 +19,8 @@
 #
 # Settings, from the environment or from ~/.config/pintaildb/remote (lines of NAME=value):
 #   PINTAILDB_REMOTE      the build machine, as ssh takes it (user@host or a Host of ~/.ssh/config); empty: run here
+#   PINTAILDB_REMOTE_FALLBACK other addresses of the same machine, separated by spaces (its Wi-Fi address, say): when
+#                         PINTAILDB_REMOTE does not answer, they are tried in order and the first that answers is used
 #   PINTAILDB_REMOTE_JOBS how many compile jobs cargo runs at once there (default 10)
 #   PINTAILDB_REMOTE_PRUNE 0 keeps old copies of test programs there (see below); default 1 deletes them
 #   PINTAILDB_REMOTE_MIN_FREE_GB the free space kept on the disk of the copies there, in GB (default 30; 0: no check). With
@@ -40,8 +42,9 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}/pintaildb/remote"
 if [ -f "$config" ]; then
     while IFS='=' read -r name value; do
         case "$name" in
-            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS | PINTAILDB_REMOTE_PRUNE \
-                | PINTAILDB_REMOTE_MIN_FREE_GB | PINTAILDB_REMOTE_MIN_FREE_MEM_GB | PINTAILDB_REMOTE_MEM_WAIT)
+            PINTAILDB_REMOTE | PINTAILDB_REMOTE_FALLBACK | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS \
+                | PINTAILDB_REMOTE_PRUNE | PINTAILDB_REMOTE_MIN_FREE_GB | PINTAILDB_REMOTE_MIN_FREE_MEM_GB \
+                | PINTAILDB_REMOTE_MEM_WAIT)
                 # the environment wins over the file
                 [ -z "${!name+set}" ] && export "$name=$value" ;;
         esac
@@ -56,6 +59,20 @@ parent="$(dirname "$root")"
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=30)
 
 say() { echo "remote.sh: $*" >&2; }
+# Sets `host` to the first address of the build machine that answers: PINTAILDB_REMOTE, then those of
+# PINTAILDB_REMOTE_FALLBACK. Everything after it, rsync too, uses that address.
+find_host() {
+    local address
+    # unquoted: a list separated by spaces
+    for address in "$host" ${PINTAILDB_REMOTE_FALLBACK:-}; do
+        if ssh "${ssh_options[@]}" "$address" true 2>/dev/null; then
+            [ "$address" = "$host" ] || say "$host does not answer, using $address"
+            host="$address"
+            return 0
+        fi
+    done
+    return 1
+}
 # Whether commands go to the build machine: it is set and answers, and the copies' folder can be there. When not, `why`
 # says why.
 why=
@@ -67,7 +84,10 @@ reachable() {
     esac
     local parent_dir
     parent_dir="$(dirname "$base")"
-    if ! ssh "${ssh_options[@]}" "$host" true 2>/dev/null; then why="$host does not answer"; return 1; fi
+    if ! find_host; then
+        why="$host does not answer${PINTAILDB_REMOTE_FALLBACK:+, nor does $PINTAILDB_REMOTE_FALLBACK}"
+        return 1
+    fi
     if ! ssh "${ssh_options[@]}" "$host" "test -d $(printf %q "$parent_dir") && mkdir -p $(printf %q "$base")"; then
         why="$parent_dir is missing on $host, or $base cannot be made there"
         return 1
