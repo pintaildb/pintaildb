@@ -305,9 +305,7 @@ impl SharedGroups {
         if let Some(mut table) = table {
             let blocks = std::mem::take(&mut *waiting.lock()).blocks;
             let before = table.bytes();
-            for block in &blocks {
-                table.add(block);
-            }
+            table.add_all(&blocks);
             self.bytes.fetch_add(table.bytes() - before, Ordering::Relaxed);
             drop(table);
             rows.keep_spare(blocks);
@@ -387,9 +385,7 @@ pub(super) struct FinishedPartition {
 impl FinishedPartition {
     pub fn into_table(self) -> KeyTable {
         let mut table = self.table;
-        for block in self.waiting {
-            table.add(&block);
-        }
+        table.add_all(&self.waiting);
         table
     }
 }

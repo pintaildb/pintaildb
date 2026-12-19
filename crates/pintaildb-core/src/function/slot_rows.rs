@@ -791,6 +791,18 @@ impl Keys {
         self.shape.hash(|word| self.words[word][row])
     }
 
+    /// Asks for the bytes of the long texts in the key of row `row`, which are among `texts`.
+    #[inline(always)]
+    fn prefetch_texts(&self, row: usize, texts: &[&[u8]]) {
+        let columns = self.shape.kinds.iter().zip(&self.shape.starts);
+        for (_, &at) in columns.filter(|(kind, _)| **kind == KeyKind::Text) {
+            let word = self.words[at + 1][row];
+            if text_place(word).is_some() {
+                pintaildb_common::prefetch(texts[(word >> 32) as usize]);
+            }
+        }
+    }
+
     /// By word, that of each row.
     pub fn columns(&self) -> impl Iterator<Item = &[u64]> {
         self.words.iter().map(Vec::as_slice)
@@ -1050,10 +1062,37 @@ impl KeyTable {
         self.rows.takes(lists)
     }
 
+    /// Adds the rows of `blocks`.
+    pub fn add_all(&mut self, blocks: &[RowBlock]) {
+        for (at, block) in blocks.iter().enumerate() {
+            // the first rows of a block have none before them in it that could ask for their slots
+            if let Some(next) = blocks.get(at + 1) {
+                let width = self.row_width(next);
+                for row in next.words.chunks_exact(width).take(AHEAD) {
+                    self.prefetch(self.shape.hash(|word| row[word]));
+                }
+            }
+            self.add(block);
+        }
+    }
+
+    /// Asks for the slot of a key with the hash `hash`.
+    #[inline(always)]
+    fn prefetch(&self, hash: u64) {
+        let stride = self.rows.stride;
+        let last = self.rows.words.len() / stride - 1;
+        pintaildb_common::prefetch(&self.rows.words[(hash as usize >> 8 & last) * stride]);
+    }
+
+    /// How many words a row of `block` has.
+    fn row_width(&self, block: &RowBlock) -> usize {
+        let values = self.rows.cells.iter().filter(|cell| cell.kind != CellKind::Count);
+        self.shape.words + values.count() + usize::from(block.nulls)
+    }
+
     /// Adds the rows of `block`.
     pub fn add(&mut self, block: &RowBlock) {
-        let values = self.rows.cells.iter().filter(|cell| cell.kind != CellKind::Count);
-        let width = self.shape.words + values.count() + usize::from(block.nulls);
+        let width = self.row_width(block);
         for rows in block.words.chunks(BLOCK * width) {
             self.reserve(rows.len() / width);
             if block.nulls {
@@ -1170,7 +1209,11 @@ impl KeyTable {
         let mut bytes = Vec::new();
         let mut targets = Vec::with_capacity(groups.len());
         self.ids.clear();
-        for &group in groups {
+        for (at, &group) in groups.iter().enumerate() {
+            if let Some(&next) = groups.get(at + AHEAD) {
+                self.prefetch(keys.hash(next as usize));
+                keys.prefetch_texts(next as usize, texts);
+            }
             for (word, column) in key.iter_mut().zip(&keys.words) {
                 *word = column[group as usize];
             }
