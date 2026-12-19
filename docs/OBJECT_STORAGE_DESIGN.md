@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780, and its requests in EXPLAIN ANALYZE in phase 786, those over HTTP and to S3 in phase 787. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -418,6 +418,21 @@ longer sends a HEAD each time.
   - a completion that fails twice and then succeeds;
   - a completion that keeps failing, with C++'s error and the upload aborted.
 
+**Done, phase 787:** the `HTTPFS HTTP Stats` box of requests over HTTP and to S3, as `HTTPState` writes it.
+- `HttpFileSystem::params_for` takes the connection's counters (`FileOpener::http_state`), and `request_with_retries`
+  adds each attempt to them, redirects as part of it, as C++'s curl client does. A HEAD adds no bytes, unlike Azure's.
+- No setting turns it on: a connection's analyzed plans have the box from its first HTTP or S3 request on, zeros included.
+- Not in it: requests to Azure, though httpfs's client sends them, and those of the AWS credential chain.
+- Test: `an_analyzed_plan_shows_the_requests_to_http_and_s3` (`crates/pintaildb/tests/s3.rs`), against what the server saw.
+
+**Done, phase 786:** `azure_http_stats` shows a statement's Azure requests in its analyzed plan, as `AzureHTTPState` does.
+- The counters (`HttpCounters`) are the connection's, reached through `FileOpener::azure_http_state` and set to 0 as each
+  statement starts. `rest::send` adds to them: a request once, whatever its retries, and not those for tokens.
+- As in C++: a HEAD adds its blob's `Content-Length` to the bytes received, a PATCH (ADLS Gen2) is not among the counts,
+  and once a connection has counted, every later analyzed plan has the box.
+- EXPLAIN ANALYZE here binds the statement twice, so requests that binding sends and no cache keeps count twice: they are
+  sent twice. With the caches at their defaults the second binding finds the file's metadata.
+
 **Done, phase 780:** Azure requests through an HTTP proxy, and in the HTTP log, as the azure extension has them.
 - The proxy is the secret's `http_proxy`, else `HTTP_PROXY`; without a secret `azure_http_proxy`, which starts as
   `HTTP_PROXY`. It is read as curl reads it: credentials in the address, port 1080 where there is none. Only `http://`
@@ -427,7 +442,6 @@ longer sends a HEAD each time.
   other requests have (`duration_us`, `request_body_length`), and one without an answer says why, where C++ has NULL.
 - Token requests take the proxy and are not logged, as in C++. A managed identity's go to the machine's own endpoint
   without the proxy; C++ gives them to it.
-- Left: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure_http_stats`).
 - Tests: `requests_go_through_the_proxy_of_the_settings_or_the_secret` and
   `requests_are_logged_without_what_the_azure_settings_hide` (`crates/pintaildb/tests/azure.rs`). The extension's own test
   files were not run: they need squid and Azurite.
@@ -821,7 +835,7 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
   - No HTTP proxy: an `azure_http_proxy` setting or a secret's `http_proxy` is a "not supported yet" error.
     `pintaildb-httpfs`'s client has no proxy support to reuse. The `test/sql/proxy` files need squid besides. (Done in
     phase 780.)
-  - No `Azure HTTP Stats` in EXPLAIN ANALYZE, and no HTTP logging (done in phase 780): pintail's profiler and log have no
+  - No `Azure HTTP Stats` in EXPLAIN ANALYZE (done in phase 786), and no HTTP logging (done in phase 780): pintail's profiler and log have no
     hook for a file system's requests yet (`azure.test:51`, `azure_etag.test`, `http.test`, `fs_logs.test`,
     `http_log_redaction.test`).
   - `INSTALL 'az://…'` (`azure_vfs_ops.test`) is not ported: PintailDB has its own extension system (Phase 14).

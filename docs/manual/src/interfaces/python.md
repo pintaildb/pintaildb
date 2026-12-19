@@ -328,6 +328,7 @@ pintaildb.notebook()                            # the default connection's datab
 | `port` | the port to listen on, on 127.0.0.1 (default 8765; a free one when that is taken) |
 | `open_browser` | `False`: don't open a browser; use `nb.url` |
 | `read_only` | open the database file read-only (`pintaildb.notebook` only) |
+| `no_stop` | `True`: the page can't stop the notebook, for one that others use too; your program still can |
 | `connection` | the connection whose database to use (`pintaildb.notebook` only) |
 
 The notebook stops with `nb.stop()`, with **Stop the notebook server…** in the page's **⋯** menu, at the end of a `with`

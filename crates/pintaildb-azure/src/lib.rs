@@ -9,8 +9,7 @@
 //! settings are [`SETTINGS`].
 //!
 //! Differences from C++: no read buffer (reads are positional, as every remote file system's here),
-//! `azure_read_buffer_size` and `azure_context_caching` are accepted and do nothing; no `azure_http_stats` in EXPLAIN
-//! ANALYZE; a proxy is an `http://` one, and a managed identity's endpoint, which is the machine's own, is asked without
+//! `azure_read_buffer_size` and `azure_context_caching` are accepted and do nothing; a proxy is an `http://` one, and a managed identity's endpoint, which is the machine's own, is asked without
 //! it; a bearer token is sent over TLS, or to this machine (C++: TLS only).
 
 #![forbid(unsafe_code)]
@@ -80,7 +79,7 @@ pub const SETTINGS: &[Setting] = &[
         name: "azure_http_stats",
         ty: "BOOLEAN",
         default: Some("false"),
-        description: "Accepted for compatibility; has no effect.",
+        description: "Whether `EXPLAIN ANALYZE` and the query tree profile show the number of requests sent to Azure and their size.",
     },
     Setting {
         name: "azure_http_logging",
