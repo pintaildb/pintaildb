@@ -1,79 +1,106 @@
-//! Whether workers see the objects of a store, or the files of a web server, as the coordinator does. Each process
-//! reads them with credentials and settings of its own, so the same path may be refused to one of them, or name an
-//! object of another store. Before a query goes to the workers, each opens a file of every place that it reads
-//! ([`samples`]), and what it finds must be the version the coordinator's statement sees ([`same`]).
+//! The rights that workers read remote files with. A worker has no credentials: the coordinator signs a URL for each
+//! file with those of the session whose query it is ([`grants`]), which reads that file only, for [`GRANTED_FOR`], and
+//! gives it to the workers that read the file. So the store lets the query read there what it may read here.
+//!
+//! Before a query goes to the workers, each opens a file of every host it reads ([`crate::wire::LOOK`]), as a worker
+//! may be where the store cannot be reached, or where its name is another server's; what it finds must be the version
+//! the coordinator sees ([`same`]).
 
-use crate::wire::Seen;
-use pintaildb_common::file_system::{FileSystem, OpenFlags, has_glob, is_remote};
-use pintaildb_core::execution::file_system::{file_system, opener};
-use std::collections::BTreeMap;
+use crate::wire::{Grant, Seen};
+use pintaildb_common::Result;
+use pintaildb_common::file_system::{FileSeen, FileSystem, ReadGrant, VirtualFileSystem, is_remote};
+use pintaildb_core::execution::file_system::{StatementFiles, file_system, opener};
+use pintaildb_httpfs::GrantedFiles;
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
-/// The types of the secrets that files are read with.
-const SECRET_TYPES: [&str; 7] = ["s3", "r2", "gcs", "aws", "azure", "http", "huggingface"];
+/// How long a right to read a file is good for. Those of a query that runs longer are renewed.
+pub(crate) const GRANTED_FOR: Duration = Duration::from_secs(15 * 60);
 
-/// The place of a remote path: its scheme, and its bucket, container or host.
-fn place(path: &str) -> &str {
-    let authority = path.find("://").map_or(0, |at| at + 3);
-    path[authority..].find('/').map_or(path, |at| &path[..authority + at])
+/// The remote files of `paths`, each once.
+pub(crate) fn remote<'a>(paths: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let files: BTreeSet<&String> = paths.filter(|path| is_remote(path)).collect();
+    files.into_iter().cloned().collect()
 }
 
-/// A file of each place that the remote ones of `paths` are in, by place: the first. None where a path is still a
-/// pattern.
-pub(crate) fn samples<'a>(paths: impl Iterator<Item = &'a String>) -> Option<BTreeMap<&'a str, &'a str>> {
-    let mut samples = BTreeMap::new();
-    for path in paths.filter(|path| is_remote(path)) {
-        // a `?` starts the query of a URL
-        let web = path.get(..4).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"));
-        if if web { path.contains('*') } else { has_glob(path) } {
-            return None;
-        }
-        samples.entry(place(path)).or_insert(path.as_str());
-    }
-    Some(samples)
+/// The rights of this thread's statement to read each of `paths`, for `lifetime`; None where it can't pass them on
+/// ([`FileSystem::read_grants`]).
+pub(crate) fn grants(paths: &[String], lifetime: Duration, look: bool) -> Result<Option<Vec<ReadGrant>>> {
+    file_system().read_grants(paths, lifetime, look, &*opener())
 }
 
-/// Whether this thread's statement reads all of each place with one secret, or none: what a worker finds of one file
-/// says nothing of another that has credentials of its own.
-pub(crate) fn one_secret_each<'a>(paths: impl Iterator<Item = &'a String>) -> bool {
-    let opener = opener();
-    let mut secrets: BTreeMap<&str, Option<String>> = BTreeMap::new();
-    let mut last = "";
-    for path in paths.filter(|path| is_remote(path)) {
-        // the files of a directory come one after the other
-        let directory = path.rfind('/').map_or(path.as_str(), |at| &path[..at]);
-        if directory == last {
-            continue;
-        }
-        last = directory;
-        let Ok(secret) = opener.secret(path, &SECRET_TYPES) else {
-            return false;
-        };
-        let secret = secret.map(|secret| secret.name);
-        if *secrets.entry(place(path)).or_insert_with(|| secret.clone()) != secret {
-            return false;
+impl From<&ReadGrant> for Grant {
+    fn from(grant: &ReadGrant) -> Self {
+        Self {
+            path: grant.path.clone(),
+            get: grant.get.clone(),
+            // most often the same but for the signature; a web file has none
+            head: if grant.head == grant.get {
+                String::new()
+            } else {
+                grant.head.clone()
+            },
         }
     }
-    true
 }
 
-/// What this thread's statement finds of the remote file `path`.
-pub(crate) fn look(path: &str) -> Seen {
-    let found = || {
-        let file = file_system().open(path, OpenFlags::READ, &*opener())?;
-        Ok::<_, pintaildb_common::Error>(Seen {
-            size: file.size()?,
-            version: file.version_tag()?,
-            last_modified: file.last_modified()?,
+impl From<Grant> for ReadGrant {
+    fn from(Grant { path, get, head }: Grant) -> Self {
+        Self {
+            path,
+            head: if head.is_empty() { get.clone() } else { head },
+            get,
+            seen: None,
+        }
+    }
+}
+
+impl From<FileSeen> for Seen {
+    fn from(seen: FileSeen) -> Self {
+        Self {
+            size: seen.size,
+            version: seen.version,
+            last_modified: seen.last_modified,
             error: String::new(),
-        })
-    };
-    found().unwrap_or_else(|error| Seen {
-        error: match error.message.lines().next() {
-            Some(line) if !line.is_empty() => line.to_string(),
-            _ => "it cannot be opened".to_string(),
-        },
-        ..Seen::default()
+        }
+    }
+}
+
+/// The files of a run on a worker: those of this machine, and the remote ones it was granted.
+pub(crate) fn granted_files(files: StatementFiles, granted: Arc<GrantedFiles>) -> Result<StatementFiles> {
+    let file_system = VirtualFileSystem::new();
+    file_system.register(granted)?;
+    Ok(StatementFiles {
+        file_system: Arc::new(file_system),
+        ..files
     })
+}
+
+/// The server of a URL: its scheme and authority.
+pub(crate) fn server(url: &str) -> &str {
+    let authority = url.find("://").map_or(0, |at| at + 3);
+    url[authority..]
+        .find(['/', '?'])
+        .map_or(url, |at| &url[..authority + at])
+}
+
+/// Whether the server of `url` is named by an address that each machine has for itself: on another, it is another
+/// server, such as the one that gives a cloud machine its own credentials.
+pub(crate) fn of_this_machine(url: &str) -> bool {
+    let server = server(url);
+    let authority = server.split_once("://").map_or(server, |(_, authority)| authority);
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    match host.parse::<IpAddr>().map(|address| address.to_canonical()) {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified(),
+        Err(_) => name == "localhost" || name.ends_with(".localhost"),
+    }
 }
 
 /// Whether `one` and `other` are surely the same version of a file. Without a version tag or a time there is no
@@ -92,28 +119,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_place_is_a_bucket_or_a_host() {
-        assert_eq!(place("s3://bucket/dir/a.parquet"), "s3://bucket");
-        assert_eq!(place("https://host:8080/a?b=/c"), "https://host:8080");
-        assert_eq!(place("s3://bucket"), "s3://bucket");
-        let paths = [
-            "s3://a/1.csv",
-            "/local.csv",
-            "s3://a/2.csv",
-            "s3://b/3.csv",
-            "https://h/x?y=1",
-        ]
-        .map(str::to_string);
-        let found = samples(paths.iter()).unwrap();
-        assert_eq!(
-            found.into_iter().collect::<Vec<_>>(),
-            [
-                ("https://h", "https://h/x?y=1"),
-                ("s3://a", "s3://a/1.csv"),
-                ("s3://b", "s3://b/3.csv")
-            ]
-        );
-        assert!(samples(["s3://a/*.csv".to_string()].iter()).is_none());
+    fn addresses_each_machine_has_are_told() {
+        assert_eq!(server("https://host:8080/a?b=/c"), "https://host:8080");
+        assert_eq!(server("http://host?b=/c"), "http://host");
+        for url in [
+            "http://127.0.0.1:9000/b/k?X=1",
+            "http://LOCALHOST./a",
+            "http://s3.localhost:4566/a",
+            "http://[::1]:80/a",
+            "http://[::ffff:127.0.0.1]/a",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fe80::1]/a",
+            "http://0.0.0.0/a",
+        ] {
+            assert!(of_this_machine(url), "{url}");
+        }
+        for url in [
+            "https://b.s3.eu-west-1.amazonaws.com/k",
+            "http://192.168.1.4:9000/b/k",
+            "https://localhost.example.com/a",
+        ] {
+            assert!(!of_this_machine(url), "{url}");
+        }
     }
 
     #[test]

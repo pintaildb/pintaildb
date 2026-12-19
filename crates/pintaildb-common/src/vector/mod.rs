@@ -1,6 +1,7 @@
 // Ported from cpp-baseline/src/common/types/vector.cpp and cpp-baseline/src/include/pintaildb/common/types/vector.hpp
 // @ rust-port-baseline
 
+mod bit_lookup;
 mod buffer;
 mod cache;
 mod chunk;
@@ -10,6 +11,7 @@ mod gather;
 mod selection;
 mod validity;
 
+pub use bit_lookup::{bitmap_mask, bitmap_masks};
 pub use buffer::StringBuffer;
 pub use cache::VectorCache;
 pub use chunk::DataChunk;

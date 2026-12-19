@@ -99,6 +99,10 @@ pub struct Behaviour {
     /// a GET with a range gets a 206 with the first half of what it asked for, with no ETag and its conditions
     /// (`If-Match`) not checked, as a proxy that mangles ranges sends it; a GET without a range is answered as ever
     pub short_ranges: AtomicBool,
+    /// each GET of a file waits this long before it is answered
+    pub get_delay_ms: AtomicUsize,
+    /// the requests with a signature in the URL (presigned) that were let through
+    pub presigned: AtomicUsize,
     /// the next this many requests get 503
     pub fail_next: AtomicUsize,
     /// requests by method
@@ -162,7 +166,12 @@ pub struct TestServer {
 
 impl TestServer {
     pub fn start() -> Self {
-        Self::start_with(None)
+        Self::start_with("127.0.0.1", None)
+    }
+
+    /// A server at `address` of this machine.
+    pub fn start_at(address: &str) -> Self {
+        Self::start_with(address, None)
     }
 
     /// A server that speaks TLS, with a certificate [`TEST_CA_PEM`] issued.
@@ -180,11 +189,11 @@ impl TestServer {
             .with_no_client_auth()
             .with_single_cert(certificates, key)
             .expect("the test certificate and key");
-        Self::start_with(Some(Arc::new(config)))
+        Self::start_with("127.0.0.1", Some(Arc::new(config)))
     }
 
-    fn start_with(tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    fn start_with(address: &str, tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>) -> Self {
+        let listener = TcpListener::bind((address, 0)).expect("a port");
         let port = listener.local_addr().unwrap().port();
         let server = Self {
             port,
@@ -331,6 +340,10 @@ impl TestServer {
                             generation_match: header("x-goog-if-generation-match"),
                             version_id,
                         };
+                        if !head {
+                            let delay = self.behaviour.get_delay_ms.load(Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(delay as u64));
+                        }
                         self.answer(head, &percent_decode(file), range, &conditions)
                     }
                 },
@@ -375,6 +388,59 @@ impl TestServer {
         };
         let refuse = || Some(Self::s3_error("403 Forbidden", "SignatureDoesNotMatch", "", ""));
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let hmac = |key: &[u8], data: &str| {
+            ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data.as_bytes())
+                .as_ref()
+                .to_vec()
+        };
+        if target.contains("X-Amz-Signature=") {
+            let (path, query) = target.split_once('?')?;
+            let (signature, mut query): (Vec<&str>, Vec<&str>) =
+                query.split('&').partition(|p| p.starts_with("X-Amz-Signature="));
+            query.sort_unstable();
+            let parameter = |name: &str| {
+                let found = query.iter().find_map(|p| p.strip_prefix(&format!("{name}=")));
+                found.map(percent_decode).unwrap_or_default()
+            };
+            let credential = parameter("X-Amz-Credential");
+            let Some((key_id, scope)) = credential.split_once('/') else {
+                return refuse();
+            };
+            let parts: Vec<&str> = scope.split('/').collect();
+            if key_id != credentials.key_id || parts.len() != 4 || parts[1] != credentials.region {
+                return refuse();
+            }
+            let canonical = format!(
+                "{method}\n{path}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
+                query.join("&"),
+                header("host")
+            );
+            let hash = hex(ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes()).as_ref());
+            let signed_at = parameter("X-Amz-Date");
+            let mut key = hmac(format!("AWS4{}", credentials.secret).as_bytes(), parts[0]);
+            for part in &parts[1..] {
+                key = hmac(&key, part);
+            }
+            let expected = hex(&hmac(&key, &format!("AWS4-HMAC-SHA256\n{signed_at}\n{scope}\n{hash}")));
+            if signature != [format!("X-Amz-Signature={expected}")] {
+                return refuse();
+            }
+            let seconds = |stamp: &str| {
+                let at = |from: usize, to: usize| stamp.get(from..to).and_then(|n| n.parse::<u64>().ok());
+                Some((
+                    stamp.get(..8)?.to_string(),
+                    at(9, 11)? * 3600 + at(11, 13)? * 60 + at(13, 15)?,
+                ))
+            };
+            let lifetime = parameter("X-Amz-Expires").parse::<u64>().unwrap_or(0);
+            let (then, now) = (seconds(&signed_at)?, seconds(&crate::s3::auth::now_stamps().1)?);
+            // over midnight, the day is not compared
+            if then.0 == now.0 && now.1 > then.1 + lifetime {
+                return Some(Self::s3_error("403 Forbidden", "AccessDenied", "", ""));
+            }
+            self.behaviour.presigned.fetch_add(1, Ordering::SeqCst);
+            return None;
+        }
         if header("x-amz-content-sha256") != hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
             return Some(Self::s3_error("400 Bad Request", "XAmzContentSHA256Mismatch", "", ""));
         }
@@ -415,11 +481,6 @@ impl TestServer {
             canonical += &format!("\n{name}:{}", value.join(" "));
         }
         canonical += &format!("\n\n{signed}\n{}", header("x-amz-content-sha256"));
-        let hmac = |key: &[u8], data: &str| {
-            ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data.as_bytes())
-                .as_ref()
-                .to_vec()
-        };
         let hash = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
         let string_to_sign = format!(
             "AWS4-HMAC-SHA256\n{}\n{}\n{}",

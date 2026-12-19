@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -319,7 +319,7 @@ a credentials file, checks its metrics and shutdown, `allow_remote_paths = false
 `tools/s3_acceptance/run.sh` runs the checks of §5 against MinIO (the image must be local; `--pull never`) and C++:
 Parquet and a glob from `s3://`, ATTACH of C++'s file, a multipart COPY that C++ reads back, and the server serving
 C++'s database with its metrics. Left: `[s3]` covers S3 only (no `[gcs]`/`[r2]` sections; their URLs work with `endpoint`); keys are read when a
-database opens, so rotated session tokens need a restart.
+database opens, so rotated session tokens need a restart (done in phase 770).
 
 **Done, acceptance (phase 329):** `tools/s3_acceptance/run.sh` passes against MinIO built from source
 (`RELEASE.2025-10-15T17-29-55Z`; the script runs the binary at `$MINIO`, or a local Docker image given as its
@@ -417,6 +417,55 @@ longer sends a HEAD each time.
   - a read that keeps timing out, with C++'s error;
   - a completion that fails twice and then succeeds;
   - a completion that keeps failing, with C++'s error and the upload aborted.
+
+**Done, phase 780:** Azure requests through an HTTP proxy, and in the HTTP log, as the azure extension has them.
+- The proxy is the secret's `http_proxy`, else `HTTP_PROXY`; without a secret `azure_http_proxy`, which starts as
+  `HTTP_PROXY`. It is read as curl reads it: credentials in the address, port 1080 where there is none. Only `http://`
+  proxies are taken; an error names the proxy without its credentials.
+- `HttpParams::log_redaction` replaces `redact_http_logs` for a request: the named URL parameters and headers are
+  `REDACTED`, and header names are in lower case, as `HttpLoggingPolicy` writes them. An entry keeps the fields that
+  other requests have (`duration_us`, `request_body_length`), and one without an answer says why, where C++ has NULL.
+- Token requests take the proxy and are not logged, as in C++. A managed identity's go to the machine's own endpoint
+  without the proxy; C++ gives them to it.
+- Left: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure_http_stats`).
+- Tests: `requests_go_through_the_proxy_of_the_settings_or_the_secret` and
+  `requests_are_logged_without_what_the_azure_settings_hide` (`crates/pintaildb/tests/azure.rs`). The extension's own test
+  files were not run: they need squid and Azurite.
+
+**Done, phase 774:** the server's sections for the other stores: `[r2]`, `[gcs]` and `[azure]`.
+- `RemoteAccess` (`pintaildb-main`) is what a remote database's file is read with: settings, a secret, and what gives the
+  secret anew. `FixedOpener` hands the secret to its own file system alone. R2, Google Cloud Storage and Azure need a
+  secret, as they take an endpoint, a bearer token or a provider from nothing else.
+- `Config::remote_access` picks the section by the path's scheme. `r2://` and `gs://` without one go on with `[s3]`, as
+  before. A section's secret has all the keys there are, empty ones too, so nothing comes from `AWS_*` variables.
+- An Azure account's credential is replaced when Azure answers 401 or 403, or gives no token for it
+  (`Account::send` in `pintaildb-azure`); C++ does not do this. The account's URL stays as it was.
+- `allow_remote_paths = false` did not disable the two Azure file systems; it does now.
+- A credentials file that is not valid TOML is reported by line, as the parser's message quotes it, keys and all. A
+  client is told only to look in the server's log.
+- Left: R2 and Google Cloud Storage keys have no source but the file; one section per store, so all its databases share
+  an account. Real accounts have not been tried.
+- Tests, in `postgres_clients.rs`: `r2_and_gcs_databases_are_read_with_the_keys_of_their_own_sections`,
+  `azure_databases_are_read_with_the_credentials_of_their_section`,
+  `a_client_is_not_told_what_is_wrong_with_the_credentials_file` and
+  `the_sections_of_the_object_stores_are_checked_at_start`.
+
+**Done, phase 770:** the server goes on with the keys that replace its own (`[s3]` `credentials_file`), without a restart.
+- `FixedOpener` (`pintaildb-main`), which opens a server's remote database, has a `secret_refresher`, so the refresh of
+  phase 375 works for it: a request refused with a 401, 403 or an expired token's 400 asks for the keys as they are
+  now, and is sent once more if they changed. The file's handle keeps the new ones.
+- The refreshed keys always have a session token, an empty one where there is none: what a secret lacks is taken from
+  the settings the file was opened with, which would send the old key's token with the new key.
+- The server (`refresh` in `config.rs`) reads the credentials file again, with the check of its mode. If that fails the
+  client gets S3's refusal, and the reason goes to the log (`pintaildb_server::object_store` since phase 774), once for each change, as it names
+  a file of the server.
+- `Database::open_remote_with` (phase 774) is the same for Rust programs.
+- A read-only open that the store refuses now fails with its error, as in C++; it said "database does not exist", which
+  is only for a 404.
+- Left: keys of the environment stay as they were at the start, and the server cannot get keys itself (an instance's
+  or container's role, SSO), as a `credential_chain` secret does. Secrets in a worker's `--init` file are not read again.
+- Tests: `an_open_remote_database_takes_new_keys_when_s3_refuses_its_own` (`crates/pintaildb/tests/s3.rs`) and
+  `a_remote_database_is_read_on_with_the_keys_that_replace_its_own` (`postgres_clients.rs`).
 
 **Done, phase 760:** the disk cache's limit holds for all processes that use its folder together. Before, each counted
 the folder once and then only its own writes, so several could each fill the limit.
@@ -770,9 +819,10 @@ crate `pintaildb-azure` (a default feature `azure` of `pintaildb-main`, as httpf
     Azurite, give the same output.
 - What differs from C++, and why:
   - No HTTP proxy: an `azure_http_proxy` setting or a secret's `http_proxy` is a "not supported yet" error.
-    `pintaildb-httpfs`'s client has no proxy support to reuse. The `test/sql/proxy` files need squid besides.
-  - No `Azure HTTP Stats` in EXPLAIN ANALYZE, and no HTTP logging: pintail's profiler and log have no hook for a
-    file system's requests yet (`azure.test:51`, `azure_etag.test`, `http.test`, `fs_logs.test`,
+    `pintaildb-httpfs`'s client has no proxy support to reuse. The `test/sql/proxy` files need squid besides. (Done in
+    phase 780.)
+  - No `Azure HTTP Stats` in EXPLAIN ANALYZE, and no HTTP logging (done in phase 780): pintail's profiler and log have no
+    hook for a file system's requests yet (`azure.test:51`, `azure_etag.test`, `http.test`, `fs_logs.test`,
     `http_log_redaction.test`).
   - `INSTALL 'az://…'` (`azure_vfs_ops.test`) is not ported: PintailDB has its own extension system (Phase 14).
   - `azure_read_buffer_size` reads are not buffered across reads of a handle, and `azure_context_caching` keeps

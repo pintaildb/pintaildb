@@ -161,6 +161,35 @@ impl FileSystem for VirtualFileSystem {
         Ok(())
     }
 
+    /// Each file system asked for its own files, in one call.
+    fn read_grants(
+        &self,
+        paths: &[String],
+        lifetime: std::time::Duration,
+        look: bool,
+        opener: &dyn FileOpener,
+    ) -> Result<Option<Vec<super::ReadGrant>>> {
+        let mut by_system: Vec<(Arc<dyn FileSystem>, Vec<usize>)> = Vec::new();
+        for (at, path) in paths.iter().enumerate() {
+            let system = self.find(path)?;
+            match by_system.iter_mut().find(|(found, _)| Arc::ptr_eq(found, &system)) {
+                Some((_, files)) => files.push(at),
+                None => by_system.push((system, vec![at])),
+            }
+        }
+        let mut grants = vec![None; paths.len()];
+        for (system, files) in by_system {
+            let own: Vec<String> = files.iter().map(|&at| paths[at].clone()).collect();
+            let Some(granted) = system.read_grants(&own, lifetime, look, opener)? else {
+                return Ok(None);
+            };
+            for (at, grant) in files.into_iter().zip(granted) {
+                grants[at] = Some(grant);
+            }
+        }
+        Ok(grants.into_iter().collect())
+    }
+
     fn create_directory(&self, path: &str, opener: &dyn FileOpener) -> Result<()> {
         self.find(path)?.create_directory(path, opener)
     }

@@ -1,5 +1,6 @@
 //! The server's configuration: where it listens, where the databases live, and who may log in to which.
 
+use pintaildb_cluster::{SecurityOptions, TlsFiles};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,9 @@ pub struct Config {
     /// Quotas of a database (a tenant), by its name: `[tenants.sales]`. What one leaves out is `[limits]`'s.
     #[serde(default)]
     pub tenants: std::collections::BTreeMap<String, Tenant>,
+    /// Worker processes that run parts of large queries (`pintaildb-server worker`); none without the section.
+    #[serde(default)]
+    pub cluster: Option<Cluster>,
     /// Databases at paths of their own, local or remote (`s3://`, `https://`), in place of `<data_dir>/<name>.db`:
     /// `[[databases]]`.
     #[serde(default)]
@@ -70,6 +74,15 @@ pub struct Config {
     /// How the server reaches S3 for its remote databases; none without the section.
     #[serde(default)]
     pub s3: Option<S3>,
+    /// How `r2://` databases are reached; without it, as `[s3]` says.
+    #[serde(default)]
+    pub r2: Option<R2>,
+    /// How `gs://` and `gcs://` databases are reached; without it, with the keys of `[s3]`.
+    #[serde(default)]
+    pub gcs: Option<Gcs>,
+    /// How `az://`, `azure://` and `abfss://` databases are reached.
+    #[serde(default)]
+    pub azure: Option<Azure>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
@@ -110,12 +123,13 @@ pub struct S3 {
     /// `s3_use_ssl`; true by default
     pub use_ssl: Option<bool>,
     /// A TOML file of `access_key_id`, `secret_access_key` and, optionally, `session_token`, which only its owner
-    /// may read (as 0600). Without one, the environment's keys.
+    /// may read (as 0600). Without one, the environment's keys. It is read again when S3 refuses its keys, so keys
+    /// that expire can be replaced while the server runs.
     pub credentials_file: Option<PathBuf>,
 }
 
 /// The text of the file `path` that `what` names, which holds credentials, so others must not be able to read it.
-pub fn private_file(what: &str, path: &Path) -> Result<String, String> {
+fn private_file(what: &str, path: &Path) -> Result<String, String> {
     let shown = path.display();
     #[cfg(unix)]
     {
@@ -132,6 +146,326 @@ pub fn private_file(what: &str, path: &Path) -> Result<String, String> {
         }
     }
     std::fs::read_to_string(path).map_err(|error| format!("{what} {shown}: {error}"))
+}
+
+/// The TOML file `path` that `what` names, which holds credentials. What is wrong with it is said by its line alone, as
+/// TOML's own message quotes the file.
+fn credentials<T: serde::de::DeserializeOwned>(what: &str, path: &Path) -> Result<T, String> {
+    let text = private_file(what, path)?;
+    toml::from_str(&text).map_err(|error| {
+        let at = error.span().map_or(0, |span| span.start.min(text.len()));
+        let line = text.as_bytes()[..at].iter().filter(|byte| **byte == b'\n').count() + 1;
+        format!(
+            "{what} {}: line {line} is not as expected, or a key is missing",
+            path.display()
+        )
+    })
+}
+
+/// A secret of those of `values` there are.
+fn secret<const N: usize>(
+    secret_type: &str,
+    provider: &str,
+    values: [(&str, Option<String>); N],
+) -> pintaildb::SecretValues {
+    pintaildb::SecretValues {
+        name: format!("the server's {secret_type} credentials"),
+        secret_type: secret_type.to_string(),
+        provider: provider.to_string(),
+        values: values
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_string(), pintaildb::Value::varchar(value?))))
+            .collect(),
+    }
+}
+
+/// What reads the secret of the section `[store]` again, by `read`, when the store refuses the credentials of the
+/// database named `database`. A file that cannot be read, as where it is being replaced, leaves them as they are: the
+/// statement gets the store's refusal, and the log the reason, once.
+fn refresh(
+    store: &'static str,
+    database: &str,
+    read: impl Fn() -> Result<pintaildb::SecretValues, String> + Send + Sync + 'static,
+) -> pintaildb::RemoteSecretRefresh {
+    let database = database.to_string();
+    // what was found the last time, to log what is new
+    let last = std::sync::Mutex::new(read());
+    std::sync::Arc::new(move || {
+        let now = read();
+        let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last != now {
+            match &now {
+                Ok(_) => tracing::info!(
+                    target: "pintaildb_server::object_store",
+                    store,
+                    database = %database,
+                    "the store refused the credentials: read new ones from the credentials file"
+                ),
+                Err(error) => tracing::warn!(
+                    target: "pintaildb_server::object_store",
+                    store,
+                    database = %database,
+                    %error,
+                    "the store refused the credentials, and the credentials file cannot be read"
+                ),
+            }
+            last.clone_from(&now);
+        }
+        now.ok()
+    })
+}
+
+/// How the server reaches Cloudflare R2 (`[r2]`) for its remote databases at `r2://` paths. As for [`S3`], their files
+/// alone are read with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct R2 {
+    /// The account, whose endpoint is `<account_id>.r2.cloudflarestorage.com`.
+    pub account_id: Option<String>,
+    /// The endpoint, in place of `account_id`: one of a jurisdiction (`<account>.eu.r2.cloudflarestorage.com`).
+    pub endpoint: Option<String>,
+    /// Whether it is reached over TLS; true by default.
+    pub use_ssl: Option<bool>,
+    /// A file of the R2 token's keys, as [`S3::credentials_file`]. Without one, requests are not signed.
+    pub credentials_file: Option<PathBuf>,
+}
+
+impl R2 {
+    fn check(&self) -> Result<(), String> {
+        if self.account_id.is_some() == self.endpoint.is_some() {
+            return Err("[r2] needs account_id or endpoint, and not both".into());
+        }
+        self.secret().map(|_| ())
+    }
+
+    fn secret(&self) -> Result<pintaildb::SecretValues, String> {
+        let keys: Option<S3Keys> = (self.credentials_file.as_deref())
+            .map(|path| credentials("r2.credentials_file", path))
+            .transpose()?;
+        let endpoint = (self.endpoint.clone()).or_else(|| {
+            self.account_id
+                .as_ref()
+                .map(|account| format!("{account}.r2.cloudflarestorage.com"))
+        });
+        // all that the environment's AWS_* would otherwise give
+        Ok(secret(
+            "r2",
+            "config",
+            [
+                ("endpoint", endpoint),
+                ("region", Some("auto".into())),
+                ("url_style", Some("path".into())),
+                ("use_ssl", Some(self.use_ssl.unwrap_or(true).to_string())),
+                ("key_id", keys.as_ref().map(|keys| keys.access_key_id.clone())),
+                ("secret", keys.as_ref().map(|keys| keys.secret_access_key.clone())),
+                ("session_token", keys.and_then(|keys| keys.session_token)),
+            ],
+        ))
+    }
+}
+
+/// How the server reaches Google Cloud Storage (`[gcs]`) for its remote databases at `gs://` and `gcs://` paths. As for
+/// [`S3`], their files alone are read with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gcs {
+    /// The endpoint, where it is not `storage.googleapis.com`.
+    pub endpoint: Option<String>,
+    /// Whether it is reached over TLS; true by default.
+    pub use_ssl: Option<bool>,
+    /// The project billed for the requests, of a bucket whose requester pays.
+    pub user_project: Option<String>,
+    /// A file of an HMAC key (`access_key_id` and `secret_access_key`) or an OAuth `bearer_token`, which only its owner
+    /// may read. Without one, requests are not signed. It is read again when the store refuses it.
+    pub credentials_file: Option<PathBuf>,
+}
+
+/// What the `credentials_file` of [`Gcs`] holds.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GcsKeys {
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+    bearer_token: Option<String>,
+}
+
+impl Gcs {
+    fn secret(&self) -> Result<pintaildb::SecretValues, String> {
+        let keys = match &self.credentials_file {
+            None => GcsKeys::default(),
+            Some(path) => {
+                let what = "gcs.credentials_file";
+                let keys: GcsKeys = credentials(what, path)?;
+                let hmac = keys.access_key_id.is_some() && keys.secret_access_key.is_some();
+                let half = keys.access_key_id.is_some() != keys.secret_access_key.is_some();
+                if half || hmac == keys.bearer_token.is_some() {
+                    return Err(format!(
+                        "{what} {} needs access_key_id and secret_access_key, or bearer_token",
+                        path.display()
+                    ));
+                }
+                keys
+            }
+        };
+        Ok(secret(
+            "gcs",
+            "config",
+            [
+                ("endpoint", self.endpoint.clone()),
+                ("region", Some(String::new())),
+                ("url_style", Some("path".into())),
+                ("use_ssl", Some(self.use_ssl.unwrap_or(true).to_string())),
+                ("user_project", self.user_project.clone()),
+                ("key_id", keys.access_key_id),
+                ("secret", keys.secret_access_key),
+                ("bearer_token", keys.bearer_token),
+            ],
+        ))
+    }
+}
+
+/// How the server reaches Azure Storage (`[azure]`) for its remote databases at `az://`, `azure://` and `abfss://`
+/// paths. As for [`S3`], their files alone are read with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Azure {
+    /// The storage account, where neither the path nor a connection string names it.
+    pub account_name: Option<String>,
+    /// The endpoint, where it is not `blob.core.windows.net` (`dfs.core.windows.net` for `abfss://`).
+    pub endpoint: Option<String>,
+    /// Where the server gets tokens by itself: `managed_identity`, `workload_identity`, `env`, `cli` or `default`, or
+    /// several of them, tried in order, with `;` between.
+    pub credential_chain: Option<String>,
+    /// The client ID of a user-assigned managed identity that the server gets tokens as.
+    pub managed_identity_client_id: Option<String>,
+    /// A file of a `connection_string`, an `access_token`, or a service principal's `tenant_id`, `client_id` and
+    /// `client_secret`, which only its owner may read. It is read again when the store refuses it.
+    pub credentials_file: Option<PathBuf>,
+}
+
+/// What the `credentials_file` of [`Azure`] holds.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AzureKeys {
+    connection_string: Option<String>,
+    access_token: Option<String>,
+    tenant_id: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+}
+
+impl Azure {
+    /// The sources of `credential_chain`.
+    const CHAIN: [&str; 5] = ["cli", "workload_identity", "managed_identity", "env", "default"];
+
+    fn check(&self) -> Result<(), String> {
+        let given = [
+            self.credential_chain.is_some(),
+            self.managed_identity_client_id.is_some(),
+            self.credentials_file.is_some(),
+        ];
+        if given.into_iter().filter(|given| *given).count() > 1 {
+            return Err(
+                "[azure] takes one of credential_chain, managed_identity_client_id and credentials_file".into(),
+            );
+        }
+        if let Some(chain) = &self.credential_chain
+            && let Some(unknown) = chain.split(';').find(|source| !Self::CHAIN.contains(source))
+        {
+            return Err(format!(
+                "azure.credential_chain: {unknown:?} is not one of {}",
+                Self::CHAIN.join(", ")
+            ));
+        }
+        self.secret().map(|_| ())
+    }
+
+    fn secret(&self) -> Result<pintaildb::SecretValues, String> {
+        let mut provider = "config";
+        let mut keys = AzureKeys {
+            connection_string: None,
+            access_token: None,
+            tenant_id: None,
+            client_id: None,
+            client_secret: None,
+        };
+        if self.credential_chain.is_some() {
+            provider = "credential_chain";
+        } else if self.managed_identity_client_id.is_some() {
+            provider = "managed_identity";
+            keys.client_id.clone_from(&self.managed_identity_client_id);
+        } else if let Some(path) = &self.credentials_file {
+            let what = "azure.credentials_file";
+            keys = credentials(what, path)?;
+            let principal = [&keys.tenant_id, &keys.client_id, &keys.client_secret].map(|key| key.is_some());
+            provider = match (keys.connection_string.is_some(), keys.access_token.is_some(), principal) {
+                (true, false, [false, false, false]) => "config",
+                (false, true, [false, false, false]) => "access_token",
+                (false, false, [true, true, true]) => "service_principal",
+                _ => {
+                    return Err(format!(
+                        "{what} {} needs connection_string, or access_token, or tenant_id, client_id and client_secret",
+                        path.display()
+                    ));
+                }
+            };
+        }
+        Ok(secret(
+            "azure",
+            provider,
+            [
+                ("account_name", self.account_name.clone()),
+                ("endpoint", self.endpoint.clone()),
+                ("chain", self.credential_chain.clone()),
+                ("connection_string", keys.connection_string),
+                ("access_token", keys.access_token),
+                ("tenant_id", keys.tenant_id),
+                ("client_id", keys.client_id),
+                ("client_secret", keys.client_secret),
+            ],
+        ))
+    }
+}
+
+impl Config {
+    /// What the file of the remote database `entry` is read with: the section of its store, or `[s3]` where that has
+    /// none (an R2 or Google Cloud Storage reached as an S3 with an endpoint of its own).
+    pub fn remote_access(&self, entry: &DatabaseEntry) -> Result<pintaildb::RemoteAccess, String> {
+        let scheme = entry.path.split("://").next().unwrap_or_default().to_ascii_lowercase();
+        let mut access = pintaildb::RemoteAccess::default();
+        match scheme.as_str() {
+            "r2" if self.r2.is_some() => {
+                if let Some(r2) = self.r2.clone() {
+                    access.secret = Some(r2.secret()?);
+                    access.refresh =
+                        (r2.credentials_file.is_some()).then(|| refresh("r2", &entry.name, move || r2.secret()));
+                }
+            }
+            "gs" | "gcs" if self.gcs.is_some() => {
+                if let Some(gcs) = self.gcs.clone() {
+                    access.secret = Some(gcs.secret()?);
+                    access.refresh =
+                        (gcs.credentials_file.is_some()).then(|| refresh("gcs", &entry.name, move || gcs.secret()));
+                }
+            }
+            "az" | "azure" | "abfs" | "abfss" => {
+                if let Some(azure) = self.azure.clone() {
+                    access.secret = Some(azure.secret()?);
+                    access.refresh = (azure.credentials_file.is_some())
+                        .then(|| refresh("azure", &entry.name, move || azure.secret()));
+                }
+            }
+            _ => {
+                if let Some(s3) = self.s3.clone() {
+                    access.settings = s3.settings()?;
+                    // the environment does not change while the server runs
+                    access.refresh =
+                        (s3.credentials_file.is_some()).then(|| refresh("s3", &entry.name, move || s3.secret()));
+                }
+            }
+        }
+        Ok(access)
+    }
 }
 
 /// The keys of [`S3`], as its `credentials_file` holds them.
@@ -169,11 +503,21 @@ impl S3 {
                 },
             );
         };
-        let shown = path.display();
-        let text = private_file("s3.credentials_file", path)?;
-        toml::from_str(&text)
-            .map(Some)
-            .map_err(|error| format!("s3.credentials_file {shown}: {error}"))
+        credentials("s3.credentials_file", path).map(Some)
+    }
+
+    /// The keys as they are now, as a secret.
+    fn secret(&self) -> Result<pintaildb::SecretValues, String> {
+        let keys = self.keys()?;
+        Ok(secret(
+            "s3",
+            "config",
+            [
+                ("key_id", keys.as_ref().map(|keys| keys.access_key_id.clone())),
+                ("secret", keys.as_ref().map(|keys| keys.secret_access_key.clone())),
+                ("session_token", keys.and_then(|keys| keys.session_token)),
+            ],
+        ))
     }
 
     /// The settings a remote database's file is read with: `[s3]` and its keys.
@@ -205,6 +549,66 @@ fn default_shutdown_grace_ms() -> u64 {
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 5433))
+}
+
+/// The `[cluster]` section: the server sends the queries that would take it long to workers, which read their files
+/// with the rights of the session.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cluster {
+    /// Where the workers register. Without `[cluster.tls]`, an address of this machine.
+    #[serde(default = "default_cluster_listen")]
+    pub listen: SocketAddr,
+    /// A file with the secret the workers show, which only its owner may read; without one, the secret is in
+    /// `PINTAILDB_CLUSTER_SECRET`.
+    #[serde(default)]
+    pub secret_file: Option<PathBuf>,
+    /// The TLS between the processes of the cluster, which is not that of the clients.
+    #[serde(default)]
+    pub tls: Option<ClusterTls>,
+    /// A query that the server expects to take longer than this on its own goes to the workers, in milliseconds.
+    #[serde(default = "default_cluster_target_ms")]
+    pub target_ms: u64,
+}
+
+/// The `[cluster.tls]` section, as PEM files: every process of the cluster has a certificate of the cluster's CA.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterTls {
+    /// The CA that signs the certificates of the cluster's processes, and of nothing else.
+    pub ca: PathBuf,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// The name those certificates are for (default: the address each process is called at).
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+fn default_cluster_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 31338))
+}
+
+fn default_cluster_target_ms() -> u64 {
+    1000
+}
+
+/// The environment variable with the secret of a cluster: arguments show in the list of processes.
+pub const CLUSTER_SECRET: &str = "PINTAILDB_CLUSTER_SECRET";
+
+impl Cluster {
+    /// The secret and the TLS of the cluster.
+    pub fn security(&self) -> Result<SecurityOptions, String> {
+        let secret = match &self.secret_file {
+            Some(path) => private_file("cluster.secret_file", path)?.trim().to_string(),
+            None => std::env::var(CLUSTER_SECRET)
+                .map_err(|_| format!("[cluster] needs secret_file, or {CLUSTER_SECRET} in the environment"))?,
+        };
+        let tls = self
+            .tls
+            .clone()
+            .map(|ClusterTls { ca, cert, key, name }| TlsFiles { ca, cert, key, name });
+        Ok(SecurityOptions { secret, tls })
+    }
 }
 
 /// The server's TLS certificate chain and private key, as PEM files.
@@ -730,6 +1134,15 @@ impl Config {
             }
             s3.keys()?;
         }
+        if let Some(r2) = &self.r2 {
+            r2.check()?;
+        }
+        if let Some(gcs) = &self.gcs {
+            gcs.secret()?;
+        }
+        if let Some(azure) = &self.azure {
+            azure.check()?;
+        }
         for (index, user) in self.users.iter().enumerate() {
             if self.users[..index].iter().any(|other| other.name == user.name) {
                 return Err(format!("user {:?} is listed twice", user.name));
@@ -851,6 +1264,30 @@ mod tests {
         let config: Config = toml::from_str("[tls]\ncert = \"a.crt\"\nkey = \"a.key\"").unwrap();
         config.check().unwrap();
         assert!(!config.plaintext);
+    }
+
+    #[test]
+    fn a_cluster_has_a_secret_that_only_the_server_reads() {
+        let config: Config = toml::from_str("plaintext = true\n[cluster]").unwrap();
+        let cluster = config.cluster.unwrap();
+        assert!(cluster.listen.ip().is_loopback() && cluster.target_ms == 1000 && cluster.tls.is_none());
+        let file = std::env::temp_dir().join(format!("pintaildb-cluster-secret-{}", std::process::id()));
+        std::fs::write(&file, "a-secret-of-a-cluster\n").unwrap();
+        let text = format!(
+            "[cluster]\nsecret_file = {file:?}\n[cluster.tls]\nca = \"ca.crt\"\ncert = \"a.crt\"\nkey = \"a.key\""
+        );
+        let cluster = toml::from_str::<Config>(&text).unwrap().cluster.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(cluster.security().unwrap_err().contains("may be read by others"));
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let security = cluster.security().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(security.secret, "a-secret-of-a-cluster");
+        assert_eq!(security.tls.unwrap().ca, PathBuf::from("ca.crt"));
     }
 
     #[test]

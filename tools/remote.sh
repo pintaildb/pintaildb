@@ -19,11 +19,20 @@
 #
 # Settings, from the environment or from ~/.config/pintaildb/remote (lines of NAME=value):
 #   PINTAILDB_REMOTE      the build machine, as ssh takes it (user@host or a Host of ~/.ssh/config); empty: run here
+#   PINTAILDB_REMOTE_FALLBACK other addresses of the same machine, separated by spaces (its Wi-Fi address, say): when
+#                         PINTAILDB_REMOTE does not answer, they are tried in order and the first that answers is used
 #   PINTAILDB_REMOTE_JOBS how many compile jobs cargo runs at once there (default 10)
 #   PINTAILDB_REMOTE_PRUNE 0 keeps old copies of test programs there (see below); default 1 deletes them
 #   PINTAILDB_REMOTE_MIN_FREE_GB the free space kept on the disk of the copies there, in GB (default 30; 0: no check). With
 #                         less, a command is not started there (nor here: the laptop's disk is smaller), and
 #                         tools/disk_guard.sh, running there, stops commands that go on writing to that disk.
+#   PINTAILDB_REMOTE_MIN_FREE_MEM_GB the free memory a command waits for there before it starts, in GB (default 8; 0: no
+#                         wait). Commands that start together are let in one after another, see below.
+#   PINTAILDB_REMOTE_MEM_WAIT how many minutes it waits for that memory (default 30); after them the command is not run,
+#                         and the exit status is 75
+#   PINTAILDB_REMOTE_SLOTS how many commands run there at once (default 2; 0: no limit); others wait for one to end
+#   PINTAILDB_REMOTE_SLOT_WAIT how many minutes a command waits for that (default 120); after them it is not run, and the
+#                         exit status is 75
 #   PINTAILDB_REMOTE_DIR  the folder there that holds the copies, as an absolute path, such as
 #                         /mnt/data/Projects/pintaildb-builds. It has no default, so that nothing lands in the home
 #                         folder there by mistake; it is made if its parent folder exists. When it is not set, or its
@@ -36,8 +45,9 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}/pintaildb/remote"
 if [ -f "$config" ]; then
     while IFS='=' read -r name value; do
         case "$name" in
-            PINTAILDB_REMOTE | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS | PINTAILDB_REMOTE_PRUNE \
-                | PINTAILDB_REMOTE_MIN_FREE_GB)
+            PINTAILDB_REMOTE | PINTAILDB_REMOTE_FALLBACK | PINTAILDB_REMOTE_DIR | PINTAILDB_REMOTE_JOBS \
+                | PINTAILDB_REMOTE_PRUNE | PINTAILDB_REMOTE_MIN_FREE_GB | PINTAILDB_REMOTE_MIN_FREE_MEM_GB \
+                | PINTAILDB_REMOTE_MEM_WAIT | PINTAILDB_REMOTE_SLOTS | PINTAILDB_REMOTE_SLOT_WAIT)
                 # the environment wins over the file
                 [ -z "${!name+set}" ] && export "$name=$value" ;;
         esac
@@ -52,6 +62,20 @@ parent="$(dirname "$root")"
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=30)
 
 say() { echo "remote.sh: $*" >&2; }
+# Sets `host` to the first address of the build machine that answers: PINTAILDB_REMOTE, then those of
+# PINTAILDB_REMOTE_FALLBACK. Everything after it, rsync too, uses that address.
+find_host() {
+    local address
+    # unquoted: a list separated by spaces
+    for address in "$host" ${PINTAILDB_REMOTE_FALLBACK:-}; do
+        if ssh "${ssh_options[@]}" "$address" true 2>/dev/null; then
+            [ "$address" = "$host" ] || say "$host does not answer, using $address"
+            host="$address"
+            return 0
+        fi
+    done
+    return 1
+}
 # Whether commands go to the build machine: it is set and answers, and the copies' folder can be there. When not, `why`
 # says why.
 why=
@@ -63,7 +87,10 @@ reachable() {
     esac
     local parent_dir
     parent_dir="$(dirname "$base")"
-    if ! ssh "${ssh_options[@]}" "$host" true 2>/dev/null; then why="$host does not answer"; return 1; fi
+    if ! find_host; then
+        why="$host does not answer${PINTAILDB_REMOTE_FALLBACK:+, nor does $PINTAILDB_REMOTE_FALLBACK}"
+        return 1
+    fi
     if ! ssh "${ssh_options[@]}" "$host" "test -d $(printf %q "$parent_dir") && mkdir -p $(printf %q "$base")"; then
         why="$parent_dir is missing on $host, or $base cannot be made there"
         return 1
@@ -180,8 +207,89 @@ prune='find target/*/deps target/*/examples -maxdepth 1 -type f -regextype posix
 prune+=" -regex '.*/[A-Za-z0-9_]+-[0-9a-f]{16}' -printf '%T@ %p\n' 2>/dev/null | sort -rn"
 prune+=" | awk '{ n = \$2; sub(/-[0-9a-f]+\$/, \"\", n); if (seen[n]++) print \$2 }' | xargs -r rm -f --"
 [ "${PINTAILDB_REMOTE_PRUNE:-1}" = 0 ] && prune=true
+# Several sessions building at once filled the box's memory, and it restarted twice (2026-12-19). So a command waits there
+# until enough memory is free. A build takes a while to reach its full size, so a command that gets in keeps the lock for
+# 20 s more (or until it ends): the next one then sees the memory it uses. The wait ends when the ssh connection does.
+min_mem="${PINTAILDB_REMOTE_MIN_FREE_MEM_GB:-8}"
+mem_wait="${PINTAILDB_REMOTE_MEM_WAIT:-30}"
+slots="${PINTAILDB_REMOTE_SLOTS:-2}"
+slot_wait="${PINTAILDB_REMOTE_SLOT_WAIT:-120}"
+case "$min_mem$mem_wait$slots$slot_wait" in
+    *[!0-9]*) say "PINTAILDB_REMOTE_MIN_FREE_MEM_GB, _MEM_WAIT, _SLOTS and _SLOT_WAIT take whole numbers"; exit 2 ;;
+esac
+gate=
+# Waiting for free memory was not enough: builds that had started together went on growing, and the kernel ended the
+# desktop there (2026-12-19). So only PINTAILDB_REMOTE_SLOTS commands run at once. Each holds a lock (descriptor 8) on
+# its slot's file until it ends; what it starts does not inherit the lock, so a server left behind cannot keep it.
+[ "$slots" -gt 0 ] && gate='
+parent=$PPID; told=-60; slot=
+while :; do
+    for i in $(seq '"$slots"'); do
+        exec 8>>'"$base"'/.build-slot-$i || exit 1
+        flock -n 8 && { slot=$i; break 2; }
+    done
+    [ "$(ps -o ppid= -p $$ | tr -d " ")" = "$parent" ] || exit 1
+    if [ $SECONDS -ge '"$((slot_wait * 60))"' ]; then
+        echo "remote.sh: gave up after '"$slot_wait"' minutes: '"$slots"' other commands still run there" >&2
+        exit 75
+    fi
+    if [ $((SECONDS - told)) -ge 60 ]; then
+        told=$SECONDS
+        echo "remote.sh: waiting for one of '"$slots"' commands there to end: $(cat '"$base"'/.build-slot-*.who 2>/dev/null | paste -sd, -)" >&2
+    fi
+    sleep 3
+done
+echo '"$(printf %q "$name")"' since $(date +%H:%M) >'"$base"'/.build-slot-$slot.who
+SECONDS=0
+'
+[ "$min_mem" -gt 0 ] && gate+='
+exec 9>>'"$base"'/.memory-lock || exit 1
+parent=$PPID; told=-60
+while :; do
+    free=$(awk "/^MemAvailable:/ { print int(\$2 / 1048576) }" /proc/meminfo)
+    flock -n 9 && { [ "$free" -ge '"$min_mem"' ] && break; flock -u 9; }
+    [ "$(ps -o ppid= -p $$ | tr -d " ")" = "$parent" ] || exit 1
+    if [ $SECONDS -ge '"$((mem_wait * 60))"' ]; then
+        echo "remote.sh: gave up after '"$mem_wait"' minutes with $free GB of memory free there: the command did not run" >&2
+        exit 75
+    fi
+    if [ $((SECONDS - told)) -ge 60 ]; then
+        told=$SECONDS
+        echo "remote.sh: waiting for '"$min_mem"' GB of free memory there, and for commands just started ($free GB free)" >&2
+    fi
+    sleep 3
+done
+sleep 20 </dev/null >/dev/null 2>&1 8>&- & holder=$!
+exec 9>&-
+trap "kill $holder 2>/dev/null" EXIT
+'
+# The command runs in a systemd scope of builds.slice (tools/builds.slice), which caps the memory of all these commands
+# together. At the cap the kernel ends a process of one of them, and OOMPolicy=stop then ends that whole command. sccache's
+# server runs the compilers, so each command has its own, started in its scope: with one server for all, the memory of
+# every build would count for the command that happened to start it. Its own server also takes this copy's path out of the
+# cache key; the server reads that path only when it starts.
+run='
+run=(); events=/dev/null
+if command -v systemd-run >/dev/null && systemctl --user cat builds.slice >/dev/null 2>&1; then
+    run=(systemd-run --user --scope --quiet --collect --slice=builds.slice -p OOMPolicy=stop)
+    events=/sys/fs/cgroup$(systemctl --user show -P ControlGroup builds.slice)/memory.events
+else
+    echo "remote.sh: no builds.slice there (see tools/builds.slice): the memory of builds is not capped" >&2
+fi
+ooms() { awk "/^oom_kill / { n = \$2 } END { print n + 0 }" "$events" 2>/dev/null || echo 0; }
+before=$(ooms)
+export SCCACHE_SERVER_UDS="${XDG_RUNTIME_DIR:-/tmp}/sccache-remote-$$.sock"
+"${run[@]}" bash -c '"$(printf %q "$quoted")"' 8>&-
+status=$?
+[ -S "$SCCACHE_SERVER_UDS" ] && { sccache --stop-server >/dev/null 2>&1; rm -f "$SCCACHE_SERVER_UDS" "$SCCACHE_SERVER_UDS.lock"; }
+if [ $status != 0 ] && [ "$(ooms)" -gt "$before" ]; then
+    echo "remote.sh: builds there reached their memory cap (builds.slice): this command may have been ended by it" >&2
+fi
+'
 ssh "${ssh_options[@]}" "$host" \
-    "bash -lc $(printf %q "cd $copy || exit 1; export $env_vars; $quoted; status=\$?; $prune; exit \$status")"
+    "bash -lc $(printf %q "cd $copy || exit 1; $gate
+export $env_vars; $run
+$prune; exit \$status")"
 status=$?
 if [ "$status" != 0 ] && low_space; then
     say "$base on $host has $free GB free, under $min_free GB: tools/disk_guard.sh there may have stopped the command"

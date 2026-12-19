@@ -192,7 +192,8 @@ Every source file, by module.
 | `execution/result_collection.rs` | `ResultCollection`, `ResultChunks`, `Gatherer`: a materialized result kept in memory or spilled to a temporary file. |
 | `execution/result_stream.rs` | `result_stream`, `ResultSender`, `StreamItem`: streams result chunks to the reader through a bounded channel. |
 | `execution/scan_read_ahead.rs` | `ReadAhead` of scans: `TaskExecutor`, `MemoryGovernor`, `IoTask`, `Job`; reads row groups ahead on async threads within memory and file-descriptor budgets. |
-| `execution/special_joins.rs` | `PhysicalAsOfJoin`, `PhysicalPositionalJoin`, `PhysicalMarkJoin`, `PhysicalDelimJoin`: joins that are not equi-joins on key pairs. |
+| `execution/asof_join.rs` | `PhysicalAsOfJoin`: the build rows sorted by key and order, which threads look the closest row up in. |
+| `execution/special_joins.rs` | `PhysicalPositionalJoin`, `PhysicalMarkJoin`, `PhysicalDelimJoin`: joins that are not equi-joins on key pairs. |
 | `execution/streaming_window.rs` | `PhysicalStreamingWindow` and `is_streaming`: windows over all rows in arrival order, computed as rows pass. |
 | `execution/text_copy.rs` | `PhysicalCopyToFile`: `COPY ... TO` CSV, JSON and BLOB files, whose text is made on several threads and written in order. |
 | `execution/temporary.rs` | `QueryMemory`, `OperatorMemory`, `SpillFile`: per-query memory reservations from the instance's `BufferPool` and spilling to temporary files. |

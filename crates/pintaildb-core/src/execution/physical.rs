@@ -460,7 +460,6 @@ impl PhysicalTableScan {
         first_row: usize,
         count: usize,
     ) -> Option<crate::catalog::ColumnZone> {
-        let vector = first_row / STANDARD_VECTOR_SIZE;
         let fields: &[(usize, crate::planner::logical::PushedExtract)] =
             self.vector_fields().map_or(&[], |(_, fields)| fields);
         let cache = self.vector_zones.get_or_init(|| {
@@ -472,7 +471,7 @@ impl PhysicalTableScan {
             let zones = cache
                 .get(index)?
                 .get_or_init(|| super::zone_map::vector_zones_of(&self.table, *column, Some(extract)));
-            return zones.get(vector).filter(|zone| !zone.unknown).cloned();
+            return super::zone_map::zone_of_rows(zones, first_row, count).map(Cow::into_owned);
         }
         match *self.column_ids.get(index)? {
             COLUMN_IDENTIFIER_ROW_ID => Some(crate::catalog::ColumnZone {
@@ -488,7 +487,7 @@ impl PhysicalTableScan {
                 let zones = cache
                     .get(index)?
                     .get_or_init(|| super::zone_map::vector_zones_of(&self.table, column, extract));
-                zones.get(vector).filter(|zone| !zone.unknown).cloned()
+                super::zone_map::zone_of_rows(zones, first_row, count).map(Cow::into_owned)
             }
         }
     }
@@ -543,9 +542,8 @@ impl PhysicalTableScan {
             Some((op, column, constant)) => {
                 let zone = self
                     .column_zones(column)
-                    .and_then(|zones| zones.get(first_row / STANDARD_VECTOR_SIZE))
-                    .filter(|zone| !zone.unknown);
-                super::zone_map::zone_comparison_fails(op, zone, constant)
+                    .and_then(|zones| super::zone_map::zone_of_rows(zones, first_row, count));
+                super::zone_map::zone_comparison_fails(op, zone.as_deref(), constant)
             }
             None => super::zone_map::never_true(&zone, passes),
         })

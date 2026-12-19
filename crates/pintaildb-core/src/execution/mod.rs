@@ -7,6 +7,7 @@
 //! the calling thread.
 
 pub mod art;
+pub mod asof_join;
 pub mod asof_loop_join;
 pub mod catalog_scan;
 pub mod copy_batch;
@@ -258,13 +259,20 @@ pub fn create_plan(op: LogicalOperator) -> Box<dyn PhysicalOperator> {
 pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
     // with forced exchanges each copy of a join would set the filter from its own partition: they go without
     use crate::optimizer::distribute_cost::{cluster_profile, plan_nodes};
+    let workers = exchange::workers::current();
     match exchange::forced::forced_partitions() {
         // the test mode of forced exchanges: the distributed planner's pass splits all it can
         Some(partitions) => op = crate::optimizer::distribute::distribute(op, partitions),
-        None => match cluster_profile() {
-            // the cost model says on how many nodes, here copies of each fragment in this process
+        None => match cluster_profile().or_else(|| workers.as_ref()?.profile()) {
+            // the cost model says on how many nodes: workers, or without them copies of each fragment in this process
             Some(profile) if op.estimate.is_some() => {
-                let (plan, choice) = plan_nodes(op, &profile);
+                let (plan, choice) = plan_nodes(op, &profile, |plan| match &workers {
+                    // what they can't run goes without exchanges, which would only cost time here
+                    Some(workers) if workers.profile().is_some() => {
+                        exchange::plan::workers_take(workers.as_ref(), plan)
+                    }
+                    _ => true,
+                });
                 op = plan;
                 if choice.nodes == 1 {
                     join_filter::push_join_filters(&mut op);
@@ -277,9 +285,12 @@ pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
 }
 
 /// Whether plans are made for the distributed planner's pass, which needs their estimates written into them before
-/// the column bindings are resolved: with forced exchanges, or when the cost model is on.
+/// the column bindings are resolved: with forced exchanges, or when the cost model is on, as it is for workers that
+/// come with a profile ([`exchange::workers::with_workers`]).
 pub fn distributed_planning() -> bool {
-    exchange::forced::forced_partitions().is_some() || crate::optimizer::distribute_cost::cluster_profile().is_some()
+    exchange::forced::forced_partitions().is_some()
+        || crate::optimizer::distribute_cost::cluster_profile().is_some()
+        || exchange::workers::current().is_some_and(|workers| workers.profile().is_some())
 }
 
 /// The physical plan of `op`, as [`prepare_plan`] left it.
@@ -1254,15 +1265,14 @@ fn physical_of(
             op,
             right,
             predicate,
-        } => Box::new(special_joins::PhysicalAsOfJoin {
+        } => Box::new(asof_join::PhysicalAsOfJoin::new(
             types,
             join_type,
             conditions,
-            inequality: (left, op, right),
+            (left, op, right),
             predicate,
             children,
-            build: Mutex::default(),
-        }),
+        )),
         LogicalOperatorKind::PositionalJoin => special_joins::positional_join(types, children),
         LogicalOperatorKind::MarkJoin {
             conditions, predicate, ..
