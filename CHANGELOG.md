@@ -137,6 +137,10 @@
   PARTITION BY. One thread did before (phase 793).
 - Windows sort faster, and find the partitions and equal rows in the numbers they sorted by, where the keys are short.
   Rows that arrive in the order of the window are not sorted, and pass through it as they came (phase 796).
+- Window frames with a constant offset, such as `ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING`, no longer write it out for
+  each row, which one thread did (phase 798).
+- The sort of a window's rows keeps all threads busy from its start, where the keys are short, and `count` of a column
+  without NULLs no longer copies the column (phase 798).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).

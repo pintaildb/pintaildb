@@ -375,6 +375,10 @@ impl Evaluation<'_> {
 
     /// The positions FILTER lets in, and where `values` says so, only those with a value.
     fn usable(&self, values: bool) -> Usable {
+        let has_nulls = |input: &Vector| !input.validity().all_valid();
+        if self.window.filter.is_none() && !(values && self.input.as_ref().is_some_and(has_nulls)) {
+            return Usable::all(self.rows.len());
+        }
         let mask = self.usable_mask(values);
         Usable::new(self.rows.len(), |position| mask[position])
     }

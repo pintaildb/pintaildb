@@ -70,13 +70,18 @@ pub struct Usable {
 }
 
 impl Usable {
+    /// All of `count` positions.
+    pub fn all(count: usize) -> Self {
+        Self {
+            count,
+            before: Vec::new(),
+            positions: None,
+        }
+    }
+
     pub fn new(count: usize, usable: impl Fn(usize) -> bool) -> Self {
         if (0..count).all(&usable) {
-            return Self {
-                count,
-                before: Vec::new(),
-                positions: None,
-            };
+            return Self::all(count);
         }
         let mut before = Vec::with_capacity(count + 1);
         let mut positions = Vec::with_capacity(count);

@@ -365,3 +365,37 @@ fn dense_rank_takes_no_order_of_its_own() {
         ["3"]
     );
 }
+
+/// An offset that is the same for each row gives the frames of a column with that value.
+#[test]
+fn constant_offsets_are_those_of_a_column() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i, hash(i) AS o, i % 3 AS p, (hash(i + 3) % 100)::BIGINT AS n,
+                CASE WHEN i >= 0 THEN 7 END AS seven FROM range(60000) r(i)",
+        )
+        .unwrap();
+    for threads in [1, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for function in ["first_value(n)", "count(n)", "sum(n)"] {
+            for partition in ["", "PARTITION BY p"] {
+                for unit in ["ROWS", "GROUPS"] {
+                    let mut of = |offset: &str| {
+                        let over =
+                            format!("{partition} ORDER BY o {unit} BETWEEN {offset} PRECEDING AND {offset} FOLLOWING");
+                        let sql =
+                            format!("SELECT bit_xor(hash(i, x)) FROM (SELECT i, {function} OVER ({over}) x FROM t)");
+                        rows(&mut connection, &sql)
+                    };
+                    assert_eq!(of("7"), of("seven"), "{function} {partition} {unit} {threads}");
+                }
+            }
+        }
+    }
+    for (offset, problem) in [("NULL", "cannot be NULL"), ("-1", "cannot be negative")] {
+        let sql = format!("SELECT count(*) OVER (ORDER BY i ROWS {offset} PRECEDING) FROM t");
+        let error = connection.query(&sql).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains(problem), "{error}");
+    }
+}

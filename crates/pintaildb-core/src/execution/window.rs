@@ -21,7 +21,7 @@ use super::ordered_rows::OrderedRows;
 use super::physical::{LocalSinkState, PhysicalOperator, SharedSourceState, SourceState, parallel_expression};
 use super::{temporary, workers};
 use crate::function::aggregates::{AggregateKind, AggregateState, ordered_as_stored, value_key_buffer};
-use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
+use crate::planner::expression::{BoundExpr, BoundExprKind, BoundWindow, WindowFunction};
 use columns::{joined, reordered};
 use frame_index::{morsels, written};
 use parking_lot::Mutex;
@@ -859,7 +859,7 @@ impl Sorted {
                 let rows_inside = bytes <= 12 && u32::try_from(count).is_ok();
                 if rows_inside {
                     let entries;
-                    (entries, in_order) = sorted(count, threads, |row| prefix(row) | row as u128);
+                    (entries, in_order) = sorted(count, threads, |row| prefix(row) | row as u128)?;
                     let rows = written(count, threads, |range, rows: &mut [usize]| {
                         let entries = &entries[range];
                         rows.iter_mut()
@@ -870,7 +870,7 @@ impl Sorted {
                     (rows, Some(Prefixes::new(entries, partition, 32)))
                 } else {
                     let entries;
-                    (entries, in_order) = sorted(count, threads, |row| (prefix(row), row));
+                    (entries, in_order) = sorted(count, threads, |row| (prefix(row), row))?;
                     let (entries, rows) = entries.into_iter().unzip();
                     (rows, Some(Prefixes::new(entries, partition, 0)))
                 }
@@ -980,23 +980,79 @@ impl Sorted {
 }
 
 /// `count` entries in order, of which `entry` gives that of each row, and whether they came in it.
-fn sorted<T: Ord + Send + Sync>(count: usize, threads: usize, entry: impl Fn(usize) -> T + Sync) -> (Vec<T>, bool) {
+fn sorted<T: Ord + Copy + Send + Sync>(
+    count: usize,
+    threads: usize,
+    entry: impl Fn(usize) -> T + Sync,
+) -> Result<(Vec<T>, bool)> {
     if threads > 1 {
-        return workers::install(|| {
-            let mut entries: Vec<T> = (0..count).into_par_iter().map(&entry).collect();
+        let (mut entries, in_order) = workers::install(|| {
+            let entries: Vec<T> = (0..count).into_par_iter().map(&entry).collect();
             let in_order = entries.par_windows(2).all(|pair| pair[0] <= pair[1]);
-            if !in_order {
-                entries.par_sort_unstable();
-            }
             (entries, in_order)
         });
+        if !in_order {
+            sort_by_ranges(&mut entries, threads)?;
+        }
+        return Ok((entries, in_order));
     }
     let mut entries: Vec<T> = (0..count).map(entry).collect();
     let in_order = entries.is_sorted();
     if !in_order {
         entries.sort_unstable();
     }
-    (entries, in_order)
+    Ok((entries, in_order))
+}
+
+/// Sorts `entries`, no two of which are equal: threads put them into ranges of values, whose bounds a sample gives, and
+/// then sort a range each. All of them work from the start, which those of a parallel quicksort don't: one thread makes
+/// its first cut.
+fn sort_by_ranges<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize) -> Result<()> {
+    // some ranges a thread, as they are not all of one size, each of many samples, so that they nearly are
+    const RANGES: usize = 16;
+    const SAMPLES: usize = 32;
+    let count = entries.len();
+    let ranges = threads * RANGES;
+    if count < ranges * SAMPLES * 4 {
+        workers::install(|| entries.par_sort_unstable());
+        return Ok(());
+    }
+    // the places of the samples are spread by a multiplicative hash: entries may come in a pattern
+    let mut samples: Vec<T> = (0..(ranges * SAMPLES) as u64)
+        .map(|at| entries[(at.wrapping_mul(0x9E37_79B9_7F4A_7C15) % count as u64) as usize])
+        .collect();
+    samples.sort_unstable();
+    let bounds: Vec<T> = (1..ranges).map(|range| samples[range * SAMPLES]).collect();
+    let morsels = morsels(count, threads, 1);
+    let shared: &[T] = entries;
+    let pieces: Vec<Vec<Vec<T>>> = workers::parts(threads, morsels.len(), |morsel| {
+        let entries = &shared[morsels[morsel].clone()];
+        let expected = entries.len() / ranges * 5 / 4;
+        let mut pieces: Vec<Vec<T>> = (0..ranges).map(|_| Vec::with_capacity(expected)).collect();
+        for &entry in entries {
+            pieces[bounds.partition_point(|bound| *bound <= entry)].push(entry);
+        }
+        Ok(pieces)
+    })?;
+    let mut rest = entries;
+    let mut tasks = Vec::with_capacity(ranges);
+    for range in 0..ranges {
+        let places;
+        let len = pieces.iter().map(|pieces| pieces[range].len()).sum();
+        (places, rest) = rest.split_at_mut(len);
+        let pieces = &pieces;
+        tasks.push(move || {
+            let mut at = 0;
+            for piece in pieces.iter().map(|pieces| &pieces[range]) {
+                places[at..at + piece.len()].copy_from_slice(piece);
+                at += piece.len();
+            }
+            places.sort_unstable();
+            Ok(())
+        });
+    }
+    workers::each(tasks)?;
+    Ok(())
 }
 
 /// The keys of the rows in order, as numbers: that of the partition, that of the order, and bits that are of neither.
@@ -1036,9 +1092,23 @@ impl Prefixes {
 enum Boundary {
     /// `ROWS` and `GROUPS` offsets.
     Offsets(Vec<Option<i64>>),
+    /// Those where each row has the same.
+    Offset(Option<i64>),
     /// The sort keys of the values `RANGE` searches for; `None` where they are NULL.
     RangeKeys(Vec<Option<Vec<u8>>>),
     Fixed,
+}
+
+impl Boundary {
+    /// The `ROWS` or `GROUPS` offset at a position.
+    #[inline]
+    fn offset(&self, position: usize) -> Option<i64> {
+        match self {
+            Self::Offsets(values) => values[position],
+            Self::Offset(offset) => *offset,
+            _ => unreachable!("the binder gives this boundary an expression"),
+        }
+    }
 }
 
 /// Whether `window` is a `min` or `max` of numbers, dates or times over frames that start with their partition and don't
@@ -1094,7 +1164,21 @@ impl Inputs {
             } else if window.aggregate.is_none() {
                 children.push(evaluate(child, chunks, threads)?);
             } else if at == 0 {
-                input = Some(evaluate_vector(child, chunks, count, threads)?);
+                let columns = per_chunk(chunks, threads, |chunk| {
+                    let mut column = execute(child, chunk)?;
+                    column.flatten(chunk.len());
+                    Ok((column, chunk.len()))
+                })?;
+                // a count looks for the NULLs of its argument alone, and without any counts rows
+                let counts = window
+                    .aggregate
+                    .as_ref()
+                    .is_some_and(|f| f.kind == AggregateKind::Count)
+                    && !window.distinct
+                    && columns.iter().all(|(column, _)| column.validity().all_valid());
+                if !counts {
+                    input = Some(joined(&child.return_type, columns, count, threads)?);
+                }
             } else {
                 // not read, but it may fail
                 per_chunk(chunks, threads, |chunk| execute(child, chunk).map(|_| ()))?;
@@ -1126,11 +1210,18 @@ impl Inputs {
             };
             if !is_range(kind) {
                 // the binder casts them to BIGINT
+                if let BoundExprKind::Constant(offset) = &expr.kind {
+                    let offset = offset.as_i128().and_then(|offset| i64::try_from(offset).ok());
+                    return Ok(Boundary::Offset(offset));
+                }
                 let offsets = evaluate_vector(expr, chunks, count, threads)?;
                 let data = offsets.data::<i64>();
-                return Ok(Boundary::Offsets(
-                    (0..count).map(|row| offsets.is_valid(row).then(|| data[row])).collect(),
-                ));
+                return Ok(Boundary::Offsets(written(count, threads, |range, places| {
+                    for (place, row) in places.iter_mut().zip(range) {
+                        *place = offsets.is_valid(row).then(|| data[row]);
+                    }
+                    Ok(())
+                })?));
             }
             // evaluated once: the offset may have effects, as `nextval` does
             let modifiers = window.orders[0].1;
@@ -1245,10 +1336,16 @@ impl<'a> Evaluation<'a> {
             Some(filter) => rows.iter().map(|r| filter[*r]).collect(),
             None => vec![true; count],
         };
-        let boundary = |boundary: &Boundary| match boundary {
-            Boundary::Offsets(values) => Boundary::Offsets(rows.iter().map(|r| values[*r]).collect()),
-            Boundary::RangeKeys(keys) => Boundary::RangeKeys(rows.iter().map(|r| keys[*r].clone()).collect()),
-            Boundary::Fixed => Boundary::Fixed,
+        let boundary = |boundary: &Boundary| -> Result<Boundary> {
+            Ok(match boundary {
+                Boundary::Offsets(values) => Boundary::Offsets(written(count, threads, |range, places| {
+                    (places.iter_mut().zip(&rows[range])).for_each(|(place, &row)| *place = values[row]);
+                    Ok(())
+                })?),
+                Boundary::Offset(offset) => Boundary::Offset(*offset),
+                Boundary::RangeKeys(keys) => Boundary::RangeKeys(rows.iter().map(|r| keys[*r].clone()).collect()),
+                Boundary::Fixed => Boundary::Fixed,
+            })
         };
         let null_order = if inputs.null_order.is_empty() {
             Vec::new()
@@ -1267,8 +1364,8 @@ impl<'a> Evaluation<'a> {
             input_keys: OnceLock::new(),
             filtered_in,
             arg_keys: (inputs.arg_keys.as_ref()).map(|keys| rows.iter().map(|r| keys[*r].to_vec()).collect()),
-            start: boundary(&inputs.start),
-            end: boundary(&inputs.end),
+            start: boundary(&inputs.start)?,
+            end: boundary(&inputs.end)?,
             null_order,
             threads,
         })
@@ -1526,10 +1623,7 @@ impl<'a> Evaluation<'a> {
                 group += 1;
             }
             let offset = |boundary: &Boundary, name: &str, kind: &str| -> Result<i64> {
-                let Boundary::Offsets(values) = boundary else {
-                    unreachable!("the binder gives this boundary an expression");
-                };
-                let Some(offset) = values[position] else {
+                let Some(offset) = boundary.offset(position) else {
                     return Err(invalid_input(&format!(
                         "Window {kind} {name} expression cannot be NULL"
                     )));
@@ -1542,10 +1636,7 @@ impl<'a> Evaluation<'a> {
                 Ok(offset)
             };
             let groups_offset = |boundary: &Boundary, name: &str| -> Result<Option<usize>> {
-                let Boundary::Offsets(values) = boundary else {
-                    unreachable!("the binder gives this boundary an expression");
-                };
-                let Some(offset) = values[position] else {
+                let Some(offset) = boundary.offset(position) else {
                     return Ok(None);
                 };
                 if offset < 0 {
@@ -2203,4 +2294,34 @@ fn ntile(buckets: &Value, total: usize, row: usize) -> Result<Value> {
         1 + large + (row - small_start) / size
     };
     Ok(Value::bigint(bucket as i64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_sort_as_one() {
+        let count = 100_000u64;
+        let mixed = |at: u64| at.wrapping_mul(0xD134_2543_DE82_EF95) >> 20;
+        // spread, falling, few values, most of them one value, and a pattern that repeats: no two are equal, as each
+        // has its place
+        let values: [&dyn Fn(u64) -> u64; 5] = [
+            &mixed,
+            &|at| count - at,
+            &|at| mixed(at) % 3,
+            &|at| if at % 1000 == 0 { mixed(at) } else { 7 },
+            &|at| at % 4096,
+        ];
+        for value in values {
+            let entries: Vec<(u64, u64)> = (0..count).map(|at| (value(at), at)).collect();
+            let mut expected = entries.clone();
+            expected.sort();
+            for threads in [2, 8, 1000] {
+                let mut sorted = entries.clone();
+                sort_by_ranges(&mut sorted, threads).unwrap();
+                assert!(sorted == expected, "{threads} threads");
+            }
+        }
+    }
 }
