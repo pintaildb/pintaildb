@@ -8,9 +8,7 @@ use super::columns::with_fixed;
 use super::distinct::{DistinctTree, Occurrences, Sliding};
 use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written};
 use super::moving::{DistinctSum, Kinds, Mode, Moving};
-use super::{
-    CHECK_EVERY, COMPARED, Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile, rows_of, sort_by_runs,
-};
+use super::{Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile, rows_of, sort_by_ranges};
 use crate::execution::{interrupt, workers};
 use crate::function::aggregates::{
     AggregateFunction, AggregateKind, AggregateState, ordered_as_stored, value_key_buffer,
@@ -26,10 +24,9 @@ use pintaildb_common::types::decimal::MAX_WIDTH;
 use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, StringCopy, Vector};
 use pintaildb_parser::ast::WindowExclude;
-use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// No position.
 const NONE: u32 = u32::MAX;
@@ -402,29 +399,7 @@ impl Ranked {
         let count = order.iter().max().map_or(0, |&last| last as usize + 1);
         // no two are equal, so any sort gives this order
         let compare = |&a: &u32, &b: &u32| compare(a as usize, b as usize).then(a.cmp(&b));
-        if threads < 2 {
-            sort_by_runs(&mut order, 1 << 20, compare)?;
-        } else if order.len() < 1 << 20 {
-            workers::install(|| order.par_sort_unstable_by(compare));
-        } else {
-            // a sort can't be left half way: once the query is stopped, all are equal, which ends it soon
-            let (state, stopped) = (interrupt::state(), AtomicBool::new(false));
-            workers::install(|| {
-                order.par_sort_unstable_by(|a, b| {
-                    let compared = COMPARED.get().wrapping_add(1);
-                    COMPARED.set(compared);
-                    if compared.is_multiple_of(CHECK_EVERY)
-                        && interrupt::with_state(state.clone(), interrupt::check).is_err()
-                    {
-                        stopped.store(true, Relaxed);
-                    }
-                    if stopped.load(Relaxed) {
-                        return Ordering::Equal;
-                    }
-                    compare(a, b)
-                })
-            });
-        }
+        sort_by_ranges(&mut order, threads, compare)?;
         interrupt::check()?;
         let place_of: Vec<AtomicU32> = (0..count).map(|_| AtomicU32::new(0)).collect();
         let ranges = morsels(order.len(), threads, 1);

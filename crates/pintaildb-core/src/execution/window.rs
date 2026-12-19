@@ -630,25 +630,6 @@ fn check_frame(frame: (usize, usize)) -> Result<()> {
     Ok(())
 }
 
-/// Sorts `entries` on this thread by runs of `run` entries and then puts these together, with checks of the query's
-/// interrupt in between: a sort that has started can't be left.
-fn sort_by_runs<T>(entries: &mut [T], run: usize, compare: impl Fn(&T, &T) -> std::cmp::Ordering) -> Result<()> {
-    for run in entries.chunks_mut(run) {
-        crate::execution::interrupt::check()?;
-        run.sort_unstable_by(&compare);
-    }
-    let mut width = run;
-    while width < entries.len() {
-        width *= 2;
-        for runs in entries.chunks_mut(width) {
-            crate::execution::interrupt::check()?;
-            // the stable sort finds the two runs and merges them
-            runs.sort_by(&compare);
-        }
-    }
-    Ok(())
-}
-
 fn invalid_input(message: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
 }
@@ -1181,42 +1162,52 @@ fn sort_entries<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize) 
     if in_order {
         return Ok(true);
     }
-    if threads > 1 {
-        sort_by_ranges(entries, threads)?;
-    } else {
-        sort_by_runs(entries, 1 << 24, T::cmp)?;
-    }
+    sort_by_ranges(entries, threads, T::cmp)?;
     Ok(false)
 }
 
-/// Sorts `entries`, no two of which are equal: threads put them into ranges of values, whose bounds a sample gives, and
-/// then sort a range each. All of them work from the start, which those of a parallel quicksort don't: one thread makes
-/// its first cut.
-fn sort_by_ranges<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize) -> Result<()> {
+/// Sorts `entries`, no two of which `compare` as equal: threads put them into ranges of values, whose bounds a sample
+/// gives, and then sort a range each. All of them work from the start, which those of a parallel quicksort don't: one
+/// thread makes its first cut. One thread does so with many entries too, to check the query's interrupt between the
+/// ranges: a sort that has started can't be left.
+fn sort_by_ranges<T: Copy + Send + Sync>(
+    entries: &mut [T],
+    threads: usize,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering + Sync,
+) -> Result<()> {
     // some ranges a thread, as they are not all of one size, each of many samples, so that they nearly are
     const RANGES: usize = 16;
     const SAMPLES: usize = 32;
+    // so many entries are sorted soon
+    const SOON: usize = 1 << 20;
+    crate::execution::interrupt::check()?;
     let count = entries.len();
-    let ranges = threads * RANGES;
+    let ranges = (threads * RANGES).max(count.div_ceil(SOON));
+    if threads < 2 && count <= SOON {
+        entries.sort_unstable_by(compare);
+        return Ok(());
+    }
     if count < ranges * SAMPLES * 4 {
-        workers::install(|| entries.par_sort_unstable());
+        workers::install(|| entries.par_sort_unstable_by(&compare));
         return Ok(());
     }
     // the places of the samples are spread by a multiplicative hash: entries may come in a pattern
     let mut samples: Vec<T> = (0..(ranges * SAMPLES) as u64)
         .map(|at| entries[(at.wrapping_mul(0x9E37_79B9_7F4A_7C15) % count as u64) as usize])
         .collect();
-    samples.sort_unstable();
+    samples.sort_unstable_by(&compare);
     let bounds: Vec<T> = (1..ranges).map(|range| samples[range * SAMPLES]).collect();
     let morsels = morsels(count, threads, 1);
     let shared: &[T] = entries;
     let pieces: Vec<Vec<Vec<T>>> = workers::parts(threads, morsels.len(), |morsel| {
-        crate::execution::interrupt::check()?;
         let entries = &shared[morsels[morsel].clone()];
         let expected = entries.len() / ranges * 5 / 4;
         let mut pieces: Vec<Vec<T>> = (0..ranges).map(|_| Vec::with_capacity(expected)).collect();
-        for &entry in entries {
-            pieces[bounds.partition_point(|bound| *bound <= entry)].push(entry);
+        for entries in entries.chunks(1 << 16) {
+            crate::execution::interrupt::check()?;
+            for entry in entries {
+                pieces[bounds.partition_point(|bound| compare(bound, entry).is_le())].push(*entry);
+            }
         }
         Ok(pieces)
     })?;
@@ -1226,7 +1217,7 @@ fn sort_by_ranges<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize
         let places;
         let len = pieces.iter().map(|pieces| pieces[range].len()).sum();
         (places, rest) = rest.split_at_mut(len);
-        let pieces = &pieces;
+        let (pieces, compare) = (&pieces, &compare);
         tasks.push(move || {
             crate::execution::interrupt::check()?;
             let mut at = 0;
@@ -1234,9 +1225,12 @@ fn sort_by_ranges<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize
                 places[at..at + piece.len()].copy_from_slice(piece);
                 at += piece.len();
             }
-            places.sort_unstable();
+            places.sort_unstable_by(compare);
             Ok(())
         });
+    }
+    if threads < 2 {
+        return tasks.into_iter().try_for_each(|mut task| task());
     }
     workers::each(tasks)?;
     Ok(())
@@ -2584,9 +2578,34 @@ mod tests {
             expected.sort();
             for threads in [2, 8, 1000] {
                 let mut sorted = entries.clone();
-                sort_by_ranges(&mut sorted, threads).unwrap();
+                sort_by_ranges(&mut sorted, threads, Ord::cmp).unwrap();
                 assert!(sorted == expected, "{threads} threads");
             }
+        }
+        // one thread has ranges for more entries than it sorts soon
+        let count = (1 << 20) + 1000;
+        for value in [&mixed as &dyn Fn(u64) -> u64, &|at| count - at, &|at| mixed(at) % 3] {
+            let mut sorted: Vec<(u64, u64)> = (0..count).map(|at| (value(at), at)).collect();
+            let mut expected = sorted.clone();
+            expected.sort();
+            sort_by_ranges(&mut sorted, 1, Ord::cmp).unwrap();
+            assert!(sorted == expected);
+        }
+    }
+
+    #[test]
+    fn a_stopped_query_sorts_no_more() {
+        use crate::execution::interrupt::{InterruptHandle, InterruptState, with_state};
+        let handle = InterruptHandle::new();
+        handle.interrupt();
+        let state = InterruptState {
+            deadline: None,
+            handle: Some(handle),
+        };
+        for threads in [1, 8] {
+            let mut entries: Vec<u64> = (0..2000).rev().collect();
+            let sorted = with_state(state.clone(), || sort_by_ranges(&mut entries, threads, Ord::cmp));
+            assert!(sorted.is_err(), "{threads} threads");
         }
     }
 }
