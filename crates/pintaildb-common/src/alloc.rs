@@ -621,6 +621,8 @@ mod tests {
     }
 
     /// Blocks from before and after [`regions::keep`] come and go, are whole, and are zeroed when asked.
+    // There are no regions under Miri, so it would spend minutes on a test of the system allocator.
+    #[cfg_attr(miri, ignore)]
     #[test]
     fn blocks_in_regions_come_and_go() {
         let a = PintailAllocator;
