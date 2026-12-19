@@ -90,14 +90,14 @@ fn native_decoder_reads_what_arrow_reads() {
     }
 }
 
-/// A file whose columns are not all ones the decoder reads (a list, a timestamp) is read by the Arrow reader, and
+/// A file whose columns are not all ones the decoder reads (a list, a timestamp in milliseconds) is read by the Arrow reader, and
 /// so is every file once the setting is off; a scan of some of its columns reads those natively.
 #[test]
 fn other_columns_fall_back() {
     let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
     let path = std::env::temp_dir().join(format!("pintaildb_native_fallback_{}.parquet", std::process::id()));
     conn.query(&format!(
-        "COPY (SELECT i AS id, [i, i + 1] AS l, TIMESTAMP '2000-01-01' + INTERVAL (i) SECOND AS ts, \
+        "COPY (SELECT i AS id, [i, i + 1] AS l, (TIMESTAMP '2000-01-01' + INTERVAL (i) SECOND)::TIMESTAMP_MS AS ts, \
          'name ' || (i % 4) AS s FROM range(5000) r(i)) TO '{}' (FORMAT parquet)",
         path.display()
     ))
@@ -221,4 +221,56 @@ fn damaged_snappy_pages_read_as_the_crate_reads_them() {
     }
     assert!(errors > 0, "no change made an error");
     std::fs::remove_dir_all(&directory).ok();
+}
+
+/// Timestamps in microseconds, with and without a time zone: those before 1970, the infinities and NULLs, repeated
+/// (dictionary pages) and all different (plain ones), read, filtered and aggregated as the Arrow reader gives them;
+/// and those of other units, which it still reads.
+#[test]
+fn timestamps_read_as_arrow_reads_them() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query(
+        "CREATE TABLE t AS SELECT i AS id, make_timestamp((i - 20000) * 86399000123) AS ts, \
+         make_timestamp((i % 50) * 3600000000) AS few, \
+         CASE WHEN i % 4 <> 0 THEN NULL WHEN i = 8 THEN 'infinity' WHEN i = 12 THEN '-infinity' \
+           ELSE make_timestamp(i * 1000003) END::TIMESTAMP AS sparse, \
+         make_timestamp(i * 60000001)::TIMESTAMPTZ AS tz, \
+         make_timestamp(i * 1000)::TIMESTAMP_MS AS ms, make_timestamp(i * 7)::TIMESTAMP_NS AS ns \
+         FROM range(50000) r(i)",
+    )
+    .unwrap();
+    for (name, options) in [
+        ("snappy", ""),
+        (
+            "zstd",
+            ", COMPRESSION zstd, ROW_GROUP_SIZE 20000, DATA_PAGE_SIZE_LIMIT 8192",
+        ),
+        ("v2", ", PARQUET_VERSION 'V2', DATA_PAGE_SIZE_LIMIT 8192"),
+    ] {
+        let path = std::env::temp_dir().join(format!("pintaildb_native_ts_{name}_{}.parquet", std::process::id()));
+        conn.query(&format!("COPY t TO '{}' (FORMAT parquet{options})", path.display()))
+            .unwrap();
+        let scan = format!("read_parquet('{}')", path.display());
+        for query in [
+            format!("SELECT id, ts, few, sparse, tz FROM {scan} ORDER BY id"),
+            format!("SELECT * FROM {scan} WHERE id % 1000 = 8 ORDER BY id"),
+            format!("SELECT * FROM {scan} WHERE ts >= '2000-01-01' AND ts < '2000-01-08' ORDER BY id"),
+            format!("SELECT id, tz, sparse FROM {scan} WHERE sparse = 'infinity' OR sparse < '1970-01-01' ORDER BY id"),
+            format!("SELECT few, count(*), min(ts), max(tz), count(sparse) FROM {scan} GROUP BY few ORDER BY few"),
+            format!("SELECT avg(ts), avg(few), max(ms), max(ns) FROM {scan}"),
+        ] {
+            conn.query("SET parquet_native_decoder = false").unwrap();
+            let arrow = rows(&mut conn, &query);
+            conn.query("SET parquet_native_decoder = true").unwrap();
+            assert!(!arrow.is_empty(), "{query}");
+            assert!(rows(&mut conn, &query) == arrow, "{name}: {query}");
+        }
+        let query = "SELECT id, ts, few, sparse, tz FROM";
+        assert!(
+            rows(&mut conn, &format!("{query} {scan} ORDER BY id"))
+                == rows(&mut conn, &format!("{query} t ORDER BY id")),
+            "{name}: as the table"
+        );
+        std::fs::remove_file(&path).ok();
+    }
 }
