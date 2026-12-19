@@ -786,24 +786,76 @@ native_extreme_value!(f32, f64, bool, Interval);
 pub struct ExtremeText {
     /// its first 8 bytes, zeros past its end, as a number that orders as they do: what most texts differ in
     head: u64,
-    bytes: Bytes,
+    rest: TextRest,
+}
+
+/// The bytes of an [`ExtremeText`] after its first 8. Those of most texts are in the state itself: with many groups,
+/// an allocation for each in every thread, freed by the thread that puts them together, takes longer than all else.
+#[derive(Debug, Clone, PartialEq)]
+enum TextRest {
+    /// of a text of at most [`ExtremeText::INLINE`] bytes, zeros past its end, and the length of the whole text
+    Inline(u8, [u8; ExtremeText::INLINE - 8]),
+    Apart(Bytes),
 }
 
 impl ExtremeText {
+    /// The longest text with no bytes apart, which fills the 32 bytes of a state.
+    const INLINE: usize = 30;
+
     fn new(bytes: &[u8]) -> Self {
-        let mut head = [0; 8];
-        let length = bytes.len().min(8);
-        head[..length].copy_from_slice(&bytes[..length]);
+        let rest = &bytes[bytes.len().min(8)..];
         Self {
-            head: u64::from_be_bytes(head),
-            bytes: Box::from(bytes),
+            head: Self::head_of(bytes),
+            rest: if bytes.len() <= Self::INLINE {
+                let mut inline = [0; Self::INLINE - 8];
+                inline[..rest.len()].copy_from_slice(rest);
+                TextRest::Inline(bytes.len() as u8, inline)
+            } else {
+                TextRest::Apart(Box::from(rest))
+            },
         }
+    }
+
+    #[inline]
+    fn head_of(bytes: &[u8]) -> u64 {
+        match bytes.first_chunk::<8>() {
+            Some(head) => u64::from_be_bytes(*head),
+            None => {
+                let mut head = [0; 8];
+                head[..bytes.len()].copy_from_slice(bytes);
+                u64::from_be_bytes(head)
+            }
+        }
+    }
+
+    /// How many bytes it has, and those after the first 8.
+    #[inline]
+    fn length_and_rest(&self) -> (usize, &[u8]) {
+        match &self.rest {
+            TextRest::Inline(length, rest) => {
+                let length = usize::from(*length);
+                (length, &rest[..length.saturating_sub(8)])
+            }
+            TextRest::Apart(rest) => (8 + rest.len(), rest),
+        }
+    }
+
+    /// How a text of `bytes`, whose first 8 are those of this one, compares with it. Where they agree in all bytes one
+    /// of them has, the shorter is less: zeros stand in the first 8 for those a text has not.
+    fn order_after_head(&self, bytes: &[u8]) -> std::cmp::Ordering {
+        let (length, rest) = self.length_and_rest();
+        bytes[bytes.len().min(8)..]
+            .cmp(rest)
+            .then_with(|| bytes.len().cmp(&length))
     }
 }
 
 impl ExtremeValue for ExtremeText {
     fn beats(&self, have: &Self, least: bool) -> bool {
-        let order = self.head.cmp(&have.head).then_with(|| self.bytes.cmp(&have.bytes));
+        let order = self.head.cmp(&have.head).then_with(|| {
+            let ((length, rest), (have_length, have_rest)) = (self.length_and_rest(), have.length_and_rest());
+            rest.cmp(have_rest).then(length.cmp(&have_length))
+        });
         order == if least { Less } else { Greater }
     }
 
@@ -831,9 +883,11 @@ impl ExtremeValue for ExtremeText {
             let string = &strings[index];
             let order = match string.inlined_words() {
                 Some((head, _)) => head.swap_bytes().cmp(&have.head),
-                None => u32::from_be_bytes(string.prefix()).cmp(&((have.head >> 32) as u32)),
+                None => u32::from_be_bytes(string.prefix())
+                    .cmp(&((have.head >> 32) as u32))
+                    .then_with(|| Self::head_of(u.str_at(row)).cmp(&have.head)),
             };
-            let order = order.then_with(|| u.str_at(row).cmp(&have.bytes));
+            let order = order.then_with(|| have.order_after_head(u.str_at(row)));
             if order == wins {
                 *have = Self::new(u.str_at(row));
             }
@@ -843,7 +897,9 @@ impl ExtremeValue for ExtremeText {
     fn write(column: &mut Vector, values: &[Option<Self>]) {
         column.write_strs(values.len(), |row, out| match &values[row] {
             Some(text) => {
-                out.extend_from_slice(&text.bytes);
+                let (length, rest) = text.length_and_rest();
+                out.extend_from_slice(&text.head.to_be_bytes()[..length.min(8)]);
+                out.extend_from_slice(rest);
                 true
             }
             None => false,
@@ -6642,6 +6698,42 @@ mod tests {
         assert!(matches!(full, StateList::States(_)));
     }
 
+    /// Texts kept of groups order as their bytes do and are written as they were, of every length around those whose
+    /// bytes are kept in another way, differing at each place, with zero bytes too; a state of one takes 32 bytes.
+    #[test]
+    fn kept_texts_order_as_their_bytes() {
+        assert_eq!(std::mem::size_of::<Option<ExtremeText>>(), 32);
+        let mut texts: Vec<String> = Vec::new();
+        for length in [0, 1, 4, 7, 8, 9, 12, 13, 29, 30, 31, 45] {
+            let text = "m".repeat(length);
+            for at in [0, 3, 7, 8, 12, 29, 30, 44] {
+                if at < length {
+                    texts.extend(["\0", "a", "z"].map(|other| format!("{}{other}{}", &text[..at], &text[at + 1..])));
+                }
+            }
+            texts.extend([format!("{text}\0"), text]);
+        }
+        let kept: Vec<_> = texts
+            .iter()
+            .map(|text| Some(ExtremeText::new(text.as_bytes())))
+            .collect();
+        let mut column = Vector::new(LogicalType::VARCHAR, texts.len());
+        ExtremeText::write(&mut column, &kept);
+        let written = column.to_unified(texts.len());
+        for (i, a) in texts.iter().enumerate() {
+            assert_eq!(written.str_at(i), a.as_bytes());
+            for (j, b) in texts.iter().enumerate() {
+                let (x, y) = (kept[i].as_ref().unwrap(), kept[j].as_ref().unwrap());
+                assert_eq!(x.beats(y, true), a < b, "{a:?} and {b:?}");
+                assert_eq!(x.beats(y, false), a > b, "{a:?} and {b:?}");
+                assert_eq!(x == y, a == b, "{a:?} and {b:?}");
+                if x.head == y.head {
+                    assert_eq!(y.order_after_head(a.as_bytes()), a.cmp(b), "{a:?} and {b:?}");
+                }
+            }
+        }
+    }
+
     /// `min`s and `max`es kept as keys ([`StateList::Extremes`]) end as the states of the same rows do, of integers
     /// of each width, signed and not, dates and DECIMALs, with NULLs and few groups and many; they combine, are taken
     /// back from states, and are finalized as states are.
@@ -6695,7 +6787,8 @@ mod tests {
                     "abcdefgh",
                     "abcdefghijkl",
                     "a text past what is inlined ",
-                ][(random() % 6) as usize];
+                    "a text that is longer than what a state keeps ",
+                ][(random() % 7) as usize];
                 let end = ["", "\0", "x", "\u{e9}", "zz"][(random() % 5) as usize];
                 Value::varchar(format!("{start}{end}{}", ["", "1", "22"][(random() % 3) as usize]))
             }
