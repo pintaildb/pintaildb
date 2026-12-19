@@ -7888,13 +7888,15 @@ impl PhysicalAggregate {
                             let texts = table.share_texts();
                             let found = table.found();
                             let mut state = AggregateSinkState::new(types.clone(), &self.aggregates);
-                            state.group_count = found.len();
-                            state.states = table.lists(&found);
-                            let values = found
-                                .chunks(STANDARD_VECTOR_SIZE)
-                                .map(|slots| GroupValues::Chunk(keys_chunk(&table, &texts, types, slots)));
                             let mut output = Vec::new();
-                            self.set_output_of(&self.grouping_sets[0], &state, values, &mut output)?;
+                            // a chunk at a time, whose states are still in the cache when they are read
+                            for slots in found.chunks(STANDARD_VECTOR_SIZE) {
+                                state.group_count = slots.len();
+                                state.states = table.lists(slots);
+                                let keys = GroupValues::Chunk(keys_chunk(&table, &texts, types, slots));
+                                let values = std::iter::once(keys);
+                                self.set_output_of(&self.grouping_sets[0], &state, values, &mut output)?;
+                            }
                             if let Some(spare) = spare {
                                 spare.keep(table);
                             }

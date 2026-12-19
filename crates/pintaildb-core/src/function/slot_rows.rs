@@ -1047,6 +1047,42 @@ pub(crate) struct KeyTable {
     ids: Vec<u32>,
     /// memory for the words when they grow ([`Self::take_spare`])
     spare: Vec<u64>,
+    /// where the group of a hash is, once the groups are kept one after another ([`Self::pack`])
+    index: Option<GroupIndex>,
+}
+
+/// Where the groups of a [`KeyTable`] are whose rows are packed: for each hash, from its slot on, the number of a group
+/// and half of its hash. With states of several aggregates the table has many words a group, and half of its slots are
+/// free, where this has one word, so that it is in the caches when the table is not.
+#[derive(Debug, Default)]
+struct GroupIndex {
+    /// the number of the group plus one in the low half, the high half of its hash in the other; zero for a free slot
+    slots: Vec<u64>,
+}
+
+impl GroupIndex {
+    const GROUP: u64 = u32::MAX as u64;
+
+    /// Makes it one of `slots` free slots, a power of two.
+    fn clear(&mut self, slots: usize) {
+        self.slots.clear();
+        self.slots.resize(slots, 0);
+    }
+
+    /// The first slot of `hash`.
+    #[inline(always)]
+    fn slot(&self, hash: u64) -> usize {
+        hash as usize >> 8 & (self.slots.len() - 1)
+    }
+
+    /// Adds group `group`, which it doesn't have.
+    fn insert(&mut self, hash: u64, group: usize) {
+        let mut slot = self.slot(hash);
+        while self.slots[slot] != 0 {
+            slot = (slot + 1) & (self.slots.len() - 1);
+        }
+        self.slots[slot] = hash & !Self::GROUP | (group as u64 + 1);
+    }
 }
 
 impl KeyTable {
@@ -1071,6 +1107,7 @@ impl KeyTable {
             bytes: Vec::new(),
             ids: Vec::new(),
             spare: Vec::new(),
+            index: None,
         })
     }
 
@@ -1088,6 +1125,7 @@ impl KeyTable {
             bytes: Vec::new(),
             ids: Vec::new(),
             spare: Vec::new(),
+            index: None,
         }
     }
 
@@ -1136,6 +1174,9 @@ impl KeyTable {
             return self.add_all(blocks);
         }
         let (first, others) = blocks.split_at(FIRST);
+        if !self.shape.texts {
+            self.pack();
+        }
         let before = self.groups;
         self.add_all(first);
         let count = |blocks: &[RowBlock]| -> usize {
@@ -1150,6 +1191,87 @@ impl KeyTable {
             }
         }
         self.add_all(others);
+    }
+
+    /// Puts the groups one after another, with an index to find them, so that new ones go to the end: nothing else is
+    /// written for a group of one row, and what reads the groups out has no free slots between them. Of keys of numbers,
+    /// and for a table that only gets more rows ([`Self::add_all`]) before it is read.
+    fn pack(&mut self) {
+        if self.index.is_some() {
+            return;
+        }
+        let stride = self.rows.stride;
+        let mut words = std::mem::take(&mut self.spare);
+        words.clear();
+        words.reserve(self.groups * stride);
+        for row in self.rows.words.chunks_exact(stride).filter(|row| row[0] > 0) {
+            words.extend_from_slice(row);
+        }
+        debug_assert_eq!(words.len(), self.groups * stride);
+        self.rows.words = words;
+        self.index = Some(GroupIndex::default());
+        self.reserve(BLOCK);
+    }
+
+    /// [`Self::reserve`] of packed groups.
+    fn reserve_packed(&mut self, more: usize) {
+        let stride = self.rows.stride;
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        let words = (self.groups + more) * stride;
+        if words > self.rows.words.capacity() {
+            self.rows.words.reserve(words - self.rows.words.len());
+        }
+        if (self.groups + more) * 2 <= index.slots.len() {
+            return;
+        }
+        let slots = ((self.groups + more) * 2).next_power_of_two();
+        index.clear(slots);
+        for (group, row) in self.rows.words.chunks_exact(stride).enumerate() {
+            index.insert(self.shape.hash(|word| row[1 + word]), group);
+        }
+    }
+
+    /// [`Self::find_numbers`] of packed groups, whose numbers are their slots.
+    fn find_packed<const K: usize>(&mut self, rows: &[u64], width: usize) {
+        let stride = self.rows.stride;
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        // room for all the rows to be new groups, whose states are zeros before their values
+        let words = &mut self.rows.words;
+        words.resize((self.groups + rows.len() / width) * stride, 0);
+        let last = index.slots.len() - 1;
+        for (at, row) in rows.chunks_exact(width).enumerate() {
+            let ahead = rows.get((at + AHEAD) * width..);
+            if let Some((key, _)) = ahead.and_then(|ahead| ahead.split_first_chunk::<K>()) {
+                pintaildb_common::prefetch(&index.slots[index.slot(hash_key(key.iter().copied()))]);
+            }
+            let (key, _) = row.split_first_chunk::<K>().expect("a key and values");
+            let hash = hash_key(key.iter().copied());
+            let mut slot = index.slot(hash);
+            let group = loop {
+                let found = index.slots[slot];
+                if found == 0 {
+                    let group = self.groups;
+                    index.slots[slot] = hash & !GroupIndex::GROUP | (group as u64 + 1);
+                    words[group * stride + 1..][..K].copy_from_slice(key);
+                    self.groups += 1;
+                    break group;
+                }
+                if (found ^ hash) & !GroupIndex::GROUP == 0 {
+                    let group = (found & GroupIndex::GROUP) as usize - 1;
+                    if words[group * stride + 1..][..K] == key[..] {
+                        break group;
+                    }
+                }
+                slot = (slot + 1) & last;
+            };
+            words[group * stride] += 1;
+            self.ids.push(group as u32);
+        }
+        words.truncate(self.groups * stride);
     }
 
     /// How many rows `blocks` have about, and how many groups, whether or not they are in the table: counted among those
@@ -1174,6 +1296,12 @@ impl KeyTable {
         self.spare = words;
     }
 
+    /// Whether it has `groups` groups one after another.
+    #[cfg(test)]
+    pub fn is_packed(&self) -> bool {
+        self.index.is_some() && self.rows.slots() == self.groups
+    }
+
     /// The memory of its words.
     pub fn into_words(self) -> Vec<u64> {
         self.rows.words
@@ -1182,6 +1310,9 @@ impl KeyTable {
     /// Asks for the slot of a key with the hash `hash`.
     #[inline(always)]
     fn prefetch(&self, hash: u64) {
+        if let Some(index) = &self.index {
+            return pintaildb_common::prefetch(&index.slots[index.slot(hash)]);
+        }
         let stride = self.rows.stride;
         let last = self.rows.words.len() / stride - 1;
         pintaildb_common::prefetch(&self.rows.words[(hash as usize >> 8 & last) * stride]);
@@ -1211,6 +1342,10 @@ impl KeyTable {
             }
             self.ids.clear();
             match (self.shape.texts, self.shape.words) {
+                (false, 1) if self.index.is_some() => self.find_packed::<1>(rows, width),
+                (false, 2) if self.index.is_some() => self.find_packed::<2>(rows, width),
+                (false, 3) if self.index.is_some() => self.find_packed::<3>(rows, width),
+                (false, _) if self.index.is_some() => self.find_packed::<4>(rows, width),
                 (true, _) => {
                     for (at, row) in rows.chunks_exact(width).enumerate() {
                         self.prefetch_texts(rows, at, width);
@@ -1303,7 +1438,7 @@ impl KeyTable {
         }
     }
 
-    /// Puts groups in that were looked up elsewhere: those at the places `groups` of `keys` and of `lists`, their
+    /// Puts groups in, before the table is packed, that were looked up elsewhere: those at the places `groups` of `keys` and of `lists`, their
     /// states by aggregate, which have to be of the kinds it [`takes`](Self::takes). `texts` are those of `keys`.
     pub fn absorb(&mut self, keys: &Keys, texts: &[&[u8]], lists: &[StateList], groups: &[u32]) {
         self.reserve(groups.len());
@@ -1487,6 +1622,9 @@ impl KeyTable {
 
     /// Room for `more` groups: at most half of the slots are taken, so that most rows find theirs at once.
     fn reserve(&mut self, more: usize) {
+        if self.index.is_some() {
+            return self.reserve_packed(more);
+        }
         let slots = self.rows.slots();
         if (self.groups + more) * 2 <= slots {
             return;
@@ -1612,6 +1750,87 @@ mod tests {
         }
     }
 
+    /// Groups kept one after another are those of a table of slots, with the same states: groups that were there before,
+    /// of one row and of several, more than were expected, and NULLs that come late.
+    #[test]
+    fn packed_groups_are_those_of_a_table() {
+        let least = ExtremeOf {
+            ty: LogicalType::BIGINT,
+            least: true,
+        };
+        let cell = |kind, at| Cell { kind, at, nulls: None };
+        let table = || KeyTable {
+            rows: SlotRows {
+                words: vec![0; 2 * BLOCK * 5],
+                stride: 5,
+                cells: vec![
+                    cell(CellKind::Count, 2),
+                    cell(CellKind::Wide, 2),
+                    cell(CellKind::Extreme(least.clone()), 4),
+                ],
+                values: Vec::new(),
+            },
+            shape: KeyShape::new(&[LogicalType::BIGINT]).unwrap(),
+            groups: 0,
+            bytes: Vec::new(),
+            ids: Vec::new(),
+            spare: Vec::new(),
+            index: None,
+        };
+        // blocks of 256 rows: first of few keys, then of one each, some of which come again, the last with NULLs
+        let block = |at: u64| {
+            let nulls = at >= 190;
+            let row = |row: u64| {
+                let i = at * 256 + row;
+                let key = if at < 6 { i % 100 } else { i - i % 3 % 2 };
+                let null = u64::from(nulls && row % 5 == 0);
+                let value = if null == 1 {
+                    0
+                } else {
+                    i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                };
+                let mut words = vec![key, value, value ^ !SIGN & (null.wrapping_sub(1))];
+                if nulls {
+                    words.push(null * 0b110);
+                }
+                words
+            };
+            RowBlock {
+                words: (0..256).flat_map(row).collect(),
+                nulls,
+                bytes: Vec::new(),
+            }
+        };
+        let blocks: Vec<RowBlock> = (0..200).map(block).collect();
+        let (mut slots, mut packed) = (table(), table());
+        slots.add_all(&blocks);
+        packed.add_all(&blocks[..2]);
+        packed.take_spare(vec![7; 1000]);
+        packed.add_many(&blocks[2..]);
+        assert!(packed.is_packed() && slots.index.is_none());
+        let groups = |table: &KeyTable| {
+            let found = table.found();
+            let keys = column_of(table, 0, &LogicalType::BIGINT, &found);
+            let lists = table.lists(&found);
+            let [
+                StateList::Counts(counts),
+                StateList::IntegerSums(sums),
+                StateList::Extremes(least, _),
+            ] = &lists[..]
+            else {
+                panic!("{lists:?}");
+            };
+            let keys = keys.data::<i64>();
+            let mut rows: Vec<_> = (0..found.len())
+                .map(|i| (keys[i], counts[i], sums[i].sum, sums[i].count, least[i]))
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        assert!(packed.groups > 30_000);
+        assert_eq!(groups(&packed), groups(&slots));
+    }
+
     /// Rows with sums that leave 64 bits and the values zero stands for, added by two threads of which one had looked
     /// its groups up before and only one had NULLs, give the states the rows give one by one.
     #[test]
@@ -1690,6 +1909,7 @@ mod tests {
             bytes: Vec::new(),
             ids: Vec::new(),
             spare: Vec::new(),
+            index: None,
         };
         const ROWS: usize = 20_000;
         let key = |i: usize| ((i * 7919 % 5000) as i64 - 2500, (i % 3) as u8);
@@ -1842,6 +2062,7 @@ mod tests {
             bytes: Vec::new(),
             ids: Vec::new(),
             spare: Vec::new(),
+            index: None,
         };
         // the key's words are its hash, the text's two and the number
         assert_eq!(shape.words(), 4);
