@@ -249,12 +249,12 @@ impl Vector {
                     let mut writer = buffer.writer();
                     // the string copied last and its copy, which the rows after it that point at the same bytes share:
                     // an UNNEST or a join can repeat a long string over a whole vector
-                    let mut last: Option<(&[u8], StringT)> = None;
-                    let mut add = |bytes| match last {
-                        Some((copied, string)) if std::ptr::eq::<[u8]>(copied, bytes) => string,
+                    let mut last: Option<(*const [u8], StringT)> = None;
+                    let mut add = |bytes: &[u8]| match last {
+                        Some((copied, string)) if std::ptr::eq(copied, bytes) => string,
                         _ => {
                             let string = writer.add(bytes);
-                            last = Some((bytes, string));
+                            last = Some((std::ptr::from_ref(bytes), string));
                             string
                         }
                     };
