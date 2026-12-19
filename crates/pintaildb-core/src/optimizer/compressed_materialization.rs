@@ -27,7 +27,7 @@ use super::common_subplan::{max_table_index, visit_bindings};
 use super::statistics::StatisticsMap;
 use crate::catalog::ColumnStatistics;
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
-use crate::planner::logical::{LogicalOperator, LogicalOperatorKind as K, PerfectHashGroup};
+use crate::planner::logical::{GroupRanges, LogicalOperator, LogicalOperatorKind as K, PerfectHashGroup};
 use pintaildb_common::Result;
 use pintaildb_common::executor;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, StringT};
@@ -443,6 +443,8 @@ impl Pass<'_> {
         if groups.is_empty() || aggregates.iter().any(|a| a.distinct) {
             return;
         }
+        // the range of a hash aggregate's group is of the values it had before: it has its new one's, or none
+        perfect_hash.take_if(|ranges| !ranges.perfect);
         let mut ranges = Vec::with_capacity(groups.len());
         for group in groups.iter() {
             let Some(range) = self.perfect_hash_group(group) else {
@@ -450,8 +452,9 @@ impl Pass<'_> {
             };
             ranges.push(range);
         }
-        let total: u64 = ranges.iter().map(|g| u64::from(g.bits)).sum();
-        if total <= self.perfect_ht_threshold {
+        if let Some(ranges) = GroupRanges::new(ranges, self.perfect_ht_threshold)
+            && (ranges.perfect || perfect_hash.is_none())
+        {
             *perfect_hash = Some(ranges);
         }
     }
