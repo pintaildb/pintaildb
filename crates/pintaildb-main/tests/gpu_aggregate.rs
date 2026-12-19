@@ -744,8 +744,11 @@ fn gpu_reads_more_types() {
                  CASE WHEN i = 5 THEN TIMESTAMP 'infinity' ELSE TIMESTAMP '2020-01-01' END AS endless, \
                  TIME '00:00:00' + to_seconds((hash(i, 9) % 86400)::BIGINT) AS tm, \
                  (TIMESTAMP '2021-03-04' + to_minutes((hash(i, 10) % 90000)::BIGINT))::TIMESTAMP_S AS ts_s, \
-                 (['sad', 'ok', 'happy'])[(hash(i, 11) % 3)::INTEGER + 1]::mood AS m \
+                 (['sad', 'ok', 'happy'])[(hash(i, 11) % 3)::INTEGER + 1]::mood AS m, NULL::mood AS no_mood, \
+                 TIMESTAMP '2021-03-04' + to_microseconds((hash(i, 12) % 1000000000)::BIGINT) AS minutes \
              FROM range(600123) r(i)",
+            "CREATE TYPE nothing AS ENUM ()",
+            "CREATE TABLE empty_moods AS SELECT NULL::nothing AS m, i AS v FROM range(300000) r(i)",
             "CHECKPOINT",
         ] {
             context.query(sql).unwrap();
@@ -778,6 +781,8 @@ fn gpu_reads_more_types() {
         "SELECT date_trunc('day', mixed) AS d, date_trunc('minute', nt) AS n, count(*) FROM t WHERE v > 0 GROUP BY ALL",
         "SELECT m, sum(v), count(*) FROM t GROUP BY m",
         "SELECT sum(v), count(*) FROM t WHERE m >= 'ok'::mood",
+        "SELECT mode, min(m), max(m), count(m) FROM t WHERE m <> 'sad'::mood AND v < 900 GROUP BY mode",
+        "SELECT b, min(minutes), max(minutes) FROM t WHERE v <> 3 GROUP BY b",
     ];
     // the CPU's: strings of too many values, an expression that fails for a string of no row that is left, infinity
     let others = [
@@ -789,6 +794,8 @@ fn gpu_reads_more_types() {
         "SELECT min(m), max(m), min(b), max(nb), min(mode), max(up), min(tm), max(ts_s) FROM t WHERE v > 5",
         "SELECT sum(b::INTEGER), sum(nb::INTEGER * v) FROM t WHERE v <> 7",
         "SELECT ts_s::DATE AS day, sum(v) FROM t GROUP BY day",
+        "SELECT no_mood, sum(v), min(no_mood), max(b) FROM t GROUP BY no_mood",
+        "SELECT sum(v), count(*) FROM empty_moods WHERE m IS NULL GROUP BY m",
     ];
     let has_gpu = gpu_name().is_ok();
     let mut not_on_gpu = Vec::new();

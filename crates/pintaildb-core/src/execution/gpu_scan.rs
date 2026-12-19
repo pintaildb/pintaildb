@@ -576,7 +576,7 @@ fn key_range(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Optio
     };
     match expr.return_type.id() {
         LogicalTypeId::Boolean => return Some((0, 2)),
-        LogicalTypeId::Enum => return Some((0, expr.return_type.enum_values().len() as u64)),
+        LogicalTypeId::Enum => return Some((0, expr.return_type.enum_values().len().max(1) as u64)),
         _ => {}
     }
     let ((least, most), from) = match &expr.kind {
