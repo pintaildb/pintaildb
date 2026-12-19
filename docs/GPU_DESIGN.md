@@ -10,7 +10,8 @@ for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU
 the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8)
 and columns stored as runs (phase 781, §12.9), and finds `MIN` and `MAX` (phase 783, §12.10).
 Step G4 is done (phase 794, §12.11): the same scan runs on Vulkan, with the CPU's results on every device of the box.
-Of G5, groups by many values are built (phase 803, §12.12), and a hash table for keys of wide ranges (phase 810, §12.13).
+Of G5, groups by many values are built (phase 803, §12.12), a hash table for keys of wide ranges (phase 810, §12.13),
+and conditions on strings, booleans, times and groups by a day or an hour (phase 820, §12.14).
 The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
@@ -706,7 +707,8 @@ With `PINTAILDB_GPU=force`, the corpus fails in 24 files more than with `off`: t
 two that read from the network and failed for that. It found one mistake on the way: `avg(x) EXPORT_STATE`, whose result is
 the state, was taken for an average. Still the CPU's to decode: RLE (until phase 781,
 §12.9). Still the CPU's whole: `MIN`, `MAX` (until phase 783, §12.10), averages of expressions,
-sums of a column the statistics know no bounds of (nothing but NULLs, say), strings outside group keys.
+sums of a column the statistics know no bounds of (nothing but NULLs, say), strings outside group keys (until phase 820,
+§12.14).
 
 The test of this compares the GPU with the CPU after inserts, updates, deletes and a checkpoint, and found a bug of the
 CPU's: after some checkpoints its filtered scan lost rows. The fix is work of its own, on `main`.
@@ -955,3 +957,61 @@ for 2,526 dates, 1.2 s for 2 million parts. It would need its table in its own m
 - A plan for the CPU that streams its rows when it takes over.
 - Growing the table on the GPU.
 - More passes than one on Vulkan, and a table in the memory of a GPU that has its own.
+
+### 12.14 More types (2026-12-19, phase 820)
+
+- **Conditions on a string column.** Any expression of one string column that is true or false (`=`, `IN`, `LIKE`, `length(s) = 2`,
+  `s IS NULL OR s > 'x'`) is worked out by the CPU once per entry of the dictionary, as a group key was already, and the kernel looks
+  up 1 or 0. `count(s)` is the same with `s IS NOT NULL`. It needs `DICT_FSST` with at most 256 entries in a segment, as string
+  groups do; else the CPU's plan runs.
+- **An expression that fails for an entry** sends the query to the CPU: the entry may be in no row the filter leaves, as in
+  `WHERE s <> 'x' GROUP BY s::INTEGER`.
+- **`BOOLEAN`, `ENUM`, `TIME` and all `TIMESTAMP`s** are read as the integers the storage has: in comparisons, as group keys where the
+  range allows, in `count`. `BOOLEAN`s stored as Roaring are made into bits by the CPU, as validity is (§12.8).
+- **`ts::DATE` and `date_trunc` by day, hour, minute or second** of a `TIMESTAMP` as group keys: the value divided by the unit, rounded
+  down. The group's number gives the date or timestamp back. The statistics give the range; a column that has infinity in it
+  is the CPU's, as that is in no day.
+
+**A GPU divides 64-bit integers slowly.** With a division in the kernel, 30M rows by day took 37 ms of the GPU's time, where other
+groupings took 4 to 8. The kernel now multiplies by 2^64 / divisor, which the CPU passes as a constant, and adds 1 where the rest is
+still the divisor or more: 8 ms, and exact for every 64-bit number.
+
+`auto` used to leave one key of few groups to the CPU, which has a place for each value of an integer column. It has none for an
+expression, so groups by a time go to the GPU from any number of groups on.
+
+Milliseconds with 8 threads, medians of 9 runs, results the same in all modes (load 4 to 6). The first four rows are `lineitem` at SF10
+(60M rows), the others a table of 30M rows:
+
+| Query | CPU | GPU | CPU / GPU |
+|---|---|---|---|
+| ship mode `=` | 19 | 12 | 1.6 |
+| ship mode `IN`, instruction `=`, quantity `<` | 38 | 15 | 2.5 |
+| return flag `=`, by supplier | 36 | 15 | 2.4 |
+| ship mode `LIKE`, by return flag | 86 | 9 | 9.6 |
+| `WHERE` a boolean, half of the rows | 11 | 5 | 2.2 |
+| `WHERE` a boolean, few rows | 7 | 4 | 1.8 |
+| by boolean | 27 | 6 | 4.5 |
+| by boolean and enum | 76 | 8 | 9.5 |
+| a range of timestamps, half of the rows | 10 | 5 | 2.0 |
+| by day, rows in order of time | 39 | 8 | 4.9 |
+| by day, rows in any order | 44 | 15 | 2.9 |
+| by hour | 105 | 20 | 5.2 |
+| by hour and page | 498 | 50 | 10.0 |
+| by day and enum, where page `<>` | 129 | 20 | 6.5 |
+| by minute (1M groups) | 301 | 25 | 12.0 |
+
+`auto` takes the GPU for all of them once the kernel is compiled. Measured apart, it was level with the CPU for the boolean that few rows
+have (6 to 7 ms) and little faster for the range of timestamps (8 to 9).
+
+**Checks.** The corpus with the GPU off fails in the same files as before this phase. With `PINTAILDB_GPU=force` seven more fail, all of
+which look for the row groups scanned in the plan, which the GPU's operator does not print; without those checks they pass. On the box the
+GPU tests pass on all three devices; nothing was timed there.
+
+**Left:**
+
+- `DOUBLE`: whether its sums may differ in their last bits is still to be decided (§11). Columns are stored as ALP, which the kernel
+  does not decode.
+- `HUGEINT`, `UBIGINT` and decimals of more than 18 digits, whose values do not fit a signed 64-bit integer.
+- `min` and `max` of timestamps more than 71 minutes apart, which need more than 32 bits.
+- `year(d)`, `date_trunc('month', d)` and other expressions of a date, which a lookup by the date could give.
+- `FILTER (WHERE ...)` and `sum(CASE WHEN ... END)`, whose conditions the kernel has by now.
