@@ -1,0 +1,15 @@
+# The memory that all builds of tools/remote.sh may use together on the build machine (14 GB of memory). Over
+# MemoryHigh they are slowed down; at MemoryMax the kernel ends a build, so the desktop and ssh there go on working.
+# Install there: copy to ~/.config/systemd/user/, then
+#   systemctl --user daemon-reload && systemctl --user enable --now builds.slice
+[Unit]
+Description=Builds of tools/remote.sh, capped together
+
+[Slice]
+MemoryHigh=8G
+MemoryMax=10G
+MemorySwapMax=1G
+CPUWeight=20
+
+[Install]
+WantedBy=default.target
