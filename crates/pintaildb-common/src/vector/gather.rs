@@ -8,6 +8,23 @@ use std::sync::Arc;
 
 const ROW_BITS: u32 = STANDARD_VECTOR_SIZE.trailing_zeros();
 
+/// How many rows ahead a gather of a column fetches memory: 64 values are few lines of the cache.
+const VALUES_AHEAD: usize = 64;
+
+/// Runs `read` on each of `ids` with its place, and `fetch` on the one [`VALUES_AHEAD`] of it: the rows are in no order
+/// of memory, so the processor cannot guess what is read next.
+#[inline(always)]
+fn read_ahead(ids: &[u32], fetch: impl Fn(u32), mut read: impl FnMut(usize, u32)) {
+    let fetched = ids.get(VALUES_AHEAD..).unwrap_or(&[]);
+    for (at, (&id, &next)) in ids.iter().zip(fetched).enumerate() {
+        fetch(next);
+        read(at, id);
+    }
+    for (at, &id) in ids.iter().enumerate().skip(fetched.len()) {
+        read(at, id);
+    }
+}
+
 /// The rows of chunks of at most a vector each, which [`Self::gather`] reads in any order.
 #[derive(Debug)]
 pub struct ChunkRows {
@@ -124,10 +141,12 @@ impl ChunkRows {
         let new = |part: &[u32]| Vector::new(ty.clone(), part.len());
         /// Puts the values of the rows `ids` in `out`.
         fn read_rows<T: Copy>(data: &[&[T]], ids: &[u32], out: &mut [T]) {
-            for (value, &id) in out.iter_mut().zip(ids) {
+            let value = |id: u32| {
                 let (chunk, row) = ChunkRows::position(id);
-                *value = data[chunk][row];
-            }
+                &data[chunk][row]
+            };
+            let out = &mut out[..ids.len()];
+            read_ahead(ids, |id| crate::prefetch(value(id)), |at, id| out[at] = *value(id));
         }
         let mut vectors: Vec<Vector> = match kind {
             Kind::Nested(whole, starts) => {
@@ -202,5 +221,22 @@ impl ChunkRows {
             }
         }
         vectors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_ahead_reads_each_row_once_in_order() {
+        for len in [0, 1, VALUES_AHEAD - 1, VALUES_AHEAD, VALUES_AHEAD + 1, 3 * VALUES_AHEAD] {
+            let ids: Vec<u32> = (0..len as u32).map(|i| i ^ 5).collect();
+            let fetched = std::cell::RefCell::new(Vec::new());
+            let mut read = Vec::new();
+            read_ahead(&ids, |id| fetched.borrow_mut().push(id), |at, id| read.push((at, id)));
+            assert_eq!(read, ids.iter().copied().enumerate().collect::<Vec<_>>());
+            assert_eq!(fetched.into_inner(), ids.get(VALUES_AHEAD..).unwrap_or(&[]));
+        }
     }
 }
