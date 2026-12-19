@@ -44,7 +44,7 @@ fn groups_in_the_order_of_their_key_are_those_of_one_thread() {
             &mut c,
             &format!("CREATE OR REPLACE TABLE t AS SELECT {key} AS k, i AS v FROM range({ROWS}) r(i)"),
         );
-        let query = "SELECT count(*), sum(c), sum(total), sum(hash(k, c, total, low, high, mean, some, text)) FROM \
+        let query = "SELECT count(*), sum(c), sum(total), sum(hash(k, c, total, low, high, mean, sevenths, text)) FROM \
                      (SELECT k, count(*) AS c, sum(v) AS total, min(v) AS low, max(v) AS high, \
                      avg(v::DOUBLE) AS mean, sum(CASE WHEN v % 7 > 0 THEN v END) AS some, max(v::VARCHAR) AS text \
                      FROM t GROUP BY k)";
