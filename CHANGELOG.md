@@ -130,9 +130,12 @@
   them into the table instead of copying them while it still holds them: 200 MB of strings of 8 kB take a peak of
   231 MB instead of 422 MB (phase 816).
 - Consecutive rows that repeat one long string, as after an `UNNEST` or a join, share one copy of it where a query or a
-  table stores them, rather than a copy each (phase 816).
-- `count(DISTINCT ...)` and other DISTINCT aggregates over strings and nested values that keep the values they have
-  seen make the keys of 128 rows at a time, not of a whole chunk, which took memory for long strings (phase 816).
+  table stores them, rather than a copy each. On x86-64 Linux, a table made of 200 MB of such rows peaks at 36 MB
+  instead of 793 MB, a query that joins and counts them at 39 MB instead of 989 MB, and a join with a
+  `count(DISTINCT ...)` of a struct beside another aggregate at 37 MB instead of 416 MB (phase 816).
+- `count(DISTINCT ...)` beside other aggregates, of an argument that can differ from one evaluation to the next
+  (`random()`), makes the keys of long strings 128 rows at a time, not those of a whole chunk: 245 to 139 MB for 2000
+  strings of 60 to 100 kB (phase 816).
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
   TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).
