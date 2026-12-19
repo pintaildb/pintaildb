@@ -61,6 +61,45 @@ fn server_with_files(name: &str) -> (TestServer, Database, pintaildb::Connection
 }
 
 #[test]
+fn the_secret_of_an_open_remote_database_is_its_files_alone() {
+    let dir = std::env::temp_dir().join(format!("pintail-azure-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("sales.pintaildb");
+    {
+        let database = Database::open(&local, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE t AS SELECT range AS i FROM range(1000); CHECKPOINT")
+            .unwrap();
+    }
+    let server = TestServer::start();
+    server.put("private", "sales.pintaildb", std::fs::read(&local).unwrap());
+    server.put("private", "x.csv", b"a\n1\n".to_vec());
+    let access = pintaildb::RemoteAccess {
+        secret: Some(pintaildb::SecretValues {
+            secret_type: "azure".into(),
+            provider: "config".into(),
+            values: vec![(
+                "connection_string".into(),
+                pintaildb::Value::varchar(server.connection_string()),
+            )],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let database = Database::open_remote_with("az://private/sales.pintaildb", true, access).unwrap();
+    let mut connection = database.connect().unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM t"), "499500");
+    // a statement has credentials of its own only: none
+    assert_eq!(
+        error(&mut connection, "SELECT * FROM 'az://private/x.csv'"),
+        "Invalid Input Error: No valid Azure credentials found!"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn reads_and_globs_blobs() {
     let (server, _database, mut connection) = server_with_files("read");
     connection.query("LOAD azure").unwrap();

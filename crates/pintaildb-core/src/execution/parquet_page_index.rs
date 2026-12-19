@@ -9,12 +9,12 @@
 use super::prefetch::PrefetchFile;
 use super::{ParquetScanData, ThriftReader, ThriftValue, statistic_text, try_cast_value};
 use crate::catalog::ColumnZone;
-use crate::execution::file_system::FileReader as File;
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::sync::Arc;
 
 /// `ParquetPageRowRange`: the rows `[begin, end)` of a row group that may still hold matching rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -538,14 +538,53 @@ pub(super) fn row_ranges(
         return Ok(None);
     }
     if !ranges.is_empty() {
-        verify_pages(path, metadata, group, input, file_size, read_leaves, &ranges)?;
+        expect_pages(path, metadata, group, input, file_size, read_leaves, &ranges);
     }
     Ok(Some(ranges))
 }
 
-/// `ColumnReader::VerifyPageAgainstOffsetIndex` for the pages the scan reads of the columns it reads: a data page
-/// holds one value for each row of it that the OffsetIndex promises.
-fn verify_pages(
+/// What the OffsetIndex says of a data page, which the page is checked against as it is read.
+#[derive(Debug)]
+pub(super) struct ExpectedPage {
+    path: Arc<str>,
+    column: Arc<str>,
+    page: usize,
+    rows: u64,
+}
+
+impl ExpectedPage {
+    /// `ColumnReader::VerifyPageAgainstOffsetIndex`: the error of a data page, `bytes` from its header on, that holds
+    /// another number of values than the rows the OffsetIndex promises.
+    pub(super) fn mismatch(&self, bytes: &[u8]) -> Option<String> {
+        let values = data_page_values(bytes).filter(|values| *values != self.rows)?;
+        let Self {
+            path,
+            column,
+            page,
+            rows,
+        } = self;
+        Some(format!(
+            "{OFFSET_INDEX_MISMATCH}{path}\": the OffsetIndex of column \"{column}\" is corrupt. Page {page} should hold \
+             {rows} rows according to the index, but holds {values} values. The file can be read without its page index: \
+             SET parquet_use_page_index = false"
+        ))
+    }
+}
+
+/// How [`ExpectedPage::mismatch`] starts, by which it is found in what the `parquet` crate makes of it.
+const OFFSET_INDEX_MISMATCH: &str = "Failed to read file \"";
+
+/// The error of [`ExpectedPage::mismatch`] in `message`, an error of the `parquet` crate that read the page.
+pub(super) fn offset_index_error(message: &str) -> Option<Error> {
+    let at = message.find(OFFSET_INDEX_MISMATCH)?;
+    let text = &message[at..];
+    text.contains("\": the OffsetIndex of column \"")
+        .then(|| Error::new(ErrorKind::InvalidInput, text.to_string()))
+}
+
+/// Has `input` check the pages the scan reads of the columns it reads, as it reads them: a data page holds one value
+/// for each row of it that the OffsetIndex promises.
+fn expect_pages(
     path: &str,
     metadata: &ParquetMetaData,
     group: &RowGroupMetaData,
@@ -553,10 +592,9 @@ fn verify_pages(
     file_size: u64,
     read_leaves: &[usize],
     ranges: &[RowRange],
-) -> Result<()> {
+) {
     let descr = metadata.file_metadata().schema_descr();
-    // the headers of the pages are what the reader checks as it reads them: not reads of the file of their own
-    let mut file = None;
+    let path: Arc<str> = path.into();
     for &leaf in read_leaves {
         let column = descr.column(leaf);
         if column.max_rep_level() != 0 {
@@ -570,58 +608,32 @@ fn verify_pages(
         if !offset_index_is_valid(&locations, group.num_rows().max(0) as u64, file_size, chunk) {
             continue;
         }
-        for (page, location) in locations.iter().enumerate() {
+        let name: Arc<str> = column.name().into();
+        input.expect_pages(locations.iter().enumerate().filter_map(|(page, location)| {
             let begin = location.first_row_index as u64;
-            let expected = page_rows(&locations, page, rows);
-            let overlaps = ranges.iter().any(|r| r.begin < begin + expected && begin < r.end);
-            if !overlaps {
-                continue;
-            }
-            if file.is_none() {
-                file = File::open(path).ok();
-            }
-            let Some(file) = file.as_mut() else {
-                continue;
-            };
-            let Some(values) = data_page_values(file, location.offset as u64) else {
-                continue;
-            };
-            if values != expected {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "Failed to read file \"{path}\": the OffsetIndex of column \"{}\" is corrupt. Page {page} \
-                         should hold {expected} rows according to the index, but holds {values} values. The file can \
-                         be read without its page index: SET parquet_use_page_index = false",
-                        column.name()
-                    ),
-                ));
-            }
-        }
+            let rows = page_rows(&locations, page, rows);
+            let overlaps = ranges.iter().any(|r| r.begin < begin + rows && begin < r.end);
+            overlaps.then(|| {
+                let expected = ExpectedPage {
+                    path: Arc::clone(&path),
+                    column: Arc::clone(&name),
+                    page,
+                    rows,
+                };
+                (location.offset as u64, expected)
+            })
+        }));
     }
-    Ok(())
 }
 
-/// The values of the data page whose header is at `offset`; `None` for other pages, or a header that cannot be
+/// The values of the data page whose header `bytes` start with; `None` for other pages, or a header that cannot be
 /// read.
-fn data_page_values(file: &mut File, offset: u64) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-    for size in [256usize, 4096, 1 << 16, 1 << 20] {
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut bytes = Vec::with_capacity(size);
-        file.by_ref().take(size as u64).read_to_end(&mut bytes).ok()?;
-        let truncated = bytes.len() < size;
-        if let Some(header) = (ThriftReader { bytes: &bytes, at: 0 }).structure() {
-            return match header.field(1)?.int()? {
-                // DATA_PAGE and DATA_PAGE_V2
-                0 => Some(header.field(5)?.field(1)?.int()?.max(0) as u64),
-                3 => Some(header.field(8)?.field(1)?.int()?.max(0) as u64),
-                _ => None,
-            };
-        }
-        if truncated {
-            return None;
-        }
+fn data_page_values(bytes: &[u8]) -> Option<u64> {
+    let header = (ThriftReader { bytes, at: 0 }).structure()?;
+    match header.field(1)?.int()? {
+        // DATA_PAGE and DATA_PAGE_V2
+        0 => Some(header.field(5)?.field(1)?.int()?.max(0) as u64),
+        3 => Some(header.field(8)?.field(1)?.int()?.max(0) as u64),
+        _ => None,
     }
-    None
 }

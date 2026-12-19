@@ -459,19 +459,74 @@ fn secret_values(
     Ok(None)
 }
 
-/// The opener of a database that opens its own file, outside any statement: the settings it was given, and the
+/// Gives the secret a remote database's file is read with as it is now, asked when the store refuses the keys it has;
+/// `None` where there is none to be had. It is called by whichever thread was refused, by several at once if so.
+pub type RemoteSecretRefresh = Arc<dyn Fn() -> Option<pintaildb_common::file_system::SecretValues> + Send + Sync>;
+
+/// What a remote database's file is read with, in place of a client's settings and secrets.
+#[derive(Clone, Default)]
+pub struct RemoteAccess {
+    /// `s3_region`, `s3_endpoint`, `s3_access_key_id`, ...
+    pub settings: Vec<(String, Value)>,
+    /// a secret of type `s3`, `r2`, `gcs` or `azure` with the keys and provider `CREATE SECRET` gives one; R2, Google
+    /// Cloud Storage and Azure take more from a secret than from settings
+    pub secret: Option<pintaildb_common::file_system::SecretValues>,
+    /// what replaces the secret, or the keys of the settings, when the store refuses them
+    pub refresh: Option<RemoteSecretRefresh>,
+}
+
+/// The opener of a database that opens its own file, outside any statement: the access it was given, and the
 /// counters of its file system.
 struct FixedOpener {
-    settings: Vec<(String, Value)>,
+    access: RemoteAccess,
     stats: Arc<pintaildb_common::file_system::RemoteStats>,
+}
+
+/// `secret` with all three keys of an S3 one, empty where it lacks them: the file system takes what a secret lacks from
+/// the settings and the environment, and the session token or the key of something else is not this secret's.
+fn with_all_keys(
+    mut secret: pintaildb_common::file_system::SecretValues,
+) -> pintaildb_common::file_system::SecretValues {
+    if matches!(secret.secret_type.as_str(), "s3" | "r2" | "gcs") {
+        for key in ["key_id", "secret", "session_token"] {
+            if !secret
+                .values
+                .iter()
+                .any(|(name, value)| name == key && !value.is_null())
+            {
+                secret.values.push((key.to_string(), Value::varchar("")));
+            }
+        }
+    }
+    secret
 }
 
 impl pintaildb_common::file_system::FileOpener for FixedOpener {
     fn setting(&self, name: &str) -> Option<Value> {
-        self.settings
+        self.access
+            .settings
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
+    }
+
+    /// The database's own secret, whatever the path: its file and its log are all that is opened with it.
+    fn secret(&self, _path: &str, types: &[&str]) -> Result<Option<pintaildb_common::file_system::SecretValues>> {
+        Ok(self
+            .access
+            .secret
+            .clone()
+            .filter(|secret| types.contains(&secret.secret_type.as_str()))
+            .map(with_all_keys))
+    }
+
+    fn secret_refresher(&self) -> Option<pintaildb_common::file_system::SecretRefresher> {
+        let refresh = self.access.refresh.clone()?;
+        Some(Arc::new(move |_path: &str, types: &[&str]| {
+            Ok(refresh()
+                .filter(|secret| types.contains(&secret.secret_type.as_str()))
+                .map(with_all_keys))
+        }))
     }
 
     fn remote_stats(&self) -> Option<Arc<pintaildb_common::file_system::RemoteStats>> {
@@ -854,7 +909,7 @@ impl DatabaseInstance {
         if pintaildb_common::file_system::is_remote(&path.to_string_lossy())
             && pintaildb_core::execution::file_system::current_file_system().is_none()
         {
-            return Self::open_remote_file(path, read_only, Vec::new());
+            return Self::open_remote_file(path, read_only, RemoteAccess::default());
         }
         let options = AttachOptions {
             read_only,
@@ -870,14 +925,15 @@ impl DatabaseInstance {
         Self::open_with(path, &options)
     }
 
-    /// A database in the remote file `path` (`s3://`, `https://`, ...), read with a file system of its own and
-    /// `settings` (`s3_region`, `s3_access_key_id`, ...) in place of a client's: what a server opens with credentials
-    /// that its users' statements never see. The file's handle keeps them for the blocks it reads later.
-    pub fn open_remote_file(path: &Path, read_only: bool, settings: Vec<(String, Value)>) -> Result<Arc<Self>> {
+    /// A database in the remote file `path` (`s3://`, `https://`, ...), read with a file system of its own and `access`
+    /// in place of a client's settings and secrets: what a server opens with credentials that its users' statements
+    /// never see. The file's handle keeps them for the blocks it reads later, until the store refuses its keys and
+    /// `access.refresh` gives others.
+    pub fn open_remote_file(path: &Path, read_only: bool, access: RemoteAccess) -> Result<Arc<Self>> {
         use pintaildb_core::execution::file_system::{StatementFiles, with_file_system};
         let file_system = new_file_system();
         let opener = Arc::new(FixedOpener {
-            settings,
+            access,
             stats: file_system.remote_stats().clone(),
         });
         let options = AttachOptions {
@@ -963,7 +1019,14 @@ impl DatabaseInstance {
     /// a local file go through the file system.
     fn open_remote(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
         let text = path.to_string_lossy();
-        let exists = pintaildb_core::execution::file_system::file_stats(&text);
+        use pintaildb_common::file_system::FileSystem as _;
+        use pintaildb_core::execution::file_system::{file_stats, file_system, opener};
+        let exists = if options.read_only {
+            // a store that refuses the request has not said that there is no file: its error is the open's
+            file_system().stats(&text, &*opener())?
+        } else {
+            file_stats(&text)
+        };
         if exists.is_none() && options.read_only {
             return Err(Error::new(
                 ErrorKind::Io,

@@ -7,7 +7,7 @@
 
 /// The Arrow crate the record batches of [`Connection::query_arrow`] are of.
 pub use ::arrow;
-pub use pintaildb_common::file_system::{RemoteStats, is_remote};
+pub use pintaildb_common::file_system::{RemoteStats, SecretValues, is_remote};
 pub use pintaildb_common::interrupt::InterruptHandle;
 pub use pintaildb_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time, Timestamp};
 pub use pintaildb_common::value::Value;
@@ -28,6 +28,7 @@ pub use pintaildb_parser::ast;
 pub fn is_data_file(path: &std::path::Path) -> bool {
     pintaildb_core::storage::is_open_file(path)
 }
+pub use pintaildb_main::{RemoteAccess, RemoteSecretRefresh};
 pub use pintaildb_main::{StatementProperties, StatementReturnType, StatementType};
 pub use pintaildb_main::{TableDescription, TableDescriptionColumn};
 
@@ -178,8 +179,22 @@ impl Database {
     /// `s3_access_key_id`, ...) given to that file alone: its blocks are read with them, while the statements run on
     /// the database see only their own settings and secrets. [`Database::open`] of a remote path is this with none.
     pub fn open_remote(path: &str, read_only: bool, settings: Vec<(String, Value)>) -> Result<Self> {
+        Self::open_remote_with(
+            path,
+            read_only,
+            RemoteAccess {
+                settings,
+                ..RemoteAccess::default()
+            },
+        )
+    }
+
+    /// [`Database::open_remote`] with a secret as well, as R2, Google Cloud Storage and Azure need, and with credentials
+    /// that are replaced while the database is open, such as session tokens: when the store refuses the keys the file
+    /// is read with, `access.refresh` is asked for the secret as it is now, and the request is sent once more with it.
+    pub fn open_remote_with(path: &str, read_only: bool, access: RemoteAccess) -> Result<Self> {
         Ok(Self {
-            instance: DatabaseInstance::open_remote_file(Path::new(path), read_only, settings)?,
+            instance: DatabaseInstance::open_remote_file(Path::new(path), read_only, access)?,
             path: Some(PathBuf::from(path)),
             read_only,
         })
