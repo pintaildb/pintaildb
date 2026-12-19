@@ -7603,9 +7603,8 @@ impl PhysicalAggregate {
         state: &mut AggregateSinkState,
     ) -> Result<bool> {
         // (an argument that is a CASE of a column is the column, of the rows its condition holds for: `case_of_column`)
-        let plain = |input: &AggregateInput| {
-            input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none()
-        };
+        let plain =
+            |input: &AggregateInput| input.filtered.is_none() && input.distinct.is_none() && input.order_keys.is_none();
         if !inputs.iter().all(plain) {
             return Ok(false);
         }
