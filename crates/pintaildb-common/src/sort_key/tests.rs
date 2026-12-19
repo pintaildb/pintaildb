@@ -527,3 +527,27 @@ fn rows_sorting_before_compares_a_first_integer_as_its_key() {
         }
     }
 }
+
+#[test]
+fn concatenated_keys_are_those_of_the_parts() {
+    let part = |values: &[&str]| {
+        let mut column = Vector::new(LogicalType::VARCHAR, values.len().max(1));
+        for (row, value) in values.iter().enumerate() {
+            column.set_value(row, &Value::varchar(*value)).unwrap();
+        }
+        let mut keys = SortKeys::default();
+        keys.append(&[(&column, OrderModifiers::ASC_NULLS_LAST)], values.len())
+            .unwrap();
+        keys
+    };
+    let parts = [&["b", "a long one"][..], &[], &["", "c", "dd"]];
+    let mut expected = SortKeys::default();
+    parts.iter().for_each(|values| expected.combine(&part(values)));
+    let all = SortKeys::concat(parts.iter().map(|values| part(values)).collect());
+    assert!(all.iter().eq(expected.iter()));
+    assert_eq!(all.len(), 5);
+    assert_eq!(all.fixed_length(), None);
+    assert_eq!(SortKeys::concat(Vec::new()).len(), 0);
+    assert_eq!(part(&["ab", "cd"]).fixed_length(), Some(part(&["ab"])[0].len()));
+    assert_eq!(SortKeys::empty(3).fixed_length(), Some(0));
+}
