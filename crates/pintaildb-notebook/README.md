@@ -78,6 +78,12 @@ site from reaching the API through DNS rebinding, and every answer carries a con
 page load nothing from elsewhere. A download link can't send a header, so an export gets a ticket instead, good once
 and for two minutes.
 
+**The page can stop its own server, never a shared one.** `POST /api/stop` rings what `serve_until` waits for, as a
+signal does: the kernel's queries are interrupted and the requests begun get 5 seconds to end. The route is in
+`router` only. `user_routes`, which a shared server uses, doesn't have it, as there it would end everyone's work, and
+`--no-stop` refuses it on a personal server that others use too (`can_stop` in `/api/info` tells the page whether to
+offer it).
+
 **Exploring never disturbs the kernel.** The schema tree and completion (`/api/schema`), a table's first rows, a
 column's profile and an input's list of choices are read on connections of their own (`explore.rs`), so they never
 close the result a cell has open; they see the database's tables but not the kernel's temporary ones. A cell's
@@ -134,7 +140,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/webhook.rs` | The POST a failed (or recovered) run sends to `--webhook URL`, over http or https (rustls, the Mozilla roots), in 10 seconds. |
 | `src/headless.rs` | `pintaildb notebook FILE --run`: `main` runs the cells in order without a browser, exits 1 on the first failure, and writes a report with `report_html` or `report_markdown`; takes inputs from a JSON file (`--set-file`), writes the named cells' results with `COPY` to a folder (`--output`), and prints a JSON summary (`--json`, cells as `history::cell_entry` gives them). |
 | `src/shared.rs` | The notebook as a service many log in to (`pintaildb-server`'s `[notebook]`): a `Hub` of sessions (a login form or a trusted proxy's header, an HttpOnly cookie) and of apps, one per user and database, made at the first request and swept when idle; the host says who may log in through `Directory`. |
-| `src/server.rs` | `Server`: the notebook served in the background of another program, on files it opens or a database already open, until `stop`. |
+| `src/server.rs` | `Server`: the notebook served in the background of another program, on files it opens or a database already open, until `stop` or the page's own Stop; `serve_until`, which stops the command's server too. |
 | `src/state.rs` | `Store`: keeps the cells of the Untitled notebook in the user's data folder (`default_dir`, or `PINTAILDB_NOTEBOOK_DATA`). |
 | `src/upload.rs` | A data file dropped on the page: `check_name` and `place` save a copy in the notebook folder under a free name, never writing over a file. |
 | `src/fallback.html` | The page served when the binary was built without `web/dist`; it says how to build the web app. |
@@ -152,7 +158,7 @@ The Rust and web sources, their tests, and the build files.
 | `tests/chart.rs` | Charts worked out by the engine: aggregates of every row, the split column's first values, a sample of every row, the filter and inputs. |
 | `tests/schedule.rs` | Runs recorded and compared (`--history`), the webhook on a failure and a recovery, and `schedule` running the notebooks due at a minute. |
 | `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown, with the charts of cells showing them. |
-| `tests/serve.rs` | The server over real HTTP: the web app's files, the token on `/api`, and the `Host` check. |
+| `tests/serve.rs` | The server over real HTTP: the web app's files, the token on `/api`, the `Host` check, and stopping it from the page. |
 
 ### Web app (`web/src/`)
 
@@ -204,4 +210,5 @@ The Rust and web sources, their tests, and the build files.
 | `web/e2e/server.ts` | Starts `pintaildb-notebook` on an in-memory database with a fresh folder and hands its URL with the token to the tests. |
 | `web/e2e/helpers.ts` | Helpers the browser tests share, such as forgetting the Untitled notebook so a test starts as a first visit. |
 | `web/e2e/notebook.spec.ts` | The notebook from the browser: run, scroll, stop, save, explore, chart, export. |
+| `web/e2e/stop.spec.ts` | Stopping the server from the page: asked first, the latest edit saved, not offered with `--no-stop`. |
 | `web/e2e/a11y.spec.ts` | Accessibility: axe finds no WCAG 2.1 A/AA problems on the notebook's views, in light and in dark. |

@@ -44,8 +44,14 @@ pub struct HttpParams {
     pub proxy: Option<Proxy>,
     /// the counters of the database whose client sends the requests
     pub stats: Stats,
+    /// `HTTPFSParams::state`: the counters of the statement that sends the requests; each attempt adds to them
+    pub counters: Counters,
+    /// Azure's, which adds to them itself (`azure_http_stats`)
+    pub azure_counters: Counters,
     /// `HTTPParams::logger`: where each attempt is logged (`HTTPUtil::LogRequest`)
     pub logger: Logger,
+    /// what a log entry hides, in place of what `redact_http_logs` says: Azure's own settings
+    pub log_redaction: Option<Arc<crate::log::NamedRedaction>>,
     /// `override_response_cache_policy`: what servers say of caching their answers (`Cache-Control`, `Expires`) is
     /// ignored, as the client asked to cache them (`enable_external_file_cache` set, or
     /// `validate_external_file_cache = NO_VALIDATION`)
@@ -150,6 +156,16 @@ impl PartialEq for Stats {
     }
 }
 
+/// The counters of a statement, if any; parameters that differ in them alone are the same.
+#[derive(Debug, Clone, Default)]
+pub struct Counters(pub Option<Arc<pintaildb_common::file_system::HttpCounters>>);
+
+impl PartialEq for Counters {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// The logger of the statement that sends a request, if any; parameters that differ in it alone are the same.
 #[derive(Clone, Default)]
 pub struct Logger(pub Option<Arc<dyn pintaildb_common::file_system::HttpLogger>>);
@@ -194,7 +210,10 @@ impl Default for HttpParams {
             extra_headers: Vec::new(),
             proxy: None,
             stats: Stats::default(),
+            counters: Counters::default(),
+            azure_counters: Counters::default(),
             logger: Logger::default(),
+            log_redaction: None,
             override_response_cache_policy: false,
         }
     }
@@ -687,6 +706,9 @@ async fn request_with_retries(
         // `SendRequestOnce`: an attempt is timed and logged where requests are
         let (start, tick) = (std::time::SystemTime::now(), std::time::Instant::now());
         let result = follow_redirects(method, &url, &headers, &body, &params).await;
+        if let Some(counters) = &params.counters.0 {
+            count(counters, method, body.len() as u64, result.as_ref().ok());
+        }
         if let Some(logger) = &logger {
             let mut sent = vec![("User-Agent".to_string(), USER_AGENT.to_string())];
             sent.extend(headers.iter().cloned());
@@ -699,7 +721,10 @@ async fn request_with_retries(
                 body_length: body.len() as u64,
                 outcome: result.as_ref(),
             };
-            logger.log(&crate::log::message(&attempt, logger.redact()));
+            logger.log(&match &params.log_redaction {
+                Some(named) => crate::log::message_hiding(&attempt, named),
+                None => crate::log::message(&attempt, logger.redact()),
+            });
         }
         let retry = method.idempotent()
             && match &result {
@@ -727,6 +752,24 @@ async fn request_with_retries(
         tries += 1;
         tokio::time::sleep(Duration::from_millis(wait.min(60_000.0) as u64)).await;
     }
+}
+
+/// What `HTTPFSCurlClient` records of an attempt, answered or not: its method and the bytes of the two bodies.
+fn count(counters: &pintaildb_common::file_system::HttpCounters, method: Method, sent: u64, answer: Option<&Response>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let requests = match method {
+        Method::Head => &counters.head,
+        Method::Get => &counters.get,
+        Method::Put => &counters.put,
+        Method::Post => &counters.post,
+        Method::Delete => &counters.delete,
+        // Azure's alone, which counts for itself
+        Method::Patch => return,
+    };
+    requests.fetch_add(1, Relaxed);
+    counters.bytes_sent.fetch_add(sent, Relaxed);
+    let received = answer.map_or(0, |response| response.body.len() as u64);
+    counters.bytes_received.fetch_add(received, Relaxed);
 }
 
 async fn follow_redirects(

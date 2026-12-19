@@ -17,7 +17,8 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use pintaildb_common::file_system::{FileOpener, SecretRefresher, SecretValues};
 use pintaildb_common::{Error, ErrorKind, Result};
-use pintaildb_httpfs::client::{HttpParams, Method, Response};
+use pintaildb_httpfs::NamedRedaction;
+use pintaildb_httpfs::client::{Counters, HttpParams, Logger, Method, Proxy, Response};
 use std::sync::Arc;
 
 const DEFAULT_BLOB_ENDPOINT: &str = "blob.core.windows.net";
@@ -246,34 +247,126 @@ fn account_url(account: &str, endpoint: &str) -> String {
     format!("https://{account}.{endpoint}")
 }
 
+/// The proxy of Azure requests as it is set: where it is, and who asks.
+#[derive(Default)]
+struct ProxyOptions {
+    address: String,
+    username: String,
+    password: String,
+}
+
+impl ProxyOptions {
+    /// A secret's `http_proxy`, or the environment's `HTTP_PROXY` where it has none (an empty one is no proxy).
+    fn of_secret(secret: &SecretValues) -> Self {
+        Self {
+            address: secret_value(secret, "http_proxy")
+                .or_else(|| std::env::var("HTTP_PROXY").ok())
+                .unwrap_or_default(),
+            username: secret_value(secret, "proxy_user_name").unwrap_or_default(),
+            password: secret_value(secret, "proxy_password").unwrap_or_default(),
+        }
+    }
+
+    /// The settings', `HTTP_PROXY` where `azure_http_proxy` is not there yet (the extension's settings come with
+    /// `LOAD azure`, or the first of them that is set).
+    fn of_settings(opener: &dyn FileOpener) -> Self {
+        Self {
+            address: match opener.setting("azure_http_proxy") {
+                Some(_) => setting(opener, "azure_http_proxy"),
+                None => std::env::var("HTTP_PROXY").unwrap_or_default(),
+            },
+            username: setting(opener, "azure_proxy_user_name"),
+            password: setting(opener, "azure_proxy_password"),
+        }
+    }
+
+    /// The proxy as curl, which the SDK sends with, reads it: `[http://][user[:password]@]host[:port][/]`, port 1080
+    /// where none is given. The user name and password given apart from it win.
+    fn parse(self) -> Result<Option<Proxy>> {
+        let text = self.address.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let scheme = text.find("://").map_or(0, |at| at + 3);
+        let authority = text[scheme..].trim_end_matches('/');
+        let (user, host) = authority
+            .rsplit_once('@')
+            .map_or((None, authority), |(user, host)| (Some(user), host));
+        // the address without its credentials
+        let failed = |what: &str| invalid(format!("Azure: the HTTP proxy '{}{host}' {what}", &text[..scheme]));
+        if scheme > 0 && !text[..scheme].eq_ignore_ascii_case("http://") {
+            return Err(failed("is not an http:// one"));
+        }
+        // the port is after the last `:` that is not within an IPv6 address
+        let (host_name, port) = match host.rsplit_once(':') {
+            Some((name, port)) if !port.ends_with(']') => {
+                let port = port
+                    .parse::<u16>()
+                    .map_err(|_| failed("has a port that is no number"))?;
+                (name, port)
+            }
+            _ => (host, 1080),
+        };
+        let host_name = host_name
+            .strip_prefix('[')
+            .and_then(|name| name.strip_suffix(']'))
+            .unwrap_or(host_name);
+        if host_name.is_empty() || host_name.contains('/') {
+            return Err(failed("has no host"));
+        }
+        let (user, password) = user.map_or(("", ""), |user| user.split_once(':').unwrap_or((user, "")));
+        // a `+` is one here, and not the space of a query
+        let given = |option: String, part: &str| {
+            if option.is_empty() {
+                rest::decode(&part.replace('+', "%2B"))
+            } else {
+                option
+            }
+        };
+        Ok(Some(Proxy {
+            host: host_name.to_string(),
+            port,
+            username: given(self.username, user),
+            password: given(self.password, password),
+        }))
+    }
+}
+
 /// `GetTransportOptions`: `azure_transport_option_type` must be one the SDK knows; the client is pintaildb-httpfs's
-/// either way. A proxy is refused, as the client cannot use one yet.
-fn transport(opener: &dyn FileOpener, proxy: &str) -> Result<HttpParams> {
+/// either way. With it, what `ToClientOptions` sets up for the HTTP log and the statistics of a plan.
+fn transport(opener: &dyn FileOpener, proxy: ProxyOptions) -> Result<HttpParams> {
     let transport = setting(opener, "azure_transport_option_type");
     if !transport.is_empty() && transport != "default" && transport != "curl" {
         return Err(invalid(format!(
             "transport_option_type cannot take value '{transport}'"
         )));
     }
-    if !proxy.is_empty() {
-        return Err(Error::new(
-            ErrorKind::NotImplemented,
-            format!("Azure: requests through an HTTP proxy ('{proxy}') are not supported yet"),
-        ));
+    let mut params = pintaildb_httpfs::HttpFileSystem::params(opener);
+    params.proxy = proxy.parse()?;
+    if setting(opener, "azure_http_stats") == "true" {
+        params.azure_counters = Counters(opener.azure_http_state());
     }
-    Ok(pintaildb_httpfs::HttpFileSystem::params(opener))
-}
-
-/// The proxy a secret names. (The SDK falls back on `HTTP_PROXY`; that is left aside here, as for the settings.)
-fn secret_proxy(secret: &SecretValues) -> String {
-    secret_value(secret, "http_proxy").unwrap_or_default()
-}
-
-/// The proxy the settings name, where it is not the environment's `HTTP_PROXY` (its default).
-fn settings_proxy(opener: &dyn FileOpener) -> String {
-    let proxy = setting(opener, "azure_http_proxy");
-    let environment = std::env::var("HTTP_PROXY").unwrap_or_default();
-    if proxy == environment { String::new() } else { proxy }
+    if setting(opener, "azure_http_logging") == "false" {
+        params.logger = Logger::default();
+    }
+    // the settings' defaults hold before they are there; set to nothing, they hide nothing
+    let names = |name: &str, default: &str| -> Vec<String> {
+        opener
+            .setting(name)
+            .map_or_else(|| default.to_string(), |_| setting(opener, name))
+            .split(';')
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
+    };
+    params.log_redaction = Some(Arc::new(NamedRedaction {
+        query_parameters: names("azure_http_logging_redact_query_params", "sig"),
+        headers: names("azure_http_logging_redact_headers", "Authorization")
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect(),
+    }));
+    Ok(params)
 }
 
 /// `AccountUrl(secret, default_endpoint)`, or the URL's own account where it names one.
@@ -389,7 +482,7 @@ fn from_secret(params: HttpParams, secret: &SecretValues, parsed: &ParsedUrl, se
 
 /// `GetBlobStorageAccountClient(opener, account, endpoint)`: from the `azure_*` settings, with no secret.
 fn blob_from_settings(opener: &dyn FileOpener, parsed: &ParsedUrl) -> Result<Account> {
-    let params = transport(opener, &settings_proxy(opener))?;
+    let params = transport(opener, ProxyOptions::of_settings(opener))?;
     let connection_string = setting(opener, "azure_storage_connection_string");
     if !connection_string.is_empty() && connection_string_matches(&connection_string, &parsed.storage_account_name)? {
         return from_connection_string(&connection_string, Service::Blob, params);
@@ -438,7 +531,7 @@ fn connect_secret(
     parsed: &ParsedUrl,
     service: Service,
 ) -> Result<Account> {
-    let params = transport(opener, &secret_proxy(secret))?;
+    let params = transport(opener, ProxyOptions::of_secret(secret))?;
     Ok(from_secret(params, secret, parsed, service)?.renewed_by(opener, path, parsed, service))
 }
 
@@ -461,7 +554,7 @@ pub fn connect_dfs(opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl) -> R
              easier a fully qualified path has to be provided or secret must be created."
         )));
     }
-    let params = transport(opener, &settings_proxy(opener))?;
+    let params = transport(opener, ProxyOptions::of_settings(opener))?;
     Ok(Account {
         url: account_url(&parsed.storage_account_name, &parsed.endpoint),
         credential: Credential::Anonymous,
@@ -484,6 +577,51 @@ mod tests {
     use super::*;
 
     const AZURITE: &str = "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:28000/devstoreaccount1;";
+
+    #[test]
+    fn proxies() {
+        let parse = |address: &str, username: &str, password: &str| {
+            ProxyOptions {
+                address: address.into(),
+                username: username.into(),
+                password: password.into(),
+            }
+            .parse()
+            .map(|proxy| proxy.map(|proxy| (proxy.host, proxy.port, proxy.username, proxy.password)))
+        };
+        let proxy = |host: &str, port, username: &str, password: &str| {
+            Some((host.to_string(), port, username.to_string(), password.to_string()))
+        };
+        assert_eq!(parse("", "john", "doe").unwrap(), None);
+        assert_eq!(
+            parse("http://proxy:3128/", "john", "doe").unwrap(),
+            proxy("proxy", 3128, "john", "doe")
+        );
+        assert_eq!(parse("proxy", "", "").unwrap(), proxy("proxy", 1080, "", ""));
+        assert_eq!(
+            parse("http://a:b%40+c@proxy:1", "", "").unwrap(),
+            proxy("proxy", 1, "a", "b@+c")
+        );
+        assert_eq!(
+            parse("http://a:b@[::1]:1", "john", "doe").unwrap(),
+            proxy("::1", 1, "john", "doe")
+        );
+        assert_eq!(parse("[::1]", "", "").unwrap(), proxy("::1", 1080, "", ""));
+        // an error does not say the password
+        for (address, message) in [
+            (
+                "https://a:b@proxy:1",
+                "Azure: the HTTP proxy 'https://proxy:1' is not an http:// one",
+            ),
+            (
+                "a:b@proxy:x",
+                "Azure: the HTTP proxy 'proxy:x' has a port that is no number",
+            ),
+            ("http://", "Azure: the HTTP proxy 'http://' has no host"),
+        ] {
+            assert_eq!(parse(address, "", "").unwrap_err().message, message);
+        }
+    }
 
     #[test]
     fn connection_strings() {
