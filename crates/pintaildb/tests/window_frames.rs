@@ -695,3 +695,146 @@ fn running_totals_go_on_between_threads() {
         }
     }
 }
+
+/// The distinct values of frames of any kind, of types whose equal values aren't all the same bytes too, are those
+/// found by going through each frame.
+#[test]
+fn distinct_values_of_frames_of_all_kinds() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i, i // 700 AS p, i * 7919 % 13 AS back,
+                CASE WHEN i % 11 > 0 THEN (i * 7919 % 61 - 30)::INTEGER END AS n,
+                CASE WHEN i % 7 > 0 THEN (i * 31 % 97 - 40)::DOUBLE END AS d,
+                CASE i % 5 WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE
+                    WHEN 3 THEN i % 9 END AS odd,
+                (i * 17 % 83)::HUGEINT * 100000000000000000000 AS h,
+                CASE WHEN i % 3 > 0 THEN 'the text of number ' || (i * 13 % 50) END AS s,
+                DATE '2020-01-01' + (i % 40)::INTEGER AS day, (i % 4 = 1) AS yes, [i % 6] AS list,
+                (['12:00:00+01', '11:00:00+00', '11:30:00+00'])[1 + i % 3]::TIMETZ AS tz
+             FROM range(2000) r(i)",
+        )
+        .unwrap();
+    let functions = [
+        "count(DISTINCT n)",
+        "sum(DISTINCT n)",
+        "avg(DISTINCT n)",
+        "sum(DISTINCT n::DECIMAL(9, 2))",
+        "sum(DISTINCT d)",
+        "avg(DISTINCT d)",
+        "round(stddev_samp(DISTINCT d), 6)",
+        "count(DISTINCT odd)",
+        "count(DISTINCT odd::FLOAT)",
+        "sum(DISTINCT h)",
+        "count(DISTINCT h)",
+        "count(DISTINCT s)",
+        "count(DISTINCT day)",
+        "count(DISTINCT yes)",
+        "count(DISTINCT list)",
+        "count(DISTINCT tz)",
+    ];
+    let frames = [
+        "ORDER BY i",
+        "ORDER BY i // 9",
+        "PARTITION BY p ORDER BY i",
+        "ORDER BY i ROWS BETWEEN 50 PRECEDING AND 20 FOLLOWING",
+        "PARTITION BY p ORDER BY i ROWS BETWEEN 90 PRECEDING AND 3 PRECEDING",
+        "ORDER BY i ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING",
+        "ORDER BY i // 4 RANGE BETWEEN 3 PRECEDING AND 5 FOLLOWING",
+        "PARTITION BY p ORDER BY i ROWS BETWEEN back * 20 PRECEDING AND back FOLLOWING",
+        "ORDER BY i ROWS BETWEEN 60 PRECEDING AND back * 9 FOLLOWING EXCLUDE CURRENT ROW",
+    ];
+    for frame in frames {
+        for filter in ["", "FILTER (i % 4 <> 2)"] {
+            let columns: Vec<String> = (functions.iter())
+                .map(|function| match function.strip_prefix("round(") {
+                    Some(inner) => format!("round({} {filter} OVER w, 6)", inner.strip_suffix(", 6)").unwrap()),
+                    None => format!("{function} {filter} OVER w"),
+                })
+                .collect();
+            let sql = format!(
+                "SELECT i, {} FROM t WINDOW w AS ({frame}) ORDER BY i",
+                columns.join(", ")
+            );
+            connection.query("SET debug_window_mode = 'separate'").unwrap();
+            let expected = rows(&mut connection, &sql);
+            connection.query("RESET debug_window_mode").unwrap();
+            for threads in [1, 8] {
+                connection.query(&format!("SET threads = {threads}")).unwrap();
+                let found = rows(&mut connection, &sql);
+                let wrong = found.iter().zip(&expected).find(|(found, expected)| found != expected);
+                assert_eq!(wrong, None, "{threads} threads {frame} {filter}");
+                assert_eq!(found.len(), 2000);
+            }
+        }
+    }
+}
+
+/// Threads go on from each other: distinct values of many rows are those counted here one row after another.
+#[test]
+fn distinct_values_go_on_between_threads() {
+    use std::collections::HashMap;
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    const COUNT: usize = 100_000;
+    let value = |i: usize| (i % 11 > 0).then_some((i * 7919 % 3001) as i64 - 1500);
+    connection
+        .query(&format!(
+            "CREATE TABLE t AS SELECT i, CASE WHEN i % 11 > 0 THEN i * 7919 % 3001 - 1500 END AS n,
+                i // 30000 AS p FROM range({COUNT}) r(i)"
+        ))
+        .unwrap();
+    for (partition, part) in [("", COUNT), ("PARTITION BY p", 30_000)] {
+        for (frame, before, after) in [
+            ("", COUNT, 0),
+            ("ROWS BETWEEN 2000 PRECEDING AND 500 FOLLOWING", 2000, 500),
+            ("ROWS BETWEEN UNBOUNDED PRECEDING AND 70 FOLLOWING", COUNT, 70),
+            ("ROWS BETWEEN 9 PRECEDING AND UNBOUNDED FOLLOWING", 9, COUNT),
+        ] {
+            let mut expected = Vec::new();
+            for begin in (0..COUNT).step_by(part) {
+                let end = (begin + part).min(COUNT);
+                let (mut held, mut sum) = (HashMap::<i64, u32>::new(), 0);
+                let (mut from, mut to) = (begin, begin);
+                for i in begin..end {
+                    while to < (i + after + 1).min(end) {
+                        if let Some(value) = value(to) {
+                            let times = held.entry(value).or_default();
+                            *times += 1;
+                            sum += if *times == 1 { value } else { 0 };
+                        }
+                        to += 1;
+                    }
+                    while from < i.saturating_sub(before).max(begin) {
+                        if let Some(value) = value(from) {
+                            let times = held.get_mut(&value).unwrap();
+                            *times -= 1;
+                            if *times == 0 {
+                                held.remove(&value);
+                                sum -= value;
+                            }
+                        }
+                        from += 1;
+                    }
+                    let distinct = held.len();
+                    expected.push(match distinct {
+                        0 => "0 0 - -".to_string(),
+                        _ => format!("{distinct} {distinct} {sum} {sum}"),
+                    });
+                }
+            }
+            for threads in [1, 8] {
+                connection.query(&format!("SET threads = {threads}")).unwrap();
+                let sql = format!(
+                    "SELECT x FROM (SELECT i, concat_ws(' ', count(DISTINCT n) OVER w, count(DISTINCT n::VARCHAR) OVER w,
+                        coalesce((sum(DISTINCT n) OVER w)::VARCHAR, '-'),
+                        coalesce((sum(DISTINCT n::DOUBLE) OVER w)::BIGINT::VARCHAR, '-')) AS x
+                        FROM t WINDOW w AS ({partition} ORDER BY i {frame})) ORDER BY i"
+                );
+                let found = rows(&mut connection, &sql);
+                let wrong = found.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(wrong, None, "{threads} threads {partition} {frame}");
+                assert_eq!(found.len(), COUNT);
+            }
+        }
+    }
+}

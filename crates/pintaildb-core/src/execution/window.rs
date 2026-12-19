@@ -12,6 +12,7 @@
 //! Rows that arrive in their order are not sorted ([`in_order`]). The rows leave in the same order as on one thread.
 
 mod columns;
+mod distinct;
 mod frame_index;
 mod in_order;
 mod indexed;

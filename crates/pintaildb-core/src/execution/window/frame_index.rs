@@ -454,7 +454,7 @@ impl RankIndex {
 pub fn distinct_sums(
     count: usize,
     frames: &[(usize, usize)],
-    previous: &[Option<u32>],
+    previous: impl Fn(usize) -> Option<usize>,
     value: impl Fn(usize) -> Option<i128>,
     mut check: impl FnMut(usize) -> Result<()>,
 ) -> Result<Vec<(i128, u64)>> {
@@ -492,8 +492,8 @@ pub fn distinct_sums(
         while seen < end {
             if let Some(value) = value(seen) {
                 add(&mut tree, seen, value, 1);
-                if let Some(previous) = previous[seen] {
-                    add(&mut tree, previous as usize, value.wrapping_neg(), -1);
+                if let Some(previous) = previous(seen) {
+                    add(&mut tree, previous, value.wrapping_neg(), -1);
                 }
             }
             seen += 1;
@@ -607,11 +607,11 @@ mod tests {
             .map(|_| (next(10) > 0).then(|| next(20) as i128 - 10))
             .collect();
         let mut last = std::collections::HashMap::new();
-        let previous: Vec<Option<u32>> = (0..count)
-            .map(|at| values[at].and_then(|value| last.insert(value, at as u32)))
+        let previous: Vec<Option<usize>> = (0..count)
+            .map(|at| values[at].and_then(|value| last.insert(value, at)))
             .collect();
         let frames: Vec<(usize, usize)> = (0..1000).map(|_| (next(count + 1), next(count + 1))).collect();
-        let results = distinct_sums(count, &frames, &previous, |at| values[at], |_| Ok(())).unwrap();
+        let results = distinct_sums(count, &frames, |at| previous[at], |at| values[at], |_| Ok(())).unwrap();
         for (&(begin, end), result) in frames.iter().zip(results) {
             let set: std::collections::HashSet<i128> = values
                 .get(begin..end)

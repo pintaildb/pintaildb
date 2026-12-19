@@ -153,6 +153,8 @@
   by their places among the different texts (phase 802).
 - All threads work on running sums and averages of integers and decimals, and on running `min` and `max` of numbers,
   dates and times, within one partition (phase 805).
+- Windows over DISTINCT values: `sum`, `avg` and the deviations of `DOUBLE`s, and sums of 128-bit numbers, no longer go
+  through all rows of every frame; counts and sums of other values use all threads (phase 807).
 - Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
   by their places among the different texts (phase 802).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other

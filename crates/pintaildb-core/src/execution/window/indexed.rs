@@ -4,6 +4,7 @@
 //! The windows whose frames are answered by an index over the rows ([`super::frame_index`]), rather than by going
 //! through the rows of each frame.
 
+use super::distinct::{DistinctTree, Occurrences, Sliding};
 use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written};
 use super::{Evaluation, Pieces, Results, SubFrames, check_at, ntile};
 use crate::execution::{interrupt, workers};
@@ -13,13 +14,14 @@ use crate::function::holistic_states::{Dev, is_deviation};
 use crate::planner::expression::WindowFunction;
 use pintaildb_common::Result;
 use pintaildb_common::comparison::DuckOrd;
+use pintaildb_common::hash::{hash_bytes, murmur64};
 use pintaildb_common::types::decimal::MAX_WIDTH;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, Vector};
 use pintaildb_parser::ast::WindowExclude;
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// No position.
@@ -437,7 +439,7 @@ impl Evaluation<'_> {
                     return Ok(None)
                 );
                 let sum_at = |position: usize| {
-                    let (mut sum, mut count) = (0, 0);
+                    let (mut sum, mut count) = (0, 0u64);
                     for &part in self.sub_frames(frames[position], position).iter() {
                         let places = usable.places(part);
                         sum += sums.sum(places);
@@ -445,40 +447,7 @@ impl Evaluation<'_> {
                     }
                     (sum, count)
                 };
-                // the sum is the result: no number of rows adds up 64-bit values to one that doesn't fit
-                let is_result = match function.kind {
-                    SumInteger => window.return_type == LogicalType::HUGEINT,
-                    SumDecimal => window
-                        .return_type
-                        .decimal_properties()
-                        .is_some_and(|(width, _)| width == MAX_WIDTH),
-                    _ => false,
-                };
-                if is_result && !exported {
-                    return self
-                        .per_range(|range| {
-                            let count = range.len();
-                            let mut column = Vector::new(window.return_type.clone(), count.max(1));
-                            let mut nulls = Vec::new();
-                            for (at, (result, position)) in column.data_mut::<i128>().iter_mut().zip(range).enumerate()
-                            {
-                                check_at(position)?;
-                                let (sum, rows) = sum_at(position);
-                                *result = sum;
-                                if rows == 0 {
-                                    nulls.push(at);
-                                }
-                            }
-                            nulls.into_iter().for_each(|at| column.set_null(at, true));
-                            Ok((column, count))
-                        })
-                        .map(Some);
-                }
-                self.states(|position| {
-                    let (sum, count) = sum_at(position);
-                    self.integer_sum(function, frames, position, sum, count)
-                })
-                .map(Some)
+                self.summed(function, frames, &self.ranges(), || &sum_at).map(Some)
             }
             // in the order of the argument's own ORDER BY, each frame is another order of the rows
             (SumDouble | AvgDouble, Some(input))
@@ -533,6 +502,62 @@ impl Evaluation<'_> {
         }
     }
 
+    /// The ranges of positions that threads take one after another.
+    fn ranges(&self) -> Vec<Range<usize>> {
+        morsels(self.rows.len(), self.threads, 1)
+    }
+
+    /// The results of a sum, average or count from the sum and the number of the values of each frame. What `start`
+    /// gives is asked for those of the positions of one of the `ranges`, one after another.
+    fn summed<F: FnMut(usize) -> (i128, u64)>(
+        &self,
+        function: &AggregateFunction,
+        frames: Frames,
+        ranges: &[Range<usize>],
+        start: impl Fn() -> F + Sync,
+    ) -> Result<Pieces> {
+        use AggregateKind::*;
+        let window = self.window;
+        // the sum is the result: no number of rows adds up 64-bit values to one that doesn't fit
+        let is_result = function.export.is_none()
+            && match function.kind {
+                SumInteger => window.return_type == LogicalType::HUGEINT,
+                SumDecimal => (window.return_type.decimal_properties()).is_some_and(|(width, _)| width == MAX_WIDTH),
+                _ => false,
+            };
+        workers::parts(self.threads, ranges.len(), |range| {
+            let range = ranges[range].clone();
+            let count = range.len();
+            let mut sum_at = start();
+            if !is_result {
+                let mut result = Results::new(window, count);
+                for position in range {
+                    check_at(position)?;
+                    let (sum, values) = sum_at(position);
+                    let state = match function.kind {
+                        Count => AggregateState::Count(values as i64),
+                        _ => self.integer_sum(function, frames, position, sum, values)?,
+                    };
+                    result.push_state(state, window)?;
+                }
+                result.flush(window)?;
+                return Ok((result.column, count));
+            }
+            let mut column = Vector::new(window.return_type.clone(), count.max(1));
+            let mut nulls = Vec::new();
+            for (at, (result, position)) in column.data_mut::<i128>().iter_mut().zip(range).enumerate() {
+                check_at(position)?;
+                let (sum, values) = sum_at(position);
+                *result = sum;
+                if values == 0 {
+                    nulls.push(at);
+                }
+            }
+            nulls.into_iter().for_each(|at| column.set_null(at, true));
+            Ok((column, count))
+        })
+    }
+
     /// The state of a sum of integers; of one that doesn't fit what the function adds up in, its error.
     fn integer_sum(
         &self,
@@ -571,53 +596,201 @@ impl Evaluation<'_> {
         })
     }
 
-    /// Counts, sums and averages of the distinct integers of frames without EXCLUDE.
+    /// `sum`, `avg` and `count` of the distinct values of each frame, and what else is a [`Fold`] of them.
     fn indexed_distinct(&self, function: &AggregateFunction, frames: Frames) -> Result<Option<Pieces>> {
         use AggregateKind::*;
         let input = self.input.as_ref().expect("checked by the caller");
-        let sums = matches!(
-            function.kind,
-            SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
-        );
-        if !sums && function.kind != Count {
-            return Ok(None);
+        match (function.kind, input.physical_type()) {
+            (Count, _) => return self.distinct_sums(function, frames, |_| 0).map(Some),
+            (SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal, PhysicalType::Int128) => {
+                let fold = Wide {
+                    data: input.data::<i128>(),
+                    usable: &self.usable_mask(true),
+                };
+                return self.distinct_folds(&fold, frames, |position, state| {
+                    if state.overflow {
+                        return self.naive_state(frames[position], position);
+                    }
+                    Ok(AggregateState::Integer {
+                        sum: state.sum,
+                        count: state.count,
+                    })
+                });
+            }
+            (SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal, _) => {}
+            // in the order of the argument's own ORDER BY, each frame is another order of the rows
+            (SumDouble | AvgDouble, PhysicalType::Double) if self.arg_keys.is_none() => {
+                let fold = Doubles {
+                    data: input.data::<f64>(),
+                    usable: &self.usable_mask(true),
+                };
+                return self.distinct_folds(&fold, frames, |_, (sum, count)| {
+                    Ok(AggregateState::Double { sum, count })
+                });
+            }
+            (Holistic(kind), PhysicalType::Double)
+                if is_deviation(kind) && function.export.is_none() && self.arg_keys.is_none() =>
+            {
+                let fold = Deviations {
+                    data: input.data::<f64>(),
+                    usable: &self.usable_mask(true),
+                };
+                return self.distinct_folds(&fold, frames, |_, state| Ok(AggregateState::Deviation(state)));
+            }
+            _ => return Ok(None),
+        }
+        with_integers!(
+            input,
+            data => self.distinct_sums(function, frames, |position| i128::from(data[position])).map(Some),
+            Ok(None)
+        )
+    }
+
+    /// The sums of the distinct values of each frame, or how many there are. Of frames that start with their
+    /// partition, they are those of the rows with the first of each value; where no end goes back, each frame goes on
+    /// from the one before.
+    fn distinct_sums(
+        &self,
+        function: &AggregateFunction,
+        frames: Frames,
+        value: impl Fn(usize) -> i128 + Copy + Sync,
+    ) -> Result<Pieces> {
+        let occurrences = self.occurrences()?;
+        let kinds = self.per_range(|range| {
+            let running = (self.partitions_in(range.clone())).all(|(begin, _, positions)| {
+                frames[positions]
+                    .iter()
+                    .all(|frame| frame.0 == begin && frame.0 <= frame.1)
+            });
+            let forward = (frames[range.start.saturating_sub(1)..range.end].windows(2))
+                .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1);
+            Ok((running, forward))
+        })?;
+        let mut ranges = self.ranges();
+        if kinds.iter().all(|kind| kind.0) {
+            let firsts = written(self.rows.len(), self.threads, |range, firsts: &mut [bool]| {
+                let first = range.start;
+                for (begin, _, positions) in self.partitions_in(range) {
+                    for position in positions {
+                        firsts[position - first] = occurrences.is_first_from(begin, position);
+                    }
+                }
+                Ok(())
+            })?;
+            let usable = Usable::new(firsts.len(), |position| firsts[position]);
+            if function.kind == AggregateKind::Count {
+                return self.indexed_counts(frames, &usable);
+            }
+            let sums = PrefixSums::new(usable.len(), self.threads, |place| value(usable.position(place)))?;
+            let sum_at = |position: usize| {
+                let places = usable.places(frames[position]);
+                (sums.sum(places), (places.1 - places.0) as u64)
+            };
+            return self.summed(function, frames, &ranges, || &sum_at);
+        }
+        if kinds.iter().all(|kind| kind.1) {
+            // the first frame of a range is gone through: where those are wide, a range for each thread
+            let wide = |range: &Range<usize>| frames[range.start].1.saturating_sub(frames[range.start].0);
+            if ranges.iter().map(wide).sum::<usize>() > self.rows.len() {
+                let share = ranges.len().div_ceil(self.threads.max(1));
+                ranges = (ranges.chunks(share))
+                    .map(|ranges| ranges[0].start..ranges[ranges.len() - 1].end)
+                    .collect();
+            }
+            return self.summed(function, frames, &ranges, || {
+                let mut sliding = Sliding::new(&occurrences, value);
+                move |position| sliding.at(frames[position])
+            });
         }
         let usable = self.usable_mask(true);
-        let count = usable.len();
-        let previous = || -> Result<Vec<Option<u32>>> {
-            let keys = self.input_keys()?;
-            let mut last: HashMap<&[u8], u32> = HashMap::new();
-            (0..count)
-                .map(|position| {
-                    check_at(position)?;
-                    Ok(usable[position]
-                        .then(|| last.insert(&keys[position], position as u32))
-                        .flatten())
-                })
-                .collect()
-        };
-        let results = if sums {
-            with_integers!(
-                input,
-                data => {
-                    let value = |position: usize| usable[position].then(|| i128::from(data[position]));
-                    distinct_sums(count, frames, &previous()?, value, check_at)?
-                },
-                return Ok(None)
-            )
-        } else {
-            let value = |position: usize| usable[position].then_some(0);
-            distinct_sums(count, frames, &previous()?, value, check_at)?
-        };
+        let value = |position: usize| usable[position].then(|| value(position));
+        let previous = |position: usize| occurrences.before(position);
+        let results = distinct_sums(usable.len(), frames, previous, value, check_at)?;
+        self.summed(function, frames, &ranges, || |position: usize| results[position])
+    }
+
+    /// A fold of the distinct values of each frame.
+    fn distinct_folds<F: Fold>(
+        &self,
+        fold: &F,
+        frames: Frames,
+        state_of: impl Fn(usize, F::State) -> Result<AggregateState> + Sync,
+    ) -> Result<Option<Pieces>> {
+        let occurrences = self.occurrences()?;
+        let trees = (self.partitions.iter())
+            .map(|&(begin, end)| {
+                let fold = Partition { fold, begin };
+                DistinctTree::new(fold, begin, end - begin, &occurrences, self.threads)
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.states(|position| {
-            let (sum, count) = results[position];
-            if sums {
-                self.integer_sum(function, frames, position, sum, count)
-            } else {
-                Ok(AggregateState::Count(count as i64))
-            }
+            let partition = self.partitions.partition_point(|partition| partition.1 <= position);
+            let begin = self.partitions[partition].0;
+            let (from, to) = frames[position];
+            let state = match from < to {
+                true => trees[partition].fold((from - begin, to - begin)),
+                false => fold.empty(),
+            };
+            state_of(position, state)
         })
         .map(Some)
+    }
+
+    /// Where the value at each position is the time before and the next time.
+    fn occurrences(&self) -> Result<Occurrences> {
+        let input = self.input.as_ref().expect("DISTINCT is of an argument");
+        let (count, usable) = (self.rows.len(), &self.usable_mask(true));
+        let is_text = matches!(input.logical_type().id(), LogicalTypeId::Varchar | LogicalTypeId::Blob);
+        if is_text {
+            let texts = input.to_unified(count);
+            return Occurrences::new(
+                count,
+                self.threads,
+                |position| usable[position].then(|| hash_bytes(texts.str_at(position))),
+                |a, b| texts.str_at(a) == texts.str_at(b),
+            );
+        }
+        // equal values have equal hashes, those of which compare as the same too
+        let wide = |value: u128| murmur64(value as u64 ^ murmur64((value >> 64) as u64));
+        let float = |value: f64| match value {
+            0.0 => 0,
+            value if value.is_nan() => 1,
+            value => murmur64(value.to_bits()),
+        };
+        let stored = ordered_as_stored(input.logical_type());
+        let hash = |of: &(dyn Fn(usize) -> u64 + Sync)| {
+            written(count, self.threads, |range, hashes: &mut [u64]| {
+                for (position, hash) in range.zip(hashes) {
+                    check_at(position)?;
+                    if usable[position] {
+                        *hash = of(position);
+                    }
+                }
+                Ok(())
+            })
+        };
+        let hashes = match (input.logical_type().id(), input.physical_type()) {
+            (LogicalTypeId::Float, _) => hash(&|at| float(f64::from(input.data::<f32>()[at])))?,
+            (LogicalTypeId::Double, _) => hash(&|at| float(input.data::<f64>()[at]))?,
+            (LogicalTypeId::Boolean, _) => hash(&|at| murmur64(u64::from(input.data::<bool>()[at])))?,
+            (_, PhysicalType::Int128) if stored => hash(&|at| wide(input.data::<i128>()[at] as u128))?,
+            (_, PhysicalType::UInt128) if stored => hash(&|at| wide(input.data::<u128>()[at]))?,
+            _ if stored => with_integers!(
+                input,
+                data => hash(&|at| murmur64(i128::from(data[at]) as u64))?,
+                unreachable!("{} is stored as a number", input.logical_type())
+            ),
+            _ => {
+                let keys = self.input_keys()?;
+                hash(&|at| hash_bytes(&keys[at]))?
+            }
+        };
+        with_order!(input, self.input_keys()?, compare => Occurrences::new(
+            count,
+            self.threads,
+            |position| usable[position].then(|| hashes[position]),
+            |a, b| compare(a, b) == Ordering::Equal,
+        ))
     }
 
     /// What finds the folds of the frames of each partition. Each has a tree of its own, so that how sums of floating
