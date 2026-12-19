@@ -23,9 +23,13 @@ use objc2_metal::{
 use crate::PAGE;
 pub use crate::batch::{Batch, FilledTable, FilledView, GroupTable, Place};
 use crate::metal::{GpuBuffer, Result, Shared};
+use crate::query::Op;
 use crate::scan::{self, LANES, ScanQuery, Shape, THREADS, Tile};
 
 const MAX_THREADGROUPS: usize = 1024;
+/// How much of a [`GroupTable`] rows may go to at random in one pass. On an M1 Pro, adding 60 million rows into 2 million groups
+/// took 46 ms for a table of 24 MB, 97 for 40 MB, and 478 for 72 MB; the last 120 in passes of 12 to 32 MB (§12.12).
+const PASS_BYTES: usize = 16 << 20;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
@@ -360,7 +364,15 @@ impl Scanner {
             height: 1,
             depth: 1,
         };
-        encoder.dispatchThreadgroups_threadsPerThreadgroup(size(threadgroups), size(THREADS));
+        let groups = shape.groups();
+        let passes = if shape.shared { passes(query, shape, &batch) } else { 1 };
+        let step = groups.div_ceil(passes);
+        for first in (0..groups).step_by(step) {
+            let range = [first as u32, step as u32];
+            // SAFETY: `range` is valid for its 8 bytes, which Metal copies into the command buffer now.
+            unsafe { encoder.setBytes_length_atIndex(NonNull::from(&range).cast(), 8, buffers.len() + 1) };
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(threadgroups), size(THREADS));
+        }
         encoder.endEncoding();
         let pending = Pending {
             scanner: self,
@@ -375,4 +387,35 @@ impl Scanner {
         pending.commands.commit();
         Ok(pending)
     }
+}
+
+/// In how many passes over the rows to add `batch` into a [`GroupTable`], each for a part of the groups: more than one
+/// where rows next to each other are of groups all over a large table. Sorted or clustered keys are not, which the first key's
+/// tiles tell where it is a column: how far apart the values of a vector can be.
+fn passes(query: &ScanQuery, shape: &Shape, batch: &Batch) -> usize {
+    let bytes = shape.groups() * query.shared_words() * 4;
+    let (Some(key), Some(&dim)) = (query.keys.first(), shape.dims.first()) else {
+        return 1;
+    };
+    let mut columns = key.0.iter().filter_map(|op| match op {
+        Op::Column(c) => Some(usize::from(*c)),
+        _ => None,
+    });
+    let spread = match (columns.next(), columns.next()) {
+        (Some(c), None) if !query.lookup[c] => {
+            let of_vector = |tile: &Tile| {
+                // differences to the value before are small, or the storage would not have kept those
+                let span = if tile.running != 0 {
+                    0.0
+                } else {
+                    (f64::from(tile.bits)).exp2()
+                };
+                (span / f64::from(dim)).min(1.0)
+            };
+            let tiles = batch.tiles[c..].iter().step_by(query.columns);
+            tiles.map(of_vector).sum::<f64>() / batch.rows.len() as f64
+        }
+        _ => 1.0,
+    };
+    ((bytes as f64 * spread) as usize).div_ceil(PASS_BYTES).max(1)
 }

@@ -67,6 +67,8 @@ const CODE_BITS: u32 = MAX_ENTRIES.ilog2() + 1;
 /// `gpu = 'auto'`: the fewest rows worth the GPU, how many row groups are looked at to tell whether it can read them, and
 /// of how many of their columns the CPU may have to decode one.
 const AUTO_MIN_ROWS: usize = 4_000_000;
+/// And where groups are too many for a threadgroup, the fewest of one column.
+const AUTO_MIN_GROUPS: usize = 1 << 16;
 const SAMPLE_GROUPS: usize = 8;
 const MAX_UNREADABLE: usize = 16;
 /// What a code no row should have is in a lookup table: a group that is not there, which the counts tell.
@@ -759,7 +761,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
 /// the GPU takes to fill it). A [`GroupTable`] counts rows in 32 bits.
 fn fits(query: &ScanQuery, groups: usize, rows: usize) -> bool {
     query.slots(groups) <= scan::MAX_SLOTS
-        || (groups <= rows && u32::try_from(rows).is_ok() && query.shared_table(groups).is_some())
+        || (groups / 2 <= rows && u32::try_from(rows).is_ok() && query.shared_table(groups).is_some())
 }
 
 /// Set once the GPU fails a query of `gpu = 'auto'`: the process goes on without it.
@@ -788,6 +790,9 @@ impl Scan {
         }
         // an error is the query's to find
         let (start, place) = self.sample(&*source, &groups).ok()??;
+        if start.shape.shared && !self.shared_is_faster(start.shape.groups()) {
+            return None;
+        }
         match Gpu::opened() {
             Some(gpu) if gpu.scanner().is_compiled(&self.query, &start.shape).ok()? => {
                 (place == ColumnPlace::Memory).then_some((gpu, start))
@@ -797,6 +802,12 @@ impl Scan {
                 None
             }
         }
+    }
+
+    /// Whether the GPU is expected to be faster with a [`GroupTable`] of `groups` groups (§12.12). The CPU's threads do well
+    /// with one integer column of few values, and about as well where the table has few rows a group.
+    fn shared_is_faster(&self, groups: usize) -> bool {
+        (self.keys.len() > 1 || groups >= AUTO_MIN_GROUPS) && groups <= self.table.row_count() / 2
     }
 
     /// What a few of the row groups `groups`, spread over them, need, and where they are, if the GPU can read nearly

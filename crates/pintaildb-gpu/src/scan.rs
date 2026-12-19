@@ -385,7 +385,8 @@ pub const KERNEL: &str = "scan";
 /// The Metal source of `query`'s kernel for batches of `shape`.
 ///
 /// Its buffers: the tiles (vector by vector, a tile a column), the rows of each vector, the constants, the lookup
-/// tables, the partial sums it writes (per threadgroup its slots, each as two words), and how many vectors there are.
+/// tables, the partial sums it writes (per threadgroup its slots, each as two words) or the table of all groups
+/// ([`Shape::shared`]), how many vectors there are, and for such a table which groups to add to: the first, and how many.
 pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     query.check()?;
     let n = query.columns;
@@ -428,7 +429,7 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         s,
         "kernel void {KERNEL}(device const Tile *tiles [[buffer(0)]], device const uint *rows [[buffer(1)]],
     constant ulong *k [[buffer(2)]], device const uint *tables [[buffer(3)]], device {} [[buffer(4)]],
-    constant uint &vectors [[buffer(5)]], uint tid [[thread_index_in_threadgroup]],
+    constant uint &vectors [[buffer(5)]], constant uint2 &range [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
     uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {{
 ",
@@ -553,7 +554,9 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             s,
             "            if (!(pass && {inside})) continue;
             found += 1;
-            uint at = ({group}) * {};
+            uint g = {group};
+            if (g - range.x >= range.y) continue;
+            uint at = g * {};
             atomic_fetch_add_explicit(&table[at], 1u, memory_order_relaxed);",
             query.shared_words()
         );
@@ -658,7 +661,7 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     } else if shape.shared {
         let _ = write!(
             s,
-            "    if (passed != found) atomic_fetch_add_explicit(&table[{}], passed - found, memory_order_relaxed);
+            "    if (passed != found && range.x == 0) atomic_fetch_add_explicit(&table[{}], passed - found, memory_order_relaxed);
 }}
 ",
             shared_table - 1
