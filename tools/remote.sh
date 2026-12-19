@@ -5,7 +5,8 @@
 #
 # The files of a copy do not change while a command runs in it. When files differ here, or in a folder of --with, the
 # copying waits until the commands that use that copy there have ended. When nothing differs, commands share a copy and
-# run side by side. --clean and --clean-all do not wait: they delete a copy even while a command runs in it.
+# run side by side. --clean and --clean-all do not delete a copy that a command uses: they say so, and the exit status is
+# 75.
 #
 # Usage: tools/remote.sh [--with DIR]... [--fetch PATH]... [--local] [--] COMMAND [ARG]...
 #        tools/remote.sh --status | --clean | --clean-all
@@ -259,6 +260,24 @@ copy_locked() {
     ask alone "$2" && sync "$1" "$2" && ask share "$2"
 }
 
+# Deletes copy $1 (and its target/) there, holding its locks alone, so never under a command or while it is copied. It
+# does not wait for them: when the copy is in use it is kept, and the status is 75. The lock files stay: deleting one
+# that another command has open would leave the two with different locks.
+delete_copy() {
+    local to status
+    to="$(printf %q "$1")"
+    ssh "${ssh_options[@]}" "$host" "bash -c $(printf %q "exec 8>>$base/.copy-gate-$to 9>>$base/.copy-lock-$to || exit 1
+        flock -n -x 8 && flock -n -x 9 || exit 75
+        rm -rf -- $base/$to")"
+    status=$?
+    case $status in
+        0) say "deleted $base/$1 on $host" ;;
+        75) say "kept $base/$1 on $host: a command uses it" ;;
+        *) say "could not delete $base/$1 on $host" ;;
+    esac
+    return $status
+}
+
 withs=()
 fetches=()
 local_only=0
@@ -276,18 +295,19 @@ while [ $# -gt 0 ]; do
             exit 0 ;;
         --clean)
             reachable || { say "$why"; exit 1; }
-            ssh "${ssh_options[@]}" "$host" "rm -rf -- $base/$(printf %q "$name")" && say "deleted $base/$name on $host"
+            delete_copy "$name"
             exit $? ;;
         --clean-all)
             reachable || { say "$why"; exit 1; }
+            status=0
             # only checkouts of this repository (duckrs and duckrs-*) whose folder is gone here
             for copy in $(ssh "${ssh_options[@]}" "$host" "ls -1 $base 2>/dev/null"); do
                 case "$copy" in duckrs | duckrs-*) ;; *) continue ;; esac
                 if [ ! -d "$parent/$copy" ]; then
-                    ssh "${ssh_options[@]}" "$host" "rm -rf -- $base/$(printf %q "$copy")" && say "deleted $base/$copy"
+                    delete_copy "$copy" || status=$?
                 fi
             done
-            exit 0 ;;
+            exit $status ;;
         --) shift; break ;;
         -*) say "unknown option: $1"; exit 2 ;;
         *) break ;;
