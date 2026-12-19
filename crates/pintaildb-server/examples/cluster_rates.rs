@@ -6,7 +6,8 @@
 //! to time (`1,2,4,7`), CPUS the CPU list of each worker, separated by `/` (`1,9/2,10/...`), and each FOLDER holds the
 //! TPC-H tables as Parquet files. Prints a line for each folder, query and number of nodes, separated by
 //! tabs; `fragments` is what the workers ran, and `kept` is above 0 where this process ran
-//! parts of the query itself, as they could not.
+//! parts of the query itself, as they could not. On Linux a run counts only if the machine did nothing else just before
+//! and after it.
 
 use pintaildb::{Connection, Database};
 use pintaildb_cluster::{Cluster, SecurityOptions};
@@ -36,6 +37,42 @@ fn time(connection: &mut Connection, sql: &str) -> (f64, usize) {
     let start = Instant::now();
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     (start.elapsed().as_secs_f64(), result.row_count())
+}
+
+/// The time all CPUs spent working, and all of their time, so far (`/proc/stat`).
+fn cpu_times() -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let times: Vec<u64> = stat
+        .lines()
+        .next()?
+        .split_whitespace()
+        .skip(1)
+        .flat_map(str::parse)
+        .collect();
+    let all: u64 = times.iter().take(8).sum();
+    // idle, and waiting for a disk
+    Some((all - times.get(3)? - times.get(4)?, all))
+}
+
+/// Whether the machine does nothing else: its CPUs, over a tenth of a second in which this program is idle.
+fn quiet() -> bool {
+    let Some(before) = cpu_times() else { return true };
+    std::thread::sleep(Duration::from_millis(100));
+    cpu_times().is_some_and(|after| (after.0 - before.0) * 100 <= (after.1 - before.1) * 5)
+}
+
+/// What `run` gives in a time when the machine does nothing else, before it and after it.
+fn undisturbed<T>(mut run: impl FnMut() -> T) -> T {
+    loop {
+        if !quiet() {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        let result = run();
+        if quiet() {
+            return result;
+        }
+    }
 }
 
 fn main() {
@@ -109,15 +146,13 @@ fn main() {
                 for (at, &nodes) in nodes.iter().enumerate() {
                     let sent = cluster.fragments_sent();
                     take_counts();
-                    let (seconds, count) = if nodes == 1 {
-                        connection.set_workers(None);
-                        time(&mut connection, sql)
-                    } else {
-                        connection.set_workers(Some(Arc::clone(&cluster) as Arc<dyn Workers>));
-                        with_forced_join_strategy(JoinStrategy::Cap(BROADCAST_CAP_BYTES), || {
+                    connection.set_workers((nodes > 1).then(|| Arc::clone(&cluster) as Arc<dyn Workers>));
+                    let (seconds, count) = undisturbed(|| match nodes {
+                        1 => time(&mut connection, sql),
+                        _ => with_forced_join_strategy(JoinStrategy::Cap(BROADCAST_CAP_BYTES), || {
                             with_forced_partitions(Some(nodes), || time(&mut connection, sql))
-                        })
-                    };
+                        }),
+                    });
                     fragments[at] = cluster.fragments_sent() - sent;
                     kept[at] = take_counts().1;
                     assert_eq!(*rows.get_or_insert(count), count, "query {number} on {nodes} nodes");
