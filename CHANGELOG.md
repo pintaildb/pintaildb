@@ -123,6 +123,43 @@
 
 ### Performance
 
+- Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
+  rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
+  TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).
+- TIMESTAMP and TIMESTAMPTZ columns stored in microseconds are read from Parquet files by PintailDB's own decoder.
+  One such column in a query sent the whole scan to the slower Arrow reader. And where a filter keeps no row of a
+  batch, the other columns' pages are now passed over without decompressing them, in every codec. A `SELECT *` that
+  keeps a few rows of a year of New York taxi trips takes about half the time it took.
+- `INSERT INTO ... SELECT` reads only the fields it needs of STRUCT and VARIANT columns, as a SELECT does and as C++
+  does: `INSERT INTO t SELECT v.a::BIGINT FROM s` scans `v.a`. Before, it read the whole column of a table or
+  Parquet file and took the field out of it (phase 764).
+- `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
+- So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
+  use; before, it read and joined every column of both tables (phase 767).
+- `GROUP BY` of one integer column whose values fill most of a range of up to about 4 million (ids, codes) is about
+  twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
+  instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
+  Sums that statistics prove to fit in 64 bits take half the memory, in every `GROUP BY`.
+- Such a `GROUP BY` with several aggregates (`sum`, `avg`, `count`, `min` and `max` of numbers, dates and times) keeps
+  the states of a group side by side, so that a row finds them in one place: with five aggregates and 1 million groups
+  it takes about 0.4 of the time it took (phase 800).
+- `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
+  the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
+  than have a table of all groups each and then put those together (phases 801 and 804). For text,
+  from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
+  those to a table of its own (phase 812).
+- `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
+  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
+- `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
+  each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
+  radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
+  x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 38% less
+  time (phases 728, 730).
+- Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
+  variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
+  `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
+  `percent_rank`, `cume_dist` and `ntile` with an ORDER BY of their own look each frame up in an index over the rows,
+  also with EXCLUDE and FILTER. `SET debug_window_mode = 'separate'` goes through the rows as before (phase 785).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
@@ -150,6 +187,9 @@
   `strlen` does, without reading the strings to count characters.
 - Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
   found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
+- A join under an aggregate or a projection no longer copies the VARCHAR columns of its build side that nothing above
+  it reads, such as a string key that is only joined on, and VARCHAR keys go into the join's hash table without
+  copies on the way. 20 million rows joined to 5 million on an 18-byte key take 10-20% fewer CPU cycles (phase 790).
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
@@ -172,6 +212,15 @@
   without counting and placing them again; and each key is hashed once, when it is made, and keeps its hash to the
   partition's table. A join of 600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread;
   TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer (phase 696).
+- A scan of strings stored with DICT_FSST compression finds where each row's dictionary entry goes among the strings
+  of its vector with one read per row rather than two, and no test of each row for a NULL. TPC-H SF1 on x86-64 Linux:
+  ~1% less time over the string-heavy queries, Q13 at 8 threads 26.5 to 25.0 ms (phase 718).
+- On x86-64 processors with AVX-512 VBMI (Intel since Ice Lake, AMD since Zen 4), compressed columns are unpacked by
+  hand-written kernels that place each value's bytes with one `vpermb`: bit-packed values and selected rows of them,
+  FOR and DELTA_FOR runs (with their running sums), and the doubles and floats of ALP. The AVX2 copies of the hot loops
+  are now built for all of x86-64-v3 (BMI2, POPCNT and the rest), and the join filter's selection has one. TPC-H SF1 on
+  x86-64 Linux (Zen 5): 6% less time at one thread (676 to 636 ms, all 22 queries), about 1% at eight.
+  `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` keeps to that level, for timing (phases 703, 705).
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
@@ -522,6 +571,9 @@
 
 ### Fixes
 
+- `SET`, `RESET` and `PRAGMA name = value` on a connection no longer wait while another connection's streamed result is
+  open. A program that read two results in turn, with `SET threads` on the second connection, could wait forever: the
+  `SET` waited for the first result to be read to its end.
 - A filter on a table in a database file no longer loses rows that pass it. A scan skips vectors by the statistics of
   the file's segments, and went wrong in four ways. `UPDATE`, `DELETE` and Top-N queries use the same scan, so an
   `UPDATE` or `DELETE` with such a filter left out rows too. The files themselves were right.
@@ -572,6 +624,11 @@
 - A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
   no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
   spills its rows to the temporary directory instead (phase 657).
+- A join without equality conditions, which can't spill, failed with an out-of-memory error (`could not allocate block
+  of size ...`) when hash joins of the same query filled `memory_limit` first, as happened now and then on a busy
+  machine. It now takes the room those joins hold, and they spill the rows that come next. What can't spill still has
+  to fit in `memory_limit` by itself. Until those joins spill or end, the query can hold more than the limit, by at
+  most what they hold.
 - A correlated subquery whose join spilled to disk lost the rows of the partitions it spilled: under a tight
   `memory_limit`, `SELECT a.i, (SELECT b.x FROM b WHERE b.x = a.i) FROM a` could return half of `a`'s rows. The join
   inside a DELIM join now gives them after its input, as other joins do (phase 651).

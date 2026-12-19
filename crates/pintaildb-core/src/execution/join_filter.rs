@@ -7,6 +7,7 @@
 
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
+use pintaildb_common::simd;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::Value;
@@ -695,8 +696,15 @@ impl Keys {
 
 impl Keys {
     /// The rows of `values` that [`Self::may_contain`], into `kept`: 64 rows at a time into a bit each, so that rows
-    /// that go nowhere, the usual case, are not written one by one.
+    /// that go nowhere, the usual case, are not written one by one. Compiled for the highest x86-64 level the
+    /// processor has ([`simd::dispatch`]): the hash's multiplies and the shifts of the bits by a count in any register
+    /// (BMI2) are most of the work, and AVX2 takes several rows at once.
     fn select_flat<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
+        simd::dispatch(|| self.select_flat_in(values, kept))
+    }
+
+    #[inline(always)]
+    fn select_flat_in<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
         kept.clear();
         kept.reserve(values.len());
         if let Some(bits) = &self.exact {
@@ -757,8 +765,20 @@ impl Keys {
 }
 
 /// Adds the rows of `0..count` to `kept` that `test` passes, which gets 64 values at a time and gives a bit for each;
-/// of NULLs, all where `null_passes`.
+/// of NULLs, all where `null_passes`. Compiled for the highest x86-64 level the processor has, as
+/// [`Keys::select_flat`] is, `test` with it.
 pub(super) fn select_blocks<T: NativeType>(
+    unified: &UnifiedFormat,
+    count: usize,
+    null_passes: bool,
+    kept: &mut Vec<u32>,
+    test: impl Fn(&[T; 64]) -> u64,
+) {
+    simd::dispatch(|| select_blocks_in(unified, count, null_passes, kept, test))
+}
+
+#[inline(always)]
+fn select_blocks_in<T: NativeType>(
     unified: &UnifiedFormat,
     count: usize,
     null_passes: bool,
@@ -2281,6 +2301,20 @@ mod tests {
             .filter(|&row| filter.may_contain(values[row as usize]))
             .collect();
         assert_eq!(kept, expected);
+        // the copy for each x86-64 level the processor has, not only the highest, which `select_flat` runs; and
+        // `select_blocks` with the filter as its test
+        let vector = bigints(values);
+        let unified = vector.to_unified(values.len());
+        for level in [simd::Level::Any, simd::Level::V3, simd::Level::V4] {
+            let mut at_level = Vec::new();
+            simd::dispatch_at(level, || filter.select_flat_in(values, &mut at_level));
+            assert_eq!(at_level, expected, "select_flat at {level:?}");
+            let mut blocks = Vec::new();
+            simd::dispatch_at(level, || {
+                select_blocks_in::<i64>(&unified, values.len(), false, &mut blocks, |block| filter.mask(block))
+            });
+            assert_eq!(blocks, expected, "select_blocks at {level:?}");
+        }
         // every key passes, and with a bit per value nothing else does
         for (row, value) in values.iter().enumerate() {
             let passed = kept.binary_search(&(row as u32)).is_ok();

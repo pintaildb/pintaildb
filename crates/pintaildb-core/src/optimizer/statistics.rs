@@ -23,7 +23,9 @@ use crate::function::binder::bind_aggregate_function;
 use crate::function::{BuiltinFunctions, constant_or_null};
 use crate::planner::column_binding_resolver::resolve_column_bindings;
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, BoundOperator, ColumnBinding};
-use crate::planner::logical::{COLUMN_IDENTIFIER_ROW_ID, LogicalOperator, LogicalOperatorKind as K, PerfectHashGroup};
+use crate::planner::logical::{
+    COLUMN_IDENTIFIER_ROW_ID, GroupRanges, LogicalOperator, LogicalOperatorKind as K, PerfectHashGroup,
+};
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
@@ -3824,9 +3826,7 @@ impl StatisticsPropagator {
                 *perfect_hash = can
                     .then(|| self.perfect_hash_groups(groups))
                     .flatten()
-                    .filter(|ranges| {
-                        ranges.iter().map(|g| u64::from(g.bits)).sum::<u64>() <= self.perfect_ht_threshold
-                    });
+                    .and_then(|ranges| GroupRanges::new(ranges, self.perfect_ht_threshold));
                 // the result has no more rows than the input (its maximum, not its estimate)
                 *domain_cap = (!self.filter_simplification)
                     .then(|| self.group_domain_bound(groups))

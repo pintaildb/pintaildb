@@ -99,8 +99,8 @@ fn a_self_insert_in_a_transaction_reads_what_the_transaction_did_before_it() {
 
 /// A scan marks the VARIANTs of a row group that is stored shredded as such, which it has to ask of the rows it started
 /// with: here four row groups in the file and the transaction's rows after them, whose last group the INSERT adds to
-/// and writes out of memory while the scan is still to read it. The plan of an INSERT extracts fields above the scan
-/// for now; if they come to be pushed into it, the query of fields alone reads them by row group, apart from the column.
+/// and writes out of memory while the scan is still to read it. The query
+/// of fields alone reads them by row group, apart from the column.
 #[test]
 fn a_self_insert_of_a_variant_and_its_field_reads_the_rows_from_before_it() {
     const STORED: i64 = 4 * 122_880;
