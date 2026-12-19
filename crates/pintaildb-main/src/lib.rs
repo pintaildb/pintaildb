@@ -6989,7 +6989,11 @@ impl ClientContext {
         };
         let bound = binder.bind(bind_target)?;
         let modifies = !matches!(statement, Statement::Select(_));
-        let plan = optimize(bound.plan, self.optimizer_options());
+        let options = OptimizerOptions {
+            delete_keeps_columns: true,
+            ..self.optimizer_options()
+        };
+        let plan = optimize(bound.plan, options);
         pintaildb_core::optimizer::join_order::take_error()?;
         let databases: Vec<(String, Arc<pintaildb_core::catalog::Catalog>)> = std::iter::once(self.db.clone())
             .chain(std::iter::once(self.home.clone()))

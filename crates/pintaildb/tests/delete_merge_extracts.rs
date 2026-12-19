@@ -110,6 +110,22 @@ fn deletes_and_merges_read_the_columns_they_need_on_threads() {
     check(8);
 }
 
+/// The SQL of a DELETE's plan names the row id by its place among the columns the filters read, as C++ does, though the
+/// plan that runs does not have those.
+#[test]
+fn the_sql_of_a_delete_keeps_the_columns_of_its_filters() {
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    run(
+        &mut connection,
+        "CREATE TABLE t AS SELECT i, i AS k FROM range(10) r(i)",
+    );
+    let sql = rows(&mut connection, "EXPLAIN (SQL) DELETE FROM t WHERE k = 3").concat();
+    assert!(sql.contains("r0.rowid AS c1"), "{sql}");
+    let plan = rows(&mut connection, "EXPLAIN DELETE FROM t WHERE k = 3").concat();
+    assert!(!plan.contains("Projections"), "{plan}");
+}
+
 fn check(threads: usize) {
     let directory = std::env::temp_dir().join(format!(
         "pintaildb-delete-merge-extracts-{threads}-{}",
