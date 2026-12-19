@@ -91,14 +91,14 @@ async fn other_hosts_are_refused() {
 fn a_background_server_lets_go_of_its_database() {
     let database = Arc::new(Database::open_in_memory().unwrap());
     let dir = std::env::temp_dir();
-    let server = Server::on(database.clone(), None, Some(&dir), 0).unwrap();
+    let server = Server::on(database.clone(), None, Some(&dir), 0, false).unwrap();
     assert!(server.url().starts_with("http://127.0.0.1:"));
     assert!(Arc::strong_count(&database) > 1);
     assert!(!server.wait(std::time::Duration::ZERO));
     server.stop();
     assert!(server.wait(std::time::Duration::from_secs(20)));
     assert_eq!(Arc::strong_count(&database), 1);
-    let refused = Server::on(database, Some("sales.db".into()), Some(&dir), 0);
+    let refused = Server::on(database, Some("sales.db".into()), Some(&dir), 0, false);
     assert!(refused.is_err_and(|e| e.to_string().contains("not a notebook")));
 }
 
@@ -110,6 +110,7 @@ fn the_page_stops_a_server_that_lets_it() {
         None,
         Some(&std::env::temp_dir()),
         0,
+        false,
     )
     .unwrap();
     let (host, token) = server

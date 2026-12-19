@@ -41,26 +41,34 @@ pub struct Server {
 }
 
 impl Server {
-    /// Opens what `files` name, as `pintaildb notebook FILES` does, and serves it.
-    pub fn open(files: &[PathBuf], dir: Option<&Path>, read_only: bool, port: u16) -> pintaildb::Result<Server> {
+    /// Opens what `files` name, as `pintaildb notebook FILES` does, and serves it. With `no_stop` the page can't stop
+    /// it.
+    pub fn open(
+        files: &[PathBuf],
+        dir: Option<&Path>,
+        read_only: bool,
+        port: u16,
+        no_stop: bool,
+    ) -> pintaildb::Result<Server> {
         let startup = Startup::of(files, dir, None).map_err(invalid)?;
         let database = open_database(startup.database.as_deref(), read_only)?;
-        Self::start(Arc::new(database), &startup, port)
+        Self::start(Arc::new(database), &startup, port, no_stop)
     }
 
     /// Serves `database`, which the program has open, with `notebook` shown first. The notebook runs on connections
-    /// of its own, and keeps the database open until it stops.
+    /// of its own, and keeps the database open until it stops. With `no_stop` the page can't stop it.
     pub fn on(
         database: Arc<Database>,
         notebook: Option<PathBuf>,
         dir: Option<&Path>,
         port: u16,
+        no_stop: bool,
     ) -> pintaildb::Result<Server> {
         let startup = Startup::of(notebook.as_slice(), dir, Some(&database)).map_err(invalid)?;
-        Self::start(database, &startup, port)
+        Self::start(database, &startup, port, no_stop)
     }
 
-    fn start(database: Arc<Database>, startup: &Startup, port: u16) -> pintaildb::Result<Server> {
+    fn start(database: Arc<Database>, startup: &Startup, port: u16, no_stop: bool) -> pintaildb::Result<Server> {
         let token = new_token().ok_or_else(|| Error::new(ErrorKind::Io, "the system's random source failed"))?;
         let name = shown_name(&database);
         let app = App::new(database, name.clone(), token)?
@@ -68,7 +76,7 @@ impl Server {
             .map_err(io)?
             .with_state(state::default_dir());
         let stop = Arc::new(Notify::new());
-        let app = Arc::new(app.with_stop(stop.clone()));
+        let app = Arc::new(if no_stop { app } else { app.with_stop(stop.clone()) });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("pintaildb-notebook")
