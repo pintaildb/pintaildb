@@ -11,9 +11,9 @@
 use super::{bit_casts, nested_casts, time_casts, variant};
 use pintaildb_common::executor;
 use pintaildb_common::string_cast::{
-    append_blob, append_date, append_decimal, append_double, append_float, append_hugeint, append_time, append_time_tz,
-    append_timestamp, append_timestamp_ns, append_timestamp_tz, append_uhugeint, format_double, format_float,
-    write_integer, write_unsigned, write_uuid,
+    append_blob, append_decimal, append_double, append_float, append_hugeint, append_uhugeint, format_double,
+    format_float, write_date, write_decimal, write_integer, write_time, write_time_tz, write_timestamp,
+    write_timestamp_ns, write_timestamp_tz, write_unsigned, write_uuid,
 };
 use pintaildb_common::types::bit::{bit_length, get_bit};
 use pintaildb_common::types::{
@@ -918,13 +918,10 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
     fn unsigned<T: NativeType + Into<u64>>(source: &Vector, result: &mut Vector, count: usize) {
         executor::unary_to_short_str(source, result, count, |value: T, out| write_unsigned(out, value.into()));
     }
-    fn decimals<T: NativeType + Into<i128>>(source: &Vector, result: &mut Vector, count: usize) {
-        let (width, scale) = source
-            .logical_type()
-            .decimal_properties()
-            .expect("DECIMAL has properties");
-        executor::unary_to_str(source, result, count, |value: T, out| {
-            append_decimal(out, value.into(), width, scale);
+    fn decimals<T: NativeType + Into<i64>>(source: &Vector, result: &mut Vector, count: usize) {
+        let (width, scale) = (source.logical_type().decimal_properties()).expect("DECIMAL has properties");
+        executor::unary_to_short_str(source, result, count, |value: T, out| {
+            write_decimal(out, value.into(), width, scale)
         });
     }
     let ty = source.logical_type();
@@ -943,16 +940,21 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
         (LogicalTypeId::Decimal, PhysicalType::Int16) => decimals::<i16>(source, result, count),
         (LogicalTypeId::Decimal, PhysicalType::Int32) => decimals::<i32>(source, result, count),
         (LogicalTypeId::Decimal, PhysicalType::Int64) => decimals::<i64>(source, result, count),
-        (LogicalTypeId::Decimal, PhysicalType::Int128) => decimals::<i128>(source, result, count),
+        (LogicalTypeId::Decimal, PhysicalType::Int128) => {
+            let (width, scale) = ty.decimal_properties().expect("DECIMAL has properties");
+            executor::unary_to_str(source, result, count, |value: i128, out| {
+                append_decimal(out, value, width, scale);
+            });
+        }
         (LogicalTypeId::Double, _) => {
             executor::unary_to_str(source, result, count, |value: f64, out| append_double(out, value));
         }
         (LogicalTypeId::Date, _) => {
-            executor::unary_to_str(source, result, count, |days: i32, out| append_date(out, Date(days)));
+            executor::unary_to_short_str(source, result, count, |days: i32, out| write_date(out, Date(days)));
         }
         (LogicalTypeId::Timestamp, _) => {
-            executor::unary_to_str(source, result, count, |micros: i64, out| {
-                append_timestamp(out, Timestamp(micros));
+            executor::unary_to_short_str(source, result, count, |micros: i64, out| {
+                write_timestamp(out, Timestamp(micros))
             });
         }
         (LogicalTypeId::Boolean, _) => {
@@ -976,21 +978,21 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
             out.len()
         }),
         (LogicalTypeId::Time, _) => {
-            executor::unary_to_str(source, result, count, |time: Time, out| append_time(out, time, 0));
+            executor::unary_to_short_str(source, result, count, |time: Time, out| write_time(out, 0, time, 0));
         }
-        (LogicalTypeId::TimeNs, _) => executor::unary_to_str(source, result, count, |nanos: i64, out| {
-            append_time(out, Time(nanos / NANOS_PER_MICRO), nanos % NANOS_PER_MICRO);
+        (LogicalTypeId::TimeNs, _) => executor::unary_to_short_str(source, result, count, |nanos: i64, out| {
+            write_time(out, 0, Time(nanos / NANOS_PER_MICRO), nanos % NANOS_PER_MICRO)
         }),
         (LogicalTypeId::TimeTz, _) => {
-            executor::unary_to_str(source, result, count, |time: TimeTz, out| append_time_tz(out, time));
+            executor::unary_to_short_str(source, result, count, |time: TimeTz, out| write_time_tz(out, time));
         }
         (LogicalTypeId::TimestampNs, _) => {
-            executor::unary_to_str(source, result, count, |nanos: i64, out| append_timestamp_ns(out, nanos));
+            executor::unary_to_short_str(source, result, count, |nanos: i64, out| write_timestamp_ns(out, nanos));
         }
         (LogicalTypeId::TimestampTz, _) => {
             let zone = pintaildb_common::timezone::current();
-            executor::unary_to_str(source, result, count, |micros: i64, out| {
-                append_timestamp_tz(out, micros, zone.as_deref());
+            executor::unary_to_short_str(source, result, count, |micros: i64, out| {
+                write_timestamp_tz(out, micros, zone.as_deref())
             });
         }
         (id @ (LogicalTypeId::TimestampMs | LogicalTypeId::TimestampSec), _) => {
@@ -1000,15 +1002,18 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
                 MICROS_PER_SEC
             };
             let mut too_far = false;
-            executor::unary_to_str(source, result, count, |ticks: i64, out| {
+            executor::unary_to_short_str(source, result, count, |ticks: i64, out| {
                 // the infinities are those of every precision
                 let micros = match ticks.unsigned_abs() == i64::MAX as u64 {
                     true => Some(ticks),
                     false => ticks.checked_mul(scale),
                 };
                 match micros {
-                    Some(micros) => append_timestamp(out, Timestamp(micros)),
-                    None => too_far = true,
+                    Some(micros) => write_timestamp(out, Timestamp(micros)),
+                    None => {
+                        too_far = true;
+                        0
+                    }
                 }
             });
             return !too_far;

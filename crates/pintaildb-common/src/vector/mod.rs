@@ -815,6 +815,7 @@ impl Vector {
         let buffer = self.string_buffer();
         let mut nulls = Vec::new();
         {
+            let mut buffer = buffer.writer();
             // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
             let strings = unsafe { self.string_data_mut() };
             let mut bytes = Vec::new();
@@ -843,6 +844,7 @@ impl Vector {
         let buffer = self.string_buffer();
         let mut nulls = Vec::new();
         {
+            let mut buffer = buffer.writer();
             // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
             let strings = unsafe { self.string_data_mut() };
             let mut bytes = [0u8; N];
