@@ -159,6 +159,8 @@ pub struct Estimate {
     pub memory_bytes: f64,
     /// the bytes the exchanges send over the network
     pub exchanged_bytes: f64,
+    /// what the time is made of, which the `cluster_rates` example fits the rates to
+    pub work: Work,
 }
 
 /// The cost model's choice for a plan.
@@ -257,17 +259,20 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
         cost: n * profile.price_per_hour * seconds / 3600.0,
         memory_bytes: work.memory,
         exchanged_bytes: work.exchanged,
+        work,
     }
 }
 
-#[derive(Debug, Default)]
-struct Work {
-    serial_scan: f64,
-    split_scan: f64,
-    serial_rows: f64,
-    split_rows: f64,
-    exchanged: f64,
-    memory: f64,
+/// What a plan has to do: the bytes its scans read and the rows its operators take, in one place (`serial`) and split
+/// over the nodes, the bytes sent, and the most memory a node holds at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Work {
+    pub serial_scan: f64,
+    pub split_scan: f64,
+    pub serial_rows: f64,
+    pub split_rows: f64,
+    pub exchanged: f64,
+    pub memory: f64,
 }
 
 fn rows(op: &LogicalOperator) -> f64 {
@@ -353,6 +358,7 @@ mod tests {
             cost: 0.0,
             memory_bytes,
             exchanged_bytes: 0.0,
+            work: Work::default(),
         }
     }
 

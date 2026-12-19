@@ -1,0 +1,142 @@
+//! Times queries on 1 to N nodes, next to what the cost model takes them to do, so that its rates can be fitted
+//! (`tools/cluster_rates.py`, which starts it). Each node is one worker process on the CPUs it is given; one node is
+//! this process alone, on its own CPUs.
+//!
+//! `cluster_rates SERVER ROUNDS THREADS NODES CPUS FOLDER...`: SERVER is the `pintaildb-server` program, NODES the numbers
+//! to time (`1,2,4,7`), CPUS the CPU list of each worker, separated by `/` (`1,9/2,10/...`), and each FOLDER holds the
+//! TPC-H tables as Parquet files. Prints a line for each folder, query and number of nodes, separated by
+//! tabs; `fragments` is 0 where the workers could not run a query and this process did.
+
+use pintaildb::{Connection, Database};
+use pintaildb_cluster::{Cluster, SecurityOptions};
+use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
+use pintaildb_core::execution::exchange::workers::Workers;
+use pintaildb_core::optimizer::distribute::BROADCAST_CAP_BYTES;
+use pintaildb_core::optimizer::distribute_cost::{ClusterProfile, take_last_choice, with_cluster_profile};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const TABLES: [&str; 8] = [
+    "customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier",
+];
+
+struct WorkerProcess(Child);
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn time(connection: &mut Connection, sql: &str) -> (f64, usize) {
+    let start = Instant::now();
+    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    (start.elapsed().as_secs_f64(), result.row_count())
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let [server, rounds, threads, nodes, cpus, folders @ ..] = arguments.as_slice() else {
+        eprintln!("usage: cluster_rates SERVER ROUNDS THREADS NODES CPUS FOLDER...");
+        std::process::exit(2);
+    };
+    let rounds: usize = rounds.parse().expect("ROUNDS is a number");
+    let nodes: Vec<usize> = nodes
+        .split(',')
+        .map(|n| n.parse().expect("NODES are numbers"))
+        .collect();
+    let most = nodes.iter().copied().max().expect("at least one number of nodes");
+    let security = SecurityOptions {
+        secret: format!("cluster-rates-of-process-{}", std::process::id()),
+        tls: None,
+    };
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+    let workers: Vec<WorkerProcess> = cpus
+        .split('/')
+        .map(|cpus| {
+            let child = Command::new("taskset")
+                .args(["-c", cpus, server, "worker", "--threads", threads, "--coordinator"])
+                .arg(cluster.address().to_string())
+                .env("PINTAILDB_CLUSTER_SECRET", &security.secret)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("a worker starts");
+            WorkerProcess(child)
+        })
+        .collect();
+    assert!(most <= workers.len(), "each node has the CPUs of a worker");
+    assert!(
+        cluster.wait_for_workers(workers.len(), Duration::from_secs(30)),
+        "the workers registered"
+    );
+    println!(
+        "folder\tquery\tnodes\tfragments\tseconds\tserial_scan\tsplit_scan\tserial_rows\tsplit_rows\texchanged\tmemory"
+    );
+    for folder in folders {
+        let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for table in TABLES {
+            let view = format!("CREATE VIEW {table} AS SELECT * FROM '{folder}/{table}.parquet'");
+            connection.query(&view).unwrap();
+        }
+        let queries = connection
+            .query("SELECT query FROM tpch_queries() ORDER BY query_nr")
+            .unwrap();
+        let queries: Vec<String> = (0..queries.row_count())
+            .map(|row| queries.value(0, row).try_to_string().unwrap())
+            .collect();
+        for (number, sql) in (1..).zip(&queries) {
+            // every number of nodes misses a target of 0, so all of them are estimated
+            let every = ClusterProfile {
+                nodes: most,
+                target_seconds: 0.0,
+                ..ClusterProfile::default()
+            };
+            connection.set_workers(None);
+            with_cluster_profile(Some(every), || time(&mut connection, sql));
+            let estimates = take_last_choice().map(|choice| choice.estimates).unwrap_or_default();
+            let mut best = vec![f64::INFINITY; nodes.len()];
+            let mut fragments = vec![0; nodes.len()];
+            let mut rows = None;
+            for _ in 0..rounds {
+                for (at, &nodes) in nodes.iter().enumerate() {
+                    let sent = cluster.fragments_sent();
+                    let (seconds, count) = if nodes == 1 {
+                        connection.set_workers(None);
+                        time(&mut connection, sql)
+                    } else {
+                        connection.set_workers(Some(Arc::clone(&cluster) as Arc<dyn Workers>));
+                        with_forced_join_strategy(JoinStrategy::Cap(BROADCAST_CAP_BYTES), || {
+                            with_forced_partitions(Some(nodes), || time(&mut connection, sql))
+                        })
+                    };
+                    fragments[at] = cluster.fragments_sent() - sent;
+                    assert_eq!(*rows.get_or_insert(count), count, "query {number} on {nodes} nodes");
+                    best[at] = best[at].min(seconds);
+                }
+            }
+            for (at, &nodes) in nodes.iter().enumerate() {
+                let work = estimates
+                    .iter()
+                    .find(|estimate| estimate.nodes == nodes)
+                    .unwrap_or_else(|| panic!("query {number} has an estimate for {nodes} nodes"))
+                    .work;
+                println!(
+                    "{folder}\t{number}\t{nodes}\t{}\t{:.5}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}",
+                    fragments[at],
+                    best[at],
+                    work.serial_scan,
+                    work.split_scan,
+                    work.serial_rows,
+                    work.split_rows,
+                    work.exchanged,
+                    work.memory
+                );
+            }
+        }
+    }
+}

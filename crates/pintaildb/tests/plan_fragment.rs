@@ -60,6 +60,10 @@ const READ_BACK: &[&str] = &[
     "SELECT {'a': id, 'b': s}.b, struct_pack(x := id, y := s) FROM t",
     "SELECT date_part('year', d), date_trunc('month', d), time_bucket(INTERVAL 7 DAY, d) FROM t",
     "SELECT [id, v][2], list_sort([v, g, id]), length(s), contains(s, 'a'), [v, g, id][1:2] FROM t",
+    // DECIMAL arithmetic, which resolves to other types when its resolved types are resolved again: with an overflow
+    // check (the wide ones, the product of two DECIMAL(15,2)) and without
+    "SELECT sum(p * (1 - x)), sum(p * (1 - x) * (1 + x)), sum(x * x), sum(p * p) FROM m",
+    "SELECT p + x, p - x, x - 1, p % x, -p, wide + p, wide - 1, wide * 2, p * id FROM m WHERE p * x > 1",
     // an aggregate's state, whose type names the overload it was resolved to
     "SELECT finalize(sum(id) EXPORT_STATE), finalize(list(g ORDER BY g) EXPORT_STATE) FROM t",
 ];
@@ -72,6 +76,12 @@ fn plans_read_back_from_their_fragments_give_the_same_rows() {
         .query(
             "CREATE TABLE t AS SELECT i AS id, i % 4 AS g, i % 10 AS v, chr(97 + i % 5) || i AS s, \
              DATE '2026-01-01' + i::INTEGER AS d FROM range(200) r(i)",
+        )
+        .unwrap();
+    connection
+        .query(
+            "CREATE TABLE m AS SELECT i AS id, (i * 1.37)::DECIMAL(15,2) AS p, (i % 10 / 100 + 0.01)::DECIMAL(15,2) AS x, \
+             (i * 1000003)::DECIMAL(38,2) AS wide FROM range(200) r(i)",
         )
         .unwrap();
     let not_read: Vec<&str> = READ_BACK
