@@ -578,9 +578,30 @@ impl ChunkPages {
     }
 
     /// Passes over the next pages while they are data pages of `rows` rows or fewer in all, read from their headers
-    /// alone (only by the own reader); the rows passed over. A dictionary page on the way is given to `dictionary`.
+    /// alone; the rows passed over. A dictionary page on the way is given to `dictionary`.
     fn pass_pages(&mut self, rows: usize, dictionary: &mut dyn FnMut(Page) -> Result<()>) -> Result<usize> {
         let mut passed = 0;
+        if let ChunkPages::Crate(pages) = self {
+            // the crate's reader: a page's rows from its header (its values, of a column that is not repeated), and
+            // the page passed over without being decompressed
+            loop {
+                match pages.peek_next_page()? {
+                    Some(page) if page.is_dict => match pages.get_next_page()? {
+                        Some(page) => dictionary(page)?,
+                        None => return Ok(passed),
+                    },
+                    Some(page) => {
+                        let page = page.num_rows.or(page.num_levels).unwrap_or(0);
+                        if page == 0 || passed + page > rows {
+                            return Ok(passed);
+                        }
+                        pages.skip_next_page()?;
+                        passed += page;
+                    }
+                    None => return Ok(passed),
+                }
+            }
+        }
         loop {
             let ChunkPages::Snappy(own) = self else {
                 return Ok(passed);
@@ -826,6 +847,9 @@ struct ColumnReader {
     /// a batch of numbers all of the dictionary and none NULL is given as a dictionary vector of the dictionary, not
     /// gathered: for [`Totals`], which adds them up by entry
     entry_indices: bool,
+    /// rows [`ColumnReader::skip`] was asked to pass over and has not yet: passed before the next read, whole pages
+    /// from their headers alone
+    pending: usize,
 }
 
 /// The PLAIN values `pos..` of `buf` of a fixed width, `count` of them.
@@ -849,6 +873,7 @@ impl ColumnReader {
             levels: Vec::new(),
             spare: None,
             entry_indices: false,
+            pending: 0,
         })
     }
 
@@ -969,8 +994,25 @@ impl ColumnReader {
     /// Reads past the next `count` rows: whole data pages from their headers alone where it is at the end of a
     /// page, the rest decoded and dropped. An empty vector of the column's type.
     fn skip(&mut self, count: usize) -> Result<Vector> {
-        let mut left = count;
-        if left > 0 && self.page.as_ref().is_none_or(|page| page.rows == 0) {
+        // only noted: a run of batches no row of which is read passes over whole pages at the next read
+        self.pending += count;
+        self.read_rows(0, Some(&[]))
+    }
+
+    /// Passes over the rows [`ColumnReader::skip`] was asked to: the rest of the page it is in where they reach past
+    /// it, then whole pages from their headers alone, then the start of the page the next row is in, decoded and
+    /// dropped.
+    fn pass_pending(&mut self) -> Result<()> {
+        let mut left = std::mem::take(&mut self.pending);
+        if let Some(page) = self.page.as_mut().filter(|page| page.rows > 0) {
+            if left < page.rows {
+                self.read_rows(left, Some(&[]))?;
+                return Ok(());
+            }
+            left -= page.rows;
+            page.rows = 0;
+        }
+        if left > 0 {
             let mut dictionary = None;
             left -= self.pages.pass_pages(left, &mut |page| {
                 dictionary = Some(page);
@@ -980,7 +1022,10 @@ impl ColumnReader {
                 self.read_dictionary(&buf, num_values as usize)?;
             }
         }
-        self.read_rows(left, Some(&[]))
+        if left > 0 {
+            self.read_rows(left, Some(&[]))?;
+        }
+        Ok(())
     }
 
     /// The next `count` rows of the column, as a vector of its type.
@@ -992,6 +1037,9 @@ impl ColumnReader {
     /// that filters on other columns kept (`PlainSelect`). Strings are built only for those, though every value is
     /// still read and checked; values of other types are read whole and then selected.
     fn read_rows(&mut self, count: usize, keep: Option<&[u32]>) -> Result<Vector> {
+        if self.pending > 0 && count > 0 {
+            self.pass_pending()?;
+        }
         let kept = keep.map(|keep| Kept::new(keep, count));
         // strings are made at the end, from `strings`, with their own validity
         let is_string = self.column.kind == Kind::String;
@@ -2116,6 +2164,8 @@ impl NativeReader {
                     part.slice(&SelectionVector::from_vec(at), kept);
                     Ok(part)
                 }
+                // no row of the batch kept: the column passed over, whole pages where a run of such batches covers them
+                (None, Some(keep)) if keep.is_empty() => reader.skip(rows),
                 (None, keep) => reader.read_rows(rows, keep.as_deref()),
             })
             .collect::<Result<_>>()?;
