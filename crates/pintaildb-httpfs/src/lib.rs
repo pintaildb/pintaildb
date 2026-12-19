@@ -297,6 +297,7 @@ impl HttpFileSystem {
     /// `extra_http_headers` are merged over the setting's, a header at a time.
     pub fn params_for(path: &str, opener: &dyn FileOpener, types: &[&str]) -> Result<HttpParams> {
         let mut params = Self::params(opener);
+        params.counters = client::Counters(opener.http_state());
         if let Some(headers) = opener.setting("extra_http_headers") {
             merge_extra_headers(&mut params.extra_headers, &headers)?;
         }

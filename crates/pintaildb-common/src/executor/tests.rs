@@ -373,3 +373,40 @@ fn strings_equal_to_a_constant_as_their_bytes_are() {
         .collect();
     assert_eq!(hits, vec![count - 1 - 2]);
 }
+
+/// Each copy of `fill_binary` the processor runs, not only the one `binary_simple` picks: 64-bit products (DECIMAL),
+/// 128-bit ones and `i32` sums, with rows on either side or both.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[test]
+fn fill_binary_copies_agree() {
+    fn check<T: NativeType + PartialEq + std::fmt::Debug>(values: &[T], f: impl Fn(T, T) -> T) {
+        let n = values.len();
+        let b: Vec<T> = values.iter().rev().copied().collect();
+        let operands = [
+            (Operand::Rows(values), Operand::Rows(&b[..])),
+            (Operand::Rows(values), Operand::Same(b[0])),
+            (Operand::Same(values[0]), Operand::Rows(&b[..])),
+        ];
+        for (x, y) in operands {
+            let mut expected = vec![values[0]; n];
+            fill_binary(&mut expected, x, y, &f);
+            if crate::simd::has_x86_64_v3() {
+                let mut out = vec![values[0]; n];
+                // SAFETY: the processor has x86-64-v3.
+                unsafe { fill_binary_v3(&mut out, x, y, &f) };
+                assert_eq!(out, expected);
+            }
+        }
+    }
+    for n in [1, 7, 8, 9, 16, 17, 2048, 2051] {
+        let i64s: Vec<i64> = (0..n as i64)
+            .map(|i| i.wrapping_mul(0x5851_F42D_4C95_7F2D) >> 17)
+            .collect();
+        check(&i64s, i64::wrapping_mul);
+        check(&i64s, i64::wrapping_sub);
+        let i128s: Vec<i128> = i64s.iter().map(|&x| i128::from(x) << 40).collect();
+        check(&i128s, i128::wrapping_mul);
+        let i32s: Vec<i32> = i64s.iter().map(|&x| x as i32).collect();
+        check(&i32s, i32::wrapping_add);
+    }
+}
