@@ -46,6 +46,8 @@ pub struct HttpParams {
     pub stats: Stats,
     /// `HTTPParams::logger`: where each attempt is logged (`HTTPUtil::LogRequest`)
     pub logger: Logger,
+    /// what a log entry hides, in place of what `redact_http_logs` says: Azure's own settings
+    pub log_redaction: Option<Arc<crate::log::NamedRedaction>>,
     /// `override_response_cache_policy`: what servers say of caching their answers (`Cache-Control`, `Expires`) is
     /// ignored, as the client asked to cache them (`enable_external_file_cache` set, or
     /// `validate_external_file_cache = NO_VALIDATION`)
@@ -195,6 +197,7 @@ impl Default for HttpParams {
             proxy: None,
             stats: Stats::default(),
             logger: Logger::default(),
+            log_redaction: None,
             override_response_cache_policy: false,
         }
     }
@@ -699,7 +702,10 @@ async fn request_with_retries(
                 body_length: body.len() as u64,
                 outcome: result.as_ref(),
             };
-            logger.log(&crate::log::message(&attempt, logger.redact()));
+            logger.log(&match &params.log_redaction {
+                Some(named) => crate::log::message_hiding(&attempt, named),
+                None => crate::log::message(&attempt, logger.redact()),
+            });
         }
         let retry = method.idempotent()
             && match &result {

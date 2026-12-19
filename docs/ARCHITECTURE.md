@@ -163,7 +163,9 @@ error passes because a feature is missing.
 - **MERGE INTO** binds a join and gathers its rows; `PhysicalMergeInto` picks an action per row and
   rewrites the table once at the end. A WHEN NOT MATCHED BY SOURCE marker is a cross product of
   the source with one row, which leaves the source's bindings alone.
-- **ASOF, POSITIONAL and MARK joins** are in `execution/special_joins.rs`. ASOF and MARK work row by row. POSITIONAL
+- **ASOF joins** are in `execution/asof_join.rs`: threads sort the right side by key and order, then look up the
+  closest row of each left row, a chunk of binary searches at a time.
+- **POSITIONAL and MARK joins** are in `execution/special_joins.rs`. MARK works row by row. POSITIONAL
   gathers its right side on all threads (`GatheredSide`, which spills as results do) and copies it beside the left
   side's chunks; one thread reads the left side, as in C++. Two table scans are read side by side by
   `PhysicalPositionalScan`, which gathers neither.

@@ -70,7 +70,7 @@ fn encode(text: &str, keep: &[u8]) -> String {
     result
 }
 
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut result = Vec::with_capacity(bytes.len());
     let mut i = 0;

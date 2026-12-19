@@ -28,6 +28,7 @@
 pub mod client;
 mod grants;
 mod log;
+pub use log::NamedRedaction;
 pub mod s3;
 mod status;
 #[cfg(any(test, feature = "test-server"))]
