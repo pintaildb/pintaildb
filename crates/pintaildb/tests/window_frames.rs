@@ -200,3 +200,61 @@ fn rounding_does_not_depend_on_the_threads() {
     assert_eq!(results[0], results[1]);
     assert_eq!(results[0], results[2]);
 }
+
+/// A partition with more rows than a thread's share is evaluated in ranges, by all threads.
+#[test]
+fn threads_share_a_partition() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i, (hash(i) % 10)::INTEGER // 9 AS p, (hash(i + 1) % 9000)::INTEGER AS o,
+                CASE WHEN hash(i + 2) % 9 > 0 THEN (hash(i + 3) % 5000)::BIGINT END AS n,
+                (hash(i + 5) % 1000003)::DOUBLE / 7 AS d, 's' || hash(i + 8) % 600 AS s, hash(i + 10) % 4 > 0 AS f,
+                (hash(i + 11) % 12)::INTEGER AS w
+             FROM range(70000) r(i)",
+        )
+        .unwrap();
+    let functions = [
+        "count(n) FILTER (f)",
+        "sum(d)",
+        "sum(n)",
+        "sum(n::HUGEINT)",
+        "stddev_samp(d)",
+        "min(n)",
+        "max(s)",
+        "median(n)",
+        "quantile_cont(d, [0.1, 0.9])",
+        "quantile_disc(s, 0.3)",
+        "mad(n)",
+        "count(DISTINCT n)",
+        "first_value(s)",
+        "nth_value(n, 3 IGNORE NULLS)",
+        "last_value(n ORDER BY d, i)",
+        "lag(n, w)",
+        "lead(s)",
+        "ntile(7)",
+        "mode(n)",
+        "list(n)",
+        "row_number()",
+        "dense_rank()",
+    ];
+    let frames = [
+        "ORDER BY i ROWS BETWEEN 20 PRECEDING AND w FOLLOWING",
+        "PARTITION BY p ORDER BY o, i ROWS BETWEEN 20 PRECEDING AND w FOLLOWING",
+        "PARTITION BY p ORDER BY o RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING",
+        "ORDER BY o GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING",
+    ];
+    for function in functions.iter().chain(&["rank(ORDER BY n)"]) {
+        for frame in frames {
+            let sql = format!(
+                "SELECT md5(string_agg(coalesce(x::VARCHAR, '-'), ',' ORDER BY i)) FROM
+                    (SELECT i, {function} OVER ({frame}) AS x FROM t)"
+            );
+            let [one, many] = [1, 8].map(|threads| {
+                connection.query(&format!("SET threads = {threads}")).unwrap();
+                rows(&mut connection, &sql)
+            });
+            assert_eq!(one, many, "{function} OVER ({frame})");
+        }
+    }
+}

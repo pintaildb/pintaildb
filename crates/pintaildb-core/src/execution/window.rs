@@ -19,6 +19,7 @@ use super::physical::{LocalSinkState, PhysicalOperator, SharedSourceState, Sourc
 use super::{temporary, workers};
 use crate::function::aggregates::{AggregateKind, AggregateState, ordered_as_stored, value_key_buffer};
 use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
+use frame_index::{morsels, written};
 use parking_lot::Mutex;
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
@@ -27,11 +28,10 @@ use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, UnifiedFo
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{WindowBoundary, WindowExclude};
 use rayon::prelude::*;
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug)]
 pub struct PhysicalWindow {
@@ -373,13 +373,24 @@ impl PhysicalOperator for PhysicalWindow {
             };
             crate::execution::interrupt::check()?;
             let inputs = Inputs::new(window, &chunks, count, threads)?;
-            let parts = workers::parts(threads, sorted.parts.len(), |part| {
+            // a part with more rows than a thread's share has one partition, or few: the threads work on it together,
+            // and on the others each on its own
+            let together = |part: &Part| threads > 1 && part.range.len() >= PARALLEL_ROWS.max(count / threads);
+            let evaluate =
+                |part: &Part, threads: usize| Evaluation::new(window, &sorted, part, &inputs, threads)?.run(self.naive);
+            let mut parts = workers::parts(threads, sorted.parts.len(), |part| {
                 let part = &sorted.parts[part];
-                Ok((
-                    Evaluation::new(window, &sorted, part, &inputs)?.run(self.naive)?,
-                    part.range.len(),
-                ))
+                if together(part) {
+                    return Ok(Vec::new());
+                }
+                evaluate(part, 1)
             })?;
+            for (part, pieces) in sorted.parts.iter().zip(&mut parts) {
+                if together(part) {
+                    *pieces = evaluate(part, threads)?;
+                }
+            }
+            let parts: Pieces = parts.into_iter().flatten().collect();
             results.push((sorted.clone(), parts));
             if at == most_orders {
                 first_order = Some(sorted);
@@ -542,6 +553,9 @@ fn evaluate_vector(expr: &BoundExpr, chunks: &[DataChunk], count: usize, threads
     Ok(concatenate(&expr.return_type, columns.into_iter(), count))
 }
 
+/// Results of rows that follow each other, each with how many it has.
+type Pieces = Vec<(Vector, usize)>;
+
 /// The results of a window, by position.
 struct Results {
     column: Vector,
@@ -551,6 +565,14 @@ struct Results {
 }
 
 impl Results {
+    fn new(window: &BoundWindow, count: usize) -> Self {
+        Self {
+            column: Vector::new(window.return_type.clone(), count.max(1)),
+            len: 0,
+            pending: Vec::new(),
+        }
+    }
+
     fn push(&mut self, value: &Value) -> Result<()> {
         self.column.set_value(self.len, value)?;
         self.len += 1;
@@ -784,16 +806,43 @@ impl Sorted {
             let range = first..bounds[bounds.len() - 1];
             let partitions: Vec<(usize, usize)> = bounds.windows(2).map(|b| (b[0] - first, b[1] - first)).collect();
             let rows = &rows[range.clone()];
-            let mut peers = vec![(0, 0); rows.len()];
-            for &(begin, end) in &partitions {
-                let mut peer_start = begin;
-                for position in begin + 1..=end {
-                    if position == end || keys[rows[position]] != keys[rows[position - 1]] {
-                        peers[peer_start..position].fill((peer_start, position));
-                        peer_start = position;
+            let peers = if let &[(0, end)] = partitions.as_slice()
+                && end >= count / threads
+            {
+                // the keys of a partition are in order: a thread finds where the peers it starts and ends with do
+                written(end, threads, |range, peers: &mut [(usize, usize)]| {
+                    let (first, last) = (range.start, range.end);
+                    let key = &keys[rows[first]];
+                    let mut from = rows[..first].partition_point(|&row| keys[row] < *key);
+                    let mut position = first;
+                    while position < last {
+                        let mut to = position + 1;
+                        while to < last && keys[rows[to]] == keys[rows[position]] {
+                            to += 1;
+                        }
+                        let ends = if to == last {
+                            to + rows[to..].partition_point(|&row| keys[row] <= keys[rows[position]])
+                        } else {
+                            to
+                        };
+                        peers[position - first..to - first].fill((from, ends));
+                        (position, from) = (to, to);
+                    }
+                    Ok(())
+                })?
+            } else {
+                let mut peers = vec![(0, 0); rows.len()];
+                for &(begin, end) in &partitions {
+                    let mut peer_start = begin;
+                    for position in begin + 1..=end {
+                        if position == end || keys[rows[position]] != keys[rows[position - 1]] {
+                            peers[peer_start..position].fill((peer_start, position));
+                            peer_start = position;
+                        }
                     }
                 }
-            }
+                peers
+            };
             Ok(Part {
                 range,
                 partitions,
@@ -983,7 +1032,7 @@ struct Evaluation<'a> {
     /// `input`, to read a row at a time
     unified: Option<UnifiedFormat>,
     /// `value_key_buffer` of `input`, for what compares it: DISTINCT, `min` and `max`. Made when first asked for.
-    input_keys: OnceCell<SortKeys>,
+    input_keys: OnceLock<SortKeys>,
     /// by position: whether FILTER lets the row in
     filtered_in: Vec<bool>,
     arg_keys: Option<Vec<Vec<u8>>>,
@@ -991,10 +1040,18 @@ struct Evaluation<'a> {
     end: Boundary,
     /// by position, with RANGE: whether the order is NULL
     null_order: Vec<bool>,
+    /// how many threads work on the part
+    threads: usize,
 }
 
 impl<'a> Evaluation<'a> {
-    fn new(window: &'a BoundWindow, sorted: &'a Sorted, part: &'a Part, inputs: &Inputs) -> Result<Self> {
+    fn new(
+        window: &'a BoundWindow,
+        sorted: &'a Sorted,
+        part: &'a Part,
+        inputs: &Inputs,
+        threads: usize,
+    ) -> Result<Self> {
         let rows = &sorted.rows[part.range.clone()];
         let count = rows.len();
         let by_position = |values: &Vec<Value>| -> Vec<Value> {
@@ -1034,13 +1091,47 @@ impl<'a> Evaluation<'a> {
             children: inputs.children.iter().map(by_position).collect(),
             input,
             unified,
-            input_keys: OnceCell::new(),
+            input_keys: OnceLock::new(),
             filtered_in,
             arg_keys: (inputs.arg_keys.as_ref()).map(|keys| rows.iter().map(|r| keys[*r].to_vec()).collect()),
             start: boundary(&inputs.start),
             end: boundary(&inputs.end),
             null_order,
+            threads,
         })
+    }
+
+    /// What `task` gives for ranges of the positions, which the threads take one after another.
+    fn per_range<T: Send>(&self, task: impl Fn(Range<usize>) -> Result<T> + Sync) -> Result<Vec<T>> {
+        let ranges = morsels(self.rows.len(), self.threads, 1);
+        workers::parts(self.threads, ranges.len(), |range| task(ranges[range].clone()))
+    }
+
+    /// The partitions with positions in `range`, each with those.
+    fn partitions_in(&self, range: Range<usize>) -> impl Iterator<Item = (usize, usize, Range<usize>)> {
+        let first = self.partitions.partition_point(|partition| partition.1 <= range.start);
+        (self.partitions[first..].iter())
+            .take_while(move |partition| partition.0 < range.end)
+            .map(move |&(begin, end)| (begin, end, begin.max(range.start)..end.min(range.end)))
+    }
+
+    /// Whether ranges of a partition can be evaluated apart where no index answers the frames: not where the function
+    /// is of the partition, which is little work, or an aggregate goes on from the frame before.
+    fn splits(&self) -> bool {
+        use WindowFunction::*;
+        match self.window.function {
+            Aggregate => {
+                !matches!(
+                    self.window.start,
+                    WindowBoundary::UnboundedPreceding | WindowBoundary::Invalid
+                ) || self.window.exclude != WindowExclude::NoOther
+                    || self.window.distinct
+                    || self.arg_keys.is_some()
+            }
+            Lag | Lead | FirstValue | LastValue | NthValue | Ntile => true,
+            RowNumber | Rank | DenseRank | PercentRank | CumeDist => self.arg_keys.is_some(),
+            Fill => false,
+        }
     }
 
     /// `value_key_buffer` of the input.
@@ -1053,10 +1144,10 @@ impl<'a> Evaluation<'a> {
         Ok(self.input_keys.get_or_init(|| keys))
     }
 
-    fn run(&self, naive: bool) -> Result<Vector> {
+    fn run(&self, naive: bool) -> Result<Pieces> {
         let count = self.rows.len();
         if is_running_extreme(self.window) {
-            return match self.window.return_type.physical_type() {
+            let result = match self.window.return_type.physical_type() {
                 PhysicalType::Int8 => self.running_extreme::<i8>(),
                 PhysicalType::Int16 => self.running_extreme::<i16>(),
                 PhysicalType::Int32 => self.running_extreme::<i32>(),
@@ -1068,13 +1159,9 @@ impl<'a> Evaluation<'a> {
                 PhysicalType::UInt64 => self.running_extreme::<u64>(),
                 PhysicalType::UInt128 => self.running_extreme::<u128>(),
                 other => unreachable!("{other:?} is not ordered as stored"),
-            };
+            }?;
+            return Ok(vec![(result, count)]);
         }
-        let mut result = Results {
-            column: Vector::new(self.window.return_type.clone(), count.max(1)),
-            len: 0,
-            pending: Vec::new(),
-        };
         // a rank goes by the peers alone; offsets are still looked at, for the errors of those that can't be
         let framed = !matches!(
             self.window.function,
@@ -1085,23 +1172,69 @@ impl<'a> Evaluation<'a> {
                 | WindowFunction::CumeDist
         ) || self.arg_keys.is_some()
             || !matches!((&self.start, &self.end), (Boundary::Fixed, Boundary::Fixed));
-        let mut frames = Vec::with_capacity(if framed { count } else { 0 });
+        // what GROUPS counts, by partition
+        let by_groups = |boundary: WindowBoundary| {
+            matches!(
+                boundary,
+                WindowBoundary::ExprPrecedingGroups | WindowBoundary::ExprFollowingGroups
+            )
+        };
+        let groups_of = |begin: usize, end: usize| self.peer_groups(begin, end);
+        let mut frames = Vec::new();
         if framed {
-            for &(begin, end) in self.partitions {
-                self.frames(begin, end, &self.peer_groups(begin, end), &mut frames)?;
-            }
+            let groups: Vec<Vec<(usize, usize)>> = if by_groups(self.window.start) || by_groups(self.window.end) {
+                self.partitions
+                    .iter()
+                    .map(|&(begin, end)| groups_of(begin, end))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            frames = written(count, self.threads, |range, frames: &mut [(usize, usize)]| {
+                let first = self.partitions.partition_point(|partition| partition.1 <= range.start);
+                let start = range.start;
+                for (at, (begin, end, positions)) in self.partitions_in(range).enumerate() {
+                    let groups = groups.get(first + at).map_or(&[][..], Vec::as_slice);
+                    let frames = &mut frames[positions.start - start..positions.end - start];
+                    self.frames(begin, end, groups, positions, frames)?;
+                }
+                Ok(())
+            })?;
             if !naive && let Some(result) = self.indexed(&frames)? {
                 return Ok(result);
             }
         }
+        if self.splits() {
+            let compares = self.window.distinct || self.extreme();
+            if self.window.aggregate.is_some() && self.input.is_some() && compares {
+                // once, before the threads need them
+                self.input_keys()?;
+            }
+            return self.per_range(|range| {
+                let count = range.len();
+                let mut result = Results::new(self.window, count);
+                for (begin, end, positions) in self.partitions_in(range) {
+                    let frames = if framed { &frames[positions.clone()] } else { &[] };
+                    self.run_partition(begin, end, positions, &[], frames, &mut result)?;
+                }
+                result.flush(self.window)?;
+                Ok((result.column, count))
+            });
+        }
+        let mut result = Results::new(self.window, count);
         for &(begin, end) in self.partitions {
             check_at(begin)?;
-            let groups = self.peer_groups(begin, end);
             let frames = if framed { &frames[begin..end] } else { &[] };
-            self.run_partition(begin, end, &groups, frames, &mut result)?;
+            self.run_partition(begin, end, begin..end, &groups_of(begin, end), frames, &mut result)?;
         }
         result.flush(self.window)?;
-        Ok(result.column)
+        Ok(vec![(result.column, count)])
+    }
+
+    /// Whether the window is a `min` or `max`.
+    fn extreme(&self) -> bool {
+        let function = self.window.aggregate.as_ref();
+        function.is_some_and(|function| matches!(function.kind, AggregateKind::Min | AggregateKind::Max))
     }
 
     /// The results of a window that [`is_running_extreme`]: the position of the least or greatest value so far at each
@@ -1169,13 +1302,15 @@ impl<'a> Evaluation<'a> {
         groups
     }
 
-    /// Adds the frame of each position of a partition to `frames`, `WindowBoundariesState`.
+    /// Writes the frames of the `positions` of a partition into `frames`, `WindowBoundariesState`. `groups` are its peer
+    /// groups, where GROUPS counts them.
     fn frames(
         &self,
         begin: usize,
         end: usize,
         groups: &[(usize, usize)],
-        frames: &mut Vec<(usize, usize)>,
+        positions: Range<usize>,
+        frames: &mut [(usize, usize)],
     ) -> Result<()> {
         let window = self.window;
         // RANGE only looks at the rows with an order
@@ -1187,11 +1322,11 @@ impl<'a> Evaluation<'a> {
             (first, last)
         };
         let keys = self.order_keys;
-        let mut group = 0;
-        for position in begin..end {
+        let mut group = groups.partition_point(|group| group.1 <= positions.start);
+        for (frame, position) in frames.iter_mut().zip(positions) {
             check_at(position)?;
             let peers = self.peers[position];
-            if peers.0 >= groups[group].1 {
+            if groups.get(group).is_some_and(|group| peers.0 >= group.1) {
                 group += 1;
             }
             let offset = |boundary: &Boundary, name: &str, kind: &str| -> Result<i64> {
@@ -1289,7 +1424,7 @@ impl<'a> Evaluation<'a> {
                 },
                 WindowBoundary::UnboundedPreceding => begin,
             };
-            frames.push((frame_begin.clamp(begin, end), frame_end.clamp(begin, end)));
+            *frame = (frame_begin.clamp(begin, end), frame_end.clamp(begin, end));
         }
         Ok(())
     }
@@ -1359,10 +1494,13 @@ impl<'a> Evaluation<'a> {
         rows
     }
 
+    /// Adds the results of the `positions` of a partition, which are all of it unless the function
+    /// [splits](Self::splits). `frames` are theirs.
     fn run_partition(
         &self,
         begin: usize,
         end: usize,
+        positions: Range<usize>,
         groups: &[(usize, usize)],
         frames: &[(usize, usize)],
         result: &mut Results,
@@ -1371,12 +1509,12 @@ impl<'a> Evaluation<'a> {
         let window = self.window;
         let null = || Value::null(window.return_type.clone());
         match window.function {
-            Aggregate => self.run_aggregate(begin, frames, result),
+            Aggregate => self.run_aggregate(positions.start, frames, result),
             Fill => self.run_fill(begin, end, result),
             RowNumber | Rank | DenseRank | PercentRank | CumeDist | Ntile if self.arg_keys.is_some() => {
                 let mut work = Work::default();
-                for position in begin..end {
-                    let rows = self.frame_rows(frames[position - begin], position, false);
+                for (index, position) in positions.enumerate() {
+                    let rows = self.frame_rows(frames[index], position, false);
                     work.add(rows.len())?;
                     result.push(&self.ranking_in_frame(position, &rows)?)?;
                 }
@@ -1391,7 +1529,7 @@ impl<'a> Evaluation<'a> {
                 Ok(())
             }
             Ntile => {
-                for position in begin..end {
+                for position in positions {
                     check_at(position)?;
                     result.push(&ntile(&self.children[0][position], end - begin, position - begin)?)?;
                 }
@@ -1420,16 +1558,16 @@ impl<'a> Evaluation<'a> {
                 Ok(())
             }
             Lag | Lead => {
-                for position in begin..end {
+                for (index, position) in positions.enumerate() {
                     check_at(position)?;
-                    result.push(&self.lead_lag(position, begin, end, frames[position - begin])?)?;
+                    result.push(&self.lead_lag(position, begin, end, frames[index])?)?;
                 }
                 Ok(())
             }
             FirstValue | LastValue | NthValue => {
                 let mut work = Work::default();
-                for position in begin..end {
-                    let rows = self.frame_rows(frames[position - begin], position, window.ignore_nulls);
+                for (index, position) in positions.enumerate() {
+                    let rows = self.frame_rows(frames[index], position, window.ignore_nulls);
                     work.add(rows.len())?;
                     let row = match window.function {
                         FirstValue => rows.first(),
@@ -1572,9 +1710,8 @@ impl<'a> Evaluation<'a> {
         let count = self.rows.len();
         let input = self.input.as_ref();
         let input_type = window.children.first().map(|c| &c.return_type);
-        let extreme = matches!(function.kind, AggregateKind::Min | AggregateKind::Max);
         let keys = match input {
-            Some(_) if window.distinct || extreme => Some(self.input_keys()?),
+            Some(_) if window.distinct || self.extreme() => Some(self.input_keys()?),
             _ => None,
         };
         let incremental = window.exclude == WindowExclude::NoOther && !window.distinct && self.arg_keys.is_none();

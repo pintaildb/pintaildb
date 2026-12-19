@@ -4,8 +4,9 @@
 //! The windows whose frames are answered by an index over the rows ([`super::frame_index`]), rather than by going
 //! through the rows of each frame.
 
-use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums};
-use super::{Evaluation, Results, SubFrames, check_at, ntile};
+use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written};
+use super::{Evaluation, Pieces, Results, SubFrames, check_at, ntile};
+use crate::execution::{interrupt, workers};
 use crate::function::aggregates::{AggregateFunction, AggregateKind, AggregateState, ordered_as_stored};
 use crate::function::holistic::{self, Quantile, mad_of};
 use crate::function::holistic_states::{Dev, is_deviation};
@@ -15,8 +16,10 @@ use pintaildb_common::comparison::DuckOrd;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, Vector};
 use pintaildb_parser::ast::WindowExclude;
+use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// No position.
 const NONE: u32 = u32::MAX;
@@ -187,7 +190,7 @@ struct Extreme<'a, C> {
     usable: &'a [bool],
 }
 
-impl<C: Fn(usize, usize) -> Ordering> Fold for Extreme<'_, C> {
+impl<C: Fn(usize, usize) -> Ordering + Sync> Fold for Extreme<'_, C> {
     type State = u32;
 
     fn empty(&self) -> u32 {
@@ -243,27 +246,52 @@ struct Ranked {
 
 impl Ranked {
     /// The positions `usable` lists, by `compare` and then as they come.
-    fn of_usable(usable: &Usable, compare: impl Fn(usize, usize) -> Ordering) -> Result<Self> {
+    fn of_usable(usable: &Usable, compare: impl Fn(usize, usize) -> Ordering + Sync, threads: usize) -> Result<Self> {
         let order: Vec<u32> = (0..usable.len()).map(|place| usable.position(place) as u32).collect();
-        Self::new(order, usable, compare)
+        Self::new(order, usable, compare, threads)
     }
 
     /// `order` has the positions to put in order, those `usable` lists among them.
-    fn new(mut order: Vec<u32>, usable: &Usable, compare: impl Fn(usize, usize) -> Ordering) -> Result<Self> {
-        crate::execution::interrupt::check()?;
-        order.sort_unstable_by(|&a, &b| compare(a as usize, b as usize).then(a.cmp(&b)));
-        crate::execution::interrupt::check()?;
+    fn new(
+        mut order: Vec<u32>,
+        usable: &Usable,
+        compare: impl Fn(usize, usize) -> Ordering + Sync,
+        threads: usize,
+    ) -> Result<Self> {
+        interrupt::check()?;
         let count = order.iter().max().map_or(0, |&last| last as usize + 1);
-        let mut place_of = vec![0u32; count];
-        for (place, &position) in order.iter().enumerate() {
-            place_of[position as usize] = place as u32;
+        // no two are equal, so any sort gives this order
+        let compare = |&a: &u32, &b: &u32| compare(a as usize, b as usize).then(a.cmp(&b));
+        if threads < 2 {
+            order.sort_unstable_by(compare);
+        } else {
+            workers::install(|| order.par_sort_unstable_by(compare));
         }
-        let numbers = (0..usable.len())
-            .map(|place| place_of[usable.position(place)])
-            .collect();
-        let index = RankIndex::new(numbers, order.len(), crate::execution::interrupt::check)?;
+        interrupt::check()?;
+        let place_of: Vec<AtomicU32> = (0..count).map(|_| AtomicU32::new(0)).collect();
+        let ranges = morsels(order.len(), threads, 1);
+        workers::parts(threads, ranges.len(), |range| {
+            for place in ranges[range].clone() {
+                place_of[order[place] as usize].store(place as u32, Relaxed);
+            }
+            Ok(())
+        })?;
+        let numbers = written(usable.len(), threads, |range, numbers: &mut [u32]| {
+            for (number, place) in numbers.iter_mut().zip(range) {
+                *number = place_of[usable.position(place)].load(Relaxed);
+            }
+            Ok(())
+        })?;
+        let index = RankIndex::new(numbers, order.len(), threads)?;
         Ok(Self { order, index })
     }
+}
+
+/// How the folds of the frames of a partition are found.
+enum Folds<'a, F: Fold> {
+    /// by row: each frame had the rows of the one before, and took the ones it added
+    Grown(Vec<F::State>),
+    Tree(SegmentTree<Partition<'a, F>>),
 }
 
 /// The places among the usable positions of the parts of a frame.
@@ -292,7 +320,7 @@ fn gather(mut values: Vector, mut positions: Vec<u32>) -> Vector {
 impl Evaluation<'_> {
     /// The results of all positions of the part, whose `frames` are given, from an index over its rows; `None` for
     /// the windows that have none.
-    pub(super) fn indexed(&self, frames: Frames) -> Result<Option<Vector>> {
+    pub(super) fn indexed(&self, frames: Frames) -> Result<Option<Pieces>> {
         use WindowFunction::*;
         match self.window.function {
             Aggregate => self.indexed_aggregate(frames),
@@ -304,17 +332,45 @@ impl Evaluation<'_> {
         }
     }
 
-    fn results(&self) -> Results {
-        Results {
-            column: Vector::new(self.window.return_type.clone(), self.rows.len().max(1)),
-            len: 0,
-            pending: Vec::new(),
-        }
+    /// The results of the states `state_of` gives by position.
+    fn states(&self, state_of: impl Fn(usize) -> Result<AggregateState> + Sync) -> Result<Pieces> {
+        self.per_range(|range| {
+            let count = range.len();
+            let mut result = Results::new(self.window, count);
+            for position in range {
+                check_at(position)?;
+                result.push_state(state_of(position)?, self.window)?;
+            }
+            result.flush(self.window)?;
+            Ok((result.column, count))
+        })
     }
 
-    /// The input's values at `positions`, NULL where there is [`NONE`].
-    fn gather(&self, positions: Vec<u32>) -> Vector {
-        gather(self.input.clone().expect("the values come from an argument"), positions)
+    /// The `values` at the positions `source_of` gives by position, NULL where that is [`NONE`].
+    fn gathered(&self, values: &Vector, source_of: impl Fn(usize) -> Result<u32> + Sync) -> Result<Pieces> {
+        self.per_range(|range| {
+            let count = range.len();
+            let sources = range
+                .map(|position| {
+                    check_at(position)?;
+                    source_of(position)
+                })
+                .collect::<Result<Vec<u32>>>()?;
+            Ok((gather(values.clone(), sources), count))
+        })
+    }
+
+    /// A column that `fill` writes: given it, the index of a result in it and the position whose it is.
+    fn filled(&self, fill: impl Fn(&mut Vector, usize, usize) -> Result<()> + Sync) -> Result<Pieces> {
+        self.per_range(|range| {
+            let count = range.len();
+            let mut column = Results::new(self.window, count).column;
+            for (index, position) in range.enumerate() {
+                check_at(position)?;
+                fill(&mut column, index, position)?;
+            }
+            Ok((column, count))
+        })
     }
 
     /// The positions FILTER lets in, and where `values` says so, only those with a value.
@@ -334,7 +390,7 @@ impl Evaluation<'_> {
         mask
     }
 
-    fn indexed_aggregate(&self, frames: Frames) -> Result<Option<Vector>> {
+    fn indexed_aggregate(&self, frames: Frames) -> Result<Option<Pieces>> {
         use AggregateKind::*;
         let window = self.window;
         let function = window.aggregate.as_ref().expect("an aggregate window has a function");
@@ -375,19 +431,16 @@ impl Evaluation<'_> {
                     data => PrefixSums::new((0..usable.len()).map(|place| i128::from(data[usable.position(place)]))),
                     return Ok(None)
                 );
-                let mut result = self.results();
-                for (position, &frame) in frames.iter().enumerate() {
-                    check_at(position)?;
+                self.states(|position| {
                     let (mut sum, mut count) = (0, 0);
-                    for &part in self.sub_frames(frame, position).iter() {
+                    for &part in self.sub_frames(frames[position], position).iter() {
                         let places = usable.places(part);
                         sum += sums.sum(places);
                         count += (places.1 - places.0) as u64;
                     }
-                    result.push_state(self.integer_sum(function, frames, position, sum, count)?, window)?;
-                }
-                result.flush(window)?;
-                Ok(Some(result.column))
+                    self.integer_sum(function, frames, position, sum, count)
+                })
+                .map(Some)
             }
             // in the order of the argument's own ORDER BY, each frame is another order of the rows
             (SumDouble | AvgDouble, Some(input))
@@ -420,14 +473,12 @@ impl Evaluation<'_> {
                     Ordering::Greater
                 };
                 let usable = &self.usable_mask(true);
-                let mut positions = Vec::with_capacity(frames.len());
                 with_order!(input, self.input_keys()?, compare => {
-                    self.each_fold(Extreme { compare, wins, usable }, frames, |_, position| {
-                        positions.push(position);
-                        Ok(())
-                    })?
-                });
-                Ok(Some(self.gather(positions)))
+                    let fold = Extreme { compare, wins, usable };
+                    let folds = self.folds(&fold, frames)?;
+                    self.gathered(input, |position| Ok(self.fold_at(&folds, frames, position)))
+                })
+                .map(Some)
             }
             (First | Last | AnyValue, Some(input)) if !exported && *input.logical_type() == window.return_type => {
                 let usable = self.usable(function.kind == AnyValue);
@@ -459,19 +510,15 @@ impl Evaluation<'_> {
         Ok(AggregateState::Integer { sum, count })
     }
 
-    fn indexed_counts(&self, frames: Frames, usable: &Usable) -> Result<Vector> {
-        let mut result = self.results();
-        for (position, &frame) in frames.iter().enumerate() {
-            check_at(position)?;
-            let count = usable.count(&self.sub_frames(frame, position));
-            result.push_state(AggregateState::Count(count as i64), self.window)?;
-        }
-        result.flush(self.window)?;
-        Ok(result.column)
+    fn indexed_counts(&self, frames: Frames, usable: &Usable) -> Result<Pieces> {
+        self.states(|position| {
+            let count = usable.count(&self.sub_frames(frames[position], position));
+            Ok(AggregateState::Count(count as i64))
+        })
     }
 
     /// Counts, sums and averages of the distinct integers of frames without EXCLUDE.
-    fn indexed_distinct(&self, function: &AggregateFunction, frames: Frames) -> Result<Option<Vector>> {
+    fn indexed_distinct(&self, function: &AggregateFunction, frames: Frames) -> Result<Option<Pieces>> {
         use AggregateKind::*;
         let input = self.input.as_ref().expect("checked by the caller");
         let sums = matches!(
@@ -508,56 +555,60 @@ impl Evaluation<'_> {
             let value = |position: usize| usable[position].then_some(0);
             distinct_sums(count, frames, &previous()?, value, check_at)?
         };
-        let mut result = self.results();
-        for (position, (sum, count)) in results.into_iter().enumerate() {
-            let state = if sums {
-                self.integer_sum(function, frames, position, sum, count)?
+        self.states(|position| {
+            let (sum, count) = results[position];
+            if sums {
+                self.integer_sum(function, frames, position, sum, count)
             } else {
-                AggregateState::Count(count as i64)
-            };
-            result.push_state(state, self.window)?;
-        }
-        result.flush(self.window)?;
-        Ok(Some(result.column))
+                Ok(AggregateState::Count(count as i64))
+            }
+        })
+        .map(Some)
     }
 
-    /// The folds of the frames; each is passed on with its position. A partition has a tree of its own, so that how
-    /// sums of floating point numbers round does not depend on which partitions a thread happens to get together.
-    fn each_fold<F: Fold>(
-        &self,
-        fold: F,
-        frames: Frames,
-        mut each: impl FnMut(usize, F::State) -> Result<()>,
-    ) -> Result<()> {
-        for &(begin, end) in self.partitions {
-            let fold = Partition { fold: &fold, begin };
-            let frame_of = |row: usize| {
-                let (from, to) = frames[begin + row];
-                (from - begin, to - begin)
-            };
+    /// What finds the folds of the frames of each partition. Each has a tree of its own, so that how sums of floating
+    /// point numbers round does not depend on which partitions a thread happens to get together.
+    fn folds<'f, F: Fold>(&self, fold: &'f F, frames: Frames) -> Result<Vec<Folds<'f, F>>> {
+        let folds = |&(begin, end): &(usize, usize)| {
+            let fold = Partition { fold, begin };
+            let frames = &frames[begin..end];
             // from the frame before, each takes the rows it adds
-            if self.window.exclude == WindowExclude::NoOther
-                && (0..end - begin).all(|row| frame_of(row).0 == 0)
-                && (1..end - begin).all(|row| frame_of(row - 1).1 <= frame_of(row).1)
+            if self.window.exclude != WindowExclude::NoOther
+                || frames.iter().any(|frame| frame.0 != begin)
+                || frames.windows(2).any(|pair| pair[0].1 > pair[1].1)
             {
-                let (mut state, mut added) = (fold.empty(), 0);
-                for row in 0..end - begin {
-                    check_at(begin + row)?;
-                    let to = frame_of(row).1;
-                    (added..to).for_each(|row| fold.add(&mut state, row));
-                    added = to;
-                    each(begin + row, state)?;
-                }
-                continue;
+                return Ok(Folds::Tree(SegmentTree::new(fold, end - begin, self.threads)?));
             }
-            let tree = SegmentTree::new(fold, end - begin, crate::execution::interrupt::check)?;
-            for row in 0..end - begin {
+            let (mut state, mut added) = (fold.empty(), 0);
+            let mut grown = Vec::with_capacity(frames.len());
+            for (row, frame) in frames.iter().enumerate() {
                 check_at(begin + row)?;
-                let state = self.fold_of(&tree, begin, row, frame_of(row));
-                each(begin + row, state)?;
+                let to = frame.1 - begin;
+                (added..to).for_each(|row| fold.add(&mut state, row));
+                added = to;
+                grown.push(state);
+            }
+            Ok(Folds::Grown(grown))
+        };
+        self.partitions.iter().map(folds).collect()
+    }
+
+    /// The fold of the frame of `position`.
+    #[inline]
+    fn fold_at<F: Fold>(&self, folds: &[Folds<F>], frames: Frames, position: usize) -> F::State {
+        let partition = match folds.len() {
+            1 => 0,
+            _ => self.partitions.partition_point(|partition| partition.1 <= position),
+        };
+        let begin = self.partitions[partition].0;
+        let row = position - begin;
+        match &folds[partition] {
+            Folds::Grown(states) => states[row],
+            Folds::Tree(tree) => {
+                let (from, to) = frames[position];
+                self.fold_of(tree, begin, row, (from - begin, to - begin))
             }
         }
-        Ok(())
     }
 
     /// The fold of the `frame` of a `row` of the partition from `begin` on, whose tree counts from there.
@@ -583,18 +634,15 @@ impl Evaluation<'_> {
         &self,
         fold: F,
         frames: Frames,
-        state_of: impl Fn(usize, F::State) -> Result<AggregateState>,
-    ) -> Result<Option<Vector>> {
-        let mut result = self.results();
-        self.each_fold(fold, frames, |position, state| {
-            result.push_state(state_of(position, state)?, self.window)
-        })?;
-        result.flush(self.window)?;
-        Ok(Some(result.column))
+        state_of: impl Fn(usize, F::State) -> Result<AggregateState> + Sync,
+    ) -> Result<Option<Pieces>> {
+        let folds = self.folds(&fold, frames)?;
+        self.states(|position| state_of(position, self.fold_at(&folds, frames, position)))
+            .map(Some)
     }
 
     /// The order of the positions by the ORDER BY among the arguments.
-    fn argument_order(&self) -> Option<impl Fn(usize, usize) -> Ordering> {
+    fn argument_order(&self) -> Option<impl Fn(usize, usize) -> Ordering + Sync> {
         self.arg_keys
             .as_ref()
             .map(|keys| |a: usize, b: usize| keys[a].cmp(&keys[b]))
@@ -606,16 +654,15 @@ impl Evaluation<'_> {
         &self,
         frames: Frames,
         usable: &Usable,
-        nth: impl Fn(usize, usize) -> Option<usize>,
-    ) -> Result<Vector> {
+        nth: impl Fn(usize, usize) -> Option<usize> + Sync,
+    ) -> Result<Pieces> {
         let ranked = match self.argument_order() {
-            Some(compare) => Some(Ranked::of_usable(usable, compare)?),
+            Some(compare) => Some(Ranked::of_usable(usable, compare, self.threads)?),
             None => None,
         };
-        let mut positions = Vec::with_capacity(frames.len());
-        for (position, &frame) in frames.iter().enumerate() {
-            check_at(position)?;
-            let parts = self.sub_frames(frame, position);
+        let input = self.input.as_ref().expect("the values come from an argument");
+        self.gathered(input, |position| {
+            let parts = self.sub_frames(frames[position], position);
             let count = usable.count(&parts);
             let found = nth(position, count)
                 .filter(|&nth| nth < count)
@@ -626,13 +673,12 @@ impl Evaluation<'_> {
                     }
                     None => usable.nth(&parts, nth),
                 });
-            positions.push(found.map_or(NONE, |position| position as u32));
-        }
-        Ok(self.gather(positions))
+            Ok(found.map_or(NONE, |position| position as u32))
+        })
     }
 
     /// `first_value`, `last_value` and `nth_value`.
-    fn indexed_values(&self, frames: Frames) -> Result<Vector> {
+    fn indexed_values(&self, frames: Frames) -> Result<Pieces> {
         let window = self.window;
         let usable = self.usable(window.ignore_nulls);
         self.indexed_places(frames, &usable, |position, count| match window.function {
@@ -646,13 +692,13 @@ impl Evaluation<'_> {
     }
 
     /// The ranks with an ORDER BY among their arguments, [`Evaluation::ranking_in_frame`].
-    fn indexed_ranks(&self, frames: Frames) -> Result<Vector> {
+    fn indexed_ranks(&self, frames: Frames) -> Result<Pieces> {
         use WindowFunction::*;
         let compare = self.argument_order().expect("checked by the caller");
         let usable = self.usable(false);
         // a row has a rank in its frame though FILTER leaves it out
         let count = self.rows.len();
-        let ranked = Ranked::new((0..count as u32).collect(), &usable, &compare)?;
+        let ranked = Ranked::new((0..count as u32).collect(), &usable, &compare, self.threads)?;
         // by position: its place in the order, and where those equal to it start and end there
         let mut own = vec![(0u32, 0u32, 0u32); count];
         let mut from = 0;
@@ -667,43 +713,40 @@ impl Evaluation<'_> {
             }
             from += equal;
         }
-        let mut result = self.results();
-        for (position, &frame) in frames.iter().enumerate() {
-            check_at(position)?;
-            let parts = places(&usable, &self.sub_frames(frame, position));
+        self.filled(|column, index, position| {
+            let parts = places(&usable, &self.sub_frames(frames[position], position));
             let rows: usize = parts.iter().map(|(from, to)| to - from).sum();
             let (place, equal_from, equal_to) = own[position];
             let below = |place: u32| ranked.index.count_below(&parts, place as usize);
-            let column = &mut result.column;
             match self.window.function {
-                RowNumber => column.data_mut::<i64>()[position] = below(place) as i64 + 1,
-                Rank => column.data_mut::<i64>()[position] = below(equal_from) as i64 + 1,
+                RowNumber => column.data_mut::<i64>()[index] = below(place) as i64 + 1,
+                Rank => column.data_mut::<i64>()[index] = below(equal_from) as i64 + 1,
                 PercentRank => {
-                    column.data_mut::<f64>()[position] = if rows > 1 {
+                    column.data_mut::<f64>()[index] = if rows > 1 {
                         below(equal_from) as f64 / (rows - 1) as f64
                     } else {
                         0.0
                     };
                 }
                 CumeDist => {
-                    column.data_mut::<f64>()[position] = if rows > 0 {
+                    column.data_mut::<f64>()[index] = if rows > 0 {
                         below(equal_to) as f64 / rows as f64
                     } else {
                         0.0
                     };
                 }
-                _ if rows == 0 => column.set_null(position, true),
+                _ if rows == 0 => column.set_null(index, true),
                 _ => {
                     let bucket = ntile(&self.children[0][position], rows, below(place).min(rows - 1))?;
-                    column.set_value(position, &bucket)?;
+                    column.set_value(index, &bucket)?;
                 }
             }
-        }
-        Ok(result.column)
+            Ok(())
+        })
     }
 
     /// `median`, `quantile_cont` and `quantile_disc`.
-    fn indexed_quantile(&self, kind: holistic::Holistic, frames: Frames) -> Result<Option<Vector>> {
+    fn indexed_quantile(&self, kind: holistic::Holistic, frames: Frames) -> Result<Option<Pieces>> {
         let input = self.input.as_ref().expect("checked by the caller");
         let ty = &self.window.return_type;
         let Some(quantile) = Quantile::new(kind, input.get_value(0), ty)? else {
@@ -725,34 +768,35 @@ impl Evaluation<'_> {
         let ranked = with_order!(
             values,
             crate::function::aggregates::value_key_buffer(&values, count)?,
-            compare => Ranked::of_usable(&usable, compare)?
+            compare => Ranked::of_usable(&usable, compare, self.threads)?
         );
+        let rows_of = |position: usize| self.usable_rows(frames, &usable, position);
         let at = |parts: &SubFrames, nth: usize| ranked.order[ranked.index.nth(parts, nth)] as usize;
         if quantile.is_discrete() && values.logical_type() == ty {
-            let mut positions = Vec::with_capacity(frames.len());
-            self.each_usable(frames, &usable, |_, parts, rows| {
-                positions.push(if rows == 0 {
-                    NONE
-                } else {
-                    at(parts, quantile.place(rows)?) as u32
-                });
-                Ok(())
-            })?;
-            return Ok(Some(gather(values, positions)));
+            return self
+                .gathered(&values, |position| {
+                    let (parts, rows) = rows_of(position);
+                    if rows == 0 {
+                        return Ok(NONE);
+                    }
+                    Ok(at(&parts, quantile.place(rows)?) as u32)
+                })
+                .map(Some);
         }
-        let mut column = self.results().column;
         if quantile.is_double(ty) {
             macro_rules! doubles {
                 ($number:expr) => {{
-                    self.each_usable(frames, &usable, |position, parts, rows| {
-                        if rows == 0 {
-                            column.set_null(position, true);
-                        } else {
-                            column.data_mut::<f64>()[position] = quantile.double(rows, |nth| $number(at(parts, nth)));
-                        }
-                        Ok(())
-                    })?;
-                    return Ok(Some(column));
+                    return self
+                        .filled(|column, index, position| {
+                            let (parts, rows) = rows_of(position);
+                            if rows == 0 {
+                                column.set_null(index, true);
+                            } else {
+                                column.data_mut::<f64>()[index] = quantile.double(rows, |nth| $number(at(&parts, nth)));
+                            }
+                            Ok(())
+                        })
+                        .map(Some);
                 }};
             }
             match values.logical_type().id() {
@@ -767,19 +811,20 @@ impl Evaluation<'_> {
             }
         }
         // lists of quantiles, and types with an interpolation of their own: a value or two per result
-        self.each_usable(frames, &usable, |position, parts, rows| {
+        self.filled(|column, index, position| {
+            let (parts, rows) = rows_of(position);
             if rows == 0 {
-                column.set_null(position, true);
+                column.set_null(index, true);
                 return Ok(());
             }
-            let result = quantile.value(rows, ty, |nth| values.get_value(at(parts, nth)))?;
-            column.set_value(position, &result)
-        })?;
-        Ok(Some(column))
+            let result = quantile.value(rows, ty, |nth| values.get_value(at(&parts, nth)))?;
+            column.set_value(index, &result)
+        })
+        .map(Some)
     }
 
     /// `mad` of numbers.
-    fn indexed_mad(&self, frames: Frames) -> Result<Option<Vector>> {
+    fn indexed_mad(&self, frames: Frames) -> Result<Option<Pieces>> {
         let input = self.input.as_ref().expect("checked by the caller");
         let ty = input.logical_type();
         if self.window.return_type != LogicalType::DOUBLE || !(ty.is_integral() || *ty == LogicalType::DOUBLE) {
@@ -795,33 +840,25 @@ impl Evaluation<'_> {
             return Ok(None);
         }
         let usable = Usable::new(mask.len(), |position| mask[position]);
-        let ranked = Ranked::of_usable(&usable, |a, b| numbers[a].total_cmp(&numbers[b]))?;
-        let mut column = self.results().column;
-        self.each_usable(frames, &usable, |position, parts, rows| {
+        let ranked = Ranked::of_usable(&usable, |a, b| numbers[a].total_cmp(&numbers[b]), self.threads)?;
+        self.filled(|column, index, position| {
+            let (parts, rows) = self.usable_rows(frames, &usable, position);
             if rows == 0 {
-                column.set_null(position, true);
+                column.set_null(index, true);
             } else {
-                let number = |nth| numbers[ranked.order[ranked.index.nth(parts, nth)] as usize];
-                column.data_mut::<f64>()[position] = mad_of(rows, number);
+                let number = |nth| numbers[ranked.order[ranked.index.nth(&parts, nth)] as usize];
+                column.data_mut::<f64>()[index] = mad_of(rows, number);
             }
             Ok(())
-        })?;
-        Ok(Some(column))
+        })
+        .map(Some)
     }
 
-    /// Passes on each position with the places of the usable positions of its frame, and how many they are.
-    fn each_usable(
-        &self,
-        frames: Frames,
-        usable: &Usable,
-        mut each: impl FnMut(usize, &SubFrames, usize) -> Result<()>,
-    ) -> Result<()> {
-        for (position, &frame) in frames.iter().enumerate() {
-            check_at(position)?;
-            let parts = places(usable, &self.sub_frames(frame, position));
-            let rows = parts.iter().map(|(from, to)| to - from).sum();
-            each(position, &parts, rows)?;
-        }
-        Ok(())
+    /// The places of the usable positions of the frame of `position`, and how many they are.
+    #[inline]
+    fn usable_rows(&self, frames: Frames, usable: &Usable, position: usize) -> (SubFrames, usize) {
+        let parts = places(usable, &self.sub_frames(frames[position], position));
+        let rows = parts.iter().map(|(from, to)| to - from).sum();
+        (parts, rows)
     }
 }
