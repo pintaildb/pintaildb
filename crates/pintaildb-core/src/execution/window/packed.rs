@@ -1,13 +1,16 @@
 //! Rows sorted by one number each, which has the values of the window's partitions and orders and the row: no sort keys
 //! are made where those are columns of integers, decimals, dates or times whose values are near enough to each other, or
-//! of texts that differ in few bytes.
+//! of texts: those that differ in few bytes are sorted by these, and the others by their places among the different ones.
 
 use super::frame_index::written;
-use super::{Sorted, parts_of, per_chunk, sort_entries};
+use super::{Sorted, parts_of, per_chunk, ranges, sort_entries};
 use crate::execution::workers;
 use crate::function::aggregates::ordered_as_stored;
 use crate::planner::expression::{BoundExprKind, BoundWindow};
+use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 use pintaildb_common::Result;
+use pintaildb_common::hash::hash_bytes;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, SortKeys};
 use pintaildb_common::types::{LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector};
@@ -200,6 +203,9 @@ struct TextPlace {
 }
 
 impl TextCodes {
+    /// Texts whose numbers take more bits have places among each other, which take fewer.
+    const BITS: u32 = 40;
+
     /// `seen` has for each of the `places` whether a text has each thing there. The numbers start at the bit `shift`.
     fn new(places: &[usize], seen: &[[bool; BYTES_AT]], nulls: bool, modifiers: OrderModifiers, shift: u32) -> Self {
         let descending = modifiers.order == OrderType::Descending;
@@ -243,16 +249,195 @@ impl TextCodes {
     }
 }
 
+/// The numbers of the rows of a column of texts: the place of each text among the different ones.
+struct Ranks {
+    /// by chunk
+    numbers: Vec<Vec<u32>>,
+    bits: u32,
+    shift: u32,
+}
+
+/// The texts of some chunks, by hash.
+struct Distinct<'a> {
+    /// which of the different texts each row has, by chunk; [`NULL`] for none
+    ids: Vec<Vec<u32>>,
+    texts: Vec<(u64, &'a [u8])>,
+}
+
+/// The id of NULL, which no text has: there are fewer rows.
+const NULL: u32 = u32::MAX;
+
+impl<'a> Distinct<'a> {
+    /// `None` where `few` asks for texts that most rows share with others, and they do not.
+    fn of(chunks: &'a [(usize, Vec<Found>)], at: usize, few: bool) -> Option<Self> {
+        let mut table: HashTable<u32> = HashTable::new();
+        let mut texts: Vec<(u64, &[u8])> = Vec::new();
+        let mut ids = Vec::with_capacity(chunks.len());
+        let mut rows = 0;
+        for (count, read) in chunks {
+            let column = read[at].texts();
+            let of = |row: usize| {
+                if !column.validity.is_valid(column.sel.get(row)) {
+                    return NULL;
+                }
+                let text = column.str_at(row);
+                let hash = hash_bytes(text);
+                let is_text = |&id: &u32| texts[id as usize] == (hash, text);
+                match table.entry(hash, is_text, |&id| texts[id as usize].0) {
+                    Entry::Occupied(id) => *id.get(),
+                    Entry::Vacant(place) => {
+                        let id = texts.len() as u32;
+                        place.insert(id);
+                        texts.push((hash, text));
+                        id
+                    }
+                }
+            };
+            ids.push((0..*count).map(of).collect());
+            rows += count;
+            if few && texts.len() > rows / 2 + MANY_TEXTS {
+                return None;
+            }
+        }
+        Some(Self { ids, texts })
+    }
+}
+
+/// So many different texts are few among any number of rows.
+const MANY_TEXTS: usize = 1 << 10;
+
+impl Ranks {
+    /// Of the column `at`, whose numbers start at the bit `shift`. `None` as [`Distinct::of`].
+    fn new(
+        found: &[(usize, Vec<Found>)],
+        at: usize,
+        modifiers: OrderModifiers,
+        shift: u32,
+        few: bool,
+        threads: usize,
+    ) -> Result<Option<Self>> {
+        // the hashes of a share of the texts start with the same bits
+        const SHARE_BITS: u32 = 4;
+        let ranges = ranges(found.len(), threads);
+        let distinct = workers::parts(threads, ranges.len(), |range| {
+            crate::execution::interrupt::check()?;
+            Ok(Distinct::of(&found[ranges[range].clone()], at, few))
+        })?;
+        let Some(distinct) = distinct.into_iter().collect::<Option<Vec<Distinct>>>() else {
+            return Ok(None);
+        };
+        // threads find the texts that several ranges have, each those of some hashes: the different texts of a share,
+        // and by range the texts it has of them with the place of each there
+        let shares = workers::parts(threads, 1 << SHARE_BITS, |share| {
+            let mut table: HashTable<u32> = HashTable::new();
+            let mut texts: Vec<(u64, &[u8])> = Vec::new();
+            let mut places = Vec::with_capacity(distinct.len());
+            for distinct in &distinct {
+                let mut own: Vec<(u32, u32)> = Vec::new();
+                for (id, &(hash, text)) in distinct.texts.iter().enumerate() {
+                    if hash >> (u64::BITS - SHARE_BITS) != share as u64 {
+                        continue;
+                    }
+                    // the table looks at the first bits of a hash too, which these have in common
+                    let turned = hash.rotate_left(SHARE_BITS);
+                    let is_text = |&place: &u32| texts[place as usize] == (hash, text);
+                    let hash_of = |&place: &u32| texts[place as usize].0.rotate_left(SHARE_BITS);
+                    let place = match table.entry(turned, is_text, hash_of) {
+                        Entry::Occupied(place) => *place.get(),
+                        Entry::Vacant(vacant) => {
+                            let place = texts.len() as u32;
+                            vacant.insert(place);
+                            texts.push((hash, text));
+                            place
+                        }
+                    };
+                    own.push((id as u32, place));
+                }
+                places.push(own);
+            }
+            Ok((texts, places))
+        })?;
+        // all different texts in order: by their first bytes, then by all, with where each is among the shares
+        let mut firsts = Vec::with_capacity(shares.len());
+        let mut sorted: Vec<(u64, &[u8], u32)> = Vec::new();
+        for (texts, _) in &shares {
+            firsts.push(sorted.len());
+            for &(_, text) in texts {
+                let mut start = [0; 8];
+                let length = text.len().min(8);
+                start[..length].copy_from_slice(&text[..length]);
+                sorted.push((u64::from_be_bytes(start), text, sorted.len() as u32));
+            }
+        }
+        sort_entries(&mut sorted, threads)?;
+        let nulls = distinct
+            .iter()
+            .flat_map(|distinct| &distinct.ids)
+            .flatten()
+            .any(|&id| id == NULL);
+        let count = sorted.len() as u32;
+        let nulls_first = nulls && modifiers.nulls == NullOrder::NullsFirst;
+        let mut numbers = vec![0u32; sorted.len()];
+        for (number, &(_, _, at)) in (0..).zip(&sorted) {
+            let number = if modifiers.order == OrderType::Descending {
+                count - 1 - number
+            } else {
+                number
+            };
+            numbers[at as usize] = number + u32::from(nulls_first);
+        }
+        let null = if nulls_first { 0 } else { count };
+        let by_range = workers::parts(threads, distinct.len(), |range| {
+            let mut number_of = vec![0u32; distinct[range].texts.len()];
+            for ((_, places), first) in shares.iter().zip(&firsts) {
+                for &(id, place) in &places[range] {
+                    number_of[id as usize] = numbers[first + place as usize];
+                }
+            }
+            let number = |&id: &u32| if id == NULL { null } else { number_of[id as usize] };
+            let chunks = distinct[range].ids.iter();
+            Ok(chunks
+                .map(|ids| ids.iter().map(number).collect())
+                .collect::<Vec<Vec<u32>>>())
+        })?;
+        let last = (count + u32::from(nulls)).saturating_sub(1);
+        Ok(Some(Self {
+            numbers: by_range.into_iter().flatten().collect(),
+            bits: u32::BITS - last.leading_zeros(),
+            shift,
+        }))
+    }
+
+    fn add<W: Word>(&self, chunk: usize, entries: &mut [W]) {
+        if self.bits == 0 {
+            return;
+        }
+        for (entry, &number) in entries.iter_mut().zip(&self.numbers[chunk]) {
+            *entry = entry.with(u128::from(number), self.shift);
+        }
+    }
+}
+
 /// What is known of a column from its values.
 enum Found {
     Integers(Vector, Values),
-    Texts(UnifiedFormat, Texts),
+    Texts(UnifiedFormat, Option<Texts>),
 }
 
-/// How the values of a column become numbers, of either kind.
+impl Found {
+    fn texts(&self) -> &UnifiedFormat {
+        match self {
+            Self::Texts(column, _) => column,
+            Self::Integers(..) => unreachable!("a column of texts"),
+        }
+    }
+}
+
+/// How the values of a column become numbers, of any kind.
 enum ColumnCodes {
     Integers(Codes),
     Texts(TextCodes),
+    Ranks(Ranks),
 }
 
 /// How the values of a column become numbers from 0 on that order as they do.
@@ -346,18 +531,16 @@ pub(super) fn sorted(
             let count = chunk.len();
             if text {
                 let column = chunk.column(column).to_unified(count);
-                return Texts::of(&column, count).map(|texts| Found::Texts(column, texts));
+                let texts = Texts::of(&column, count);
+                return Found::Texts(column, texts);
             }
             let mut column = chunk.column(column).clone();
             column.flatten(count);
             let values = Values::of(&column, count);
-            Some(Found::Integers(column, values))
+            Found::Integers(column, values)
         });
-        Ok(read.collect::<Option<Vec<Found>>>().map(|read| (chunk.len(), read)))
+        Ok((chunk.len(), read.collect::<Vec<Found>>()))
     })?;
-    let Some(found) = found.into_iter().collect::<Option<Vec<_>>>() else {
-        return Ok(None);
-    };
     // the row takes the last bits, the last order those before it, and the first partition the first ones
     let row_bits = usize::BITS - (count - 1).leading_zeros();
     let mut taken = row_bits;
@@ -365,18 +548,33 @@ pub(super) fn sorted(
     let mut codes = Vec::with_capacity(columns.len());
     for (at, &(_, text, modifiers)) in columns.iter().enumerate().rev() {
         let column = if text {
-            let texts = found.iter().fold(Texts::none(), |texts, (_, read)| match &read[at] {
-                Found::Texts(_, others) => texts.and(others),
-                Found::Integers(..) => unreachable!("a column of texts"),
-            });
-            let places: Vec<usize> = texts.places().collect();
-            if places.len() > Texts::PLACES {
-                return Ok(None);
+            let texts = found
+                .iter()
+                .try_fold(Texts::none(), |texts, (_, read)| match &read[at] {
+                    Found::Texts(_, others) => others.as_ref().map(|others| texts.and(others)),
+                    Found::Integers(..) => unreachable!("a column of texts"),
+                });
+            let by_bytes = match texts {
+                Some(texts) if texts.places().count() <= Texts::PLACES => {
+                    let places: Vec<usize> = texts.places().collect();
+                    let seen = seen_at(&found, at, &places, threads)?;
+                    Some(TextCodes::new(&places, &seen, texts.nulls, modifiers, taken))
+                        .filter(|codes| codes.bits <= TextCodes::BITS)
+                }
+                _ => None,
+            };
+            if let Some(column) = by_bytes {
+                taken += column.bits;
+                ColumnCodes::Texts(column)
+            } else {
+                // the rows of an order by texts that are nearly all different are sorted by these once, not twice
+                let few = at >= window.partitions.len();
+                let Some(column) = Ranks::new(&found, at, modifiers, taken, few, threads)? else {
+                    return Ok(None);
+                };
+                taken += column.bits;
+                ColumnCodes::Ranks(column)
             }
-            let seen = seen_at(&found, at, &places, threads)?;
-            let column = TextCodes::new(&places, &seen, texts.nulls, modifiers, taken);
-            taken += column.bits;
-            ColumnCodes::Texts(column)
         } else {
             let values = found
                 .iter()
@@ -423,9 +621,7 @@ fn seen_at(
     let parts = workers::parts(threads, shares.len(), |part| {
         let mut seen = vec![[false; BYTES_AT]; places.len()];
         for (count, read) in shares[part] {
-            let Found::Texts(column, _) = &read[at] else {
-                unreachable!("a column of texts");
-            };
+            let column = read[at].texts();
             for row in (0..*count).filter(|&row| column.validity.is_valid(column.sel.get(row))) {
                 let text = column.str_at(row);
                 for (seen, &place) in seen.iter_mut().zip(places) {
@@ -462,14 +658,15 @@ fn sort<W: Word>(
     let mut rest = entries.as_mut_slice();
     let mut tasks = Vec::new();
     let mut first = 0;
-    for chunks in found.chunks(found.len().div_ceil(threads * 4).max(1)) {
+    let share = found.len().div_ceil(threads * 4).max(1);
+    for (part, chunks) in found.chunks(share).enumerate() {
         let mut places;
         let len = chunks.iter().map(|(len, _)| len).sum();
         (places, rest) = rest.split_at_mut(len);
         let mut row = first;
         first += len;
         tasks.push(move || {
-            for (len, columns) in chunks {
+            for (at, (len, columns)) in chunks.iter().enumerate() {
                 let entries;
                 (entries, places) = std::mem::take(&mut places).split_at_mut(*len);
                 for entry in entries.iter_mut() {
@@ -480,6 +677,7 @@ fn sort<W: Word>(
                     match column {
                         (Found::Integers(column, _), ColumnCodes::Integers(codes)) => codes.add(column, entries),
                         (Found::Texts(column, _), ColumnCodes::Texts(codes)) => codes.add(column, entries),
+                        (_, ColumnCodes::Ranks(ranks)) => ranks.add(part * share + at, entries),
                         _ => unreachable!("the numbers of a column are of its kind"),
                     }
                 }

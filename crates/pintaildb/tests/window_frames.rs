@@ -594,7 +594,7 @@ fn texts_partition_and_order_by_their_bytes() {
             "repeat(chr(0), (i % 4)::BIGINT) || CASE WHEN i % 3 = 0 THEN chr(1) ELSE '' END",
             |i| Some("\0".repeat((i % 4) as usize) + if i % 3 == 0 { "\u{1}" } else { "" }),
         ),
-        // too many places, and too many bytes
+        // too many places, and too many bytes: these have places among each other
         ("wide", "repeat(chr((97 + i % 20)::INTEGER), 20) || i % 50", |i| {
             Some(char::from(97 + (i % 20) as u8).to_string().repeat(20) + &(i % 50).to_string())
         }),
