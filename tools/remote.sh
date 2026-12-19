@@ -3,6 +3,10 @@
 # laptop. The checkout is copied there first (what git would track: tracked and untracked files, not ignored ones), into
 # a folder of the same name, and the command runs in it. When the build machine does not answer, the command runs here.
 #
+# The files of a copy do not change while a command runs in it. When files differ here, or in a folder of --with, the
+# copying waits until the commands that use that copy there have ended. When nothing differs, commands share a copy and
+# run side by side. --clean and --clean-all do not wait: they delete a copy even while a command runs in it.
+#
 # Usage: tools/remote.sh [--with DIR]... [--fetch PATH]... [--local] [--] COMMAND [ARG]...
 #        tools/remote.sh --status | --clean | --clean-all
 #   --with DIR    also copy DIR, a folder next to this checkout, such as ../cpp-baseline for the corpus
@@ -31,8 +35,8 @@
 #   PINTAILDB_REMOTE_MEM_WAIT how many minutes it waits for that memory (default 30); after them the command is not run,
 #                         and the exit status is 75
 #   PINTAILDB_REMOTE_SLOTS how many commands run there at once (default 2; 0: no limit); others wait for one to end
-#   PINTAILDB_REMOTE_SLOT_WAIT how many minutes a command waits for that (default 120); after them it is not run, and the
-#                         exit status is 75
+#   PINTAILDB_REMOTE_SLOT_WAIT how many minutes a command waits for that (default 120), and before it for each copy
+#                         whose files change while others use it; after them it is not run, and the exit status is 75
 #   PINTAILDB_REMOTE_DIR  the folder there that holds the copies, as an absolute path, such as
 #                         /mnt/data/Projects/pintaildb-builds. It has no default, so that nothing lands in the home
 #                         folder there by mistake; it is made if its parent folder exists. When it is not set, or its
