@@ -74,6 +74,32 @@ fn groups_of_dictionary_entries_are_those_of_their_texts() {
         same(c, &["mid"], "t JOIN range(0, 1000, 3) r(x) ON v = x");
     };
     all(&mut c);
+    // on one thread, whose groups no others add to; and without values, or with one more kind of state
+    run(&mut c, "SET threads = 1");
+    same(&mut c, &["mid"], "t");
+    run(&mut c, "SET threads = 4");
+    let of_mid = |c: &mut Connection, aggregates: &str, key: &str| {
+        one(
+            c,
+            &format!(
+                "SELECT count(*), sum(hash(g, x)) FROM (SELECT {key} AS g, {{{aggregates}}} AS x FROM t GROUP BY g)"
+            ),
+        )
+    };
+    for aggregates in [
+        "a: count(*)",
+        "a: count(wide), b: min(i), c: avg(v)",
+        "a: sum(v::DOUBLE), b: max(wide)",
+        "a: sum(v) FILTER (WHERE i % 3 = 0), b: count(*)",
+        "a: sum(CASE WHEN v > 500 THEN v END)",
+    ] {
+        let anew = "(left(mid, 2) || substr(mid, 3))";
+        assert_eq!(
+            of_mid(&mut c, aggregates, "mid"),
+            of_mid(&mut c, aggregates, anew),
+            "{aggregates}"
+        );
+    }
     // rows that changed since, in the transaction and after it
     run(&mut c, "BEGIN");
     run(&mut c, "UPDATE t SET mid = 'new' || i % 3000 WHERE i % 5 = 0");

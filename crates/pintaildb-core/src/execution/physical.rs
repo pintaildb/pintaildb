@@ -4941,7 +4941,27 @@ struct AggregateSinkState {
     /// for a thread's state, the tables its rows go to with those of the other threads, and the rows on their way
     /// there ([`PhysicalAggregate::sink_shared`]): the state itself has the groups of the others, if any
     shared: Option<(Arc<SharedGroups>, Box<SharedRows>)>,
+    /// for a thread's state, the rows of the stored dictionary it reads now, by entry ([`PhysicalAggregate::sink_entries`])
+    entries: Option<Box<EntryStates>>,
+    /// whether those turned out not to be worth it
+    entries_off: bool,
 }
+
+/// The states of the rows a thread read so far with one stored dictionary, which go to the groups once it reads another.
+#[derive(Debug)]
+struct EntryStates {
+    /// the dictionary, and the cache that tells it from others
+    values: Vector,
+    cache: Arc<pintaildb_common::vector::DictionaryHashes>,
+    /// the states by entry
+    states: SlotRows,
+    rows: usize,
+}
+
+/// How many entries a dictionary has whose rows add up by entry first ([`PhysicalAggregate::sink_entries`]): of fewer,
+/// the groups of a chunk's rows are bytes, which have faster ways, and of more, the states are too large for the caches,
+/// and most entries have few rows.
+const ENTRY_STATES: std::ops::RangeInclusive<usize> = 257..=4 * STANDARD_VECTOR_SIZE;
 
 /// The rows by slot of a perfect hash aggregate whose states are by slot.
 #[derive(Debug)]
@@ -5112,6 +5132,8 @@ impl AggregateSinkState {
             dictionary_groups: None,
             slots: None,
             shared: None,
+            entries: None,
+            entries_off: false,
         }
     }
 
@@ -7029,6 +7051,9 @@ impl PhysicalOperator for PhysicalAggregate {
         let mut local = *local
             .downcast::<Vec<AggregateSinkState>>()
             .expect("aggregate local state");
+        for state in &mut local {
+            self.flush_entries(state)?;
+        }
         for (shared, mut rows) in local.iter_mut().filter_map(|state| state.shared.take()) {
             shared.flush(&mut rows);
         }
@@ -7481,6 +7506,109 @@ impl PhysicalAggregate {
             state.group_values.append(&DataChunk::from_columns(columns, part.len()));
         }
         state.group_count = slots.len();
+        Ok(())
+    }
+
+    /// Adds a chunk grouped by one column of a stored dictionary of some thousands of entries to the states of its
+    /// entries, each of which is looked up once for all rows a thread reads with the dictionary: a row then has its state
+    /// by its entry, with no group in between. False, with nothing done, for other chunks, before which the states so
+    /// far go to their groups.
+    fn sink_entries(
+        &self,
+        set: &GroupingSet,
+        vectors: &[Vector],
+        inputs: &[AggregateInput],
+        count: usize,
+        state: &mut AggregateSinkState,
+    ) -> Result<bool> {
+        let plain = |input: &AggregateInput| {
+            input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none()
+        };
+        let usable = state.may_flush
+            && !state.full
+            && !state.entries_off
+            && state.shared.is_none()
+            && state.slots.is_none()
+            && self.grouping_sets.len() == 1
+            && inputs.iter().all(plain);
+        let found = match (set.groups.as_slice(), vectors) {
+            ([0], [column]) if usable => column.dictionary_hashes(),
+            _ => None,
+        };
+        let Some((entries, values, cache)) = found.filter(|(_, values, _)| ENTRY_STATES.contains(&values.capacity()))
+        else {
+            self.flush_entries(state)?;
+            return Ok(false);
+        };
+        let Some(entries) = entries.indices().and_then(|entries| entries.get(..count)) else {
+            self.flush_entries(state)?;
+            return Ok(false);
+        };
+        if state.entries.as_ref().is_some_and(|of| of.cache.id() != cache.id()) {
+            self.flush_entries(state)?;
+        }
+        if state.entries.is_none() {
+            // (groups that may fill the thread's table are found row by row, which tells how many they are)
+            if state.entries_off
+                || state.flushes > 0
+                || !state.runs.is_empty()
+                || state.group_count + values.capacity() > state.sink_groups
+            {
+                return Ok(false);
+            }
+            let functions = self
+                .aggregates
+                .iter()
+                .map(|a| (&*a.function, a.children.first().map(|child| &child.return_type)));
+            let lists: Vec<StateList> = self.aggregates.iter().map(state_list).collect();
+            let Some(states) = SlotRows::new(functions, &lists, values.capacity()) else {
+                state.entries_off = true;
+                return Ok(false);
+            };
+            state.entries = Some(Box::new(EntryStates {
+                values: values.clone(),
+                cache: Arc::clone(cache),
+                states,
+                rows: 0,
+            }));
+        }
+        let Some(of) = &mut state.entries else {
+            return Ok(false);
+        };
+        if !of.states.add(entries, inputs.iter().map(|input| input.input.as_ref())) {
+            self.flush_entries(state)?;
+            state.entries_off = true;
+            return Ok(false);
+        }
+        of.rows += count;
+        Ok(true)
+    }
+
+    /// Puts the states of a dictionary's entries into those of their groups, if there are any.
+    fn flush_entries(&self, state: &mut AggregateSinkState) -> Result<()> {
+        let Some(of) = state.entries.take() else {
+            return Ok(());
+        };
+        let used: Vec<u32> = (0..of.states.slots() as u32)
+            .filter(|&entry| of.states.has_rows(entry as usize))
+            .collect();
+        // entries of a row or two each are looked up as often as the rows would be
+        state.entries_off = of.rows < used.len() * 2;
+        for entries in used.chunks(STANDARD_VECTOR_SIZE) {
+            let mut values = of.values.clone();
+            values.slice(&SelectionVector::from_vec(entries.to_vec()), entries.len());
+            values.set_dictionary_hashes(Arc::clone(&of.cache));
+            // what tells how often groups come again counts rows, which here are as many more than the entries
+            let more = of.rows * entries.len() / used.len() - entries.len();
+            let found = self.find_groups(&self.grouping_sets[0], &[values], entries.len(), state)?;
+            state.sink_rows += more;
+            state.cycle_rows += more;
+            let lists = of.states.lists(entries);
+            for ((states, list), aggregate) in state.states.iter_mut().zip(lists).zip(&self.aggregates) {
+                let kind = aggregate.function.kind;
+                states.absorb_in_order(list, &[(entries.len(), false)], found.ids(), kind)?;
+            }
+        }
         Ok(())
     }
 
@@ -8967,6 +9095,9 @@ impl PhysicalAggregate {
         // the totals of rows by group that a Parquet scan worked out for a row group, a row of the chunk each
         let totals = crate::function::aggregates::GroupTotals::of(chunk);
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
+            if totals.is_none() && self.sink_entries(set, vectors, inputs, chunk.len(), state)? {
+                continue;
+            }
             if totals.is_none()
                 && (self.sink_shared(set, vectors, inputs, chunk.len(), state)?
                     || self.sink_slots_at_once(set, vectors, inputs, chunk.len(), state)?)

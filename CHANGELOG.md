@@ -159,7 +159,8 @@
   thread have for their aggregates waits for the end in a fraction of the room, 8 bytes rather than 32 for a sum of one
   row (phase 825).
 - `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
-  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
+  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808). With
+  one such column, the rows add up by entry first, and then the entries by group (phase 829).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
   each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
