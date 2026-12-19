@@ -93,7 +93,8 @@ def notebook(
     `files` may only name a notebook. With neither, it runs on the default connection's database.
 
     `dir` is the folder of notebooks, and `port` the port on 127.0.0.1 (a free one when it is taken). The notebook goes
-    on until `stop()` or the end of the program: end a script with `wait()` to keep it open until Ctrl+C.
+    on until `stop()`, the Stop in its page or the end of the program: end a script with `wait()` to keep it open until
+    then, or until Ctrl+C.
     """
     if files and connection is None:
         return _open_notebook(files, dir, port, open_browser, read_only)

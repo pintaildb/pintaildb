@@ -330,8 +330,9 @@ pintaildb.notebook()                            # the default connection's datab
 | `read_only` | open the database file read-only (`pintaildb.notebook` only) |
 | `connection` | the connection whose database to use (`pintaildb.notebook` only) |
 
-The notebook stops with `nb.stop()`, at the end of a `with` block, or when the program ends. A script that should stay
-open ends with `nb.wait()`, which returns when you press Ctrl+C:
+The notebook stops with `nb.stop()`, with **Stop the notebook server…** in the page's **⋯** menu, at the end of a `with`
+block, or when the program ends. Stopping it from the page leaves the program running. A script that should stay open
+ends with `nb.wait()`, which returns when the notebook is stopped from the page or with Ctrl+C:
 
 ```python
 pintaildb.notebook("sales.db").wait()

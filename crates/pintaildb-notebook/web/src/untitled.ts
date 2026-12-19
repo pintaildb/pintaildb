@@ -56,6 +56,12 @@ export function keepUntitled(cells: NotebookCell[] | null): boolean {
   return true;
 }
 
+/** Sends what still waits to be sent, now. */
+export async function flushUntitled(): Promise<void> {
+  clearTimeout(timer);
+  await send();
+}
+
 async function send() {
   if (pending === undefined) return;
   const untitled = pending;
