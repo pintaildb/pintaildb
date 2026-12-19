@@ -1586,10 +1586,7 @@ impl Partition {
     /// [`Self::new`] of `lists` of keys of one size, with the hashes and the rows of each and where its rows start: the
     /// keys are read where they are, with no [`JoinKey`] made of each. While every key is new (a primary key), a row's
     /// group is its place, and no group is kept for it, as in [`Self::new_dense`].
-    fn of_items<K: Copy + PartialEq>(
-        lists: Vec<(Vec<K>, Vec<u64>, Vec<u32>, u32)>,
-        list_of: fn(Vec<K>) -> KeyList,
-    ) -> Self {
+    fn of_items<K: Copy + PartialEq>(lists: Vec<ItemList<K>>, list_of: fn(Vec<K>) -> KeyList) -> Self {
         const AHEAD: usize = 16;
         let count = lists.iter().map(|(keys, ..)| keys.len()).sum::<usize>();
         let mut table = Slots::with_capacity(count);
@@ -2065,6 +2062,9 @@ impl FinishedBuild {
 
 /// The keys of a partition: those in the build, and those threads handed over after them.
 type PartitionKeys = (KeyRows, Vec<KeySegment>);
+
+/// Keys of one size, the hash and the row of each, and where the rows of the list start.
+type ItemList<K> = (Vec<K>, Vec<u64>, Vec<u32>, u32);
 
 /// The keys of a partition that one thread handed over, by their row among its rows, which start at `first`.
 #[derive(Debug)]
