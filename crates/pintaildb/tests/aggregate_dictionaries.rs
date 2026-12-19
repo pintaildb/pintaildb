@@ -41,7 +41,7 @@ fn same(c: &mut Connection, keys: &[&str], from: &str) {
 fn groups_of_dictionary_entries_are_those_of_their_texts() {
     let directory = std::env::temp_dir().join(format!("pintail-aggregate-dictionaries-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let db = Database::open(directory.join("texts.db")).unwrap();
+    let db = Database::open(directory.join("texts.db"), false).unwrap();
     let mut c = db.connect().unwrap();
     run(&mut c, "SET threads = 4");
     // few entries, more than a vector has rows, more than a thread's table has room for, and long ones
@@ -49,7 +49,7 @@ fn groups_of_dictionary_entries_are_those_of_their_texts() {
         &mut c,
         "CREATE TABLE t AS SELECT i, i % 1000 AS v, CASE WHEN i % 13 = 0 THEN NULL ELSE 'w' || i % 30 END AS wide, \
          CASE WHEN h % 17 = 0 THEN NULL ELSE 'a' || h % 40 END AS few, \
-         CASE WHEN h % 19 = 0 THEN NULL ELSE 'b' || h % 5000 END AS some, \
+         CASE WHEN h % 19 = 0 THEN NULL ELSE 'b' || h % 5000 END AS mid, \
          'long enough to be apart ' || h % 9000 AS long, 'c' || h % 150000 AS many, \
          'd' || (i // 1000) AS runs FROM (SELECT i, (hash(i) >> 8)::BIGINT AS h FROM range(700000) r(i))",
     );
@@ -57,40 +57,36 @@ fn groups_of_dictionary_entries_are_those_of_their_texts() {
     let all = |c: &mut Connection| {
         for keys in [
             &["few"][..],
-            &["some"],
+            &["mid"],
             &["long"],
             &["many"],
             &["runs"],
-            &["few", "some"],
-            &["some", "long"],
+            &["few", "mid"],
+            &["mid", "long"],
             &["few", "wide", "runs"],
         ] {
             same(c, keys, "t");
         }
-        same(c, &["some"], "t WHERE v < 100");
+        same(c, &["mid"], "t WHERE v < 100");
         same(c, &["long"], "t WHERE i % 7 = 0");
-        same(
-            c,
-            &["some"],
-            "(SELECT * FROM t UNION ALL SELECT * FROM t WHERE v > 500)",
-        );
-        same(c, &["upper(some)"], "t");
-        same(c, &["some"], "t JOIN range(0, 1000, 3) r(x) ON v = x");
+        same(c, &["mid"], "(SELECT * FROM t UNION ALL SELECT * FROM t WHERE v > 500)");
+        same(c, &["upper(mid)"], "t");
+        same(c, &["mid"], "t JOIN range(0, 1000, 3) r(x) ON v = x");
     };
     all(&mut c);
     // rows that changed since, in the transaction and after it
     run(&mut c, "BEGIN");
-    run(&mut c, "UPDATE t SET some = 'new' || i % 3000 WHERE i % 5 = 0");
+    run(&mut c, "UPDATE t SET mid = 'new' || i % 3000 WHERE i % 5 = 0");
     run(&mut c, "DELETE FROM t WHERE i % 11 = 0");
     run(
         &mut c,
-        "INSERT INTO t SELECT * REPLACE ('x' || i % 4000 AS some) FROM t WHERE i < 50000",
+        "INSERT INTO t SELECT * REPLACE ('x' || i % 4000 AS mid) FROM t WHERE i < 50000",
     );
     all(&mut c);
     run(&mut c, "COMMIT");
     all(&mut c);
     run(&mut c, "SET memory_limit = '60MB'");
-    for key in ["some", "long", "many"] {
+    for key in ["mid", "long", "many"] {
         same(&mut c, &[key], "t");
     }
     drop(c);
