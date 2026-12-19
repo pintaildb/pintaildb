@@ -690,6 +690,58 @@ fn batches_add_into_a_hash_table() {
     }
 }
 
+/// The second of three values where the last is not 0, else the first, in a sum and in a filter.
+#[test]
+fn select_takes_one_of_two() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0x5E1E_C7ED);
+    use Op::{Column, Constant, Lt, Mul, Select};
+    for bits in [3, 17, 40] {
+        let mut batch = Batch::new(1);
+        let mut rows = Vec::new();
+        for count in [VECTOR_ROWS, 777] {
+            let values: Vec<u64> = (0..count).map(|_| random.next() & ((1 << bits) - 1)).collect();
+            let block = Arc::new([pack(&values, bits), vec![0; 8]].concat());
+            let place = scanner.block(&mut batch, &block).unwrap();
+            batch.vector(count).unwrap();
+            batch.tile(Some(place), 0, bits, -3, 0, false, 0).unwrap();
+            rows.extend(values.iter().map(|&v| vec![v as i64 - 3]));
+        }
+        let half = 1i64 << (bits - 1);
+        let chosen = [Constant(-7), Column(0), Column(0), Constant(half), Lt, Select];
+        // any value other than 0 chooses, also one whose low 32 bits are 0
+        let by_value = [
+            Constant(1),
+            Constant(i64::MIN),
+            Column(0),
+            Constant(1 << 32),
+            Mul,
+            Select,
+        ];
+        let nested = [&chosen[..], &[Constant(i64::MAX), Column(0), Select]].concat();
+        let query = ScanQuery {
+            columns: 1,
+            lookup: vec![false],
+            filter: Some(Program(vec![
+                Constant(1),
+                Column(0),
+                Column(0),
+                Constant(half),
+                Lt,
+                Select,
+            ])),
+            keys: Vec::new(),
+            sums: vec![Program(chosen.to_vec()), Program(by_value.to_vec()), Program(nested)],
+            largest: Vec::new(),
+        };
+        let mut shape = Shape::new(1);
+        let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
+        let low = |sums: &[i128]| sums.iter().map(|&s| s as i64).collect::<Vec<_>>();
+        assert_eq!(low(&got), low(&reference(&query, &[], &rows)), "{bits} bits");
+    }
+}
+
 /// Division rounds down, below 0 too, as a group key and in a sum.
 #[test]
 fn division_rounds_down() {

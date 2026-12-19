@@ -47,7 +47,9 @@ use pintaildb_gpu::scanner::{Batch, FilledTable, GroupTable, Pending, Place};
 use pintaildb_parser::ast::ComparisonOp;
 
 use super::expression_executor::execute;
-use super::gpu_aggregate::{compile, copy_i64s, magnitude, readable, scale, vector_of};
+use super::gpu_aggregate::{
+    arithmetic, compile, copy_i64s, integer_of, magnitude, readable, scale, vector_of, widening,
+};
 use super::physical::{PhysicalOperator, PhysicalResultCollector, SharedSourceState, SourceState};
 use super::temporary::{GpuMode, Held};
 use super::{execute_plan_with, profiler, temporary, workers, zone_map};
@@ -57,7 +59,7 @@ use crate::catalog::{
 use crate::function::aggregates::AggregateKind;
 use crate::function::cast::int_to_double;
 use crate::optimizer::rewriter::expressions_equal;
-use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator};
+use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, in_as_comparisons};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 
 /// Row groups of a batch: about four million rows, over which the cost of a command buffer is small.
@@ -345,8 +347,80 @@ fn truth(expr: &BoundExpr, wanted: bool, nullable: &[bool], inputs: &mut Vec<usi
     Some(())
 }
 
-/// A condition as ops that leave 1 where it holds, and 0 where it does not or is NULL. (Nothing here turns a condition
-/// around, which would have to tell those two apart.)
+/// A condition that holds where `expr` is false, so not where that is NULL; `None` where `expr` is a column or something
+/// the GPU has no ops for.
+fn opposite(expr: &BoundExpr) -> Option<BoundExpr> {
+    let of = |kind| BoundExpr::new(kind, LogicalType::BOOLEAN);
+    let not = |child: &BoundExpr| {
+        of(BoundExprKind::Operator {
+            op: BoundOperator::Not,
+            children: vec![child.clone()],
+        })
+    };
+    let compared = |op, left: &BoundExpr, right: &BoundExpr| {
+        of(BoundExprKind::Comparison {
+            op,
+            left: Box::new(left.clone()),
+            right: Box::new(right.clone()),
+        })
+    };
+    Some(match &expr.kind {
+        BoundExprKind::Conjunction { and, children } => of(BoundExprKind::Conjunction {
+            and: !and,
+            children: children.iter().map(not).collect(),
+        }),
+        BoundExprKind::Comparison { op, left, right } => {
+            let op = match op {
+                ComparisonOp::Equal => ComparisonOp::NotEqual,
+                ComparisonOp::NotEqual => ComparisonOp::Equal,
+                ComparisonOp::LessThan => ComparisonOp::GreaterThanOrEqual,
+                ComparisonOp::GreaterThan => ComparisonOp::LessThanOrEqual,
+                ComparisonOp::LessThanOrEqual => ComparisonOp::GreaterThan,
+                ComparisonOp::GreaterThanOrEqual => ComparisonOp::LessThan,
+                ComparisonOp::DistinctFrom | ComparisonOp::NotDistinctFrom => return None,
+            };
+            compared(op, left, right)
+        }
+        BoundExprKind::Between {
+            input,
+            lower,
+            upper,
+            lower_inclusive,
+            upper_inclusive,
+        } => {
+            let below = if *lower_inclusive {
+                ComparisonOp::LessThan
+            } else {
+                ComparisonOp::LessThanOrEqual
+            };
+            let above = if *upper_inclusive {
+                ComparisonOp::GreaterThan
+            } else {
+                ComparisonOp::GreaterThanOrEqual
+            };
+            of(BoundExprKind::Conjunction {
+                and: false,
+                children: vec![compared(below, input, lower), compared(above, input, upper)],
+            })
+        }
+        BoundExprKind::Operator { op, children } => {
+            let op = match op {
+                BoundOperator::Not => return children.first().cloned(),
+                BoundOperator::IsNull => BoundOperator::IsNotNull,
+                BoundOperator::IsNotNull => BoundOperator::IsNull,
+                BoundOperator::In => BoundOperator::NotIn,
+                BoundOperator::NotIn => BoundOperator::In,
+                _ => return None,
+            };
+            let children = children.clone();
+            of(BoundExprKind::Operator { op, children })
+        }
+        _ => return None,
+    })
+}
+
+/// A condition as ops that leave 1 where it holds, and 0 where it does not or is NULL. (Nothing here turns the ops
+/// around, which would have to tell those two apart: [`opposite`] turns the condition.)
 fn condition(
     expr: &BoundExpr,
     nullable: &[bool],
@@ -418,11 +492,25 @@ fn condition(
             Some(())
         }
         BoundExprKind::Operator {
+            op: op @ (BoundOperator::In | BoundOperator::NotIn),
+            children,
+        } => {
+            let is_in = in_as_comparisons(false, children);
+            if *op == BoundOperator::In {
+                condition(&is_in, nullable, strings, inputs, ops)
+            } else {
+                condition(&opposite(&is_in)?, nullable, strings, inputs, ops)
+            }
+        }
+        BoundExprKind::Operator {
             op: BoundOperator::Not,
             children,
         } => {
             let [child] = children.as_slice() else { return None };
-            truth(child, false, nullable, inputs, ops)
+            match opposite(child) {
+                Some(opposite) => condition(&opposite, nullable, strings, inputs, ops),
+                None => truth(child, false, nullable, inputs, ops),
+            }
         }
         BoundExprKind::Reference(_) => truth(expr, true, nullable, inputs, ops),
         _ => None,
@@ -438,22 +526,154 @@ fn sum_at(program: Vec<Op>, sums: &mut Vec<Program>) -> usize {
     })
 }
 
-/// The sum of `ops` where the columns it reads have values, and how many rows those are if not all: places in
-/// `sums`.
-fn sum_of_values(
-    mut ops: Vec<Op>,
-    nullable: &[bool],
-    inputs: &mut Vec<usize>,
-    sums: &mut Vec<Program>,
-) -> Option<(usize, Option<usize>)> {
-    let valid = valid(&ops, nullable, inputs)?;
-    if valid.is_empty() {
-        return Some((sum_at(ops, sums), None));
+/// Two conditions as one, where none of ops is one that always holds.
+fn both(mut left: Vec<Op>, right: &[Op]) -> Vec<Op> {
+    let joined = !left.is_empty() && !right.is_empty();
+    left.extend(right);
+    if joined {
+        left.push(Op::And);
     }
-    ops.extend(&valid);
-    ops.push(Op::Mul);
-    let sum = sum_at(ops, sums);
-    Some((sum, Some(sum_at(valid, sums))))
+    left
+}
+
+/// The condition that never holds: what a NULL has in place of [`Valued::valid`].
+const NEVER: [Op; 1] = [Op::Constant(0)];
+
+/// An expression as ops.
+struct Valued {
+    /// its value, or anything where it is NULL
+    value: Vec<Op>,
+    /// 1 where it is not NULL and 0 where it is; none where it never is, [`NEVER`] where it always is
+    valid: Vec<Op>,
+}
+
+/// Where a `CASE` that has `then` where `when` holds and else `otherwise` is not NULL, from where those two are not.
+fn valid_of_case(when: &[Op], then: &[Op], otherwise: Vec<Op>) -> Vec<Op> {
+    if then.is_empty() && otherwise.is_empty() {
+        return Vec::new();
+    }
+    if otherwise == NEVER {
+        return if then == NEVER {
+            otherwise
+        } else {
+            both(when.to_vec(), then)
+        };
+    }
+    if then == NEVER {
+        return both([when, &[Op::Not]].concat(), &otherwise);
+    }
+    let or_always = |valid: &[Op]| match valid {
+        [] => vec![Op::Constant(1)],
+        valid => valid.to_vec(),
+    };
+    [&or_always(&otherwise), &or_always(then), when, &[Op::Select][..]].concat()
+}
+
+fn has_case(expr: &BoundExpr) -> bool {
+    matches!(expr.kind, BoundExprKind::Case { .. }) || expr.children().into_iter().any(has_case)
+}
+
+/// A number, with any `CASE`s in it. The GPU computes all of their branches for every row, and wraps where the CPU would
+/// fail, so the caller has to know that those the CPU computes do not overflow.
+fn valued(expr: &BoundExpr, nullable: &[bool], strings: &mut Strings, inputs: &mut Vec<usize>) -> Option<Valued> {
+    let ty = &expr.return_type;
+    match &expr.kind {
+        BoundExprKind::Constant(value) if value.is_null() => Some(Valued {
+            value: NEVER.to_vec(),
+            valid: NEVER.to_vec(),
+        }),
+        BoundExprKind::Case { checks, else_expr } => {
+            let branch = |expr: &BoundExpr, strings: &mut Strings, inputs: &mut Vec<usize>| {
+                let of = &expr.return_type;
+                if of.id() != ty.id() || scale(of) != scale(ty) {
+                    return None;
+                }
+                valued(expr, nullable, strings, inputs)
+            };
+            let mut all = branch(else_expr, strings, inputs)?;
+            for (when, then) in checks.iter().rev() {
+                let then = branch(then, strings, inputs)?;
+                let mut holds = Vec::new();
+                condition(when, nullable, strings, inputs, &mut holds)?;
+                all.value = if all.valid == NEVER {
+                    then.value
+                } else if then.valid == NEVER {
+                    all.value
+                } else {
+                    [&all.value, &then.value, &holds, &[Op::Select][..]].concat()
+                };
+                all.valid = valid_of_case(&holds, &then.valid, all.valid);
+            }
+            Some(all)
+        }
+        BoundExprKind::Cast {
+            child, try_cast: false, ..
+        } if has_case(child) => {
+            let widened = widening(&child.return_type, ty)?;
+            let mut child = valued(child, nullable, strings, inputs)?;
+            child.value.extend(widened);
+            Some(child)
+        }
+        BoundExprKind::Function { function, children, .. } if has_case(expr) => {
+            let op = arithmetic(&function.name, children, ty)?;
+            let mut all = Valued {
+                value: Vec::new(),
+                valid: Vec::new(),
+            };
+            for child in children {
+                let child = valued(child, nullable, strings, inputs)?;
+                all.value.extend(child.value);
+                all.valid = both(all.valid, &child.valid);
+            }
+            all.value.push(op);
+            Some(all)
+        }
+        _ => {
+            let mut value = Vec::new();
+            compile(expr, inputs, &mut value)?;
+            let valid = valid(&value, nullable, inputs)?;
+            Some(Valued { value, valid })
+        }
+    }
+}
+
+/// Where `expr` is not NULL, as in [`Valued::valid`]: a column, a constant or a `CASE` of those. The CPU computes what it
+/// counts, and fails where that does, so other expressions are left to it.
+fn has_value(expr: &BoundExpr, nullable: &[bool], strings: &mut Strings, inputs: &mut Vec<usize>) -> Option<Vec<Op>> {
+    match &expr.kind {
+        BoundExprKind::Constant(value) => Some(if value.is_null() { NEVER.to_vec() } else { Vec::new() }),
+        BoundExprKind::Case { checks, else_expr } => {
+            let mut all = has_value(else_expr, nullable, strings, inputs)?;
+            for (when, then) in checks.iter().rev() {
+                let then = has_value(then, nullable, strings, inputs)?;
+                let mut holds = Vec::new();
+                condition(when, nullable, strings, inputs, &mut holds)?;
+                all = valid_of_case(&holds, &then, all);
+            }
+            Some(all)
+        }
+        BoundExprKind::Reference(_) => Some(vec![match validity_of(expr, nullable, inputs) {
+            Some(valid) => valid,
+            // a string's NULLs are in its dictionary
+            None => {
+                let op = BoundOperator::IsNotNull;
+                let children = vec![expr.clone()];
+                let has_value = BoundExpr::new(BoundExprKind::Operator { op, children }, LogicalType::BOOLEAN);
+                strings.test(&has_value, inputs)?
+            }
+        }]),
+        _ => None,
+    }
+}
+
+/// The sum of `of` where it has a value and `filter` holds, and how many rows those are if not all: places in `sums`.
+fn sum_of_values(of: Valued, filter: &[Op], sums: &mut Vec<Program>) -> (usize, Option<usize>) {
+    let valid = both(of.valid, filter);
+    if valid.is_empty() {
+        return (sum_at(of.value, sums), None);
+    }
+    let sum = [&NEVER[..], &of.value, &valid, &[Op::Select]].concat();
+    (sum_at(sum, sums), Some(sum_at(valid, sums)))
 }
 
 /// The bounds `statistics` know of a column's values, as integers.
@@ -463,25 +683,46 @@ fn bounds(statistics: Option<&[ColumnStatistics]>, column: usize) -> Option<(i64
     bound(&of_column.min).zip(bound(&of_column.max))
 }
 
-/// What to keep the largest of for the `min` or `max` of the column `expr` is, whose values `statistics` say are within
-/// 32 bits. The kernel tells where one is not within what they say.
+/// The bounds of the values of `expr`, a column, a constant or a `CASE` of those; `None` inside for a NULL, which has none.
+fn bounds_of(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Option<Option<(i64, i64)>> {
+    Some(match &expr.kind {
+        BoundExprKind::Reference(column) => Some(bounds(statistics, *column)?),
+        BoundExprKind::Constant(value) if value.is_null() => None,
+        BoundExprKind::Constant(value) => {
+            let value = integer_of(value)?;
+            Some((value, value))
+        }
+        BoundExprKind::Case { checks, else_expr } => {
+            let mut all = bounds_of(else_expr, statistics)?;
+            for (_, then) in checks {
+                all = match (all, bounds_of(then, statistics)?) {
+                    (Some((least, most)), Some((from, to))) => Some((least.min(from), most.max(to))),
+                    (all, then) => all.or(then),
+                };
+            }
+            all
+        }
+        _ => return None,
+    })
+}
+
+/// What to keep the largest of for the `min` or `max` of `expr` in the rows `filter` holds for, if `statistics` say its
+/// values are within 32 bits. The kernel tells where one is not within what they say.
 fn extreme(
     expr: &BoundExpr,
     max: bool,
+    filter: &[Op],
     statistics: Option<&[ColumnStatistics]>,
     nullable: &[bool],
+    strings: &mut Strings,
     inputs: &mut Vec<usize>,
 ) -> Option<(Largest, Distance)> {
-    let BoundExprKind::Reference(column) = expr.kind else {
-        return None;
-    };
-    let (least, most) = bounds(statistics, column)?;
+    let (least, most) = bounds_of(expr, statistics)??;
     if most.checked_sub(least)? >= i64::from(u32::MAX) {
         return None;
     }
-    let mut ops = Vec::new();
-    compile(expr, inputs, &mut ops)?;
-    let valid = valid(&ops, nullable, inputs)?;
+    let Valued { value: mut ops, valid } = valued(expr, nullable, strings, inputs)?;
+    let valid = both(valid, filter);
     let distance = if max {
         ops.extend([Op::Constant(least), Op::Sub]);
         Distance::From(least)
@@ -498,25 +739,25 @@ fn extreme(
     Some((largest, distance))
 }
 
-/// Whether the column `expr` is, or widens, adds up to 64 bits over `rows` rows, by its statistics. The optimizer
-/// proves that of a `sum` (`sum_no_overflow`), but not of an `avg`.
+/// Whether `expr`, a column, a constant, or a widening cast or `CASE` of those, adds up to 64 bits over `rows` rows, by the
+/// columns' statistics. The optimizer proves that of a `sum` (`sum_no_overflow`), but not of an `avg`.
 fn sum_fits(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>, rows: usize) -> bool {
-    let mut inner = expr;
-    while let BoundExprKind::Cast { child, .. } = &inner.kind {
-        inner = child;
+    let fits = |value: i64| i64::try_from(i128::from(value) * rows as i128).is_ok();
+    match &expr.kind {
+        // a cast to more digits after the point would make the values larger
+        BoundExprKind::Cast { child, .. } => {
+            scale(&child.return_type) == scale(&expr.return_type) && sum_fits(child, statistics, rows)
+        }
+        BoundExprKind::Case { checks, else_expr } => {
+            let mut branches = checks.iter().map(|(_, then)| then).chain([&**else_expr]);
+            branches.all(|branch| sum_fits(branch, statistics, rows))
+        }
+        _ => match bounds_of(expr, statistics) {
+            Some(Some((least, most))) => fits(least) && fits(most),
+            Some(None) => true,
+            None => false,
+        },
     }
-    let BoundExprKind::Reference(column) = inner.kind else {
-        return false;
-    };
-    // a cast to more digits after the point would make the values larger
-    if scale(&inner.return_type) != scale(&expr.return_type) {
-        return false;
-    }
-    let of_column = statistics.and_then(|s| s.get(column));
-    let total = |value: &Option<Value>| value.as_ref()?.as_i128()?.checked_mul(rows as i128);
-    of_column
-        .and_then(|s| total(&s.min).zip(total(&s.max)))
-        .is_some_and(|(least, most)| i64::try_from(least).is_ok() && i64::try_from(most).is_ok())
 }
 
 /// The only column `expr` reads, if it reads one.
@@ -773,35 +1014,28 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
     query.filter = (!filter.is_empty()).then_some(Program(filter));
     let mut made = Vec::new();
     for aggregate in aggregates {
-        if aggregate.function.export.is_some()
-            || aggregate.distinct
-            || aggregate.filter.is_some()
-            || !aggregate.order_by.is_empty()
-        {
+        if aggregate.function.export.is_some() || aggregate.distinct || !aggregate.order_by.is_empty() {
             return None;
+        }
+        // none where every row counts
+        let mut filter = Vec::new();
+        if let Some(of) = &aggregate.filter {
+            condition(&of_table(of, below)?, &nullable, &mut strings, &mut inputs, &mut filter)?;
         }
         made.push(
             match (aggregate.function.name.as_str(), aggregate.children.as_slice()) {
-                ("count_star", []) => Aggregate::Rows,
+                ("count_star", []) if filter.is_empty() => Aggregate::Rows,
+                ("count_star", []) => Aggregate::Count(sum_at(filter, &mut query.sums)),
                 ("count", [child]) => {
-                    let child = of_table(child, below)?;
-                    let valid = match validity_of(&child, &nullable, &mut inputs) {
-                        Some(valid) => valid,
-                        // a string's NULLs are in its dictionary
-                        None => {
-                            let op = BoundOperator::IsNotNull;
-                            let children = vec![child];
-                            let has_value =
-                                BoundExpr::new(BoundExprKind::Operator { op, children }, LogicalType::BOOLEAN);
-                            strings.test(&has_value, &mut inputs)?
-                        }
-                    };
-                    Aggregate::Count(sum_at(vec![valid], &mut query.sums))
+                    let valid = has_value(&of_table(child, below)?, &nullable, &mut strings, &mut inputs)?;
+                    match both(valid, &filter) {
+                        valid if valid.is_empty() => Aggregate::Rows,
+                        valid => Aggregate::Count(sum_at(valid, &mut query.sums)),
+                    }
                 }
                 ("sum_no_overflow", [child]) if aggregate.proven_no_overflow => {
-                    let mut ops = Vec::new();
-                    compile(&of_table(child, below)?, &mut inputs, &mut ops)?;
-                    let (sum, values) = sum_of_values(ops, &nullable, &mut inputs, &mut query.sums)?;
+                    let of = valued(&of_table(child, below)?, &nullable, &mut strings, &mut inputs)?;
+                    let (sum, values) = sum_of_values(of, &filter, &mut query.sums);
                     Aggregate::Sum(sum, values)
                 }
                 ("avg" | "mean", [child])
@@ -814,15 +1048,22 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
                     if !sum_fits(&child, statistics.as_deref(), table.row_count()) {
                         return None;
                     }
-                    let mut ops = Vec::new();
-                    operand(&child, &mut inputs, &mut ops)?;
-                    let (sum, values) = sum_of_values(ops, &nullable, &mut inputs, &mut query.sums)?;
+                    let of = valued(&child, &nullable, &mut strings, &mut inputs)?;
+                    let (sum, values) = sum_of_values(of, &filter, &mut query.sums);
                     Aggregate::Average(sum, values, scale(&child.return_type))
                 }
                 ("min" | "max", [child]) => {
                     let child = of_table(child, below)?;
                     let max = aggregate.function.name == "max";
-                    let (largest, distance) = extreme(&child, max, statistics.as_deref(), &nullable, &mut inputs)?;
+                    let (largest, distance) = extreme(
+                        &child,
+                        max,
+                        &filter,
+                        statistics.as_deref(),
+                        &nullable,
+                        &mut strings,
+                        &mut inputs,
+                    )?;
                     let at = query.largest.iter().position(|l| *l == largest).unwrap_or_else(|| {
                         query.largest.push(largest);
                         query.largest.len() - 1

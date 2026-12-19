@@ -129,6 +129,8 @@ pub enum Op {
     Not,
     /// divided by this number above 0, rounded down (only in a [`crate::scan::ScanQuery`])
     DivBy(i64),
+    /// of three operands, the second where the last is not 0, else the first (only in a [`crate::scan::ScanQuery`])
+    Select,
 }
 
 impl Op {
@@ -150,6 +152,7 @@ impl Op {
             Op::Or => 14,
             Op::Not => 15,
             Op::DivBy(_) => 16,
+            Op::Select => 17,
         }
     }
 
@@ -158,6 +161,7 @@ impl Op {
         match self {
             Op::Column(_) | Op::Constant(_) => 0,
             Op::Neg | Op::Not | Op::DivBy(_) => 1,
+            Op::Select => 3,
             _ => 2,
         }
     }
@@ -206,6 +210,11 @@ impl Program {
                 Op::Neg => stack.pop().unwrap_or(0).wrapping_neg(),
                 Op::Not => i64::from(stack.pop().unwrap_or(0) == 0),
                 Op::DivBy(by) => stack.pop().unwrap_or(0).checked_div_euclid(by).unwrap_or(0),
+                Op::Select => {
+                    let mut pop = || stack.pop().unwrap_or(0);
+                    let (chosen, then, otherwise) = (pop(), pop(), pop());
+                    if chosen != 0 { then } else { otherwise }
+                }
                 op => {
                     let b = stack.pop().unwrap_or(0);
                     let a = stack.pop().unwrap_or(0);

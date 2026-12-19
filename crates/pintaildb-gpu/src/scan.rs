@@ -396,6 +396,11 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                 let of = stack.pop().ok_or("an op without operands")?;
                 format!("divided({of}, k[{}], k[{}])", *constants - 2, *constants - 1)
             }
+            Op::Select => {
+                let mut pop = || stack.pop().ok_or("an op without operands");
+                let (chosen, then, otherwise) = (pop()?, pop()?, pop()?);
+                format!("select({otherwise}, {then}, {chosen} != 0)")
+            }
             op => {
                 let b = stack.pop().ok_or("an op without operands")?;
                 let a = stack.pop().ok_or("an op without operands")?;
@@ -412,7 +417,9 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Ne => format!("ulong({a} != {b})"),
                     Op::And => format!("ulong(({a} != 0) & ({b} != 0))"),
                     Op::Or => format!("ulong(({a} != 0) | ({b} != 0))"),
-                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) => unreachable!("handled above"),
+                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) | Op::Select => {
+                        unreachable!("handled above")
+                    }
                 }
             }
         };

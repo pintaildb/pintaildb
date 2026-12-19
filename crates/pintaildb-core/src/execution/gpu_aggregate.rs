@@ -130,11 +130,45 @@ pub(super) fn readable(ty: &LogicalType) -> bool {
 }
 
 /// A constant of a [`readable`] type as the integer the GPU reads it as.
-fn integer_of(value: &Value) -> Option<i64> {
+pub(super) fn integer_of(value: &Value) -> Option<i64> {
     match value.data() {
         ValueData::Bool(value) => Some((*value).into()),
         _ => i64::try_from(value.as_i128()?).ok(),
     }
+}
+
+/// What makes a value of `to` from one of `from`, for a cast between integers and decimals that is never out of range: a
+/// product with a power of ten, or nothing. `None` for other casts.
+pub(super) fn widening(from: &LogicalType, to: &LogicalType) -> Option<Vec<Op>> {
+    let up = scale(to).checked_sub(scale(from))?;
+    let factor = 10i128.pow(up);
+    let most = match from.id() {
+        LogicalTypeId::Boolean => 1,
+        _ => magnitude(from)?,
+    };
+    if most.checked_mul(factor)? > magnitude(to)? {
+        return None;
+    }
+    Some(if up > 0 {
+        vec![Op::Constant(i64::try_from(factor).ok()?), Op::Mul]
+    } else {
+        Vec::new()
+    })
+}
+
+/// The op that the function `name` of `children` is, if it is arithmetic on integers and decimals that gives a `ty`.
+pub(super) fn arithmetic(name: &str, children: &[BoundExpr], ty: &LogicalType) -> Option<Op> {
+    magnitude(ty)?;
+    if children.iter().any(|c| magnitude(&c.return_type).is_none()) {
+        return None;
+    }
+    Some(match (name, children.len()) {
+        ("-", 1) => Op::Neg,
+        ("+", 2) if children.iter().all(|c| scale(&c.return_type) == scale(ty)) => Op::Add,
+        ("-", 2) if children.iter().all(|c| scale(&c.return_type) == scale(ty)) => Op::Sub,
+        ("*", 2) if scale(&children[0].return_type) + scale(&children[1].return_type) == scale(ty) => Op::Mul,
+        _ => return None,
+    })
 }
 
 /// `expr` as ops on the inputs (`Op::Column(i)` is `inputs[i]`), or `None` where the GPU can't compute it as the CPU
@@ -164,35 +198,12 @@ pub(super) fn compile(expr: &BoundExpr, inputs: &mut Vec<usize>, ops: &mut Vec<O
         BoundExprKind::Cast {
             child, try_cast: false, ..
         } => {
-            // a widening cast between integers and decimals: scaled up by a power of ten, never out of range
-            let from = &child.return_type;
-            let up = scale(ty).checked_sub(scale(from))?;
-            let factor = 10i128.pow(up);
-            let most = match from.id() {
-                LogicalTypeId::Boolean => 1,
-                _ => magnitude(from)?,
-            };
-            if most.checked_mul(factor)? > magnitude(ty)? {
-                return None;
-            }
+            let widened = widening(&child.return_type, ty)?;
             compile(child, inputs, ops)?;
-            if up > 0 {
-                ops.push(Op::Constant(i64::try_from(factor).ok()?));
-                ops.push(Op::Mul);
-            }
+            ops.extend(widened);
         }
         BoundExprKind::Function { function, children, .. } => {
-            magnitude(ty)?;
-            if children.iter().any(|c| magnitude(&c.return_type).is_none()) {
-                return None;
-            }
-            let op = match (function.name.as_str(), children.len()) {
-                ("-", 1) => Op::Neg,
-                ("+", 2) if children.iter().all(|c| scale(&c.return_type) == scale(ty)) => Op::Add,
-                ("-", 2) if children.iter().all(|c| scale(&c.return_type) == scale(ty)) => Op::Sub,
-                ("*", 2) if scale(&children[0].return_type) + scale(&children[1].return_type) == scale(ty) => Op::Mul,
-                _ => return None,
-            };
+            let op = arithmetic(&function.name, children, ty)?;
             for child in children {
                 compile(child, inputs, ops)?;
             }

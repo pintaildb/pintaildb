@@ -93,6 +93,10 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                 *constants += 2;
                 format!("divided({}, k[{}], k[{}])", pop()?, *constants - 2, *constants - 1)
             }
+            Op::Select => {
+                let (chosen, then, otherwise) = (pop()?, pop()?, pop()?);
+                format!("select({otherwise}, {then}, {chosen} != 0lu)")
+            }
             op => {
                 let (b, a) = (pop()?, pop()?);
                 let compare = |sign: &str| truth(format!("bitcast<i64>({a}) {sign} bitcast<i64>({b})"));
@@ -108,7 +112,9 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Ne => truth(format!("{a} != {b}")),
                     Op::And => truth(format!("({a} != 0lu) & ({b} != 0lu)")),
                     Op::Or => truth(format!("({a} != 0lu) | ({b} != 0lu)")),
-                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) => unreachable!("handled above"),
+                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) | Op::Select => {
+                        unreachable!("handled above")
+                    }
                 }
             }
         };

@@ -828,3 +828,105 @@ fn gpu_reads_more_types() {
     drop(context);
     let _ = std::fs::remove_file(&path);
 }
+
+/// `FILTER`, and `CASE` in what is aggregated.
+#[test]
+fn gpu_adds_up_by_conditions() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-conditions-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TABLE t AS SELECT i, (hash(i) % 2001)::INTEGER - 1000 AS v, i % 4 AS g, \
+                 CASE WHEN hash(i, 1) % 5 > 0 THEN (hash(i, 2) % 100)::INTEGER END AS n, \
+                 ((hash(i, 3) % 100000) / 100)::DECIMAL(12, 2) AS price, ((hash(i, 4) % 11) / 100)::DECIMAL(4, 2) AS off, \
+                 'mode ' || (hash(i, 5) % 7) AS mode, \
+                 CASE WHEN hash(i, 6) % 6 > 0 THEN 'kind ' || (hash(i, 6) % 4) END AS kind, \
+                 hash(i, 7) % 3 = 0 AS b, CASE WHEN hash(i, 8) % 7 > 0 THEN hash(i, 8) % 2 = 0 END AS nb, \
+                 DATE '2020-01-01' + (hash(i, 9) % 900)::INTEGER AS d, 9000000000000000 + i AS large, \
+                 'name ' || (hash(i, 10) % 3000) AS name \
+             FROM range(400123) r(i)",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let queries = [
+        "SELECT sum(v) FILTER (WHERE b), count(*) FILTER (WHERE b), count(*) FROM t",
+        "SELECT sum(n) FILTER (WHERE nb), count(n) FILTER (WHERE nb), count(*) FILTER (WHERE NOT nb) FROM t",
+        "SELECT g, sum(v) FILTER (WHERE mode = 'mode 3'), avg(n) FILTER (WHERE v > 0 OR kind IS NULL) FROM t GROUP BY g",
+        "SELECT g, min(v) FILTER (WHERE b), max(n) FILTER (WHERE mode LIKE '%2'), max(d) FILTER (WHERE v < 0) FROM t GROUP BY g",
+        // no rows left: NULL and 0
+        "SELECT g, sum(v) FILTER (WHERE v > 5000 + g), min(v) FILTER (WHERE mode = 'x' AND n = v), count(*) FILTER (WHERE n > v + 0 AND v > 990) FROM t WHERE g <> 2 GROUP BY g",
+        "SELECT mode, sum(v) FILTER (WHERE g = 1 AND n = 1 AND v = 1), count(kind) FILTER (WHERE g = 1) FROM t GROUP BY mode",
+        "SELECT sum(CASE WHEN b THEN v ELSE 0 END), sum(CASE WHEN b THEN v END), sum(CASE WHEN b THEN 1 ELSE 0 END) FROM t",
+        "SELECT sum(CASE WHEN nb THEN n ELSE v END), sum(CASE WHEN n > 50 THEN n WHEN n IS NULL THEN -1 ELSE v END) FROM t",
+        "SELECT g, sum(CASE mode WHEN 'mode 1' THEN 1 WHEN 'mode 2' THEN 20 WHEN 'mode 3' THEN NULL ELSE n END) FROM t GROUP BY g",
+        "SELECT sum(CASE WHEN mode LIKE '%1' THEN price * (1 - off) ELSE 0 END), sum(price * (1 - off)) FROM t",
+        "SELECT 100.00 * sum(CASE WHEN mode < 'mode 3' THEN price * (1 - off) ELSE 0 END) / sum(price) FROM t WHERE v < 700",
+        "SELECT sum(v * CASE WHEN b THEN 2 WHEN nb THEN n END), sum(-(CASE WHEN b THEN n ELSE v END)) FROM t",
+        "SELECT sum((CASE WHEN b THEN v ELSE n END)::BIGINT), avg(CASE WHEN b THEN v ELSE n END), avg(CASE WHEN nb THEN n END) FROM t",
+        "SELECT avg(CASE WHEN b THEN price ELSE 0 END), avg(price) FILTER (WHERE d < DATE '2021-01-01') FROM t",
+        "SELECT count(CASE WHEN b THEN 1 END), count(CASE WHEN nb THEN n ELSE 3 END), count(CASE WHEN v > 3 THEN kind END), count(CASE WHEN b THEN 1 ELSE 2 END) FROM t",
+        "SELECT g, min(CASE WHEN b THEN v END), max(CASE WHEN b THEN v ELSE -5000 END), max(CASE WHEN nb THEN n ELSE 1234 END) FROM t GROUP BY g",
+        "SELECT min(CASE WHEN v > 5000 - g THEN d END), max(CASE WHEN g = 1 THEN d END) FROM t WHERE v + 0 < 2000 OR b",
+        "SELECT sum(CASE WHEN n NOT IN (3, 5, 70) THEN v ELSE 7 END), sum(v) FILTER (WHERE g IN (0, 3)) FROM t",
+        "SELECT count(*) FILTER (WHERE NOT (v > 5 AND n < 50)), count(*) FILTER (WHERE NOT (n BETWEEN 10 AND 20 OR nb)) FROM t",
+        "SELECT count(*) FILTER (WHERE NOT (n IS NULL OR v <> 3)), count(*) FILTER (WHERE n NOT BETWEEN 10 AND 90) FROM t",
+        "SELECT sum(CASE WHEN b THEN CASE WHEN nb THEN v ELSE n END WHEN g = 3 THEN CASE WHEN n > 9 THEN NULL ELSE 4 END ELSE v END) FROM t",
+        "SELECT i // 2 AS k, sum(v) FILTER (WHERE b), count(CASE WHEN nb THEN 1 END) FROM t GROUP BY k",
+        "SELECT i, sum(CASE WHEN b THEN v END) AS s FROM t WHERE n > 98 GROUP BY i",
+        "SELECT d, sum(v) FILTER (WHERE mode = 'mode 4'), max(v) FILTER (WHERE nb) FROM t GROUP BY d",
+    ];
+    // some are the CPU's: arithmetic that overflows or may, strings of too many values, conditions that fail
+    let others = [
+        "SELECT sum(CASE WHEN b THEN large * large ELSE 0 END) FROM t WHERE i < 0",
+        "SELECT sum(large * 1000) FILTER (WHERE i < 5) FROM t",
+        "SELECT sum(v) FILTER (WHERE name = 'name 7'), sum(CASE WHEN name < 'name 2' THEN 1 ELSE 0 END) FROM t",
+        "SELECT sum(CASE WHEN kind IS NULL THEN 0 WHEN mode[6:]::INTEGER > 3 THEN v END) FROM t",
+        "SELECT sum(CASE WHEN mode = 'mode 1' THEN mode[6:]::INTEGER ELSE 0 END) FROM t",
+        "SELECT sum(CASE WHEN v <> 0 THEN 1000 // v ELSE 0 END), count(CASE WHEN b THEN v * 5 END) FROM t",
+        "SELECT sum(DISTINCT v) FILTER (WHERE b), sum(n + 1) FILTER (WHERE b) FROM t",
+        "SELECT sum(b::INTEGER), sum((v > 3)::INTEGER), max(CASE WHEN b THEN large ELSE 0 END) FROM t",
+        "SELECT sum(CASE WHEN n IS NOT DISTINCT FROM v THEN 1 ELSE 0 END), min(CASE WHEN b THEN mode END) FROM t",
+        "SELECT mode, kind, sum(CASE WHEN b THEN NULL::INTEGER END), max(CASE WHEN b THEN NULL::INTEGER END) FROM t GROUP BY ALL",
+    ];
+    let has_gpu = gpu_name().is_ok();
+    let mut not_on_gpu = Vec::new();
+    for changed in [false, true] {
+        if changed {
+            for sql in [
+                "UPDATE t SET mode = 'mode 9', nb = NOT nb, v = v + 1 WHERE i % 5000 = 7",
+                "DELETE FROM t WHERE i BETWEEN 200000 AND 210000",
+                "INSERT INTO t SELECT * FROM t WHERE i < 3000",
+            ] {
+                context.query(sql).unwrap();
+            }
+        }
+        for (at, sql) in queries.iter().chain(&others).enumerate() {
+            gpu(&mut context, "off");
+            let cpu = rows(&mut context, sql);
+            gpu(&mut context, "force");
+            assert!(rows(&mut context, sql) == cpu, "changed: {changed}: {sql}");
+            if has_gpu && !changed {
+                let analyzed = explain(&mut context, &format!("ANALYZE {sql}"));
+                if at >= queries.len() {
+                    eprintln!("GPU scan: {}: {sql}", analyzed.contains("GPU Time"));
+                } else if !analyzed.contains("GPU Time") {
+                    not_on_gpu.push(format!("{sql}: {analyzed}"));
+                }
+            }
+        }
+    }
+    // a product that overflows in a branch that is taken
+    gpu(&mut context, "force");
+    assert!(
+        context
+            .query("SELECT sum(CASE WHEN b THEN large * large ELSE 0 END) FROM t")
+            .is_err()
+    );
+    assert!(not_on_gpu.is_empty(), "{}", not_on_gpu.join("\n"));
+    drop(context);
+    let _ = std::fs::remove_file(&path);
+}
