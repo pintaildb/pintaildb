@@ -171,6 +171,8 @@
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
   x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 38% less
   time (phases 728, 730).
+- `ORDER BY` fetches the values of the sorted rows ahead of reading them. On x86-64 Linux, sorts of TPC-H `lineitem` at
+  SF1 take 23 to 38% less time on one thread and 6 to 9% less on 8; at SF10 on 8 threads, 2 to 5% less (phase 745).
 - Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
   variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
   `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
