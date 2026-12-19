@@ -24,8 +24,13 @@ PintailDB Notebook on sales.db
 Press Ctrl+C to stop.
 ```
 
-Keep the terminal open while you work. Ctrl+C stops the notebook. When you start it again, it prints a new link
-with a new token. A page still open from before tells you so: paste the new link into it, and it keeps the edits it
+Keep the terminal open while you work. Closing the browser tab leaves the server running, so you can open the link
+again. To stop it, press Ctrl+C in the terminal, or choose **Stop the notebook server…** in the notebook's **⋯** menu
+(or in Commands, Ctrl/⌘+K). The page asks first, saves the open notebook, and then stops the server for every page open
+on it, with the queries still running. If others use your notebook too, over a forwarded port say, start it with
+`--no-stop`: then only Ctrl+C in the terminal stops it.
+
+When you start the notebook again, it prints a new link with a new token. A page still open from before tells you so: paste the new link into it, and it keeps the edits it
 had not saved yet.
 
 When you give a data file (CSV, Parquet or JSON) in place of a database, the notebook opens a database in memory
@@ -61,6 +66,7 @@ In a program, `pintaildb.notebook("sales.db")` or `con.notebook()` starts it in 
 | `--port N` | the port to listen on, on 127.0.0.1 (default 8765; a free one when that is taken) |
 | `--no-browser` | print the link, but don't open a browser |
 | `--read-only` | open the database read-only |
+| `--no-stop` | don't let the page stop the server: only Ctrl+C in the terminal does |
 | `--run` | run the notebook's cells here, with no browser, and stop (see [Run a notebook from the command line](#run-a-notebook-from-the-command-line)) |
 | `--set NAME=VALUE` | with `--run`: the value of input `$NAME` |
 | `--set-file FILE` | with `--run`: the inputs' values from a JSON object; `--set` overrides it |
@@ -824,6 +830,7 @@ What differs from the notebook on your own machine:
 
 - the database's limits and file sandbox apply: without the server's `external_access = true`, exports to a file and
   dropped data files are refused;
+- nobody can stop the server from the page: **Log out** ends only your own session;
 - the Connections section is not there: the server's operator sets up the credentials for remote data;
 - `--run`, `diff` and `schedule` are commands of your own machine, on a copy of the folder.
 

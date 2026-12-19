@@ -7,8 +7,8 @@ use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 use std::path::PathBuf;
 
-/// A notebook being served on this machine. It goes on until `stop()` or the end of the program, also when nothing
-/// refers to this object any more.
+/// A notebook being served on this machine. It goes on until `stop()`, the page's own Stop or the end of the
+/// program, also when nothing refers to this object any more.
 #[pyclass(frozen, module = "pintaildb", name = "Notebook")]
 pub struct PyNotebook {
     server: Server,
@@ -60,7 +60,8 @@ impl PyNotebook {
         self.until_ended(py)
     }
 
-    /// Waits until the notebook is stopped, by `stop()` from another thread or by Ctrl+C, which stops it.
+    /// Waits until the notebook is stopped, by `stop()` from another thread, from its page, or by Ctrl+C,
+    /// which stops it.
     fn wait(&self, py: Python<'_>) -> PyResult<()> {
         match self.until_ended(py) {
             Err(signal) if signal.is_instance_of::<PyKeyboardInterrupt>(py) => self.stop(py),

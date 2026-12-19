@@ -20,11 +20,17 @@ async fn start() -> SocketAddr {
 
 /// Sends a GET and returns the status code and the body.
 async fn get(address: SocketAddr, path: &str, host: &str, token: Option<&str>) -> (u16, String) {
+    send(address, "GET", path, host, token).await
+}
+
+/// Sends a request with no body and returns the status code and the body.
+async fn send(address: SocketAddr, method: &str, path: &str, host: &str, token: Option<&str>) -> (u16, String) {
     let mut stream = TcpStream::connect(address).await.unwrap();
     let auth = token
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n");
+    let request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
@@ -94,4 +100,49 @@ fn a_background_server_lets_go_of_its_database() {
     assert_eq!(Arc::strong_count(&database), 1);
     let refused = Server::on(database, Some("sales.db".into()), Some(&dir), 0);
     assert!(refused.is_err_and(|e| e.to_string().contains("not a notebook")));
+}
+
+/// The page stops the server it was given the token of, and nobody without the token does.
+#[test]
+fn the_page_stops_a_server_that_lets_it() {
+    let server = Server::on(
+        Arc::new(Database::open_in_memory().unwrap()),
+        None,
+        Some(&std::env::temp_dir()),
+        0,
+    )
+    .unwrap();
+    let (host, token) = server
+        .url()
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once("/?token=")
+        .unwrap();
+    let address: SocketAddr = host.parse().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let info = runtime.block_on(get(address, "/api/info", host, Some(token))).1;
+    assert!(info.contains("\"can_stop\":true"), "{info}");
+    assert_eq!(runtime.block_on(send(address, "POST", "/api/stop", host, None)).0, 401);
+    assert_eq!(runtime.block_on(get(address, "/api/stop", host, Some(token))).0, 405);
+    assert!(!server.wait(std::time::Duration::from_millis(200)));
+    assert_eq!(
+        runtime
+            .block_on(send(address, "POST", "/api/stop", host, Some(token)))
+            .0,
+        202
+    );
+    assert!(server.wait(std::time::Duration::from_secs(20)));
+}
+
+/// An app that nobody said the page may stop (as with `--no-stop`) refuses, and goes on.
+#[tokio::test]
+async fn a_server_that_may_not_be_stopped_refuses() {
+    let address = start().await;
+    let host = format!("127.0.0.1:{}", address.port());
+    let info = get(address, "/api/info", &host, Some(TOKEN)).await.1;
+    assert!(info.contains("\"can_stop\":false"), "{info}");
+    let (status, body) = send(address, "POST", "/api/stop", &host, Some(TOKEN)).await;
+    assert_eq!(status, 403);
+    assert!(body.contains("--no-stop"), "{body}");
+    assert_eq!(get(address, "/api/info", &host, Some(TOKEN)).await.0, 200);
 }
