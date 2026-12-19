@@ -118,6 +118,10 @@
 
 ### Performance
 
+- TIMESTAMP and TIMESTAMPTZ columns stored in microseconds are read from Parquet files by PintailDB's own decoder.
+  One such column in a query sent the whole scan to the slower Arrow reader. And where a filter keeps no row of a
+  batch, the other columns' pages are now passed over without decompressing them, in every codec. A `SELECT *` that
+  keeps a few rows of a year of New York taxi trips takes about half the time it took.
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
