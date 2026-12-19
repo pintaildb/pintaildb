@@ -141,6 +141,8 @@
   each row, which one thread did (phase 798).
 - The sort of a window's rows keeps all threads busy from its start, where the keys are short, and `count` of a column
   without NULLs no longer copies the column (phase 798).
+- Rows that arrive in the opposite order of a window, as with `ORDER BY id DESC` over a table filled by `id`, are not
+  sorted: the window reads them from the last to the first (phase 798).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).

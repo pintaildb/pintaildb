@@ -399,3 +399,41 @@ fn constant_offsets_are_those_of_a_column() {
         assert!(error.contains(problem), "{error}");
     }
 }
+
+/// Rows that come in the opposite order of their window leave from the last to the first, each with its own columns.
+#[test]
+fn rows_leave_in_the_opposite_order() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i, 'row ' || i AS s, CASE WHEN i % 5 > 0 THEN i END AS m FROM range(50000) r(i)",
+        )
+        .unwrap();
+    for threads in [1, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        // as a table has them, and in chunks of uneven sizes
+        for (from, count) in [("t", 50_000), ("t WHERE hash(i) % 3 > 0", 0), ("t WHERE i = 7", 1)] {
+            let sql = format!(
+                "SELECT i, s, m, row_number() OVER (ORDER BY i DESC) AS down, row_number() OVER (ORDER BY i) AS up,
+                    lag(s) OVER (ORDER BY i DESC) AS before FROM {from}"
+            );
+            let left = rows(&mut connection, &format!("SELECT i FROM ({sql}) LIMIT 5"));
+            assert!(
+                left.is_sorted_by(|a, b| a.parse::<u32>().unwrap() > b.parse().unwrap()),
+                "{left:?}"
+            );
+            let check = format!(
+                "SELECT count(*) || ' ' || count(*) FILTER (
+                    s = 'row ' || i AND m IS NOT DISTINCT FROM CASE WHEN i % 5 > 0 THEN i END
+                    AND up + down = (SELECT count(*) + 1 FROM {from})
+                    AND up = (c.rank) AND before IS NOT DISTINCT FROM c.next)
+                 FROM ({sql}) JOIN (SELECT i, count(*) OVER (ORDER BY i, s) AS rank,
+                    lead(s) OVER (ORDER BY i, s) AS next FROM (FROM {from} ORDER BY hash(i))) c USING (i)"
+            );
+            let result = rows(&mut connection, &check).remove(0);
+            let (all, right) = result.split_once(' ').unwrap();
+            assert_eq!(all, right, "{from} {threads}");
+            assert!(count == 0 || all == count.to_string(), "{from} {threads}: {all}");
+        }
+    }
+}

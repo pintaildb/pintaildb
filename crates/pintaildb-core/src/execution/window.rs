@@ -64,6 +64,8 @@ enum Input {
     Columns(Vec<Vector>),
     /// the rows as they came, which is their order, and the position of the first of each chunk
     Chunks(Arc<Vec<DataChunk>>, Vec<usize>),
+    /// the same of rows in the opposite order: the chunks from the last to the first, whose rows are to be turned around
+    Backwards(Vec<DataChunk>, Vec<usize>),
 }
 
 impl Output {
@@ -72,6 +74,7 @@ impl Output {
         match &self.input {
             Input::Columns(_) => self.order.rows.len().div_ceil(STANDARD_VECTOR_SIZE),
             Input::Chunks(chunks, _) => chunks.len(),
+            Input::Backwards(chunks, _) => chunks.len(),
         }
     }
 
@@ -82,11 +85,12 @@ impl Output {
         }
         let first = match &self.input {
             Input::Columns(_) => batch * STANDARD_VECTOR_SIZE,
-            Input::Chunks(_, starts) => starts[batch],
+            Input::Chunks(_, starts) | Input::Backwards(_, starts) => starts[batch],
         };
         let count = match &self.input {
             Input::Columns(_) => STANDARD_VECTOR_SIZE.min(self.order.rows.len() - first),
             Input::Chunks(chunks, _) => chunks[batch].len(),
+            Input::Backwards(chunks, _) => chunks[batch].len(),
         };
         let rows = &self.order.rows[first..first + count];
         let sliced = |column: &Vector, sel: &SelectionVector| {
@@ -103,6 +107,13 @@ impl Output {
                 let chunk = &chunks[batch];
                 (0..chunk.column_count())
                     .map(|column| chunk.column(column).clone())
+                    .collect()
+            }
+            Input::Backwards(chunks, _) => {
+                let chunk = &chunks[batch];
+                let sel = SelectionVector::from_vec((0..count as u32).rev().collect());
+                (0..chunk.column_count())
+                    .map(|column| sliced(chunk.column(column), &sel))
                     .collect()
             }
         };
@@ -458,14 +469,22 @@ impl PhysicalOperator for PhysicalWindow {
         let first_order = first_order.expect("a window operator has windows");
         // the columns of the input, then the results
         let width = self.types.len() - self.windows.len();
-        let input = if first_order.in_order && !chunks.iter().any(|chunk| chunk.len() == 0) {
+        let starts_of = |chunks: &[DataChunk]| {
             let mut starts = Vec::with_capacity(chunks.len());
             let mut first = 0;
-            for chunk in chunks.iter() {
+            for chunk in chunks {
                 starts.push(first);
                 first += chunk.len();
             }
-            Input::Chunks(chunks.clone(), starts)
+            starts
+        };
+        let has_empty = chunks.iter().any(|chunk| chunk.len() == 0);
+        let input = if first_order.in_order && !has_empty {
+            Input::Chunks(chunks.clone(), starts_of(&chunks))
+        } else if first_order.backwards && !has_empty {
+            let chunks: Vec<DataChunk> = chunks.iter().rev().cloned().collect();
+            let starts = starts_of(&chunks);
+            Input::Backwards(chunks, starts)
         } else {
             let columns = self.types[..width].iter().enumerate().map(|(column, ty)| {
                 let pieces = chunks
@@ -737,6 +756,8 @@ struct Sorted {
     rows: Vec<usize>,
     /// whether each row is at its own position
     in_order: bool,
+    /// whether the rows are from the last to the first
+    backwards: bool,
     /// the sort keys of the order, by row; none where [`in_order::sorted`] needed none
     order_keys: SortKeys,
     /// the positions, in parts of whole partitions
@@ -973,6 +994,7 @@ impl Sorted {
         Ok(Self {
             rows,
             in_order,
+            backwards: false,
             order_keys: keys,
             parts,
         })
