@@ -10226,6 +10226,63 @@ mod tests {
         assert_eq!(shared.rows_of(130, 0), Vec::<u32>::new());
     }
 
+    /// A thread that has its states by slot joins one that ran out of memory and spilled, or one that never got that
+    /// far: every group comes out once, with the rows of both.
+    #[test]
+    fn threads_by_slot_join_those_that_look_groups_up() {
+        const GROUPS: i64 = 50_000;
+        for spills in [true, false] {
+            let types = vec![LogicalType::BIGINT, LogicalType::BIGINT];
+            let column = |i: usize| BoundExpr::new(BoundExprKind::Reference(i), LogicalType::BIGINT);
+            let count = crate::function::BuiltinFunctions::get()
+                .aggregate("count_star")
+                .and_then(|set| crate::function::binder::bind_aggregate_function(set, Vec::new(), None, false).ok())
+                .expect("count(*) binds");
+            let scan = PhysicalDummyScan { types: types.clone() };
+            let mut aggregate =
+                PhysicalAggregate::new(types, vec![column(0)], vec![count], &[], &[], vec![Box::new(scan)]);
+            aggregate.dense = Some(vec![PerfectHashGroup { min: 0, bits: 16 }]);
+            let sink = |local: &mut LocalSinkState, rows: std::ops::Range<i64>| {
+                for start in rows.step_by(STANDARD_VECTOR_SIZE) {
+                    let key = |i: usize| (start + i as i64) * 7919 % GROUPS;
+                    let keys = Vector::from_fn::<i64>(LogicalType::BIGINT, STANDARD_VECTOR_SIZE, key);
+                    let chunk = DataChunk::from_columns(vec![keys.clone(), keys], STANDARD_VECTOR_SIZE);
+                    aggregate.sink_local(local, 0, &chunk).unwrap();
+                }
+            };
+            let rows = (200 * STANDARD_VECTOR_SIZE) as i64;
+            let state = |local: &LocalSinkState, by_slot: bool| {
+                let states: &Vec<AggregateSinkState> = local.downcast_ref().expect("aggregate local state");
+                assert_eq!(states[0].slots.is_some(), by_slot);
+            };
+            let (mut dense, mut other) = (aggregate.local_sink_state(), aggregate.local_sink_state());
+            sink(&mut dense, 0..rows);
+            state(&dense, true);
+            let few = (2 * STANDARD_VECTOR_SIZE) as i64;
+            sink(&mut other, 0..few);
+            if spills {
+                let states: &mut Vec<AggregateSinkState> = other.downcast_mut().expect("aggregate local state");
+                states[0].full = true;
+                sink(&mut other, few..rows);
+            }
+            state(&other, false);
+            aggregate.combine_local(dense).unwrap();
+            aggregate.combine_local(other).unwrap();
+            aggregate.finalize().unwrap();
+            let (mut groups, mut total) = (std::collections::HashSet::new(), 0);
+            let mut source = aggregate.source_state();
+            while let Some(chunk) = aggregate.get_data(&mut source).unwrap() {
+                for row in 0..chunk.len() {
+                    let value = |column: usize| chunk.column(column).get_value(row).as_i128().unwrap();
+                    assert!(groups.insert(value(0)), "a group twice");
+                    total += value(1);
+                }
+            }
+            assert_eq!(groups.len() as i64, GROUPS);
+            assert_eq!(total as i64, rows + if spills { rows } else { few });
+        }
+    }
+
     /// One pass gives each row its slot and counts it; a chunk with a value outside the ranges has no slots, and
     /// counts none of its rows.
     #[test]
