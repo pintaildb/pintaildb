@@ -6,6 +6,7 @@
 //! `TextTreeRenderer` (in [`text_tree_renderer`]) or as JSON. A physical plan takes its details from the logical plan it came from, whose
 //! expressions still have their names.
 
+use pintaildb_common::file_system::HttpCounters;
 use pintaildb_common::sort_key::OrderType;
 use pintaildb_core::execution::physical::PhysicalOperator;
 use pintaildb_core::optimizer::join_order::PlanEstimate;
@@ -15,6 +16,7 @@ use pintaildb_core::planner::expression::{BoundAggregate, BoundExpr, BoundWindow
 use pintaildb_core::planner::logical::{
     BoundOrderByNode, JoinAlgorithm, JoinCondition, LogicalOperator, LogicalOperatorKind as K,
 };
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::text_tree_renderer::{self, TextTreeConfig, TreeNode, split_lines, strip_outer_parens};
 
@@ -1157,6 +1159,54 @@ pub(super) fn physical_tree(
             )],
         };
     }
+    // a DISTINCT ON runs as a grouping that keeps each group's first row, under a projection that takes the
+    // packed columns apart where there are several: both come from the one logical DISTINCT
+    if let Some(
+        distinct @ LogicalOperator {
+            kind: K::Distinct { .. },
+            children: logical_children,
+            ..
+        },
+    ) = logical
+        && logical_children.len() == 1
+    {
+        let unpacked = op.name() == "PROJECTION" && children.len() == 1 && children[0].name() == "HASH_GROUP_BY";
+        let group: Option<&dyn PhysicalOperator> = if unpacked {
+            Some(children[0].as_ref())
+        } else if op.name() == "HASH_GROUP_BY" {
+            Some(op)
+        } else {
+            None
+        };
+        if let Some(group) = group
+            && group.children().len() == 1
+        {
+            let estimate = estimate.filter(|e| e.children.len() == 1);
+            let grouped = ExplainNode {
+                name: group.name().to_string(),
+                info: operator_info(distinct, true),
+                estimate: estimate.map(|e| e.cardinality),
+                rows: analyzed_rows(group),
+                children: vec![physical_tree(
+                    group.children()[0].as_ref(),
+                    Some(&logical_children[0]),
+                    estimate.map(|e| &e.children[0]),
+                    analyze,
+                )],
+            };
+            if !unpacked {
+                return grouped;
+            }
+            let references = (0..op.types().len()).map(|i| format!("#{i}"));
+            return ExplainNode {
+                name: op.name().to_string(),
+                info: vec![("Projections".to_string(), lines(references))],
+                estimate: estimate.map(|e| e.cardinality),
+                rows: analyzed_rows(op),
+                children: vec![grouped],
+            };
+        }
+    }
     // `CreatePlan(LogicalSample)` puts a LIMIT over a SYSTEM sample of rows
     if let Some(LogicalOperator {
         kind: K::Sample { options },
@@ -1496,6 +1546,46 @@ fn render_yaml_node(node: &ExplainNode, indent: usize, out: &mut String) {
 /// How EXPLAIN shows a plan: `format` is that of the statement, and `upper` is `operator_casing`.
 pub(super) fn render(node: &ExplainNode, format: &str, upper: bool) -> String {
     render_with_query(node, format, upper, None)
+}
+
+/// `HTTPState::WriteProfilingInformation`.
+pub(super) fn httpfs_box(counters: &HttpCounters) -> String {
+    let mut lines = request_lines(counters);
+    lines.push(format!("#DELETE: {}", counters.delete.load(Relaxed)));
+    // the client never sends one
+    lines.push("#OPTIONS: 0".to_string());
+    http_box("HTTPFS HTTP Stats", lines)
+}
+
+/// `AzureHTTPState::WriteProfilingInformation`.
+pub(super) fn azure_http_box(counters: &HttpCounters) -> String {
+    http_box("Azure HTTP Stats", request_lines(counters))
+}
+
+/// What the two boxes both say.
+fn request_lines(counters: &HttpCounters) -> Vec<String> {
+    let bytes = |counter: &AtomicU64| pintaildb_common::string_util::bytes_to_human_readable(counter.load(Relaxed));
+    vec![
+        format!("in: {}", bytes(&counters.bytes_received)),
+        format!("out: {}", bytes(&counters.bytes_sent)),
+        format!("#HEAD: {}", counters.head.load(Relaxed)),
+        format!("#GET: {}", counters.get.load(Relaxed)),
+        format!("#PUT: {}", counters.put.load(Relaxed)),
+        format!("#POST: {}", counters.post.load(Relaxed)),
+    ]
+}
+
+/// The box of a file system's requests, above the `Summary` one.
+fn http_box(title: &str, lines: Vec<String>) -> String {
+    const WIDTH: usize = 35;
+    let mut text = format!("┌{0}┐\n│┌{1}┐│\n", "─".repeat(WIDTH + 2), "─".repeat(WIDTH));
+    for line in [title.to_string(), String::new()].into_iter().chain(lines) {
+        // `QueryProfiler::DrawPadded`: the odd space is on the left
+        let right = (WIDTH - line.len()) / 2;
+        let left = WIDTH - line.len() - right;
+        text += &format!("││{}{line}{}││\n", " ".repeat(left), " ".repeat(right));
+    }
+    text + &format!("│└{1}┘│\n└{0}┘\n", "─".repeat(WIDTH + 2), "─".repeat(WIDTH))
 }
 
 /// The `Summary` box `QueryProfiler::RenderQueryTree` puts above the operator tree.

@@ -11,8 +11,76 @@ pub const REGISTER: &str = "pintaildb.register";
 pub const HEARTBEAT: &str = "pintaildb.heartbeat";
 /// The action that runs a worker's share of a cut: [`Run`], answered by [`Outcome`] once it has ended.
 pub const RUN: &str = "pintaildb.run";
-/// the action the coordinator calls a worker with before it takes it: without a body, and an empty answer
-pub const PING: &str = "ping";
+/// The action the coordinator calls a worker with before it takes it: without a body, and an empty answer
+pub const PING: &str = "pintaildb.ping";
+/// The action that asks a worker what it finds of remote files: [`Look`], answered by [`Looked`].
+pub const LOOK: &str = "pintaildb.look";
+
+/// The action that gives a worker rights for a run it has in place of those that end: [`Renew`], with an empty answer.
+pub const RENEW: &str = "pintaildb.renew";
+
+/// The right to read a remote file: URLs that are good for a while. They are secrets.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct Grant {
+    /// the file, as the query names it
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub get: String,
+    /// what a HEAD goes to, or nothing where that is the same
+    #[prost(string, tag = "3")]
+    pub head: String,
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// New rights for a run.
+#[derive(Clone, PartialEq, Message)]
+pub struct Renew {
+    #[prost(fixed64, tag = "1")]
+    pub coordinator: u64,
+    #[prost(uint64, tag = "2")]
+    pub run: u64,
+    #[prost(message, repeated, tag = "3")]
+    pub grants: Vec<Grant>,
+}
+
+/// Remote files for a worker to open.
+#[derive(Clone, PartialEq, Message)]
+pub struct Look {
+    #[prost(message, repeated, tag = "1")]
+    pub grants: Vec<Grant>,
+}
+
+/// What a worker found, for each file of a [`Look`].
+#[derive(Clone, PartialEq, Message)]
+pub struct Looked {
+    #[prost(message, repeated, tag = "1")]
+    pub files: Vec<Seen>,
+}
+
+/// A remote file as a process finds it.
+#[derive(Clone, PartialEq, Message)]
+pub struct Seen {
+    #[prost(uint64, tag = "1")]
+    pub size: u64,
+    /// its version tag (the ETag), or nothing
+    #[prost(string, tag = "2")]
+    pub version: String,
+    /// in microseconds since 1970
+    #[prost(int64, optional, tag = "3")]
+    pub last_modified: Option<i64>,
+    /// why it was not found, or nothing
+    #[prost(string, tag = "4")]
+    pub error: String,
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Register {
@@ -65,6 +133,9 @@ pub struct Run {
     /// the exchanges those fragments write
     #[prost(message, repeated, tag = "5")]
     pub outputs: Vec<Output>,
+    /// the rights to the remote files those fragments read
+    #[prost(message, repeated, tag = "6")]
+    pub grants: Vec<Grant>,
 }
 
 #[derive(Clone, PartialEq, Message)]

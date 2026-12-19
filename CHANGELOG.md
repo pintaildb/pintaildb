@@ -4,6 +4,10 @@
 
 ### Server
 
+- Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
+  than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
+  need no keys: they read S3 with URLs that the server signs for each object with the secret of the user's session.
+  `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
   on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
@@ -16,6 +20,12 @@
   made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
   back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
   outside the input's range.
+- **Stop the notebook server…** in the notebook's **⋯** menu and in Commands stops `pintaildb notebook` from the page,
+  with no Ctrl+C in the terminal. It asks first and saves the open notebook. `--no-stop` turns it off for a server that
+  others use too (in Python, `pintaildb.notebook(no_stop=True)` and `con.notebook(no_stop=True)`), and the notebook of
+  `pintaildb-server` never has it.
+- Stopping the notebook, with Ctrl+C too, waits at most about 10 seconds for a request that can't be interrupted, and
+  ends the runs still queued.
 
 ### Python
 
@@ -25,10 +35,27 @@
 
 ### Object storage
 
+- `EXPLAIN ANALYZE` shows the requests a query sent over HTTP and to S3, R2 and Google Cloud Storage: how many of each
+  method, retries included, and the bytes received and sent. The box appears from a connection's first such request on.
+- `SET azure_http_stats = true` makes `EXPLAIN ANALYZE` show how many requests the query sent to Azure, by method, and
+  the bytes received and sent. The setting had no effect.
+- Azure requests go through an HTTP proxy: `azure_http_proxy` with `azure_proxy_user_name` and `azure_proxy_password`, or
+  a secret's `HTTP_PROXY`, `PROXY_USER_NAME` and `PROXY_PASSWORD`. Setting one was an error. The `HTTP_PROXY` environment
+  variable, which Azure requests ignored, is now used for them too.
+- The HTTP log hides of Azure requests what `azure_http_logging_redact_query_params` and
+  `azure_http_logging_redact_headers` name, and shows the rest. `azure_http_logging = false` leaves them out, and requests
+  that sign in are never logged. These settings had no effect.
 - Remote files read by `read_parquet`, `read_csv`, `read_json`, `read_text` and `read_blob` are kept in the
   external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
   unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
   `enable_external_file_cache = false` turns it off.
+- The first read of a remote Parquet file sends two requests fewer: the checks of its footer asked the server for the
+  footer again, and now use what was already read. Over a slow connection, a query on a small file took about twice
+  as long as it had to.
+- Filters on remote Parquet files send far fewer requests. A bloom filter is read with one request, also for an `IN`
+  list and again for `EXPLAIN ANALYZE`, where it took two for each value looked up. A filter that uses a file's page
+  index sends no request for the header of each page it reads: on a file of 11 MB that was about 400. `strlen` of a
+  column, `parquet_metadata`, `parquet_schema` and `parquet_file_metadata` no longer ask for the footer again.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
@@ -42,7 +69,18 @@
   `SET remote_block_cache_directory = '/path'` turns it on (off by default), and `remote_block_cache_max_size`
   (10 GB by default) limits it, deleting the blocks of the files used least recently. A changed file is read afresh.
   The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
-  restarted server does not read them from object storage again.
+  restarted server does not read them from object storage again. The database's write-ahead log is kept there too,
+  and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
+  Several processes may share the folder: `remote_block_cache_max_size` is the limit of all of them together.
+- The server reads its `[s3]` `credentials_file` again when S3 refuses its keys, so session tokens that expire can be
+  replaced without a restart. In Rust, `Database::open_remote_with` does this with a function of your own.
+- The server reads databases on Cloudflare R2, Google Cloud Storage and Azure with sections of their own: `[r2]`,
+  `[gcs]` and `[azure]`. On Azure it can use its managed identity. A credentials file that was replaced is read again
+  when the store refuses the old credentials.
+- `allow_remote_paths = false` keeps the statements of the server's users from Azure paths too. Before, it allowed them.
+- What is wrong with a server's credentials file is said by its line. The message quoted the line, with the key in it.
+- Opening a remote database read-only with keys that the store refuses gives the store's error. It said that the
+  database does not exist.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -85,6 +123,50 @@
 
 ### Performance
 
+- Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
+  rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
+  TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).
+- TIMESTAMP and TIMESTAMPTZ columns stored in microseconds are read from Parquet files by PintailDB's own decoder.
+  One such column in a query sent the whole scan to the slower Arrow reader. And where a filter keeps no row of a
+  batch, the other columns' pages are now passed over without decompressing them, in every codec. A `SELECT *` that
+  keeps a few rows of a year of New York taxi trips takes about half the time it took.
+- `INSERT INTO ... SELECT` reads only the fields it needs of STRUCT and VARIANT columns, as a SELECT does and as C++
+  does: `INSERT INTO t SELECT v.a::BIGINT FROM s` scans `v.a`. Before, it read the whole column of a table or
+  Parquet file and took the field out of it (phase 764).
+- `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
+- So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
+  use; before, it read and joined every column of both tables (phase 767).
+- `GROUP BY` of one integer column whose values fill most of a range of up to about 4 million (ids, codes) is about
+  twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
+  instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
+  Sums that statistics prove to fit in 64 bits take half the memory, in every `GROUP BY`.
+- `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
+  each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
+  radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
+  x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 38% less
+  time (phases 728, 730).
+- Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
+  variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
+  `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
+  `percent_rank`, `cume_dist` and `ntile` with an ORDER BY of their own look each frame up in an index over the rows,
+  also with EXCLUDE and FILTER. `SET debug_window_mode = 'separate'` goes through the rows as before (phase 785).
+- On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
+  side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
+  Q17 20%).
+- ASOF joins run on all threads and compare typed keys. They kept the right side as single values, and looked up and
+  wrote one row at a time behind a lock: they now sort the right side by key on all threads and look up a chunk of
+  left rows at once. 5 million trades against 5 million quotes took 37 times as long as the C++ baseline on an x86
+  machine; on an M1 Pro with 8 threads it now takes 0.33 s against the baseline's 0.93 s (phase 747).
+- Joins on two inequalities (`p.t >= i.start AND p.t < i.stop`) compare integers instead of byte strings in their
+  index. 1 million points in 1 million intervals: 7.7 times the C++ baseline's time before, on the x86 machine;
+  1.2 times now, on the M1 Pro with 8 threads (phase 747).
+- Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
+  left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
+  (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
+  ORDER BY, or in GROUP BY is planned as a join under the aggregate, as one in the select list or WHERE already was
+  (`sum(CASE WHEN k IN (SELECT ...) ...)`: a MARK hash join, 5.3 s to under 0.2 s). A POSITIONAL JOIN reads only the
+  columns the query uses, reads two tables side by side without gathering either, and otherwise copies whole vectors
+  instead of single values (20M x 20M rows: 16.8 s to under 0.2 s).
 - Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
   on one thread, and while the build side went to files its threads waited for each other: they now write their own
   rows and join the partitions at once.
@@ -115,6 +197,15 @@
   without counting and placing them again; and each key is hashed once, when it is made, and keeps its hash to the
   partition's table. A join of 600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread;
   TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer (phase 696).
+- A scan of strings stored with DICT_FSST compression finds where each row's dictionary entry goes among the strings
+  of its vector with one read per row rather than two, and no test of each row for a NULL. TPC-H SF1 on x86-64 Linux:
+  ~1% less time over the string-heavy queries, Q13 at 8 threads 26.5 to 25.0 ms (phase 718).
+- On x86-64 processors with AVX-512 VBMI (Intel since Ice Lake, AMD since Zen 4), compressed columns are unpacked by
+  hand-written kernels that place each value's bytes with one `vpermb`: bit-packed values and selected rows of them,
+  FOR and DELTA_FOR runs (with their running sums), and the doubles and floats of ALP. The AVX2 copies of the hot loops
+  are now built for all of x86-64-v3 (BMI2, POPCNT and the rest), and the join filter's selection has one. TPC-H SF1 on
+  x86-64 Linux (Zen 5): 6% less time at one thread (676 to 636 ms, all 22 queries), about 1% at eight.
+  `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` keeps to that level, for timing (phases 703, 705).
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
@@ -457,9 +548,36 @@
   and 486 MB to 80 ms and 336 MB; two string ones 470 ms and 657 MB to 120 ms and 362 MB; `arg_max(l_comment, ...)`
   over lineitem in 1.5 million groups 580 ms and 606 MB to 120 ms and 353 MB; two of integers in 100,000 groups
   210 ms to 50 ms (phase 678).
+- `SELECT DISTINCT ON (keys) ... ORDER BY keys, ...` runs as a grouped aggregate that keeps each group's best row,
+  as C++ does, rather than sorting every row first. Rows of numbers, dates, strings and the like are kept as bytes,
+  and an ORDER BY of several columns as one sort key. TPC-H SF1, 8 threads: the last line of each order of lineitem
+  1.17 s and 922 MB to 180 ms and 406 MB; the latest order of each customer 340 ms to 170 ms; the cheapest supplier
+  of each part 220 ms to 70 ms; four groups of lineitem 400 ms and 220 MB to 90 ms and 61 MB (phase 709).
 
 ### Fixes
 
+- A filter on a table in a database file no longer loses rows that pass it. A scan skips vectors by the statistics of
+  the file's segments, and went wrong in four ways. `UPDATE`, `DELETE` and Top-N queries use the same scan, so an
+  `UPDATE` or `DELETE` with such a filter left out rows too. The files themselves were right.
+  - After a checkpoint dropped a row group whose rows were all deleted, the rows after it were checked by the statistics
+    of other rows.
+  - Where row groups don't start at a multiple of 2,048 rows (several `INSERT`s with checkpoints), only the statistics
+    of some of a vector's rows were checked, when a segment (of strings, mostly) ended within the vector.
+  - Segments of strings whose largest value begins with 12 bytes of letters outside ASCII (`'ééééééé'`) were taken for
+    segments of only NULLs.
+  - In a file that DuckDB wrote, comparisons of LISTs (`l = [1]`) took every segment for one of only NULLs.
+- Planning a query with a subquery in an aggregate's argument no longer takes seconds once the subquery's tables are in
+  memory: the planner compared such expressions by a text that had all rows of the tables in it (8 s for a table of 20
+  million rows, at every run but the first).
+- A correlated subquery in an ON clause whose own FROM has a subquery that filters a column of the outer query
+  (`EXISTS (SELECT 1 FROM b JOIN (SELECT a.i AS c WHERE a.i > 1) s ON b.k = s.c)`) no longer fails with "Attempted
+  to execute an unresolved column reference".
+- LATERAL joins and POSITIONAL joins keep the side they gather in a temporary file past the memory limit, instead of
+  failing at about 2 GiB.
+- `INSERT INTO t SELECT ... FROM t WHERE ...` no longer fails with `INTERNAL Error: index out of bounds` when the
+  rows of `t` are still in the database file. The filtered scan looked up the table's row groups again for each one it
+  read, and found those the INSERT had added meanwhile; it now reads the rows the table had when the scan started
+  (phase 756).
 - A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
   of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
   Each join puts its columns under new names when it compresses them; the operators above now read the last join's

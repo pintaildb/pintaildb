@@ -1,6 +1,7 @@
 // Ported from cpp-baseline/src/common/types/vector.cpp and cpp-baseline/src/include/pintaildb/common/types/vector.hpp
 // @ rust-port-baseline
 
+mod bit_lookup;
 mod buffer;
 mod cache;
 mod chunk;
@@ -10,6 +11,7 @@ mod gather;
 mod selection;
 mod validity;
 
+pub use bit_lookup::{bitmap_mask, bitmap_masks};
 pub use buffer::StringBuffer;
 pub use cache::VectorCache;
 pub use chunk::DataChunk;
@@ -381,6 +383,63 @@ impl Vector {
             (Repr::Flat(a), Repr::Flat(b)) | (Repr::Constant(a), Repr::Constant(b)) => Arc::ptr_eq(&a.data, &b.data),
             _ => false,
         }
+    }
+
+    /// A flat vector of no rows with room for `rows`: rows copied to its end ([`Self::copy_range_from`],
+    /// [`Self::copy_from`]) are written there without the room being zeroed first, and its capacity is the rows it
+    /// has. Nested types are as [`Self::new`] makes them.
+    pub fn with_room(ty: LogicalType, rows: usize) -> Self {
+        if !Self::appends(ty.physical_type()) {
+            return Self::new(ty, rows);
+        }
+        let mut vector = Self::new(ty, 0);
+        vector.reserve(rows);
+        vector
+    }
+
+    /// Makes room for `rows` in all in a flat vector, for rows copied to its end ([`Self::with_room`]).
+    pub fn reserve(&mut self, rows: usize) {
+        let physical = self.physical_type();
+        if !Self::appends(physical) {
+            return self.resize(rows);
+        }
+        let bytes = rows * physical.size();
+        let flat = self.flat_mut();
+        if !flat.data.has_room(bytes) {
+            Arc::make_mut(&mut flat.data).reserve(bytes);
+        }
+    }
+
+    /// Whether vectors of `physical` hold each row's value in their buffer alone (with the bytes of long strings).
+    fn appends(physical: PhysicalType) -> bool {
+        physical.is_constant_size() || physical == PhysicalType::Varchar
+    }
+
+    /// Whether rows `at..at + count` go to the end of this vector, into room it has. Its validity then has them,
+    /// valid; the caller appends their values ([`Self::appended`]).
+    fn starts_append(&mut self, at: usize, count: usize) -> bool {
+        let physical = self.physical_type();
+        let Repr::Flat(flat) = &mut self.repr else {
+            return false;
+        };
+        let size = physical.size();
+        if at != flat.capacity
+            || !Self::appends(physical)
+            || flat.data.as_slice::<u8>().len() != at * size
+            || !flat.data.has_room((at + count) * size)
+            || Arc::get_mut(&mut flat.data).is_none()
+        {
+            return false;
+        }
+        flat.validity.resize(at + count);
+        true
+    }
+
+    /// The buffer to append the values of `count` rows to, after [`Self::starts_append`] said so.
+    fn appended(&mut self, count: usize) -> &mut DataBuffer {
+        let flat = self.flat_mut();
+        flat.capacity += count;
+        Arc::get_mut(&mut flat.data).expect("seen by starts_append")
     }
 
     /// Grows a flat vector to hold at least `capacity` rows.

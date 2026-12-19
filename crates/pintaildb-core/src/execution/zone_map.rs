@@ -20,6 +20,7 @@ use pintaildb_common::STANDARD_VECTOR_SIZE;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
 use pintaildb_parser::ast::ComparisonOp;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -238,6 +239,19 @@ fn regroup_zones(zones: &[ColumnZone], rows: &[usize], group_rows: usize) -> Vec
         start += count;
     }
     result.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// What is known of the `count` rows (not 0) from `first_row`, from the zones of the vectors of their table: one of
+/// `zones`, or those of both vectors the rows are in, where they don't start on one (a scan takes the rows of each row
+/// group of a file in vectors, and a group may start anywhere in a vector of the table). `None` where nothing is.
+pub(crate) fn zone_of_rows(zones: &[ColumnZone], first_row: usize, count: usize) -> Option<Cow<'_, ColumnZone>> {
+    let last = (first_row + count - 1) / STANDARD_VECTOR_SIZE;
+    let (first, others) = zones.get(first_row / STANDARD_VECTOR_SIZE..=last)?.split_first()?;
+    let mut zone = Cow::Borrowed(first);
+    for other in others {
+        merge_zone(zone.to_mut(), other);
+    }
+    (!zone.unknown).then_some(zone)
 }
 
 /// `into` widened to hold the values of `zone` too.
@@ -759,25 +773,10 @@ fn file_vector_zones(
                 break;
             }
             covered = start + count;
-            zone = Some(match zone {
-                None => segment.clone(),
-                Some(joined) => {
-                    let is = |op, a: &Value, b: &Value| compare_values(op, a, b) == Some(true);
-                    ColumnZone {
-                        min: match (joined.min, segment.min.clone()) {
-                            (Some(a), Some(b)) => Some(if is(ComparisonOp::LessThan, &b, &a) { b } else { a }),
-                            (a, b) => a.or(b),
-                        },
-                        max: match (joined.max, segment.max.clone()) {
-                            (Some(a), Some(b)) => Some(if is(ComparisonOp::GreaterThan, &b, &a) { b } else { a }),
-                            (a, b) => a.or(b),
-                        },
-                        has_null: joined.has_null || segment.has_null,
-                        unknown: joined.unknown || segment.unknown,
-                        ..ColumnZone::default()
-                    }
-                }
-            });
+            match &mut zone {
+                Some(joined) => merge_zone(joined, segment),
+                None => zone = Some(segment.clone()),
+            }
         }
         // rows no segment covers: nothing is known of them
         zones.push(zone.filter(|_| covered >= last).unwrap_or(ColumnZone {

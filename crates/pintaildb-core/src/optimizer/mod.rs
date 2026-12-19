@@ -9,6 +9,7 @@
 
 mod aggregate_reuse;
 mod aggregate_rewriter;
+pub(crate) use aggregate_rewriter::optimize_ordered_aggregate;
 pub mod build_side;
 mod common_aggregate;
 mod common_subplan;

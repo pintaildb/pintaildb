@@ -12,9 +12,10 @@ use super::{
     ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, Partitioning, PhysicalExchangeSink,
     run_fragments_in,
 };
-use crate::execution::file_system::{StatementFiles, with_file_system};
+use crate::execution::file_system::{current_file_system, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
 use crate::execution::{create_physical, execute_plan_with};
+use crate::optimizer::distribute_cost::ClusterProfile;
 use crate::planner::envelope::{Capabilities, bind_placeholders, envelope_session, read_envelope};
 use crate::planner::fragment::{TableLookup, without_verification};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator};
@@ -33,6 +34,12 @@ pub trait Workers: Send + Sync + std::fmt::Debug {
     /// planned it (not one changed in the coordinator's open transaction, say), and each file. A cut goes to them only
     /// where they can run every fragment of it.
     fn can_run(&self, plan: &LogicalOperator) -> bool;
+
+    /// What the workers are like, for the cost model to say which queries go to them, and to how many. With none, only
+    /// the test modes (forced exchanges, `PINTAILDB_COST_MODEL`) send them any.
+    fn profile(&self) -> Option<ClusterProfile> {
+        None
+    }
 
     /// Runs the fragments of `work` at once, each on a worker, until each has ended. When one fails, the others stop,
     /// as do the readers of the gather; the first error is the result. `interrupt` is the query's deadline and
@@ -125,7 +132,6 @@ pub struct Worker {
     pub threads: usize,
     /// the memory of one fragment's run
     pub memory: Arc<dyn Fn() -> Arc<QueryMemory> + Send + Sync>,
-    pub files: Option<StatementFiles>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -158,28 +164,26 @@ impl Worker {
         };
         let memory = (self.memory)();
         memory.set_threads(threads);
-        with_file_system(self.files.clone(), || {
-            pintaildb_common::timezone::with_zone(zone, || {
-                with_state(interrupt, || {
-                    with_memory(memory, || {
-                        let mut envelope = read_envelope(bytes, Arc::clone(&self.tables), &self.capabilities)?;
-                        let location = ExchangeLocation::bound(Arc::clone(input), envelope.query);
-                        bind_placeholders(&mut envelope.plan, &location);
-                        let writes = envelope.output;
-                        let plan = envelope.plan;
-                        let sink = PhysicalExchangeSink::new(
-                            // the plan the coordinator prepared, which is not prepared again (split, given join filters)
-                            without_verification(|| create_physical(plan)),
-                            Arc::clone(output),
-                            ExchangeId {
-                                query: envelope.query,
-                                exchange: writes.exchange,
-                            },
-                            partitioning_of(writes.partitioning),
-                            writes.partitions,
-                        );
-                        execute_plan_with(&sink, threads)
-                    })
+        pintaildb_common::timezone::with_zone(zone, || {
+            with_state(interrupt, || {
+                with_memory(memory, || {
+                    let mut envelope = read_envelope(bytes, Arc::clone(&self.tables), &self.capabilities)?;
+                    let location = ExchangeLocation::bound(Arc::clone(input), envelope.query);
+                    bind_placeholders(&mut envelope.plan, &location);
+                    let writes = envelope.output;
+                    let plan = envelope.plan;
+                    let sink = PhysicalExchangeSink::new(
+                        // the plan the coordinator prepared, which is not prepared again (split, given join filters)
+                        without_verification(|| create_physical(plan)),
+                        Arc::clone(output),
+                        ExchangeId {
+                            query: envelope.query,
+                            exchange: writes.exchange,
+                        },
+                        partitioning_of(writes.partitioning),
+                        writes.partitions,
+                    );
+                    execute_plan_with(&sink, threads)
                 })
             })
         })
@@ -229,6 +233,7 @@ impl Workers for LocalWorkers {
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
         self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
         let exchanges: Vec<ExchangeId> = work.exchanges.iter().map(|(id, _)| *id).collect();
+        let files = current_file_system();
         let fragments: Vec<Fragment<'_>> = work
             .fragments
             .iter()
@@ -237,7 +242,12 @@ impl Workers for LocalWorkers {
                 let worker = &self.workers[at % self.workers.len()];
                 let interrupt = interrupt.clone();
                 let transport = &self.transport;
-                Box::new(move || worker.run_envelope(&fragment.bytes, transport, transport, interrupt)) as Fragment<'_>
+                let files = files.clone();
+                Box::new(move || {
+                    with_file_system(files, || {
+                        worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
+                    })
+                }) as Fragment<'_>
             })
             .collect();
         run_fragments_in(self.transport.as_ref(), &exchanges, fragments, None)

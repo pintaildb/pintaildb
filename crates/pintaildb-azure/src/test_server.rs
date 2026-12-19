@@ -28,6 +28,8 @@ pub struct State {
     /// appended, not yet flushed, by `container/path`
     pub appended: HashMap<String, Vec<u8>>,
     pub public: BTreeSet<String>,
+    /// the account's key in base64, where it is no longer [`KEY`]
+    pub key: Option<String>,
     /// tokens the endpoints gave
     pub tokens: BTreeSet<String>,
     /// each request: method, path and query, authorization scheme
@@ -191,6 +193,8 @@ impl TestServer {
             let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
                 return;
             };
+            // a proxy passes the target on whole
+            let target = target.strip_prefix(&self.origin()).unwrap_or(target);
             let (method, target) = (method.to_string(), target.to_string());
             let mut headers = Vec::new();
             let mut length = 0usize;
@@ -274,7 +278,11 @@ impl TestServer {
             "PATCH" => pintaildb_httpfs::client::Method::Patch,
             _ => pintaildb_httpfs::client::Method::Delete,
         };
-        let key = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, KEY).unwrap();
+        let key = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            self.state.lock().unwrap().key.as_deref().unwrap_or(KEY),
+        )
+        .unwrap();
         let expected = crate::rest::shared_key_authorization(method, &url, &headers, ACCOUNT, &key);
         if authorization == expected {
             Ok("sharedkey".into())

@@ -7,6 +7,7 @@
 
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
+use pintaildb_common::simd;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::Value;
@@ -695,10 +696,32 @@ impl Keys {
 
 impl Keys {
     /// The rows of `values` that [`Self::may_contain`], into `kept`: 64 rows at a time into a bit each, so that rows
-    /// that go nowhere, the usual case, are not written one by one.
+    /// that go nowhere, the usual case, are not written one by one. Compiled for the highest x86-64 level the
+    /// processor has ([`simd::dispatch`]): the hash's multiplies and the shifts of the bits by a count in any register
+    /// (BMI2) are most of the work, and AVX2 takes several rows at once.
     fn select_flat<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
+        simd::dispatch(|| self.select_flat_in(values, kept))
+    }
+
+    #[inline(always)]
+    fn select_flat_in<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
         kept.clear();
         kept.reserve(values.len());
+        if let Some(bits) = &self.exact {
+            // the masks of all the values first, in one loop the processor's widest copy of runs
+            let mut masks = Vec::new();
+            pintaildb_common::vector::bitmap_masks(
+                bits,
+                self.min,
+                self.max.wrapping_sub(self.min) as u64,
+                values,
+                &mut masks,
+            );
+            for (n, &mask) in masks.iter().enumerate() {
+                push_rows(mask, (n * 64) as u32, kept);
+            }
+            return;
+        }
         for (n, block) in values.chunks(64).enumerate() {
             let mask = match <&[T; 64]>::try_from(block) {
                 Ok(block) => self.mask(block),
@@ -722,22 +745,7 @@ impl Keys {
     /// A bit for each of `block` that is a key, by the bits of all values from `min` to `max`.
     #[inline]
     fn exact_mask<T: Copy + Into<i64>>(&self, bits: &[u64], block: &[T; 64]) -> u64 {
-        // a value out of the range, which wraps to past it where it is below, reads the bit past the last key's,
-        // which is never set
-        let past = (self.max.wrapping_sub(self.min) as u64).wrapping_add(1);
-        // [`SMALL_EXACT_PRF_BITS`] at most, so it fits; in a loop of its own, which runs on vectors
-        let offsets: [u32; 64] =
-            std::array::from_fn(|i| (block[i].into().wrapping_sub(self.min) as u64).min(past) as u32);
-        // the value's bit comes out lowest
-        let word = |at: u32| bits[(at / 64) as usize] >> (at % 64);
-        // four masks of 16 rows, so that a row waits only for every fourth before it; a bit goes in at the top
-        let mut masks = [0u64; 4];
-        for i in 0..16 {
-            for (part, mask) in masks.iter_mut().enumerate() {
-                *mask = (*mask >> 1) | (word(offsets[part * 16 + i]) << 63);
-            }
-        }
-        (masks[0] >> 48) | ((masks[1] >> 48) << 16) | ((masks[2] >> 48) << 32) | ((masks[3] >> 48) << 48)
+        pintaildb_common::vector::bitmap_mask(bits, self.min, self.max.wrapping_sub(self.min) as u64, block)
     }
 
     /// A bit for each of `block` that the Bloom filter lets through.
@@ -757,8 +765,20 @@ impl Keys {
 }
 
 /// Adds the rows of `0..count` to `kept` that `test` passes, which gets 64 values at a time and gives a bit for each;
-/// of NULLs, all where `null_passes`.
+/// of NULLs, all where `null_passes`. Compiled for the highest x86-64 level the processor has, as
+/// [`Keys::select_flat`] is, `test` with it.
 pub(super) fn select_blocks<T: NativeType>(
+    unified: &UnifiedFormat,
+    count: usize,
+    null_passes: bool,
+    kept: &mut Vec<u32>,
+    test: impl Fn(&[T; 64]) -> u64,
+) {
+    simd::dispatch(|| select_blocks_in(unified, count, null_passes, kept, test))
+}
+
+#[inline(always)]
+fn select_blocks_in<T: NativeType>(
     unified: &UnifiedFormat,
     count: usize,
     null_passes: bool,
@@ -2281,6 +2301,20 @@ mod tests {
             .filter(|&row| filter.may_contain(values[row as usize]))
             .collect();
         assert_eq!(kept, expected);
+        // the copy for each x86-64 level the processor has, not only the highest, which `select_flat` runs; and
+        // `select_blocks` with the filter as its test
+        let vector = bigints(values);
+        let unified = vector.to_unified(values.len());
+        for level in [simd::Level::Any, simd::Level::V3, simd::Level::V4] {
+            let mut at_level = Vec::new();
+            simd::dispatch_at(level, || filter.select_flat_in(values, &mut at_level));
+            assert_eq!(at_level, expected, "select_flat at {level:?}");
+            let mut blocks = Vec::new();
+            simd::dispatch_at(level, || {
+                select_blocks_in::<i64>(&unified, values.len(), false, &mut blocks, |block| filter.mask(block))
+            });
+            assert_eq!(blocks, expected, "select_blocks at {level:?}");
+        }
         // every key passes, and with a bit per value nothing else does
         for (row, value) in values.iter().enumerate() {
             let passed = kept.binary_search(&(row as u32)).is_ok();

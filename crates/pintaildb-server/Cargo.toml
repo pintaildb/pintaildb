@@ -47,6 +47,7 @@ webpki-roots = "1"
 [dev-dependencies]
 # the chunk codec, which the chunk_codec example times against Arrow IPC, and a stream's choice of LZ4
 pintaildb-common.workspace = true
+pintaildb-azure = { workspace = true, features = ["test-server"] }
 pintaildb-core.workspace = true
 pintaildb-httpfs = { workspace = true, features = ["test-server"] }
 serde_json = "1"

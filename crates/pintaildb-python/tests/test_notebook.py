@@ -57,6 +57,36 @@ def test_a_connections_notebook_shares_its_database(con):
     assert con.execute("SELECT count(*) FROM made").fetchone() == (1,)
 
 
+def test_the_page_stops_the_notebook_and_the_program_goes_on(con):
+    notebook = con.notebook(port=0, open_browser=False)
+    assert info(notebook)["can_stop"] is True
+    request(notebook, "/api/stop", {})
+    notebook.wait()
+    assert not notebook.running
+    assert con.execute("SELECT 42").fetchone() == (42,)
+
+
+@pytest.mark.parametrize("how", ["connection", "default", "given", "file"])
+def test_no_stop_keeps_the_page_from_stopping_it(con, how):
+    options = {"port": 0, "open_browser": False, "no_stop": True}
+    if how == "connection":
+        notebook = con.notebook(**options)
+    elif how == "default":
+        notebook = pintaildb.notebook(**options)
+    elif how == "given":
+        notebook = pintaildb.notebook(connection=con, **options)
+    else:
+        notebook = pintaildb.notebook("a.db", **options)
+    with notebook:
+        assert info(notebook)["can_stop"] is False
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            request(notebook, "/api/stop", {})
+        assert refused.value.code == 403
+        assert notebook.running
+    # the program still stops it
+    assert not notebook.running
+
+
 def test_the_page_is_served_and_the_api_needs_the_token(con):
     with con.notebook(port=0, open_browser=False) as notebook:
         with urllib.request.urlopen(notebook.url, timeout=30) as page:

@@ -60,6 +60,253 @@ fn server_with_files(name: &str) -> (TestServer, Database, pintaildb::Connection
     (server, database, connection)
 }
 
+/// The head of the first request of each connection the proxy had since the last look.
+fn seen(proxy: &pintaildb_httpfs::test_server::TestProxy) -> Vec<String> {
+    std::mem::take(&mut *proxy.requests.lock().unwrap())
+}
+
+#[test]
+fn requests_go_through_the_proxy_of_the_settings_or_the_secret() {
+    use pintaildb_httpfs::test_server::TestProxy;
+    let server = TestServer::start();
+    server.put("private", "x.csv", b"a\n1\n2\n".to_vec());
+    let proxy = TestProxy::start();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let sum = "SELECT sum(a) FROM 'az://private/x.csv'";
+    // a connection a request, for the proxy to see each
+    connection
+        .query(&format!(
+            "SET http_retries = 0; SET http_keep_alive = false; SET azure_storage_connection_string = '{}'; \
+             SET azure_http_proxy = 'http://{}/'",
+            server.connection_string(),
+            proxy.address()
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    let heads = seen(&proxy);
+    assert_eq!(heads.len(), server.take_log().len(), "every request: {heads:?}");
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.starts_with(&format!("GET {}/", server.origin()))),
+        "{heads:?}"
+    );
+    // one that wants credentials
+    *proxy.credentials.lock().unwrap() = Some("john:d@e".into());
+    let refused = error(&mut connection, sum);
+    assert!(refused.contains("Proxy Authentication Required"), "{refused}");
+    connection
+        .query("SET azure_proxy_user_name = 'john'; SET azure_proxy_password = 'd@e'")
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    // a secret's proxy, and the settings' no more
+    let other = TestProxy::start();
+    *other.credentials.lock().unwrap() = Some("jane:doe".into());
+    seen(&proxy);
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE azure, CONNECTION_STRING '{}', HTTP_PROXY 'http://{}', PROXY_USER_NAME 'jane', \
+             PROXY_PASSWORD 'doe')",
+            server.connection_string(),
+            other.address()
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    assert!(!seen(&other).is_empty() && seen(&proxy).is_empty());
+    // and none with an empty one
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET s (TYPE azure, CONNECTION_STRING '{}', HTTP_PROXY '')",
+            server.connection_string()
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    assert!(seen(&other).is_empty() && seen(&proxy).is_empty());
+    // what is wrong with one is said without its password
+    connection
+        .query("DROP SECRET s; SET azure_http_proxy = 'https://john:hidden@127.0.0.1:1'")
+        .unwrap();
+    assert_eq!(
+        error(&mut connection, sum),
+        "Invalid Input Error: Azure: the HTTP proxy 'https://127.0.0.1:1' is not an http:// one"
+    );
+}
+
+#[test]
+fn an_analyzed_plan_shows_the_requests_to_azure() {
+    let (server, _database, mut connection) = server_with_files("stats");
+    connection
+        .query(&format!(
+            "SET azure_storage_connection_string = '{}'; SET enable_external_file_cache = false; \
+             SET enable_http_metadata_cache = false",
+            server.connection_string()
+        ))
+        .unwrap();
+    let plan = |connection: &mut pintaildb::Connection, sql: &str| {
+        let result = connection.query(&format!("EXPLAIN ANALYZE {sql}")).unwrap();
+        result.value(1, 0).try_to_string().unwrap()
+    };
+    let csv = "SELECT sum(i) FROM 'az://testing-private/l.csv'";
+    // off unless it is set
+    // (and what httpfs's client sends for Azure is not httpfs's)
+    assert!(!plan(&mut connection, csv).contains("HTTP Stats"));
+    connection.query("SET azure_http_stats = true").unwrap();
+    for sql in [csv, "SELECT sum(i) FROM 'az://testing-private/l*.parquet'"] {
+        // what was counted before is not in it
+        for _ in 0..2 {
+            server.take_log();
+            let plan = plan(&mut connection, sql);
+            let log = server.take_log();
+            let sent = |method: &str| log.iter().filter(|(sent, _, _)| sent == method).count();
+            assert!(sent("GET") > 0);
+            for method in ["HEAD", "GET", "PUT", "POST"] {
+                assert!(
+                    plan.contains(&format!(" #{method}: {} ", sent(method))),
+                    "{log:?}\n{plan}"
+                );
+            }
+        }
+    }
+    // the box is above the summary; a write sends bytes, and receives none
+    let write = plan(
+        &mut connection,
+        "COPY (SELECT repeat('x', 2047) AS s) TO 'az://writes/stats.csv' (HEADER false)",
+    );
+    let lines: Vec<&str> = write.lines().collect();
+    assert_eq!(
+        lines[..4],
+        [
+            "┌─────────────────────────────────────┐",
+            "│┌───────────────────────────────────┐│",
+            "││          Azure HTTP Stats         ││",
+            "││                                   ││",
+        ],
+        "{write}"
+    );
+    assert!(lines[5].contains("out: 2."), "{write}");
+    assert!(lines[10..13].join("").contains("┘│└"), "{write}");
+    assert!(lines[12].starts_with("╭─ Summary"), "{write}");
+    // JSON has no such box
+    let json = connection
+        .query(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {csv}"))
+        .unwrap();
+    assert!(!json.value(1, 0).try_to_string().unwrap().contains("HTTP Stats"));
+}
+
+#[test]
+fn requests_are_logged_without_what_the_azure_settings_hide() {
+    let server = TestServer::start();
+    server.put("public", "x.csv", b"a\n1\n2\n".to_vec());
+    server.make_public("public");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let sum = "SELECT sum(a) FROM 'az://public/x.csv'";
+    connection
+        .query(&format!(
+            "CALL enable_logging('HTTP'); SET enable_http_metadata_cache = false; \
+             SET azure_storage_connection_string = '{}'",
+            server.connection_string()
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    let header = |connection: &mut pintaildb::Connection, name: &str| {
+        column(
+            connection,
+            &format!("SELECT DISTINCT request.headers['{name}'] FROM pintaildb_logs_parsed('HTTP')"),
+        )
+    };
+    let version = header(&mut connection, "x-ms-version");
+    assert!(version.len() == 1 && version[0].starts_with("20"), "{version:?}");
+    assert_eq!(header(&mut connection, "authorization"), ["REDACTED"]);
+    assert!(header(&mut connection, "user-agent")[0].starts_with("pintaildb"));
+    let statuses = "SELECT bool_and(contains(response.status, '_')) AND bool_and(request.start_time IS NOT NULL) \
+                    AND count(*) > 1 FROM pintaildb_logs_parsed('HTTP')";
+    assert_eq!(text(&mut connection, statuses), "true");
+    // the headers named, of requests and answers, in any case
+    connection
+        .query(
+            "CALL truncate_pintaildb_logs(); SET azure_http_logging_redact_headers = ' X-MS-Version ; last-modified'",
+        )
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    assert_eq!(header(&mut connection, "x-ms-version"), ["REDACTED"]);
+    assert!(header(&mut connection, "authorization")[0].starts_with("SharedKey "));
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT max(response.headers['last-modified']) FROM pintaildb_logs_parsed('HTTP')"
+        ),
+        "REDACTED"
+    );
+    // a SAS token's signature, and no other part of it, whatever redact_http_logs says
+    connection
+        .query(&format!(
+            "CALL truncate_pintaildb_logs(); SET redact_http_logs = false; \
+             CREATE SECRET s (TYPE azure, CONNECTION_STRING 'BlobEndpoint={}/{};SharedAccessSignature=sv=2020&sig=hidden')",
+            server.origin(),
+            pintaildb_azure::test_server::ACCOUNT
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    let urls = "SELECT count(*) > 0 AND bool_and(request.url LIKE '%sv=2020&sig=REDACTED') \
+                FROM pintaildb_logs_parsed('HTTP')";
+    assert_eq!(text(&mut connection, urls), "true");
+    // hidden nothing, and logged nothing
+    connection
+        .query("CALL truncate_pintaildb_logs(); SET azure_http_logging_redact_query_params = ''")
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    assert_eq!(text(&mut connection, &urls.replace("REDACTED", "hidden")), "true");
+    connection
+        .query("CALL truncate_pintaildb_logs(); SET azure_http_logging = false")
+        .unwrap();
+    assert_eq!(text(&mut connection, sum), "3");
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM pintaildb_logs_parsed('HTTP')"),
+        "0"
+    );
+}
+
+#[test]
+fn the_secret_of_an_open_remote_database_is_its_files_alone() {
+    let dir = std::env::temp_dir().join(format!("pintail-azure-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("sales.pintaildb");
+    {
+        let database = Database::open(&local, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE t AS SELECT range AS i FROM range(1000); CHECKPOINT")
+            .unwrap();
+    }
+    let server = TestServer::start();
+    server.put("private", "sales.pintaildb", std::fs::read(&local).unwrap());
+    server.put("private", "x.csv", b"a\n1\n".to_vec());
+    let access = pintaildb::RemoteAccess {
+        secret: Some(pintaildb::SecretValues {
+            secret_type: "azure".into(),
+            provider: "config".into(),
+            values: vec![(
+                "connection_string".into(),
+                pintaildb::Value::varchar(server.connection_string()),
+            )],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let database = Database::open_remote_with("az://private/sales.pintaildb", true, access).unwrap();
+    let mut connection = database.connect().unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM t"), "499500");
+    // a statement has credentials of its own only: none
+    assert_eq!(
+        error(&mut connection, "SELECT * FROM 'az://private/x.csv'"),
+        "Invalid Input Error: No valid Azure credentials found!"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn reads_and_globs_blobs() {
     let (server, _database, mut connection) = server_with_files("read");
@@ -333,15 +580,19 @@ fn secrets_choose_the_credentials() {
         error(&mut connection, "CREATE SECRET s8 (TYPE azure, PROVIDER nope)"),
         "Invalid Input Error: Secret provider \"nope\" not found for type \"azure\""
     );
-    // a proxy cannot be used yet
+    // a service principal signs in through the secret's proxy (which refuses it, so that nothing leaves this machine)
+    let proxy = pintaildb_httpfs::test_server::TestProxy::start();
+    *proxy.credentials.lock().unwrap() = Some("a:b".into());
     connection
-        .query(
+        .query(&format!(
             "CREATE SECRET proxied (TYPE azure, PROVIDER service_principal, TENANT_ID 't', CLIENT_ID 'c', \
-             CLIENT_SECRET 's', ACCOUNT_NAME 'acc', HTTP_PROXY 'http://p:1', SCOPE 'az://proxied')",
-        )
+             CLIENT_SECRET 's', ACCOUNT_NAME 'acc', HTTP_PROXY 'http://{}', SCOPE 'az://proxied')",
+            proxy.address()
+        ))
         .unwrap();
     let message = error(&mut connection, "SELECT count(*) FROM 'az://proxied/x.csv'");
-    assert!(message.contains("HTTP proxy"), "{message}");
+    assert!(message.contains("ClientSecretCredential"), "{message}");
+    assert!(!seen(&proxy).is_empty());
 }
 
 #[test]
@@ -592,6 +843,23 @@ fn tokens_of_entra_id_and_managed_identities() {
     assert!(token.token.starts_with("token-mi-"), "{}", token.token);
     let token = ManagedIdentity(IdentityId::System).get_token(&params).unwrap();
     assert!(token.token.starts_with("token-system-"), "{}", token.token);
+
+    // a service principal's token is asked for through the proxy, a managed identity's of the machine itself
+    let proxy = pintaildb_httpfs::test_server::TestProxy::start();
+    let through = pintaildb_httpfs::client::HttpParams {
+        keep_alive: false,
+        proxy: Some(pintaildb_httpfs::client::Proxy {
+            host: "127.0.0.1".into(),
+            port: proxy.port,
+            username: String::new(),
+            password: String::new(),
+        }),
+        ..params.clone()
+    };
+    principal(CLIENT_SECRET).get_token(&through).unwrap();
+    assert!(seen(&proxy)[0].starts_with(&format!("POST {}/tenant/oauth2/v2.0/token ", server.origin())));
+    ManagedIdentity(IdentityId::System).get_token(&through).unwrap();
+    assert!(seen(&proxy).is_empty());
 
     // a token that the account does not know
     let stale = Credential::Token(CachedToken::shared(

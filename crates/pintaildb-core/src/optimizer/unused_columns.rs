@@ -142,6 +142,7 @@ fn children_by_position(kind: &K, by_position: bool) -> bool {
         | K::Limit { .. }
         | K::Distinct { .. }
         | K::CrossProduct
+        | K::PositionalJoin
         | K::Join { .. }
         | K::DelimJoin { .. }
         | K::MarkJoin { .. }
@@ -152,6 +153,8 @@ fn children_by_position(kind: &K, by_position: bool) -> bool {
         // `RemoveUnusedColumns` of LOGICAL_DELETE keeps everything its source binds, which are the columns its
         // expressions read: here the source's columns all get bound, so those it reads are what stay
         K::Delete { .. } => false,
+        // the actions, the row id and the marker are expressions on the join (C++ has them in a projection above it)
+        K::MergeInto { .. } => false,
         _ => true,
     }
 }

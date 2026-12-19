@@ -37,6 +37,25 @@ pub enum Credential {
     Token(Arc<CachedToken>),
 }
 
+/// Whether requests are signed the same: a token is the same where its source is (`CachedToken::shared`).
+impl PartialEq for Credential {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Credential::Anonymous, Credential::Anonymous) => true,
+            (
+                Credential::SharedKey { account, key },
+                Credential::SharedKey {
+                    account: other_account,
+                    key: other_key,
+                },
+            ) => account == other_account && key == other_key,
+            (Credential::Sas(sas), Credential::Sas(other)) => sas == other,
+            (Credential::Token(token), Credential::Token(other)) => Arc::ptr_eq(token, other),
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Debug for Credential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -144,10 +163,11 @@ fn authority_host() -> String {
 }
 
 /// The parameters of a token request: those of the storage requests, with fewer retries (the SDK's identity
-/// clients fail fast, and a chain tries the next source).
+/// clients fail fast, and a chain tries the next source). It is not logged, as in C++: only storage clients log.
 fn token_params(params: &HttpParams) -> HttpParams {
     HttpParams {
         retries: params.retries.min(1),
+        logger: client::Logger::default(),
         ..params.clone()
     }
 }
@@ -434,10 +454,14 @@ impl TokenSource for ManagedIdentity {
             IdentityId::ObjectId(id) => url += &format!("&{}={}", id_names[1], crate::rest::encode_query(id)),
             IdentityId::ResourceId(id) => url += &format!("&{}={}", id_names[2], crate::rest::encode_query(id)),
         }
-        // the IMDS of a machine that is not Azure's does not answer: give up soon
+        // the IMDS of a machine that is not Azure's does not answer: give up soon. The endpoint is this machine's, which
+        // a proxy does not reach (it would get its own identity), so it is asked directly. Not logged, as no token
+        // request is: its header is a secret
         let params = HttpParams {
             timeout: params.timeout.min(2),
             retries: 0,
+            proxy: None,
+            logger: client::Logger::default(),
             ..params.clone()
         };
         let response = client::request(Method::Get, &url, &headers, &params)
