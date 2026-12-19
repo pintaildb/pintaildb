@@ -573,3 +573,74 @@ fn keys_of_different_lengths_partition_and_order() {
         }
     }
 }
+
+/// Texts partition and order rows as their bytes do, also where one is the start of another one or has a 0 byte.
+#[test]
+fn texts_partition_and_order_by_their_bytes() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    const COUNT: i64 = 20_000;
+    type Column = (&'static str, &'static str, fn(i64) -> Option<String>);
+    let columns: [Column; 5] = [
+        ("number", "'customer ' || (i * 7919 % 1300)", |i| {
+            Some(format!("customer {}", i * 7919 % 1300))
+        }),
+        (
+            "nulls",
+            "CASE WHEN i % 6 > 0 THEN repeat('ab', (i % 5)::BIGINT) || 'é' || i % 3 END",
+            |i| (i % 6 > 0).then(|| format!("{}é{}", "ab".repeat((i % 5) as usize), i % 3)),
+        ),
+        (
+            "zeros",
+            "repeat(chr(0), (i % 4)::BIGINT) || CASE WHEN i % 3 = 0 THEN chr(1) ELSE '' END",
+            |i| Some("\0".repeat((i % 4) as usize) + if i % 3 == 0 { "\u{1}" } else { "" }),
+        ),
+        // too many places, and too many bytes
+        ("wide", "repeat(chr((97 + i % 20)::INTEGER), 20) || i % 50", |i| {
+            Some(char::from(97 + (i % 20) as u8).to_string().repeat(20) + &(i % 50).to_string())
+        }),
+        ("long", "repeat('x', 70) || i % 90", |i| {
+            Some("x".repeat(70) + &(i % 90).to_string())
+        }),
+    ];
+    let list: Vec<String> = columns
+        .iter()
+        .map(|(name, sql, _)| format!("{sql} AS \"{name}\""))
+        .collect();
+    connection
+        .query(&format!(
+            "CREATE TABLE t AS SELECT i, {} FROM range({COUNT}) r(i)",
+            list.join(", ")
+        ))
+        .unwrap();
+    for threads in [1, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for (at, (partition, _, part_of)) in columns.iter().enumerate() {
+            for (order, (name, _, value_of)) in columns.iter().enumerate() {
+                let (descending, nulls_first) = ((at + order) % 2 == 0, (at + order) % 4 < 2);
+                let mut sorted: Vec<(Option<String>, Option<String>, i64)> =
+                    (0..COUNT).map(|i| (part_of(i), value_of(i), i)).collect();
+                sorted.sort_by(|a, b| {
+                    let partitions = (a.0.is_none(), &a.0).cmp(&(b.0.is_none(), &b.0));
+                    let nulls = (a.1.is_some() == nulls_first).cmp(&(b.1.is_some() == nulls_first));
+                    let values = if descending { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) };
+                    partitions.then(nulls).then(values).then(a.2.cmp(&b.2))
+                });
+                let mut expected = vec![0; COUNT as usize];
+                let mut number = 0;
+                for (place, row) in sorted.iter().enumerate() {
+                    let same = place > 0 && sorted[place - 1].0 == row.0;
+                    number = if same { number + 1 } else { 1 };
+                    expected[row.2 as usize] = number;
+                }
+                let sql = format!(
+                    "SELECT x FROM (SELECT i, row_number() OVER (PARTITION BY \"{partition}\" ORDER BY \"{name}\" {} \
+                     NULLS {}) AS x FROM t) ORDER BY i",
+                    if descending { "DESC" } else { "ASC" },
+                    if nulls_first { "FIRST" } else { "LAST" },
+                );
+                let found: Vec<i64> = rows(&mut connection, &sql).iter().map(|x| x.parse().unwrap()).collect();
+                assert!(found == expected, "{threads} threads: {sql}");
+            }
+        }
+    }
+}
