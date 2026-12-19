@@ -128,6 +128,16 @@
   segments of the longest strings do, so that their dictionaries are not decoded twice. Reading `ps_comment` of TPC-H
   SF1 at 8 threads peaks at 67 MiB instead of 201, and `DISTINCT ON (ps_partkey) *` of `partsupp` at 137 MiB instead of
   240 (the C++ baseline: 132), as fast or faster (phase 784).
+- TIMESTAMP and TIMESTAMPTZ columns stored in microseconds are read from Parquet files by PintailDB's own decoder.
+  One such column in a query sent the whole scan to the slower Arrow reader. And where a filter keeps no row of a
+  batch, the other columns' pages are now passed over without decompressing them, in every codec. A `SELECT *` that
+  keeps a few rows of a year of New York taxi trips takes about half the time it took.
+- `INSERT INTO ... SELECT` reads only the fields it needs of STRUCT and VARIANT columns, as a SELECT does and as C++
+  does: `INSERT INTO t SELECT v.a::BIGINT FROM s` scans `v.a`. Before, it read the whole column of a table or
+  Parquet file and took the field out of it (phase 764).
+- `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
+- So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
+  use; before, it read and joined every column of both tables (phase 767).
 - `GROUP BY` of one integer column whose values fill most of a range of up to about 4 million (ids, codes) is about
   twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
   instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
