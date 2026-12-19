@@ -89,7 +89,7 @@ impl PyNotebook {
 
 /// Opens `files` (a database, a notebook, or both) as `pintaildb notebook FILES` does, and serves them.
 #[pyfunction]
-#[pyo3(signature = (files, dir, port, open_browser, read_only))]
+#[pyo3(signature = (files, dir, port, open_browser, read_only, no_stop))]
 pub fn open_notebook(
     py: Python<'_>,
     files: Vec<PathBuf>,
@@ -97,8 +97,9 @@ pub fn open_notebook(
     port: u16,
     open_browser: bool,
     read_only: bool,
+    no_stop: bool,
 ) -> PyResult<Py<PyNotebook>> {
-    let server = py.detach(|| Server::open(&files, dir.as_deref(), read_only, port));
+    let server = py.detach(|| Server::open(&files, dir.as_deref(), read_only, port, no_stop));
     started(py, server, open_browser)
 }
 
