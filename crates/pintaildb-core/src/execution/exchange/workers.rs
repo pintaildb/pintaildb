@@ -8,9 +8,10 @@
 //! coordinator planned them; any other cut runs in the coordinator's process as before. [`LocalWorkers`] are workers
 //! in this process, on threads of their own, which get nothing of the coordinator's but the bytes.
 
+use super::forced::FORCED_BYTE_CAP;
 use super::{
-    ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, Partitioning, PhysicalExchangeSink,
-    run_fragments_in,
+    DEFAULT_BROADCAST_BYTE_CAP, DEFAULT_BYTE_CAP, ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport,
+    Fragment, Partitioning, PhysicalExchangeSink, run_fragments_in,
 };
 use crate::execution::file_system::{current_file_system, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
@@ -34,6 +35,15 @@ pub trait Workers: Send + Sync + std::fmt::Debug {
     /// planned it (not one changed in the coordinator's open transaction, say), and each file. A cut goes to them only
     /// where they can run every fragment of it.
     fn can_run(&self, plan: &LogicalOperator) -> bool;
+
+    /// What a process holds of an exchange with `partitioning` before its producers pause. A broadcast holds a copy of
+    /// each row for every reader, and waits for the slowest of them, so it may hold more.
+    fn byte_cap(&self, partitioning: &ExchangePartitioning) -> usize {
+        match partitioning {
+            ExchangePartitioning::Broadcast => DEFAULT_BROADCAST_BYTE_CAP,
+            _ => DEFAULT_BYTE_CAP,
+        }
+    }
 
     /// What the workers are like, for the cost model to say which queries go to them, and to how many. With none, only
     /// the test modes (forced exchanges, `PINTAILDB_COST_MODEL`) send them any.
@@ -235,6 +245,11 @@ impl LocalWorkers {
 impl Workers for LocalWorkers {
     fn transport(&self) -> Arc<dyn ExchangeTransport> {
         Arc::clone(&self.transport)
+    }
+
+    /// That of forced exchanges, so that tests exercise backpressure.
+    fn byte_cap(&self, _partitioning: &ExchangePartitioning) -> usize {
+        FORCED_BYTE_CAP
     }
 
     fn can_run(&self, plan: &LogicalOperator) -> bool {

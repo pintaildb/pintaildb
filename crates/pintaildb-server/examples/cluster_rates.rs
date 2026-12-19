@@ -34,9 +34,19 @@ impl Drop for WorkerProcess {
 }
 
 fn time(connection: &mut Connection, sql: &str) -> (f64, usize) {
-    let start = Instant::now();
-    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    (start.elapsed().as_secs_f64(), result.row_count())
+    // a machine that is short of memory or CPUs can lose a worker, which registers again
+    for attempt in 0.. {
+        let start = Instant::now();
+        match connection.query(sql) {
+            Ok(result) => return (start.elapsed().as_secs_f64(), result.row_count()),
+            Err(error) if attempt < 5 && error.message.contains("worker at") => {
+                eprintln!("again after {:.1} s: {error}", start.elapsed().as_secs_f64());
+                std::thread::sleep(Duration::from_secs(8));
+            }
+            Err(error) => panic!("{sql}: {error}"),
+        }
+    }
+    unreachable!("the last attempt returns or fails")
 }
 
 /// The time all CPUs spent working, and all of their time, so far (`/proc/stat`).

@@ -82,6 +82,10 @@ pub(crate) fn create_exchange(
     };
     let location: Arc<dyn Any + Send + Sync> = ExchangeLocation::bound(Arc::clone(&transport), query);
     let id = |exchange: u32| ExchangeId { query, exchange };
+    let byte_cap = |partitioning: &ExchangePartitioning| match &remote {
+        Some((workers, _)) => workers.byte_cap(partitioning),
+        None => FORCED_BYTE_CAP,
+    };
     let exchanges: Vec<(ExchangeId, ExchangeSpec)> = cut
         .exchanges
         .iter()
@@ -89,7 +93,7 @@ pub(crate) fn create_exchange(
             let spec = ExchangeSpec {
                 partitions: contract.partitions,
                 producers: contract.producers,
-                byte_cap: FORCED_BYTE_CAP,
+                byte_cap: byte_cap(&contract.partitioning),
             };
             (id(contract.exchange), spec)
         })
