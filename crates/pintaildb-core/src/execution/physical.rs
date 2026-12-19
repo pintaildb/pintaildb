@@ -7436,7 +7436,7 @@ impl PhysicalAggregate {
             .into_iter()
             .flatten()
             .filter(|part| !part.hashes.is_empty())
-            .map(|mut part| Ok((part.take_values()?, part.states)))
+            .map(|mut part| Ok((part.take_values()?, part.take_states())))
             .chain(runs.into_iter().map(|run| Ok((run.values, run.states))));
         let AggregateSinkState {
             slots: Some(slots),

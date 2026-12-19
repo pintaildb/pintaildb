@@ -1997,9 +1997,10 @@ impl StateList {
     }
 
     /// Whether the merge reads states of this list where they are ([`Self::absorb_selected_in_order`]), rather than
-    /// have them taken apart by partition first: those that are numbers, which a read copies.
+    /// have them taken apart by partition first: those that are numbers, which a read copies. Those of an `arg_min` or
+    /// `arg_max` may own bytes.
     pub fn reads_in_place(&self) -> bool {
-        !matches!(self, Self::StringBests(..) | Self::States(_))
+        !matches!(self, Self::Bests(..) | Self::States(_))
     }
 
     /// The states `ids` as a list of their own.
@@ -2013,8 +2014,7 @@ impl StateList {
             Self::NarrowSums(list) => Self::NarrowSums(of(list, ids)),
             Self::DoubleSums(list) => Self::DoubleSums(of(list, ids)),
             Self::Extremes(list, what) => Self::Extremes(of(list, ids), what.clone()),
-            Self::Bests(list, what) => Self::Bests(of(list, ids), what.clone()),
-            Self::StringBests(list, what) => Self::StringBests(of(list, ids), what.clone()),
+            Self::Bests(list, what) => each_best!(list, rows => Self::Bests(of(rows, ids).into(), what.clone())),
             Self::States(list) => Self::States(of(list, ids)),
         }
     }
@@ -2188,13 +2188,6 @@ impl StateList {
                 let least = of.least;
                 absorb_selected(merged, source, ids, chunks, targets, |into, other| {
                     combine_extreme(least, into, other);
-                    Ok(())
-                })
-            }
-            (Self::Bests(merged, of), Self::Bests(source, _)) => {
-                let of = of.clone();
-                absorb_selected(merged, source, ids, chunks, targets, |into, other| {
-                    of.combine(into, other);
                     Ok(())
                 })
             }
