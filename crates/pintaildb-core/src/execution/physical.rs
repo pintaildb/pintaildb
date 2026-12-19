@@ -4711,10 +4711,16 @@ const SHARED_GROUPS_FROM: f64 = 160_000.0;
 /// with that of its group, which is anywhere in memory.
 const SHARED_TEXTS_FROM: f64 = 85_000.0;
 
-/// The part of a thread's first full table, as one over this, from which on the threads share tables where one group has
-/// nearly all rows: a thread has so few rows of others then that many of them would be in its own table before that is
-/// full, all to be added to the shared ones.
+/// The part of a thread's first full table, as one over this, from which on the threads share tables where it is clear
+/// by then that they are to: each group that is in a thread's own table when they start is added to the shared ones, by
+/// every thread that has it, which costs several times what a row does. It is clear where one group has nearly all rows,
+/// as a thread has few of others then, and where [`SURE_AGAIN`] rows were of groups it had.
 const SHARED_EARLY: usize = 8;
+
+/// How many of a thread's rows were of groups it had, at least, for their number to tell how many groups there are while
+/// its table is not full: that of 32 is off by a sixth or so. Where there are more than about a million groups, the full
+/// table tells.
+const SURE_AGAIN: usize = 32;
 
 /// How many times the groups a thread's first full table has are expected at most where one group has many of the rows.
 const GROUPS_BESIDE_DOMINANT: usize = 16;
@@ -7731,7 +7737,9 @@ impl PhysicalAggregate {
         if busy > MOST_OF_ONE_GROUP && !super::shared_groups::tells_dominant(&shape, &keys) {
             return Ok(false);
         }
-        if !full && busy <= MOST_OF_ONE_GROUP {
+        // (rows of a group with many are told from one chunk, too few to know how often the others come again)
+        let again = state.sink_rows.saturating_sub(table.len());
+        if !full && busy <= MOST_OF_ONE_GROUP && (busy > 0.0 || again < SURE_AGAIN) {
             return Ok(false);
         }
         // the rows of a group that has many of them say nothing of how many others there are

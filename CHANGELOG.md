@@ -145,7 +145,8 @@
   it takes about 0.4 of the time it took (phase 800).
 - `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
   the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
-  than have a table of all groups each and then put those together (phases 801 and 804). For text,
+  than have a table of all groups each and then put those together (phases 801 and 804), from some 8,000 groups a
+  thread on where it is clear by then how many there are (phase 835). For text,
   from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
   those to a table of its own (phase 812), and tells them by their entry in a stored dictionary or by their number,
   without reading or looking up each (phase 827), also where it has nearly all rows (phases 828 and 832). With some ten
