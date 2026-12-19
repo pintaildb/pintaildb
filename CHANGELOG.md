@@ -123,6 +123,9 @@
 
 ### Performance
 
+- Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
+  rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
+  TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).
 - TIMESTAMP and TIMESTAMPTZ columns stored in microseconds are read from Parquet files by PintailDB's own decoder.
   One such column in a query sent the whole scan to the slower Arrow reader. And where a filter keeps no row of a
   batch, the other columns' pages are now passed over without decompressing them, in every codec. A `SELECT *` that
