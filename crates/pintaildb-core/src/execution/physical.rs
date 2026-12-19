@@ -4702,6 +4702,10 @@ const NEW_DICTIONARY_GROUP: u32 = u32::MAX - 1;
 /// go to tables the threads share ([`PhysicalAggregate::start_shared`]): more than the caches have room for.
 const SHARED_GROUPS_FROM: f64 = 160_000.0;
 
+/// [`SHARED_GROUPS_FROM`] for groups of texts: not many more than fill a thread's table, as each row's text is compared
+/// with that of its group, which is anywhere in memory.
+const SHARED_TEXTS_FROM: f64 = 85_000.0;
+
 /// How many groups are too many for shared tables, whose partitions are then too large for the caches as well: hardly
 /// any of the rows of a thread are of the same group, which the threads' tables then don't look up.
 const SHARED_GROUPS_TO: f64 = 64_000_000.0;
@@ -7452,7 +7456,7 @@ impl PhysicalAggregate {
         if !inputs.iter().all(plain) {
             return Ok(false);
         }
-        if state.shared.is_none() && !self.start_shared(state)? {
+        if state.shared.is_none() && !self.start_shared(set, vectors, count, state)? {
             return Ok(false);
         }
         let Some((shared, rows)) = &mut state.shared else {
@@ -7499,7 +7503,13 @@ impl PhysicalAggregate {
     /// its own table filled up for the first time, with few enough rows of the same group for the groups to be many
     /// more than it has, but not too many for shared tables either, and not most of a range to keep them by
     /// ([`Self::starts_dense`]). Its groups so far go there first. Asked for every chunk, so first what costs nothing.
-    fn start_shared(&self, state: &mut AggregateSinkState) -> Result<bool> {
+    fn start_shared(
+        &self,
+        set: &GroupingSet,
+        vectors: &[Vector],
+        count: usize,
+        state: &mut AggregateSinkState,
+    ) -> Result<bool> {
         if !state.may_flush || state.full || state.flushes > 0 || state.slots.is_some() || !state.runs.is_empty() {
             return Ok(false);
         }
@@ -7523,15 +7533,27 @@ impl PhysicalAggregate {
         let expected = expected_groups(table.len(), state.sink_rows);
         let dense =
             |ranges: &Vec<PerfectHashGroup>| expected * DENSE_GROUPS_PART as f64 >= (1u64 << ranges[0].bits) as f64;
-        if !(SHARED_GROUPS_FROM..=SHARED_GROUPS_TO).contains(&expected) || self.dense.as_ref().is_some_and(dense) {
+        // (texts are compared where they are, far from the table, so that a table of each thread that fills costs more)
+        let texts = state
+            .group_values
+            .types()
+            .iter()
+            .any(|ty| ty.physical_type() == pintaildb_common::types::PhysicalType::Varchar);
+        let from = if texts { SHARED_TEXTS_FROM } else { SHARED_GROUPS_FROM };
+        if !(from..=SHARED_GROUPS_TO).contains(&expected) || self.dense.as_ref().is_some_and(dense) {
+            return Ok(false);
+        }
+        let Some(shape) = KeyShape::new(state.group_values.types()) else {
+            return Ok(false);
+        };
+        // a group with a large part of the rows would have the threads wait for the one that adds them to its table
+        let keys = set.groups.iter().map(|&group| &vectors[group]);
+        if super::shared_groups::most_of_a_partition(&shape, keys, count).is_none_or(|most| most > count / 8 + 32) {
             return Ok(false);
         }
         let shared = {
             let mut shared = self.shared.lock();
             if shared.is_none() {
-                let Some(shape) = KeyShape::new(state.group_values.types()) else {
-                    return Ok(false);
-                };
                 let groups = (expected * 1.1) as usize / super::shared_groups::PARTITIONS;
                 let functions = self
                     .aggregates

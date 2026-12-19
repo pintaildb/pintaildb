@@ -135,6 +135,13 @@ fn groups_of_texts_are_those_looked_up() {
         same(&mut c, keys, MANY, "t");
     }
     same(&mut c, &[far], "a: max(s), b: sum(v)", "t");
+    // not many more groups than fill a thread's table, and one with most of the rows
+    for key in [
+        "'a prefix that all of them have ' || h % 100000",
+        "CASE WHEN big % 10 < 9 THEN 'the text that most of them have' ELSE 'a text of few rows ' || h END",
+    ] {
+        same(&mut c, &[key], MANY, "t");
+    }
     same(&mut c, &[far], "a: 1", "t WHERE big % 3 = 0");
     // a collation makes one group of texts that are not the same
     let groups = "SELECT count(*) FROM (SELECT x COLLATE NOCASE AS g, count(*) FROM (SELECT CASE WHEN big % 2 = 0 THEN \

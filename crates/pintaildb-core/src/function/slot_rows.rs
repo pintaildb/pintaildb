@@ -652,6 +652,27 @@ impl KeyShape {
             })
     }
 
+    /// Copies the texts of `key`, whose places in `texts` it has ([`Keys::read`]), to the end of `to`, where `key` then
+    /// has them.
+    #[inline(always)]
+    pub fn take_texts(&self, key: &mut [u64], texts: &[&[u8]], to: &mut Vec<u8>) {
+        for (_, &at) in self
+            .kinds
+            .iter()
+            .zip(&self.starts)
+            .filter(|(kind, _)| **kind == KeyKind::Text)
+        {
+            let word = key[at + 1];
+            if text_place(word).is_some() {
+                let start = to.len();
+                key[at + 1] = word & NULL_TEXT | (start as u64 / 8) << 32;
+                let text = texts[(word >> 32) as usize];
+                to.extend_from_slice(text);
+                to.resize(start + text.len().next_multiple_of(8), 0);
+            }
+        }
+    }
+
     /// Copies the bytes of the texts of `key`, which are in `from`, to the end of `to`, where `key` then has them.
     #[inline(always)]
     pub fn move_texts(&self, key: &mut [u64], from: &[u8], to: &mut Vec<u8>) {
@@ -681,12 +702,12 @@ fn text_place(word: u64) -> Option<std::ops::Range<usize>> {
     Some(start..start + (len as usize).next_multiple_of(8))
 }
 
-/// The keys of some rows: by word of the key, that of each row, and the bytes of their texts.
+/// The keys of some rows: by word of the key, that of each row. Long texts are in a list beside them, where the word
+/// of one has its place.
 #[derive(Debug)]
 pub(crate) struct Keys {
     shape: KeyShape,
     words: Vec<Vec<u64>>,
-    bytes: Vec<u8>,
 }
 
 impl Keys {
@@ -694,19 +715,22 @@ impl Keys {
         Self {
             shape: shape.clone(),
             words: vec![Vec::new(); shape.words],
-            bytes: Vec::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.words.iter_mut().for_each(Vec::clear);
-        self.bytes.clear();
     }
 
-    /// Adds the keys of `count` rows with the columns `columns`; false if one of them can't be a key, when those
-    /// here are no good any more.
-    pub fn read<'a>(&mut self, columns: impl Iterator<Item = &'a Vector>, count: usize) -> bool {
-        let Self { shape, words, bytes } = self;
+    /// Adds the keys of `count` rows with the columns `columns`, and their long texts to `texts`, which has those of the
+    /// rows already here; false if one of them can't be a key, when those here are no good any more.
+    pub fn read<'a>(
+        &mut self,
+        columns: impl Iterator<Item = &'a Vector>,
+        count: usize,
+        texts: &mut Vec<&'a [u8]>,
+    ) -> bool {
+        let Self { shape, words } = self;
         if !shape.texts {
             return columns.zip(words).all(|(column, words)| read_key(column, count, words));
         }
@@ -730,7 +754,7 @@ impl Keys {
                     let [first, second, ..] = words else {
                         return false;
                     };
-                    read_text(column, hashes, first, second, bytes)
+                    read_text(column, hashes, first, second, texts)
                 }
             };
             if !read {
@@ -754,23 +778,19 @@ impl Keys {
         self.words.iter().map(Vec::as_slice)
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
     pub fn shape(&self) -> &KeyShape {
         &self.shape
     }
 }
 
 /// The words of the texts of `column`, a row for each of `hashes`, which then take them in, into `first` and `second`,
-/// and the bytes of the long ones to the end of `bytes`.
-fn read_text(
-    column: &Vector,
+/// and the long ones to the end of `texts`.
+fn read_text<'a>(
+    column: &'a Vector,
     hashes: &mut [u64],
     first: &mut Vec<u64>,
     second: &mut Vec<u64>,
-    bytes: &mut Vec<u8>,
+    texts: &mut Vec<&'a [u8]>,
 ) -> bool {
     if column.physical_type() != PhysicalType::Varchar {
         return false;
@@ -794,19 +814,22 @@ fn read_text(
             hashes[row] = hash_key([hashes[row] ^ low.wrapping_mul(K), len as u64 | high << 32].into_iter());
             return;
         }
-        let start = bytes.len();
-        // (a place in words of 8 bytes has 32 bits, which the rows of a chunk and what a partition has never need)
-        fits &= len as u64 != NULL_TEXT && start / 8 <= u32::MAX as usize;
-        bytes.extend_from_slice(text);
-        bytes.resize(start + len.next_multiple_of(8), 0);
-        let words = bytes[start..].chunks_exact(8);
-        let mut words = words.map(|word| u64::from_le_bytes(std::array::from_fn(|i| word[i])));
-        let low = words.next().unwrap_or(0);
+        // (a place has 32 bits, which the rows of a chunk never need, nor the bytes of a partition in words of 8)
+        fits &= len as u64 != NULL_TEXT && texts.len() < u32::MAX as usize;
+        let word = |bytes: &[u8; 8]| u64::from_le_bytes(*bytes);
+        let (words, _) = text.as_chunks::<8>();
+        let low = word(&words[0]);
         first.push(low);
-        second.push(len as u64 | (start as u64 / 8) << 32);
-        let hash = words.fold(low.wrapping_mul(K), |hash, word| {
-            (hash.rotate_left(23) ^ word).wrapping_mul(K)
+        second.push(len as u64 | (texts.len() as u64) << 32);
+        texts.push(text);
+        let hash = words[1..].iter().fold(low.wrapping_mul(K), |hash, bytes| {
+            (hash.rotate_left(23) ^ word(bytes)).wrapping_mul(K)
         });
+        // the last 8 bytes, some of which the words before may have had
+        let hash = match text.last_chunk::<8>() {
+            Some(last) => (hash.rotate_left(23) ^ word(last)).wrapping_mul(K),
+            None => hash,
+        };
         hashes[row] = hash_key([hashes[row] ^ hash, len as u64].into_iter());
     });
     fits
@@ -909,7 +932,7 @@ impl RowValues {
 
 /// Rows on their way to a [`KeyTable`]: for each the words of its key ([`KeyShape`]), then of its values ([`RowValues::columns`]),
 /// then, if any has NULLs, [`RowValues::null_bits`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct RowBlock {
     pub words: Vec<u64>,
     pub nulls: bool,
@@ -1072,11 +1095,12 @@ impl KeyTable {
     }
 
     /// Puts groups in that were looked up elsewhere: those at the places `groups` of `keys` and of `lists`, their
-    /// states by aggregate, which have to be of the kinds it [`takes`](Self::takes).
-    pub fn absorb(&mut self, keys: &Keys, lists: &[StateList], groups: &[u32]) {
+    /// states by aggregate, which have to be of the kinds it [`takes`](Self::takes). `texts` are those of `keys`.
+    pub fn absorb(&mut self, keys: &Keys, texts: &[&[u8]], lists: &[StateList], groups: &[u32]) {
         self.reserve(groups.len());
         let width = self.shape.words;
         let mut key = vec![0; width];
+        let mut bytes = Vec::new();
         let mut targets = Vec::with_capacity(groups.len());
         self.ids.clear();
         for &group in groups {
@@ -1086,7 +1110,9 @@ impl KeyTable {
             // counts a row of it until its states are there: the slot is taken for the next key
             match (self.shape.texts, width) {
                 (true, _) => {
-                    let slot = self.find_texts(&key, &keys.bytes);
+                    bytes.clear();
+                    self.shape.take_texts(&mut key, texts, &mut bytes);
+                    let slot = self.find_texts(&key, &bytes);
                     self.ids.push(slot);
                 }
                 (false, 1) => self.find_numbers::<1>(&key, width),
@@ -1306,7 +1332,7 @@ mod tests {
             group.2 = group.2.max((i % 4 != 1).then_some(i as i32 - 10_000));
         }
         let (mut keys, mut words) = (Keys::new(&shape), Vec::new());
-        assert!(keys.read([&first, &second].into_iter(), ROWS));
+        assert!(keys.read([&first, &second].into_iter(), ROWS, &mut Vec::new()));
         let mut table_of_rows = table();
         let mut values = table_of_rows.row_values();
         assert!(values.read([Some(&sums), Some(&value)].into_iter(), ROWS) && values.has_nulls());
@@ -1332,9 +1358,9 @@ mod tests {
             .iter()
             .map(|(column, ty)| other.key_column(*column, ty, &slots))
             .collect();
-        assert!(keys.read(vectors.iter(), slots.len()));
+        assert!(keys.read(vectors.iter(), slots.len(), &mut Vec::new()));
         let places: Vec<u32> = (0..slots.len() as u32).collect();
-        table_of_rows.absorb(&keys, &other.lists(&slots), &places);
+        table_of_rows.absorb(&keys, &[], &other.lists(&slots), &places);
         let slots = table_of_rows.found();
         assert_eq!((slots.len(), table_of_rows.groups), (expected.len(), expected.len()));
         let lists = table_of_rows.lists(&slots);
@@ -1380,20 +1406,23 @@ mod tests {
         }
         let number = Vector::from_fn::<i32>(LogicalType::INTEGER, rows, |row| (row / texts.len()) as i32);
         let mut keys = Keys::new(&shape);
-        assert!(keys.read([&column, &number].into_iter(), rows));
+        let mut long = Vec::new();
+        assert!(keys.read([&column, &number].into_iter(), rows, &mut long));
         let mut table = KeyTable::new(std::iter::empty(), &[], shape, 0).unwrap();
-        let mut words = Vec::new();
+        let (mut words, mut bytes) = (Vec::new(), Vec::new());
         for row in 0..rows {
-            words.extend(keys.columns().map(|column| column[row]));
+            let mut key: Vec<u64> = keys.columns().map(|column| column[row]).collect();
+            keys.shape().take_texts(&mut key, &long, &mut bytes);
+            words.extend(key);
         }
         let block = RowBlock {
             words,
             nulls: false,
-            bytes: keys.bytes().to_vec(),
+            bytes,
         };
         table.add(&block);
         table.add(&block);
-        table.absorb(&keys, &[], &(0..rows as u32).collect::<Vec<_>>());
+        table.absorb(&keys, &long, &[], &(0..rows as u32).collect::<Vec<_>>());
         let slots = table.found();
         assert_eq!((slots.len(), table.groups), (rows, rows));
         let [column, number] = [0, 1].map(|i| table.key_column(i, &types[i], &slots));

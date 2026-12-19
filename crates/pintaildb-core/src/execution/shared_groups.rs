@@ -5,7 +5,7 @@
 //! small enough for the caches. There is nothing to merge, and each group is in memory once.
 
 use crate::function::aggregates::StateList;
-use crate::function::slot_rows::{KeyTable, Keys, RowBlock, RowValues};
+use crate::function::slot_rows::{KeyShape, KeyTable, Keys, RowBlock, RowValues};
 use parking_lot::Mutex;
 use pintaildb_common::vector::{DataChunk, Vector};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,6 +29,9 @@ const WAITING_BYTES: usize = 512 << 10;
 #[derive(Debug)]
 pub(super) struct SharedGroups {
     partitions: Vec<Partition>,
+    /// blocks whose rows were added, for the next ones: their memory would otherwise go back to the system and be
+    /// asked for again all the time
+    spare: Mutex<Vec<RowBlock>>,
     /// what the rows that wait and the tables take
     pub bytes: AtomicUsize,
     /// what of that was taken from the memory limit
@@ -80,6 +83,7 @@ impl SharedGroups {
         partitions.push(partition(table));
         Self {
             partitions,
+            spare: Mutex::default(),
             bytes: AtomicUsize::new(bytes),
             reserved: Mutex::new(bytes),
             closed: AtomicBool::new(false),
@@ -120,7 +124,8 @@ impl SharedGroups {
         count: usize,
     ) -> bool {
         rows.keys.clear();
-        if !rows.keys.read(keys, count) {
+        let mut texts = Vec::new();
+        if !rows.keys.read(keys, count, &mut texts) {
             return false;
         }
         if !rows.values.read(inputs, count) {
@@ -134,13 +139,14 @@ impl SharedGroups {
         }
         let mut start = 0;
         while start < count {
-            start = self.add_until_full(rows, start, count);
+            start = self.add_until_full(rows, &texts, start, count);
         }
         true
     }
 
-    /// Adds rows `start..count` up to the first that fills a block, which then waits for its table: the next row.
-    fn add_until_full(&self, rows: &mut SharedRows, start: usize, count: usize) -> usize {
+    /// Adds rows `start..count`, whose long texts are `texts`, up to the first that fills a block, which then waits for
+    /// its table: the next row.
+    fn add_until_full(&self, rows: &mut SharedRows, texts: &[&[u8]], start: usize, count: usize) -> usize {
         rows.places.clear();
         let mut full = None;
         for row in start..count {
@@ -166,18 +172,18 @@ impl SharedGroups {
                 rows.words[place as usize * width + width - 1] = rows.values.null_bits(row);
             }
         }
-        if !rows.keys.bytes().is_empty() {
+        if !texts.is_empty() {
             let shape = rows.keys.shape();
             for &place in &rows.places {
                 let key = &mut rows.words[place as usize * width..][..shape.words()];
                 let bytes = &mut rows.bytes[place as usize / BLOCK_ROWS];
-                shape.move_texts(key, rows.keys.bytes(), bytes);
+                shape.take_texts(key, texts, bytes);
             }
         }
         if let Some(partition) = full {
             self.flush_partition(rows, partition);
         }
-        if !rows.keys.bytes().is_empty() {
+        if !texts.is_empty() {
             for at in 0..rows.places.len() {
                 let partition = rows.places[at] as usize / BLOCK_ROWS;
                 if rows.bytes[partition].len() >= BLOCK_BYTES {
@@ -195,17 +201,15 @@ impl SharedGroups {
             return;
         }
         let start = partition * BLOCK_ROWS * rows.width;
-        let block = RowBlock {
-            words: rows.words[start..start + len * rows.width].to_vec(),
-            nulls: rows.nulls,
-            bytes: rows.bytes[partition].as_slice().to_vec(),
-        };
-        // (as much room as it took stays for the next ones, but not what a few long texts took)
-        rows.bytes[partition].clear();
-        rows.bytes[partition].shrink_to(BLOCK_BYTES);
-        let waiting = {
+        let mut block = self.spare.lock().pop().unwrap_or_default();
+        block
+            .words
+            .extend_from_slice(&rows.words[start..start + len * rows.width]);
+        block.nulls = rows.nulls;
+        std::mem::swap(&mut block.bytes, &mut rows.bytes[partition]);
+        let mut waiting = {
             let mut waiting = self.partitions[partition].waiting.lock();
-            waiting.bytes += block.bytes.len();
+            waiting.bytes += block.bytes.capacity();
             waiting.blocks.push(block);
             if waiting.blocks.len() < WAITING_BLOCKS && waiting.bytes < WAITING_BYTES {
                 return;
@@ -213,6 +217,13 @@ impl SharedGroups {
             std::mem::take(&mut *waiting)
         };
         self.add_blocks(partition, &waiting.blocks);
+        for block in &mut waiting.blocks {
+            block.words.clear();
+            block.bytes.clear();
+            // (not the room that a few long texts took)
+            block.bytes.shrink_to(BLOCK_BYTES);
+        }
+        self.spare.lock().append(&mut waiting.blocks);
     }
 
     fn add_blocks(&self, partition: usize, blocks: &[RowBlock]) {
@@ -241,11 +252,10 @@ impl SharedGroups {
             }
             Keys::new(table.shape())
         };
+        let mut texts = Vec::new();
         for chunk in chunks {
-            if !keys.read(
-                (0..chunk.column_count()).map(|column| chunk.column(column)),
-                chunk.len(),
-            ) {
+            let columns = (0..chunk.column_count()).map(|column| chunk.column(column));
+            if !keys.read(columns, chunk.len(), &mut texts) {
                 return false;
             }
         }
@@ -257,7 +267,7 @@ impl SharedGroups {
             if !groups.is_empty() {
                 let mut table = partition.table.lock();
                 let before = table.bytes();
-                table.absorb(&keys, lists, &groups);
+                table.absorb(&keys, &texts, lists, &groups);
                 self.bytes.fetch_add(table.bytes() - before, Ordering::Relaxed);
             }
         }
@@ -289,7 +299,52 @@ impl FinishedPartition {
     }
 }
 
+/// How many of the `count` rows with the keys `keys` are in the partition that has most of them; `None` for rows that
+/// can't be in shared tables.
+pub(super) fn most_of_a_partition<'a>(
+    shape: &KeyShape,
+    keys: impl Iterator<Item = &'a Vector>,
+    count: usize,
+) -> Option<usize> {
+    let mut read = Keys::new(shape);
+    if !read.read(keys, count, &mut Vec::new()) {
+        return None;
+    }
+    let mut rows = [0; PARTITIONS];
+    for row in 0..read.len() {
+        rows[partition_of(read.hash(row))] += 1;
+    }
+    rows.into_iter().max()
+}
+
 /// The high bits of a hash, which [`KeyTable`] doesn't look at.
 fn partition_of(hash: u64) -> usize {
     (hash >> (64 - PARTITIONS.trailing_zeros())) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pintaildb_common::types::LogicalType;
+
+    /// Rows of as many groups are spread over the partitions, and those of one group are in one, texts or not.
+    #[test]
+    fn rows_of_one_group_are_seen() {
+        const ROWS: usize = 2048;
+        let shape = |ty| KeyShape::new(&[ty]).unwrap();
+        for part in [0, 10, 1] {
+            let key = |row: usize| if part > 0 && row % part == 0 { 0 } else { row as i64 };
+            let numbers = Vector::from_fn::<i64>(LogicalType::BIGINT, ROWS, key);
+            let mut texts = Vector::new(LogicalType::VARCHAR, ROWS);
+            (0..ROWS).for_each(|row| texts.set_str(row, format!("a text of some length {}", key(row)).as_bytes()));
+            for (ty, keys) in [(LogicalType::BIGINT, &numbers), (LogicalType::VARCHAR, &texts)] {
+                let most = most_of_a_partition(&shape(ty), [keys].into_iter(), ROWS).unwrap();
+                match part {
+                    0 => assert!(most < 40, "{most}"),
+                    10 => assert!((ROWS / 10..ROWS / 10 + 40).contains(&most), "{most}"),
+                    _ => assert_eq!(most, ROWS),
+                }
+            }
+        }
+    }
 }

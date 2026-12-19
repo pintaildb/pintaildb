@@ -724,7 +724,26 @@ impl Vector {
 
     /// `visit(row, bytes)` for each of the first `count` rows of a VARCHAR/BLOB vector, in order, with `None` for a
     /// NULL: [`Self::str_at`] of each, with the vector's type checked once rather than per row.
-    pub fn each_str(&self, count: usize, mut visit: impl FnMut(usize, Option<&[u8]>)) {
+    pub fn each_str<'a>(&'a self, count: usize, mut visit: impl FnMut(usize, Option<&'a [u8]>)) {
+        if let Repr::Dictionary { sel, child, .. } = &self.repr
+            && let Some(indices) = sel.indices()
+            && let Repr::Flat(f) = &child.repr
+        {
+            child.check_native::<StringT>();
+            let strings = f.data.as_slice::<StringT>();
+            let all_valid = f.validity.all_valid();
+            for (row, &index) in indices[..count].iter().enumerate() {
+                let index = index as usize;
+                if all_valid || f.validity.is_valid(index) {
+                    // SAFETY: the string's bytes are inlined or live in a StringBuffer that the child keeps alive
+                    // (directly or via keep_alive), and `&'a self` borrows the child for as long as the bytes are read.
+                    visit(row, Some(unsafe { strings[index].as_bytes() }));
+                } else {
+                    visit(row, None);
+                }
+            }
+            return;
+        }
         let Repr::Flat(f) = &self.repr else {
             (0..count).for_each(|row| visit(row, self.str_at(row)));
             return;
