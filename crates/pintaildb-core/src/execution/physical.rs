@@ -4726,6 +4726,10 @@ const SHARED_SURE: [(usize, usize); 2] = [(8, 32), (4, 7)];
 /// How many times the groups a thread's first full table has are expected at most where one group has many of the rows.
 const GROUPS_BESIDE_DOMINANT: usize = 16;
 
+/// How many full tables of groups that may be, at most, however few the thread's table has when it asks
+/// ([`SHARED_SURE`]): enough for the threads to share tables ([`SHARED_GROUPS_FROM`]).
+const TABLES_BESIDE_DOMINANT: usize = 4;
+
 /// The part of the rows that one group has from which on the groups stay in a table of each thread, unless the shared
 /// tables tell its rows at one look ([`super::shared_groups::tells_dominant`]).
 const MOST_OF_ONE_GROUP: f64 = 0.7;
@@ -7764,7 +7768,8 @@ impl PhysicalAggregate {
         let mut expected = expected_groups(table.len(), rows.max(table.len() + 1));
         if busy > 0.0 {
             // (how many rows those are is known from one chunk only, and a few too little lets expect any number)
-            expected = expected.min((table.len() * GROUPS_BESIDE_DOMINANT) as f64);
+            let most = (table.len() * GROUPS_BESIDE_DOMINANT).max(state.sink_groups * TABLES_BESIDE_DOMINANT);
+            expected = expected.min(most as f64);
         }
         let dense =
             |ranges: &Vec<PerfectHashGroup>| expected * DENSE_GROUPS_PART as f64 >= (1u64 << ranges[0].bits) as f64;
