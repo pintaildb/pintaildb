@@ -69,7 +69,7 @@
  "debug_verify_stats": "For testing: checks that column statistics hold during execution. Accepted for compatibility; has no effect.",
  "debug_verify_vector": "For testing: rewrites vectors into other layouts (such as 'DICTIONARY_EXPRESSION' or 'CONSTANT_OPERATOR') to check operators handle them. Accepted for compatibility; has no effect.",
  "debug_wal_fsync_sleep_ms": "For testing: milliseconds each write-ahead-log fsync waits, to imitate slow durable storage. Accepted for compatibility; has no effect.",
- "debug_window_mode": "For testing: which window function implementation is used: 'WINDOW', 'COMBINE' or 'SEPARATE'. Accepted for compatibility; has no effect.",
+ "debug_window_mode": "For testing: how the frames of window functions are computed: 'SEPARATE' goes through the rows of each frame, 'WINDOW' and 'COMBINE' use an index over the rows.",
  "default_block_size": "The block size, in bytes, for newly created database files: a power of two from 16384 to 262144. Values are checked, but new files are currently always written with 262144-byte blocks.",
  "default_collation": "The collation used for text comparison and sorting when a query names none, for example 'nocase'.",
  "default_grammar_extensions": "The grammar extensions a session's parser uses when active_grammar_extensions is not set. PintailDB has no grammar extensions, so only an empty list is accepted.",

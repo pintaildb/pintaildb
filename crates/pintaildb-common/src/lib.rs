@@ -22,6 +22,7 @@ pub mod render_width;
 pub mod row;
 pub mod serde_impls;
 pub mod serializer;
+pub mod simd;
 pub mod sort_key;
 pub mod storage_version;
 pub mod string_cast;
