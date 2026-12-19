@@ -127,6 +127,11 @@
   twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
   instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
   Sums that statistics prove to fit in 64 bits take half the memory, in every `GROUP BY`.
+- `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
+  each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
+  radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
+  x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 38% less
+  time (phases 728, 730).
 - Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
   variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
   `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
@@ -179,6 +184,15 @@
   without counting and placing them again; and each key is hashed once, when it is made, and keeps its hash to the
   partition's table. A join of 600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread;
   TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer (phase 696).
+- A scan of strings stored with DICT_FSST compression finds where each row's dictionary entry goes among the strings
+  of its vector with one read per row rather than two, and no test of each row for a NULL. TPC-H SF1 on x86-64 Linux:
+  ~1% less time over the string-heavy queries, Q13 at 8 threads 26.5 to 25.0 ms (phase 718).
+- On x86-64 processors with AVX-512 VBMI (Intel since Ice Lake, AMD since Zen 4), compressed columns are unpacked by
+  hand-written kernels that place each value's bytes with one `vpermb`: bit-packed values and selected rows of them,
+  FOR and DELTA_FOR runs (with their running sums), and the doubles and floats of ALP. The AVX2 copies of the hot loops
+  are now built for all of x86-64-v3 (BMI2, POPCNT and the rest), and the join filter's selection has one. TPC-H SF1 on
+  x86-64 Linux (Zen 5): 6% less time at one thread (676 to 636 ms, all 22 queries), about 1% at eight.
+  `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` keeps to that level, for timing (phases 703, 705).
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
   TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
