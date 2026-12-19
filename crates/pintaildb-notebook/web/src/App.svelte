@@ -15,6 +15,7 @@
     renameNotebook,
     saveNotebook,
     setInputs,
+    stopServer,
     useLink,
     type CellKind,
     type Info,
@@ -23,7 +24,7 @@
     type SavedOutput,
   } from './api.svelte';
   import type { RunMode } from './Editor.svelte';
-  import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
+  import { flushUntitled, keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
   import { SAVED_TOTAL_BYTES, cellName, cleanInput, cleanPath, guessKind, newCell, outlineOf, paramsOf, readersOf, runOrder, scheduleError, sourcesOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
@@ -56,6 +57,7 @@
     | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string; inputs?: { id: string; name: string; value: string; type: string }[] }
     | { kind: 'delete'; error: string }
     | { kind: 'leave'; error: string }
+    | { kind: 'stop'; busy: boolean; error: string }
     | { kind: 'keys' }
     | { kind: 'schedule'; line: string; error: string }
     | { kind: 'export'; format: 'html' | 'md'; code: boolean; rows: number; runFirst: boolean; busy: boolean; error: string };
@@ -299,7 +301,7 @@
     // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and every
     // half minute while it is in view
     const relist = () => {
-      if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused) {
+      if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused && !connection.stopped) {
         refreshList();
       }
     };
@@ -380,6 +382,26 @@
       if (path && (saveState === 'error' || saveState === 'unsaved')) await save();
     } catch {
       // the banner stays
+    }
+  }
+
+  function stopDialog() {
+    menuOpen = false;
+    dialog = { kind: 'stop', busy: false, error: '' };
+  }
+
+  /** Stops the server, once the open notebook is saved (or its edits given up). */
+  async function stopNow() {
+    if (dialog?.kind !== 'stop') return;
+    dialog.busy = true;
+    // edits that can't be saved ask first, in a dialog in place of this one; Cancel there leaves the server running
+    if (!(await canLeave())) return;
+    await flushUntitled();
+    try {
+      await stopServer();
+      dialog = null;
+    } catch (e) {
+      dialog = { kind: 'stop', busy: false, error: (e as Error).message };
     }
   }
 
@@ -1194,6 +1216,9 @@
       ...(here?.kind === 'sql' && here.name && readersOf(cells, here.id).length
         ? [{ id: 'run-readers', label: `Run this cell and the cells that read ${here.name}`, group: 'Cells', run: () => runReaders(here.id, true) }]
         : []),
+      ...(conn.kind === 'ready' && conn.info.can_stop && online
+        ? [{ id: 'stop-server', label: 'Stop the notebook server…', group: 'Notebook', run: stopDialog }]
+        : []),
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
       { id: 'tables', label: dataOpen ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
       ...themes.map((t) => ({ id: `theme-${t}`, label: `Theme: ${themeName[t]}`, group: 'View', run: () => pickTheme(t) })),
@@ -1381,7 +1406,8 @@
 
   const nextCount = () => ++counter;
   const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
-  const online = $derived(conn.kind === 'ready' && connection.online && !connection.refused);
+  const online = $derived(conn.kind === 'ready' && connection.online && !connection.refused && !connection.stopped);
+  const inMemory = $derived(conn.kind === 'ready' && (conn.info.database === ':memory:' || conn.info.database.startsWith('in memory')));
   const deletedOnDisk = $derived(saveState === 'conflict' && conflictVersion === null);
   const saveLabel = $derived(
     !path
@@ -1522,6 +1548,10 @@
             <button type="button" role="menuitem" onclick={openFind}>Find and replace… <span class="key">Ctrl/⌘+Shift+F</span></button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
           {/if}
+          {#if conn.kind === 'ready' && conn.info.can_stop && online}
+            <hr />
+            <button type="button" role="menuitem" onclick={stopDialog}>Stop the notebook server…</button>
+          {/if}
         </div>
       {/if}
     </div>
@@ -1551,10 +1581,10 @@
       <span
         class="conn"
         class:ok={online}
-        class:bad={!online && !connection.refused}
+        class:bad={!online && !connection.refused && !connection.stopped}
         class:warn={connection.refused}
-        title={online ? conn.info.database : connection.refused ? 'The server started again: it needs the new link' : 'The notebook server is not answering'}
-        ><span class="label">{online ? `${fileName(conn.info.database)}${conn.info.read_only ? ' · read-only' : ''}` : connection.refused ? 'needs the new link' : 'not connected'}</span></span>
+        title={online ? conn.info.database : connection.refused ? 'The server started again: it needs the new link' : connection.stopped ? 'The notebook server was stopped from this page' : 'The notebook server is not answering'}
+        ><span class="label">{online ? `${fileName(conn.info.database)}${conn.info.read_only ? ' · read-only' : ''}` : connection.refused ? 'needs the new link' : connection.stopped ? 'stopped' : 'not connected'}</span></span>
     {:else if conn.kind === 'error'}
       <span class="conn" class:bad={!connection.refused} class:warn={connection.refused}><span class="label">{connection.refused ? 'needs the link' : 'not connected'}</span></span>
     {:else}
@@ -1609,6 +1639,11 @@
           <button class="btn" type="submit">Connect</button>
         </form>
         {#if newLinkError}<p class="formerr">{newLinkError}</p>{/if}
+      </div>
+    {:else if connection.stopped}
+      <div class="banner info" role="status">
+        <span><b>The notebook server has stopped.</b> You can close this tab. To go on here, start the server again and press Reconnect.{path && saveState !== 'saved' ? ' Your latest edits are kept in this browser until they are saved.' : ''}</span>
+        <button class="btn" type="button" onclick={reconnect}>Reconnect</button>
       </div>
     {:else if conn.kind === 'ready' && !connection.online}
       <div class="banner" role="alert">
@@ -1910,6 +1945,18 @@
           <button class="btn" type="button" onclick={() => answerLeave('discard')}>Discard</button>
           <button class="btn pri" type="button" onclick={() => answerLeave('keep')}>{saveState === 'conflict' ? 'Keep mine' : 'Try again'}</button>
         </div>
+      {:else if dialog.kind === 'stop'}
+        <h2 id="dialog-title">Stop the notebook server?</h2>
+        <p>
+          It stops for every page and everyone using it, not only this tab{Object.values(runningCells).some(Boolean) ? ', and the query running here ends' : ''}.
+          To use the notebook again, you start the server again.
+        </p>
+        {#if inMemory}<p>The database is in memory: the tables made in it are lost when it closes.</p>{/if}
+        {#if dialog.error}<p class="formerr">{dialog.error}</p>{/if}
+        <div class="actions">
+          <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
+          <button class="btn pri danger" type="button" onclick={stopNow} disabled={dialog.busy}>{dialog.busy ? 'Stopping…' : 'Stop the server'}</button>
+        </div>
       {:else if dialog.kind === 'export'}
         {@const d = dialog}
         <h2 id="dialog-title">Export as a report</h2>
@@ -2044,7 +2091,7 @@
   /* the main action (Run all, a dialog's yes): the blue */
   .btn.pri { background: var(--cell-on-bar); color: var(--on-accent); border-color: var(--cell-on-bar); }
   .btn.pri:hover:not(:disabled) { border-color: var(--cell-on-bar); filter: brightness(1.08); }
-  .btn.pri.danger { background: var(--err); border-color: var(--err); color: #fff; }
+  .btn.pri.danger { background: var(--err); border-color: var(--err); color: var(--bg); }
   .btn:focus-visible, .icon:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
   .icon { width: 34px; height: 34px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; cursor: pointer; font-size: 15px; flex-shrink: 0; }
   .icon:disabled { opacity: 0.5; cursor: default; }
