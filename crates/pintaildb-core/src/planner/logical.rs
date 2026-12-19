@@ -44,6 +44,27 @@ pub struct PerfectHashGroup {
     pub bits: u32,
 }
 
+/// The ranges of the groups of an aggregate of integers, from their statistics.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GroupRanges {
+    pub groups: Vec<PerfectHashGroup>,
+    /// whether they are small enough for a perfect hash aggregate (`perfect_ht_threshold`); a larger range, of one
+    /// group column, is for a hash aggregate whose threads may find that its values are most of the range
+    pub perfect: bool,
+}
+
+/// The most bits of the range of a group column that a hash aggregate may keep a state for every value of.
+const DENSE_GROUP_BITS: u64 = 22;
+
+impl GroupRanges {
+    /// The ranges `groups`, when they are of use: with at most `perfect_ht_threshold` bits, or of one column.
+    pub fn new(groups: Vec<PerfectHashGroup>, perfect_ht_threshold: u64) -> Option<Self> {
+        let bits: u64 = groups.iter().map(|group| u64::from(group.bits)).sum();
+        let perfect = bits <= perfect_ht_threshold;
+        (perfect || (groups.len() == 1 && bits <= DENSE_GROUP_BITS)).then_some(Self { groups, perfect })
+    }
+}
+
 /// A LIMIT or OFFSET that failed to evaluate when the plan was bound: the error, which a row that reaches the limit
 /// raises, and the LIMIT and OFFSET as they were written, which SQL export spells again (`BoundLimitNode` of an
 /// expression).
@@ -253,7 +274,7 @@ pub enum LogicalOperatorKind {
         /// `CanUsePerfectHashAggregate`, which the statistics tell: the groups are integers of so
         /// small a range that a value's offset from the minimum can index the groups' table; the
         /// range of each group (`group_stats`)
-        perfect_hash: Option<Vec<PerfectHashGroup>>,
+        perfect_hash: Option<GroupRanges>,
         /// `CapGroupedAggregateCardinalityByKeyDomain`, which the statistics tell: at most how many
         /// combinations of groups there are, from the ranges and types of the groups
         domain_cap: Option<u64>,
