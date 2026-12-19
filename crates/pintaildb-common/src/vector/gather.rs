@@ -15,9 +15,10 @@ const VALUES_AHEAD: usize = 64;
 const ROWS_AHEAD: usize = 16;
 
 /// The fewest columns of fixed width, and the fewest rows, that gain from being gathered as whole rows
-/// ([`ChunkRows::make_rows`]). With fewer, making the rows costs more than the reads of memory they save.
-const LEAST_ROW_COLUMNS: usize = 4;
-const LEAST_ROWS: usize = 6_000_000;
+/// ([`ChunkRows::make_rows`]). With fewer, making the rows costs more than the reads of memory they save: on x86-64, at
+/// 8 threads, sorts of 6 million rows took 3 to 6% longer with them, and sorts of 12 million 1 to 10% less.
+const LEAST_ROW_COLUMNS: usize = 3;
+const LEAST_ROWS: usize = 12_000_000;
 
 /// Runs `read` on each of `ids` with its place, and `fetch` on the one `ahead` of it: the rows are in no order of
 /// memory, so the processor cannot guess what is read next.
