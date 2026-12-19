@@ -7,7 +7,7 @@ use std::sync::Arc;
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::query::{Op, Program};
 use pintaildb_gpu::scan::{COUNTS, Largest, ScanQuery, Scramble, Shape, VECTOR_ROWS};
-use pintaildb_gpu::scanner::Batch;
+use pintaildb_gpu::scanner::{Batch, GroupTable};
 
 /// On Linux, has storage blocks where the GPU can read them, as in the shell.
 #[global_allocator]
@@ -604,6 +604,11 @@ fn batches_add_into_a_hash_table() {
         shape.shared = true;
         shape.hashed = Some(bits);
         assert!(scanner.table(&query, &shape, bits - 24).is_err(), "too few places");
+        let bytes = GroupTable::bytes(&query, &shape, then).unwrap();
+        if bytes > scanner.max_table_bytes() {
+            eprintln!("{bytes} bytes are more than a buffer of this GPU has");
+            continue;
+        }
         let mut table = scanner.table(&query, &shape, first).unwrap();
         let mut expected: HashMap<u64, [i128; 4]> = HashMap::new();
         let (mut fresh, mut outside) = (0, 0);

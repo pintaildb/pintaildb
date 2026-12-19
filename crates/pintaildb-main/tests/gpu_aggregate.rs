@@ -635,7 +635,7 @@ fn gpu_groups_by_many_values() {
                  CASE WHEN hash(i, 5) % 5 = 0 THEN NULL ELSE (hash(i, 6) % 4000)::INTEGER END AS n, \
                  (hash(i, 7) % 60)::SMALLINT AS g, 'name ' || (hash(i, 8) % 9) AS s, \
                  (hash(i, 9) % 3)::INTEGER * 1000000000 AS apart, \
-                 CASE WHEN i % 7 = 0 THEN NULL ELSE (hash(i, 10) % 700)::BIGINT * 70000000001 - 9000000000000 END AS id \
+                 CASE WHEN i % 7 = 0 THEN NULL ELSE (hash(i, 10) % 700)::BIGINT * 1000000007 - 90000000000 END AS id \
              FROM range(300123) r(i)",
             "CHECKPOINT",
         ] {
