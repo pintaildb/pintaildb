@@ -136,6 +136,8 @@
 - `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
 - So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
   use; before, it read and joined every column of both tables (phase 767).
+- A `DELETE` no longer passes on columns that only its filters read: `DELETE FROM t WHERE k = 5` read `k` again for the
+  rows it deletes, and `DELETE ... USING` joined such columns (phase 819).
 - `GROUP BY` of one integer column whose values fill most of a range of up to about 4 million (ids, codes) is about
   twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
   instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
