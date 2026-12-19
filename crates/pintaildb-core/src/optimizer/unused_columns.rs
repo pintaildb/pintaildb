@@ -142,6 +142,7 @@ fn children_by_position(kind: &K, by_position: bool) -> bool {
         | K::Limit { .. }
         | K::Distinct { .. }
         | K::CrossProduct
+        | K::PositionalJoin
         | K::Join { .. }
         | K::DelimJoin { .. }
         | K::MarkJoin { .. }

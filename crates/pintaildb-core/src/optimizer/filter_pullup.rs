@@ -301,7 +301,7 @@ impl FilterPullup {
             let table_index = *table_index;
             for expr in expressions {
                 expr.walk_mut(&mut |e| {
-                    if let BoundExprKind::ColumnRef { binding, .. } = &mut e.kind {
+                    if let BoundExprKind::ColumnRef { binding, depth: 0 } = &mut e.kind {
                         binding.table_index = table_index;
                     }
                 });
@@ -312,8 +312,11 @@ impl FilterPullup {
 }
 
 /// `ReplaceExpressionBinding`: the filter reads the projection's columns, which get those it
-/// reads that it does not have.
+/// reads that it does not have. Columns of a query around this one stay as they are.
 fn replace_binding(projection: &mut Vec<BoundExpr>, expr: &mut BoundExpr, table_index: usize) {
+    if matches!(expr.kind, BoundExprKind::ColumnRef { depth: 1.., .. }) {
+        return;
+    }
     if let BoundExprKind::ColumnRef { binding, .. } = &expr.kind {
         let binding = *binding;
         let found = projection.iter().position(|p| {

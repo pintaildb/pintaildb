@@ -150,6 +150,13 @@ impl Pass<'_> {
             K::Join { .. } => self.compress_comparison_join(op),
             _ => HashMap::new(),
         };
+        // a binding a lower operator moved and this one moved again is read above under this one's: without that,
+        // an operator above a chain of compressed joins reads a binding that is gone
+        for to in changed.values_mut() {
+            if let Some(again) = new.get(to) {
+                *to = *again;
+            }
+        }
         changed.extend(new);
         changed
     }

@@ -27,11 +27,16 @@ fn test_config() -> Config {
         shutdown_grace_ms: 5_000,
         log: Default::default(),
         backup: None,
+        cluster: None,
+        remote_block_cache: None,
         audit: None,
         tenants: Default::default(),
         oidc: None,
         databases: Vec::new(),
         s3: None,
+        r2: None,
+        gcs: None,
+        azure: None,
         flight: None,
         notebook: None,
         users: vec![User {
@@ -2652,6 +2657,337 @@ async fn a_remote_database_is_served_read_only_with_the_servers_keys() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn a_remote_database_is_read_on_with_the_keys_that_replace_its_own() {
+    let (s3_server, s3, dir) = remote_database("rotated", 0o600);
+    let credentials = s3.credentials_file.clone().unwrap();
+    // hashes do not compress: the table has blocks that opening the database does not read
+    let file = dir.join("big.pintaildb");
+    {
+        let database = pintaildb::Database::open(&file, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE t AS SELECT hash(range) AS i FROM range(200000); CHECKPOINT")
+            .unwrap();
+    }
+    s3_server.put("bucket/sales.pintaildb", std::fs::read(&file).unwrap());
+    let mut config = test_config();
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    let (server, address) = start_server(config).await;
+    let client = connect(address).await;
+    let sum = "SELECT sum(i) FROM t";
+    // the database is open, and none of the table's rows read yet, as the keys expire
+    let expected = simple_rows(&client, "SELECT sum(hash(range)) FROM range(200000)").await;
+    s3_server.behaviour.credentials.lock().unwrap().as_mut().unwrap().key_id = "next".into();
+    *s3_server.behaviour.stale_key_code.lock().unwrap() = Some("ExpiredToken".into());
+    // with the old file, and one that is written in part, the client gets S3's refusal, and nothing of the file
+    for file in [None, Some("access_key_id = \"next\"\nsecret_acc")] {
+        if let Some(file) = file {
+            std::fs::write(&credentials, file).unwrap();
+        }
+        let error = client.simple_query(sum).await.unwrap_err();
+        let message = error.as_db_error().unwrap().message().to_string();
+        assert!(message.contains("HTTP 400"), "{message}");
+        assert!(!message.contains("credentials"), "{message}");
+    }
+    // replaced as it should be, the same session reads on
+    let next = dir.join("next.toml");
+    std::fs::write(&next, "access_key_id = \"next\"\nsecret_access_key = \"secret\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::rename(&next, &credentials).unwrap();
+    assert_eq!(simple_rows(&client, sum).await, expected);
+    drop(client);
+    let report = server.shutdown(Duration::from_millis(100)).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    drop(s3_server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Writes `text` to the credentials file `path`, whole and only the owner's, as the manual says to.
+fn replace_credentials(path: &std::path::Path, text: &str) {
+    let next = path.with_extension("next");
+    std::fs::write(&next, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::rename(&next, path).unwrap();
+}
+
+/// A database file whose table `t` has blocks that opening it does not read (hashes do not compress), and the sum of
+/// them.
+fn database_of_hashes(dir: &std::path::Path) -> (Vec<u8>, String) {
+    let file = dir.join("hashes.pintaildb");
+    let database = pintaildb::Database::open(&file, false).unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("CREATE TABLE t AS SELECT hash(range) AS i FROM range(200000); CHECKPOINT")
+        .unwrap();
+    let sum = connection.query("SELECT sum(i) FROM t").unwrap().value(0, 0);
+    drop((connection, database));
+    (std::fs::read(&file).unwrap(), sum.try_to_string().unwrap())
+}
+
+/// Opens the database at `path` of a server of `config`, and reads its table only after `rotate` replaced the keys the
+/// store takes and the server's file.
+async fn read_across_a_rotation(mut config: Config, path: &str, expected: &str, rotate: impl FnOnce()) {
+    config.databases = vec![pintaildb_server::config::DatabaseEntry {
+        path: path.into(),
+        ..remote_entry(true)
+    }];
+    config.check().unwrap();
+    let (server, address) = start_server(config).await;
+    let client = connect(address).await;
+    assert_eq!(
+        simple_rows(&client, "SELECT current_database()").await,
+        vec![vec![Some("sales".to_string())]]
+    );
+    rotate();
+    assert_eq!(
+        simple_rows(&client, "SELECT sum(i) FROM t").await,
+        vec![vec![Some(expected.to_string())]],
+        "{path}"
+    );
+    drop(client);
+    server.shutdown(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn r2_and_gcs_databases_are_read_with_the_keys_of_their_own_sections() {
+    use pintaildb_httpfs::test_server::S3Credentials;
+    let (store, s3, dir) = remote_database("r2-gcs", 0o600);
+    let (file, sum) = database_of_hashes(&dir);
+    store.put("bucket/sales.pintaildb", file);
+    let endpoint = Some(format!("127.0.0.1:{}", store.port));
+    let credentials = dir.join("store-credentials.toml");
+    let accept = |key: &str| {
+        *store.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+            key_id: key.into(),
+            secret: format!("{key} secret"),
+            region: "auto".into(),
+        });
+        replace_credentials(
+            &credentials,
+            &format!("access_key_id = \"{key}\"\nsecret_access_key = \"{key} secret\"\n"),
+        );
+    };
+    let mut config = test_config();
+    // `[s3]` is there too, with keys that these stores do not take
+    config.s3 = Some(s3);
+    config.r2 = Some(pintaildb_server::config::R2 {
+        endpoint: endpoint.clone(),
+        use_ssl: Some(false),
+        credentials_file: Some(credentials.clone()),
+        ..Default::default()
+    });
+    config.gcs = Some(pintaildb_server::config::Gcs {
+        endpoint,
+        use_ssl: Some(false),
+        credentials_file: Some(credentials.clone()),
+        ..Default::default()
+    });
+    for scheme in ["r2", "gs", "gcs"] {
+        accept("one");
+        let path = format!("{scheme}://bucket/sales.pintaildb");
+        read_across_a_rotation(config.clone(), &path, &sum, || accept("two")).await;
+    }
+
+    // a bearer token, which the test server does not check, is sent as it is, and no key with it
+    *store.behaviour.credentials.lock().unwrap() = None;
+    store.behaviour.requests.lock().unwrap().clear();
+    replace_credentials(&credentials, "bearer_token = \"a-token\"\n");
+    config.r2 = None;
+    read_across_a_rotation(config, "gs://bucket/sales.pintaildb", &sum, || ()).await;
+    for (_, headers) in store.behaviour.requests.lock().unwrap().iter() {
+        let authorization = headers.iter().find(|(name, _)| name == "authorization");
+        assert_eq!(authorization.map(|(_, value)| value.as_str()), Some("Bearer a-token"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn azure_databases_are_read_with_the_credentials_of_their_section() {
+    use pintaildb_azure::test_server::{KEY, TestServer};
+    let dir = std::env::temp_dir().join(format!("pintail-server-azure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, sum) = database_of_hashes(&dir);
+    let store = TestServer::start();
+    store.put("private", "sales.pintaildb", file);
+    let credentials = dir.join("azure.toml");
+    let accept = |key: &str| {
+        store.state.lock().unwrap().key = Some(key.to_string());
+        let connection_string = store.connection_string().replace(KEY, key);
+        replace_credentials(&credentials, &format!("connection_string = \"{connection_string}\"\n"));
+    };
+    let mut config = test_config();
+    config.azure = Some(pintaildb_server::config::Azure {
+        credentials_file: Some(credentials.clone()),
+        ..Default::default()
+    });
+    // base64 of other keys
+    for path in ["az://private/sales.pintaildb", "abfss://private/sales.pintaildb"] {
+        accept("b25l");
+        read_across_a_rotation(config.clone(), path, &sum, || accept("dHdv")).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_client_is_not_told_what_is_wrong_with_the_credentials_file() {
+    let (_store, s3, dir) = remote_database("broken-file", 0o600);
+    let credentials = s3.credentials_file.clone().unwrap();
+    let mut config = test_config();
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    // it broke after the server started, and before the database was opened
+    let address = start_with(config.clone()).await;
+    for file in [
+        "secret_access_key = \"hidden",
+        "access_key_id = \"key\"\nsecret_access_key = 987654321\n",
+    ] {
+        replace_credentials(&credentials, file);
+        let reason = config.check().unwrap_err();
+        assert!(reason.contains("line "), "{reason}");
+        assert!(!reason.contains("hidden") && !reason.contains("987654321"), "{reason}");
+        let message = match connect_as(address, "alice", PASSWORD, "sales").await {
+            Ok(client) => {
+                let error = client.simple_query("SELECT 1 FROM t").await.unwrap_err();
+                error.as_db_error().unwrap().message().to_string()
+            }
+            Err(message) => message,
+        };
+        assert!(message.contains("cannot read its credentials"), "{message}");
+        assert!(!message.contains("toml"), "{message}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sections_of_the_object_stores_are_checked_at_start() {
+    use pintaildb_server::config::{Azure, Gcs, R2};
+    let dir = std::env::temp_dir().join(format!("pintail-server-stores-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("credentials.toml");
+    let check = |config: &Config| config.check().unwrap_err();
+    let mut config = test_config();
+    config.r2 = Some(R2::default());
+    assert_eq!(check(&config), "[r2] needs account_id or endpoint, and not both");
+    config.r2 = Some(R2 {
+        account_id: Some("abc".into()),
+        ..R2::default()
+    });
+    config.check().unwrap();
+    config.gcs = Some(Gcs {
+        credentials_file: Some(file.clone()),
+        ..Gcs::default()
+    });
+    for text in [
+        "",
+        "access_key_id = \"a\"",
+        "bearer_token = \"a\"\naccess_key_id = \"a\"\nsecret_access_key = \"b\"",
+    ] {
+        replace_credentials(&file, text);
+        assert!(check(&config).ends_with("needs access_key_id and secret_access_key, or bearer_token"));
+    }
+    replace_credentials(&file, "bearer_token = \"a\"");
+    config.check().unwrap();
+    config.gcs = None;
+    let azure = Azure {
+        credentials_file: Some(file.clone()),
+        ..Azure::default()
+    };
+    config.azure = Some(azure.clone());
+    for text in [
+        "",
+        "tenant_id = \"a\"\nclient_id = \"b\"",
+        "access_token = \"a\"\nconnection_string = \"b\"",
+    ] {
+        replace_credentials(&file, text);
+        assert!(
+            check(&config)
+                .ends_with("needs connection_string, or access_token, or tenant_id, client_id and client_secret")
+        );
+    }
+    replace_credentials(&file, "tenant_id = \"a\"\nclient_id = \"b\"\nclient_secret = \"c\"");
+    config.check().unwrap();
+    config.azure = Some(Azure {
+        credential_chain: Some("managed_identity".into()),
+        ..azure
+    });
+    assert_eq!(
+        check(&config),
+        "[azure] takes one of credential_chain, managed_identity_client_id and credentials_file"
+    );
+    config.azure = Some(Azure {
+        credential_chain: Some("env;magic".into()),
+        ..Azure::default()
+    });
+    assert!(check(&config).starts_with("azure.credential_chain: \"magic\" is not one of"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_restarted_server_reads_a_remote_databases_blocks_from_its_disk_cache() {
+    let (s3_server, s3, dir) = remote_database("block-cache", 0o600);
+    let mut config = test_config();
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    config.remote_block_cache = Some(pintaildb_server::config::RemoteBlockCache {
+        directory: dir.join("cache"),
+        max_size: Some("1GB".into()),
+    });
+    let gets = || s3_server.behaviour.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let mut read = Vec::new();
+    for _ in 0..2 {
+        let before = gets();
+        let (server, address) = start_server(config.clone()).await;
+        let client = connect(address).await;
+        assert_eq!(
+            simple_rows(&client, "SELECT sum(i) FROM t").await,
+            vec![vec![Some("4999950000".to_string())]]
+        );
+        // the client cannot move the cache: the server's configuration is locked
+        let error = client
+            .simple_query("SET remote_block_cache_directory = '/tmp'")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("Cannot change configuration option remote_block_cache_directory"),
+            "{error:?}"
+        );
+        drop(client);
+        let report = server.shutdown(Duration::from_millis(100)).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        read.push(gets() - before);
+    }
+    // the restarted server reads only the file's headers from the server, not its blocks
+    assert!(read[1] < read[0], "{read:?}");
+    let cached = std::fs::read_dir(dir.join("cache").join("pintaildb_remote_blocks"))
+        .unwrap()
+        .flatten()
+        // a folder for each file, beside the count of their bytes
+        .filter(|entry| entry.path().is_dir())
+        .map(|folder| std::fs::read_dir(folder.path()).unwrap().count())
+        .sum::<usize>();
+    assert!(cached > 1, "{cached}");
+    // a size with more than letters, digits, dots and spaces is refused at start
+    config.remote_block_cache.as_mut().unwrap().max_size = Some("1GB'; x".into());
+    assert_eq!(
+        config.check().unwrap_err(),
+        "remote_block_cache.max_size \"1GB'; x\" is not a size such as \"10GB\""
+    );
+    drop(s3_server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn super_metrics(http_address: SocketAddr) -> (u16, String) {
     http(http_address, "GET", "/metrics").await
 }
@@ -2674,6 +3010,10 @@ async fn allow_remote_paths_off_keeps_statements_from_remote_files() {
     for sql in [
         format!("SELECT * FROM '{}'", s3_server.url("x.csv")),
         "SELECT * FROM 's3://bucket/x.csv'".to_string(),
+        "SELECT * FROM 'r2://bucket/x.csv'".to_string(),
+        "SELECT * FROM 'gs://bucket/x.csv'".to_string(),
+        "SELECT * FROM 'az://account.blob.core.windows.net/container/x.csv'".to_string(),
+        "SELECT * FROM 'abfss://account.dfs.core.windows.net/container/x.csv'".to_string(),
     ] {
         let error = client.simple_query(&sql).await.unwrap_err();
         let message = error.as_db_error().unwrap().message().to_string();
