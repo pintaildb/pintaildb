@@ -60,7 +60,8 @@ fn same(c: &mut Connection, keys: &[&str], aggregates: &str, from: &str) -> Stri
     shared[0].clone()
 }
 
-const MANY: &str = "a: count(*), b: count(v), c: sum(v), d: avg(v), e: min(v), f: max(big), g: sum(d), h: min(m)";
+const MANY: &str = "a: count(*), b: count(v), c: sum(v), d: avg(v), e: min(v), f: max(big), g: sum(d), h: min(m), \
+                    i: max(v), j: avg(d), k: max(m), l: sum(m), n: count(d)";
 
 #[test]
 fn groups_of_shared_tables_are_those_looked_up() {

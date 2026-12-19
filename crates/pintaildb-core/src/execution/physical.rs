@@ -29,7 +29,7 @@ use crate::execution::shared_groups::{SharedGroups, SharedRows};
 use crate::execution::temporary::{self, Buffered, PartitionedSpill, SpillFile};
 use crate::function::aggregates::{AggregateState, ClusteredRows, StateList, combine_states, value_keys};
 use crate::function::run_states::{PackedStates, RunStates};
-use crate::function::slot_rows::{KeyShape, KeyTable, SlotRows, is_key};
+use crate::function::slot_rows::{KeyShape, KeyTable, SlotAggregate, SlotRows, is_key};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
@@ -4993,6 +4993,21 @@ struct SlotState {
     side: Option<SlotRows>,
 }
 
+/// An aggregate as [`SlotRows`] takes it. Those of the same column are given the same values, but where one has a
+/// `FILTER`.
+fn slot_aggregate(aggregate: &BoundAggregate) -> SlotAggregate<'_> {
+    let argument = aggregate.children.first();
+    let column = argument.and_then(|argument| match argument.kind {
+        BoundExprKind::Reference(column) if aggregate.filter.is_none() => Some(column),
+        _ => None,
+    });
+    (
+        &aggregate.function,
+        argument.map(|argument| &argument.return_type),
+        column,
+    )
+}
+
 /// How many groups there are, if those of `rows` rows, of which there are `groups`, are any of them with the same
 /// chance: the number for which as many rows have that many groups, `n * (1 - e^(-rows / n))`.
 fn expected_groups(groups: usize, rows: usize) -> f64 {
@@ -7572,10 +7587,7 @@ impl PhysicalAggregate {
             {
                 return Ok(false);
             }
-            let functions = self
-                .aggregates
-                .iter()
-                .map(|a| (&*a.function, a.children.first().map(|child| &child.return_type)));
+            let functions = self.aggregates.iter().map(slot_aggregate);
             let lists: Vec<StateList> = self.aggregates.iter().map(state_list).collect();
             let Some(states) = SlotRows::new(functions, &lists, values.capacity()) else {
                 state.entries_off = true;
@@ -7775,10 +7787,7 @@ impl PhysicalAggregate {
                     true => 0,
                     false => (expected * 1.1) as usize / super::shared_groups::PARTITIONS,
                 };
-                let functions = self
-                    .aggregates
-                    .iter()
-                    .map(|a| (&*a.function, a.children.first().map(|child| &child.return_type)));
+                let functions = self.aggregates.iter().map(slot_aggregate);
                 let lists: Vec<StateList> = self.aggregates.iter().map(state_list).collect();
                 let Some(table) = KeyTable::new(functions, &lists, shape, groups) else {
                     return Ok(false);
@@ -8042,13 +8051,7 @@ impl PhysicalAggregate {
         state.bytes = self.dense_bytes(state, slots);
         // the states of all aggregates side by side, where each can be: a row then finds them all in one place
         let side = match self.aggregates.iter().all(|aggregate| aggregate.filter.is_none()) {
-            true => SlotRows::new(
-                self.aggregates
-                    .iter()
-                    .map(|a| (&*a.function, a.children.first().map(|child| &child.return_type))),
-                &state.states,
-                slots,
-            ),
+            true => SlotRows::new(self.aggregates.iter().map(slot_aggregate), &state.states, slots),
             false => None,
         };
         if side.is_none() {
