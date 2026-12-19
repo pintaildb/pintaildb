@@ -8,6 +8,31 @@ use std::sync::Arc;
 
 const ROW_BITS: u32 = STANDARD_VECTOR_SIZE.trailing_zeros();
 
+/// How many rows ahead a gather of one column fetches memory: 64 values are few lines of the cache.
+const VALUES_AHEAD: usize = 64;
+
+/// How many rows ahead a gather of whole rows fetches memory: each is a line of the cache or more.
+const ROWS_AHEAD: usize = 16;
+
+/// The fewest columns of fixed width, and the fewest rows, that gain from being gathered as whole rows
+/// ([`ChunkRows::make_rows`]). With fewer, making the rows costs more than the reads of memory they save.
+const LEAST_ROW_COLUMNS: usize = 4;
+const LEAST_ROWS: usize = 6_000_000;
+
+/// Runs `read` on each of `ids` with its place, and `fetch` on the one `ahead` of it: the rows are in no order of
+/// memory, so the processor cannot guess what is read next.
+#[inline(always)]
+fn read_ahead(ids: &[u32], ahead: usize, fetch: impl Fn(u32), mut read: impl FnMut(usize, u32)) {
+    let fetched = ids.get(ahead..).unwrap_or(&[]);
+    for (at, (&id, &next)) in ids.iter().zip(fetched).enumerate() {
+        fetch(next);
+        read(at, id);
+    }
+    for (at, &id) in ids.iter().enumerate().skip(fetched.len()) {
+        read(at, id);
+    }
+}
+
 /// The rows of chunks of at most a vector each, which [`Self::gather`] reads in any order.
 #[derive(Debug)]
 pub struct ChunkRows {
@@ -16,7 +41,7 @@ pub struct ChunkRows {
     chunks: Vec<DataChunk>,
     columns: Vec<Column>,
     len: usize,
-    /// after [`Self::into_rows`]: the values of the columns that have a slot, each row's in `width` words together,
+    /// after [`Self::make_rows`]: the values of the columns that have a slot, each row's in `width` words together,
     /// a list for each chunk; and the word whose bits say which of them are NULL, if any can be
     rows: Vec<Vec<u64>>,
     width: usize,
@@ -31,7 +56,7 @@ struct Column {
     slot: Option<(usize, u32)>,
 }
 
-/// A value of a column of fixed width as one or two of the 64-bit words of a row ([`ChunkRows::into_rows`]).
+/// A value of a column of fixed width as one or two of the 64-bit words of a row ([`ChunkRows::make_rows`]).
 trait Words: Copy {
     fn put(self, to: &mut [u64]);
     fn get(from: &[u64]) -> Self;
@@ -248,12 +273,23 @@ impl ChunkRows {
         }
     }
 
+    /// [`Self::make_rows`], if there are columns and rows enough to gain from it.
+    pub fn make_rows_if_faster(&mut self, parallel: bool) {
+        let fixed = |(column, ty): (&Column, &LogicalType)| {
+            matches!(column.kind, Kind::Fixed) && words_of(ty.physical_type()).is_some()
+        };
+        let columns = self.columns.iter().zip(&self.types);
+        if self.len >= LEAST_ROWS && columns.filter(|&c| fixed(c)).count() >= LEAST_ROW_COLUMNS {
+            self.make_rows(parallel);
+        }
+    }
+
     /// Puts the values of the columns of fixed width of each row side by side, a word or two each, and frees those
     /// columns of the chunks, a chunk at a time. [`Self::gather`] then reads a row's values of them with one or two
     /// reads of memory, not one for each column, which is most of its cost where the rows are in no order of the
     /// chunks, as after a sort. Where fewer than two columns would gain, nothing changes. The chunks' vectors of
     /// those columns are no use after this.
-    pub fn into_rows(&mut self, parallel: bool) {
+    fn make_rows(&mut self, parallel: bool) {
         let mut width = 0;
         let mut nulls = false;
         let mut slots = Vec::new();
@@ -312,10 +348,19 @@ impl ChunkRows {
     fn gather_rows(&self, ids: &[u32]) -> Vec<Option<Vector>> {
         let width = self.width;
         let mut taken = vec![0u64; ids.len() * width];
-        for (to, &id) in taken.chunks_exact_mut(width).zip(ids) {
+        let values = |id: u32| {
             let (chunk, row) = Self::position(id);
-            to.copy_from_slice(&self.rows[chunk][row * width..(row + 1) * width]);
-        }
+            &self.rows[chunk][row * width..(row + 1) * width]
+        };
+        // a row can lie across two lines of the cache or more: the first word of each, and the last word
+        let fetch = |id: u32| {
+            let row = values(id);
+            row.iter().step_by(8).for_each(crate::prefetch);
+            crate::prefetch(&row[width - 1]);
+        };
+        read_ahead(ids, ROWS_AHEAD, fetch, |at, id| {
+            taken[at * width..(at + 1) * width].copy_from_slice(values(id));
+        });
         let column = |(index, column): (usize, &Column)| {
             let (word, bit) = column.slot?;
             let ty = &self.types[index];
@@ -394,10 +439,17 @@ impl ChunkRows {
         let new = |part: &[u32]| Vector::new(ty.clone(), part.len());
         /// Puts the values of the rows `ids` in `out`.
         fn read_rows<T: Copy>(data: &[&[T]], ids: &[u32], out: &mut [T]) {
-            for (value, &id) in out.iter_mut().zip(ids) {
+            let value = |id: u32| {
                 let (chunk, row) = ChunkRows::position(id);
-                *value = data[chunk][row];
-            }
+                &data[chunk][row]
+            };
+            let out = &mut out[..ids.len()];
+            read_ahead(
+                ids,
+                VALUES_AHEAD,
+                |id| crate::prefetch(value(id)),
+                |at, id| out[at] = *value(id),
+            );
         }
         let mut vectors: Vec<Vector> = match kind {
             Kind::Nested(whole, starts) => {
@@ -545,7 +597,7 @@ mod tests {
             .collect();
         for parallel in [false, true] {
             let mut rows = ChunkRows::new(chunks.clone(), &types, parallel && !cfg!(miri));
-            rows.into_rows(parallel && !cfg!(miri));
+            rows.make_rows(parallel && !cfg!(miri));
             assert_eq!(rows.width, 13 + 1, "a word of NULLs after the slots");
             let gathered: Vec<Vec<Value>> = rows
                 .gather(&ids)

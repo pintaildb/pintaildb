@@ -40,7 +40,7 @@ impl SortedRows {
             None => encoded_order(&rows, orders, parallel)?,
         };
         // the rows are gathered in an order of no use to the chunks: a row's values together cost one read of memory
-        rows.into_rows(parallel);
+        rows.make_rows_if_faster(parallel);
         Ok(Self { rows, order })
     }
 
