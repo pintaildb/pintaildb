@@ -4694,6 +4694,10 @@ const MINIMUM_SMALL_TABLE_REDUCTION: f64 = 0.05;
 /// takes as much memory as the slots.
 const DENSE_GROUPS_PART: usize = 8;
 
+/// The group of a combination of dictionary entries that is about to be looked up
+/// ([`PhysicalAggregate::add_dictionary_groups`]).
+const NEW_DICTIONARY_GROUP: u32 = u32::MAX - 1;
+
 /// How many groups, as a thread's first full table lets expect, are too many for a table on each thread, so that they
 /// go to tables the threads share ([`PhysicalAggregate::start_shared`]): more than the caches have room for.
 const SHARED_GROUPS_FROM: f64 = 160_000.0;
@@ -6493,6 +6497,56 @@ impl PhysicalAggregate {
         Ok(())
     }
 
+    /// The groups of the rows whose combinations of the dictionaries `ids`, of which there are `combinations`, are
+    /// `codes`: looked up in the table only for the combinations that no earlier chunk of these dictionaries had, which
+    /// most rows of a later one are not of.
+    fn add_dictionary_groups(
+        &self,
+        set: &GroupingSet,
+        vectors: &[Vector],
+        columns: &[&Vector],
+        (ids, combinations): (&[u64], usize),
+        codes: &[u32],
+        state: &mut AggregateSinkState,
+    ) -> Result<RowGroups> {
+        let mut map = match state.dictionary_groups.take() {
+            Some((known, map)) if known == ids => map,
+            _ => vec![u32::MAX; combinations.max(SMALL_DICTIONARY_COMBINATIONS)],
+        };
+        let known = state.group_count;
+        let mut representatives: Vec<u32> = Vec::new();
+        for (row, &code) in codes.iter().enumerate() {
+            let group = &mut map[code as usize];
+            if *group as usize >= known && *group != NEW_DICTIONARY_GROUP {
+                *group = NEW_DICTIONARY_GROUP;
+                representatives.push(row as u32);
+            }
+        }
+        if let Some(table) = state.table.as_mut().filter(|_| !representatives.is_empty()) {
+            let selection = SelectionVector::from_vec(representatives.clone());
+            let sliced = columns
+                .iter()
+                .map(|&column| {
+                    let mut column = column.clone();
+                    column.slice(&selection, representatives.len());
+                    column
+                })
+                .collect();
+            let groups = DataChunk::from_columns(sliced, representatives.len());
+            let hashes = GroupTable::hash(&groups)?;
+            let (found, new) = table.find_or_create(&groups, &hashes)?;
+            state.group_count = table.len();
+            for (&row, group) in representatives.iter().zip(found) {
+                map[codes[row as usize] as usize] = group as u32;
+            }
+            let new_rows = new.into_iter().map(|index| representatives[index as usize]).collect();
+            self.add_groups(set, vectors, codes.len(), new_rows, state)?;
+        }
+        let groups = RowGroups::wide(codes.iter().map(|&code| map[code as usize] as usize).collect());
+        state.dictionary_groups = Some((ids.to_vec(), map));
+        Ok(groups)
+    }
+
     /// [`Self::find_groups`] when every group column is a dictionary vector of a small dictionary
     /// (a string column read from its file): the entries of the dictionaries a row has name its group,
     /// so each combination in the chunk is looked up once, and the rows find theirs in a table.
@@ -6554,6 +6608,15 @@ impl PhysicalAggregate {
                     }
                 }
             }
+        }
+        if let Some(ids) = &ids
+            && few.is_none()
+            && state.table.is_some()
+            && state.group_count < NEW_DICTIONARY_GROUP as usize - count
+        {
+            return self
+                .add_dictionary_groups(set, vectors, columns, (ids, combinations), &codes, state)
+                .map(Some);
         }
         let representatives = match &few {
             Some(few) => few.first_rows(),
