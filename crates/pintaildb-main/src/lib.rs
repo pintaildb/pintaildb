@@ -96,7 +96,8 @@ pub struct DatabaseInstance {
     transactions: Mutex<OpenTransactions>,
     /// `ConnectionManager::GetConnectionCount`: the connections made to this database that are open
     connections: AtomicU64,
-    /// held to read while a SELECT runs, and to write while anything else does
+    /// held to read while a SELECT, SET or RESET runs (a SELECT whose result is streamed: until its reader has read it
+    /// all), and to write while anything else does
     statements: RwLock<()>,
     /// Set when this database came from a file that takes no writes.
     file_access: Option<FileAccess>,
@@ -2651,13 +2652,13 @@ fn is_write(statement: &Statement) -> bool {
     }
 }
 
-/// `SET VARIABLE` / `RESET VARIABLE`: what they change is the session's own (`ClientConfig::user_variables`).
-fn sets_session_variable(statement: &Statement) -> bool {
-    use pintaildb_parser::ast::SetScope;
-    match statement {
-        Statement::SetVariable { scope, .. } | Statement::ResetVariable { scope, .. } => *scope == SetScope::Variable,
-        _ => false,
-    }
+/// `SET` / `RESET` of a setting or a session variable (and the PRAGMAs that are one): they change no database. The
+/// settings have a lock of their own, and a session variable is the session's (`ClientConfig::user_variables`).
+fn sets_variable(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::SetVariable { .. } | Statement::ResetVariable { .. }
+    )
 }
 
 /// The name of the table (or other entry) a statement that `is_write` writes, as written.
@@ -5634,9 +5635,10 @@ impl ClientContext {
             }
         } else if self.nested {
             self.execute_statement(statement)
-        } else if matches!(statement, Statement::Select(_)) || sets_session_variable(statement) {
-            // a session variable is the connection's own, and its value is a query that only reads
-            // (`PhysicalSetVariable` modifies no database), so it doesn't wait on another connection's open result
+        } else if matches!(statement, Statement::Select(_)) || sets_variable(statement) {
+            // a setting or a session variable is no part of a database, and its value only reads one
+            // (`PhysicalSet` and `PhysicalSetVariable` modify no database), so it doesn't wait on another
+            // connection's open result, whose reader may be waiting for this one
             let _reading = db.statements.read();
             self.execute_statement(statement)
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
