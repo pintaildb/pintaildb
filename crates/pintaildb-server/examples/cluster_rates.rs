@@ -7,7 +7,7 @@
 //! TPC-H tables as Parquet files. Prints a line for each folder, query and number of nodes, separated by
 //! tabs; `fragments` is what the workers ran, and `kept` is above 0 where this process ran
 //! parts of the query itself, as they could not. On Linux a run counts only if the machine did nothing else just before
-//! and after it.
+//! and after it, unless `CLUSTER_RATES_BUSY` is set. `CLUSTER_RATES_QUERIES` (`0,1,6`) times only these.
 
 use pintaildb::{Connection, Database};
 use pintaildb_cluster::{Cluster, SecurityOptions};
@@ -56,6 +56,9 @@ fn cpu_times() -> Option<(u64, u64)> {
 
 /// Whether the machine does nothing else: its CPUs, over a tenth of a second in which this program is idle.
 fn quiet() -> bool {
+    if std::env::var_os("CLUSTER_RATES_BUSY").is_some() {
+        return true;
+    }
     let Some(before) = cpu_times() else { return true };
     std::thread::sleep(Duration::from_millis(100));
     cpu_times().is_some_and(|after| (after.0 - before.0) * 100 <= (after.1 - before.1) * 5)
@@ -125,10 +128,17 @@ fn main() {
         let queries = connection
             .query("SELECT query FROM tpch_queries() ORDER BY query_nr")
             .unwrap();
-        let queries: Vec<String> = (0..queries.row_count())
-            .map(|row| queries.value(0, row).try_to_string().unwrap())
+        // query 0 has nearly no work: what it takes longer on workers is what starting and ending a run takes
+        let queries: Vec<String> = std::iter::once("SELECT n_regionkey, count(*) FROM nation GROUP BY ALL".to_string())
+            .chain((0..queries.row_count()).map(|row| queries.value(0, row).try_to_string().unwrap()))
             .collect();
-        for (number, sql) in (1..).zip(&queries) {
+        let only: Option<Vec<usize>> = std::env::var("CLUSTER_RATES_QUERIES")
+            .ok()
+            .map(|numbers| numbers.split(',').map(|n| n.parse().expect("query numbers")).collect());
+        for (number, sql) in queries.iter().enumerate() {
+            if only.as_ref().is_some_and(|only| !only.contains(&number)) {
+                continue;
+            }
             // every number of nodes misses a target of 0, so all of them are estimated
             let every = ClusterProfile {
                 nodes: most,
