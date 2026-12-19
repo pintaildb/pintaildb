@@ -543,6 +543,8 @@
 
 ### Fixes
 
+- `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
+  the window is the one it ranks by (phase 796).
 - A filter on a table in a database file no longer loses rows that pass it. A scan skips vectors by the statistics of
   the file's segments, and went wrong in four ways. `UPDATE`, `DELETE` and Top-N queries use the same scan, so an
   `UPDATE` or `DELETE` with such a filter left out rows too. The files themselves were right.

@@ -1302,7 +1302,8 @@ impl<'a> Evaluation<'a> {
                     || self.arg_keys.is_some()
             }
             Lag | Lead | FirstValue | LastValue | NthValue | Ntile => true,
-            RowNumber | Rank | DenseRank | PercentRank | CumeDist => self.arg_keys.is_some(),
+            RowNumber | Rank | PercentRank | CumeDist => self.arg_keys.is_some(),
+            DenseRank => false,
             Fill => false,
         }
     }
@@ -1706,7 +1707,7 @@ impl<'a> Evaluation<'a> {
         match window.function {
             Aggregate => self.run_aggregate(positions.start, frames, result),
             Fill => self.run_fill(begin, end, result),
-            RowNumber | Rank | DenseRank | PercentRank | CumeDist | Ntile if self.arg_keys.is_some() => {
+            RowNumber | Rank | PercentRank | CumeDist | Ntile if self.arg_keys.is_some() => {
                 let mut work = Work::default();
                 for (index, position) in positions.enumerate() {
                     let rows = self.frame_rows(frames[index], position, false);
@@ -1840,10 +1841,6 @@ impl<'a> Evaluation<'a> {
         Ok(match self.window.function {
             RowNumber => Value::bigint(row_number as i64),
             Rank => Value::bigint(below as i64 + 1),
-            DenseRank => {
-                let distinct: HashSet<&Vec<u8>> = rows.iter().map(|r| &keys[*r]).filter(|k| **k < *own).collect();
-                Value::bigint(distinct.len() as i64 + 1)
-            }
             PercentRank if count > 1 => Value::double(below as f64 / (count - 1) as f64),
             PercentRank => Value::double(0.0),
             CumeDist if count > 0 => Value::double(own_or_below as f64 / count as f64),

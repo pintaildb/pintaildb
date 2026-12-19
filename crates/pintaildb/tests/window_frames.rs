@@ -340,3 +340,28 @@ fn dense_ranks_go_on_between_threads() {
         assert_eq!(rows(&mut connection, &sql), ["100000"], "{order} {partition}");
     }
 }
+
+/// `dense_rank` goes by the order of its window alone.
+#[test]
+fn dense_rank_takes_no_order_of_its_own() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    for over in [
+        "(ORDER BY i)",
+        "(ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)",
+        "()",
+    ] {
+        let sql = format!("SELECT dense_rank(ORDER BY -i) OVER {over} FROM range(3) t(i)");
+        let error = connection.query(&sql).map(|_| ()).unwrap_err().to_string();
+        assert!(
+            error.contains("ORDER BY is not supported for the window function"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT max(x) FROM (SELECT rank(ORDER BY -i) OVER () x FROM range(3) t(i))"
+        ),
+        ["3"]
+    );
+}
