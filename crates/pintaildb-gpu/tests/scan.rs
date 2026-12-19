@@ -37,7 +37,7 @@ fn pack(values: &[u64], bits: u32) -> Vec<u8> {
 }
 
 /// What the kernel has to give: per group its rows and sums, then the rows that passed.
-fn reference(query: &ScanQuery, dims: &[u32], rows: &[Vec<i64>]) -> Vec<i128> {
+fn reference(query: &ScanQuery, dims: &[u64], rows: &[Vec<i64>]) -> Vec<i128> {
     let groups: usize = dims.iter().map(|&d| d as usize).product();
     let mut sums = vec![0i128; query.slots(groups)];
     let total = sums.len() - 1;
@@ -87,7 +87,7 @@ fn generated_kernels_give_the_cpus_sums() {
     ];
     for bits in 0..=64u32 {
         // 3 groups (masked), 40 (the threadgroup's table), and one with no keys; and codes that are in no group
-        let (dims, values_of_key): (Vec<u32>, u32) = match bits % 3 {
+        let (dims, values_of_key): (Vec<u64>, u32) = match bits % 3 {
             0 => (vec![3], 3),
             1 => (vec![40], 40),
             _ => (vec![], 4),
@@ -295,7 +295,7 @@ fn runs_give_each_row_the_value_of_its_run() {
                 }
                 first += count;
             }
-            let dims = [groups as u32];
+            let dims = [groups as u64];
             let mut shape = Shape::new(3);
             shape.dims = dims.to_vec();
             let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
@@ -371,7 +371,7 @@ fn largest_values_match_the_cpus() {
                 }
                 rows.extend((0..count).map(|i| vec![values[i] as i64, keys[i] as i64, valid[i] as i64 & 1]));
             }
-            let dims = [groups as u32];
+            let dims = [groups as u64];
             let mut shape = Shape::new(3);
             shape.dims = dims.to_vec();
             let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
@@ -458,7 +458,7 @@ fn batches_add_into_one_table() {
                 valid: None,
             }],
         };
-        let dims = [groups as u32];
+        let dims = [groups as u64];
         let mut shape = Shape::new(3);
         shape.dims = dims.to_vec();
         shape.shared = true;
@@ -576,7 +576,7 @@ fn batches_add_into_a_hash_table() {
     let mut random = Random(0x0DDB_A11D_EADB_EEF5);
     use Op::{Add, Column, Constant, Mul};
     for (dims, bits, first, then, batches) in [
-        ([1u32 << 23, 1 << 23], 46, 23, 24, 2),
+        ([1u64 << 23, 1 << 23], 46, 23, 24, 2),
         ([100_003, 7], 32, 20, 22, 2),
         ([100_000, 1 << 16], 33, 20, 20, 1),
         // sixteen groups for every ten places
@@ -615,7 +615,7 @@ fn batches_add_into_a_hash_table() {
             }
             let mut batch = Batch::new(3);
             for v in 0..vectors {
-                let range = u64::from(dims[0]) + if stray { 1000 } else { 0 };
+                let range = dims[0] + if stray { 1000 } else { 0 };
                 // most groups have several rows, from several batches too
                 let a: Vec<u64> = (0..VECTOR_ROWS)
                     .map(|_| {
@@ -627,7 +627,7 @@ fn batches_add_into_a_hash_table() {
                     })
                     .collect();
                 let b: Vec<u64> = (0..VECTOR_ROWS)
-                    .map(|_| if crowded { random.next() } else { random.next() % 3 * 1_000_003 } % u64::from(dims[1]))
+                    .map(|_| if crowded { random.next() } else { random.next() % 3 * 1_000_003 } % dims[1])
                     .collect();
                 let x: Vec<u64> = (0..VECTOR_ROWS).map(|_| random.next() % (1 << 16)).collect();
                 let mut block = pack(&a, 23);
@@ -643,12 +643,12 @@ fn batches_add_into_a_hash_table() {
                     batch.tile(Some(place), start, bits, 0, 0, false, 0).unwrap();
                 }
                 for i in 0..count {
-                    if a[i] >= u64::from(dims[0]) {
+                    if a[i] >= dims[0] {
                         outside += 1;
                         continue;
                     }
                     let x = i128::from(x[i]);
-                    let group = expected.entry(a[i] * u64::from(dims[1]) + b[i]).or_default();
+                    let group = expected.entry(a[i] * dims[1] + b[i]).or_default();
                     group[0] += 1;
                     group[1] += x * 0x7000_0001;
                     group[2] += x - 300;

@@ -91,8 +91,8 @@ fn main() {
         shape.dims.clone_from(&dims);
         for _ in 0..RUNS {
             let mut batch = Batch::new(query.columns);
-            let flag = batch.table(&[0, 1, 2, 1].map(|g: u32| g.min(dims.first().map_or(0, |d| d - 1))));
-            let status = batch.table(&[0, 1, 1, 0].map(|g: u32| g.min(dims.get(1).map_or(0, |d| d - 1))));
+            let flag = batch.table(&[0, 1, 2, 1].map(|g: u32| g.min(dims.first().map_or(0, |d| d - 1) as u32)));
+            let status = batch.table(&[0, 1, 1, 0].map(|g: u32| g.min(dims.get(1).map_or(0, |d| d - 1) as u32)));
             let places: Vec<Vec<_>> = columns[..query.columns]
                 .iter()
                 .map(|blocks| blocks.iter().map(|b| scanner.block(&mut batch, b).unwrap()).collect())

@@ -75,7 +75,7 @@ const NARROW_RUNNING_BITS: u32 = 21;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Shape {
     /// per key, how many values it has; their product is how many groups
-    pub dims: Vec<u32>,
+    pub dims: Vec<u64>,
     /// per column, whether a tile has more than 32 bits
     pub wide: Vec<bool>,
     /// per column, whether a tile has a delta

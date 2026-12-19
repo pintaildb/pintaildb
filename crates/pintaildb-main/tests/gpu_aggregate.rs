@@ -219,8 +219,8 @@ fn auto_picks_the_gpu_where_it_is_faster() {
                  CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END AS s, \
                  CASE WHEN i = 77 THEN NULL ELSE (hash(i) % 900)::INTEGER END AS n, \
                  (i + (i * 7919) % 3)::BIGINT AS d, (hash(i // 50) % 1000)::INTEGER AS runs, \
-                 'name ' || (hash(i) % 1000) AS names \
-             FROM range(5000000) r(i)",
+                 'name ' || (hash(i) % 1000) AS names, (hash(i, 3) % 200000)::BIGINT * 100003001 AS wide \
+             FROM range(6000000) r(i)",
             "CREATE TABLE small AS SELECT * FROM big LIMIT 1000000",
             "CHECKPOINT",
         ] {
@@ -258,17 +258,31 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     // another constant is the same kernel
     assert!(planned(&mut context, &sql.replace("4000", "3999")));
     // groups for a table that all batches share, whose kernel is ready some time after too
-    let many = "SELECT s, v, sum(d), max(i) FROM big GROUP BY s, v";
-    let mut tries = 0;
-    while !planned(&mut context, many) {
-        tries += 1;
-        assert!(tries < 1000, "the kernel is never ready");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    // and for a hash table; the last one's groups are nearly as many as the rows, which is the CPU's after all
+    for (many, stays) in [
+        ("SELECT s, v, sum(d), max(i) FROM big GROUP BY s, v", true),
+        ("SELECT wide, sum(d), count(n) FROM big GROUP BY wide", true),
+        (
+            "SELECT count(*), sum(x) FROM (SELECT i, v, sum(d) AS x FROM big GROUP BY i, v)",
+            false,
+        ),
+    ] {
+        let mut tries = 0;
+        while !planned(&mut context, many) {
+            tries += 1;
+            assert!(tries < 1000, "the kernel is never ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let analyzed = explain(&mut context, &format!("ANALYZE {many}"));
+        assert_eq!(analyzed.contains("GPU Time"), stays, "{analyzed}");
+        assert_eq!(analyzed.contains("Ran on the CPU"), !stays, "{analyzed}");
+        // and that is remembered
+        assert_eq!(planned(&mut context, many), stays);
+        let on_gpu = rows(&mut context, many);
+        gpu(&mut context, "off");
+        assert!(rows(&mut context, many) == on_gpu);
+        gpu(&mut context, "auto");
     }
-    let on_gpu = rows(&mut context, many);
-    gpu(&mut context, "off");
-    assert!(rows(&mut context, many) == on_gpu);
-    gpu(&mut context, "auto");
     // these stay on the CPU however often they run: few rows, few rows the zone maps leave, strings of too many
     // values for their dictionary, and one integer column of few values
     for sql in [
@@ -284,7 +298,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     }
     // rows after the file's are the CPU's to decode, the rest still the GPU's
     context
-        .query("INSERT INTO big VALUES (5000000, 1, 'a', NULL, 1, 1, 'b')")
+        .query("INSERT INTO big VALUES (6000000, 1, 'a', NULL, 1, 1, 'b', 5)")
         .unwrap();
     gpu(&mut context, "off");
     let cpu = rows(&mut context, sql);
@@ -620,7 +634,8 @@ fn gpu_groups_by_many_values() {
                  ((hash(i, 4) % 1000000)::INTEGER - 500000)::DECIMAL(12,2) AS money, \
                  CASE WHEN hash(i, 5) % 5 = 0 THEN NULL ELSE (hash(i, 6) % 4000)::INTEGER END AS n, \
                  (hash(i, 7) % 60)::SMALLINT AS g, 'name ' || (hash(i, 8) % 9) AS s, \
-                 (hash(i, 9) % 3)::INTEGER * 1000000000 AS apart \
+                 (hash(i, 9) % 3)::INTEGER * 1000000000 AS apart, \
+                 CASE WHEN i % 7 = 0 THEN NULL ELSE (hash(i, 10) % 700)::BIGINT * 70000000001 - 9000000000000 END AS id \
              FROM range(300123) r(i)",
             "CHECKPOINT",
         ] {
@@ -649,6 +664,7 @@ fn gpu_groups_by_many_values() {
         "SELECT k, big, sum(v) FROM t GROUP BY k, big",
         // which is known only once the strings are
         "SELECT s, g, big, sum(v) FROM t GROUP BY s, g, big",
+        "SELECT id, sum(v), count(id), min(i) FROM t GROUP BY id",
         // two wide columns and one with NULLs
         "SELECT k, n, big, count(*), sum(money), avg(v), min(day), max(n) FROM t WHERE v < 4000 GROUP BY k, n, big",
         "SELECT count(*), sum(c), sum(total) FROM \
@@ -684,7 +700,7 @@ fn gpu_groups_by_many_values() {
     // one more than the statistics of the file know of
     context.query("BEGIN").unwrap();
     for change in [
-        "INSERT INTO t SELECT i, 900000, v, 1, DATE '1900-01-01', money, 1000000, g, 'other', apart FROM t WHERE i = 7",
+        "INSERT INTO t SELECT i, 900000, v, 1, DATE '1900-01-01', money, 1000000, g, 'other', apart, 5 FROM t WHERE i = 7",
         "UPDATE t SET k = k + 1, n = NULL WHERE i % 1000 = 5",
         "DELETE FROM t WHERE k % 3 = 0",
     ] {

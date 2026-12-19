@@ -26,7 +26,8 @@
 //! than there is memory for. Then nothing has been given out yet, and the plan made without the GPU runs instead
 //! ([`PhysicalGpuScan::fallback`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -76,6 +77,8 @@ const AUTO_MIN_ROWS: usize = 4_000_000;
 /// And where groups are too many for a threadgroup, the fewest of one column.
 const AUTO_MIN_GROUPS: usize = 1 << 16;
 const SAMPLE_GROUPS: usize = 8;
+/// And how many queries it remembers to leave to the CPU.
+const MAX_REMEMBERED: usize = 1000;
 const MAX_UNREADABLE: usize = 16;
 /// What a code no row should have is in a lookup table: a group that is not there, which the counts tell.
 const NO_GROUP: u32 = u32::MAX;
@@ -100,7 +103,7 @@ struct Input {
 #[derive(Debug, Clone)]
 enum Key {
     /// integers from `min`, of this many, and after them NULL if there can be one
-    Range { min: i128, count: u32, nullable: bool },
+    Range { min: i128, count: u64, nullable: bool },
     /// the values of the lookup at this place of [`PhysicalGpuScan::inputs`]
     Entries(usize),
 }
@@ -486,7 +489,7 @@ fn integer_key(expr: &BoundExpr, most: Option<i128>, inputs: &mut Vec<usize>, op
 
 /// The smallest value of an integer group column that [`integer_key`] takes, and how many there are up to its largest, by
 /// the column's statistics.
-fn key_range(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Option<(i128, u32)> {
+fn key_range(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Option<(i128, u64)> {
     let of_column = |expr: &BoundExpr| match &expr.kind {
         BoundExprKind::Reference(column) => bounds(statistics, *column),
         _ => None,
@@ -502,7 +505,7 @@ fn key_range(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Optio
         BoundExprKind::Cast { child, .. } => (of_column(child)?, 0),
         _ => (of_column(expr)?, 0),
     };
-    let count = u32::try_from(i128::from(most) - i128::from(least) + 1).ok()?;
+    let count = u64::try_from(i128::from(most) - i128::from(least) + 1).ok()?;
     Some((i128::from(least) - from, count))
 }
 
@@ -678,7 +681,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
         };
         if integer_key(&expr, most, &mut inputs, &mut ops).is_some() {
             let (min, count) = match range {
-                Some(range) if range.bits <= 10 => (range.min, 1u32 << range.bits),
+                Some(range) if range.bits <= 10 => (range.min, 1u64 << range.bits),
                 _ => key_range(&expr, statistics.as_deref())?,
             };
             ops.extend([Op::Constant(i64::try_from(min).ok()?), Op::Sub]);
@@ -692,7 +695,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
                 ops.extend(&valid);
                 ops.push(Op::Mul);
                 ops.extend(&valid);
-                ops.extend([Op::Not, Op::Constant(count.into()), Op::Mul, Op::Add]);
+                ops.extend([Op::Not, Op::Constant(i64::try_from(count).ok()?), Op::Mul, Op::Add]);
             }
             let key = Key::Range { min, count, nullable };
             keys[at] = Some((key, Program(ops)));
@@ -737,7 +740,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
     query.lookup = all.iter().map(|input| input.of_entry.is_some()).collect();
     query.check().ok()?;
     let known = keys.iter().map(|key| match key {
-        Key::Range { count, nullable, .. } => *count as usize + usize::from(*nullable),
+        Key::Range { count, nullable, .. } => (*count as usize).saturating_add(usize::from(*nullable)),
         Key::Entries(_) => 1,
     });
     let known = known.into_iter().try_fold(1usize, usize::checked_mul)?;
@@ -783,6 +786,9 @@ fn number_bits(groups: usize) -> Option<u32> {
 
 /// Set once the GPU fails a query of `gpu = 'auto'`: the process goes on without it.
 static GPU_FAILED: AtomicBool = AtomicBool::new(false);
+/// The group keys ([`Scan::keys_hash`]) that `gpu = 'auto'` met with a group for nearly every row: the next query by them is
+/// planned as the CPU's.
+static MOSTLY_GROUPS_BY: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// Whether a thread is compiling a kernel for a query to come.
 static PREPARING: AtomicBool = AtomicBool::new(false);
 
@@ -807,7 +813,12 @@ impl Scan {
         }
         // an error is the query's to find
         let (start, place) = self.sample(&*source, &groups).ok()??;
-        if start.shape.shared && start.shape.hashed.is_none() && !self.shared_is_faster(start.shape.groups()) {
+        let faster = match start.shape.hashed {
+            // the CPU has a hash table to fill too
+            Some(_) => !MOSTLY_GROUPS_BY.lock().contains(&self.keys_hash()),
+            None => !start.shape.shared || self.shared_is_faster(start.shape.groups()),
+        };
+        if !faster {
             return None;
         }
         match Gpu::opened() {
@@ -825,6 +836,16 @@ impl Scan {
     /// with one integer column of few values, and about as well where the table has few rows a group.
     fn shared_is_faster(&self, groups: usize) -> bool {
         (self.keys.len() > 1 || groups >= AUTO_MIN_GROUPS) && groups <= self.table.row_count() / 2
+    }
+
+    /// Tells what the scan groups by: a table as long as it is, and columns. Two that are the same only make the slower plan
+    /// more likely.
+    fn keys_hash(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        let columns: Vec<usize> = self.inputs.iter().map(|input| input.column).collect();
+        (&self.table.name, self.table.row_count(), columns).hash(&mut hasher);
+        self.query.keys.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// What a few of the row groups `groups`, spread over them, need, and where they are, if the GPU can read nearly
@@ -1028,10 +1049,10 @@ impl Scan {
     }
 
     /// How many values each key has, with the strings met so far.
-    fn dims(&self, entries: &[Entries]) -> Vec<u32> {
+    fn dims(&self, entries: &[Entries]) -> Vec<u64> {
         let dims = self.keys.iter().map(|key| match key {
-            Key::Range { count, nullable, .. } => count + u32::from(*nullable),
-            Key::Entries(input) => entries[*input].values.len().max(1) as u32,
+            Key::Range { count, nullable, .. } => count.saturating_add(u64::from(*nullable)),
+            Key::Entries(input) => entries[*input].values.len().max(1) as u64,
         });
         dims.collect()
     }
@@ -1102,7 +1123,7 @@ impl Scan {
     }
 
     /// Adds a batch's sums to the totals.
-    fn add_up(&self, dims: &[u32], sums: &[i128], totals: &mut BTreeMap<Vec<u32>, Vec<i128>>) -> Scanned<()> {
+    fn add_up(&self, dims: &[u64], sums: &[i128], totals: &mut BTreeMap<Vec<u64>, Vec<i128>>) -> Scanned<()> {
         let (passed, groups) = sums.split_last().ok_or_else(|| Stop::Gpu("no sums".into()))?;
         let mut counted = 0;
         for (group, sums) in groups.chunks(self.query.per_group()).enumerate() {
@@ -1111,9 +1132,9 @@ impl Scan {
             }
             counted += sums[0];
             let mut rest = group;
-            let mut numbers = vec![0u32; dims.len()];
+            let mut numbers = vec![0u64; dims.len()];
             for (number, &dim) in numbers.iter_mut().zip(dims).rev() {
-                *number = (rest % dim as usize) as u32;
+                *number = (rest % dim as usize) as u64;
                 rest /= dim as usize;
             }
             let totals = totals.entry(numbers).or_insert_with(|| vec![0; sums.len()]);
@@ -1128,7 +1149,7 @@ impl Scan {
     }
 
     /// The aggregate's rows.
-    fn rows_of(&self, mut totals: BTreeMap<Vec<u32>, Vec<i128>>, entries: &[Entries]) -> Result<DataChunk> {
+    fn rows_of(&self, mut totals: BTreeMap<Vec<u64>, Vec<i128>>, entries: &[Entries]) -> Result<DataChunk> {
         if self.keys.is_empty() && totals.is_empty() {
             // no groups give a row of no rows too
             totals.insert(Vec::new(), vec![0; self.query.per_group()]);
@@ -1148,7 +1169,7 @@ impl Scan {
         &self,
         count: usize,
         entries: &[Entries],
-        number: impl Fn(usize, usize) -> u32,
+        number: impl Fn(usize, usize) -> u64,
         slot: impl Fn(usize, usize) -> i128,
     ) -> Result<DataChunk> {
         let mut columns = Vec::with_capacity(self.types.len());
@@ -1164,7 +1185,7 @@ impl Scan {
                     for (place, value) in values.iter().enumerate() {
                         vector.set_value(place, value)?;
                     }
-                    let places: Vec<u32> = (0..count).map(|row| number(row, at)).collect();
+                    let places: Vec<u32> = (0..count).map(|row| number(row, at) as u32).collect();
                     vector.slice(&SelectionVector::from_vec(places), count);
                     vector
                 }
@@ -1214,7 +1235,7 @@ enum Output {
 struct Groups {
     table: FilledTable,
     /// how many values each key has
-    dims: Vec<u32>,
+    dims: Vec<u64>,
     entries: Vec<Entries>,
     /// the table's bytes of `memory_limit`
     _held: Held,
@@ -1228,7 +1249,7 @@ impl Groups {
         let last = (first + MORSEL_GROUPS).min(self.table.places());
         let mut strides = vec![1u64; self.dims.len()];
         for at in (1..strides.len()).rev() {
-            strides[at - 1] = strides[at] * u64::from(self.dims[at]);
+            strides[at - 1] = strides[at] * self.dims[at];
         }
         let sums = scan.query.sums.len();
         // their places and numbers
@@ -1248,7 +1269,7 @@ impl Groups {
             emit(scan.chunk_of(
                 groups.len(),
                 &self.entries,
-                |row, key| (groups[row].1 / strides[key] % u64::from(self.dims[key])) as u32,
+                |row, key| groups[row].1 / strides[key] % self.dims[key],
                 |row, slot| match slot {
                     0 => view.rows(groups[row].0).into(),
                     slot if slot <= sums => view.sum(groups[row].0, slot - 1).into(),
@@ -1321,7 +1342,7 @@ impl Filling {
 #[derive(Default)]
 struct Progress {
     /// by each key's number (its place in the key's range or values), the group's rows and sums
-    totals: BTreeMap<Vec<u32>, Vec<i128>>,
+    totals: BTreeMap<Vec<u64>, Vec<i128>>,
     /// where there are too many of them for that
     table: Option<Filling>,
     batches: usize,
@@ -1330,7 +1351,7 @@ struct Progress {
 }
 
 /// A batch the GPU has: how many values each key had, and its rows.
-type UnderWay<'a> = (Vec<u32>, usize, Pending<'a>);
+type UnderWay<'a> = (Vec<u64>, usize, Pending<'a>);
 
 impl Progress {
     /// Waits for a batch and adds it up.
@@ -1412,14 +1433,19 @@ impl GpuScanPlan {
             if !scanner.takes(&scan.query, &shape, &batch) {
                 return Err(Stop::Unfit(MANY_GROUPS));
             }
-            if self.auto && progress.table.as_ref().is_some_and(Filling::mostly_groups) {
-                return Err(Stop::Unfit(MOSTLY_GROUPS));
-            }
             while let Some(table) = &progress.table
                 && !table.has_room(rows)
                 && let Some(done) = pending.pop_front()
             {
                 progress.finish(scan, done)?;
+            }
+            if self.auto && progress.table.as_ref().is_some_and(Filling::mostly_groups) {
+                let mut met = MOSTLY_GROUPS_BY.lock();
+                if met.len() >= MAX_REMEMBERED {
+                    met.clear();
+                }
+                met.insert(scan.keys_hash());
+                return Err(Stop::Unfit(MOSTLY_GROUPS));
             }
             if progress.table.as_ref().is_some_and(|table| !table.has_room(rows)) {
                 progress.table = progress.table.take().map(|t| self.grown(t, &shape, rows)).transpose()?;

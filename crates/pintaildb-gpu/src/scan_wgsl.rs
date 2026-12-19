@@ -519,13 +519,13 @@ mod tests {
         }
         filter.push(Not);
         for (groups, shared, hashed) in [
-            (1u32, false, None),
+            (1u64, false, None),
             (3, false, None),
             (300, false, None),
             (300, true, None),
             (5_000_000, true, None),
-            (u32::MAX, true, Some(32)),
-            (u32::MAX, true, Some(46)),
+            (1 << 32, true, Some(32)),
+            (1 << 46, true, Some(46)),
         ] {
             for running in [Running::No, Running::Narrow, Running::Wide] {
                 for rich in [false, true] {

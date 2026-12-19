@@ -110,7 +110,7 @@ pub struct Column {
 
 /// A step of a program: it pops its operands and pushes its result. Comparisons push 0 or 1; `And`, `Or` and `Not`
 /// take any value other than 0 as true.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
     Column(u8),
     Constant(i64),
@@ -161,7 +161,7 @@ impl Op {
 }
 
 /// An expression of a row's columns.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Program(pub Vec<Op>);
 
 impl Program {

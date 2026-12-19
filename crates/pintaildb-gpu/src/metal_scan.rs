@@ -429,7 +429,7 @@ fn passes(query: &ScanQuery, shape: &Shape, batch: &Batch, bytes: usize) -> usiz
                 } else {
                     (f64::from(tile.bits)).exp2()
                 };
-                (span / f64::from(dim)).min(1.0)
+                (span / dim as f64).min(1.0)
             };
             let tiles = batch.tiles[c..].iter().step_by(query.columns);
             tiles.map(of_vector).sum::<f64>() / batch.rows.len() as f64
