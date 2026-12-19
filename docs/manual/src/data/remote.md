@@ -174,7 +174,7 @@ LIMIT 10;
 ```
 
 A filter on those columns then also saves listing: with `WHERE year = 2025`, the files of other years are skipped, not
-listed and left out afterwards.
+listed and left out afterwards. Both work the same way for Azure (`az://` and `abfss://`).
 
 With the types given, a file whose folders have other keys is an error only when the query comes to it. `union_by_name = true` always
 lists every file and reads the columns of each.

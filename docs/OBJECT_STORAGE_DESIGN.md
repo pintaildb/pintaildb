@@ -1050,6 +1050,24 @@ scan of several files runs on threads, as C++'s `CSVGlobalState` hands threads t
 - Left: the CSV and JSON scans on several threads still need every file (CSV splits only one file among threads;
   JSON reads its files whole first; done in phase 689).
 
+**Done, phase 844:** Azure's globs are found as they are asked for, and a filter on hive partitions leaves directories out
+of them, as phases 676 and 806 did for S3. **Not in C++**, which lists everything when the glob is opened.
+- One glob for both services, `crates/pintaildb-azure/src/glob.rs`, over a trait for their two listings (`Lister`).
+- `abfss://` walks the directories, one after another, and doesn't go into one that is ruled out.
+- `az://`, and what is under a final `**` of `abfss://`, lists every name in pages. Azure has no `start-after` that
+  every account and Azurite take, and its markers are its own. So when a page ends in a directory that is ruled out, the
+  directories beside it and beside those it is in are listed by themselves (`delimiter=/`), and each one wanted is then
+  listed alone (`Glob::beside`). When the last page had names of `n` directories, the `d` left take about `d / n` pages;
+  the wanted ones take at least one request each. Where that is more, the glob goes on page by page, for good. It can
+  then have taken a few requests more than the whole listing, and also where the directories are of very different sizes.
+- An account with a hierarchical namespace may sort `a/x` before `a-b`, others the other way round. Where the directories'
+  names leave open which were listed, or a directory's names don't come after it, the glob goes on page by page.
+- A glob opened for a scan now gives the files in the order Azure lists them in, page by page. C++ sorts them all;
+  `glob()` still does.
+- Tests: `a_partition_filter_lists_only_the_directories_it_allows` in `crates/pintaildb/tests/azure.rs`, and those in
+  `glob.rs`, which compare every page size and both orders with the whole listing.
+- Left: listings are one at a time; types detected from the values take every file, as for S3.
+
 **Done, phase 806:** a filter on hive partitions leaves directories out of an S3 glob's listing. **Not in C++**, which
 lists every file and then leaves some out (`HivePartitioning::ApplyFiltersToFileList`).
 - It works where the glob is still being listed when the optimizer has the filters: where phase 795 settled the
@@ -1069,7 +1087,7 @@ lists every file and then leaves some out (`HivePartitioning::ApplyFiltersToFile
   with other partitions than the first's, and whether a later pattern finds any file (no error then).
 - A filter that reads no hive partition and no file name no longer lists every file.
 - Test: `a_partition_filter_lists_only_the_directories_it_allows` in `crates/pintaildb/tests/s3.rs`.
-- Left: Azure's globs, which list everything when they are opened; types detected from the values; a filter on the file
+- Left: Azure's globs, which list everything when they are opened (done in phase 844); types detected from the values; a filter on the file
   name; skipping several flat directories in a row with one request (each takes a page).
 
 **Done, phase 795:** partitioned globs stop listing where the files after can't change what the bind finds, and

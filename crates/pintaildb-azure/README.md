@@ -76,5 +76,6 @@ Every source file, with what it holds.
 | `src/rest.rs` | `send`: signs and sends one request (`API_VERSION`, `string_to_sign`, `shared_key_authorization`) and turns failures into `StorageError` / `RequestFailure` |
 | `src/blob.rs` | `AzureBlobFileSystem`: properties, `List Blobs` globs, block-blob writes (`Put Block`, `Put Block List`), deletes and existence checks |
 | `src/dfs.rs` | `AzureDfsFileSystem`: properties, `List Paths` directory walks (`parse_paths`), writes by append and flush, deletes |
+| `src/glob.rs` | `Glob`, the files a glob names, listed as they are asked for and without the directories a filter rules out; `Lister`, the listing calls `blob.rs` and `dfs.rs` give it |
 | `src/xml.rs` | `parse_listing`, `parse_error`, `block_list`: Blob Storage listing and error XML, and the block list body |
 | `src/test_server.rs` | `TestServer` (feature `test-server`): a mock storage account with Blob and DFS calls, an Entra ID token endpoint and a managed identity endpoint, checking every signature |

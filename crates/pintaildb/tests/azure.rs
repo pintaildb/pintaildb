@@ -880,3 +880,100 @@ fn tokens_of_entra_id_and_managed_identities() {
         "{failure:?}"
     );
 }
+
+/// A filter on a hive partition lists only the directories it allows, where the types are known before every file is
+/// found: `abfss://` goes into no other, and `az://` lists the directories beside the one a page ends in. The rows are
+/// those of the whole listing, which a `LIMIT` does not wait for either.
+#[test]
+fn a_partition_filter_lists_only_the_directories_it_allows() {
+    let server = TestServer::start();
+    // 10 years of 2 months of 150 files, `i` the number of the file
+    for file in 0..3000 {
+        let (year, month) = (2000 + file / 300, 1 + file % 300 / 150);
+        server.put(
+            "c",
+            &format!("csv/y={year}/m={month}/f{file:04}.csv"),
+            format!("i\n{file}\n").into_bytes(),
+        );
+    }
+    server.page_size.store(100, std::sync::atomic::Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "SET azure_storage_connection_string = '{}'; SET threads = 2",
+            server.connection_string()
+        ))
+        .unwrap();
+    let mut run = |query: &str| {
+        server.take_log();
+        let result = connection
+            .query(query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        let lists = server
+            .take_log()
+            .iter()
+            .filter(|(_, target, _)| target.contains("comp=list&") || target.contains("resource=filesystem"))
+            .count();
+        let rows: Vec<String> = (0..result.row_count())
+            .map(|row| {
+                let columns: Vec<String> = (0..result.column_count())
+                    .map(|column| result.value(column, row).try_to_string().unwrap())
+                    .collect();
+                columns.join(" ")
+            })
+            .collect();
+        (rows.join(","), lists)
+    };
+    let sums = "count(*), min(i), max(i)";
+    // the requests of the whole listing: 30 pages, or a directory, its 10 and their 20 of 2 pages each
+    for (scheme, whole) in [("az", 30), ("abfss", 51)] {
+        let csv = format!("read_csv('{scheme}://c/csv/*/*/*.csv', hive_types = {{'y': 'INTEGER', 'm': 'INTEGER'}})");
+        assert_eq!(
+            run(&format!("SELECT {sums} FROM {csv}")),
+            ("3000 0 2999".to_string(), whole),
+            "{scheme}"
+        );
+        for (filter, rows, most) in [
+            ("y = 2005", "300 1500 1799", 9),
+            ("y = 2005 AND m = 2", "150 1650 1799", 7),
+            ("y IN (2001, 2003)", "600 300 1199", 14),
+            ("y = 2000 AND m = 1", "150 0 149", 6),
+            ("y = 1999", "0 NULL NULL", 4),
+            // in every year
+            ("m = 2", "1500 150 2999", 41),
+            // filters that rule out no directory
+            ("y + i = 2005", "1 5 5", whole),
+            ("y = 2009 OR i = 3", "301 3 2999", whole),
+        ] {
+            let (result, lists) = run(&format!("SELECT {sums} FROM {csv} WHERE {filter}"));
+            assert_eq!(result, rows, "{scheme}: {filter}");
+            assert!(lists <= most, "{scheme}: {filter}: {lists} lists");
+        }
+        // two scans of one query, each with a filter of its own or none
+        let (result, _) = run(&format!(
+            "WITH t AS NOT MATERIALIZED (FROM {csv}) SELECT (SELECT count(*) FROM t WHERE y = 2001), \
+             (SELECT count(*) FROM t), (SELECT count(*) FROM t WHERE y = 2002 AND m = 1)"
+        ));
+        assert_eq!(result, "300 3000 150", "{scheme}");
+        // the first page or directories alone
+        let (result, lists) = run(&format!("SELECT i FROM {csv} LIMIT 1"));
+        assert_eq!(result, "0", "{scheme}");
+        assert!(lists <= 4, "{scheme}: {lists}");
+        // types not given take every file
+        let untyped = format!("SELECT {sums} FROM read_csv('{scheme}://c/csv/*/*/*.csv') WHERE y = 2005");
+        assert_eq!(run(&untyped), ("300 1500 1799".to_string(), whole), "{scheme}");
+        let (plan, _) = run(&format!("EXPLAIN SELECT i FROM {csv} WHERE y = 2005"));
+        assert!(
+            plan.contains("File Filters") && plan.contains("300") && !plan.contains("300/"),
+            "{plan}"
+        );
+    }
+    // what is under a final `**` is listed as blobs are
+    let (result, lists) = run(
+        "SELECT count(*), min(i), max(i) FROM read_csv('abfss://c/csv/**', hive_partitioning = true, \
+         hive_types = {'y': 'INTEGER', 'm': 'INTEGER'}) WHERE y = 2005",
+    );
+    assert_eq!(result, "300 1500 1799");
+    assert!(lists <= 9, "{lists}");
+}

@@ -35,6 +35,9 @@
 
 ### Object storage
 
+- Azure globs (`az://`, `azure://`, `abfss://`) are listed as the query needs files, as S3's are: a query with a `LIMIT`
+  may list only the first page. A filter on their partitions (`WHERE year = 2025`) leaves the other directories out of
+  the listing under the same conditions as for S3 (see the next entry). They were listed whole before the query started.
 - A filter on the partitions of an S3 glob (`WHERE year = 2025`) lists only the directories it allows, or skips over the
   others' files, when the types of the partitions are known before every file is listed (see the entry on `LIMIT`
   below), for example with `hive_types = {'year': 'INTEGER'}`. It listed the whole glob. `EXPLAIN` then shows how many
