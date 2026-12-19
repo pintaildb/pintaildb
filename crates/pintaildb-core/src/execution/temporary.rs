@@ -9,8 +9,8 @@
 //! from the instance's [`BufferPool`], which the cached blocks of the files take from too, and which
 //! all queries of all connections share, so `memory_limit` bounds them together. The bytes are an
 //! estimate ([`estimated_bytes`]). An operator that cannot spill (or has too few rows for it to pay) takes
-//! what it holds past its part of the limit, or fails with C++'s out-of-memory error when the pool has no room
-//! ([`OperatorMemory::grow`]). Rows that operators keep without spilling (a materialized CTE, a result of GEOMETRY)
+//! what it holds past its part of the limit, or fails with C++'s out-of-memory error when the pool has no room even
+//! without what operators that can spill hold ([`OperatorMemory::grow`]). Rows that operators keep without spilling (a materialized CTE, a result of GEOMETRY)
 //! count while the pool has room for them ([`Buffered`]); in-memory tables and results once a query is done are not
 //! counted yet.
 //!
@@ -101,8 +101,8 @@ pub struct QueryMemory {
     pool: Arc<BufferPool>,
     /// what this query holds of the pool, by tag, given back when it is done
     held: [AtomicUsize; MEMORY_TAG_COUNT],
-    /// of `held`, what operators that spill hold within their parts of the limit ([`OperatorMemory::try_grow`]):
-    /// what C++ could evict of their blocks to make room for a reader's buffers ([`Held::set`])
+    /// of `held`, what operators that spill hold ([`OperatorMemory::try_grow`], [`OperatorMemory::try_hold`]): what
+    /// C++ could evict of their blocks to make room for what can't spill ([`Self::reserve_beside`], [`Held::set`])
     spillable: AtomicUsize,
     /// `temp_directory`; `None` when it is empty, and nothing can be spilled
     directory: Option<PathBuf>,
@@ -224,22 +224,48 @@ impl QueryMemory {
         true
     }
 
+    /// Takes `bytes` of `tag` from the pool, evicting cached blocks for room; false, with nothing taken, if there is
+    /// none.
+    fn try_reserve_all(&self, tag: MemoryTag, bytes: usize) -> bool {
+        let taken = self.pool.try_reserve(tag, bytes);
+        if taken {
+            self.held[tag.index()].fetch_add(bytes, Ordering::Relaxed);
+        }
+        taken
+    }
+
     /// Takes `bytes` of `tag` from the pool, evicting cached blocks for room, or fails with C++'s out-of-memory
     /// error: for what an operator has to hold and cannot spill. C++ allocates such memory in blocks of
     /// `DEFAULT_BLOCK_ALLOC_SIZE` through the buffer manager (`EvictBlocksOrThrow`), and so does the error.
     pub fn reserve(&self, tag: MemoryTag, bytes: usize) -> Result<()> {
-        if !self.pool.try_reserve(tag, bytes) {
-            let block = bytes.clamp(1, DEFAULT_BLOCK_ALLOC_SIZE as usize);
-            return Err(self.pool.out_of_memory(&format!(
-                "could not allocate block of size {}",
-                bytes_to_human_readable(block as u64)
-            )));
-        }
-        self.held[tag.index()].fetch_add(bytes, Ordering::Relaxed);
-        Ok(())
+        self.reserve_beside(tag, bytes, 0)
     }
 
-    /// Memory of `tag` that grows through [`Held::grow`], each time from the pool or C++'s out-of-memory error,
+    /// [`Self::reserve`] for an operator that holds `own` bytes that count as spillable but that it can't spill now.
+    ///
+    /// Where C++ would evict blocks of the query's other operators that can spill, those hold their memory here. So
+    /// the pool may pass the limit by what they hold: it then refuses them more, and they spill and give room back as
+    /// their next rows come in. What can't spill stays within the limit by itself.
+    fn reserve_beside(&self, tag: MemoryTag, bytes: usize, own: usize) -> Result<()> {
+        if self.try_reserve_all(tag, bytes) {
+            return Ok(());
+        }
+        if self.directory.is_some() && self.max_temp_size != Some(0) {
+            let others = self.spillable.load(Ordering::Relaxed).saturating_sub(own);
+            let limit = self.pool.max_memory().saturating_add(others);
+            if others > 0 && self.pool.try_reserve_within(tag, bytes, limit) {
+                self.held[tag.index()].fetch_add(bytes, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        let block = bytes.clamp(1, DEFAULT_BLOCK_ALLOC_SIZE as usize);
+        Err(self.pool.out_of_memory(&format!(
+            "could not allocate block of size {}",
+            bytes_to_human_readable(block as u64)
+        )))
+    }
+
+    /// Memory of `tag` that grows through [`Held::grow`] or [`Held::set`], from the pool or C++'s out-of-memory error,
     /// and goes back when it is dropped.
     pub fn held(self: &Arc<Self>, tag: MemoryTag) -> Held {
         Held {
@@ -355,9 +381,20 @@ pub struct Held {
 }
 
 impl Held {
-    /// `bytes` more, or the out-of-memory error ([`QueryMemory::reserve`]).
-    pub fn grow(&mut self, bytes: usize) -> Result<()> {
-        self.memory.reserve(self.tag, bytes)?;
+    /// `bytes` more, if the pool has room for them.
+    pub fn try_grow(&mut self, bytes: usize) -> bool {
+        let taken = self.memory.try_reserve_all(self.tag, bytes);
+        if taken {
+            self.bytes += bytes;
+        }
+        taken
+    }
+
+    /// `bytes` more for `operator`, which has no other way than to hold them, or the out-of-memory error
+    /// ([`QueryMemory::reserve_beside`] what the operator holds already).
+    pub fn grow(&mut self, bytes: usize, operator: &OperatorMemory) -> Result<()> {
+        let own = operator.inner.lock().spillable;
+        self.memory.reserve_beside(self.tag, bytes, own)?;
         self.bytes += bytes;
         Ok(())
     }
@@ -475,7 +512,7 @@ struct OperatorMemoryInner {
     state: Option<TemporaryMemoryState>,
     /// what it holds in memory now
     held: usize,
-    /// of `held`, what it took within its part of the limit, which it could have spilled
+    /// of `held`, what it took as an operator that spills, which it could have spilled
     spillable: usize,
     /// what it was given in all, also what went to files since: what it would hold if nothing spilled
     seen: usize,
@@ -498,6 +535,11 @@ impl OperatorMemory {
     /// [`Self::try_grow`] that also takes `ahead` bytes for what comes next where there is room for them, so that the
     /// threads of an operator don't each wait for the others at every chunk: what it took, `bytes + ahead` or `bytes`.
     pub fn try_grow_ahead(&self, bytes: usize, ahead: usize) -> Option<usize> {
+        self.take(bytes, ahead, true)
+    }
+
+    /// [`Self::try_grow_ahead`] of memory that the operator can spill, or can't.
+    fn take(&self, bytes: usize, ahead: usize, spillable: bool) -> Option<usize> {
         let mut inner = self.inner.lock();
         let inner = &mut *inner;
         let memory = Arc::clone(inner.query.get_or_insert_with(current));
@@ -524,8 +566,10 @@ impl OperatorMemory {
             }
             if wanted <= state.reservation() && memory.try_reserve(self.tag, take) {
                 inner.held = wanted;
-                inner.spillable += take;
-                memory.spillable.fetch_add(take, Ordering::Relaxed);
+                if spillable {
+                    inner.spillable += take;
+                    memory.spillable.fetch_add(take, Ordering::Relaxed);
+                }
                 return Some(take);
             }
             if ahead == 0 {
@@ -536,21 +580,33 @@ impl OperatorMemory {
     }
 
     /// The operator is about to hold `bytes` more that it cannot spill: they are taken from the pool, past its part
-    /// of the limit if need be, or the query fails with C++'s out-of-memory error ([`QueryMemory::reserve`]).
+    /// of the limit if need be, or the query fails with C++'s out-of-memory error ([`QueryMemory::reserve_beside`]
+    /// what the operator holds already).
     pub fn grow(&self, bytes: usize) -> Result<()> {
-        if self.try_grow(bytes) {
+        if self.take(bytes, 0, false).is_some() {
             return Ok(());
         }
-        self.hold(bytes)
-    }
-
-    /// [`Self::grow`] after [`Self::try_grow`] said no: `bytes` more that the operator holds past its part of the
-    /// limit, from the pool or C++'s out-of-memory error.
-    pub fn hold(&self, bytes: usize) -> Result<()> {
         let mut inner = self.inner.lock();
-        inner.query.get_or_insert_with(current).reserve(self.tag, bytes)?;
+        let own = inner.spillable;
+        let memory = inner.query.get_or_insert_with(current);
+        memory.reserve_beside(self.tag, bytes, own)?;
         inner.held += bytes;
         Ok(())
+    }
+
+    /// After [`Self::try_grow`] said no, for an operator that can spill but has too little for it to pay: `bytes` more
+    /// past its part of the limit, if the pool has room for them. If not, it should spill after all.
+    pub fn try_hold(&self, bytes: usize) -> bool {
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        let memory = inner.query.get_or_insert_with(current);
+        if !memory.try_reserve_all(self.tag, bytes) {
+            return false;
+        }
+        memory.spillable.fetch_add(bytes, Ordering::Relaxed);
+        inner.held += bytes;
+        inner.spillable += bytes;
+        true
     }
 
     /// The operator let go of `bytes` (they went to a file, or it is done with them).
@@ -1176,13 +1232,54 @@ mod tests {
             assert_eq!(operator.held(), 900 << 10);
             {
                 let mut held = memory.held(MemoryTag::HashTable);
-                held.grow(100 << 10).unwrap();
+                held.grow(100 << 10, &operator).unwrap();
                 assert_eq!(memory.pool().used_by(MemoryTag::HashTable), 1000 << 10);
             }
             assert_eq!(memory.pool().used_by(MemoryTag::HashTable), 900 << 10);
             operator.finish();
         });
         assert_eq!(memory.pool().used_memory(), 0);
+    }
+
+    #[test]
+    fn what_cannot_spill_takes_the_room_of_what_can() {
+        const KB: usize = 1 << 10;
+        let directory = || Some(std::env::temp_dir());
+        let memory = QueryMemory::new(BufferPool::new(1000 * KB), directory(), None);
+        with_memory(memory.clone(), || {
+            let small_build = OperatorMemory::new(MemoryTag::HashTable);
+            assert!(small_build.try_hold(950 * KB));
+            let cannot_spill = OperatorMemory::new(MemoryTag::HashTable);
+            cannot_spill.grow(600 * KB).unwrap();
+            // the one that can spill gets no more, and spills
+            assert!(!small_build.try_grow(KB));
+            assert!(!small_build.try_hold(KB));
+            let mut partition = memory.held(MemoryTag::HashTable);
+            assert!(!partition.try_grow(KB));
+            // a partition of the join itself doesn't count the join's own rows as room, another's does
+            assert!(partition.grow(KB, &small_build).is_err());
+            partition.grow(KB, &cannot_spill).unwrap();
+            drop(partition);
+            // what can't spill doesn't pass the limit by itself, however it took its memory
+            cannot_spill.grow(400 * KB).unwrap();
+            let error = cannot_spill.grow(KB).unwrap_err().to_string();
+            assert!(error.contains("could not allocate block of size 1.0 KiB"), "{error}");
+            small_build.release(950 * KB);
+            assert!(cannot_spill.grow(KB).is_err());
+            assert_eq!(memory.pool().used_memory(), 1000 * KB);
+            cannot_spill.finish();
+            small_build.finish();
+        });
+        assert_eq!(memory.pool().used_memory(), 0);
+        // with nowhere to spill to, nothing makes room
+        for (directory, max_temp_size) in [(None, None), (directory(), Some(0))] {
+            let memory = QueryMemory::new(BufferPool::new(1000 * KB), directory, max_temp_size);
+            with_memory(memory, || {
+                let small_build = OperatorMemory::new(MemoryTag::HashTable);
+                assert!(small_build.try_hold(950 * KB));
+                assert!(OperatorMemory::new(MemoryTag::HashTable).grow(100 * KB).is_err());
+            });
+        }
     }
 
     #[test]

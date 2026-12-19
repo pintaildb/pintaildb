@@ -5431,7 +5431,7 @@ impl PhysicalAggregate {
                     return Ok(());
                 }
                 None => {
-                    spill.memory.hold(more)?;
+                    spill.memory.grow(more)?;
                     more
                 }
             },

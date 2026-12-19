@@ -2522,10 +2522,10 @@ impl PhysicalJoin {
                     build.reserved += bytes;
                 } else if build.count >= MIN_SPILL_ROWS {
                     self.spill_partitions(build, spill)?;
-                } else if self.memory.hold(bytes).is_ok() {
+                } else if self.memory.try_hold(bytes) {
                     build.reserved += bytes;
                 } else {
-                    // the pool's out-of-memory error: the rows, this chunk's among them, go to files instead
+                    // the pool is full: the rows, this chunk's among them, go to files instead
                     self.spill_partitions(build, spill)?;
                 }
             }
@@ -2598,7 +2598,7 @@ impl PhysicalJoin {
         if bytes == 0 || !lots.routed() {
             return;
         }
-        if self.memory.try_grow(bytes) || (lots.rows < MIN_SPILL_ROWS && self.memory.hold(bytes).is_ok()) {
+        if self.memory.try_grow(bytes) || (lots.rows < MIN_SPILL_ROWS && self.memory.try_hold(bytes)) {
             lots.charge();
         } else {
             lots.spill_largest();
@@ -2857,12 +2857,13 @@ impl PhysicalJoin {
         if let Some(file) = file {
             let mut reader = file.into_reader()?;
             while let Some(chunk) = reader.next_chunk()? {
-                let grown = memory.grow(estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY);
+                let bytes = estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY;
                 chunks.push(chunk);
-                let too_large = match grown {
-                    Err(error) if !may_split => return Err(error),
-                    Err(_) => true,
-                    Ok(()) => forced && memory.bytes() > FORCED_SPLIT_BYTES,
+                let too_large = if may_split {
+                    !memory.try_grow(bytes) || (forced && memory.bytes() > FORCED_SPLIT_BYTES)
+                } else {
+                    memory.grow(bytes, &self.memory)?;
+                    false
                 };
                 if too_large {
                     // what it read goes to files again, and its memory back to the pool meanwhile
