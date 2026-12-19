@@ -185,9 +185,16 @@ fn generated_kernels_give_the_cpus_sums() {
             assert_eq!(low(&got), low(&expected), "{bits} bits");
         }
     }
-    scanner.forget_dead_blocks();
+    // once the tests beside this one are done with theirs
     #[cfg(target_os = "macos")]
-    assert_eq!(scanner.wrapped_blocks(), 0, "no block is kept once its batch is done");
+    for tries in 0.. {
+        scanner.forget_dead_blocks();
+        if scanner.wrapped_blocks() == 0 {
+            break;
+        }
+        assert!(tries < 1000, "no block is kept once its batch is done");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -418,4 +425,128 @@ fn storage_blocks_are_read_where_they_are() {
     }
     let regions = scanner.imported_regions();
     assert!((2..=4).contains(&regions), "{regions} regions, imported once each");
+}
+
+/// Several batches that add into one table: many groups and few, sums that carry into their high word and of values below 0,
+/// largest values, differences, and rows of no group.
+#[test]
+fn batches_add_into_one_table() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0x0BAD_CAFE_F00D_1234);
+    use Op::{Add, Column, Constant, Lt, Mul};
+    for (groups, differences, stray) in [
+        (1u64, false, false),
+        (7, true, false),
+        (5_000, false, false),
+        (100_003, true, false),
+        (100_003, false, true),
+    ] {
+        let query = ScanQuery {
+            columns: 3,
+            lookup: vec![false; 3],
+            filter: Some(Program(vec![Column(1), Constant(60_000), Lt])),
+            keys: vec![Program(vec![Column(0)])],
+            // the first carries after a few rows of a group
+            sums: vec![
+                Program(vec![Column(1), Constant(0x7000_0001), Mul]),
+                Program(vec![Column(2)]),
+            ],
+            largest: vec![Largest {
+                value: Program(vec![Column(1), Constant(1), Add]),
+                valid: None,
+            }],
+        };
+        let dims = [groups as u32];
+        let mut shape = Shape::new(3);
+        shape.dims = dims.to_vec();
+        shape.shared = true;
+        let table = scanner.table(&query, shape.groups()).unwrap();
+        let mut rows = Vec::new();
+        let mut pending = Vec::new();
+        for _ in 0..3 {
+            let mut batch = Batch::new(3);
+            for count in [VECTOR_ROWS, VECTOR_ROWS, 100, VECTOR_ROWS, 1] {
+                let range = groups + if stray { 5_000 } else { 0 };
+                let keys: Vec<u64> = (0..count).map(|_| random.next() % range).collect();
+                let one: Vec<u64> = (0..count).map(|_| random.next() % (1 << 16)).collect();
+                let two: Vec<u64> = (0..count).map(|_| random.next() % (1 << 9)).collect();
+                let mut block = pack(&keys, 17);
+                let mut starts = vec![0];
+                for (values, bits) in [(&one, 16), (&two, 9)] {
+                    starts.push(block.len());
+                    block.extend(pack(values, bits));
+                }
+                let block = Arc::new(block);
+                let place = scanner.block(&mut batch, &block).unwrap();
+                batch.vector(count).unwrap();
+                batch.tile(Some(place), 0, 17, 0, 0, false, 0).unwrap();
+                batch.tile(Some(place), starts[1], 16, 0, 0, false, 0).unwrap();
+                batch
+                    .tile(Some(place), starts[2], 9, -300_000, 0, differences, 0)
+                    .unwrap();
+                let mut sum = 0;
+                for i in 0..count {
+                    sum += two[i] as i64;
+                    let two = if differences { sum } else { two[i] as i64 };
+                    rows.push(vec![keys[i] as i64, one[i] as i64, two - 300_000]);
+                }
+            }
+            pending.push(scanner.submit_into(&query, &mut shape, batch, Some(&table)).unwrap());
+        }
+        // not into a table of other groups, nor without one
+        let mut other = shape.clone();
+        other.dims[0] += 1;
+        for (shape, table) in [(&mut other, Some(&table)), (&mut shape, None)] {
+            let mut batch = Batch::new(3);
+            batch.vector(1).unwrap();
+            for _ in 0..3 {
+                batch.tile(None, 0, 0, 0, 0, false, 0).unwrap();
+            }
+            assert!(scanner.submit_into(&query, shape, batch, table).is_err());
+        }
+        for batch in pending {
+            let (sums, _) = batch.wait().unwrap();
+            assert!(sums.is_empty());
+        }
+        let expected = reference(&query, &dims, &rows);
+        let table = table.filled().unwrap();
+        let view = table.view();
+        assert_eq!(table.groups(), groups as usize);
+        let mut counted = 0;
+        for (group, expected) in expected[..expected.len() - 1].chunks(query.per_group()).enumerate() {
+            let got: [i128; 4] = [
+                view.rows(group).into(),
+                view.sum(group, 0).into(),
+                view.sum(group, 1).into(),
+                view.largest(group, 0).into(),
+            ];
+            assert_eq!(got, expected, "group {group} of {groups}");
+            counted += expected[0];
+        }
+        assert_eq!(i128::from(table.lost()), expected[expected.len() - 1] - counted);
+        assert_eq!(table.lost() > 0, stray);
+    }
+}
+
+#[test]
+fn a_table_is_not_read_while_the_gpu_has_it() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let query = ScanQuery {
+        columns: 1,
+        lookup: vec![false],
+        keys: vec![Program(vec![Op::Column(0)])],
+        ..ScanQuery::default()
+    };
+    let mut shape = Shape::new(1);
+    shape.dims = vec![10_000];
+    shape.shared = true;
+    let table = scanner.table(&query, 10_000).unwrap();
+    let mut batch = Batch::new(1);
+    batch.vector(5).unwrap();
+    batch.tile(None, 0, 0, 77, 0, false, 0).unwrap();
+    let pending = scanner.submit_into(&query, &mut shape, batch, Some(&table)).unwrap();
+    assert!(table.filled().is_err());
+    drop(pending);
 }

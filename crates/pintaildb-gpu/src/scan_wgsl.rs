@@ -32,7 +32,6 @@ struct Words { w: array<u32>, }
 @group(0) @binding(1) var<storage, read> rows: array<u32>;
 @group(0) @binding(2) var<storage, read> k: array<u64>;
 @group(0) @binding(3) var<storage, read> lookups: array<u32>;
-@group(0) @binding(4) var<storage, read_write> results: array<u32>;
 fn narrow(t: Tile, i: u32) -> u64 {
     let at = t.first + i * t.bits; let shift = at & 31u; let p = (t.at >> 2u) + (at >> 5u);
     var x = u64(buffers[t.buffer].w[p]);
@@ -56,7 +55,8 @@ fn run_of(t: Tile, i: u32) -> u32 {
 fn add(at: u32, x: u64) {
     let low = u32(x);
     let old = atomicAdd(&table[at], low);
-    atomicAdd(&table[at + 1u], u32(x >> 32u) + select(0u, 1u, old + low < old));
+    let high = u32(x >> 32u) + select(0u, 1u, old + low < old);
+    if (high != 0u) { atomicAdd(&table[at + 1u], high); }
 }
 ";
 
@@ -108,7 +108,12 @@ pub fn workgroup_bytes(query: &ScanQuery, shape: &Shape) -> usize {
         Running::Narrow => 4,
         Running::Wide => 8,
     });
-    query.slots(shape.groups()) * 8 + running.sum::<usize>() * THREADS
+    let table = if shape.shared {
+        0
+    } else {
+        query.slots(shape.groups()) * 8
+    };
+    table + running.sum::<usize>() * THREADS
 }
 
 /// The WGSL source of `query`'s kernel for batches of `shape`, over tiles that point into up to `buffers` buffers.
@@ -120,10 +125,11 @@ pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize) -> Result<String
     let groups = shape.groups();
     let per_group = query.per_group();
     let slots = query.slots(groups);
-    if groups == 0 || slots > MAX_SLOTS {
+    if groups == 0 || (!shape.shared && slots > MAX_SLOTS) {
         return Err(format!("{slots} sums"));
     }
-    let masked = query.masked(groups);
+    let shared_table = query.shared_table(groups).ok_or_else(|| format!("{groups} groups"))?;
+    let masked = !shape.shared && query.masked(groups);
     let mut constants = 0;
     let mut expressions = |programs: &[Program]| {
         programs
@@ -144,9 +150,17 @@ pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize) -> Result<String
     let mut s = format!(
         "enable wgpu_binding_array;
 @group(0) @binding({BUFFERS}) var<storage, read> buffers: binding_array<Words, {buffers}>;
-var<workgroup> table: array<atomic<u32>, {}>;
+{}
 {HEAD}",
-        2 * slots
+        if shape.shared {
+            format!("@group(0) @binding({OUT}) var<storage, read_write> table: array<atomic<u32>>;")
+        } else {
+            format!(
+                "@group(0) @binding({OUT}) var<storage, read_write> results: array<u32>;
+var<workgroup> table: array<atomic<u32>, {}>;",
+                2 * slots
+            )
+        }
     );
     let word = |c: usize| {
         if shape.running[c] == Running::Wide {
@@ -165,6 +179,7 @@ var<workgroup> table: array<atomic<u32>, {}>;
 fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_id: vec3<u32>,
     @builtin(num_workgroups) group_count: vec3<u32>) {{
     var passed = 0u;
+    var found = 0u;
 "
     );
     if masked {
@@ -306,22 +321,25 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
             s.push_str("            }\n");
         }
     } else {
+        // a workgroup's slots are all of two words
+        let (words, first, after) = if shape.shared {
+            (query.shared_words(), 1, 1 + 2 * sums.len())
+        } else {
+            (2 * per_group, 2, 2 * (1 + sums.len()))
+        };
         let _ = writeln!(
             s,
             "            if (!within) {{ continue; }}
-            let at = ({group}) * {}u;
-            atomicAdd(&table[at], 1u);",
-            2 * per_group
+            found = found + 1u;
+            let at = ({group}) * {words}u;
+            atomicAdd(&table[at], 1u);"
         );
         for (a, sum) in sums.iter().enumerate() {
-            let _ = writeln!(s, "            add(at + {}u, {sum});", 2 * (1 + a));
+            let _ = writeln!(s, "            add(at + {}u, {sum});", first + 2 * a);
         }
         for a in 0..largest.len() {
-            let _ = writeln!(
-                s,
-                "            atomicMax(&table[at + {}u], m{a});",
-                2 * (1 + sums.len() + a)
-            );
+            let at = after + a * if shape.shared { 1 } else { 2 };
+            let _ = writeln!(s, "            atomicMax(&table[at + {at}u], m{a});");
         }
     }
     s.push_str("        }\n    }\n");
@@ -336,6 +354,16 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
                 let _ = writeln!(s, "    atomicMax(&table[{}], m{g}_{a});", at + 2 * (1 + sums.len() + a));
             }
         }
+    }
+    if shape.shared {
+        let _ = write!(
+            s,
+            "    if (passed != found) {{ atomicAdd(&table[{}], passed - found); }}
+}}
+",
+            shared_table - 1
+        );
+        return Ok(s);
     }
     let _ = write!(
         s,
@@ -435,7 +463,7 @@ mod tests {
             filter.push(join);
         }
         filter.push(Not);
-        for groups in [1u32, 3, 300] {
+        for (groups, shared) in [(1u32, false), (3, false), (300, false), (300, true), (5_000_000, true)] {
             for running in [Running::No, Running::Narrow, Running::Wide] {
                 for rich in [false, true] {
                     let query = ScanQuery {
@@ -451,6 +479,7 @@ mod tests {
                     };
                     let mut shape = Shape::new(4);
                     shape.dims = vec![groups];
+                    shape.shared = shared;
                     shape.running[2] = running;
                     shape.runs[1] = rich;
                     shape.delta[1] = rich;

@@ -669,7 +669,7 @@ impl PhysicalGpuAggregate {
                     (index > 0).then(|| key.min + index - 1)
                 })
                 .collect();
-            columns.push(vector_of(ty, &values)?);
+            columns.push(vector_of(ty, values.len(), |row| values[row])?);
         }
         for (a, (aggregate, ty)) in self
             .compiled
@@ -689,22 +689,25 @@ impl PhysicalGpuAggregate {
                     }
                 })
                 .collect();
-            columns.push(vector_of(ty, &values)?);
+            columns.push(vector_of(ty, values.len(), |row| values[row])?);
         }
         Ok(DataChunk::from_columns(columns, rows.len()))
     }
 }
 
-/// A vector of `ty` holding `values`.
-pub(super) fn vector_of(ty: &LogicalType, values: &[Option<i128>]) -> Result<Vector> {
-    let mut vector = Vector::new(ty.clone(), values.len().max(1));
+/// A vector of `ty` with the integer `value` gives for each of `count` rows.
+pub(super) fn vector_of(ty: &LogicalType, count: usize, value: impl Fn(usize) -> Option<i128>) -> Result<Vector> {
+    let mut vector = Vector::new(ty.clone(), count.max(1));
+    let mut nulls = Vec::new();
     macro_rules! fill {
         ($($physical:ident => $t:ty),*) => {
             match ty.physical_type() {
                 $(PhysicalType::$physical => {
-                    let data = vector.data_mut::<$t>();
-                    for (out, value) in data.iter_mut().zip(values) {
-                        *out = value.map_or(0, |v| v as $t);
+                    for (row, out) in vector.data_mut::<$t>()[..count].iter_mut().enumerate() {
+                        match value(row) {
+                            Some(value) => *out = value as $t,
+                            None => nulls.push(row),
+                        }
                     }
                 })*
                 other => return Err(Error::new(ErrorKind::Internal, format!("GPU aggregate result of {}", other.name()))),
@@ -713,10 +716,8 @@ pub(super) fn vector_of(ty: &LogicalType, values: &[Option<i128>]) -> Result<Vec
     }
     fill!(UInt8 => u8, Int8 => i8, UInt16 => u16, Int16 => i16, UInt32 => u32, Int32 => i32, Int64 => i64,
         Int128 => i128);
-    for (i, value) in values.iter().enumerate() {
-        if value.is_none() {
-            vector.set_null(i, true);
-        }
+    for row in nulls {
+        vector.set_null(row, true);
     }
     Ok(vector)
 }

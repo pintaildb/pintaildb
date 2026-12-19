@@ -591,3 +591,95 @@ fn gpu_finds_the_least_and_most() {
     drop(context);
     let _ = std::fs::remove_file(&path);
 }
+
+/// More groups than a threadgroup has memory for: of one column and several, with NULLs, strings and dates among them,
+/// `HAVING`, joins and orders on top, a range far larger than its values, and values the statistics do not know of.
+#[test]
+fn gpu_groups_by_many_values() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-groups-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TABLE t AS SELECT i, (hash(i) % 100003)::INTEGER - 50000 AS k, (hash(i, 1) % 5000)::INTEGER AS v, \
+                 5000000000 + (hash(i, 2) % 3000)::BIGINT AS big, \
+                 DATE '1970-01-01' + ((hash(i, 3) % 2500)::INTEGER - 1000) AS day, \
+                 ((hash(i, 4) % 1000000)::INTEGER - 500000)::DECIMAL(12,2) AS money, \
+                 CASE WHEN hash(i, 5) % 5 = 0 THEN NULL ELSE (hash(i, 6) % 4000)::INTEGER END AS n, \
+                 (hash(i, 7) % 60)::SMALLINT AS g, 'name ' || (hash(i, 8) % 9) AS s, \
+                 (hash(i, 9) % 3)::INTEGER * 1000000000 AS apart \
+             FROM range(300123) r(i)",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let queries = [
+        "SELECT k, sum(v), count(*) FROM t GROUP BY k",
+        "SELECT k, min(v), max(day), avg(money), count(n), sum(n) FROM t WHERE v < 4000 GROUP BY k",
+        "SELECT big, sum(money), avg(v) FROM t GROUP BY big",
+        "SELECT day, count(*), sum(money) FROM t GROUP BY day",
+        "SELECT n, count(*), sum(v), max(n) FROM t GROUP BY n",
+        "SELECT day, s, count(*), sum(v) FROM t GROUP BY day, s",
+        "SELECT s, n, g % 1 + g AS g2, sum(v) FROM (SELECT * FROM t) GROUP BY s, n, g2",
+        "SELECT s, big, sum(v) FROM t WHERE i < 200000 GROUP BY s, big",
+        "SELECT g, n, sum(money) FROM t GROUP BY g, n",
+        "SELECT k, sum(v) AS total FROM t GROUP BY k HAVING sum(v) > 30000",
+        "SELECT count(*), sum(c), min(i), max(i) FROM (SELECT i, count(*) AS c FROM t GROUP BY i)",
+        "SELECT k, sum(v) FROM t WHERE v > 4998 GROUP BY k",
+        "SELECT count(*), sum(c), max(total) FROM (SELECT k, count(*) AS c, sum(v) AS total FROM t GROUP BY k)",
+        "SELECT a.k, a.c, b.c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) a \
+             JOIN (SELECT big - 5000000000 AS k, count(*) AS c FROM t GROUP BY big) b ON a.k = b.k",
+        // a place for every value of their ranges would be mostly empty
+        "SELECT apart, sum(v) FROM t GROUP BY apart",
+        "SELECT k, big, sum(v) FROM t GROUP BY k, big",
+        // known only once the strings are
+        "SELECT s, g, big, sum(v) FROM t GROUP BY s, g, big",
+    ];
+    // what is not planned as the GPU's, for what it has of ranges or expressions
+    let on_cpu = ["g2", "apart", "k, big", "g, big"];
+    let check = |context: &mut ClientContext, changed: bool| {
+        for sql in queries {
+            for threads in if changed { &[4][..] } else { &[1, 4] } {
+                context.query(&format!("SET threads = {threads}")).unwrap();
+                gpu(context, "off");
+                let cpu = rows(context, sql);
+                gpu(context, "force");
+                let on_gpu = rows(context, sql);
+                assert!(
+                    cpu == on_gpu,
+                    "{changed} {sql}: {} and {} rows",
+                    cpu.len(),
+                    on_gpu.len()
+                );
+            }
+            if gpu_name().is_ok() && !changed {
+                let analyzed = explain(context, &format!("ANALYZE {sql}"));
+                let expected = !on_cpu.iter().any(|part| sql.ends_with(part));
+                assert_eq!(analyzed.contains("GPU Time"), expected, "{sql}: {analyzed}");
+            }
+        }
+    };
+    check(&mut context, false);
+    // one more than the statistics of the file know of
+    context.query("BEGIN").unwrap();
+    for change in [
+        "INSERT INTO t SELECT i, 900000, v, 1, DATE '1900-01-01', money, 1000000, g, 'other', apart FROM t WHERE i = 7",
+        "UPDATE t SET k = k + 1, n = NULL WHERE i % 1000 = 5",
+        "DELETE FROM t WHERE k % 3 = 0",
+    ] {
+        context.query(change).unwrap();
+        check(&mut context, true);
+    }
+    context.query("ROLLBACK").unwrap();
+    // not enough memory for a table of the groups: the CPU's plan runs, and fails or not as it would
+    gpu(&mut context, "force");
+    context.query("SET memory_limit = '2MB'").unwrap();
+    let sql = "SELECT sum(c) FROM (SELECT i, count(*) AS c FROM t GROUP BY i)";
+    if let Ok(result) = context.query(sql) {
+        assert_eq!(result.value(0, 0).try_to_string().unwrap(), "300123");
+    }
+    drop(context);
+    let _ = std::fs::remove_file(&path);
+}

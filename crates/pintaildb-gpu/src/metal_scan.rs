@@ -21,7 +21,7 @@ use objc2_metal::{
 };
 
 use crate::PAGE;
-pub use crate::batch::{Batch, Place};
+pub use crate::batch::{Batch, FilledTable, FilledView, GroupTable, Place};
 use crate::metal::{GpuBuffer, Result, Shared};
 use crate::scan::{self, LANES, ScanQuery, Shape, THREADS, Tile};
 
@@ -70,7 +70,10 @@ pub struct Pending<'a> {
     batch: Batch,
     /// what the kernel reads, and last the partial sums it writes
     buffers: Vec<Shared>,
+    /// 0 where the sums are in a table all batches share
     slots: usize,
+    /// that table, which the GPU writes until then
+    _table: Option<Arc<Shared>>,
     /// the query, for how its slots are put together
     query: ScanQuery,
     threadgroups: usize,
@@ -88,7 +91,7 @@ impl Drop for Pending<'_> {
 
 impl Pending<'_> {
     /// Waits for the GPU and gives the sums: per group its rows, sums and largest values, as 128-bit integers, then the rows that
-    /// passed the filter; and the seconds the GPU took.
+    /// passed the filter; and the seconds the GPU took. Of a batch that adds into a [`GroupTable`], no sums.
     pub fn wait(self) -> Result<(Vec<i128>, f64)> {
         self.commands.waitUntilCompleted();
         if self.commands.status() != MTLCommandBufferStatus::Completed {
@@ -97,7 +100,7 @@ impl Pending<'_> {
         }
         let mut sums = vec![0i128; self.slots];
         let out = self.buffers.last().ok_or("no results")?.as_slice::<u32>();
-        for partial in out[..2 * self.slots * self.threadgroups].chunks_exact(2 * self.slots) {
+        for partial in out[..2 * self.slots * self.threadgroups].chunks_exact((2 * self.slots).max(1)) {
             for (at, (sum, words)) in sums.iter_mut().zip(partial.chunks_exact(2)).enumerate() {
                 let value = i128::from((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
                 // the last slot is of the rows that passed, and is added up as the first of a group is
@@ -126,7 +129,23 @@ impl Scanner {
 
     /// Whether a kernel can have the sums of `query` for `batch`, of which `shape` has the groups.
     pub fn takes(&self, query: &ScanQuery, shape: &Shape, _batch: &Batch) -> bool {
-        query.slots(shape.groups()) <= scan::MAX_SLOTS
+        shape.shared || query.slots(shape.groups()) <= scan::MAX_SLOTS
+    }
+
+    /// The most bytes a [`GroupTable`] can have.
+    pub fn max_table_bytes(&self) -> usize {
+        self.device.maxBufferLength()
+    }
+
+    /// A table for batches whose shape has `groups` groups and is [`Shape::shared`].
+    pub fn table(&self, query: &ScanQuery, groups: usize) -> Result<GroupTable> {
+        let bytes = query.shared_table(groups).ok_or("too many groups")? * 4;
+        // a new buffer is all 0
+        let buffer = self
+            .device
+            .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| format!("Metal did not allocate {bytes} bytes"))?;
+        GroupTable::new(Shared::of(buffer, bytes), query, groups)
     }
 
     /// Lets go of the buffers of blocks that are gone.
@@ -269,13 +288,28 @@ impl Scanner {
     /// Hands `batch` to the GPU, and returns while it runs. `shape` has the number of values of each key, and is made
     /// one for this batch too: batches that share it share a kernel once it has all they need.
     pub fn submit(&self, query: &ScanQuery, shape: &mut Shape, batch: Batch) -> Result<Pending<'_>> {
+        self.submit_into(query, shape, batch, None)
+    }
+
+    /// [`Self::submit`], adding into `table` where `shape` is [`Shape::shared`].
+    pub fn submit_into(
+        &self,
+        query: &ScanQuery,
+        shape: &mut Shape,
+        batch: Batch,
+        table: Option<&GroupTable>,
+    ) -> Result<Pending<'_>> {
+        // the kernel writes as far as its shape's groups go
+        if table.map(|t| t.words) != shape.shared.then(|| query.shared_table(shape.groups())).flatten() {
+            return Err("a table of other groups".into());
+        }
         let vectors = batch.rows.len();
         if vectors == 0 || batch.columns() != query.columns || batch.tiles.len() != vectors * query.columns {
             return Err(format!("{vectors} vectors with {} tiles", batch.tiles.len()));
         }
         shape.add(&batch.shape);
         let pipeline = self.pipeline(query, shape)?;
-        let slots = query.slots(shape.groups());
+        let slots = if shape.shared { 0 } else { query.slots(shape.groups()) };
         let threadgroups = (vectors / shape.vectors_per_threadgroup()).clamp(1, MAX_THREADGROUPS);
 
         let constants = query.constants();
@@ -308,9 +342,13 @@ impl Scanner {
             let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(buffer.buffer());
             encoder.useResource_usage(resource, MTLResourceUsage::Read);
         }
-        for (index, buffer) in buffers.iter().enumerate() {
+        let mut arguments: Vec<&Shared> = buffers.iter().collect();
+        if let (Some(table), Some(out)) = (table, arguments.last_mut()) {
+            *out = &table.buffer;
+        }
+        for (index, buffer) in arguments.into_iter().enumerate() {
             // SAFETY: live Metal buffers of this device, as large as the kernel reads or writes them for this many
-            // vectors and threadgroups, which `Pending` keeps and nobody touches until the GPU is done; offset 0 is
+            // vectors and threadgroups (the table checked above), which `Pending` keeps and nobody touches until the GPU is done; offset 0 is
             // inside each.
             unsafe { encoder.setBuffer_offset_atIndex(Some(buffer.buffer()), 0, index) };
         }
@@ -330,6 +368,7 @@ impl Scanner {
             batch,
             buffers,
             slots,
+            _table: table.map(|t| t.buffer.clone()),
             query: query.clone(),
             threadgroups,
         };

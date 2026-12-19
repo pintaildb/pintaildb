@@ -120,6 +120,10 @@ pub struct Shared {
 // inside `Device::run`, which borrows it exclusively.
 unsafe impl Send for Shared {}
 
+// SAFETY: as above, and through `&self` its contents can only be read. What is shared while the GPU writes it (a
+// `batch::GroupTable`) gives out nothing to read until the GPU is done.
+unsafe impl Sync for Shared {}
+
 impl GpuBuffer for Shared {
     fn buffer(&self) -> &Buffer {
         &self.buffer

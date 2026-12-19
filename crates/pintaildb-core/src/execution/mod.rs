@@ -1037,7 +1037,8 @@ fn physical_of(
                     && grouping_functions.is_empty()
                     && !partitioned
                 {
-                    match gpu_aggregate::plan(types, groups, aggregates, perfect_hash.as_deref(), children) {
+                    let ranges = perfect_hash.as_ref().filter(|r| r.perfect).map(|r| &r.groups[..]);
+                    match gpu_aggregate::plan(types, groups, aggregates, ranges, children) {
                         Ok(gpu) => return gpu,
                         Err(back) => (back.types, back.groups, back.aggregates, back.children),
                     }

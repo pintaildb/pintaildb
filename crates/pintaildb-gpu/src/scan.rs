@@ -10,9 +10,11 @@
 //!
 //! Besides sums there are largest values ([`Largest`]), of 32 bits: an M1's threadgroups have no atomic maximum of 64.
 //!
-//! Two ways to add a row to its group. With few sums in all, every thread keeps those of all groups and adds the row to
+//! Three ways to add a row to its group. With few sums in all, every thread keeps those of all groups and adds the row to
 //! each group under a mask. With more, they no longer fit its registers, and the kernel gets many times slower at once
-//! (§12.5); then a threadgroup keeps one table of sums that its threads add into atomically.
+//! (§12.5); then a threadgroup keeps one table of sums that its threads add into atomically. Where that does not fit the
+//! threadgroup's memory either, all threads of all batches add into one table in the memory the CPU shares
+//! ([`Shape::shared`], §12.12).
 
 use std::fmt::Write;
 
@@ -82,6 +84,8 @@ pub struct Shape {
     pub running: Vec<Running>,
     /// per column, whether a tile has runs
     pub runs: Vec<bool>,
+    /// whether all batches add into one table of all groups (`batch::GroupTable`), rather than each threadgroup into its own
+    pub shared: bool,
 }
 
 impl Shape {
@@ -93,6 +97,7 @@ impl Shape {
             delta: vec![false; columns],
             running: vec![Running::No; columns],
             runs: vec![false; columns],
+            shared: false,
         }
     }
 
@@ -201,6 +206,18 @@ impl ScanQuery {
     /// All slots: those of each group, then the rows that passed the filter, which the groups' rows must add up to.
     pub fn slots(&self, groups: usize) -> usize {
         groups * self.per_group() + 1
+    }
+
+    /// Words of a group in a table of [`Shape::shared`]: its rows, then two for each sum, then one for each largest value.
+    pub fn shared_words(&self) -> usize {
+        1 + 2 * self.sums.len() + self.largest.len()
+    }
+
+    /// Words of such a table: after the groups', how many rows that passed the filter are in none.
+    pub fn shared_table(&self, groups: usize) -> Option<usize> {
+        // the kernel counts them in 32 bits
+        let words = groups.checked_mul(self.shared_words())?.checked_add(1)?;
+        u32::try_from(words).is_ok().then_some(words)
     }
 
     /// Whether a thread keeps all the groups' sums.
@@ -377,10 +394,11 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     let groups = shape.groups();
     let per_group = query.per_group();
     let slots = query.slots(groups);
-    if groups == 0 || slots > MAX_SLOTS {
+    if groups == 0 || (!shape.shared && slots > MAX_SLOTS) {
         return Err(format!("{slots} sums"));
     }
-    let masked = query.masked(groups);
+    let shared_table = query.shared_table(groups).ok_or_else(|| format!("{groups} groups"))?;
+    let masked = !shape.shared && query.masked(groups);
     let mut constants = 0;
     let filter = query
         .filter
@@ -409,11 +427,16 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     let _ = write!(
         s,
         "kernel void {KERNEL}(device const Tile *tiles [[buffer(0)]], device const uint *rows [[buffer(1)]],
-    constant ulong *k [[buffer(2)]], device const uint *tables [[buffer(3)]], device uint *out [[buffer(4)]],
+    constant ulong *k [[buffer(2)]], device const uint *tables [[buffer(3)]], device {} [[buffer(4)]],
     constant uint &vectors [[buffer(5)]], uint tid [[thread_index_in_threadgroup]],
     uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {{
-"
+",
+        if shape.shared {
+            "atomic_uint *table"
+        } else {
+            "uint *out"
+        }
     );
     if masked {
         s.push_str("    uint passed = 0;\n");
@@ -426,6 +449,8 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
                 let _ = writeln!(s, "    uint m{g}_{a} = 0;");
             }
         }
+    } else if shape.shared {
+        s.push_str("    uint passed = 0, found = 0;\n");
     } else {
         let _ = write!(
             s,
@@ -523,6 +548,34 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             }
             s.push_str("            }\n");
         }
+    } else if shape.shared {
+        let _ = writeln!(
+            s,
+            "            if (!(pass && {inside})) continue;
+            found += 1;
+            uint at = ({group}) * {};
+            atomic_fetch_add_explicit(&table[at], 1u, memory_order_relaxed);",
+            query.shared_words()
+        );
+        for (a, sum) in sums.iter().enumerate() {
+            let low = 1 + 2 * a;
+            // most sums are of small values, whose high words are 0: one atomic addition less
+            let _ = writeln!(
+                s,
+                "            {{ ulong x = {sum}; uint low = uint(x);
+              uint old = atomic_fetch_add_explicit(&table[at + {low}], low, memory_order_relaxed);
+              uint high = uint(x >> 32) + (old + low < old ? 1u : 0u);
+              if (high != 0) atomic_fetch_add_explicit(&table[at + {}], high, memory_order_relaxed); }}",
+                low + 1
+            );
+        }
+        for a in 0..largest.len() {
+            let _ = writeln!(
+                s,
+                "            atomic_fetch_max_explicit(&table[at + {}], m{a}, memory_order_relaxed);",
+                1 + 2 * sums.len() + a
+            );
+        }
     } else {
         let _ = writeln!(
             s,
@@ -601,6 +654,14 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     }}
 }}
 "
+        );
+    } else if shape.shared {
+        let _ = write!(
+            s,
+            "    if (passed != found) atomic_fetch_add_explicit(&table[{}], passed - found, memory_order_relaxed);
+}}
+",
+            shared_table - 1
         );
     } else {
         let _ = write!(

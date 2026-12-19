@@ -18,7 +18,7 @@ use std::time::Instant;
 use ash::vk;
 use pintaildb_common::alloc::regions;
 
-pub use crate::batch::{Batch, Place};
+pub use crate::batch::{Batch, FilledTable, FilledView, GroupTable, Place};
 use crate::scan::{MAX_SLOTS, ScanQuery, Shape, Tile};
 use crate::scan_wgsl;
 use crate::vulkan::{Buffer, GpuBuffer, Inner, Plain, Result, Shared, failed};
@@ -83,7 +83,10 @@ pub struct Pending<'a> {
     batch: Batch,
     /// what the kernel reads, and last the partial sums it writes
     buffers: Vec<Shared>,
+    /// 0 where the sums are in a table all batches share
     slots: usize,
+    /// that table, which the GPU writes until then
+    _table: Option<Arc<Shared>>,
     /// the query, for how its slots are put together
     query: ScanQuery,
     workgroups: usize,
@@ -121,7 +124,8 @@ impl Pending<'_> {
     }
 
     /// Waits for the GPU and gives the sums: per group its rows, sums and largest values, as 128-bit integers, then the
-    /// rows that passed the filter; and the seconds the GPU took (where it does not say, since it got the batch).
+    /// rows that passed the filter; and the seconds the GPU took (where it does not say, since it got the batch). Of a batch
+    /// that adds into a [`GroupTable`], no sums.
     pub fn wait(mut self) -> Result<(Vec<i128>, f64)> {
         self.finish()?;
         let mut seconds = self.submitted.elapsed().as_secs_f64();
@@ -145,7 +149,7 @@ impl Pending<'_> {
         }
         let mut sums = vec![0i128; self.slots];
         let out = self.buffers.last().ok_or("no results")?.as_slice::<u32>();
-        for partial in out[..2 * self.slots * self.workgroups].chunks_exact(2 * self.slots) {
+        for partial in out[..2 * self.slots * self.workgroups].chunks_exact((2 * self.slots).max(1)) {
             for (at, (sum, words)) in sums.iter_mut().zip(partial.chunks_exact(2)).enumerate() {
                 let value = i128::from((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
                 // the last slot is of the rows that passed, and is added up as the first of a group is
@@ -210,7 +214,20 @@ impl Scanner {
     pub fn takes(&self, query: &ScanQuery, shape: &Shape, batch: &Batch) -> bool {
         let mut shape = shape.clone();
         shape.add(&batch.shape);
-        query.slots(shape.groups()) <= MAX_SLOTS && self.has_memory(query, &shape)
+        (shape.shared || query.slots(shape.groups()) <= MAX_SLOTS) && self.has_memory(query, &shape)
+    }
+
+    /// The most bytes a [`GroupTable`] can have.
+    pub fn max_table_bytes(&self) -> usize {
+        usize::try_from(self.inner.info.max_storage_buffer_range).unwrap_or(usize::MAX)
+    }
+
+    /// A table for batches whose shape has `groups` groups and is [`Shape::shared`].
+    pub fn table(&self, query: &ScanQuery, groups: usize) -> Result<GroupTable> {
+        let words = query.shared_table(groups).ok_or("too many groups")?;
+        let mut buffer = self.inner.shared(words * 4)?;
+        buffer.as_mut_slice::<u32>().fill(0);
+        GroupTable::new(buffer, query, groups)
     }
 
     fn has_memory(&self, query: &ScanQuery, shape: &Shape) -> bool {
@@ -456,13 +473,28 @@ impl Scanner {
     /// Hands `batch` to the GPU, and returns while it runs. `shape` has the number of values of each key, and is made
     /// one for this batch too: batches that share it share a kernel once it has all they need.
     pub fn submit(&self, query: &ScanQuery, shape: &mut Shape, batch: Batch) -> Result<Pending<'_>> {
+        self.submit_into(query, shape, batch, None)
+    }
+
+    /// [`Self::submit`], adding into `table` where `shape` is [`Shape::shared`].
+    pub fn submit_into(
+        &self,
+        query: &ScanQuery,
+        shape: &mut Shape,
+        batch: Batch,
+        table: Option<&GroupTable>,
+    ) -> Result<Pending<'_>> {
+        // the kernel writes as far as its shape's groups go
+        if table.map(|t| t.words) != shape.shared.then(|| query.shared_table(shape.groups())).flatten() {
+            return Err("a table of other groups".into());
+        }
         let vectors = batch.rows.len();
         if vectors == 0 || batch.columns() != query.columns || batch.tiles.len() != vectors * query.columns {
             return Err(format!("{vectors} vectors with {} tiles", batch.tiles.len()));
         }
         shape.add(&batch.shape);
         let pipeline = self.pipeline(query, shape)?;
-        let slots = query.slots(shape.groups());
+        let slots = if shape.shared { 0 } else { query.slots(shape.groups()) };
         let workgroups = (vectors / VECTORS_PER_WORKGROUP).clamp(1, MAX_WORKGROUPS);
 
         let constants = query.constants();
@@ -488,7 +520,10 @@ impl Scanner {
                 .offset(0)
                 .range(vk::WHOLE_SIZE)
         };
-        let fixed: Vec<_> = buffers.iter().map(|b| whole(b.vk_buffer())).collect();
+        let mut fixed: Vec<_> = buffers.iter().map(|b| whole(b.vk_buffer())).collect();
+        if let (Some(table), Some(out)) = (table, fixed.last_mut()) {
+            *out = whole(table.buffer.vk_buffer());
+        }
         // what no tile points into is still a buffer
         let mut array = vec![whole(nowhere); self.array];
         for (to, &buffer) in array[1..].iter_mut().zip(&batch.held.buffers) {
@@ -514,6 +549,7 @@ impl Scanner {
             batch,
             buffers,
             slots,
+            _table: table.map(|t| t.buffer.clone()),
             query: query.clone(),
             workgroups,
             submitted,
