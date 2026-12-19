@@ -5,6 +5,10 @@
 use pintaildb_core::execution::gpu_aggregate::gpu_name;
 use pintaildb_main::{ClientContext, DatabaseInstance};
 
+/// On Linux, has the blocks of files where the GPU can read them, as in the shell.
+#[global_allocator]
+static ALLOCATOR: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
+
 /// Sets `gpu`.
 fn gpu(context: &mut ClientContext, mode: &str) {
     context.query(&format!("SET gpu = '{mode}'")).unwrap();
@@ -106,7 +110,6 @@ fn gpu_sums_match_the_cpu() {
 
 /// `PhysicalGpuScan` (G3): over a file the GPU reads the blocks itself, and gives what the CPU gives; where the data
 /// rules it out (NULLs, deleted rows, rows not yet in the file), the answers are still the CPU's.
-#[cfg(target_os = "macos")]
 #[test]
 fn gpu_scans_of_a_file_match_the_cpu() {
     let path = std::env::temp_dir().join(format!("pintaildb-gpu-scan-{}.db", std::process::id()));
@@ -282,7 +285,6 @@ fn auto_picks_the_gpu_where_it_is_faster() {
 
 /// Integers stored as differences to the value before: every type, up and down, also where a type has no sign but the
 /// differences do, and in groups of rows that are shorter than the others.
-#[cfg(target_os = "macos")]
 #[test]
 fn gpu_reads_differences() {
     for mode in ["delta_for", "constant_delta", "auto"] {
@@ -345,7 +347,6 @@ fn gpu_reads_differences() {
 
 /// Columns with NULLs: here and there, a few, in all rows of a row group, in all but one; in filters, sums, counts and
 /// groups; and still after rows were deleted, changed and added.
-#[cfg(target_os = "macos")]
 #[test]
 fn gpu_reads_nulls() {
     let path = std::env::temp_dir().join(format!("pintaildb-gpu-nulls-{}.db", std::process::id()));
@@ -435,7 +436,6 @@ fn gpu_reads_nulls() {
 
 /// Columns stored as runs: every type, with values below 0 and without, long runs and short ones, with NULLs, as what is
 /// added up, filtered by and grouped by.
-#[cfg(target_os = "macos")]
 #[test]
 fn gpu_reads_runs() {
     let path = std::env::temp_dir().join(format!("pintaildb-gpu-runs-{}.db", std::process::id()));
@@ -521,7 +521,6 @@ fn gpu_reads_runs() {
 
 /// `min` and `max`: of every type, values below 0, NULLs and groups of nothing else, in few groups and many, and where
 /// values come that the file's statistics do not know of.
-#[cfg(target_os = "macos")]
 #[test]
 fn gpu_finds_the_least_and_most() {
     let path = std::env::temp_dir().join(format!("pintaildb-gpu-extremes-{}.db", std::process::id()));

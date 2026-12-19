@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -59,7 +59,7 @@ const PARAMS_SLOT: u64 = 256;
 /// The most steps of one command buffer.
 const MAX_STEPS: usize = 16;
 
-fn failed(what: &'static str) -> impl Fn(vk::Result) -> String {
+pub(crate) fn failed(what: &'static str) -> impl Fn(vk::Result) -> String {
     move |e| format!("{what}: {e}")
 }
 
@@ -71,6 +71,7 @@ impl Plain for i32 {}
 impl Plain for u64 {}
 impl Plain for i64 {}
 impl Plain for crate::bitpack::GroupRef {}
+impl Plain for crate::scan::Tile {}
 mod sealed {
     pub trait Sealed {}
     impl Sealed for u8 {}
@@ -80,6 +81,8 @@ mod sealed {
     impl Sealed for i64 {}
     // `#[repr(C)]` of four `u32`s
     impl Sealed for crate::bitpack::GroupRef {}
+    // `#[repr(C)]` of `u64`s, `i64`s and an even number of `u32`s
+    impl Sealed for crate::scan::Tile {}
 }
 
 /// What a device is.
@@ -100,6 +103,8 @@ pub struct Info {
     pub timestamp_period: Option<f32>,
     /// whether its kernels can use 64-bit integers (`shaderInt64`), which `aggregate` needs
     pub int64: bool,
+    /// how many storage buffers a kernel can have and choose among as it runs, or 0 where it can't choose
+    pub buffer_arrays: u32,
 }
 
 /// How long the kernels took: from submission to the fence as the CPU saw it, and on the GPU where it says.
@@ -179,6 +184,15 @@ impl Instance {
             max_shared_memory: p.limits.max_compute_shared_memory_size,
             timestamp_period: timestamps.then_some(p.limits.timestamp_period),
             int64: features.shader_int64 == vk::TRUE,
+            buffer_arrays: if features.shader_storage_buffer_array_dynamic_indexing == vk::TRUE {
+                let limits = p.limits;
+                limits
+                    .max_per_stage_descriptor_storage_buffers
+                    .min(limits.max_descriptor_set_storage_buffers)
+                    .min(limits.max_per_stage_resources)
+            } else {
+                0
+            },
         }
     }
 
@@ -222,8 +236,12 @@ pub fn devices() -> Vec<Info> {
 }
 
 /// A logical device and what buffers need to be freed.
-struct Inner {
-    device: ash::Device,
+pub(crate) struct Inner {
+    pub(crate) info: Info,
+    pub(crate) device: ash::Device,
+    /// its compute queue, which one thread at a time may submit to
+    pub(crate) queue: Mutex<vk::Queue>,
+    pub(crate) queue_family: u32,
     host: Option<ash::ext::external_memory_host::Device>,
     memory: vk::PhysicalDeviceMemoryProperties,
 }
@@ -247,12 +265,145 @@ impl Inner {
             .or_else(|| (0..types.len()).find(|&i| fits(i, want)))
             .map(|i| i as u32)
     }
+
+    pub(crate) fn queue(&self) -> std::sync::MutexGuard<'_, vk::Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn buffer(&self, bytes: usize, imported: bool) -> Result<vk::Buffer> {
+        if bytes as u64 > self.info.max_storage_buffer_range {
+            return Err(format!(
+                "{bytes} bytes is more than the device's largest storage buffer ({})",
+                self.info.max_storage_buffer_range
+            ));
+        }
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut create = vk::BufferCreateInfo::default()
+            .size(bytes.max(4) as u64)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if imported {
+            create = create.push_next(&mut external);
+        }
+        // SAFETY: a create info whose pointers live across the call; the caller binds memory to the buffer or destroys it.
+        unsafe { self.device.create_buffer(&create, None) }.map_err(failed("vkCreateBuffer"))
+    }
+
+    /// `bytes` bytes of host-visible memory the driver allocates, zeroed, shared by CPU and GPU.
+    pub(crate) fn shared(self: &Arc<Self>, bytes: usize) -> Result<Shared> {
+        let d = &self.device;
+        let buffer = self.buffer(bytes, false)?;
+        // SAFETY: the buffer just made.
+        let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let Some(kind) = self.memory_type(needs.memory_type_bits, host, vk::MemoryPropertyFlags::HOST_CACHED) else {
+            // SAFETY: the buffer just made, never used.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err("no host-visible memory for a buffer".into());
+        };
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(needs.size)
+            .memory_type_index(kind);
+        // SAFETY: an allocate info of a memory type of this device.
+        let memory = match unsafe { d.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(e) => {
+                // SAFETY: as above.
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(format!("vkAllocateMemory of {bytes} bytes: {e}"));
+            }
+        };
+        let owned = Buffer {
+            inner: Arc::clone(self),
+            buffer,
+            memory,
+        };
+        // SAFETY: memory of the buffer's requirements, bound once at offset 0, before any use.
+        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(failed("vkBindBufferMemory"))?;
+        // SAFETY: host-visible memory of this device, mapped whole once; it stays mapped until `free_memory` unmaps it.
+        let mapped = unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+            .map_err(failed("vkMapMemory"))?
+            .cast::<u8>();
+        let mut shared = Shared {
+            buffer: owned,
+            mapped,
+            bytes,
+        };
+        shared.as_mut_slice::<u8>().fill(0);
+        Ok(shared)
+    }
+
+    /// The `bytes` bytes at `start` as a buffer, without a copy. They have to be whole pages ([`PAGE`], or what the driver
+    /// asks for).
+    ///
+    /// # Safety
+    /// The memory stays allocated for as long as the buffer lives, and while the GPU reads it nothing writes what it reads.
+    pub(crate) unsafe fn import(self: &Arc<Self>, start: *const u8, bytes: usize) -> Result<Buffer> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or("the device cannot import memory the process has")?;
+        let alignment = self.info.host_import.unwrap_or(PAGE as u64).max(PAGE as u64) as usize;
+        if bytes == 0 || !start.addr().is_multiple_of(alignment) || !bytes.is_multiple_of(alignment) {
+            return Err(format!(
+                "{bytes} bytes at {start:p} are not whole pages of {alignment} bytes"
+            ));
+        }
+        let pointer = start.cast::<c_void>().cast_mut();
+        let kind = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let mut properties = vk::MemoryHostPointerPropertiesEXT::default();
+        // SAFETY: the extension's function of this device, called with a pointer to `bytes` bytes of this process
+        // and a properties structure that lives across the call.
+        unsafe { (host.fp().get_memory_host_pointer_properties_ext)(host.device(), kind, pointer, &mut properties) }
+            .result()
+            .map_err(failed("vkGetMemoryHostPointerPropertiesEXT"))?;
+        let d = &self.device;
+        let buffer = self.buffer(bytes, true)?;
+        // SAFETY: the buffer just made.
+        let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let bits = needs.memory_type_bits & properties.memory_type_bits;
+        let Some(type_index) = self.memory_type(
+            bits,
+            vk::MemoryPropertyFlags::empty(),
+            vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) else {
+            // SAFETY: the buffer just made, never used.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err("no memory type can import this memory".into());
+        };
+        let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(kind)
+            .host_pointer(pointer);
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(bytes as u64)
+            .memory_type_index(type_index)
+            .push_next(&mut import);
+        // SAFETY: imports the `bytes` bytes at `pointer`, aligned and whole pages as the extension asks, which by the caller
+        // stay allocated until `free_memory` (`Drop for Buffer`) lets go of them.
+        let memory = match unsafe { d.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(e) => {
+                // SAFETY: as above.
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(format!("importing {bytes} bytes: {e}"));
+            }
+        };
+        let owned = Buffer {
+            inner: Arc::clone(self),
+            buffer,
+            memory,
+        };
+        // SAFETY: memory of the buffer's size, bound once at offset 0, before any use.
+        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(failed("vkBindBufferMemory"))?;
+        Ok(owned)
+    }
 }
 
 /// A buffer and its memory.
-struct Buffer {
+pub(crate) struct Buffer {
     inner: Arc<Inner>,
-    buffer: vk::Buffer,
+    pub(crate) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
 }
 
@@ -303,11 +454,18 @@ impl GpuBuffer for Shared {
 }
 
 impl Shared {
+    /// Its bytes.
+    #[allow(clippy::len_without_is_empty, reason = "a buffer is never empty")]
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
     /// Its bytes as values of `T`.
     pub fn as_slice<T: Plain>(&self) -> &[T] {
         // SAFETY: `mapped` is the start of the buffer's `bytes` bytes, mapped (host-coherent) while `self` lives and
         // aligned to the device's map alignment (at least 64 bytes); `T` is a plain number, valid for any bits. The GPU
-        // writes it only in `Device::run`, which borrows it exclusively and waits, so nothing writes it meanwhile.
+        // writes it only in `Device::run`, which borrows it exclusively and waits, or in a batch of `vulkan_scan`, whose
+        // `Pending` has it and reads it only once the GPU is done: so nothing writes it meanwhile.
         unsafe { std::slice::from_raw_parts(self.mapped.cast::<T>(), self.bytes / size_of::<T>()) }
     }
 
@@ -338,8 +496,6 @@ pub struct Step {
 
 /// A Vulkan device, its compute queue and its kernels.
 pub struct Device {
-    info: Info,
-    queue: vk::Queue,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipelines: HashMap<&'static str, vk::Pipeline>,
@@ -365,7 +521,9 @@ impl Device {
             .queue_family_index(family)
             .queue_priorities(&priorities)];
         let extensions = [vk::EXT_EXTERNAL_MEMORY_HOST_NAME.as_ptr()];
-        let features = vk::PhysicalDeviceFeatures::default().shader_int64(info.int64);
+        let features = vk::PhysicalDeviceFeatures::default()
+            .shader_int64(info.int64)
+            .shader_storage_buffer_array_dynamic_indexing(info.buffer_arrays > 0);
         let mut create = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_features(&features);
@@ -383,8 +541,15 @@ impl Device {
         let memory = unsafe { instance.instance.get_physical_device_memory_properties(physical) };
         // SAFETY: the device made above, which has this queue family with one queue.
         let queue = unsafe { device.get_device_queue(family, 0) };
-        let inner = Arc::new(Inner { device, host, memory });
-        let d = &inner.device;
+        let inner = Arc::new(Inner {
+            info,
+            device,
+            queue: Mutex::new(queue),
+            queue_family: family,
+            host,
+            memory,
+        });
+        let (d, info) = (&inner.device, &inner.info);
         let bindings: Vec<_> = (0..BINDINGS)
             .map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -481,8 +646,6 @@ impl Device {
             None => None,
         };
         let mut device = Self {
-            info,
-            queue,
             set_layout,
             pipeline_layout,
             pipelines,
@@ -499,142 +662,28 @@ impl Device {
     }
 
     pub fn info(&self) -> &Info {
-        &self.info
-    }
-
-    fn buffer(&self, bytes: usize, imported: bool) -> Result<vk::Buffer> {
-        if bytes as u64 > self.info.max_storage_buffer_range {
-            return Err(format!(
-                "{bytes} bytes is more than the device's largest storage buffer ({})",
-                self.info.max_storage_buffer_range
-            ));
-        }
-        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-        let mut create = vk::BufferCreateInfo::default()
-            .size(bytes.max(4) as u64)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        if imported {
-            create = create.push_next(&mut external);
-        }
-        // SAFETY: a create info whose pointers live across the call; the caller binds memory to the buffer or destroys it.
-        unsafe { self.inner.device.create_buffer(&create, None) }.map_err(failed("vkCreateBuffer"))
+        &self.inner.info
     }
 
     /// `bytes` bytes of host-visible memory the driver allocates, zeroed, shared by CPU and GPU.
     pub fn shared(&self, bytes: usize) -> Result<Shared> {
-        let d = &self.inner.device;
-        let buffer = self.buffer(bytes, false)?;
-        // SAFETY: the buffer just made.
-        let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
-        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let Some(kind) = self
-            .inner
-            .memory_type(needs.memory_type_bits, host, vk::MemoryPropertyFlags::HOST_CACHED)
-        else {
-            // SAFETY: the buffer just made, never used.
-            unsafe { d.destroy_buffer(buffer, None) };
-            return Err("no host-visible memory for a buffer".into());
-        };
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(needs.size)
-            .memory_type_index(kind);
-        // SAFETY: an allocate info of a memory type of this device.
-        let memory = match unsafe { d.allocate_memory(&allocate, None) } {
-            Ok(memory) => memory,
-            Err(e) => {
-                // SAFETY: as above.
-                unsafe { d.destroy_buffer(buffer, None) };
-                return Err(format!("vkAllocateMemory of {bytes} bytes: {e}"));
-            }
-        };
-        let owned = Buffer {
-            inner: Arc::clone(&self.inner),
-            buffer,
-            memory,
-        };
-        // SAFETY: memory of the buffer's requirements, bound once at offset 0, before any use.
-        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(failed("vkBindBufferMemory"))?;
-        // SAFETY: host-visible memory of this device, mapped whole once; it stays mapped until `free_memory` unmaps it.
-        let mapped = unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
-            .map_err(failed("vkMapMemory"))?
-            .cast::<u8>();
-        let mut shared = Shared {
-            buffer: owned,
-            mapped,
-            bytes,
-        };
-        shared.as_mut_slice::<u8>().fill(0);
-        Ok(shared)
+        self.inner.shared(bytes)
+    }
+
+    /// What runs generated kernels on this device.
+    pub(crate) fn scanner(&self) -> Result<crate::vulkan_scan::Scanner> {
+        crate::vulkan_scan::Scanner::new(Arc::clone(&self.inner))
     }
 
     /// `data` for the GPU to read, without a copy: imported with `VK_EXT_external_memory_host`. It has to start on a
     /// page and cover whole pages ([`PAGE`], a multiple of the drivers' import alignment).
     pub fn wrap<'a, T: Plain>(&self, data: &'a [T]) -> Result<Wrapped<'a>> {
-        let host = self
-            .inner
-            .host
-            .as_ref()
-            .ok_or("the device cannot import memory the process has")?;
-        let alignment = self.info.host_import.unwrap_or(PAGE as u64).max(PAGE as u64) as usize;
-        let bytes = std::mem::size_of_val(data);
-        let start = data.as_ptr();
-        if bytes == 0 || !start.cast::<u8>().addr().is_multiple_of(alignment) || !bytes.is_multiple_of(alignment) {
-            return Err(format!(
-                "{bytes} bytes at {start:p} are not whole pages of {alignment} bytes"
-            ));
-        }
-        let pointer = start.cast::<c_void>().cast_mut();
-        let kind = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-        let mut properties = vk::MemoryHostPointerPropertiesEXT::default();
-        // SAFETY: the extension's function of this device, called with a pointer to `bytes` bytes that `data` borrows
-        // and a properties structure that lives across the call.
-        unsafe { (host.fp().get_memory_host_pointer_properties_ext)(host.device(), kind, pointer, &mut properties) }
-            .result()
-            .map_err(failed("vkGetMemoryHostPointerPropertiesEXT"))?;
-        let d = &self.inner.device;
-        let buffer = self.buffer(bytes, true)?;
-        // SAFETY: the buffer just made.
-        let needs = unsafe { d.get_buffer_memory_requirements(buffer) };
-        let bits = needs.memory_type_bits & properties.memory_type_bits;
-        let Some(type_index) = self.inner.memory_type(
-            bits,
-            vk::MemoryPropertyFlags::empty(),
-            vk::MemoryPropertyFlags::HOST_COHERENT,
-        ) else {
-            // SAFETY: the buffer just made, never used.
-            unsafe { d.destroy_buffer(buffer, None) };
-            return Err("no memory type can import this memory".into());
-        };
-        let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
-            .handle_type(kind)
-            .host_pointer(pointer);
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(bytes as u64)
-            .memory_type_index(type_index)
-            .push_next(&mut import);
-        // SAFETY: imports the `bytes` bytes at `pointer`, aligned and whole pages as the extension asks. `Wrapped` holds
-        // the borrow of `data` for as long as it lives, and frees the import (`free_memory`) when it is dropped, so the
-        // memory stays allocated and unwritten for as long as the GPU can reach it; it is used only in `Device::run`,
-        // which waits until the GPU is done. Kernels only read buffers given as `Arg::Read`.
-        let memory = match unsafe { d.allocate_memory(&allocate, None) } {
-            Ok(memory) => memory,
-            Err(e) => {
-                // SAFETY: as above.
-                unsafe { d.destroy_buffer(buffer, None) };
-                return Err(format!("importing {bytes} bytes: {e}"));
-            }
-        };
-        let owned = Buffer {
-            inner: Arc::clone(&self.inner),
-            buffer,
-            memory,
-        };
-        // SAFETY: memory of the buffer's size, bound once at offset 0, before any use.
-        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(failed("vkBindBufferMemory"))?;
+        // SAFETY: `Wrapped` holds the borrow of `data` for as long as it lives, and frees the import when it is dropped, so
+        // the memory stays allocated and unwritten for as long as the GPU can reach it; it is used only in
+        // `Device::run`, which waits until the GPU is done. Kernels only read buffers given as `Arg::Read`.
+        let buffer = unsafe { self.inner.import(data.as_ptr().cast(), std::mem::size_of_val(data)) }?;
         Ok(Wrapped {
-            buffer: owned,
+            buffer,
             _data: PhantomData,
         })
     }
@@ -783,14 +832,14 @@ impl Device {
         // SAFETY: the recorded command buffer, submitted once to this device's queue with an unsignalled fence, waited
         // on and reset before anything it uses can change.
         unsafe {
-            d.queue_submit(self.queue, &submit, self.fence)
+            d.queue_submit(*self.inner.queue(), &submit, self.fence)
                 .map_err(failed("vkQueueSubmit"))?;
             d.wait_for_fences(&[self.fence], true, u64::MAX)
                 .map_err(failed("vkWaitForFences"))?;
             d.reset_fences(&[self.fence]).map_err(failed("vkResetFences"))?;
         }
         let wall = start.elapsed();
-        let gpu = match (self.queries, self.info.timestamp_period) {
+        let gpu = match (self.queries, self.inner.info.timestamp_period) {
             (Some(queries), Some(period)) => {
                 let mut ticks = [0u64; 2];
                 // SAFETY: both timestamps of the pool were written by the submission waited on above.
@@ -818,8 +867,8 @@ impl Device {
     /// [`query::MAX_REGIONS`]), and returns its sums, group by group. Two kernels in one command buffer: `aggregate`,
     /// then `reduce_partials`. An error on a device without 64-bit integers.
     pub fn aggregate(&mut self, plan: &Plan, regions: &[&dyn GpuBuffer]) -> Result<(Vec<i128>, Timing)> {
-        if !self.info.int64 {
-            return Err(format!("{} has no 64-bit integers in kernels", self.info.name));
+        if !self.info().int64 {
+            return Err(format!("{} has no 64-bit integers in kernels", self.info().name));
         }
         if regions.len() > query::MAX_REGIONS {
             return Err(format!("{} regions, more than {}", regions.len(), query::MAX_REGIONS));

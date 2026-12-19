@@ -400,7 +400,6 @@ macro_rules! add_keys {
 }
 
 /// The `count` values of `format` into `out` as 64-bit integers.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn copy_i64s(format: &pintaildb_common::vector::UnifiedFormat, count: usize, out: &mut [i64]) -> Result<()> {
     copy_values!(format, count, out,
         UInt8 => u8, Int8 => i8, UInt16 => u16, Int16 => i16, UInt32 => u32, Int32 => i32, Int64 => i64);

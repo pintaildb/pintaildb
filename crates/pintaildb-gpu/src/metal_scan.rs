@@ -21,8 +21,9 @@ use objc2_metal::{
 };
 
 use crate::PAGE;
+pub use crate::batch::{Batch, Place};
 use crate::metal::{GpuBuffer, Result, Shared};
-use crate::scan::{self, LANES, ScanQuery, Shape, THREADS, Tile, VECTOR_ROWS};
+use crate::scan::{self, LANES, ScanQuery, Shape, THREADS, Tile};
 
 const MAX_THREADGROUPS: usize = 1024;
 
@@ -55,141 +56,11 @@ pub struct Scanner {
     cache: Mutex<Cache>,
 }
 
-/// A place in memory that a batch's tiles point into: [`Batch::block`] or [`Batch::values`].
-#[derive(Debug, Clone, Copy)]
-pub struct Place {
-    address: u64,
-    bytes: usize,
-}
-
-/// Rows for one run of the kernel: per vector its rows, then a tile for each column.
+/// The blocks' buffers and the buffers of decoded values a batch's tiles point into.
 #[derive(Default)]
-pub struct Batch {
-    rows: Vec<u32>,
-    tiles: Vec<Tile>,
-    tables: Vec<u32>,
-    /// what its tiles need of the kernel
-    shape: Shape,
-    blocks: Vec<Arc<Vec<u8>>>,
+pub(crate) struct Held {
     buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     values: Vec<Shared>,
-}
-
-impl Batch {
-    pub fn new(columns: usize) -> Self {
-        Self {
-            shape: Shape::new(columns),
-            ..Self::default()
-        }
-    }
-
-    fn columns(&self) -> usize {
-        self.shape.wide.len()
-    }
-
-    /// How many vectors it has.
-    pub fn vectors(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Starts a vector of `rows` rows, whose tiles (one a column, in order) come next.
-    pub fn vector(&mut self, rows: usize) -> Result<()> {
-        if rows == 0 || rows > VECTOR_ROWS || self.tiles.len() != self.rows.len() * self.columns() {
-            return Err(format!("a vector of {rows} rows after {} tiles", self.tiles.len()));
-        }
-        self.rows.push(rows as u32);
-        Ok(())
-    }
-
-    /// The next column of the vector: `bits` bits a value, packed one after another from byte `byte` of `place` (none
-    /// for no bits), to which `base` and `delta` times the row are added; if they are `running`, each is the difference to
-    /// the value before and they are added up first; of a lookup, codes of the table at `table`.
-    #[allow(clippy::too_many_arguments, reason = "the parts of a tile")]
-    pub fn tile(
-        &mut self,
-        place: Option<Place>,
-        byte: usize,
-        bits: u32,
-        base: i64,
-        delta: i64,
-        running: bool,
-        table: u32,
-    ) -> Result<()> {
-        let columns = self.columns();
-        let column = self.tiles.len() % columns;
-        let rows = *self.rows.last().ok_or("a tile before any vector")? as usize;
-        if self.tiles.len() >= self.rows.len() * columns || bits > 64 {
-            return Err(format!(
-                "a tile of {bits} bits after {} of {columns} columns",
-                self.tiles.len()
-            ));
-        }
-        // the kernel reads whole words: from the one the first byte is in, to the one the last bit is in
-        let (address, first) = match place {
-            Some(place) if bits > 0 => {
-                let address = place.address + byte as u64;
-                let end = byte + (rows * bits as usize).div_ceil(8);
-                if end > place.bytes {
-                    return Err(format!("packed values to byte {end} of {}", place.bytes));
-                }
-                (address & !3, (address & 3) as u32 * 8)
-            }
-            _ if bits > 0 => return Err("packed values that are nowhere".into()),
-            // set to somewhere the GPU can read when the batch goes
-            _ => (0, 0),
-        };
-        self.shape.add_tile(column, bits, delta, running);
-        self.tiles.push(Tile {
-            address,
-            base,
-            delta,
-            bits,
-            first,
-            table,
-            running: u32::from(running),
-            runs: 0,
-        });
-        Ok(())
-    }
-
-    /// The next column of the vector, as [`Self::tile`], where a row has the value of its run: `values` values of `bits`
-    /// bits, packed from byte `byte` of `place` on, and from byte `runs_byte` of `runs` on, 8 bytes for every 32 rows: a
-    /// bit for each that starts a run, then as 32 bits how many runs start before them, from the first value on. Rows
-    /// that lead past the last value get that.
-    pub fn runs(
-        &mut self,
-        (place, byte): (Place, usize),
-        bits: u32,
-        values: u32,
-        (runs, runs_byte): (Place, usize),
-    ) -> Result<()> {
-        let rows = *self.rows.last().ok_or("a tile before any vector")? as usize;
-        let end = byte + (values as usize * bits as usize).div_ceil(8);
-        if values == 0 || bits == 0 || end > place.bytes {
-            return Err(format!("{values} values of runs to byte {end} of {}", place.bytes));
-        }
-        let end = runs_byte + rows.div_ceil(32) * 8;
-        if end > runs.bytes || !runs_byte.is_multiple_of(8) {
-            return Err(format!("runs to byte {end} of {}", runs.bytes));
-        }
-        let column = self.tiles.len() % self.columns();
-        self.tile(None, 0, 0, 0, 0, false, values - 1)?;
-        let tile = self.tiles.last_mut().ok_or("no tile")?;
-        let address = place.address + byte as u64;
-        (tile.address, tile.first) = (address & !3, (address & 3) as u32 * 8);
-        tile.bits = bits;
-        tile.runs = runs.address + runs_byte as u64;
-        self.shape.add_tile(column, bits, 0, false);
-        self.shape.runs[column] = true;
-        Ok(())
-    }
-
-    /// Adds a lookup table, and returns where it starts. Codes past its end are the caller's to rule out.
-    pub fn table(&mut self, values: &[u32]) -> u32 {
-        let at = self.tables.len() as u32;
-        self.tables.extend_from_slice(values);
-        at
-    }
 }
 
 /// A batch the GPU has. Dropping it waits for the GPU.
@@ -211,7 +82,7 @@ impl Drop for Pending<'_> {
         self.commands.waitUntilCompleted();
         let mut cache = self.scanner.cache();
         cache.free.append(&mut self.buffers);
-        cache.free.append(&mut self.batch.values);
+        cache.free.append(&mut self.batch.held.values);
     }
 }
 
@@ -253,6 +124,11 @@ impl Scanner {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether a kernel can have the sums of `query` for `batch`, of which `shape` has the groups.
+    pub fn takes(&self, query: &ScanQuery, shape: &Shape, _batch: &Batch) -> bool {
+        query.slots(shape.groups()) <= scan::MAX_SLOTS
+    }
+
     /// Lets go of the buffers of blocks that are gone.
     pub fn forget_dead_blocks(&self) {
         self.cache().blocks.retain(|_, w| w.block.strong_count() > 0);
@@ -281,7 +157,7 @@ impl Scanner {
             }
         };
         batch.blocks.push(block.clone());
-        batch.buffers.push(buffer);
+        batch.held.buffers.push(buffer);
         Ok(Place {
             address,
             bytes: block.len(),
@@ -342,7 +218,7 @@ impl Scanner {
             address: buffer.gpu_address(),
             bytes: values.len() * 8,
         };
-        batch.values.push(buffer);
+        batch.held.values.push(buffer);
         Ok(place)
     }
 
@@ -424,11 +300,11 @@ impl Scanner {
         let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
         let encoder = commands.computeCommandEncoder().ok_or("no compute encoder")?;
         encoder.setComputePipelineState(&pipeline);
-        for buffer in &batch.buffers {
+        for buffer in &batch.held.buffers {
             let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**buffer);
             encoder.useResource_usage(resource, MTLResourceUsage::Read);
         }
-        for buffer in &batch.values {
+        for buffer in &batch.held.values {
             let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(buffer.buffer());
             encoder.useResource_usage(resource, MTLResourceUsage::Read);
         }

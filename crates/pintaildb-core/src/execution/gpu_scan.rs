@@ -31,9 +31,9 @@ use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE, interrupt};
 use pintaildb_gpu::device::Gpu;
-use pintaildb_gpu::metal_scan::{Batch, Pending, Place};
 use pintaildb_gpu::query::{Op, Program};
 use pintaildb_gpu::scan::{self, Largest, ScanQuery, Shape};
+use pintaildb_gpu::scanner::{Batch, Pending, Place};
 use pintaildb_parser::ast::ComparisonOp;
 
 use super::expression_executor::execute;
@@ -745,6 +745,10 @@ impl Scan {
     /// The GPU and what the scan starts from, where it is expected to be faster; `None` where it is not. Where only the
     /// kernel is missing, a thread compiles it meanwhile, for the next time: no query waits for that.
     fn where_faster(&self) -> Option<(&'static Gpu, Start)> {
+        // the GPUs that Vulkan ran on so far are slower than the CPU beside them (§12.11)
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
         if GPU_FAILED.load(Ordering::Relaxed) || self.table.row_count() < AUTO_MIN_ROWS {
             return None;
         }
@@ -1127,7 +1131,7 @@ impl GpuScanPlan {
                 continue;
             }
             shape.dims = scan.dims(&entries);
-            if scan.query.slots(shape.groups()) > scan::MAX_SLOTS {
+            if !scanner.takes(&scan.query, &shape, &batch) {
                 return Err(Stop::Unfit(MANY_GROUPS));
             }
             if pending.len() >= IN_FLIGHT

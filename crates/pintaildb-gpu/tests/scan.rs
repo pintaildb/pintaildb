@@ -1,13 +1,16 @@
 //! The generated kernels (`pintaildb_gpu::scan`) against sums the CPU makes of the same values: every width, values
 //! that start anywhere in a word, deltas, lookups, masked groups and the threadgroup's table, several batches at once.
-#![cfg(target_os = "macos")]
 
 use std::sync::Arc;
 
 use pintaildb_gpu::device::Gpu;
-use pintaildb_gpu::metal_scan::Batch;
 use pintaildb_gpu::query::{Op, Program};
 use pintaildb_gpu::scan::{Largest, ScanQuery, Shape, VECTOR_ROWS};
+use pintaildb_gpu::scanner::Batch;
+
+/// On Linux, has storage blocks where the GPU can read them, as in the shell.
+#[global_allocator]
+static ALLOCATOR: pintaildb_common::alloc::PintailAllocator = pintaildb_common::alloc::PintailAllocator;
 
 struct Random(u64);
 
@@ -183,6 +186,7 @@ fn generated_kernels_give_the_cpus_sums() {
         }
     }
     scanner.forget_dead_blocks();
+    #[cfg(target_os = "macos")]
     assert_eq!(scanner.wrapped_blocks(), 0, "no block is kept once its batch is done");
 }
 
@@ -368,4 +372,50 @@ fn largest_values_match_the_cpus() {
             assert_eq!(counted < got[got.len() - 1], what == "outside", "rows outside are told");
         }
     }
+}
+
+/// On Linux, blocks of the storage's size are in regions that the GPU imports once and reads where they are: as blocks come
+/// and go, it reads what each holds now, from more regions than one, and beside blocks it gets as copies.
+#[cfg(target_os = "linux")]
+#[test]
+fn storage_blocks_are_read_where_they_are() {
+    use pintaildb_common::alloc::{STORAGE_BLOCK_BYTES, regions};
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let query = ScanQuery {
+        columns: 1,
+        lookup: vec![false],
+        sums: vec![Program(vec![Op::Column(0)])],
+        ..ScanQuery::default()
+    };
+    let mut random = Random(0x1234_5678_9ABC_DEF1);
+    for round in 0..4 {
+        let mut batch = Batch::new(1);
+        let (mut rows, mut sum) = (0i128, 0i128);
+        for b in 0..300 {
+            // one in ten is of another size, so not in a region
+            let bytes = if b % 10 == 3 { 70_000 } else { STORAGE_BLOCK_BYTES };
+            let mut block = Vec::with_capacity(bytes);
+            while block.len() + 8 <= bytes {
+                block.extend(random.next().to_le_bytes());
+            }
+            let block = Arc::new(block);
+            assert_eq!(regions::find(block.as_ptr()).is_some(), bytes == STORAGE_BLOCK_BYTES);
+            let place = scanner.block(&mut batch, &block).unwrap();
+            let byte = block.len() - VECTOR_ROWS * 4 - b % 4;
+            batch.vector(VECTOR_ROWS).unwrap();
+            batch.tile(Some(place), byte, 32, 0, 0, false, 0).unwrap();
+            for value in block[byte..byte + VECTOR_ROWS * 4].as_chunks::<4>().0 {
+                (rows, sum) = (rows + 1, sum + i128::from(u32::from_le_bytes(*value)));
+            }
+        }
+        let got = scanner
+            .submit(&query, &mut Shape::new(1), batch)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(got.0, [rows, sum, rows], "round {round}");
+    }
+    let regions = scanner.imported_regions();
+    assert!((2..=4).contains(&regions), "{regions} regions, imported once each");
 }

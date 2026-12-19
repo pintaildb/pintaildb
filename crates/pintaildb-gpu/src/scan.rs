@@ -129,16 +129,32 @@ impl Shape {
 
     /// Vectors a threadgroup should have at least: 16 rows a thread, or reducing the sums costs more than the rows
     /// (`query::ROWS_PER_THREAD`); and where each SIMD group has its own, one for each.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        expect(dead_code, reason = "only Metal runs these kernels so far")
-    )]
+    #[cfg(target_os = "macos")]
     pub(crate) fn vectors_per_threadgroup(&self) -> usize {
         if self.running.iter().all(|&r| r == Running::No) {
             2
         } else {
             SIMDS
         }
+    }
+
+    /// An error where it is not one of `query`'s batches.
+    pub(crate) fn check(&self, query: &ScanQuery) -> Result<(), String> {
+        let n = query.columns;
+        let columns = [self.wide.len(), self.delta.len(), self.running.len(), self.runs.len()];
+        if self.dims.len() != query.keys.len() || columns != [n; 4] {
+            return Err("a shape of another query".into());
+        }
+        for c in (0..n).filter(|&c| query.lookup[c]) {
+            if self.running[c] != Running::No {
+                return Err("codes stored as differences".into());
+            }
+            if self.runs[c] {
+                // their tile has one place for where the table starts and how many runs there are
+                return Err("codes stored as runs".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn groups(&self) -> usize {
@@ -150,10 +166,6 @@ impl Shape {
 /// bits from bit `first + row * bits` at `address`; with `running`, all of `packed[0..=row]` added up.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-#[cfg_attr(
-    not(target_os = "macos"),
-    expect(dead_code, reason = "only Metal runs these kernels so far")
-)]
 pub(crate) struct Tile {
     pub address: u64,
     pub base: i64,
@@ -360,22 +372,8 @@ pub const KERNEL: &str = "scan";
 pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     query.check()?;
     let n = query.columns;
-    if shape.dims.len() != query.keys.len()
-        || shape.wide.len() != n
-        || shape.delta.len() != n
-        || shape.running.len() != n
-        || shape.runs.len() != n
-    {
-        return Err("a shape of another query".into());
-    }
+    shape.check(query)?;
     let running: Vec<usize> = (0..n).filter(|&c| shape.running[c] != Running::No).collect();
-    if running.iter().any(|&c| query.lookup[c]) {
-        return Err("codes stored as differences".into());
-    }
-    if (0..n).any(|c| shape.runs[c] && query.lookup[c]) {
-        // their tile has one place for where the table starts and how many runs there are
-        return Err("codes stored as runs".into());
-    }
     let groups = shape.groups();
     let per_group = query.per_group();
     let slots = query.slots(groups);

@@ -25,8 +25,7 @@ pub struct Gpu {
     device: Mutex<backend::Device>,
     name: String,
     /// what runs generated kernels over storage blocks
-    #[cfg(target_os = "macos")]
-    scanner: crate::metal_scan::Scanner,
+    scanner: crate::scanner::Scanner,
 }
 
 /// Memory the CPU writes rows into and the GPU reads.
@@ -77,9 +76,8 @@ impl Gpu {
         &self.name
     }
 
-    /// What runs generated kernels over storage blocks ([`crate::scan`]); only Metal has it so far.
-    #[cfg(target_os = "macos")]
-    pub fn scanner(&self) -> &crate::metal_scan::Scanner {
+    /// What runs generated kernels over storage blocks ([`crate::scan`]).
+    pub fn scanner(&self) -> &crate::scanner::Scanner {
         &self.scanner
     }
 
@@ -146,6 +144,7 @@ fn open() -> Result<Gpu> {
     let device = backend::Device::open(info.index)?;
     Ok(Gpu {
         name: info.name.clone(),
+        scanner: device.scanner()?,
         device: Mutex::new(device),
     })
 }

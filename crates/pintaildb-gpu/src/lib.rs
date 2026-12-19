@@ -4,11 +4,13 @@
 //! ([`bitpack`]), and since step G1 the scan, filter and grouped sums both backends run ([`query`]): `aggregate` on
 //! either device takes a [`query::Plan`] and the regions its columns are in. Step G0's measurements are
 //! `examples/g0.rs` and `examples/g0_vulkan.rs`. Step G3's kernels are generated for
-//! the query and read storage blocks themselves ([`scan`], `metal_scan`; Metal only).
+//! the query and read storage blocks themselves ([`scan`]), in Metal's language (`metal_scan`) or, since step G4, in WGSL
+//! ([`scan_wgsl`], `vulkan_scan`).
 //!
 //! `unsafe` is allowed here at the FFI boundary only (`CLAUDE.md` §3): calls into Metal and Vulkan, buffers over memory
 //! the process already has, and reading what the GPU wrote. Everything else is safe Rust.
 
+pub mod batch;
 pub mod bitpack;
 pub mod device;
 #[cfg(target_os = "macos")]
@@ -17,8 +19,17 @@ pub mod metal;
 pub mod metal_scan;
 pub mod query;
 pub mod scan;
+pub mod scan_wgsl;
 #[cfg(not(target_os = "macos"))]
 pub mod vulkan;
+#[cfg(not(target_os = "macos"))]
+pub mod vulkan_scan;
+
+/// What runs generated kernels over storage blocks on this platform.
+#[cfg(target_os = "macos")]
+pub use metal_scan as scanner;
+#[cfg(not(target_os = "macos"))]
+pub use vulkan_scan as scanner;
 
 /// The page size of Apple silicon, a multiple of x86's: GPU buffers over memory the process has start on a page and
 /// cover whole pages.

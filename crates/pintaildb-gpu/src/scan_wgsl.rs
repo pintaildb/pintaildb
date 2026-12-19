@@ -1,0 +1,465 @@
+//! The kernel of a [`ScanQuery`] in WGSL, for Vulkan (`docs/GPU_DESIGN.md`, step G4). It computes what the Metal one of
+//! [`crate::scan`] does, with less to build on:
+//!
+//! - There are no addresses. A [`crate::scan::Tile`]'s address is a buffer (its high 32 bits) and a byte in it, and the kernel
+//!   has an array of buffers. Buffer 0 holds nothing of the batch's, so address 0 is nowhere, as on Metal.
+//! - How many lanes a subgroup has differs between devices (4 to 128), and can between kernels of one, so it uses none of
+//!   their operations: threads add their sums into the workgroup's table, and differences are added up over a vector's rows
+//!   through workgroup memory.
+
+use std::fmt::Write;
+
+use crate::query::{Op, Program};
+use crate::scan::{MAX_SLOTS, Running, ScanQuery, Shape, THREADS, VECTOR_ROWS};
+
+/// The bindings: the tiles (vector by vector, a tile a column); how many vectors there are, then the rows of each; the
+/// constants; the lookup tables; the partial sums it writes (per workgroup its slots, each as two words); and the array of
+/// buffers that tiles point into.
+pub const TILES: u32 = 0;
+pub const ROWS: u32 = 1;
+pub const CONSTANTS: u32 = 2;
+pub const TABLES: u32 = 3;
+pub const OUT: u32 = 4;
+pub const BUFFERS: u32 = 5;
+
+/// Rows of a vector each thread takes, where differences are added up.
+const ROWS_PER_THREAD: usize = VECTOR_ROWS / THREADS;
+
+const HEAD: &str = "struct Tile { at: u32, buffer: u32, base: u64, delta: u64, bits: u32, first: u32, lookup: u32,
+    running: u32, runs_at: u32, runs_buffer: u32, }
+struct Words { w: array<u32>, }
+@group(0) @binding(0) var<storage, read> tiles: array<Tile>;
+@group(0) @binding(1) var<storage, read> rows: array<u32>;
+@group(0) @binding(2) var<storage, read> k: array<u64>;
+@group(0) @binding(3) var<storage, read> lookups: array<u32>;
+@group(0) @binding(4) var<storage, read_write> results: array<u32>;
+fn narrow(t: Tile, i: u32) -> u64 {
+    let at = t.first + i * t.bits; let shift = at & 31u; let p = (t.at >> 2u) + (at >> 5u);
+    var x = u64(buffers[t.buffer].w[p]);
+    if (shift + t.bits > 32u) { x = x | (u64(buffers[t.buffer].w[p + 1u]) << 32u); }
+    return (x >> shift) & ((1lu << t.bits) - 1lu);
+}
+fn wide(t: Tile, i: u32) -> u64 {
+    let at = t.first + i * t.bits; let shift = at & 31u; let p = (t.at >> 2u) + (at >> 5u);
+    var x = u64(buffers[t.buffer].w[p]) >> shift;
+    if (shift + t.bits > 32u) { x = x | (u64(buffers[t.buffer].w[p + 1u]) << (32u - shift)); }
+    if (shift + t.bits > 64u) { x = x | (u64(buffers[t.buffer].w[p + 2u]) << (64u - shift)); }
+    if (t.bits < 64u) { x = x & ((1lu << t.bits) - 1lu); }
+    return x;
+}
+fn run_of(t: Tile, i: u32) -> u32 {
+    if (t.runs_buffer == 0u) { return i; }
+    let p = (t.runs_at >> 2u) + 2u * (i >> 5u);
+    let starts = countOneBits(buffers[t.runs_buffer].w[p] << (31u - (i & 31u)));
+    return min(buffers[t.runs_buffer].w[p + 1u] + starts - 1u, t.lookup);
+}
+fn add(at: u32, x: u64) {
+    let low = u32(x);
+    let old = atomicAdd(&table[at], low);
+    atomicAdd(&table[at + 1u], u32(x >> 32u) + select(0u, 1u, old + low < old));
+}
+";
+
+/// `program` as an expression of `u64`s `c0`, `c1`, ... and constants `k[0]`, `k[1]`, ...
+fn expression(program: &Program, constants: &mut usize) -> Result<String, String> {
+    let mut stack: Vec<String> = Vec::new();
+    for op in &program.0 {
+        let mut pop = || stack.pop().ok_or("an op without operands");
+        let truth = |condition: String| format!("select(0lu, 1lu, {condition})");
+        let value = match op {
+            Op::Column(c) => format!("c{c}"),
+            Op::Constant(_) => {
+                *constants += 1;
+                format!("k[{}]", *constants - 1)
+            }
+            Op::Neg => format!("(0lu - {})", pop()?),
+            Op::Not => truth(format!("{} == 0lu", pop()?)),
+            op => {
+                let (b, a) = (pop()?, pop()?);
+                let compare = |sign: &str| truth(format!("bitcast<i64>({a}) {sign} bitcast<i64>({b})"));
+                match op {
+                    Op::Add => format!("({a} + {b})"),
+                    Op::Sub => format!("({a} - {b})"),
+                    Op::Mul => format!("({a} * {b})"),
+                    Op::Lt => compare("<"),
+                    Op::Le => compare("<="),
+                    Op::Gt => compare(">"),
+                    Op::Ge => compare(">="),
+                    Op::Eq => truth(format!("{a} == {b}")),
+                    Op::Ne => truth(format!("{a} != {b}")),
+                    Op::And => truth(format!("({a} != 0lu) & ({b} != 0lu)")),
+                    Op::Or => truth(format!("({a} != 0lu) | ({b} != 0lu)")),
+                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not => unreachable!("handled above"),
+                }
+            }
+        };
+        stack.push(value);
+    }
+    match (stack.pop(), stack.is_empty()) {
+        (Some(value), true) => Ok(value),
+        _ => Err("a program that leaves more or less than a value".into()),
+    }
+}
+
+/// The bytes of workgroup memory the kernel of `query` for batches of `shape` takes.
+pub fn workgroup_bytes(query: &ScanQuery, shape: &Shape) -> usize {
+    let running = shape.running.iter().map(|r| match r {
+        Running::No => 0,
+        Running::Narrow => 4,
+        Running::Wide => 8,
+    });
+    query.slots(shape.groups()) * 8 + running.sum::<usize>() * THREADS
+}
+
+/// The WGSL source of `query`'s kernel for batches of `shape`, over tiles that point into up to `buffers` buffers.
+pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize) -> Result<String, String> {
+    query.check()?;
+    shape.check(query)?;
+    let n = query.columns;
+    let running: Vec<usize> = (0..n).filter(|&c| shape.running[c] != Running::No).collect();
+    let groups = shape.groups();
+    let per_group = query.per_group();
+    let slots = query.slots(groups);
+    if groups == 0 || slots > MAX_SLOTS {
+        return Err(format!("{slots} sums"));
+    }
+    let masked = query.masked(groups);
+    let mut constants = 0;
+    let mut expressions = |programs: &[Program]| {
+        programs
+            .iter()
+            .map(|p| expression(p, &mut constants))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    // in the order `ScanQuery::constants` has them
+    let filter = expressions(query.filter.as_slice())?.pop();
+    let keys = expressions(&query.keys)?;
+    let sums = expressions(&query.sums)?;
+    let mut largest = Vec::new();
+    for l in &query.largest {
+        let value = expressions(std::slice::from_ref(&l.value))?.remove(0);
+        largest.push((value, expressions(l.valid.as_slice())?.pop()));
+    }
+
+    let mut s = format!(
+        "enable wgpu_binding_array;
+@group(0) @binding({BUFFERS}) var<storage, read> buffers: binding_array<Words, {buffers}>;
+var<workgroup> table: array<atomic<u32>, {}>;
+{HEAD}",
+        2 * slots
+    );
+    let word = |c: usize| {
+        if shape.running[c] == Running::Wide {
+            "u64"
+        } else {
+            "u32"
+        }
+    };
+    // writing to a String does not fail
+    for &c in &running {
+        let _ = writeln!(s, "var<workgroup> before{c}: array<{}, {THREADS}>;", word(c));
+    }
+    let _ = write!(
+        s,
+        "@compute @workgroup_size({THREADS})
+fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_id: vec3<u32>,
+    @builtin(num_workgroups) group_count: vec3<u32>) {{
+    var passed = 0u;
+"
+    );
+    if masked {
+        for g in 0..groups {
+            let _ = writeln!(s, "    var n{g} = 0u;");
+            for a in 0..sums.len() {
+                let _ = writeln!(s, "    var s{g}_{a} = 0lu;");
+            }
+            for a in 0..largest.len() {
+                let _ = writeln!(s, "    var m{g}_{a} = 0u;");
+            }
+        }
+    }
+    s.push_str(
+        "    for (var v = group_id.x; v < rows[0]; v = v + group_count.x) {
+        let count = rows[v + 1u];\n",
+    );
+    for c in 0..n {
+        let _ = writeln!(s, "        let t{c} = tiles[v * {n}u + {c}u];");
+    }
+    let unpacked = |c: usize| {
+        let unpack = if shape.wide[c] { "wide" } else { "narrow" };
+        let at = if shape.runs[c] {
+            format!("run_of(t{c}, i)")
+        } else {
+            "i".into()
+        };
+        format!("{unpack}(t{c}, {at})")
+    };
+    if running.is_empty() {
+        let _ = writeln!(s, "        for (var i = tid; i < count; i = i + {THREADS}u) {{");
+    } else {
+        // a thread has `ROWS_PER_THREAD` rows after one another: what the threads before it add up to is what comes before
+        // its own
+        for &c in &running {
+            let _ = writeln!(s, "        var own{c} = {}(0);", word(c));
+        }
+        let rows = format!(
+            "        for (var i = tid * {ROWS_PER_THREAD}u; i < min(count, (tid + 1u) * {ROWS_PER_THREAD}u); i = i + 1u) {{\n"
+        );
+        s.push_str(&rows);
+        for &c in &running {
+            let _ = writeln!(s, "            own{c} = own{c} + {}({});", word(c), unpacked(c));
+        }
+        s.push_str("        }\n");
+        for &c in &running {
+            let _ = writeln!(s, "        before{c}[tid] = own{c};");
+        }
+        let _ = writeln!(
+            s,
+            "        for (var d = 1u; d < {THREADS}u; d = d << 1u) {{\n            workgroupBarrier();"
+        );
+        for &c in &running {
+            let _ = writeln!(
+                s,
+                "            var x{c} = {}(0); if (tid >= d) {{ x{c} = before{c}[tid - d]; }}",
+                word(c)
+            );
+        }
+        s.push_str("            workgroupBarrier();\n");
+        for &c in &running {
+            let _ = writeln!(s, "            before{c}[tid] = before{c}[tid] + x{c};");
+        }
+        s.push_str("        }\n");
+        for &c in &running {
+            let _ = writeln!(s, "        var sum{c} = before{c}[tid] - own{c};");
+        }
+        // the next vector's is written over this one's only once all have read theirs: each reads only its own place
+        s.push_str(&rows);
+    }
+    for c in 0..n {
+        let packed = unpacked(c);
+        if query.lookup[c] {
+            let _ = writeln!(s, "            let c{c} = u64(lookups[t{c}.lookup + u32({packed})]);");
+            continue;
+        }
+        let packed = if shape.running[c] == Running::No {
+            packed
+        } else {
+            let _ = writeln!(
+                s,
+                "            let d{c} = {0}({packed}); sum{c} = sum{c} + d{c};",
+                word(c)
+            );
+            format!("u64(select(d{c}, sum{c}, t{c}.running != 0u))")
+        };
+        let delta = if shape.delta[c] {
+            format!(" + t{c}.delta * u64(i)")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(s, "            let c{c} = t{c}.base{delta} + {packed};");
+    }
+    let _ = writeln!(
+        s,
+        "            let chosen = {};",
+        filter.map_or("true".into(), |f| format!("{f} != 0lu"))
+    );
+    // a key outside its values must not land in another group: the row then is in none, and the counts tell
+    let mut stride = groups;
+    let mut group = String::from("0u");
+    let mut inside = String::from("true");
+    for (at, (key, dim)) in keys.iter().zip(&shape.dims).enumerate() {
+        stride /= *dim as usize;
+        let _ = writeln!(s, "            let key{at} = {key};");
+        let _ = write!(group, " + u32(key{at}) * {stride}u");
+        let _ = write!(inside, " && key{at} < {dim}lu");
+    }
+    for (a, (value, valid)) in largest.iter().enumerate() {
+        let valid = valid.as_ref().map_or("true".into(), |v| format!("{v} != 0lu"));
+        // 0 wraps to far outside
+        let _ = writeln!(
+            s,
+            "            let l{a} = {value}; let has{a} = {valid}; let m{a} = select(0u, u32(l{a}), has{a});"
+        );
+        let _ = write!(inside, " && !(has{a} && l{a} - 1lu >= 0xFFFFFFFFlu)");
+    }
+    let _ = writeln!(
+        s,
+        "            passed = passed + select(0u, 1u, chosen);
+            let within = chosen && {inside};"
+    );
+    if masked {
+        let _ = writeln!(s, "            let g = {group};");
+        for (a, sum) in sums.iter().enumerate() {
+            let _ = writeln!(s, "            let v{a} = {sum};");
+        }
+        for g in 0..groups {
+            let _ = writeln!(
+                s,
+                "            {{ let m = within && g == {g}u; n{g} = n{g} + select(0u, 1u, m);"
+            );
+            for a in 0..sums.len() {
+                let _ = writeln!(s, "              s{g}_{a} = s{g}_{a} + select(0lu, v{a}, m);");
+            }
+            for a in 0..largest.len() {
+                let _ = writeln!(s, "              m{g}_{a} = max(m{g}_{a}, select(0u, m{a}, m));");
+            }
+            s.push_str("            }\n");
+        }
+    } else {
+        let _ = writeln!(
+            s,
+            "            if (!within) {{ continue; }}
+            let at = ({group}) * {}u;
+            atomicAdd(&table[at], 1u);",
+            2 * per_group
+        );
+        for (a, sum) in sums.iter().enumerate() {
+            let _ = writeln!(s, "            add(at + {}u, {sum});", 2 * (1 + a));
+        }
+        for a in 0..largest.len() {
+            let _ = writeln!(
+                s,
+                "            atomicMax(&table[at + {}u], m{a});",
+                2 * (1 + sums.len() + a)
+            );
+        }
+    }
+    s.push_str("        }\n    }\n");
+    if masked {
+        for g in 0..groups {
+            let at = 2 * g * per_group;
+            let _ = writeln!(s, "    atomicAdd(&table[{at}], n{g});");
+            for a in 0..sums.len() {
+                let _ = writeln!(s, "    add({}u, s{g}_{a});", at + 2 * (1 + a));
+            }
+            for a in 0..largest.len() {
+                let _ = writeln!(s, "    atomicMax(&table[{}], m{g}_{a});", at + 2 * (1 + sums.len() + a));
+            }
+        }
+    }
+    let _ = write!(
+        s,
+        "    atomicAdd(&table[{}], passed);
+    workgroupBarrier();
+    for (var i = tid; i < {1}u; i = i + {THREADS}u) {{ results[group_id.x * {1}u + i] = atomicLoad(&table[i]); }}
+}}
+",
+        2 * (slots - 1),
+        2 * slots
+    );
+    Ok(s)
+}
+
+/// `source` as SPIR-V.
+///
+/// A thread that chooses among buffers has to say so where the threads of a workgroup may choose differently
+/// (`NonUniform`), which makes drivers test each lane's choice. Here they never do: the buffer is a tile's, and the threads
+/// of a workgroup are always at the same vector, whose tiles they all read. naga cannot see that, as the loop over
+/// vectors is a variable, so what it says of it is taken out again.
+#[cfg(any(test, not(target_os = "macos")))]
+pub fn spirv(source: &str) -> Result<Vec<u32>, String> {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+    let wrong = |what: String| format!("a generated kernel: {what}\n{source}");
+    let capabilities = Capabilities::SHADER_INT64
+        | Capabilities::STORAGE_BUFFER_BINDING_ARRAY
+        | Capabilities::STORAGE_BUFFER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+    let mut options = naga::front::wgsl::Options::new();
+    options.capabilities = capabilities;
+    let module = naga::front::wgsl::Frontend::new_with_options(options)
+        .parse(source)
+        .map_err(|e| wrong(e.emit_to_string(source)))?;
+    // not whether barriers are in uniform control flow: the loops around them are the same for all threads, as above
+    let flags = ValidationFlags::all() - ValidationFlags::CONTROL_FLOW_UNIFORMITY;
+    let info = Validator::new(flags, capabilities)
+        .validate(&module)
+        .map_err(|e| wrong(e.emit_to_string(source)))?;
+    let options = naga::back::spv::Options {
+        lang_version: (1, 3),
+        // every loop counts up to a bound
+        force_loop_bounding: false,
+        ..Default::default()
+    };
+    let pipeline = naga::back::spv::PipelineOptions {
+        shader_stage: naga::ShaderStage::Compute,
+        entry_point: "main".to_string(),
+    };
+    let words =
+        naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|e| wrong(e.to_string()))?;
+    Ok(without_non_uniform(&words))
+}
+
+/// SPIR-V without its `NonUniform` decorations and the capabilities they need.
+#[cfg(any(test, not(target_os = "macos")))]
+fn without_non_uniform(words: &[u32]) -> Vec<u32> {
+    const HEADER: usize = 5;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_DECORATE: u32 = 71;
+    const NON_UNIFORM: u32 = 5300;
+    const SHADER_NON_UNIFORM: u32 = 5301;
+    const STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
+    let mut kept = words[..HEADER.min(words.len())].to_vec();
+    let mut at = HEADER;
+    while at < words.len() {
+        // an instruction's first word: how many words it has, then which it is
+        let len = ((words[at] >> 16) as usize).max(1);
+        let instruction = &words[at..(at + len).min(words.len())];
+        let dropped = match (words[at] & 0xFFFF, &instruction[1..]) {
+            (OP_CAPABILITY, [capability]) => {
+                [SHADER_NON_UNIFORM, STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING].contains(capability)
+            }
+            (OP_DECORATE, [_, decoration]) => *decoration == NON_UNIFORM,
+            _ => false,
+        };
+        if !dropped {
+            kept.extend_from_slice(instruction);
+        }
+        at += len;
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::Largest;
+
+    /// Every shape of kernel compiles, on any platform: what they compute is `tests/scan.rs`'s.
+    #[test]
+    fn kernels_of_every_shape_compile() {
+        use Op::{Add, And, Column, Constant, Eq, Ge, Gt, Le, Lt, Mul, Ne, Neg, Not, Or, Sub};
+        let column = |c| Program(vec![Column(c)]);
+        let compare = |op| vec![Column(1), Constant(3), op];
+        let mut filter = compare(Lt);
+        for (op, join) in [(Le, And), (Gt, Or), (Ge, And), (Eq, Or), (Ne, And)] {
+            filter.extend(compare(op));
+            filter.push(join);
+        }
+        filter.push(Not);
+        for groups in [1u32, 3, 300] {
+            for running in [Running::No, Running::Narrow, Running::Wide] {
+                for rich in [false, true] {
+                    let query = ScanQuery {
+                        columns: 4,
+                        lookup: vec![true, false, false, false],
+                        filter: rich.then(|| Program(filter.clone())),
+                        keys: vec![column(0)],
+                        sums: vec![Program(vec![Column(1), Column(2), Add, Neg, Constant(2), Mul])],
+                        largest: Vec::from_iter(rich.then(|| Largest {
+                            value: Program(vec![Column(2), Constant(1), Sub]),
+                            valid: Some(column(3)),
+                        })),
+                    };
+                    let mut shape = Shape::new(4);
+                    shape.dims = vec![groups];
+                    shape.running[2] = running;
+                    shape.runs[1] = rich;
+                    shape.delta[1] = rich;
+                    shape.wide[2] = rich;
+                    let words = spirv(&source(&query, &shape, 16).unwrap()).unwrap();
+                    assert_eq!(words[0], 0x0723_0203);
+                    assert!(workgroup_bytes(&query, &shape) < 16 << 10);
+                }
+            }
+        }
+    }
+}
