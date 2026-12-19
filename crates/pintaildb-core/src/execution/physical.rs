@@ -7414,16 +7414,32 @@ impl PhysicalAggregate {
     }
 
     /// The output of threads of which some have their states by slot ([`Self::starts_dense`]), with their counts
-    /// settled: the groups of the others go into the slots of one, then threads take a stretch of the slots each, put
+    /// settled: the groups of the others go into the slots of those, then threads take a stretch of the slots each, put
     /// the states of all together and give the output of the slots that had a row, in the order of the values.
     fn merge_dense(&self, locals: Vec<AggregateSinkState>) -> Result<Vec<DataChunk>> {
         let ranges = self.dense.as_deref().expect("a thread has its states by slot");
         let set = &self.grouping_sets[0];
-        let (mut dense, others): (Vec<_>, Vec<_>) = locals.into_iter().partition(|local| local.slots.is_some());
-        for mut other in others {
-            let (parts, runs) = (std::mem::take(&mut other.parts), std::mem::take(&mut other.runs));
-            self.absorb_dense(ranges, &mut dense[0], parts, runs)?;
+        let (dense, others): (Vec<_>, Vec<_>) = locals.into_iter().partition(|local| local.slots.is_some());
+        // those of a few threads for each that has slots, at once: one after the other they took longer than the rest
+        // of the merge where half of the threads had seen too few rows for slots
+        let count = dense.len();
+        let mut given: Vec<_> = dense.into_iter().map(|local| (local, Vec::new())).collect();
+        for (i, other) in others.into_iter().enumerate() {
+            given[i % count].1.push(other);
         }
+        let dense = super::workers::each(
+            given
+                .into_iter()
+                .map(|(mut local, others)| {
+                    move || -> Result<AggregateSinkState> {
+                        for other in others {
+                            self.absorb_dense(ranges, &mut local, other.parts, other.runs)?;
+                        }
+                        Ok(local)
+                    }
+                })
+                .collect(),
+        )?;
         let types = dense[0].group_values.types().to_vec();
         let slots = 1usize << ranges[0].bits;
         let dense: Vec<(Vec<u64>, Vec<StateList>)> = dense
