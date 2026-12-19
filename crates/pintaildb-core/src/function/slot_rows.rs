@@ -9,7 +9,7 @@
 
 use super::aggregates::{AggregateFunction, AggregateKind, DoubleSum, ExtremeOf, IntegerSum, StateList};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{SelectionVector, Vector};
+use pintaildb_common::vector::{SelectionVector, SharedStr, SharedStrs, Vector};
 
 /// How many rows go into all their states before the next ones: few enough that what the first aggregate brought into
 /// the cache is still there for the last.
@@ -651,7 +651,7 @@ impl KeyShape {
                             (Some(place), Some(other)) => {
                                 place.len() == other.len()
                                     && a[at + 1] as u32 == b[at + 1] as u32
-                                    && a_bytes[place] == b_bytes[other]
+                                    && same_text(&a_bytes[place], &b_bytes[other])
                             }
                             _ => a[at + 1] == b[at + 1],
                         },
@@ -695,6 +695,17 @@ impl KeyShape {
             }
         }
     }
+}
+
+/// Whether two long texts of the same length, filled up to whole words, are the same, whose first words are known to
+/// be. A few words are compared here, as a call to compare them costs more than that.
+#[inline(always)]
+fn same_text(a: &[u8], b: &[u8]) -> bool {
+    if a.len() > 64 {
+        return a == b;
+    }
+    let (a, b) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0);
+    a.iter().zip(b).skip(1).all(|(a, b)| a == b)
 }
 
 /// Where the bytes of a text are whose second word is `word`, up to the next multiple of 8 with zeros; `None` for one
@@ -1308,27 +1319,38 @@ impl KeyTable {
         self.rows.lists(slots)
     }
 
-    /// The values of column `column` of the keys in `slots`, which is of type `ty`.
-    pub fn key_column(&self, column: usize, ty: &LogicalType, slots: &[u32]) -> Vector {
+    /// The long texts of its keys, for [`Self::key_column`], once no more rows are added.
+    pub fn share_texts(&mut self) -> SharedStrs {
+        SharedStrs::new(std::mem::take(&mut self.bytes))
+    }
+
+    /// The values of column `column` of the keys in `slots`, which is of type `ty`. Its long texts are those of `texts`,
+    /// not copies.
+    pub fn key_column(&self, column: usize, ty: &LogicalType, slots: &[u32], texts: &SharedStrs) -> Vector {
         let mut vector = Vector::new(ty.clone(), slots.len().max(1));
         let at = 1 + self.shape.starts[column];
         let words = |slot: u32| &self.rows.words[slot as usize * self.rows.stride + at..];
         if self.shape.kinds[column] == KeyKind::Text {
-            vector.write_strs(slots.len(), |row, text| {
+            vector.write_shared_strs(texts, slots.len(), |row| {
                 let &[first, second, ..] = words(slots[row]) else {
-                    return false;
+                    return SharedStr::Null;
                 };
                 let len = second & NULL_TEXT;
+                let start = first.to_le_bytes();
                 match text_place(second) {
-                    Some(place) => text.extend_from_slice(&self.bytes[place]),
-                    None if len == NULL_TEXT => return false,
+                    Some(place) => SharedStr::At {
+                        start: place.start,
+                        len: len as usize,
+                        prefix: [start[0], start[1], start[2], start[3]],
+                    },
+                    None if len == NULL_TEXT => SharedStr::Null,
                     None => {
-                        text.extend_from_slice(&first.to_le_bytes());
-                        text.extend_from_slice(&(second >> 32).to_le_bytes());
+                        let mut bytes = [0; 12];
+                        bytes[..8].copy_from_slice(&start);
+                        bytes[8..].copy_from_slice(&((second >> 32) as u32).to_le_bytes());
+                        SharedStr::Short(bytes, len as usize)
                     }
                 }
-                text.truncate(len as usize);
-                true
             });
             return vector;
         }
@@ -1361,6 +1383,11 @@ impl KeyTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key column of a table that may get more rows.
+    fn column_of(table: &KeyTable, column: usize, ty: &LogicalType, slots: &[u32]) -> Vector {
+        table.key_column(column, ty, slots, &SharedStrs::new(table.bytes.clone()))
+    }
 
     #[test]
     fn keys_come_back_from_their_words_in_order() {
@@ -1504,7 +1531,7 @@ mod tests {
         let mut keys = Keys::new(&shape);
         let vectors: Vec<Vector> = columns
             .iter()
-            .map(|(column, ty)| other.key_column(*column, ty, &slots))
+            .map(|(column, ty)| column_of(&other, *column, ty, &slots))
             .collect();
         assert!(keys.read(vectors.iter(), slots.len(), &mut Vec::new()));
         let places: Vec<u32> = (0..slots.len() as u32).collect();
@@ -1515,7 +1542,7 @@ mod tests {
         let (StateList::NarrowSums(sums), StateList::Extremes(most, _)) = (&lists[0], &lists[1]) else {
             panic!("other lists");
         };
-        let [first, second] = columns.map(|(column, ty)| table_of_rows.key_column(column, &ty, &slots));
+        let [first, second] = columns.map(|(column, ty)| column_of(&table_of_rows, column, &ty, &slots));
         for i in 0..slots.len() {
             let a = first.validity().is_valid(i).then(|| first.data::<i64>()[i]);
             let (sum, count, value) = expected[&(a, second.data::<u8>()[i])];
@@ -1573,7 +1600,7 @@ mod tests {
         table.absorb(&keys, &long, &[], &(0..rows as u32).collect::<Vec<_>>());
         let slots = table.found();
         assert_eq!((slots.len(), table.groups), (rows, rows));
-        let [column, number] = [0, 1].map(|i| table.key_column(i, &types[i], &slots));
+        let [column, number] = [0, 1].map(|i| column_of(&table, i, &types[i], &slots));
         let mut found: Vec<(i32, Option<Vec<u8>>)> = (0..rows)
             .map(|row| (number.data::<i32>()[row], column.str_at(row).map(<[u8]>::to_vec)))
             .collect();
@@ -1653,7 +1680,7 @@ mod tests {
         other.add(&second);
         let groups = |table: &KeyTable| {
             let slots = table.found();
-            let [texts, numbers] = [0, 1].map(|i| table.key_column(i, &types[i], &slots));
+            let [texts, numbers] = [0, 1].map(|i| column_of(&table, i, &types[i], &slots));
             let lists = table.lists(&slots);
             let mut groups: Vec<String> = (0..slots.len())
                 .map(|row| {

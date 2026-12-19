@@ -9,6 +9,7 @@ pub mod codec;
 mod copy;
 mod gather;
 mod selection;
+mod shared_strs;
 mod validity;
 
 pub use bit_lookup::{bitmap_mask, bitmap_masks};
@@ -18,6 +19,7 @@ pub use chunk::DataChunk;
 pub use copy::StringCopy;
 pub use gather::ChunkRows;
 pub use selection::{SelectionVector, max_index};
+pub use shared_strs::{SharedStr, SharedStrs};
 pub use validity::ValidityMask;
 
 use crate::types::{Interval, ListEntry, LogicalType, NativeType, PhysicalType, StringT};

@@ -47,7 +47,7 @@ use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::VectorCache;
-use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, SharedStrs, StringCopy, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{JoinType, SampleMethod, SampleOptions, sql_identifier};
 use std::any::Any;
@@ -4973,11 +4973,11 @@ fn expected_groups(groups: usize, rows: usize) -> f64 {
     high
 }
 
-/// The groups in `slots` of `table`, whose key columns are of `types`.
-fn keys_chunk(table: &KeyTable, types: &[LogicalType], slots: &[u32]) -> DataChunk {
+/// The groups in `slots` of `table`, whose key columns are of `types` and whose long texts are `texts`.
+fn keys_chunk(table: &KeyTable, texts: &SharedStrs, types: &[LogicalType], slots: &[u32]) -> DataChunk {
     let columns = types.iter().enumerate();
     let columns = columns
-        .map(|(column, ty)| table.key_column(column, ty, slots))
+        .map(|(column, ty)| table.key_column(column, ty, slots, texts))
         .collect();
     DataChunk::from_columns(columns, slots.len())
 }
@@ -7679,14 +7679,15 @@ impl PhysicalAggregate {
                     .into_partitions()
                     .map(|partition| {
                         move || -> Result<Vec<DataChunk>> {
-                            let table = partition.into_table();
+                            let mut table = partition.into_table();
+                            let texts = table.share_texts();
                             let found = table.found();
                             let mut state = AggregateSinkState::new(types.clone(), &self.aggregates);
                             state.group_count = found.len();
                             state.states = table.lists(&found);
                             let values = found
                                 .chunks(STANDARD_VECTOR_SIZE)
-                                .map(|slots| GroupValues::Chunk(keys_chunk(&table, types, slots)));
+                                .map(|slots| GroupValues::Chunk(keys_chunk(&table, &texts, types, slots)));
                             let mut output = Vec::new();
                             self.set_output_of(&self.grouping_sets[0], &state, values, &mut output)?;
                             Ok(output)
@@ -7699,12 +7700,13 @@ impl PhysicalAggregate {
         let mut hashed = AggregateSinkState::new(types.clone(), &self.aggregates);
         hashed.may_flush = true;
         for partition in shared.into_partitions() {
-            let table = partition.into_table();
+            let mut table = partition.into_table();
+            let texts = table.share_texts();
             let found = table.found();
             let mut hashes = Vec::with_capacity(found.len());
             let mut values = Vec::new();
             for slots in found.chunks(STANDARD_VECTOR_SIZE) {
-                let chunk = keys_chunk(&table, &types, slots);
+                let chunk = keys_chunk(&table, &texts, &types, slots);
                 hashes.extend(GroupTable::hash(&chunk)?);
                 values.push(chunk);
             }
