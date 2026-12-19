@@ -222,28 +222,47 @@ pub struct PhysicalJoin {
 /// How many positions of the sorted build side a leaf of [`SecondIndex`] has.
 const RANGE_BLOCK: usize = 64;
 
+/// How many nodes of one level of [`SecondIndex`] a node of the next one spans.
+const RANGE_FANOUT: usize = 4;
+
 /// What a range join looks the build rows up by: the build rows without a NULL key, sorted by
-/// the key of the first comparison (`PhysicalRangeJoin::GlobalSortedTable`).
+/// the key of the first comparison (`PhysicalRangeJoin::GlobalSortedTable`). Keys are words that
+/// order as the keys do ([`RangeWords`]), so lookups compare integers.
 #[derive(Debug)]
 struct RangeIndex {
     /// the build row at each position
     rows: Vec<u32>,
     /// the key of the first comparison at each position, ascending
-    first: Vec<RowKey>,
+    first: Vec<u64>,
     /// IE join: the second comparison
     second: Option<SecondIndex>,
+    /// how the keys of each comparison become words
+    words: Vec<RangeWords>,
+}
+
+/// How the keys of a comparison of a range join become words that order as they do.
+#[derive(Debug)]
+pub(super) enum RangeWords {
+    /// integers of one physical type on both sides ([`direct_words`]): the value, with the sign bit flipped if signed
+    Direct,
+    /// any other keys: twice the rank of the key among the distinct sort keys of the build side,
+    /// plus one; a probe key between two build keys gets the even word between theirs
+    Ranks(Vec<RowKey>),
 }
 
 /// The keys of the second comparison of an IE join, at each position, in a merge sort tree: in
-/// level `k`, the positions of each node of `RANGE_BLOCK << k` of them, sorted by their key.
+/// level `k`, each node of `RANGE_BLOCK * RANGE_FANOUT^k` positions sorted by their key, with
+/// the keys beside the positions so that a search reads them in a row.
 #[derive(Debug)]
 struct SecondIndex {
-    keys: Vec<RowKey>,
-    levels: Vec<Vec<u32>>,
+    /// the key at each position
+    keys: Vec<u64>,
+    /// per level, the keys and positions of its nodes
+    levels: Vec<(Vec<u64>, Vec<u32>)>,
 }
 
-/// Whether `left op right`, for sort keys.
-fn compare_keys(op: ComparisonOp, left: &[u8], right: &[u8]) -> bool {
+/// Whether `left op right`.
+fn compare_words(op: ComparisonOp, left: u64, right: u64) -> bool {
     match op {
         ComparisonOp::LessThan => left < right,
         ComparisonOp::LessThanOrEqual => left <= right,
@@ -253,95 +272,129 @@ fn compare_keys(op: ComparisonOp, left: &[u8], right: &[u8]) -> bool {
     }
 }
 
-/// The positions `0..len`, whose keys `key(i)` ascend, with `left op key(i)`: a suffix for `<`
-/// and `<=`, a prefix for `>` and `>=`.
-fn matching_run<'a>(
-    len: usize,
-    key: impl Fn(usize) -> &'a [u8],
-    op: ComparisonOp,
-    left: &[u8],
-) -> std::ops::Range<usize> {
-    let point = |pred: &dyn Fn(&[u8]) -> bool| {
-        let (mut low, mut high) = (0, len);
-        while low < high {
-            let mid = (low + high) / 2;
-            if pred(key(mid)) {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        low
-    };
+/// The positions of `keys`, ascending, with `left op key`: a suffix for `<` and `<=`, a prefix
+/// for `>` and `>=`.
+fn matching_run(keys: &[u64], op: ComparisonOp, left: u64) -> std::ops::Range<usize> {
     match op {
-        ComparisonOp::LessThan => point(&|k| k <= left)..len,
-        ComparisonOp::LessThanOrEqual => point(&|k| k < left)..len,
-        ComparisonOp::GreaterThan => 0..point(&|k| k < left),
-        ComparisonOp::GreaterThanOrEqual => 0..point(&|k| k <= left),
+        ComparisonOp::LessThan => keys.partition_point(|&k| k <= left)..keys.len(),
+        ComparisonOp::LessThanOrEqual => keys.partition_point(|&k| k < left)..keys.len(),
+        ComparisonOp::GreaterThan => 0..keys.partition_point(|&k| k < left),
+        ComparisonOp::GreaterThanOrEqual => 0..keys.partition_point(|&k| k <= left),
         _ => unreachable!("range joins look up ranges"),
     }
 }
 
 impl SecondIndex {
-    fn new(keys: Vec<RowKey>) -> Self {
+    fn new(keys: Vec<u64>) -> Self {
         let count = keys.len();
-        let mut level: Vec<u32> = (0..count as u32).collect();
-        for block in level.chunks_mut(RANGE_BLOCK) {
-            block.sort_by(|a, b| keys[*a as usize].as_bytes().cmp(keys[*b as usize].as_bytes()));
-        }
-        let mut levels = vec![level];
+        let mut pairs: Vec<(u64, u32)> = keys.iter().enumerate().map(|(p, &k)| (k, p as u32)).collect();
+        let mut levels = Vec::new();
         let mut size = RANGE_BLOCK;
-        while size < count {
-            let below = levels.last().expect("a level");
-            let mut merged = Vec::with_capacity(count);
-            for pair in below.chunks(size * 2) {
-                let (a, b) = pair.split_at(pair.len().min(size));
-                let (mut i, mut j) = (0, 0);
-                while i < a.len() && j < b.len() {
-                    if keys[b[j] as usize].as_bytes() < keys[a[i] as usize].as_bytes() {
-                        merged.push(b[j]);
-                        j += 1;
-                    } else {
-                        merged.push(a[i]);
-                        i += 1;
-                    }
-                }
-                merged.extend_from_slice(&a[i..]);
-                merged.extend_from_slice(&b[j..]);
+        loop {
+            // a stable sort merges the sorted nodes of the level below, keeping equal keys in position order
+            for node in pairs.chunks_mut(size) {
+                node.sort_by_key(|pair| pair.0);
             }
-            levels.push(merged);
-            size *= 2;
+            levels.push(pairs.iter().copied().unzip());
+            if size >= count {
+                break;
+            }
+            size *= RANGE_FANOUT;
         }
         Self { keys, levels }
     }
 
     /// Adds the positions in `range` whose keys `k` have `left op k` to `out`.
-    fn find(&self, range: std::ops::Range<usize>, op: ComparisonOp, left: &[u8], out: &mut Vec<u32>) {
+    fn find(&self, range: std::ops::Range<usize>, op: ComparisonOp, left: u64, out: &mut Vec<u32>) {
         let (mut position, end) = (range.start, range.end);
         while position < end {
             if position % RANGE_BLOCK != 0 || position + RANGE_BLOCK > end {
                 let stop = end.min((position / RANGE_BLOCK + 1) * RANGE_BLOCK);
-                for p in position..stop {
-                    if compare_keys(op, left, self.keys[p].as_bytes()) {
-                        out.push(p as u32);
+                for (p, &key) in self.keys[position..stop].iter().enumerate() {
+                    if compare_words(op, left, key) {
+                        out.push((position + p) as u32);
                     }
                 }
                 position = stop;
                 continue;
             }
             let mut level = 0;
+            let mut size = RANGE_BLOCK;
             while level + 1 < self.levels.len()
-                && position % (RANGE_BLOCK << (level + 1)) == 0
-                && position + (RANGE_BLOCK << (level + 1)) <= end
+                && position % (size * RANGE_FANOUT) == 0
+                && position + size * RANGE_FANOUT <= end
             {
                 level += 1;
+                size *= RANGE_FANOUT;
             }
-            let size = RANGE_BLOCK << level;
-            let node = &self.levels[level][position..position + size];
-            let run = matching_run(node.len(), |i| self.keys[node[i] as usize].as_bytes(), op, left);
-            out.extend_from_slice(&node[run]);
+            let (keys, positions) = &self.levels[level];
+            let run = matching_run(&keys[position..position + size], op, left);
+            out.extend_from_slice(&positions[position + run.start..position + run.end]);
             position += size;
         }
+    }
+}
+
+/// Whether keys of these types are [`RangeWords::Direct`]: integers of one physical type that order by their value,
+/// which a TIMETZ does not (`dtime_tz_t::sort_key`).
+pub(super) fn direct_words(left: &LogicalType, right: &LogicalType) -> bool {
+    let physical = left.physical_type();
+    physical == right.physical_type()
+        && word_type(physical)
+        && [left, right].iter().all(|ty| ty.id() != LogicalTypeId::TimeTz)
+}
+
+/// The words of the keys of `vector`, as `words` makes them ([`RangeWords`]), `None` for a NULL.
+pub(super) fn key_words(vector: &Vector, count: usize, words: &RangeWords) -> Result<Vec<Option<u64>>> {
+    match words {
+        RangeWords::Direct => Ok(ordered_words_of(vector, count)),
+        RangeWords::Ranks(distinct) => {
+            let unified = vector.to_unified(count);
+            let row_keys = create_row_keys(&[vector], count)?;
+            Ok(row_keys
+                .into_iter()
+                .enumerate()
+                .map(|(row, key)| unified.is_valid(row).then(|| rank_word(distinct, key.as_bytes())))
+                .collect())
+        }
+    }
+}
+
+/// The word of the sort key `key` among the `distinct` keys of a build side, ascending: twice its rank plus one if it
+/// is one of them, else twice the rank of the first that is greater.
+pub(super) fn rank_word(distinct: &[RowKey], key: &[u8]) -> u64 {
+    match distinct.binary_search_by(|d| d.as_bytes().cmp(key)) {
+        Ok(rank) => 2 * rank as u64 + 1,
+        Err(rank) => 2 * rank as u64,
+    }
+}
+
+/// The value of each row of an integer `vector` as a word that orders as the values do, or `None` for a NULL.
+pub(super) fn ordered_words_of(vector: &Vector, count: usize) -> Vec<Option<u64>> {
+    let format = vector.to_unified(count);
+    macro_rules! words {
+        ($t:ty, $flip:expr) => {{
+            let data = format.data::<$t>();
+            (0..count)
+                .map(|row| {
+                    let index = format.sel.get(row);
+                    format.validity.is_valid(index).then(|| (data[index] as u64) ^ $flip)
+                })
+                .collect()
+        }};
+    }
+    const SIGN: u64 = 1 << 63;
+    match vector.physical_type() {
+        PhysicalType::Bool => words!(bool, 0),
+        PhysicalType::Int8 => words!(i8, SIGN),
+        PhysicalType::Int16 => words!(i16, SIGN),
+        PhysicalType::Int32 => words!(i32, SIGN),
+        PhysicalType::Int64 => words!(i64, SIGN),
+        PhysicalType::UInt8 => words!(u8, 0),
+        PhysicalType::UInt16 => words!(u16, 0),
+        PhysicalType::UInt32 => words!(u32, 0),
+        PhysicalType::UInt64 => words!(u64, 0),
+        other => unreachable!("{other} keys are not words"),
     }
 }
 
@@ -2123,7 +2176,7 @@ struct Probe {
     /// SINGLE: the build row of each input row
     single: Vec<Option<u32>>,
     /// a range join: the keys of each input row
-    range_keys: Vec<Option<Vec<RowKey>>>,
+    range_keys: Vec<Option<[u64; 2]>>,
     /// a range join: the build rows `row` matches, once looked up: positions of the sorted
     /// build side for a piecewise merge join, build rows for an IE join
     current: Vec<u32>,
@@ -2253,19 +2306,39 @@ impl PhysicalJoin {
         }
     }
 
-    /// The keys of the comparisons of a range join for `side` of the rows of `chunk`, or `None`
-    /// for a row with a NULL key, which matches nothing.
-    fn range_keys(&self, chunk: &DataChunk, right: bool) -> Result<Vec<Option<Vec<RowKey>>>> {
-        let mut keys: Vec<Option<Vec<RowKey>>> = vec![Some(Vec::with_capacity(self.range.len())); chunk.len()];
-        for condition in &self.range {
-            let vector = execute(if right { &condition.right } else { &condition.left }, chunk)?;
-            let unified = vector.to_unified(chunk.len());
-            let row_keys = create_row_keys(&[&vector], chunk.len())?;
-            for (row, key) in row_keys.into_iter().enumerate() {
-                if !unified.is_valid(row) {
-                    keys[row] = None;
-                } else if let Some(keys) = &mut keys[row] {
-                    keys.push(key);
+    /// The words of the keys of one comparison of a range join for `side` of the rows of `chunk`,
+    /// `None` for a NULL.
+    fn condition_words(
+        condition: &JoinCondition,
+        words: &RangeWords,
+        chunk: &DataChunk,
+        right: bool,
+    ) -> Result<Vec<Option<u64>>> {
+        let vector = execute(if right { &condition.right } else { &condition.left }, chunk)?;
+        key_words(&vector, chunk.len(), words)
+    }
+
+    /// The words of the keys of the comparisons of a range join for the probe rows of `chunk`
+    /// ([`RangeIndex::words`]), or `None` for a row with a NULL key, which matches nothing.
+    fn range_keys(&self, index: Option<&RangeIndex>, chunk: &DataChunk) -> Result<Vec<Option<[u64; 2]>>> {
+        match index {
+            Some(index) => self.row_words(&index.words, chunk, false),
+            None => Ok(vec![None; chunk.len()]),
+        }
+    }
+
+    /// The words of the keys of every comparison of a range join for each row of `chunk`, of the build side if
+    /// `right`, or `None` for a row with a NULL key.
+    fn row_words(&self, words: &[RangeWords], chunk: &DataChunk, right: bool) -> Result<Vec<Option<[u64; 2]>>> {
+        let mut keys = vec![Some([0; 2]); chunk.len()];
+        for (at, (condition, words)) in self.range.iter().zip(words).enumerate() {
+            for (key, word) in keys
+                .iter_mut()
+                .zip(Self::condition_words(condition, words, chunk, right)?)
+            {
+                match (key.as_mut(), word) {
+                    (Some(key), Some(word)) => key[at] = word,
+                    _ => *key = None,
                 }
             }
         }
@@ -2274,47 +2347,69 @@ impl PhysicalJoin {
 
     /// The range index of the build rows of `data`.
     fn range_index(&self, data: &DataChunk, count: usize) -> Result<RangeIndex> {
-        let mut entries: Vec<(u32, Vec<RowKey>)> = Vec::new();
-        let mut start = 0;
-        while start < count {
-            let end = (start + STANDARD_VECTOR_SIZE).min(count);
-            let chunk = Self::rows_of(data, (start as u32..end as u32).collect());
-            for (row, keys) in self.range_keys(&chunk, true)?.into_iter().enumerate() {
-                if let Some(keys) = keys {
-                    entries.push(((start + row) as u32, keys));
+        let chunks = || {
+            (0..count).step_by(STANDARD_VECTOR_SIZE).map(move |start| {
+                let end = (start + STANDARD_VECTOR_SIZE).min(count);
+                Self::rows_of(data, (start as u32..end as u32).collect())
+            })
+        };
+        let mut words = Vec::with_capacity(self.range.len());
+        for condition in &self.range {
+            if direct_words(&condition.left.return_type, &condition.right.return_type) {
+                words.push(RangeWords::Direct);
+                continue;
+            }
+            let mut distinct = Vec::new();
+            for chunk in chunks() {
+                let vector = execute(&condition.right, &chunk)?;
+                let unified = vector.to_unified(chunk.len());
+                let row_keys = create_row_keys(&[&vector], chunk.len())?;
+                distinct.extend(
+                    row_keys
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(row, _)| unified.is_valid(*row))
+                        .map(|(_, key)| key),
+                );
+            }
+            distinct.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            distinct.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+            words.push(RangeWords::Ranks(distinct));
+        }
+        // the words of a build key are its odd rank, or the value itself
+        let mut entries: Vec<(u64, u64, u32)> = Vec::with_capacity(count);
+        let mut start = 0u32;
+        for chunk in chunks() {
+            let len = chunk.len();
+            let keys = self.row_words(&words, &chunk, true)?;
+            for (row, key) in keys.into_iter().enumerate() {
+                if let Some([first, second]) = key {
+                    entries.push((first, second, start + row as u32));
                 }
             }
-            start = end;
+            start += len as u32;
         }
-        entries.sort_by(|a, b| a.1[0].as_bytes().cmp(b.1[0].as_bytes()));
-        let mut rows = Vec::with_capacity(entries.len());
-        let mut first = Vec::with_capacity(entries.len());
-        let mut second = Vec::new();
-        for (row, mut keys) in entries {
-            rows.push(row);
-            if keys.len() > 1 {
-                second.push(keys.pop().expect("two keys"));
-            }
-            first.push(keys.pop().expect("a key"));
-        }
-        let second = (self.range.len() > 1).then(|| SecondIndex::new(second));
-        Ok(RangeIndex { rows, first, second })
+        entries.sort_unstable_by_key(|&(first, _, row)| (first, row));
+        let rows = entries.iter().map(|e| e.2).collect();
+        let first = entries.iter().map(|e| e.0).collect();
+        let second = (self.range.len() > 1).then(|| SecondIndex::new(entries.iter().map(|e| e.1).collect()));
+        Ok(RangeIndex {
+            rows,
+            first,
+            second,
+            words,
+        })
     }
 
-    /// The build rows that `keys`, the keys of a probe row, match: the positions of the sorted
+    /// The build rows that `keys`, the words of a probe row, match: the positions of the sorted
     /// build side it gives for one comparison, and in `out` for two.
-    fn range_candidates(&self, index: &RangeIndex, keys: &[RowKey], out: &mut Vec<u32>) -> std::ops::Range<usize> {
+    fn range_candidates(&self, index: &RangeIndex, keys: &[u64; 2], out: &mut Vec<u32>) -> std::ops::Range<usize> {
         out.clear();
-        let run = matching_run(
-            index.first.len(),
-            |i| index.first[i].as_bytes(),
-            self.range[0].comparison,
-            keys[0].as_bytes(),
-        );
+        let run = matching_run(&index.first, self.range[0].comparison, keys[0]);
         match &index.second {
             None => run,
             Some(second) => {
-                second.find(run, self.range[1].comparison, keys[1].as_bytes(), out);
+                second.find(run, self.range[1].comparison, keys[1], out);
                 for position in out.iter_mut() {
                     *position = index.rows[*position as usize];
                 }
@@ -3184,7 +3279,7 @@ impl PhysicalJoin {
                 let range_keys = if self.range.is_empty() {
                     Vec::new()
                 } else {
-                    self.range_keys(input, false)?
+                    self.range_keys(build.range.as_ref(), input)?
                 };
                 slot.insert(Probe {
                     groups,
