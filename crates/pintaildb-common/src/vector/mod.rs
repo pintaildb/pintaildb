@@ -385,6 +385,63 @@ impl Vector {
         }
     }
 
+    /// A flat vector of no rows with room for `rows`: rows copied to its end ([`Self::copy_range_from`],
+    /// [`Self::copy_from`]) are written there without the room being zeroed first, and its capacity is the rows it
+    /// has. Nested types are as [`Self::new`] makes them.
+    pub fn with_room(ty: LogicalType, rows: usize) -> Self {
+        if !Self::appends(ty.physical_type()) {
+            return Self::new(ty, rows);
+        }
+        let mut vector = Self::new(ty, 0);
+        vector.reserve(rows);
+        vector
+    }
+
+    /// Makes room for `rows` in all in a flat vector, for rows copied to its end ([`Self::with_room`]).
+    pub fn reserve(&mut self, rows: usize) {
+        let physical = self.physical_type();
+        if !Self::appends(physical) {
+            return self.resize(rows);
+        }
+        let bytes = rows * physical.size();
+        let flat = self.flat_mut();
+        if !flat.data.has_room(bytes) {
+            Arc::make_mut(&mut flat.data).reserve(bytes);
+        }
+    }
+
+    /// Whether vectors of `physical` hold each row's value in their buffer alone (with the bytes of long strings).
+    fn appends(physical: PhysicalType) -> bool {
+        physical.is_constant_size() || physical == PhysicalType::Varchar
+    }
+
+    /// Whether rows `at..at + count` go to the end of this vector, into room it has. Its validity then has them,
+    /// valid; the caller appends their values ([`Self::appended`]).
+    fn starts_append(&mut self, at: usize, count: usize) -> bool {
+        let physical = self.physical_type();
+        let Repr::Flat(flat) = &mut self.repr else {
+            return false;
+        };
+        let size = physical.size();
+        if at != flat.capacity
+            || !Self::appends(physical)
+            || flat.data.as_slice::<u8>().len() != at * size
+            || !flat.data.has_room((at + count) * size)
+            || Arc::get_mut(&mut flat.data).is_none()
+        {
+            return false;
+        }
+        flat.validity.resize(at + count);
+        true
+    }
+
+    /// The buffer to append the values of `count` rows to, after [`Self::starts_append`] said so.
+    fn appended(&mut self, count: usize) -> &mut DataBuffer {
+        let flat = self.flat_mut();
+        flat.capacity += count;
+        Arc::get_mut(&mut flat.data).expect("seen by starts_append")
+    }
+
     /// Grows a flat vector to hold at least `capacity` rows.
     pub fn resize(&mut self, capacity: usize) {
         let ty = self.ty.clone();
@@ -724,7 +781,26 @@ impl Vector {
 
     /// `visit(row, bytes)` for each of the first `count` rows of a VARCHAR/BLOB vector, in order, with `None` for a
     /// NULL: [`Self::str_at`] of each, with the vector's type checked once rather than per row.
-    pub fn each_str(&self, count: usize, mut visit: impl FnMut(usize, Option<&[u8]>)) {
+    pub fn each_str<'a>(&'a self, count: usize, mut visit: impl FnMut(usize, Option<&'a [u8]>)) {
+        if let Repr::Dictionary { sel, child, .. } = &self.repr
+            && let Some(indices) = sel.indices()
+            && let Repr::Flat(f) = &child.repr
+        {
+            child.check_native::<StringT>();
+            let strings = f.data.as_slice::<StringT>();
+            let all_valid = f.validity.all_valid();
+            for (row, &index) in indices[..count].iter().enumerate() {
+                let index = index as usize;
+                if all_valid || f.validity.is_valid(index) {
+                    // SAFETY: the string's bytes are inlined or live in a StringBuffer that the child keeps alive
+                    // (directly or via keep_alive), and `&'a self` borrows the child for as long as the bytes are read.
+                    visit(row, Some(unsafe { strings[index].as_bytes() }));
+                } else {
+                    visit(row, None);
+                }
+            }
+            return;
+        }
         let Repr::Flat(f) = &self.repr else {
             (0..count).for_each(|row| visit(row, self.str_at(row)));
             return;
