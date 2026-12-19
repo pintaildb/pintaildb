@@ -954,7 +954,7 @@ async fn stop_server(State(app): State<Arc<App>>) -> Response {
         }
         None => error(
             StatusCode::FORBIDDEN,
-            "this server was started with --no-stop: stop it where it runs",
+            "this server was started with --no-stop (no_stop in Python): stop it where it runs",
         ),
     }
 }
