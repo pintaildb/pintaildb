@@ -107,6 +107,11 @@
 
 ### Performance
 
+- A scan without a filter of a table with fewer row groups than twice the threads takes less memory: each thread reads
+  its own part of a row group, where one decoded the whole group and kept it for the others. The parts start where the
+  segments of the longest strings do, so that their dictionaries are not decoded twice. Reading `ps_comment` of TPC-H
+  SF1 at 8 threads peaks at 67 MiB instead of 201, and `DISTINCT ON (ps_partkey) *` of `partsupp` at 137 MiB instead of
+  240 (the C++ baseline: 132), as fast or faster (phase 784).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
