@@ -168,6 +168,7 @@
 - Windows of `mode`, `product`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `arg_min`, `arg_max` and
   `approx_count_distinct`, and of counts and sums of DISTINCT values with EXCLUDE, no longer go through all rows of
   every frame; `list` and `string_agg` copy them directly (phase 809).
+- `length` of a list reads only how long it is, not its values (phase 809).
 - Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
   by their places among the different texts (phase 802).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
