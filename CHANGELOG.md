@@ -128,6 +128,8 @@
 - Adding intervals to dates, times and timestamps, or taking them away, arithmetic of intervals, `to_days` and the like,
   and dates with days work on whole columns too, and `min` and `max` of `INTERVAL`s no longer make a key of each row
   (phase 817).
+- `min` and `max` of `DOUBLE`, `FLOAT`, `BOOLEAN`, `INTERVAL` and `VARCHAR` with many groups keep the values themselves
+  rather than a key and a value apart for each group (phase 817).
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
   TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).

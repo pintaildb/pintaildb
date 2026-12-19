@@ -938,10 +938,6 @@ fn nanosecond(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-fn date_value(days: i32) -> Value {
-    Value::date(Date(days))
-}
-
 fn last_day(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
         if let Some(done) = super::icu::functions::calendar_unary(&zone, "last_day", args, result) {

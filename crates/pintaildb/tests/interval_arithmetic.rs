@@ -62,7 +62,7 @@ fn moments_move_by_the_parts_of_an_interval() {
         ),
         (
             "ts::TIMESTAMP_MS + to_hours(n)",
-            "date_trunc('millisecond', ts) + to_hours(n)".to_string(),
+            "ts::TIMESTAMP_MS::TIMESTAMP + to_hours(n)".to_string(),
         ),
         (
             "ts::TIMESTAMP_S + to_hours(n)",
