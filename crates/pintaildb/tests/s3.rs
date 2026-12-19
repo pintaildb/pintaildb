@@ -3094,3 +3094,232 @@ fn workers_in_the_process_read_s3_as_the_session_does() {
     assert_eq!(sum, "1=40,2=20");
     assert!(workers.envelopes_sent() > 0);
 }
+
+/// What a scan of partitioned files lists: every page where a later file could change what the bind finds, and no more
+/// than a query reads where none could. A file with other partitions is then the error of the scan that comes to it.
+#[test]
+fn a_partitioned_glob_lists_no_further_than_its_types_need() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    // 1200 files of one partition key, 400 a partition, and the last partition's value is no number
+    for file in 0..1200 {
+        let partition = ["1", "2", "x"][file / 400];
+        for extension in ["csv", "json"] {
+            let data = if extension == "csv" {
+                format!("i\n{file}\n")
+            } else {
+                format!("{{\"i\": {file}}}\n")
+            };
+            server.put(
+                &format!("bucket/{extension}/k={partition}/f{file:04}.{extension}"),
+                data.into_bytes(),
+            );
+        }
+    }
+    // the first partition is a word, so no later one changes the type
+    for file in 0..300 {
+        server.put(
+            &format!("bucket/words/k=w{}/f{file:04}.csv", file / 100),
+            format!("i\n{file}\n").into_bytes(),
+        );
+    }
+    // the second page has a file of another key, and 300 files follow it
+    for file in 0..500 {
+        let key = if file == 150 { "other" } else { "k" };
+        server.put(
+            &format!("bucket/mixed/d{file:04}/{key}=1/f.csv"),
+            format!("i\n{file}\n").into_bytes(),
+        );
+    }
+    let b = &server.behaviour;
+    b.list_page_size.store(100, Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "SET enable_external_file_cache = false; \
+             CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET s3_allow_recursive_globbing = false",
+            server.port
+        ))
+        .unwrap();
+    let mut run = |query: &str| {
+        b.lists.store(0, Ordering::SeqCst);
+        let result = connection.query(query);
+        let lists = b.lists.load(Ordering::SeqCst);
+        let first = result.map(|result| {
+            (0..result.row_count())
+                .map(|row| result.value(0, row).try_to_string().unwrap())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        (first.map_err(|error| error.to_string()), lists)
+    };
+    let ok = |text: &str, lists: usize| (Ok(text.to_string()), lists);
+    for extension in ["csv", "json"] {
+        let scan = |options: &str| format!("read_{extension}('s3://bucket/{extension}/*/*.{extension}'{options})");
+        // the type is worked out of every value, and the last ones are no numbers
+        let query = format!("SELECT typeof(k) || k FROM {} LIMIT 1", scan(""));
+        assert_eq!(run(&query), ok("VARCHAR1", 12), "{extension}");
+        // given, or not detected: one page
+        let query = format!(
+            "SELECT typeof(k) || k FROM {} LIMIT 1",
+            scan(", hive_types = {'k': 'VARCHAR'}")
+        );
+        assert_eq!(run(&query), ok("VARCHAR1", 1), "{extension}");
+        let query = format!(
+            "SELECT typeof(k) || k FROM {} LIMIT 1",
+            scan(", hive_partitioning = true, hive_types_autocast = false")
+        );
+        assert_eq!(run(&query), ok("VARCHAR1", 1), "{extension}");
+        // and every file is still read, on one thread and on several
+        for threads in [1, 4] {
+            let query = format!(
+                "SELECT k || ' ' || count(*) || ' ' || sum(i) FROM {} GROUP BY k ORDER BY k",
+                scan(", hive_types = {'k': 'VARCHAR'}")
+            );
+            run(&format!("SET threads = {threads}")).0.unwrap();
+            assert_eq!(
+                run(&query),
+                ok("1 400 79800,2 400 239800,x 400 399800", 12),
+                "{extension}"
+            );
+        }
+        // a filter on the partition leaves out the files of the others
+        let query = format!(
+            "SELECT count(*) || ' ' || min(i) FROM {} WHERE k = '2'",
+            scan(", hive_types = {'k': 'VARCHAR'}")
+        );
+        assert_eq!(run(&query), ok("400 400", 12), "{extension}");
+        // an unknown partition is the bind's error
+        let (result, lists) = run(&format!("SELECT * FROM {}", scan(", hive_types = {'q': 'VARCHAR'}")));
+        assert!(result.unwrap_err().contains("Unknown hive_type: \"q\""), "{extension}");
+        assert!(lists <= 12, "{extension}");
+    }
+    // asked for and not detected to the end: the first value settles the type
+    let words = "read_csv('s3://bucket/words/*/*.csv', hive_partitioning = true)";
+    assert_eq!(run(&format!("SELECT k FROM {words} LIMIT 1")), ok("w0", 1));
+    // detected, whether there are partitions at all takes every file
+    assert_eq!(
+        run("SELECT k FROM read_csv('s3://bucket/words/*/*.csv') LIMIT 1"),
+        ok("w0", 3)
+    );
+    // files that differ have no partitions, which the second page tells
+    assert_eq!(
+        run("SELECT i FROM read_csv('s3://bucket/mixed/*/*/*.csv') LIMIT 1"),
+        ok("0", 2)
+    );
+    // asked for, they are an error: the bind's, or that of the scan that comes to the file
+    let mixed = "read_csv('s3://bucket/mixed/*/*/*.csv', hive_types = {'k': 'INTEGER'})";
+    assert_eq!(run(&format!("SELECT k FROM {mixed} LIMIT 1")), ok("1", 1));
+    let mismatch = "Hive partition mismatch between file \"s3://bucket/mixed/d0000/k=1/f.csv\" and \
+                    \"s3://bucket/mixed/d0150/other=1/f.csv\": key \"k\" not found";
+    for query in [
+        format!("SELECT count(*) FROM {mixed}"),
+        format!("SELECT sum(i) FROM {mixed} WHERE k = 1"),
+        "SELECT i FROM read_csv('s3://bucket/mixed/*/*/*.csv', hive_partitioning = true) LIMIT 1".to_string(),
+    ] {
+        let (result, lists) = run(&query);
+        let message = result.unwrap_err();
+        assert!(message.contains(mismatch), "{query}: {message}");
+        assert!(lists <= 2, "{query}: {lists}");
+    }
+}
+
+/// `union_by_name` reads the schemas of the files on the query's threads while the glob is still listed, and gives
+/// the same schema and errors as on one thread.
+#[test]
+fn union_by_name_reads_the_schemas_while_the_glob_is_listed() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    let dir = std::env::temp_dir().join(format!("pintail-union-glob-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // three schemas, taken in turn: their columns come in the order of the files
+    let selects = ["1::INTEGER AS a", "2::BIGINT AS a, 'x' AS b", "3.5::DOUBLE AS c"];
+    let mut parquet = Vec::new();
+    for (at, select) in selects.iter().enumerate() {
+        let local = dir.join(format!("{at}.parquet"));
+        connection
+            .query(&format!("COPY (SELECT {select}) TO '{}'", local.display()))
+            .unwrap();
+        parquet.push(std::fs::read(&local).unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let csv = ["a\n1\n", "a,b\n2,x\n", "c\n3.5\n"];
+    for file in 0..600 {
+        server.put(&format!("bucket/p/f{file:04}.parquet"), parquet[file % 3].clone());
+        server.put(&format!("bucket/c/f{file:04}.csv"), csv[file % 3].as_bytes().to_vec());
+        // two files that are no parquet files, of which the first is the error
+        let data = if file == 250 || file == 251 {
+            b"not a parquet file, but longer than a footer".to_vec()
+        } else {
+            parquet[0].clone()
+        };
+        server.put(&format!("bucket/bad/f{file:04}.parquet"), data);
+    }
+    let b = &server.behaviour;
+    b.list_page_size.store(100, Ordering::SeqCst);
+    connection
+        .query(&format!(
+            "SET enable_external_file_cache = false; \
+             CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET s3_allow_recursive_globbing = false",
+            server.port
+        ))
+        .unwrap();
+    for threads in [1, 4] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for scan in [
+            "read_parquet('s3://bucket/p/*.parquet'",
+            "read_csv('s3://bucket/c/*.csv'",
+        ] {
+            b.lists.store(0, Ordering::SeqCst);
+            b.targets.lock().unwrap().clear();
+            let result = connection
+                .query(&format!(
+                    "SELECT string_agg(column_name || ' ' || column_type, ',') FROM \
+                     (DESCRIBE SELECT * FROM {scan}, union_by_name = true))"
+                ))
+                .unwrap();
+            assert_eq!(
+                result.value(0, 0).try_to_string().unwrap(),
+                "a BIGINT,b VARCHAR,c DOUBLE",
+                "{scan}, {threads} threads"
+            );
+            assert_eq!(b.lists.load(Ordering::SeqCst), 6, "{scan}");
+            // the files of the first page are read before the last page is listed
+            let targets = b.targets.lock().unwrap().clone();
+            let last_list = targets.iter().rposition(|t| t.contains("list-type=2")).unwrap();
+            let third = targets.iter().position(|t| t.contains("f0002.")).unwrap();
+            assert!(third < last_list, "{scan}, {threads} threads");
+            let result = connection
+                .query(&format!(
+                    "SELECT count(a) || ' ' || count(b) || ' ' || sum(c) || ' ' || sum(a) FROM {scan}, union_by_name = true)"
+                ))
+                .unwrap();
+            assert_eq!(
+                result.value(0, 0).try_to_string().unwrap(),
+                "400 200 700.0 600",
+                "{scan}, {threads} threads"
+            );
+        }
+        let message = connection
+            .query("SELECT * FROM read_parquet('s3://bucket/bad/*.parquet', union_by_name = true)")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("f0250.parquet"), "{threads} threads: {message}");
+    }
+}

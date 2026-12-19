@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780, and its requests in EXPLAIN ANALYZE in phase 786, those over HTTP and to S3 in phase 787. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689, and of partitioned globs and `union_by_name` in phase 795; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780, and its requests in EXPLAIN ANALYZE in phase 786, those over HTTP and to S3 in phase 787. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -1049,6 +1049,27 @@ scan of several files runs on threads, as C++'s `CSVGlobalState` hands threads t
   row read, and the 201st file is read before the last page is listed (before, it was read only after).
 - Left: the CSV and JSON scans on several threads still need every file (CSV splits only one file among threads;
   JSON reads its files whole first; done in phase 689).
+
+**Done, phase 795:** partitioned globs stop listing where the files after can't change what the bind finds, and
+`union_by_name` reads the files' schemas in parallel while the glob is listed.
+- `hive_partition_columns` (`planner/binder/copy.rs`) takes the `FileList` and goes through it file by file:
+  - Detected (no `hive_partitioning` or `hive_types`): every file is listed, as one later file could mean that there are
+    no partitions, or make a type VARCHAR. It stops at the first file that differs, as C++ does
+    (`AutoDetectHivePartitioningInternal`); it listed the rest before.
+  - Asked for (`hive_partitioning = true` or `hive_types`): it stops once every partition's type is settled, which is
+    when it is given, `hive_types_autocast` is false, or a value made it VARCHAR.
+- The files found after that are checked as they are found (`FileList::expect_partitions`). **Differs from C++**, which
+  lists every file at bind: a file with other partitions is the error of the scan that comes to it, and a `LIMIT` that is
+  done before that gives its rows. Only a remote glob still being listed is treated so; local files fail the bind.
+- `union_by_name` of Parquet and CSV (`FileList::read_after_first`): the query's threads read the schemas, as
+  `UnionByName::ReadUnionData` does with a task for each file; PintailDB read them one after another. One thread lists the
+  next page when the files found run out, while the others go on reading, where C++ lists everything first. The schema,
+  the order of its columns and the error (the listing's, else that of the first file that failed) don't depend on the
+  threads.
+- Tests, in `crates/pintaildb/tests/s3.rs`: `a_partitioned_glob_lists_no_further_than_its_types_need` and
+  `union_by_name_reads_the_schemas_while_the_glob_is_listed`.
+- Left: a filter on a partition still lists every file to leave some out, as in C++. Listing only the directories the
+  filter allows would need the filter before the list is made, and the types given.
 
 **Done, phase 679:** `read_csv` and `read_json` find their files as they are asked for, as `read_parquet` does
 since phase 676.

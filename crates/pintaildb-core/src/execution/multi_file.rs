@@ -256,8 +256,53 @@ struct FileListState {
     extension: &'static str,
     /// `allow_empty`: a pattern may find no file
     allow_empty: bool,
+    /// the hive partitions every file has to have, where the bind settled their types before every file was found
+    partitions: Option<HivePartitions>,
     /// an expansion failed: every later ask fails as it did
     failed: Option<pintaildb_common::Error>,
+}
+
+/// The hive partitions of the first file of a scan, which every other file has to have too
+/// (`MultiFileReader::BindOptions`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HivePartitions {
+    first: String,
+    /// sorted
+    keys: Vec<String>,
+}
+
+impl HivePartitions {
+    /// The partitions of `first`, the first file.
+    pub fn of(first: String) -> Self {
+        let mut keys: Vec<String> = super::csv::hive_parts(&first).into_iter().map(|(key, _)| key).collect();
+        keys.sort();
+        Self { first, keys }
+    }
+
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+
+    /// The error of a file at `path` that has other partitions than the first.
+    pub fn check(&self, path: &str) -> Result<()> {
+        let parts = super::csv::hive_parts(path);
+        let mismatch = |rest: String| {
+            Err(pintaildb_common::Error::new(
+                pintaildb_common::ErrorKind::Binder,
+                format!(
+                    "Hive partition mismatch between file \"{}\" and \"{path}\"{rest}",
+                    self.first
+                ),
+            ))
+        };
+        if let Some(key) = self.keys.iter().find(|key| !parts.iter().any(|(k, _)| k == *key)) {
+            return mismatch(format!(": key \"{key}\" not found"));
+        }
+        if parts.len() != self.keys.len() {
+            return mismatch(String::new());
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for FileList {
@@ -286,7 +331,14 @@ impl FileListState {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        let result = self.expand_unchecked();
+        let known = self.files.len();
+        let mut result = self.expand_unchecked();
+        if let Some(partitions) = &self.partitions
+            && let Err(error) = self.files[known..].iter().try_for_each(|path| partitions.check(path))
+        {
+            self.files.truncate(known);
+            result = Err(error);
+        }
         if let Err(error) = &result {
             self.failed = Some(error.clone());
         }
@@ -357,6 +409,7 @@ struct FileListForm {
     patterns: Vec<(String, bool)>,
     extension: String,
     allow_empty: bool,
+    partitions: Option<HivePartitions>,
 }
 
 impl serde::Serialize for FileList {
@@ -376,6 +429,7 @@ impl serde::Serialize for FileList {
                 patterns: state.patterns.iter().cloned().collect(),
                 extension: state.extension.to_string(),
                 allow_empty: state.allow_empty,
+                partitions: state.partitions.clone(),
             }
         };
         form.serialize(s)
@@ -403,6 +457,7 @@ impl<'de> serde::Deserialize<'de> for FileList {
             current: None,
             extension,
             allow_empty: form.allow_empty,
+            partitions: form.partitions,
             failed: None,
         }))
     }
@@ -425,6 +480,7 @@ impl FileList {
             current: None,
             extension: "",
             allow_empty: true,
+            partitions: None,
             failed: None,
         })
     }
@@ -439,6 +495,7 @@ impl FileList {
             current: None,
             extension,
             allow_empty,
+            partitions: None,
             failed: None,
         })
     }
@@ -488,6 +545,44 @@ impl FileList {
         let mut state = self.0.lock();
         while state.expand()? {}
         Ok(state.files.clone())
+    }
+
+    /// Every file has to have `partitions`: the error of one found already that doesn't, or, of those still to find,
+    /// of the ask that finds it.
+    pub fn expect_partitions(&self, partitions: HivePartitions) -> Result<()> {
+        let mut state = self.0.lock();
+        state.files.iter().try_for_each(|path| partitions.check(path))?;
+        state.partitions = Some(partitions);
+        Ok(())
+    }
+
+    /// `UnionByName::ReadUnionData`: what `read` gives for each file after the first, in their order, on up to
+    /// `threads` threads. They read the files found while one of them lists more, where C++ lists them all first.
+    /// The error is the listing's if it has one, else that of the first file that failed.
+    pub fn read_after_first<T: Send>(&self, threads: usize, read: impl Fn(&str) -> Result<T> + Sync) -> Result<Vec<T>> {
+        let (found, all) = self.count(2)?;
+        if found < 2 {
+            return Ok(Vec::new());
+        }
+        let threads = if all { threads.min(found - 1) } else { threads };
+        let logger = crate::logging::current_file_logger();
+        let cache = crate::storage::external_file_cache::current();
+        let delay = u64::try_from(super::file_system::local_delay().as_millis()).unwrap_or(u64::MAX);
+        let result = super::workers::until(threads, |at| {
+            let run = || self.get(at + 1)?.map(|path| read(&path)).transpose();
+            let run = || match &logger {
+                Some(logger) => crate::logging::with_file_logging(logger, run),
+                None => run(),
+            };
+            super::file_system::with_local_delay(delay, || match &cache {
+                Some(cache) => crate::storage::external_file_cache::with_cache(cache.clone(), run),
+                None => run(),
+            })
+        });
+        if result.is_err() {
+            self.all()?;
+        }
+        result
     }
 
     /// Whether there is no file (`NO_FILES`), listing until one is found. A list that fails to list is not empty:

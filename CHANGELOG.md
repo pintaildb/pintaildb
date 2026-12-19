@@ -35,6 +35,11 @@
 
 ### Object storage
 
+- `union_by_name = true` reads the columns of the files on all of the query's threads, and starts while an S3 glob is
+  still being listed. It read them one file after another.
+- A query with a `LIMIT` over a partitioned S3 glob lists only the pages it needs when the types of the partitions are
+  known: `hive_types` gives them, `hive_types_autocast = false`, or, with `hive_partitioning = true`, their values are
+  found to be text. A file whose partitions differ from the first one's is then an error only if the query comes to it.
 - `EXPLAIN ANALYZE` shows the requests a query sent over HTTP and to S3, R2 and Google Cloud Storage: how many of each
   method, retries included, and the bytes received and sent. The box appears from a connection's first such request on.
 - `SET azure_http_stats = true` makes `EXPLAIN ANALYZE` show how many requests the query sent to Azure, by method, and
