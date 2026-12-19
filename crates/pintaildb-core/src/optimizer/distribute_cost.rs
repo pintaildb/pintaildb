@@ -310,7 +310,11 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> 
         K::Exchange { partitioning, .. } => {
             let bytes = op.children.first().map_or(0, estimated_bytes) as f64;
             let (sent, split) = match partitioning {
-                ExchangePartitioning::Broadcast => (bytes * (nodes - 1.0), true),
+                ExchangePartitioning::Broadcast => {
+                    // every node takes in all of its rows, not its share
+                    work.split_rows += op.children.first().map_or(0.0, rows) * nodes;
+                    (bytes * (nodes - 1.0), true)
+                }
                 ExchangePartitioning::Gather => (bytes * (nodes - 1.0) / nodes, false),
                 ExchangePartitioning::Hash(_) | ExchangePartitioning::RoundRobin => {
                     (bytes * (nodes - 1.0) / nodes, true)
