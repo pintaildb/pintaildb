@@ -127,7 +127,9 @@ carry no serialization code, and workers resolve functions against their own reg
   the layout needs no field ids, only a header with a version. What points at the state of a process is written by
   name and found again when read: a table by catalog, schema and name through the reader's lookup; a scalar function
   by its overload in the registry of built-in functions (or a resolver an upper layer registers, as the optimizer
-  does for compressed materialization's functions), its types resolved again and checked; a function that a binder
+  does for compressed materialization's functions), its types resolved again and checked; `+`, `-`, `*` and `%` of
+  DECIMALs by their resolved types and whether they check for overflow, as those types resolve to others when resolved
+  again (phase 779: before, no query with `price * (1 - discount)` could go to workers); a function that a binder
   made for its arguments (`struct_extract` of a key, `date_part` of a constant part, `list_sort` with its options,
   `finalize` of a state, ...) by its name, bound again by its binder with the children read, and checked to give the
   same callback, name and types (phase 719); an AGGREGATE_STATE type with its overload and result, which storage
@@ -211,9 +213,11 @@ partitioning; physical planning (`execution/exchange/plan.rs`) makes each gather
 copies the region below it once per partition, and binds the split exchanges at its frontier as placeholder
 `ExchangeSource`s (§4.4). Phase 671 splits scans of tables, Parquet files and ranges (`ScanSplit`): the region above
 the scan runs once for each partition, and each copy (`PhysicalScanSplit`) reads every N-th unit of the scan, a run of
-morsels that are the same rows whoever reads them (a row group, or the parts of one). Where the scan runs on one
-thread or hands its morsels out in turn (Parquet with read-ahead), the first copy reads it whole and the others
-nothing. So an aggregate or a join over a scan needs no round-robin exchange below it. An aggregate whose result
+morsels that are the same rows whoever reads them (a row group, or the parts of one). Where the scan can't be split
+(CSV, JSON), the first copy reads it whole and the others nothing. Since phase 779 a Parquet scan that reads ahead gives
+each copy its share too (`share_source`); before, the first copy read every file whole, so more workers made no query
+over Parquet faster. A copy reads the same share on one thread as on several: before, one on a worker of one thread read
+the whole scan, and rows counted twice next to workers with more. So an aggregate or a join over a scan needs no round-robin exchange below it. An aggregate whose result
 depends on the order of rows (`first`, `last`) reads scans whole before its shuffle, as a shuffle of several
 producers interleaves them. Where only filters and projections
 sit between split scans and a gather, the scans are read whole instead: the fragments would only add work, and change
