@@ -159,6 +159,61 @@ pub fn status_name(status: u16) -> String {
     format!("{name}_{status}")
 }
 
+/// What a log entry of an Azure request hides (`HttpLoggingPolicy` of the azure extension): the values of these URL
+/// parameters and headers, and nothing else.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamedRedaction {
+    /// as the URL has them
+    pub query_parameters: Vec<String>,
+    /// lower case
+    pub headers: Vec<String>,
+}
+
+/// `RedactUrlQueryParams`.
+fn hide_query_parameters(url: &str, names: &[String]) -> String {
+    let Some((base, query)) = url.split_once('?').filter(|_| !names.is_empty()) else {
+        return url.to_string();
+    };
+    let shown: Vec<String> = query
+        .split('&')
+        .filter(|parameter| !parameter.is_empty())
+        .map(|parameter| match parameter.split_once('=') {
+            Some((name, _)) if names.iter().any(|hidden| hidden == name) => format!("{name}=REDACTED"),
+            _ => parameter.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", shown.join("&"))
+}
+
+/// `HttpLoggingPolicy::LogRequest`: [`message`] with header names in lower case, hiding what `redaction` names.
+pub fn message_hiding(attempt: &Attempt<'_>, redaction: &NamedRedaction) -> String {
+    let headers = |headers: &[(String, String)]| -> Vec<(String, String)> {
+        headers
+            .iter()
+            .map(|(name, value)| {
+                let name = name.to_lowercase();
+                let hidden = redaction.headers.contains(&name);
+                (name, if hidden { "REDACTED".to_string() } else { value.clone() })
+            })
+            .collect()
+    };
+    let response = attempt.outcome.map(|response| Response {
+        headers: headers(&response.headers),
+        // a log entry has none of it
+        body: bytes::Bytes::new(),
+        ..response.clone()
+    });
+    message(
+        &Attempt {
+            url: &hide_query_parameters(attempt.url, &redaction.query_parameters),
+            headers: &headers(attempt.headers),
+            outcome: response.as_ref().map_err(|error| *error),
+            ..*attempt
+        },
+        false,
+    )
+}
+
 /// `HTTPLogType::ConstructLogMessage`, with `HTTPFSUtil::LogRequest`'s customer key redacted even where logs are not.
 pub fn message(attempt: &Attempt<'_>, redact: bool) -> String {
     let headers: Vec<(String, String)> = attempt
@@ -245,6 +300,17 @@ mod tests {
             log_url("https://user:pass@example.com/a?x=1", false),
             "https://user:pass@example.com/a?x=1"
         );
+    }
+
+    #[test]
+    fn named_query_parameters_are_hidden() {
+        let names = ["sig".to_string()];
+        assert_eq!(
+            hide_query_parameters("https://a/b?sv=1&sig=abc%3D&&flag&sigx=2", &names),
+            "https://a/b?sv=1&sig=REDACTED&flag&sigx=2"
+        );
+        assert_eq!(hide_query_parameters("https://a/b", &names), "https://a/b");
+        assert_eq!(hide_query_parameters("https://a/b?sig=1", &[]), "https://a/b?sig=1");
     }
 
     #[test]

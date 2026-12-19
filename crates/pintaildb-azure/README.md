@@ -48,8 +48,12 @@ directories, so a "directory" exists when some blob name starts with it; ADLS Ge
 them.
 
 **Listings feed the metadata cache.** The size, ETag and last-modified time a listing returns go into the opener's
-metadata cache, so opening each file a glob found sends no HEAD. An HTTP proxy is not supported: `azure_http_proxy`
-or a secret's `http_proxy` is an error when given.
+metadata cache, so opening each file a glob found sends no HEAD.
+
+**Requests go through a proxy and into the HTTP log as Azure's settings say.** `transport` in `account.rs` reads the
+secret's `http_proxy` or `azure_http_proxy` (else `HTTP_PROXY`), and gives the requests a `NamedRedaction`: the log
+hides the URL parameters and headers that `azure_http_logging_redact_*` name, and not what `redact_http_logs` says.
+Token requests use the proxy too, but for a managed identity's, and are never logged.
 
 ## Where to add things
 
