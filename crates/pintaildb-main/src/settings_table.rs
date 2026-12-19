@@ -886,7 +886,7 @@ pub(super) static SETTINGS: &[SettingDefinition] = &[
         default_value: Some("WINDOW"),
         enum_name: Some("WindowAggregationMode"),
         enum_values: &["WINDOW", "COMBINE", "SEPARATE"],
-        description: "For testing: which window function implementation is used: 'WINDOW', 'COMBINE' or 'SEPARATE'. Accepted for compatibility; has no effect.",
+        description: "For testing: how the frames of window functions are computed: 'SEPARATE' goes through the rows of each frame, 'WINDOW' and 'COMBINE' use an index over the rows.",
         is_debug: true,
         is_deprecated: false,
     },

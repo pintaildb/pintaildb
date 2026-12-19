@@ -3659,6 +3659,8 @@ impl ClientContext {
         pintaildb_core::execution::join_filter::set_in_filter_threshold(options.dynamic_or_filter_threshold);
         pintaildb_core::execution::join_filter::set_enabled(options.join_filter_pushdown);
         pintaildb_core::execution::set_streaming_windows(self.setting_text("enable_optimizer") != "false");
+        let window_mode = self.setting_text("debug_window_mode");
+        pintaildb_core::execution::set_naive_windows(window_mode.eq_ignore_ascii_case("separate"));
         if let Ok(threshold) = self.setting_text("approximate_join_order_threshold").parse() {
             options.approximate_join_order_threshold = threshold;
         }

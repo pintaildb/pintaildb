@@ -18,7 +18,7 @@ pub mod extras;
 pub mod generic;
 pub(crate) mod geometry;
 pub(crate) mod holistic;
-mod holistic_states;
+pub(crate) mod holistic_states;
 pub(crate) mod hyperloglog;
 // the whole of C++'s TDigest is ported; approx_quantile uses part of it
 pub mod geojson_copy;
