@@ -36,6 +36,10 @@
 - The first read of a remote Parquet file sends two requests fewer: the checks of its footer asked the server for the
   footer again, and now use what was already read. Over a slow connection, a query on a small file took about twice
   as long as it had to.
+- Filters on remote Parquet files send far fewer requests. A bloom filter is read with one request, also for an `IN`
+  list and again for `EXPLAIN ANALYZE`, where it took two for each value looked up. A filter that uses a file's page
+  index sends no request for the header of each page it reads: on a file of 11 MB that was about 400. `strlen` of a
+  column, `parquet_metadata`, `parquet_schema` and `parquet_file_metadata` no longer ask for the footer again.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
