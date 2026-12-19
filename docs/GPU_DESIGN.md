@@ -7,7 +7,8 @@ runs whole aggregates on the GPU with the CPU's results, and is slower than the 
 (§12.3). Step G3 is done (phase 752): on the laptop the GPU decodes the storage's blocks itself with kernels generated
 for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU's 8 threads, which meets its gate
 (§12.5). `gpu = 'auto'` sends queries there where it is expected to be faster (phase 757, §12.6), and
-the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8).
+the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8)
+and columns stored as runs (phase 781, §12.9).
 The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
@@ -531,7 +532,7 @@ How it works:
 - The storage says where values are and decodes nothing (`TableSource::packed_column`): per vector of 2048 rows a block,
   a byte, a width, a base and a delta. Constant, constant-delta, frame-of-reference and uncompressed integers, and the
   codes of `DICT_FSST` strings, are all `base + row * delta + packed[row]`, so the kernel has no branch on the mode.
-  Columns in other forms (RLE; deltas until phase 761, §12.7) and rows in memory are decoded by the CPU into shared
+  Columns in other forms (deltas until phase 761, §12.7; RLE until phase 781, §12.9) and rows in memory are decoded by the CPU into shared
   memory.
 - A string group, or an expression of one string column, is worked out by the CPU once per dictionary entry; the kernel
   looks codes up in that table. Zone maps skip row groups as they do for the CPU.
@@ -657,7 +658,7 @@ The whole corpus ran with `PINTAILDB_GPU=force` and with `off` (M1 Pro). 26 file
 text of a plan or what the CPU's scan counts. Three read damaged files on purpose and got another error: storage now checks
 the segments it describes and gives the CPU's errors, and a block that is not as its header says sends the query to the
 CPU, where it had counted as a failure of the GPU, after which `auto` would have left the GPU alone for the process. One
-(`recursive_cte_key_finalized_values`) passed in all 33 runs after that, and why it failed is not known.
+(`recursive_cte_key_finalized_values`) passed in all 33 runs after that; §12.9 has why.
 
 ### 12.8 Columns with NULLs (2026-12-19, phase 768)
 
@@ -700,8 +701,48 @@ CPU as much. `auto`'s rule no longer asks about NULLs, and is as it was otherwis
 
 With `PINTAILDB_GPU=force`, the corpus fails in 24 files more than with `off`: the 22 of §12.7 that check plans and counts, and
 two that read from the network and failed for that. It found one mistake on the way: `avg(x) EXPORT_STATE`, whose result is
-the state, was taken for an average. Still the CPU's to decode: RLE. Still the CPU's whole: `MIN`, `MAX`, averages of expressions,
+the state, was taken for an average. Still the CPU's to decode: RLE (until phase 781,
+§12.9). Still the CPU's whole: `MIN`, `MAX`, averages of expressions,
 sums of a column the statistics know no bounds of (nothing but NULLs, say), strings outside group keys.
 
 The test of this compares the GPU with the CPU after inserts, updates, deletes and a checkpoint, and found a bug of the
 CPU's: after some checkpoints its filtered scan lost rows. The fix is work of its own, on `main`.
+
+### 12.9 Columns stored as runs (2026-12-19, phase 781)
+
+An `RLE` segment has the value of each run of equal rows once, and after them how many rows each run has, in 16 bits. The
+GPU's threads each take rows 256 apart, so none can walk the runs. What tells a thread its row's run is made by the CPU:
+
+- **For every 32 rows, 8 bytes** (`PackedRuns`): a bit for each row that starts a run, and how many runs start before them.
+  A row's run is that number plus the bits up to its own: one load and one count of bits, whatever the length of the
+  runs (`run` in `pintaildb-gpu/src/scan.rs`). The CPU writes them from the lengths alone (`rle_runs`), on all threads.
+- **The values stay in their block**, where the GPU reads the one at that place as it reads any packed value. They have no
+  sign there, so those of a narrow type with values below 0 are copied, widened: one a run.
+- The kernel's loop is as it was, and kernels of batches without runs are the same as before.
+
+A table of the 60 million rows of `lineitem` at SF10, sorted by `l_shipdate`, `l_discount`, `l_linenumber` and `l_quantity`.
+All four are `RLE`, `l_quantity` with short runs, and `neg` is a small integer made of `l_discount` with values below 0.
+Milliseconds, medians of 3 shells each in turn (one thread: one shell), load 7 to 10. "Before" is phase 768 with `force`:
+
+| Query | CPU, 8 threads | before | now | CPU, 1 thread | before | now |
+|---|---|---|---|---|---|---|
+| Q6 (a year of the seven, by zone maps) | 5 | 23 | 5 | 22 | 73 | 7 |
+| Q6 without the dates | 20 | 99 | 13 | 120 | 346 | 32 |
+| Q1 | 102 | 142 | 38 | 628 | 465 | 41 |
+| sum of `l_discount` | 6 | 37 | 5 | 45 | 91 | 5 |
+| sum of `l_quantity` | 18 | 56 | 7 | 121 | 220 | 24 |
+| sum of `neg` | 7 | 28 | 5 | 42 | 82 | 6 |
+| by `l_linenumber`, count and sum | 63 | 97 | 10 | 429 | 332 | 28 |
+| count with two filters | 23 | 92 | 10 | 149 | 327 | 27 |
+
+`auto` used to leave these to the CPU, and takes them now. Where the CPU takes 5 ms there is nothing to win. With short
+runs the CPU's part shows: 24 ms on one thread, and 7 on eight. Without runs nothing changed
+(§12.8's queries, two builds in turn).
+
+Left to the CPU to decode: segments that end within a vector, runs of no rows, narrow integers below 0 that are not
+compressed, and types the GPU does not read.
+
+With `PINTAILDB_GPU=force` the corpus fails in 25 files more than with `off`: the 22 of §12.7, and three for time, on a laptop
+busy with other builds, which pass alone. One of them is `recursive_cte_key_finalized_values`, whose queries may take 10
+seconds: a recursive query of thousands of steps has an aggregate of a few rows in each, and `force` sends every one to the
+GPU, at about 2 ms (a thousand of them: 2 s, instead of 15 ms). `auto` leaves them to the CPU.

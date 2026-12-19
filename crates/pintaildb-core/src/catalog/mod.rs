@@ -246,6 +246,19 @@ pub struct PackedVector {
     pub running: bool,
     /// which of the dictionaries its values are places in
     pub dictionary: usize,
+    /// of values stored once for a run of rows: where each run starts. Then what is packed are the runs' values, and the
+    /// value of a row is that of its run
+    pub runs: Option<PackedRuns>,
+}
+
+/// Which run each row of a vector is in: for every 32 rows, from byte `byte` of [`PackedColumn::made`] on, a word whose
+/// low 32 bits have one set for each row that starts a run, and whose high 32 say how many runs start before them, from
+/// the first run whose value is packed on.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedRuns {
+    pub byte: usize,
+    /// how many runs have a value there
+    pub values: u32,
 }
 
 impl PackedVector {

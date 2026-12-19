@@ -5,7 +5,8 @@
 //! its bit-packed values are in a storage block and what to add to them. Every encoding the GPU reads is the same
 //! formula, `base + row * delta + packed[row]`, with no bits for constants and no delta for most, so the kernel has no
 //! branch on it. Values stored as differences to the value before are the same formula with the sum of the packed values
-//! up to the row's instead of the row's own ([`Running`]). Strings of a small dictionary are their packed codes looked up in a table.
+//! up to the row's instead of the row's own ([`Running`]). Of values stored once for a run of rows, a row takes the packed
+//! value of its run, which a bitmap of where runs start tells ([`Tile::runs`]). Strings of a small dictionary are their packed codes looked up in a table.
 //!
 //! Two ways to add a row to its group. With few sums in all, every thread keeps those of all groups and adds the row to
 //! each group under a mask. With more, they no longer fit its registers, and the kernel gets many times slower at once
@@ -66,6 +67,8 @@ pub struct Shape {
     pub delta: Vec<bool>,
     /// per column, what its tiles of differences need
     pub running: Vec<Running>,
+    /// per column, whether a tile has runs
+    pub runs: Vec<bool>,
 }
 
 impl Shape {
@@ -76,6 +79,7 @@ impl Shape {
             wide: vec![false; columns],
             delta: vec![false; columns],
             running: vec![Running::No; columns],
+            runs: vec![false; columns],
         }
     }
 
@@ -96,7 +100,11 @@ impl Shape {
 
     /// Makes it one for the tiles of `other` too. The kernel of a shape also runs batches that need less of it.
     pub fn add(&mut self, other: &Shape) {
-        for (own, other) in [(&mut self.wide, &other.wide), (&mut self.delta, &other.delta)] {
+        for (own, other) in [
+            (&mut self.wide, &other.wide),
+            (&mut self.delta, &other.delta),
+            (&mut self.runs, &other.runs),
+        ] {
             for (own, other) in own.iter_mut().zip(other) {
                 *own |= other;
             }
@@ -139,10 +147,13 @@ pub(crate) struct Tile {
     pub delta: i64,
     pub bits: u32,
     pub first: u32,
-    /// of a lookup, where its table starts
+    /// of a lookup, where its table starts; with `runs`, the last of the packed values
     pub table: u32,
     /// 0 or 1
     pub running: u32,
+    /// 0, or where words say which run each row is in, whose packed value it has: two for every 32 rows, a bit for each
+    /// that starts a run and how many runs start before them
+    pub runs: u64,
 }
 
 impl ScanQuery {
@@ -233,7 +244,8 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
 
 const HEAD: &str = "#include <metal_stdlib>
 using namespace metal;
-struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint running; };
+struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint running;
+    device const uint2 *runs; };
 static inline ulong narrow(Tile t, uint i) {
     uint at = t.first + i * t.bits, shift = at & 31;
     device const uint *p = t.data + (at >> 5);
@@ -249,12 +261,26 @@ static inline ulong wide(Tile t, uint i) {
     if (shift + t.bits > 64) x |= ulong(p[2]) << (64 - shift);
     return t.bits < 64 ? x & ((1ul << t.bits) - 1) : x;
 }
+static inline uint run(Tile t, uint i) {
+    if (t.runs == nullptr) return i;
+    uint2 word = t.runs[i >> 5];
+    return min(word.y + popcount(word.x << (31 - (i & 31))) - 1, t.table);
+}
 static inline ulong upto(ulong x) {
     return ulong(simd_prefix_inclusive_sum(uint(x) & 0x3FFFFFu))
         + (ulong(simd_prefix_inclusive_sum(uint(x >> 22) & 0x1FFFFFu)) << 22)
         + (ulong(simd_prefix_inclusive_sum(uint(x >> 43))) << 43);
 }
 ";
+
+/// Which of the packed values of column `c` row `i` has.
+fn place_of_row(shape: &Shape, c: usize) -> String {
+    if shape.runs[c] {
+        format!("run(t{c}, i)")
+    } else {
+        "i".into()
+    }
+}
 
 /// SIMD groups of a threadgroup.
 const SIMDS: usize = THREADS / LANES;
@@ -291,10 +317,11 @@ fn running_head(s: &mut String, shape: &Shape, running: &[usize]) {
         };
         let _ = writeln!(
             s,
-            "            {0} d{c} = live ? {0}({unpack}(t{c}, i)) : 0;
+            "            {0} d{c} = live ? {0}({unpack}(t{c}, {1})) : 0;
             {0} sum{c} = carry{c} + {prefix}(d{c}); carry{c} = {last};
             ulong r{c} = t{c}.running ? ulong(sum{c}) : ulong(d{c});",
-            word(c)
+            word(c),
+            place_of_row(shape, c)
         );
     }
 }
@@ -313,12 +340,17 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         || shape.wide.len() != n
         || shape.delta.len() != n
         || shape.running.len() != n
+        || shape.runs.len() != n
     {
         return Err("a shape of another query".into());
     }
     let running: Vec<usize> = (0..n).filter(|&c| shape.running[c] != Running::No).collect();
     if running.iter().any(|&c| query.lookup[c]) {
         return Err("codes stored as differences".into());
+    }
+    if (0..n).any(|c| shape.runs[c] && query.lookup[c]) {
+        // their tile has one place for where the table starts and how many runs there are
+        return Err("codes stored as runs".into());
     }
     let groups = shape.groups();
     let per_group = query.per_group();
@@ -393,10 +425,11 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     }
     for c in 0..n {
         let unpack = if shape.wide[c] { "wide" } else { "narrow" };
+        let at = place_of_row(shape, c);
         if query.lookup[c] {
             let _ = writeln!(
                 s,
-                "            ulong c{c} = ulong(tables[t{c}.table + uint({unpack}(t{c}, i))]);"
+                "            ulong c{c} = ulong(tables[t{c}.table + uint({unpack}(t{c}, {at}))]);"
             );
         } else {
             let delta = if shape.delta[c] {
@@ -405,7 +438,7 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
                 String::new()
             };
             let packed = match shape.running[c] {
-                Running::No => format!("{unpack}(t{c}, i)"),
+                Running::No => format!("{unpack}(t{c}, {at})"),
                 // `running_head` has it
                 _ => format!("r{c}"),
             };

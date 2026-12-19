@@ -196,3 +196,108 @@ fn values_outside_their_block_are_refused() {
     );
     assert!(batch.vector(VECTOR_ROWS + 1).is_err());
 }
+
+/// Columns stored as runs, of every width, beside packed ones and ones of differences, and in some vectors only.
+#[test]
+fn runs_give_each_row_the_value_of_its_run() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0x1234_5678_9ABC_DEF1);
+    use Op::{Column, Constant, Lt, Mul};
+    for bits in [8u32, 16, 32, 64] {
+        for longest in [1u64, 5, 40, 3000] {
+            let groups = if longest == 5 { 40 } else { 2 };
+            let query = ScanQuery {
+                columns: 3,
+                lookup: vec![false; 3],
+                filter: Some(Program(vec![Column(1), Constant(200), Lt])),
+                keys: vec![Program(vec![Column(2)])],
+                sums: vec![Program(vec![Column(0)]), Program(vec![Column(0), Column(1), Mul])],
+            };
+            let mut batch = Batch::new(3);
+            let mut rows = Vec::new();
+            // the runs of a segment of five vectors go on from one vector to the next
+            let counts = [VECTOR_ROWS, VECTOR_ROWS, VECTOR_ROWS, VECTOR_ROWS, 333];
+            let total: usize = counts.iter().sum();
+            let mask = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+            let (mut values, mut words, mut of_row) = (Vec::new(), vec![0i64; total.div_ceil(32)], Vec::new());
+            while of_row.len() < total {
+                let value = random.next() & mask;
+                let row = of_row.len();
+                words[row / 32] |= 1 << (row % 32);
+                let run = (random.next() % longest + 1) as usize;
+                of_row.extend(std::iter::repeat_n(value, run.min(total - row)));
+                values.push(value);
+            }
+            let mut before = 0;
+            for word in &mut words {
+                let starts = i64::from(word.count_ones());
+                *word |= before << 32;
+                before += starts;
+            }
+            let mut block = vec![0xA5u8; (random.next() % 9) as usize];
+            let at = block.len();
+            block.extend(pack(&values, bits));
+            let block = Arc::new(block);
+            let place = scanner.block(&mut batch, &block).unwrap();
+            let words = scanner.values(&mut batch, &words).unwrap();
+            let differences = longest == 40;
+            let mut first = 0;
+            for (v, count) in counts.into_iter().enumerate() {
+                let keys: Vec<u64> = (0..count).map(|_| random.next() % groups).collect();
+                let other: Vec<u64> = (0..count).map(|_| random.next() % 256).collect();
+                let keys_block = Arc::new(pack(&keys, 8));
+                let other_block = Arc::new(pack(&other, 8));
+                let keys_at = scanner.block(&mut batch, &keys_block).unwrap();
+                let other_at = scanner.block(&mut batch, &other_block).unwrap();
+                batch.vector(count).unwrap();
+                // the column is not of runs in one of the vectors
+                let packed = v == 2;
+                if packed {
+                    let values: Vec<i64> = of_row[first..first + count].iter().map(|&v| v as i64).collect();
+                    let place = scanner.values(&mut batch, &values).unwrap();
+                    batch.tile(Some(place), 0, 64, 0, 0, false, 0).unwrap();
+                } else {
+                    batch
+                        .runs((place, at), bits, values.len() as u32, (words, first / 32 * 8))
+                        .unwrap();
+                }
+                batch.tile(Some(other_at), 0, 8, 0, 0, differences, 0).unwrap();
+                batch.tile(Some(keys_at), 0, 8, 0, 0, false, 0).unwrap();
+                let mut sum = 0;
+                for row in 0..count {
+                    sum += other[row] as i64;
+                    let other = if differences { sum } else { other[row] as i64 };
+                    rows.push(vec![of_row[first + row] as i64, other, keys[row] as i64]);
+                }
+                first += count;
+            }
+            let dims = [groups as u32];
+            let mut shape = Shape::new(3);
+            shape.dims = dims.to_vec();
+            let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
+            let low = |sums: &[i128]| sums.iter().map(|&s| s as i64).collect::<Vec<_>>();
+            let expected = reference(&query, &dims, &rows);
+            assert_eq!(low(&got), low(&expected), "{bits} bits, runs of up to {longest}");
+        }
+    }
+}
+
+#[test]
+fn runs_outside_their_block_are_refused() {
+    let Some(gpu) = Gpu::get() else { return };
+    let mut batch = Batch::new(1);
+    let block = Arc::new(vec![0u8; 40]);
+    let place = gpu.scanner().block(&mut batch, &block).unwrap();
+    batch.vector(100).unwrap();
+    assert!(
+        batch.runs((place, 4), 32, 10, (place, 0)).is_err(),
+        "a value past the end"
+    );
+    assert!(
+        batch.runs((place, 0), 32, 10, (place, 16)).is_err(),
+        "words past the end"
+    );
+    assert!(batch.runs((place, 0), 32, 0, (place, 0)).is_err(), "no values");
+    batch.runs((place, 0), 32, 10, (place, 8)).unwrap();
+}

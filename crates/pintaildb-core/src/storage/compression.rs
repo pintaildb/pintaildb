@@ -238,6 +238,43 @@ fn fill_value(out: &mut [u8], value: &[u8]) {
     }
 }
 
+/// How an RLE segment of `count` rows has its runs: where in it their values are, one after another, and words that say
+/// which run a row is in ([`crate::catalog::PackedRuns`]). `None` for a run of no rows, which those cannot say.
+pub fn rle_runs(segment: &[u8], count: usize, width: usize) -> Result<Option<(Range<usize>, Vec<i64>)>> {
+    let counts_at = u64_at(segment, 0, "the header of an RLE segment")? as usize;
+    if counts_at < RLE_HEADER_SIZE || counts_at > segment.len() {
+        return Err(corrupted("Corrupted RLE segment: rle_count_offset is corrupted"));
+    }
+    let entries = (counts_at - RLE_HEADER_SIZE) / width;
+    let mut words = vec![0i64; count.div_ceil(32)];
+    let (mut row, mut runs) = (0, 0);
+    for run in segment[counts_at..].as_chunks::<2>().0.iter().take(entries) {
+        if row >= count {
+            break;
+        }
+        let run = usize::from(u16::from_le_bytes(*run));
+        if run == 0 {
+            return Ok(None);
+        }
+        words[row / 32] |= 1 << (row % 32);
+        row += run;
+        runs += 1;
+    }
+    if row < count {
+        return Err(uncovered_rows());
+    }
+    if row > count {
+        return Err(corrupt("an RLE run exceeds the rows of the segment"));
+    }
+    let mut before = 0i64;
+    for word in &mut words {
+        let starts = i64::from(word.count_ones());
+        *word |= before << 32;
+        before += starts;
+    }
+    Ok(Some((RLE_HEADER_SIZE..RLE_HEADER_SIZE + runs * width, words)))
+}
+
 /// `RLEScanState`: the rows of an RLE segment read a vector at a time, from the run the last ones ended in.
 pub struct RleSegment {
     block: std::sync::Arc<Vec<u8>>,
@@ -4101,6 +4138,36 @@ mod tests {
         assert_eq!(decoder.size, 20);
         assert_eq!(decoder.decompress(&[0, 1, 255, b'z']).unwrap(), b"abcz");
         assert!(decoder.decompress(&[255]).is_err());
+    }
+
+    /// The words of an RLE segment lead each row to the value the scan gives it.
+    #[test]
+    fn rle_runs_say_which_run_a_row_is_in() {
+        let lengths: [fn(usize) -> u16; 4] = [|_| 1, |i| (i * 7919 % 50) as u16 + 1, |i| 32 << (i % 3), |_| 65535];
+        for length in lengths {
+            let counts: Vec<u16> = (0..700).map(length).collect();
+            let rows: usize = counts.iter().map(|&c| usize::from(c)).sum();
+            let mut segment = (8 + 700 * 4u64).to_le_bytes().to_vec();
+            segment.extend((0..700i32).flat_map(|i| (i * 31 - 900).to_le_bytes()));
+            segment.extend(counts.iter().flat_map(|c| c.to_le_bytes()));
+            let mut scanned = Vec::new();
+            scan_rle(&segment, rows, 4, &mut scanned).unwrap();
+            let (values, words) = rle_runs(&segment, rows, 4).unwrap().unwrap();
+            assert_eq!((values.clone(), words.len()), (8..8 + 700 * 4, rows.div_ceil(32)));
+            let values = segment[values].as_chunks::<4>().0;
+            for (row, value) in scanned.as_chunks::<4>().0.iter().enumerate() {
+                let word = words[row / 32] as u64;
+                let starts = (word as u32) << (31 - row % 32);
+                let run = (word >> 32) as usize + starts.count_ones() as usize - 1;
+                assert_eq!(values[run], *value, "row {row}");
+            }
+            // as the scan, it ignores runs after the last row
+            let past = counts[699] > 1;
+            assert_eq!(rle_runs(&segment, rows - 1, 4).is_err(), past, "a run past the rows");
+            assert!(rle_runs(&segment, rows + 1, 4).is_err(), "rows past the runs");
+        }
+        let empty = [&12u64.to_le_bytes()[..], &[0; 4], &[0; 2]].concat();
+        assert!(rle_runs(&empty, 1, 4).unwrap().is_none(), "a run of no rows");
     }
 
     #[test]

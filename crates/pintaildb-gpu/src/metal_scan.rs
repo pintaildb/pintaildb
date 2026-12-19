@@ -147,7 +147,40 @@ impl Batch {
             first,
             table,
             running: u32::from(running),
+            runs: 0,
         });
+        Ok(())
+    }
+
+    /// The next column of the vector, as [`Self::tile`], where a row has the value of its run: `values` values of `bits`
+    /// bits, packed from byte `byte` of `place` on, and from byte `runs_byte` of `runs` on, 8 bytes for every 32 rows: a
+    /// bit for each that starts a run, then as 32 bits how many runs start before them, from the first value on. Rows
+    /// that lead past the last value get that.
+    pub fn runs(
+        &mut self,
+        (place, byte): (Place, usize),
+        bits: u32,
+        values: u32,
+        (runs, runs_byte): (Place, usize),
+    ) -> Result<()> {
+        let rows = *self.rows.last().ok_or("a tile before any vector")? as usize;
+        let end = byte + (values as usize * bits as usize).div_ceil(8);
+        if values == 0 || bits == 0 || end > place.bytes {
+            return Err(format!("{values} values of runs to byte {end} of {}", place.bytes));
+        }
+        let end = runs_byte + rows.div_ceil(32) * 8;
+        if end > runs.bytes || !runs_byte.is_multiple_of(8) {
+            return Err(format!("runs to byte {end} of {}", runs.bytes));
+        }
+        let column = self.tiles.len() % self.columns();
+        self.tile(None, 0, 0, 0, 0, false, values - 1)?;
+        let tile = self.tiles.last_mut().ok_or("no tile")?;
+        let address = place.address + byte as u64;
+        (tile.address, tile.first) = (address & !3, (address & 3) as u32 * 8);
+        tile.bits = bits;
+        tile.runs = runs.address + runs_byte as u64;
+        self.shape.add_tile(column, bits, 0, false);
+        self.shape.runs[column] = true;
         Ok(())
     }
 

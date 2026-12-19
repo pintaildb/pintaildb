@@ -7,7 +7,8 @@
 //! integers, decimals and dates, and groups of a string column, or of any expression of one, by its dictionary.
 //!
 //! Running it, the CPU walks the row groups the zone maps leave and tells the GPU for each vector of each column where
-//! its packed values are ([`crate::catalog::PackedVector`]). Columns stored in a way the GPU does not read (RLE, for one)
+//! its packed values are ([`crate::catalog::PackedVector`]). Of a column stored as runs of
+//! equal values it reads the runs' lengths, and tells the GPU where they start. Columns stored in a way the GPU does not read
 //! and rows in memory are decoded by the CPU into memory the GPU shares. A batch of row groups goes to the GPU while
 //! the CPU gathers the next.
 //!
@@ -1091,6 +1092,15 @@ impl GpuScanPlan {
                             PackedVector::MADE => *made,
                             block => Some(places[block]),
                         };
+                        if let Some(runs) = at.runs {
+                            let values = place.zip(Some(at.byte));
+                            let (Some(values), Some(made)) = (values, *made) else {
+                                return Err(internal("runs that are nowhere").into());
+                            };
+                            let tile = batch.runs(values, at.bits, runs.values, (made, runs.byte));
+                            tile.map_err(|_| Stop::Unfit("a block is not as its header says"))?;
+                            continue;
+                        }
                         let table = tables.get(at.dictionary).copied().unwrap_or(0);
                         batch.tile(place, at.byte, at.bits, at.base, at.delta, at.running, table)
                     }

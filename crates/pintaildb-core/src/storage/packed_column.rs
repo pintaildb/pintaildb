@@ -9,12 +9,12 @@ use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 
 use super::buffer_manager::BufferManager;
 use super::compression::{
-    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_DICT_FSST, COMPRESSION_EMPTY, COMPRESSION_ROARING,
-    COMPRESSION_UNCOMPRESSED, ValidityBits, ValidityRows, dict_fsst_codes, packed_vectors, scan_roaring,
-    uncompressed_values, validity_words,
+    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_DICT_FSST, COMPRESSION_EMPTY, COMPRESSION_RLE,
+    COMPRESSION_ROARING, COMPRESSION_UNCOMPRESSED, ValidityBits, ValidityRows, dict_fsst_codes, packed_vectors,
+    rle_runs, scan_roaring, uncompressed_values, validity_words,
 };
 use super::table_data::{DataPointer, PersistentColumn, scan_validity_column, segment};
-use crate::catalog::{PackedColumn, PackedVector};
+use crate::catalog::{PackedColumn, PackedRuns, PackedVector};
 
 /// The width of integers of `physical` in bytes, and whether they have a sign; `None` for other types, and for those
 /// whose values do not fit 64 bits with a sign.
@@ -156,6 +156,11 @@ pub(super) fn packed_column(
         nulls: nulls(column) || nulls(validity),
         ..PackedColumn::default()
     };
+    // packed values have no sign
+    let no_sign = |pointer: &DataPointer, width: usize, signed: bool| {
+        let positive = |min: &[u8; 16]| bound(min, width, signed) >= 0;
+        width == 8 || !signed || pointer.statistics.min.as_ref().is_some_and(positive)
+    };
     for pointer in &column.pointers {
         let vectors = pointer.tuple_count.div_ceil(STANDARD_VECTOR_SIZE);
         // a vector's rows are a multiple of 8, so that each starts on a byte
@@ -175,9 +180,7 @@ pub(super) fn packed_column(
                 packed.vectors.extend(std::iter::repeat_n(vector, vectors));
             }
             (COMPRESSION_UNCOMPRESSED, Some((width, signed))) => {
-                // packed values have no sign
-                let negative = |min: &[u8; 16]| bound(min, width, signed) < 0;
-                if width < 8 && signed && pointer.statistics.min.as_ref().is_none_or(negative) {
+                if !no_sign(pointer, width, signed) {
                     return Ok(None);
                 }
                 let data = segment(buffer, pointer)?;
@@ -204,6 +207,38 @@ pub(super) fn packed_column(
                     block,
                     byte: pointer.offset + vector.byte,
                     ..vector
+                }));
+            }
+            (COMPRESSION_RLE, Some((width, signed))) => {
+                let data = segment(buffer, pointer)?;
+                let stored = data.get(pointer.offset..).unwrap_or_default();
+                let Some((values, words)) = rle_runs(stored, pointer.tuple_count, width)? else {
+                    return Ok(None);
+                };
+                let runs = (values.len() / width) as u32;
+                let starts = packed.made.len() * 8;
+                packed.made.extend(words);
+                let (block, byte, bits) = if no_sign(pointer, width, signed) {
+                    (packed.hold(data), pointer.offset + values.start, 8 * width as u32)
+                } else {
+                    // few, as there is one a run
+                    let byte = packed.made.len() * 8;
+                    packed.made.extend(stored[values].chunks_exact(width).map(|value| {
+                        let mut wide = [0u8; 16];
+                        wide[..width].copy_from_slice(value);
+                        bound(&wide, width, signed)
+                    }));
+                    (PackedVector::MADE, byte, 64)
+                };
+                packed.vectors.extend((0..vectors).map(|v| PackedVector {
+                    block,
+                    byte,
+                    bits,
+                    runs: Some(PackedRuns {
+                        byte: starts + v * STANDARD_VECTOR_SIZE / 32 * 8,
+                        values: runs,
+                    }),
+                    ..PackedVector::default()
                 }));
             }
             (COMPRESSION_DICT_FSST, None) => {

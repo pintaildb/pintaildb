@@ -215,7 +215,8 @@ fn auto_picks_the_gpu_where_it_is_faster() {
             "CREATE TABLE big AS SELECT i, (hash(i) % 5000)::INTEGER AS v, \
                  CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END AS s, \
                  CASE WHEN i = 77 THEN NULL ELSE (hash(i) % 900)::INTEGER END AS n, \
-                 (i + (i * 7919) % 3)::BIGINT AS d, (hash(i // 50) % 1000)::INTEGER AS runs \
+                 (i + (i * 7919) % 3)::BIGINT AS d, (hash(i // 50) % 1000)::INTEGER AS runs, \
+                 'name ' || (hash(i) % 1000) AS names \
              FROM range(5000000) r(i)",
             "CREATE TABLE small AS SELECT * FROM big LIMIT 1000000",
             "CHECKPOINT",
@@ -229,8 +230,8 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         return;
     }
     let planned = |context: &mut ClientContext, sql: &str| explain(context, sql).contains("Gpu Scan Aggregate");
-    // `d` is stored as differences, which the GPU adds up itself, and `n` has a NULL
-    let sql = "SELECT s, sum(v * 2), sum(d), sum(n), count(n), count(*) FROM big WHERE v < 4000 GROUP BY s";
+    // `d` is stored as differences and `runs` as runs, which the GPU decodes itself, and `n` has a NULL
+    let sql = "SELECT s, sum(v * 2), sum(d), sum(runs), sum(n), count(n), count(*) FROM big WHERE v < 4000 GROUP BY s";
     let cpu = {
         gpu(&mut context, "off");
         rows(&mut context, sql)
@@ -253,12 +254,12 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     assert!(analyzed.contains("GPU Time"), "{analyzed}");
     // another constant is the same kernel
     assert!(planned(&mut context, &sql.replace("4000", "3999")));
-    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, and a column stored as
-    // runs, which the CPU would have to decode
+    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, and strings of too many
+    // values for their dictionary
     for sql in [
         "SELECT sum(v) FROM small",
         "SELECT sum(v) FROM big WHERE i < 1000000",
-        "SELECT sum(runs) FROM big",
+        "SELECT names, count(*) FROM big GROUP BY names",
     ] {
         for _ in 0..5 {
             assert!(!planned(&mut context, sql), "{sql}");
@@ -267,7 +268,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     }
     // rows after the file's are the CPU's to decode, the rest still the GPU's
     context
-        .query("INSERT INTO big VALUES (5000000, 1, 'a', NULL, 1, 1)")
+        .query("INSERT INTO big VALUES (5000000, 1, 'a', NULL, 1, 1, 'b')")
         .unwrap();
     gpu(&mut context, "off");
     let cpu = rows(&mut context, sql);
@@ -427,6 +428,92 @@ fn gpu_reads_nulls() {
             expected = on_cpu(&mut context);
         }
         check(&mut context, change == "CHECKPOINT", &expected);
+    }
+    drop(context);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Columns stored as runs: every type, with values below 0 and without, long runs and short ones, with NULLs, as what is
+/// added up, filtered by and grouped by.
+#[cfg(target_os = "macos")]
+#[test]
+fn gpu_reads_runs() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-runs-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let columns = [
+        ("tiny", "(hash(i // 7) % 200)::INTEGER - 100", "TINYINT"),
+        ("utiny", "hash(i // 9) % 256", "UTINYINT"),
+        ("small", "(hash(i // 40) % 60000)::INTEGER - 30000", "SMALLINT"),
+        ("usmall", "hash(i // 33) % 65536", "USMALLINT"),
+        ("int", "(hash(i // 100) % 4000000000)::BIGINT - 2000000000", "INTEGER"),
+        ("uint", "hash(i // 3000) % 4294967296", "UINTEGER"),
+        ("pos", "hash(i // 11) % 1000000", "INTEGER"),
+        (
+            "big",
+            "(hash(i // 25) % 4000000000000)::BIGINT - 2000000000000",
+            "BIGINT",
+        ),
+        ("long", "hash(i // 100000) % 1000000000000", "BIGINT"),
+        ("money", "(hash(i // 60) % 100000)::INTEGER - 50000", "DECIMAL(9,2)"),
+        ("day", "DATE '1960-01-01' + (hash(i // 80) % 9000)::INTEGER", "DATE"),
+        (
+            "gap",
+            "CASE WHEN hash(i // 30) % 5 = 0 THEN NULL ELSE hash(i // 30) % 900 END",
+            "INTEGER",
+        ),
+        ("g", "hash(i // 200) % 6", "SMALLINT"),
+        ("plain", "hash(i) % 1000", "INTEGER"),
+    ];
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        context.query("SET force_compression = 'rle'").unwrap();
+        let list: Vec<String> = columns
+            .map(|(name, value, ty)| format!("({value})::{ty} AS {name}"))
+            .into();
+        let sql = format!(
+            "CREATE TABLE t AS SELECT i, {} FROM range(400777) r(i)",
+            list.join(", ")
+        );
+        context.query(&sql).unwrap();
+        context.query("CHECKPOINT").unwrap();
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let stored = rows(
+        &mut context,
+        "SELECT DISTINCT column_name FROM pragma_storage_info('t') WHERE compression = 'RLE'",
+    );
+    assert!(stored.len() >= columns.len() - 1, "stored as runs: {stored:?}");
+    let mut queries: Vec<String> = columns
+        .iter()
+        .filter(|(name, ..)| *name != "day")
+        .map(|(name, ..)| format!("SELECT sum({name}::BIGINT), count({name}) FROM t WHERE plain < 900"))
+        .collect();
+    queries.extend(
+        [
+            "SELECT count(*), sum(plain) FROM t WHERE day < DATE '1965-01-01' AND small > -5000",
+            "SELECT count(*), sum(gap) FROM t WHERE tiny < 0 OR gap IS NULL",
+            "SELECT g, count(*), sum(money), avg(gap), sum(plain * pos) FROM t GROUP BY g",
+            "SELECT g, sum(i), sum(big) FROM t WHERE utiny >= 128 GROUP BY g",
+        ]
+        .map(String::from),
+    );
+    for changed in [false, true] {
+        if changed {
+            context.query("DELETE FROM t WHERE i BETWEEN 5000 AND 5500").unwrap();
+            context.query("UPDATE t SET pos = 5 WHERE i = 200000").unwrap();
+        }
+        let mut on_gpu = 0;
+        for sql in &queries {
+            gpu(&mut context, "off");
+            let cpu = rows(&mut context, sql);
+            gpu(&mut context, "force");
+            assert_eq!(rows(&mut context, sql), cpu, "{sql}");
+            on_gpu += usize::from(explain(&mut context, &format!("ANALYZE {sql}")).contains("GPU Time"));
+        }
+        if gpu_name().is_ok() && !changed {
+            assert!(on_gpu > queries.len() / 2, "{on_gpu} of {} on the GPU", queries.len());
+        }
+        println!("{on_gpu} of {} on the GPU", queries.len());
     }
     drop(context);
     let _ = std::fs::remove_file(&path);
