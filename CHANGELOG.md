@@ -139,6 +139,9 @@
 - `min` and `max` of texts keep those of up to 30 bytes without an allocation for each group in each thread, and the
   first longer one of each group in an allocation for many: with many groups on several threads, these took most of the
   time (phase 817).
+- Joins that spill to disk copy the strings of the build rows they keep once instead of twice, and the rows a join gives
+  are listed without growing the lists for each vector. `strlen` and `octet_length` read the lengths of a whole column
+  from its strings' headers (phase 826).
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
   TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).

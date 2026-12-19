@@ -1428,14 +1428,14 @@ impl JoinBuild {
         );
     }
 
-    /// The build rows listed in `rows`, as a chunk of their own.
-    fn rows_of(&self, rows: &[u32]) -> DataChunk {
+    /// The build rows listed in `rows`, as a chunk of their own with room for `room` rows.
+    fn rows_of(&self, rows: &[u32], room: usize) -> DataChunk {
         let sel = SelectionVector::from_vec(rows.to_vec());
         let columns = self
             .columns
             .iter()
             .map(|source| {
-                let mut column = Vector::new(source.logical_type().clone(), rows.len().max(1));
+                let mut column = Vector::new(source.logical_type().clone(), room.max(rows.len()).max(1));
                 column.copy_from(source, &sel, rows.len(), 0, StringCopy::Deep);
                 column
             })
@@ -2899,7 +2899,7 @@ impl PhysicalJoin {
             let keys = std::mem::take(&mut build.keys[partition]);
             let rows = keys.rows;
             for part in rows.chunks(STANDARD_VECTOR_SIZE) {
-                spill.build.write(partition, &build.rows_of(part))?;
+                spill.build.write(partition, &build.rows_of(part, part.len()))?;
             }
             for &row in &rows {
                 dead[row as usize] = true;
@@ -2918,15 +2918,11 @@ impl PhysicalJoin {
             new_row[old as usize] = new as u32;
         }
         let old_count = build.count;
-        let mut columns = build.rows_of(&live).columns().to_vec();
-        for column in &mut columns {
-            // more rows come in after these
-            let mut grown = Vector::new(column.logical_type().clone(), live.len().max(STANDARD_VECTOR_SIZE));
-            let sel = SelectionVector::from_vec((0..live.len() as u32).collect());
-            grown.copy_from(column, &sel, live.len(), 0, StringCopy::Deep);
-            *column = grown;
-        }
-        build.columns = columns;
+        // more rows come in after these
+        build.columns = build
+            .rows_of(&live, live.len().max(STANDARD_VECTOR_SIZE))
+            .columns()
+            .to_vec();
         build.count = live.len();
         for keys in &mut build.keys {
             for row in keys.rows.iter_mut() {
@@ -3594,32 +3590,41 @@ impl PhysicalJoin {
         &self,
         build: &FinishedBuild,
         input: &DataChunk,
-        keys: Vec<Option<JoinKey>>,
+        mut keys: Vec<Option<JoinKey>>,
         kept: &mut Option<DataChunk>,
         nulls: &mut Vec<bool>,
     ) -> Result<Vec<Option<JoinKey>>> {
         let spill = self.spill.as_ref().expect("spilled partitions come from spilling");
-        let mut deferred: Vec<Vec<u32>> = vec![Vec::new(); PARTITIONS];
-        let mut stay = Vec::new();
-        let mut stay_keys = Vec::new();
-        for (row, key) in keys.into_iter().enumerate() {
-            match key {
-                Some(key) if build.spilled[partition_of(&key)] => deferred[partition_of(&key)].push(row as u32),
-                key => {
-                    stay.push(row as u32);
-                    stay_keys.push(key);
+        // the spilled partition of each row, `PARTITIONS` for a row that stays, and how many rows each has
+        let mut counts = [0; PARTITIONS + 1];
+        let places: Vec<usize> = keys
+            .iter()
+            .map(|key| {
+                let place = match key {
+                    Some(key) => Some(partition_of(key)).filter(|&partition| build.spilled[partition]),
+                    None => None,
                 }
-            }
+                .unwrap_or(PARTITIONS);
+                counts[place] += 1;
+                place
+            })
+            .collect();
+        if counts[PARTITIONS] == input.len() {
+            return Ok(keys);
         }
-        if stay.len() == input.len() {
-            return Ok(stay_keys);
+        let mut lists: Vec<Vec<u32>> = counts.iter().map(|&count| Vec::with_capacity(count)).collect();
+        for (row, &place) in places.iter().enumerate() {
+            lists[place].push(row as u32);
         }
-        for (partition, rows) in deferred.into_iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
+        let stay = lists.pop().expect("the rows that stay");
+        for (partition, rows) in lists.into_iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
             spill.probe.write(partition, &Self::rows_of(input, rows))?;
         }
+        let mut place = places.iter();
+        keys.retain(|_| place.next() == Some(&PARTITIONS));
         nulls.truncate(stay.len());
         *kept = Some(Self::rows_of(input, stay));
-        Ok(stay_keys)
+        Ok(keys)
     }
 
     /// Whether a left row is done at its first match.
@@ -3707,8 +3712,8 @@ impl PhysicalJoin {
         if matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti) {
             return Self::next_unmatched_pairs(build, probe);
         }
-        let mut left = Vec::new();
-        let mut right = Vec::new();
+        let mut left = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+        let mut right = Vec::with_capacity(STANDARD_VECTOR_SIZE);
         while left.len() < STANDARD_VECTOR_SIZE && probe.row < probe.found.len() {
             let row = probe.row;
             build.prefetch_chains(&probe.groups, row);
@@ -3739,8 +3744,8 @@ impl PhysicalJoin {
     /// that matched already is done, so it pairs with no more probe rows. A flag only ever turns true, so one that
     /// another thread sets meanwhile only costs a pair.
     fn next_unmatched_pairs(build: &FinishedBuild, probe: &mut Probe) -> (Vec<u32>, Vec<u32>) {
-        let mut left = Vec::new();
-        let mut right = Vec::new();
+        let mut left = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+        let mut right = Vec::with_capacity(STANDARD_VECTOR_SIZE);
         while left.len() < STANDARD_VECTOR_SIZE && probe.row < probe.found.len() {
             let row = probe.row;
             build.prefetch_chains(&probe.groups, row);
