@@ -5,7 +5,8 @@
 //! `cluster_rates SERVER ROUNDS THREADS NODES CPUS FOLDER...`: SERVER is the `pintaildb-server` program, NODES the numbers
 //! to time (`1,2,4,7`), CPUS the CPU list of each worker, separated by `/` (`1,9/2,10/...`), and each FOLDER holds the
 //! TPC-H tables as Parquet files. Prints a line for each folder, query and number of nodes, separated by
-//! tabs; `fragments` is 0 where the workers could not run a query and this process did.
+//! tabs; `fragments` is what the workers ran, and `kept` is above 0 where this process ran
+//! parts of the query itself, as they could not.
 
 use pintaildb::{Connection, Database};
 use pintaildb_cluster::{Cluster, SecurityOptions};
@@ -13,6 +14,7 @@ use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join
 use pintaildb_core::execution::exchange::workers::Workers;
 use pintaildb_core::optimizer::distribute::BROADCAST_CAP_BYTES;
 use pintaildb_core::optimizer::distribute_cost::{ClusterProfile, take_last_choice, with_cluster_profile};
+use pintaildb_core::planner::fragment::take_counts;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,7 +76,7 @@ fn main() {
         "the workers registered"
     );
     println!(
-        "folder\tquery\tnodes\tfragments\tseconds\tserial_scan\tsplit_scan\tserial_rows\tsplit_rows\texchanged\tmemory"
+        "folder\tquery\tnodes\tfragments\tkept\tseconds\tserial_scan\tsplit_scan\tserial_rows\tsplit_rows\texchanged\tmemory"
     );
     for folder in folders {
         let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
@@ -101,10 +103,12 @@ fn main() {
             let estimates = take_last_choice().map(|choice| choice.estimates).unwrap_or_default();
             let mut best = vec![f64::INFINITY; nodes.len()];
             let mut fragments = vec![0; nodes.len()];
+            let mut kept = vec![0; nodes.len()];
             let mut rows = None;
             for _ in 0..rounds {
                 for (at, &nodes) in nodes.iter().enumerate() {
                     let sent = cluster.fragments_sent();
+                    take_counts();
                     let (seconds, count) = if nodes == 1 {
                         connection.set_workers(None);
                         time(&mut connection, sql)
@@ -115,6 +119,7 @@ fn main() {
                         })
                     };
                     fragments[at] = cluster.fragments_sent() - sent;
+                    kept[at] = take_counts().1;
                     assert_eq!(*rows.get_or_insert(count), count, "query {number} on {nodes} nodes");
                     best[at] = best[at].min(seconds);
                 }
@@ -126,8 +131,9 @@ fn main() {
                     .unwrap_or_else(|| panic!("query {number} has an estimate for {nodes} nodes"))
                     .work;
                 println!(
-                    "{folder}\t{number}\t{nodes}\t{}\t{:.5}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}",
+                    "{folder}\t{number}\t{nodes}\t{}\t{}\t{:.5}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}",
                     fragments[at],
+                    kept[at],
                     best[at],
                     work.serial_scan,
                     work.split_scan,

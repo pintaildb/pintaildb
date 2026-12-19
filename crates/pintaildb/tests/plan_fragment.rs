@@ -226,6 +226,57 @@ fn workers_run_the_envelopes_they_are_sent() {
     connection.query("COMMIT").unwrap();
 }
 
+/// TPC-H over Parquet files, as a cluster runs it: the workers run fragments of every query, with the rows it has
+/// without them.
+#[test]
+fn workers_run_every_query_of_tpch() {
+    use pintaildb_core::execution::exchange::workers::Workers;
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("pintaildb-tpch-workers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("CALL dbgen(sf = 0.01)").unwrap();
+    for table in [
+        "customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier",
+    ] {
+        let file = dir.join(format!("{table}.parquet")).to_string_lossy().into_owned();
+        for sql in [
+            format!("COPY {table} TO '{file}' (FORMAT parquet)"),
+            format!("DROP TABLE {table}"),
+            format!("CREATE VIEW {table} AS SELECT * FROM '{file}'"),
+        ] {
+            connection.query(&sql).unwrap();
+        }
+    }
+    let queries = connection
+        .query("SELECT query FROM tpch_queries() ORDER BY query_nr")
+        .unwrap();
+    let queries: Vec<String> = (0..queries.row_count())
+        .map(|row| queries.value(0, row).try_to_string().unwrap())
+        .collect();
+    assert_eq!(queries.len(), 22);
+    let workers = Arc::new(database.local_workers(3, 2));
+    let mut stayed = Vec::new();
+    for strategy in [JoinStrategy::Broadcast, JoinStrategy::Partitioned] {
+        for (number, sql) in (1..).zip(&queries) {
+            let expected = rows(&mut connection, sql);
+            let sent = workers.envelopes_sent();
+            connection.set_workers(Some(Arc::clone(&workers) as Arc<dyn Workers>));
+            let run = with_forced_join_strategy(strategy, || {
+                with_forced_partitions(Some(3), || rows(&mut connection, sql))
+            });
+            connection.set_workers(None);
+            assert_eq!(run, expected, "query {number}, {strategy:?}");
+            if workers.envelopes_sent() == sent {
+                stayed.push((number, strategy));
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(stayed.is_empty(), "queries the workers did not run: {stayed:?}");
+}
+
 #[test]
 fn a_plan_the_format_cannot_hold_runs_as_it_is() {
     let database = Database::open_in_memory().unwrap();
