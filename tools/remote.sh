@@ -402,6 +402,13 @@ gate=
 # its slot's file until it ends; what it starts does not inherit the lock, so a server left behind cannot keep it.
 [ "$slots" -gt 0 ] && gate='
 parent=$PPID; told=-60; slot=
+# who is in the slots whose lock is held: the name of the last command in a slot stays there when it ends, also in slots
+# past the number of them now
+holders() {
+    for who in '"$base"'/.build-slot-*.who; do
+        [ -f "$who" ] && ! flock -s -n "${who%.who}" true && cat "$who"
+    done
+}
 while :; do
     for i in $(seq '"$slots"'); do
         exec 8>>'"$base"'/.build-slot-$i || exit 1
@@ -414,7 +421,7 @@ while :; do
     fi
     if [ $((SECONDS - told)) -ge 60 ]; then
         told=$SECONDS
-        echo "remote.sh: waiting for one of '"$slots"' commands there to end: $(cat '"$base"'/.build-slot-*.who 2>/dev/null | paste -sd, -)" >&2
+        echo "remote.sh: waiting for one of '"$slots"' commands there to end: $(holders | paste -sd, -)" >&2
     fi
     sleep 3
 done
