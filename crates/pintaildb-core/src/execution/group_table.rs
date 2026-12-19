@@ -716,10 +716,15 @@ impl GroupTable {
             true => self.entries.len().max((groups * 2).next_power_of_two()),
             false => self.entries.len(),
         };
-        let rows = self.data.size_in_bytes()
+        self.row_bytes() + (entries + 2 * groups) * std::mem::size_of::<u64>()
+    }
+
+    /// What the rows of its groups take, with their strings: of [`Self::size_in_bytes`], all but the entries and
+    /// the hashes.
+    pub fn row_bytes(&self) -> usize {
+        self.data.size_in_bytes()
             + self.partitions.as_ref().map_or(0, PartitionedRows::size_in_bytes)
-            + self.ordered_len * self.data.layout().row_width();
-        rows + (entries + 2 * groups) * std::mem::size_of::<u64>()
+            + self.ordered_len * self.data.layout().row_width()
     }
 
     /// The hash of the groups of each row of `groups` (`VectorOperations::Hash` and `CombineHash`).

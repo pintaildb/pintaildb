@@ -1367,8 +1367,11 @@ impl JoinBuild {
         let count = self.count;
         let room = if done { count } else { count.next_power_of_two() };
         let copy = |target: &mut Vector, sources: Vec<(Vector, usize, usize)>| {
-            if target.capacity() < count {
-                target.resize(room);
+            if sources.first().is_some_and(|&(_, offset, _)| offset == 0) {
+                // no row yet
+                *target = Vector::with_room(target.logical_type().clone(), room);
+            } else if target.capacity() < count {
+                target.reserve(room);
             }
             // each chunk's rows in order: a flat chunk is copied as it is (`copy_range_from`), others row by row
             for (source, offset, len) in sources {
@@ -2036,13 +2039,13 @@ impl LocalBuild {
             self.columns = chunk
                 .columns()
                 .iter()
-                .map(|column| Vector::new(column.logical_type().clone(), chunk.len().max(STANDARD_VECTOR_SIZE)))
+                .map(|column| Vector::with_room(column.logical_type().clone(), chunk.len().max(STANDARD_VECTOR_SIZE)))
                 .collect();
         }
         let rows = self.rows + chunk.len();
         for (target, source) in self.columns.iter_mut().zip(chunk.columns()) {
             if target.capacity() < rows {
-                target.resize(rows.next_power_of_two());
+                target.reserve(rows.next_power_of_two());
             }
             target.copy_range_from(source, 0, chunk.len(), self.rows, StringCopy::Reference);
         }

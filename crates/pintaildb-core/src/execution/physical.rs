@@ -6319,10 +6319,13 @@ impl PhysicalAggregate {
                 piece.states.push(list);
             }
         }
+        // each piece's share of the table's rows, which its values were gathered from: measuring the values walked
+        // every string of every group (2% of TPC-DS Q4's samples at 8 threads, grouped by eight string columns)
+        let bytes_per_group = table.row_bytes() / table.len().max(1);
         let bytes = pieces
             .iter()
             .map(|piece| {
-                piece.value_bytes()
+                piece.hashes.len() * bytes_per_group
                     + piece.hashes.capacity() * std::mem::size_of::<u64>()
                     + piece.states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
             })
