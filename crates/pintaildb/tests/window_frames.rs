@@ -748,23 +748,27 @@ fn distinct_values_of_frames_of_all_kinds() {
         for filter in ["", "FILTER (i % 4 <> 2)"] {
             let columns: Vec<String> = (functions.iter())
                 .map(|function| match function.strip_prefix("round(") {
-                    Some(inner) => format!("round({} {filter} OVER w, 6)", inner.strip_suffix(", 6)").unwrap()),
-                    None => format!("{function} {filter} OVER w"),
+                    Some(inner) => format!(
+                        "round({} {filter} OVER w, 6)::VARCHAR",
+                        inner.strip_suffix(", 6)").unwrap()
+                    ),
+                    None => format!("({function} {filter} OVER w)::VARCHAR"),
                 })
                 .collect();
             let sql = format!(
-                "SELECT i, {} FROM t WINDOW w AS ({frame}) ORDER BY i",
+                "SELECT [{}]::VARCHAR FROM t WINDOW w AS ({frame}) ORDER BY i",
                 columns.join(", ")
             );
             connection.query("SET debug_window_mode = 'separate'").unwrap();
             let expected = rows(&mut connection, &sql);
-            connection.query("RESET debug_window_mode").unwrap();
+            connection.query("SET debug_window_mode = 'window'").unwrap();
             for threads in [1, 8] {
                 connection.query(&format!("SET threads = {threads}")).unwrap();
                 let found = rows(&mut connection, &sql);
                 let wrong = found.iter().zip(&expected).find(|(found, expected)| found != expected);
                 assert_eq!(wrong, None, "{threads} threads {frame} {filter}");
                 assert_eq!(found.len(), 2000);
+                assert!(found.iter().any(|row| row != &found[0]), "{frame}: {}", found[0]);
             }
         }
     }
