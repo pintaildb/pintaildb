@@ -780,7 +780,7 @@ fn distinct_values_go_on_between_threads() {
     use std::collections::HashMap;
     let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
     const COUNT: usize = 100_000;
-    let value = |i: usize| (i % 11 > 0).then_some((i * 7919 % 3001) as i64 - 1500);
+    let value = |i: usize| (!i.is_multiple_of(11)).then_some((i * 7919 % 3001) as i64 - 1500);
     connection
         .query(&format!(
             "CREATE TABLE t AS SELECT i, CASE WHEN i % 11 > 0 THEN i * 7919 % 3001 - 1500 END AS n,
