@@ -126,6 +126,9 @@
   starts with the second run or so of a query, once its GPU code is compiled in the background. TPC-H at scale 10 with
   8 threads: Q1 125 ms to 26, Q6 about twice as fast. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
   'off'` turns it off.
+- On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
+  as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
+  processor there.
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).

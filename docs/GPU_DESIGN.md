@@ -114,7 +114,8 @@ Choices considered:
 The kernels are written twice, in MSL and WGSL, as long as they are few (fewer than about ten). Every kernel has a
 test that runs both against the CPU's answer on the same input (§8). Translating one source (WGSL with `naga`, or
 Slang) is reconsidered once there are more: today `naga` lacks pieces the aggregation needs (64-bit atomics on Vulkan,
-some subgroup operations) *(unverified)*.
+some subgroup operations) *(unverified)*. G4 kept to this: the kernels made for a query have two generators, MSL and
+WGSL, over one description of the query, and naga compiles the WGSL at run time (§12.11).
 
 ## 5. Design
 
@@ -157,10 +158,10 @@ The engine's data has to be in page-aligned regions the backend has registered o
   with the block's buffer-manager entry until the block is evicted, gives the GPU the compressed column data with no
   copy.
 - **Linux, storage blocks.** There the allocator does not map them: blocks come from glibc's heap, not page-aligned.
-  Instead the buffer manager gets its block memory from a provider trait defined in `pintaildb-common`, which by
-  default allocates as today and, when a GPU is in use, hands out 256 KiB slots of large regions registered with
-  Vulkan once (64 MiB each, say). This follows the crate rule: storage does not import the GPU crate; the GPU code
-  passes a provider in.
+  Instead, once a GPU is in use, the allocator takes storage blocks from large regions of 64 MiB, each registered with
+  Vulkan once (`alloc::regions`, phase 794, §12.11). It is the allocator and not a provider trait of the buffer
+  manager, as the draft had it: every block comes from there anyway, and storage needs no change. Storage still does not
+  import the GPU crate.
 - **Results and scratch.** Partial aggregate states, selection bitmaps and per-batch parameters live in a small pool of
   registered regions the backend reuses.
 - Memory the GPU reads counts against `memory_limit` as it does now: it is the same memory.
@@ -506,7 +507,7 @@ column, only the frame-of-reference mode, and memory the GPU had already read.
 
 So G3 starts from generated kernels (MSL from a `Query`'s programs and column sources), with the interpreted one kept
 to check them against. Generating the same for Vulkan needs WGSL compiled at run time, which puts naga in the
-shipped library rather than only in `build.rs`; that is G4's to decide.
+shipped library rather than only in `build.rs`; G4 did so, everywhere but on macOS (§12.11).
 
 ### 12.5 G3: the GPU reads the blocks (2026-12-18, phase 752)
 
@@ -775,3 +776,42 @@ atomic maximum, and an M1 has none of 64 bits. So what is kept has 32 (`Largest`
 With no filter or group the optimizer answers from the statistics, as before. With `PINTAILDB_GPU=force` the corpus fails in
 23 files more than with `off`, all of which check plans or what the CPU's scan counts: the 22 of §12.7, and
 `partition_stats_exactness`, which wants to see the CPU's scan for a `min` and `max`.
+
+### 12.11 G4: the same scan on Vulkan (2026-12-19, phase 794)
+
+`SET gpu = 'force'` runs the aggregates of §12.5 to §12.10 on a Vulkan GPU that shares memory with the CPU, from the
+storage's blocks and with the same operator and plan. Only the scanner differs (`vulkan_scan.rs` beside
+`metal_scan.rs`), and the kernels' generator (`scan_wgsl.rs`).
+
+**The kernel** is WGSL made from the query and compiled to SPIR-V by naga when the query first needs it, so the library
+carries naga on every system but macOS.
+
+- It uses no subgroup operations, as the number of lanes differs between vendors, and no 64-bit atomics. A sum is two
+  words of 32 bits with a carry.
+- Up to 16 groups, each thread keeps its own sums and adds them up at the end. With more, the threads of a workgroup
+  add into a shared table.
+- A vector of differences is summed up in workgroup memory, 8 rows to a thread.
+- **There are no addresses**: the kernel gets an array of up to 256 buffers, and a column's place is the number of a
+  buffer and an offset. All threads of a workgroup are in the same vector, so the index is the same for all of them. A
+  device without `shaderStorageBufferArrayDynamicIndexing` is not offered.
+- What does not fit a device's workgroup memory is found out before the scan starts, and the CPU's plan runs.
+
+**The blocks.** Importing memory costs about 150 µs per MiB (§12.1), so it has to happen once. From the moment a
+Vulkan scanner exists, the allocator takes storage blocks from regions of 64 MiB, and the scanner imports each region
+once and keeps it.
+
+- Regions lie in one reserved range of 256 GiB of addresses, so finding a block's region is a subtraction.
+- **A region is never given back.** Freed blocks are used again, but the process keeps its highest use of blocks until it
+  ends. This happens only once a GPU is in use.
+- A block from anywhere else is copied into the driver's memory: one read before the GPU was opened, one of another
+  size, or one in a program that does not use our allocator. So answers do not depend on regions.
+- Windows has no regions, so there every block is copied. **It has not been run on Windows**, or compiled for it: the
+  crate now needs `pintaildb-common`, whose zstd needs Windows' C headers.
+
+**`auto` stays on the CPU** outside macOS. The rule of §12.6 was measured on an M1 Pro, and the one shared-memory GPU at
+hand is slower than its CPU (below). A large laptop iGPU may well win, and would need its own numbers first.
+`PINTAILDB_GPU_DEVICE` picks a device by its number, also one that `gpu` would not choose, for tests.
+
+**Metal is unchanged.** On the laptop with `main` merged in, the 22 TPC-H queries at SF10 give the same results with
+`auto` and `off`, and Q6 takes the same time as in phase 783's build, run in turn (12–13 ms on the GPU, 18 ms on the
+CPU's 8 threads, load 8). The corpus with `force` fails in the same 23 files more than with `off` as in §12.10.
