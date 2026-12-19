@@ -7668,11 +7668,12 @@ impl PhysicalAggregate {
         let mut all = true;
         for part in state.parts.iter_mut().flatten().filter(|part| !part.hashes.is_empty()) {
             let values = part.take_values()?;
-            if shared.absorb(&values, &part.states) {
+            let states = part.take_states();
+            if shared.absorb(&values, &states) {
                 part.hashes.clear();
-                part.states.clear();
             } else {
                 part.values = values;
+                part.states = states.into_iter().map(PieceStates::Own).collect();
                 all = false;
             }
         }
