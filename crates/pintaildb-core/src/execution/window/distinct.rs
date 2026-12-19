@@ -93,6 +93,12 @@ impl Occurrences {
         self.previous[position] as usize <= begin
     }
 
+    /// Where the value at `position` is after that, `u32::MAX` if nowhere.
+    #[inline]
+    pub fn after(&self, position: usize) -> u32 {
+        self.next[position]
+    }
+
     /// Where the value at `position` was before, if anywhere.
     pub fn before(&self, position: usize) -> Option<usize> {
         match self.previous[position] {

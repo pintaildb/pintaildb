@@ -165,6 +165,9 @@
   dates and times, within one partition (phase 805).
 - Windows over DISTINCT values: `sum`, `avg` and the deviations of `DOUBLE`s, and sums of 128-bit numbers, no longer go
   through all rows of every frame; counts and sums of other values use all threads (phase 807).
+- Windows of `mode`, `product`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `arg_min`, `arg_max` and
+  `approx_count_distinct`, and of counts and sums of DISTINCT values with EXCLUDE, no longer go through all rows of
+  every frame; `list` and `string_agg` copy them directly (phase 809).
 - Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
   by their places among the different texts (phase 802).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other

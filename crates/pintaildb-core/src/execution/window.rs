@@ -16,6 +16,7 @@ mod distinct;
 mod frame_index;
 mod in_order;
 mod indexed;
+mod moving;
 mod packed;
 
 use super::expression_executor::{evaluate_scalar, execute};

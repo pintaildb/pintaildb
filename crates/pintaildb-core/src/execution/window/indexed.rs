@@ -6,18 +6,22 @@
 
 use super::distinct::{DistinctTree, Occurrences, Sliding};
 use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written};
-use super::{Evaluation, Pieces, Results, SubFrames, check_at, ntile};
+use super::moving::{DistinctSum, Kinds, Mode, Moving};
+use super::{Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile};
 use crate::execution::{interrupt, workers};
-use crate::function::aggregates::{AggregateFunction, AggregateKind, AggregateState, ordered_as_stored};
+use crate::function::aggregates::{
+    AggregateFunction, AggregateKind, AggregateState, ordered_as_stored, value_key_buffer,
+};
 use crate::function::holistic::{self, Quantile, mad_of};
 use crate::function::holistic_states::{Dev, is_deviation};
+use crate::function::hyperloglog::{HyperLogLog, M};
 use crate::planner::expression::WindowFunction;
 use pintaildb_common::Result;
 use pintaildb_common::comparison::DuckOrd;
-use pintaildb_common::hash::{hash_bytes, murmur64};
+use pintaildb_common::hash::{hash_bytes, hash_vector, murmur64};
 use pintaildb_common::types::decimal::MAX_WIDTH;
-use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{SelectionVector, Vector};
+use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use pintaildb_common::vector::{SelectionVector, StringCopy, Vector};
 use pintaildb_parser::ast::WindowExclude;
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -185,6 +189,135 @@ impl Fold for Deviations<'_> {
     }
 }
 
+/// `product`, and how many values it is of.
+struct Product<'a> {
+    data: &'a [f64],
+    usable: &'a [bool],
+}
+
+impl Fold for Product<'_> {
+    type State = (f64, u64);
+
+    fn empty(&self) -> (f64, u64) {
+        (1.0, 0)
+    }
+
+    #[inline]
+    fn add(&self, state: &mut (f64, u64), position: usize) {
+        if self.usable[position] {
+            state.0 *= self.data[position];
+            state.1 += 1;
+        }
+    }
+
+    #[inline]
+    fn combine(&self, state: &mut (f64, u64), other: &(f64, u64)) {
+        state.0 *= other.0;
+        state.1 += other.1;
+    }
+}
+
+/// `bool_and`, `bool_or` and the `bit_` functions of numbers: the values put together by `with`, `None` without any.
+struct Together<'a, T, W> {
+    data: &'a [T],
+    with: W,
+    usable: &'a [bool],
+}
+
+impl<T: Copy + Send + Sync, W: Fn(T, T) -> T + Sync> Fold for Together<'_, T, W> {
+    type State = Option<T>;
+
+    fn empty(&self) -> Option<T> {
+        None
+    }
+
+    #[inline]
+    fn add(&self, state: &mut Option<T>, position: usize) {
+        if self.usable[position] {
+            self.combine(state, &Some(self.data[position]));
+        }
+    }
+
+    #[inline]
+    fn combine(&self, state: &mut Option<T>, other: &Option<T>) {
+        *state = match (*state, *other) {
+            (Some(a), Some(b)) => Some((self.with)(a, b)),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
+/// The sketch of `approx_count_distinct`, of the hashes of the values.
+struct Sketch<'a> {
+    hashes: &'a [u64],
+    usable: &'a [bool],
+}
+
+impl Fold for Sketch<'_> {
+    const SMALL: bool = false;
+    type State = [u8; M];
+
+    fn empty(&self) -> [u8; M] {
+        [0; M]
+    }
+
+    #[inline]
+    fn add(&self, state: &mut [u8; M], position: usize) {
+        if self.usable[position] {
+            let (register, value) = HyperLogLog::register(self.hashes[position]);
+            state[register] = state[register].max(value);
+        }
+    }
+
+    #[inline]
+    fn combine(&self, state: &mut [u8; M], other: &[u8; M]) {
+        for (register, other) in state.iter_mut().zip(other) {
+            *register = (*register).max(*other);
+        }
+    }
+}
+
+/// The position of the row `arg_min` or `arg_max` takes: the first with the least or greatest key. One without a key,
+/// where those are `usable`, goes after all others.
+struct ArgExtreme<'a, C> {
+    compare: C,
+    wins: Ordering,
+    keyed: &'a [bool],
+    usable: &'a [bool],
+}
+
+impl<C: Fn(usize, usize) -> Ordering + Sync> Fold for ArgExtreme<'_, C> {
+    type State = u32;
+
+    fn empty(&self) -> u32 {
+        NONE
+    }
+
+    #[inline]
+    fn add(&self, state: &mut u32, position: usize) {
+        if self.usable[position] {
+            self.combine(state, &(position as u32));
+        }
+    }
+
+    #[inline]
+    fn combine(&self, state: &mut u32, other: &u32) {
+        if *other == NONE {
+            return;
+        }
+        let better = *state == NONE || {
+            let (other, state) = (*other as usize, *state as usize);
+            match (self.keyed[other], self.keyed[state]) {
+                (true, true) => (self.compare)(other, state) == self.wins,
+                (keyed, _) => keyed && !self.keyed[state],
+            }
+        };
+        if better {
+            *state = *other;
+        }
+    }
+}
+
 /// The position of the least or greatest value, the first of equal ones; [`NONE`] without any.
 struct Extreme<'a, C> {
     compare: C,
@@ -222,6 +355,7 @@ struct Partition<'a, F> {
 }
 
 impl<F: Fold> Fold for Partition<'_, F> {
+    const SMALL: bool = F::SMALL;
     type State = F::State;
 
     fn empty(&self) -> F::State {
@@ -295,6 +429,38 @@ enum Folds<'a, F: Fold> {
     /// by row: each frame had the rows of the one before, and took the ones it added
     Grown(Vec<F::State>),
     Tree(SegmentTree<Partition<'a, F>>),
+}
+
+/// Whether [`Evaluation::indexed_rows`] may have the results of `kind`.
+fn by_rows(kind: holistic::Holistic) -> bool {
+    use holistic::Holistic::*;
+    matches!(
+        kind,
+        StringAgg
+            | Product
+            | BoolAnd
+            | BoolOr
+            | BitAnd
+            | BitOr
+            | BitXor
+            | ApproxCountDistinct
+            | Mode
+            | ArgMin
+            | ArgMax
+            | ArgMinNull
+            | ArgMaxNull
+            | ArgMinNullsLast
+            | ArgMaxNullsLast
+    )
+}
+
+/// Whether values that are there more than once count the same as once.
+fn same_if_distinct(kind: AggregateKind) -> bool {
+    use holistic::Holistic::*;
+    matches!(
+        kind,
+        AggregateKind::Holistic(BoolAnd | BoolOr | BitAnd | BitOr | ApproxCountDistinct)
+    )
 }
 
 /// The places among the usable positions of the parts of a frame.
@@ -406,11 +572,19 @@ impl Evaluation<'_> {
         }
         let exported = function.export.is_some();
         // the least of the distinct values is the least of them all
-        if window.distinct && !matches!(function.kind, Min | Max) {
-            return if window.exclude == WindowExclude::NoOther && self.input.is_some() {
-                self.indexed_distinct(function, frames)
+        if window.distinct
+            && self.input.is_some()
+            && !matches!(function.kind, Min | Max)
+            && !same_if_distinct(function.kind)
+        {
+            let result = if window.exclude == WindowExclude::NoOther {
+                self.indexed_distinct(function, frames)?
             } else {
-                Ok(None)
+                self.distinct_without_excluded(function, frames)?
+            };
+            return match (result, function.kind) {
+                (None, List | Holistic(holistic::Holistic::StringAgg)) if !exported => self.lists(function, frames),
+                (result, _) => Ok(result),
             };
         }
         match (function.kind, &self.input) {
@@ -496,6 +670,8 @@ impl Evaluation<'_> {
                 })
                 .map(Some)
             }
+            (List, Some(_)) if !exported => self.lists(function, frames),
+            (Holistic(kind), Some(_)) if !exported && by_rows(kind) => self.indexed_rows(function, kind, frames),
             (Holistic(holistic::Holistic::Mad), Some(_)) if !exported => self.indexed_mad(frames),
             (Holistic(kind), Some(_)) if !exported => self.indexed_quantile(kind, frames),
             _ => Ok(None),
@@ -505,6 +681,23 @@ impl Evaluation<'_> {
     /// The ranges of positions that threads take one after another.
     fn ranges(&self) -> Vec<Range<usize>> {
         morsels(self.rows.len(), self.threads, 1)
+    }
+
+    /// [`Self::ranges`] for frames that go on from the one before. The first of a range is gone through: where those
+    /// are wide, there is a range for each thread.
+    fn moving_ranges(&self, frames: Frames) -> Vec<Range<usize>> {
+        let ranges = self.ranges();
+        let width = |range: &Range<usize>| match frames.get(range.start) {
+            Some(frame) => frame.1.saturating_sub(frame.0),
+            None => 0,
+        };
+        if ranges.iter().map(width).sum::<usize>() <= self.rows.len() {
+            return ranges;
+        }
+        let share = ranges.len().div_ceil(self.threads.max(1));
+        (ranges.chunks(share))
+            .map(|ranges| ranges[0].start..ranges[ranges.len() - 1].end)
+            .collect()
     }
 
     /// The results of a sum, average or count from the sum and the number of the values of each frame. What `start`
@@ -596,6 +789,291 @@ impl Evaluation<'_> {
         })
     }
 
+    /// The aggregates that [`by_rows`] names.
+    fn indexed_rows(
+        &self,
+        function: &AggregateFunction,
+        kind: holistic::Holistic,
+        frames: Frames,
+    ) -> Result<Option<Pieces>> {
+        use holistic::Holistic::*;
+        let input = self.input.as_ref().expect("checked by the caller");
+        let ty = &self.window.return_type;
+        // in the order of the argument's own ORDER BY, each frame is another order of the rows
+        let in_order = self.arg_keys.is_none();
+        match kind {
+            StringAgg => self.lists(function, frames),
+            Product if in_order && input.physical_type() == PhysicalType::Double && *ty == LogicalType::DOUBLE => {
+                let fold = self::Product {
+                    data: input.data::<f64>(),
+                    usable: &self.usable_mask(true),
+                };
+                self.folded(fold, frames, |(product, count)| (count > 0).then_some(product))
+                    .map(Some)
+            }
+            BoolAnd | BoolOr if input.logical_type() == ty && input.physical_type() == PhysicalType::Bool => {
+                let with = match kind {
+                    BoolAnd => |a: bool, b: bool| a && b,
+                    _ => |a, b| a || b,
+                };
+                self.together(input.data::<bool>(), with, frames).map(Some)
+            }
+            BitAnd | BitOr | BitXor if input.logical_type() == ty && ordered_as_stored(ty) => {
+                macro_rules! bits {
+                    ($data:expr) => {
+                        match kind {
+                            BitAnd => self.together($data, |a, b| a & b, frames),
+                            BitOr => self.together($data, |a, b| a | b, frames),
+                            _ => self.together($data, |a, b| a ^ b, frames),
+                        }
+                        .map(Some)
+                    };
+                }
+                match input.physical_type() {
+                    PhysicalType::Int128 => bits!(input.data::<i128>()),
+                    PhysicalType::UInt128 => bits!(input.data::<u128>()),
+                    _ => with_integers!(input, data => bits!(data), Ok(None)),
+                }
+            }
+            ApproxCountDistinct if *ty == LogicalType::BIGINT => {
+                let hashes = hash_vector(input, self.rows.len())?;
+                let fold = Sketch {
+                    hashes: &hashes.data::<u64>()[..self.rows.len()],
+                    usable: &self.usable_mask(true),
+                };
+                self.folded(fold, frames, |registers| Some(HyperLogLog::count_of(&registers)))
+                    .map(Some)
+            }
+            Mode if in_order && !self.window.distinct && input.logical_type() == ty => self.modes(frames).map(Some),
+            ArgMin | ArgMax | ArgMinNull | ArgMaxNull | ArgMinNullsLast | ArgMaxNullsLast
+                if in_order && input.physical_type() == PhysicalType::Struct =>
+            {
+                let [value, key] = input.struct_children() else {
+                    return Ok(None);
+                };
+                let count = self.rows.len();
+                let flat = |child: &Vector| {
+                    let mut child = child.clone();
+                    child.flatten(count);
+                    child
+                };
+                let (value, key) = (flat(value), flat(key));
+                if value.logical_type() != ty {
+                    return Ok(None);
+                }
+                let valid = |of: &Vector| (0..count).map(|position| of.is_valid(position)).collect::<Vec<bool>>();
+                let keyed = valid(&key);
+                let mut usable = self.filtered_in.clone();
+                if !matches!(kind, ArgMinNullsLast | ArgMaxNullsLast) {
+                    usable
+                        .iter_mut()
+                        .zip(&keyed)
+                        .for_each(|(usable, keyed)| *usable &= keyed);
+                }
+                if matches!(kind, ArgMin | ArgMax) {
+                    usable
+                        .iter_mut()
+                        .zip(valid(&value))
+                        .for_each(|(usable, valid)| *usable &= valid);
+                }
+                let wins = match kind {
+                    ArgMin | ArgMinNull | ArgMinNullsLast => Ordering::Less,
+                    _ => Ordering::Greater,
+                };
+                with_order!(&key, &value_key_buffer(&key, count)?, compare => {
+                    let fold = ArgExtreme { compare, wins, keyed: &keyed, usable: &usable };
+                    let folds = self.folds(&fold, frames)?;
+                    self.gathered(&value, |position| Ok(self.fold_at(&folds, frames, position)))
+                })
+                .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A fold of each frame, whose result is a number, or NULL.
+    fn folded<F: Fold, T: NativeType>(
+        &self,
+        fold: F,
+        frames: Frames,
+        result_of: impl Fn(F::State) -> Option<T> + Sync,
+    ) -> Result<Pieces> {
+        let folds = self.folds(&fold, frames)?;
+        self.filled(|column, index, position| {
+            match result_of(self.fold_at(&folds, frames, position)) {
+                Some(result) => column.data_mut::<T>()[index] = result,
+                None => column.set_null(index, true),
+            }
+            Ok(())
+        })
+    }
+
+    fn together<T: NativeType + Copy + Send + Sync>(
+        &self,
+        data: &[T],
+        with: impl Fn(T, T) -> T + Sync,
+        frames: Frames,
+    ) -> Result<Pieces> {
+        let fold = Together {
+            data,
+            with,
+            usable: &self.usable_mask(true),
+        };
+        self.folded(fold, frames, |state| state)
+    }
+
+    /// What EXCLUDE leaves out around `position`, and the row of it that stays.
+    fn hole(&self, position: usize) -> ((usize, usize), Option<usize>) {
+        match self.window.exclude {
+            WindowExclude::NoOther => ((0, 0), None),
+            WindowExclude::CurrentRow => ((position, position + 1), None),
+            WindowExclude::Group => (self.peers.at(position), None),
+            WindowExclude::Ties => (self.peers.at(position), Some(position)),
+        }
+    }
+
+    /// `mode`.
+    fn modes(&self, frames: Frames) -> Result<Pieces> {
+        let input = self.input.as_ref().expect("a mode has an argument");
+        let occurrences = self.occurrences()?;
+        let kinds = Kinds::new(&occurrences, &self.usable_mask(true));
+        let ranges = self.moving_ranges(frames);
+        workers::parts(self.threads, ranges.len(), |range| {
+            let mut moving = Moving::new(Mode::new(&kinds, &occurrences));
+            let count = ranges[range].len();
+            let sources = (ranges[range].clone())
+                .map(|position| {
+                    check_at(position)?;
+                    let (hole, keep) = self.hole(position);
+                    moving.go_to(frames[position], hole, keep);
+                    Ok(moving.rows.first().map_or(NONE, |first| first as u32))
+                })
+                .collect::<Result<Vec<u32>>>()?;
+            Ok((gather(input.clone(), sources), count))
+        })
+    }
+
+    /// Counts and sums of the distinct integers of frames with EXCLUDE.
+    fn distinct_without_excluded(&self, function: &AggregateFunction, frames: Frames) -> Result<Option<Pieces>> {
+        use AggregateKind::*;
+        let input = self.input.as_ref().expect("checked by the caller");
+        if !matches!(
+            function.kind,
+            Count | SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal
+        ) {
+            return Ok(None);
+        }
+        let occurrences = self.occurrences()?;
+        let kinds = Kinds::new(&occurrences, &self.usable_mask(true));
+        let ranges = self.moving_ranges(frames);
+        macro_rules! of {
+            ($value:expr) => {
+                self.summed(function, frames, &ranges, || {
+                    let mut moving = Moving::new(DistinctSum::new(&kinds, $value));
+                    move |position| {
+                        let (hole, keep) = self.hole(position);
+                        moving.go_to(frames[position], hole, keep);
+                        (moving.rows.sum, moving.rows.count)
+                    }
+                })
+                .map(Some)
+            };
+        }
+        if function.kind == Count {
+            return of!(|_: usize| 0i128);
+        }
+        with_integers!(input, data => of!(|position: usize| i128::from(data[position])), Ok(None))
+    }
+
+    /// `list` and `string_agg`, from the rows of each frame: their results are as large.
+    fn lists(&self, function: &AggregateFunction, frames: Frames) -> Result<Option<Pieces>> {
+        let window = self.window;
+        let input = self.input.as_ref().expect("checked by the caller");
+        let keys = window.distinct.then(|| self.input_keys()).transpose()?;
+        let count = self.rows.len();
+        let plain = window.filter.is_none() && self.arg_keys.is_none() && keys.is_none();
+        // the rows of a frame, as ranges of those that follow each other
+        let each = |position: usize, add: &mut dyn FnMut(usize, usize)| {
+            if plain {
+                let parts = self.sub_frames(frames[position], position);
+                return parts.iter().for_each(|&(from, to)| add(from, to));
+            }
+            let mut rows = Vec::new();
+            self.aggregated_rows(frames[position], position, keys, &mut rows);
+            rows.chunk_by(|a, b| a.0 + 1 == b.0)
+                .for_each(|rows| add(rows[0].0, rows[rows.len() - 1].0 + 1));
+        };
+        if function.kind == AggregateKind::List {
+            if window.return_type != LogicalType::list(input.logical_type().clone()) {
+                return Ok(None);
+            }
+            return self
+                .per_range(|range| {
+                    let rows = range.len();
+                    let mut column = Vector::new(window.return_type.clone(), rows.max(1));
+                    let (mut size, mut work) = (0, Work::default());
+                    for (index, position) in range.enumerate() {
+                        let begin = size;
+                        each(position, &mut |from, to| {
+                            column.set_list_size(size + to - from);
+                            let child = column.list_child_mut();
+                            child.copy_range_from(input, from, to - from, size, StringCopy::Reference);
+                            size += to - from;
+                        });
+                        work.add(size - begin)?;
+                        let entry = ListEntry::new(begin as u64, (size - begin) as u64);
+                        column.data_mut::<ListEntry>()[index] = entry;
+                        if size == begin {
+                            column.set_null(index, true);
+                        }
+                    }
+                    Ok((column, rows))
+                })
+                .map(Some);
+        }
+        let is_text = |of: &Vector| of.logical_type().id() == LogicalTypeId::Varchar;
+        let (texts, separators) = match function.arguments.len() {
+            1 if is_text(input) => (input, None),
+            2 if input.physical_type() == PhysicalType::Struct => match input.struct_children() {
+                [texts, separators] if is_text(texts) && is_text(separators) => (texts, Some(separators)),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let texts = texts.to_unified(count);
+        let separators = separators.map(|separators| separators.to_unified(count));
+        self.per_range(|range| {
+            let rows = range.len();
+            let mut work = Work::default();
+            let (mut bytes, mut ends, mut nulls) = (Vec::new(), Vec::with_capacity(rows), Vec::new());
+            for (index, position) in range.enumerate() {
+                let (mut first, before) = (true, bytes.len());
+                each(position, &mut |from, to| {
+                    for row in (from..to).filter(|&row| texts.is_valid(row)) {
+                        if !std::mem::take(&mut first) {
+                            // `StringAggBind`: a NULL separator leaves the bound one, a comma
+                            bytes.extend_from_slice(match &separators {
+                                Some(separators) if separators.is_valid(row) => separators.str_at(row),
+                                _ => b",",
+                            });
+                        }
+                        bytes.extend_from_slice(texts.str_at(row));
+                    }
+                });
+                work.add((bytes.len() - before) / 8)?;
+                ends.push(bytes.len());
+                if first {
+                    nulls.push(index);
+                }
+            }
+            let mut column = Vector::new(window.return_type.clone(), rows.max(1));
+            column.set_strs_owned(bytes, &ends);
+            nulls.into_iter().for_each(|index| column.set_null(index, true));
+            Ok((column, rows))
+        })
+        .map(Some)
+    }
+
     /// `sum`, `avg` and `count` of the distinct values of each frame, and what else is a [`Fold`] of them.
     fn indexed_distinct(&self, function: &AggregateFunction, frames: Frames) -> Result<Option<Pieces>> {
         use AggregateKind::*;
@@ -666,7 +1144,7 @@ impl Evaluation<'_> {
                 .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 <= pair[1].1);
             Ok((running, forward))
         })?;
-        let mut ranges = self.ranges();
+        let ranges = self.ranges();
         if kinds.iter().all(|kind| kind.0) {
             let firsts = written(self.rows.len(), self.threads, |range, firsts: &mut [bool]| {
                 let first = range.start;
@@ -689,14 +1167,7 @@ impl Evaluation<'_> {
             return self.summed(function, frames, &ranges, || &sum_at);
         }
         if kinds.iter().all(|kind| kind.1) {
-            // the first frame of a range is gone through: where those are wide, a range for each thread
-            let wide = |range: &Range<usize>| frames[range.start].1.saturating_sub(frames[range.start].0);
-            if ranges.iter().map(wide).sum::<usize>() > self.rows.len() {
-                let share = ranges.len().div_ceil(self.threads.max(1));
-                ranges = (ranges.chunks(share))
-                    .map(|ranges| ranges[0].start..ranges[ranges.len() - 1].end)
-                    .collect();
-            }
+            let ranges = self.moving_ranges(frames);
             return self.summed(function, frames, &ranges, || {
                 let mut sliding = Sliding::new(&occurrences, value);
                 move |position| sliding.at(frames[position])
@@ -800,7 +1271,8 @@ impl Evaluation<'_> {
             let fold = Partition { fold, begin };
             let frames = &frames[begin..end];
             // from the frame before, each takes the rows it adds
-            if self.window.exclude != WindowExclude::NoOther
+            if !F::SMALL
+                || self.window.exclude != WindowExclude::NoOther
                 || frames.iter().any(|frame| frame.0 != begin)
                 || frames.windows(2).any(|pair| pair[0].1 > pair[1].1)
             {

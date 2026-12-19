@@ -184,6 +184,8 @@ impl PrefixSums {
 
 /// What a [`SegmentTree`] folds rows into.
 pub trait Fold: Sync {
+    /// Whether a state for each row is little to keep.
+    const SMALL: bool = true;
     type State: Copy + Send + Sync;
     fn empty(&self) -> Self::State;
     /// Adds the row at `position`, if it counts.

@@ -842,3 +842,87 @@ fn distinct_values_go_on_between_threads() {
         }
     }
 }
+
+/// Those whose states are small, the mode, and lists, over every kind of frame and EXCLUDE.
+#[test]
+fn products_bits_modes_and_lists() {
+    // the products are of powers of two, which are exact in any order
+    check(&[
+        "product(CASE n % 4 WHEN 0 THEN 2.0 WHEN 1 THEN 0.5 WHEN 2 THEN -1.0 END)",
+        "bool_and(n > -20)",
+        "bool_or(n > 20)",
+        "bool_or(DISTINCT n > 20)",
+        "bit_and(n)",
+        "bit_or(n::HUGEINT)",
+        "bit_xor(n::TINYINT)",
+        "approx_count_distinct(n)",
+        "mode(n)",
+        "mode(n % 3)",
+        "mode('text ' || (n % 5))",
+        "mode([n % 4])",
+        "arg_max(i, n)",
+        "arg_min(n, i % 7)",
+        "arg_min('row ' || i, 'key ' || (n % 9))",
+        "arg_max_null(n, i % 5)",
+        "arg_min_nulls_last(i, n)",
+        "count(DISTINCT n)",
+        "sum(DISTINCT n)",
+        "sum(DISTINCT n) FILTER (i % 3 > 0)",
+        "avg(DISTINCT n::DECIMAL(9, 2))",
+        "mode(n) FILTER (i % 3 > 0)",
+        "list(n)",
+        "list('a longer text of row ' || i)",
+        "list([n, i])",
+        "list(n ORDER BY n DESC, i)",
+        "list(DISTINCT n % 4 ORDER BY n % 4)",
+        "list(i) FILTER (i % 3 > 0)",
+        "string_agg('row ' || i)",
+        "string_agg('r' || n, ' and ')",
+        "string_agg(i::VARCHAR, '|' ORDER BY n, i DESC)",
+    ]);
+}
+
+/// As above, of so many rows that threads share them, with frames that are narrow, for the sake of the other way.
+#[test]
+fn threads_share_frames_with_rows_excluded() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i, i // 15000 AS p, i // 3 AS g, i * 7919 % 13 AS back,
+                CASE WHEN i % 11 > 0 THEN i * 7919 % 9 END AS n FROM range(40000) r(i)",
+        )
+        .unwrap();
+    let functions = [
+        "mode(n)",
+        "bit_xor(n)",
+        "product(n % 2 + 1)",
+        "arg_max(i, n)",
+        "count(DISTINCT n)",
+        "sum(DISTINCT n)",
+        "list(n)",
+        "string_agg(n::VARCHAR)",
+    ];
+    for frame in [
+        "ORDER BY g, i ROWS BETWEEN 9 PRECEDING AND 5 FOLLOWING EXCLUDE CURRENT ROW",
+        "ORDER BY g ROWS BETWEEN 9 PRECEDING AND 5 FOLLOWING EXCLUDE GROUP",
+        "PARTITION BY p ORDER BY g ROWS BETWEEN 9 PRECEDING AND 5 FOLLOWING EXCLUDE TIES",
+        "PARTITION BY p ORDER BY g ROWS BETWEEN back PRECEDING AND back FOLLOWING EXCLUDE TIES",
+        "ORDER BY g ROWS BETWEEN 9 PRECEDING AND 5 FOLLOWING",
+    ] {
+        let columns: Vec<String> = functions.iter().map(|f| format!("({f} OVER w)::VARCHAR")).collect();
+        let sql = format!(
+            "SELECT [{}]::VARCHAR FROM t WINDOW w AS ({frame}) ORDER BY i",
+            columns.join(", ")
+        );
+        connection.query("SET debug_window_mode = 'separate'").unwrap();
+        let expected = rows(&mut connection, &sql);
+        connection.query("SET debug_window_mode = 'window'").unwrap();
+        for threads in [1, 8] {
+            connection.query(&format!("SET threads = {threads}")).unwrap();
+            let found = rows(&mut connection, &sql);
+            let wrong = found.iter().zip(&expected).find(|(found, expected)| found != expected);
+            assert_eq!(wrong, None, "{threads} threads {frame}");
+            assert_eq!(found.len(), 40_000);
+        }
+    }
+}
