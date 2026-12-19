@@ -200,6 +200,8 @@ pub struct Pending<'a> {
     /// what the kernel reads, and last the partial sums it writes
     buffers: Vec<Shared>,
     slots: usize,
+    /// the query, for how its slots are put together
+    query: ScanQuery,
     threadgroups: usize,
 }
 
@@ -214,7 +216,7 @@ impl Drop for Pending<'_> {
 }
 
 impl Pending<'_> {
-    /// Waits for the GPU and gives the sums: per group its rows and its sums, as 128-bit integers, then the rows that
+    /// Waits for the GPU and gives the sums: per group its rows, sums and largest values, as 128-bit integers, then the rows that
     /// passed the filter; and the seconds the GPU took.
     pub fn wait(self) -> Result<(Vec<i128>, f64)> {
         self.commands.waitUntilCompleted();
@@ -225,8 +227,10 @@ impl Pending<'_> {
         let mut sums = vec![0i128; self.slots];
         let out = self.buffers.last().ok_or("no results")?.as_slice::<u32>();
         for partial in out[..2 * self.slots * self.threadgroups].chunks_exact(2 * self.slots) {
-            for (sum, words) in sums.iter_mut().zip(partial.chunks_exact(2)) {
-                *sum += i128::from((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
+            for (at, (sum, words)) in sums.iter_mut().zip(partial.chunks_exact(2)).enumerate() {
+                let value = i128::from((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
+                // the last slot is of the rows that passed, and is added up as the first of a group is
+                *sum = self.query.combine(at % self.query.per_group(), *sum, value);
             }
         }
         Ok((sums, self.commands.GPUEndTime() - self.commands.GPUStartTime()))
@@ -450,6 +454,7 @@ impl Scanner {
             batch,
             buffers,
             slots,
+            query: query.clone(),
             threadgroups,
         };
         pending.commands.commit();

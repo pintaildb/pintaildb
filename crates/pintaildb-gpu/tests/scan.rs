@@ -7,7 +7,7 @@ use std::sync::Arc;
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::metal_scan::Batch;
 use pintaildb_gpu::query::{Op, Program};
-use pintaildb_gpu::scan::{ScanQuery, Shape, VECTOR_ROWS};
+use pintaildb_gpu::scan::{Largest, ScanQuery, Shape, VECTOR_ROWS};
 
 struct Random(u64);
 
@@ -48,10 +48,19 @@ fn reference(query: &ScanQuery, dims: &[u32], rows: &[Vec<i64>]) -> Vec<i128> {
             group = group.zip(k).map(|(g, k)| g * dim as usize + k);
         }
         let Some(group) = group else { continue };
+        let of = |l: &Largest| (l.valid.as_ref().is_none_or(|v| v.eval(row) != 0)).then(|| l.value.eval(row));
+        let outside = |l: &Largest| of(l).is_some_and(|v| !(1..1 << 32).contains(&v));
+        if query.largest.iter().any(outside) {
+            continue;
+        }
         let at = group * query.per_group();
         sums[at] += 1;
         for (a, sum) in query.sums.iter().enumerate() {
             sums[at + 1 + a] += i128::from(sum.eval(row));
+        }
+        for (a, l) in query.largest.iter().enumerate() {
+            let slot = &mut sums[at + 1 + query.sums.len() + a];
+            *slot = (*slot).max(of(l).unwrap_or(0).into());
         }
     }
     sums
@@ -87,6 +96,7 @@ fn generated_kernels_give_the_cpus_sums() {
                 .then(|| Program(vec![Column(3), Constant(5), Ge, Column(2), Constant(3000), Lt, And])),
             keys: dims.iter().map(|_| Program(vec![Column(0)])).collect(),
             sums: sums.clone(),
+            largest: Vec::new(),
         };
         let other = (bits * 7) % 33;
         let mut batch = Batch::new(4);
@@ -213,6 +223,7 @@ fn runs_give_each_row_the_value_of_its_run() {
                 filter: Some(Program(vec![Column(1), Constant(200), Lt])),
                 keys: vec![Program(vec![Column(2)])],
                 sums: vec![Program(vec![Column(0)]), Program(vec![Column(0), Column(1), Mul])],
+                largest: Vec::new(),
             };
             let mut batch = Batch::new(3);
             let mut rows = Vec::new();
@@ -300,4 +311,61 @@ fn runs_outside_their_block_are_refused() {
     );
     assert!(batch.runs((place, 0), 32, 0, (place, 0)).is_err(), "no values");
     batch.runs((place, 0), 32, 10, (place, 8)).unwrap();
+}
+
+/// The largest values of groups, under masks and in the threadgroup's table, with rows that have none, groups that have
+/// none, the ends of the 32 bits, and values outside them.
+#[test]
+fn largest_values_match_the_cpus() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0x0DDB_1A5E_5BAD_5EED);
+    use Op::{Add, Column, Constant, Ge, Sub};
+    for groups in [1u64, 2, 3, 40, 300] {
+        for (what, highest) in [
+            ("small", 1000),
+            ("to the end", u64::from(u32::MAX)),
+            ("outside", 1 << 33),
+        ] {
+            let query = ScanQuery {
+                columns: 3,
+                lookup: vec![false; 3],
+                filter: Some(Program(vec![Column(0), Constant(5), Ge])),
+                keys: vec![Program(vec![Column(1)])],
+                sums: vec![Program(vec![Column(0)])],
+                largest: vec![
+                    Largest {
+                        value: Program(vec![Column(0)]),
+                        valid: None,
+                    },
+                    // the smallest of column 0, and only of the rows that have one
+                    Largest {
+                        value: Program(vec![Constant(highest as i64), Column(0), Sub, Constant(1), Add]),
+                        valid: Some(Program(vec![Column(2)])),
+                    },
+                ],
+            };
+            let mut batch = Batch::new(3);
+            let mut rows = Vec::new();
+            for count in [VECTOR_ROWS, 5, VECTOR_ROWS, VECTOR_ROWS, 1000, VECTOR_ROWS] {
+                let values: Vec<u64> = (0..count).map(|_| random.next() % highest + 1).collect();
+                let keys: Vec<u64> = (0..count).map(|_| random.next() % groups).collect();
+                // no row of group 1 has a value
+                let valid: Vec<u64> = keys.iter().map(|&k| u64::from(k != 1) & random.next()).collect();
+                batch.vector(count).unwrap();
+                for (values, bits) in [(&values, 40), (&keys, 9), (&valid, 1)] {
+                    let place = scanner.block(&mut batch, &Arc::new(pack(values, bits))).unwrap();
+                    batch.tile(Some(place), 0, bits, 0, 0, false, 0).unwrap();
+                }
+                rows.extend((0..count).map(|i| vec![values[i] as i64, keys[i] as i64, valid[i] as i64 & 1]));
+            }
+            let dims = [groups as u32];
+            let mut shape = Shape::new(3);
+            shape.dims = dims.to_vec();
+            let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
+            assert_eq!(got, reference(&query, &dims, &rows), "{groups} groups, {what}");
+            let counted: i128 = got[..got.len() - 1].iter().step_by(query.per_group()).sum();
+            assert_eq!(counted < got[got.len() - 1], what == "outside", "rows outside are told");
+        }
+    }
 }

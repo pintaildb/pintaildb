@@ -518,3 +518,77 @@ fn gpu_reads_runs() {
     drop(context);
     let _ = std::fs::remove_file(&path);
 }
+
+/// `min` and `max`: of every type, values below 0, NULLs and groups of nothing else, in few groups and many, and where
+/// values come that the file's statistics do not know of.
+#[cfg(target_os = "macos")]
+#[test]
+fn gpu_finds_the_least_and_most() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-extremes-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TABLE t AS SELECT i, (hash(i) % 2001)::INTEGER - 1000 AS v, ((hash(i, 1) % 200)::INTEGER - 100)::TINYINT AS tiny, \
+                 (hash(i, 2) % 65536)::USMALLINT AS u, 5000000000 + (hash(i, 3) % 4000000000)::BIGINT AS big, \
+                 ((hash(i, 4) // 2)::BIGINT - 4000000000000000000) AS wide, \
+                 ((hash(i, 5) % 1000000)::INTEGER - 500000)::DECIMAL(12,2) AS money, \
+                 DATE '1960-01-01' + (hash(i, 6) % 20000)::INTEGER AS day, \
+                 CASE WHEN hash(i, 7) % 3 = 0 OR hash(i, 8) % 7 = 2 THEN NULL ELSE (hash(i, 9) % 500)::INTEGER END AS n, \
+                 (hash(i, 8) % 7)::SMALLINT AS g, (hash(i, 10) % 300)::SMALLINT AS many, \
+                 'name ' || (hash(i, 11) % 4) AS s, NULL::INTEGER AS none \
+             FROM range(600123) r(i)",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let queries = [
+        "SELECT min(v), max(v), count(*) FROM t WHERE u < 60000",
+        "SELECT min(tiny), max(tiny), min(u), max(u), min(big), max(big) FROM t WHERE v <> 3",
+        "SELECT min(money), max(money), min(day), max(day) FROM t WHERE v BETWEEN -50 AND 50",
+        "SELECT g, min(n), max(n), min(day), sum(v), avg(n) FROM t GROUP BY g",
+        "SELECT many, min(v), max(i) FROM t GROUP BY many",
+        "SELECT many, max(n) FROM t GROUP BY many",
+        "SELECT s, max(day), min(money), max(u), count(*) FROM t WHERE n IS NOT NULL GROUP BY s",
+        "SELECT s, max(v) FROM t GROUP BY s",
+        "SELECT min(v), max(n) FROM t WHERE v > 500 AND v < 501",
+        "SELECT g, min(i), max(i) FROM t WHERE i >= 400000 GROUP BY g",
+        // these are the CPU's: a range of more than 32 bits, nothing but NULLs, strings
+        "SELECT g, min(wide), max(wide) FROM t GROUP BY g",
+        "SELECT g, min(none), max(v) FROM t GROUP BY g",
+        "SELECT g, min(s), max(v) FROM t GROUP BY g",
+    ];
+    let check = |context: &mut ClientContext, on_gpu: usize| {
+        for (at, sql) in queries.into_iter().enumerate() {
+            gpu(context, "off");
+            let cpu = rows(context, sql);
+            gpu(context, "force");
+            assert_eq!(rows(context, sql), cpu, "{sql}");
+            if at < on_gpu && gpu_name().is_ok() {
+                let analyzed = explain(context, &format!("ANALYZE {sql}"));
+                assert!(analyzed.contains("GPU Time"), "{sql}: {analyzed}");
+            }
+        }
+    };
+    check(&mut context, 10);
+    context
+        .query("CREATE TABLE few AS SELECT * FROM t WHERE i < 10")
+        .unwrap();
+    context.query("BEGIN").unwrap();
+    for change in [
+        // just past what the file has, and far past it
+        "INSERT INTO t SELECT i, 1001, tiny, u, big, wide, money, day, 500, g, many, s, none FROM few WHERE i = 7",
+        "INSERT INTO t SELECT i, -1001, tiny, u, 1, wide, money, DATE '1200-01-01', -1, g, many, s, 4 FROM few WHERE i = 9",
+        "UPDATE t SET v = 2000000000, day = DATE '5000-01-01' WHERE i % 100000 = 5",
+        "DELETE FROM t WHERE v > 900",
+    ] {
+        context.query(change).unwrap();
+        check(&mut context, 0);
+    }
+    context.query("COMMIT").unwrap();
+    check(&mut context, 0);
+    drop(context);
+    let _ = std::fs::remove_file(&path);
+}

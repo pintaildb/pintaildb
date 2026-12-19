@@ -3,7 +3,8 @@
 //!
 //! [`plan`] looks at an aggregate over projections and filters of a table and writes what the GPU has to do as a
 //! [`ScanQuery`], or gives up, and the aggregate is planned as ever. What it takes is what `gpu_aggregate.rs` takes
-//! (sums the optimizer proved to fit 64 bits, counts, small integer groups), and besides that filters that compare
+//! (sums the optimizer proved to fit 64 bits, counts, small integer groups), and besides that the `min` and `max` of a
+//! column whose values are within 32 bits of each other ([`Distance`]), filters that compare
 //! integers, decimals and dates, and groups of a string column, or of any expression of one, by its dictionary.
 //!
 //! Running it, the CPU walks the row groups the zone maps leave and tells the GPU for each vector of each column where
@@ -32,7 +33,7 @@ use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE, interrupt
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::metal_scan::{Batch, Pending, Place};
 use pintaildb_gpu::query::{Op, Program};
-use pintaildb_gpu::scan::{self, ScanQuery, Shape};
+use pintaildb_gpu::scan::{self, Largest, ScanQuery, Shape};
 use pintaildb_parser::ast::ComparisonOp;
 
 use super::expression_executor::execute;
@@ -99,6 +100,28 @@ enum Aggregate {
     Sum(usize, Option<usize>),
     /// an average: the sum and the count of a [`Self::Sum`], and the digits after the point of what is summed
     Average(usize, Option<usize>, u32),
+    /// a `min` or `max`, from what is at this place of [`ScanQuery::largest`]
+    Extreme(usize, Distance),
+}
+
+/// What the GPU keeps the largest of, to know a column's smallest or largest value: how far each is from the other end of
+/// the column's range, plus 1, as 0 is for no value. So it takes 32 bits where the range does.
+#[derive(Debug, Clone, Copy)]
+enum Distance {
+    /// for `max`: from the range's smallest value
+    From(i64),
+    /// for `min`: to its largest
+    To(i64),
+}
+
+impl Distance {
+    /// The value at distance `largest`.
+    fn value(self, largest: i128) -> Option<i128> {
+        (largest > 0).then(|| match self {
+            Distance::From(least) => i128::from(least) + largest - 1,
+            Distance::To(most) => i128::from(most) - (largest - 1),
+        })
+    }
 }
 
 /// What the GPU has to do in place of an aggregate and all below it.
@@ -335,6 +358,48 @@ fn sum_of_values(
     Some((sum, Some(sum_at(valid, sums))))
 }
 
+/// The bounds `statistics` know of a column's values, as integers.
+fn bounds(statistics: Option<&[ColumnStatistics]>, column: usize) -> Option<(i64, i64)> {
+    let of_column = statistics?.get(column)?;
+    let bound = |value: &Option<Value>| i64::try_from(value.as_ref()?.as_i128()?).ok();
+    bound(&of_column.min).zip(bound(&of_column.max))
+}
+
+/// What to keep the largest of for the `min` or `max` of the column `expr` is, whose values `statistics` say are within
+/// 32 bits. The kernel tells where one is not within what they say.
+fn extreme(
+    expr: &BoundExpr,
+    max: bool,
+    statistics: Option<&[ColumnStatistics]>,
+    nullable: &[bool],
+    inputs: &mut Vec<usize>,
+) -> Option<(Largest, Distance)> {
+    let BoundExprKind::Reference(column) = expr.kind else {
+        return None;
+    };
+    let (least, most) = bounds(statistics, column)?;
+    if most.checked_sub(least)? >= i64::from(u32::MAX) {
+        return None;
+    }
+    let mut ops = Vec::new();
+    compile(expr, inputs, &mut ops)?;
+    let valid = valid(&ops, nullable, inputs)?;
+    let distance = if max {
+        ops.extend([Op::Constant(least), Op::Sub]);
+        Distance::From(least)
+    } else {
+        ops.insert(0, Op::Constant(most));
+        ops.push(Op::Sub);
+        Distance::To(most)
+    };
+    ops.extend([Op::Constant(1), Op::Add]);
+    let largest = Largest {
+        value: Program(ops),
+        valid: (!valid.is_empty()).then_some(Program(valid)),
+    };
+    Some((largest, distance))
+}
+
 /// Whether the column `expr` is, or widens, adds up to 64 bits over `rows` rows, by its statistics. The optimizer
 /// proves that of a `sum` (`sum_no_overflow`), but not of an `avg`.
 fn sum_fits(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>, rows: usize) -> bool {
@@ -548,6 +613,16 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
                     operand(&child, &mut inputs, &mut ops)?;
                     let (sum, values) = sum_of_values(ops, &nullable, &mut inputs, &mut query.sums)?;
                     Aggregate::Average(sum, values, scale(&child.return_type))
+                }
+                ("min" | "max", [child]) => {
+                    let child = of_table(child, below)?;
+                    let max = aggregate.function.name == "max";
+                    let (largest, distance) = extreme(&child, max, statistics.as_deref(), &nullable, &mut inputs)?;
+                    let at = query.largest.iter().position(|l| *l == largest).unwrap_or_else(|| {
+                        query.largest.push(largest);
+                        query.largest.len() - 1
+                    });
+                    Aggregate::Extreme(at, distance)
                 }
                 _ => return None,
             },
@@ -956,8 +1031,8 @@ impl Scan {
                 rest /= dim as usize;
             }
             let totals = totals.entry(numbers).or_insert_with(|| vec![0; sums.len()]);
-            for (total, sum) in totals.iter_mut().zip(sums) {
-                *total += sum;
+            for (slot, (total, sum)) in totals.iter_mut().zip(sums).enumerate() {
+                *total = self.query.combine(slot, *total, *sum);
             }
         }
         if counted != *passed {
@@ -1014,6 +1089,7 @@ impl Scan {
                         let values = values.map_or(sums[0], |values| sums[1 + values]);
                         (values > 0).then(|| sums[1 + at])
                     }
+                    Aggregate::Extreme(at, distance) => distance.value(sums[1 + self.query.sums.len() + at]),
                     Aggregate::Average(..) => None,
                 })
                 .collect();

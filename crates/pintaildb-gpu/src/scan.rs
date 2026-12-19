@@ -8,6 +8,8 @@
 //! up to the row's instead of the row's own ([`Running`]). Of values stored once for a run of rows, a row takes the packed
 //! value of its run, which a bitmap of where runs start tells ([`Tile::runs`]). Strings of a small dictionary are their packed codes looked up in a table.
 //!
+//! Besides sums there are largest values ([`Largest`]), of 32 bits: an M1's threadgroups have no atomic maximum of 64.
+//!
 //! Two ways to add a row to its group. With few sums in all, every thread keeps those of all groups and adds the row to
 //! each group under a mask. With more, they no longer fit its registers, and the kernel gets many times slower at once
 //! (§12.5); then a threadgroup keeps one table of sums that its threads add into atomically.
@@ -40,6 +42,17 @@ pub struct ScanQuery {
     pub keys: Vec<Program>,
     /// what is added up per group, besides its rows
     pub sums: Vec<Program>,
+    /// what is kept the largest of per group
+    pub largest: Vec<Largest>,
+}
+
+/// The largest value of a group's rows, of those that have one; 0 where none has. Values are 1 to 2^32 - 1: a row with
+/// another is put in no group, as one whose key is outside its values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Largest {
+    pub value: Program,
+    /// whether the row has a value (not 0), if not all have
+    pub valid: Option<Program>,
 }
 
 /// Whether a kernel adds up the packed values of a column before it uses them, for tiles stored as differences. Then each
@@ -157,9 +170,20 @@ pub(crate) struct Tile {
 }
 
 impl ScanQuery {
-    /// Slots of a group: its rows, then its sums.
+    /// Slots of a group: its rows, then its sums, then its largest values.
     pub fn per_group(&self) -> usize {
-        1 + self.sums.len()
+        1 + self.sums.len() + self.largest.len()
+    }
+
+    /// Puts together two values of slot `slot` of a group.
+    pub fn combine(&self, slot: usize, a: i128, b: i128) -> i128 {
+        if slot > self.sums.len() { a.max(b) } else { a + b }
+    }
+
+    /// Its programs, in the order the kernel has them.
+    fn programs(&self) -> impl Iterator<Item = &Program> {
+        let largest = self.largest.iter().flat_map(|l| [&l.value].into_iter().chain(&l.valid));
+        self.filter.iter().chain(&self.keys).chain(&self.sums).chain(largest)
     }
 
     /// All slots: those of each group, then the rows that passed the filter, which the groups' rows must add up to.
@@ -177,7 +201,7 @@ impl ScanQuery {
         if self.columns == 0 || self.columns > 64 || self.lookup.len() != self.columns {
             return Err(format!("{} columns", self.columns));
         }
-        for program in self.filter.iter().chain(&self.keys).chain(&self.sums) {
+        for program in self.programs() {
             program.check(self.columns)?;
         }
         Ok(())
@@ -186,8 +210,8 @@ impl ScanQuery {
     /// The constants of its programs, in the order the kernel numbers them: they are arguments, so that the same
     /// query with other constants has the same kernel.
     pub fn constants(&self) -> Vec<i64> {
-        let programs = self.filter.iter().chain(&self.keys).chain(&self.sums);
-        let mut constants: Vec<i64> = programs
+        let mut constants: Vec<i64> = self
+            .programs()
             .flat_map(|p| &p.0)
             .filter_map(|op| match op {
                 Op::Constant(k) => Some(*k),
@@ -375,6 +399,12 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         .iter()
         .map(|s| expression(s, &mut constants))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut largest = Vec::new();
+    for l in &query.largest {
+        let value = expression(&l.value, &mut constants)?;
+        let valid = l.valid.as_ref().map(|v| expression(v, &mut constants)).transpose()?;
+        largest.push((value, valid));
+    }
 
     let mut s = String::from(HEAD);
     // writing to a String does not fail
@@ -393,6 +423,9 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             let _ = writeln!(s, "    uint n{g} = 0;");
             for a in 0..sums.len() {
                 let _ = writeln!(s, "    ulong s{g}_{a} = 0;");
+            }
+            for a in 0..largest.len() {
+                let _ = writeln!(s, "    uint m{g}_{a} = 0;");
             }
         }
     } else {
@@ -461,6 +494,15 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         let _ = write!(group, " + uint(key{at}) * {stride}u");
         let _ = write!(inside, " && key{at} < {dim}ul");
     }
+    for (a, (value, valid)) in largest.iter().enumerate() {
+        let valid = valid.as_ref().map_or("true".into(), |v| format!("{v} != 0"));
+        // 0 wraps to far outside
+        let _ = writeln!(
+            s,
+            "            ulong x{a} = {value}; bool has{a} = {valid}; uint m{a} = has{a} ? uint(x{a}) : 0;"
+        );
+        let _ = write!(inside, " && !(has{a} && x{a} - 1 >= 0xFFFFFFFFul)");
+    }
     s.push_str("            passed += uint(pass);\n");
     if masked {
         let _ = writeln!(
@@ -477,6 +519,9 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             );
             for a in 0..sums.len() {
                 let _ = writeln!(s, "              s{g}_{a} += v{a} & mask;");
+            }
+            for a in 0..largest.len() {
+                let _ = writeln!(s, "              m{g}_{a} = max(m{g}_{a}, m{a} & uint(mask));");
             }
             s.push_str("            }\n");
         }
@@ -497,6 +542,13 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
               atomic_fetch_add_explicit(&table[at + {}], uint(x >> 32) + (old + low < old ? 1u : 0u), \
                  memory_order_relaxed); }}",
                 low + 1
+            );
+        }
+        for a in 0..largest.len() {
+            let _ = writeln!(
+                s,
+                "            atomic_fetch_max_explicit(&table[at + {}], m{a}, memory_order_relaxed);",
+                2 * (1 + sums.len() + a)
             );
         }
     }
@@ -526,13 +578,26 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
       if (lane == 0) sums[simd * {slots} + {slot}] = ulong(p) + (ulong(q) << 22) + (ulong(r) << 43); }}"
                 );
             }
+            for a in 0..largest.len() {
+                let slot = g * per_group + 1 + sums.len() + a;
+                let _ = writeln!(
+                    s,
+                    "    {{ uint x = simd_max(m{g}_{a}); if (lane == 0) sums[simd * {slots} + {slot}] = ulong(x); }}"
+                );
+            }
         }
+        let add = if largest.is_empty() {
+            "x += y".into()
+        } else {
+            let first = 1 + sums.len();
+            format!("x = i < {total} && i % {per_group} >= {first} ? max(x, y) : x + y")
+        };
         let _ = write!(
             s,
             "    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < {slots}; i += {THREADS}) {{
         ulong x = 0;
-        for (uint j = 0; j < {simds}; j++) x += sums[j * {slots} + i];
+        for (uint j = 0; j < {simds}; j++) {{ ulong y = sums[j * {slots} + i]; {add}; }}
         out[2 * (tg * {slots} + i)] = uint(x);
         out[2 * (tg * {slots} + i) + 1] = uint(x >> 32);
     }}

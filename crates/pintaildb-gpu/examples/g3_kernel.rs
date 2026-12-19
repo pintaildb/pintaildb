@@ -24,6 +24,7 @@ fn main() {
         lookup: vec![false, false, false, false, false, true, true],
         filter: Some(Program(vec![Column(0), Constant(2400), Le])),
         keys: vec![Program(vec![Column(5)]), Program(vec![Column(6)])],
+        largest: Vec::new(),
         sums: vec![
             Program(vec![Column(1)]),
             Program(vec![Column(2)]),
@@ -40,6 +41,7 @@ fn main() {
         lookup: vec![false; 4],
         filter: Some(Program(q6_filter)),
         keys: Vec::new(),
+        largest: Vec::new(),
         sums: vec![Program(vec![Column(2), Column(3), Mul])],
     };
     let Some(gpu) = Gpu::get() else {

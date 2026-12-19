@@ -8,7 +8,7 @@ runs whole aggregates on the GPU with the CPU's results, and is slower than the 
 for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU's 8 threads, which meets its gate
 (§12.5). `gpu = 'auto'` sends queries there where it is expected to be faster (phase 757, §12.6), and
 the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8)
-and columns stored as runs (phase 781, §12.9).
+and columns stored as runs (phase 781, §12.9), and finds `MIN` and `MAX` (phase 783, §12.10).
 The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
@@ -558,7 +558,7 @@ Not done or not known:
 - Only macOS.
 - NULLs send the whole query back to the CPU, after what the GPU did by then (until phase 768, §12.8). So do strings
   outside group keys.
-- `MIN` and `MAX` are not taken, nor sums the optimizer has not proven to fit 64 bits.
+- `MIN` and `MAX` are not taken (until phase 783, §12.10), nor sums the optimizer has not proven to fit 64 bits.
 - The blocks of a batch are pinned; nothing was measured with a file larger than memory, or on battery.
 
 ### 12.6 `gpu = 'auto'` (2026-12-18, phase 757)
@@ -702,7 +702,7 @@ CPU as much. `auto`'s rule no longer asks about NULLs, and is as it was otherwis
 With `PINTAILDB_GPU=force`, the corpus fails in 24 files more than with `off`: the 22 of §12.7 that check plans and counts, and
 two that read from the network and failed for that. It found one mistake on the way: `avg(x) EXPORT_STATE`, whose result is
 the state, was taken for an average. Still the CPU's to decode: RLE (until phase 781,
-§12.9). Still the CPU's whole: `MIN`, `MAX`, averages of expressions,
+§12.9). Still the CPU's whole: `MIN`, `MAX` (until phase 783, §12.10), averages of expressions,
 sums of a column the statistics know no bounds of (nothing but NULLs, say), strings outside group keys.
 
 The test of this compares the GPU with the CPU after inserts, updates, deletes and a checkpoint, and found a bug of the
@@ -746,3 +746,32 @@ With `PINTAILDB_GPU=force` the corpus fails in 25 files more than with `off`: th
 busy with other builds, which pass alone. One of them is `recursive_cte_key_finalized_values`, whose queries may take 10
 seconds: a recursive query of thousands of steps has an aggregate of a few rows in each, and `force` sends every one to the
 GPU, at about 2 ms (a thousand of them: 2 s, instead of 15 ms). `auto` leaves them to the CPU.
+
+### 12.10 `MIN` and `MAX` (2026-12-19, phase 783)
+
+A thread that keeps its own sums can keep a smallest or largest value as well, but a threadgroup's shared table needs an
+atomic maximum, and an M1 has none of 64 bits. So what is kept has 32 (`Largest` in `pintaildb-gpu/src/scan.rs`):
+
+- **For `max`, how far a value is from the column's smallest, plus 1; for `min`, how far it is from the largest, plus 1**,
+  by the table's statistics. The kernel then knows one thing only, the largest value, and 0 says that there was none: so
+  NULLs need no count beside them, and a group of nothing but NULLs gives NULL.
+- A column whose values are 2^32 - 1 or more apart stays on the CPU. Dates, prices and most ids are within that.
+- **A value the statistics do not know of** must not be lost or wrap around. The kernel puts such a row in no group, as it
+  does a row whose key is outside its range; the counts then differ, and the CPU's plan runs.
+- It takes columns of integers, decimals and dates. Expressions, strings and floating-point numbers are the CPU's.
+
+`lineitem` at SF10, milliseconds, medians of 3 shells each in turn (one thread: one shell). Other sessions were building
+(load 31 to 54), so the 8-thread numbers of the CPU are worse than on a quiet machine; those of one thread suffer less:
+
+| Query | CPU, 8 threads | GPU (`auto`) | CPU, 1 thread | GPU (`auto`) |
+|---|---|---|---|---|
+| `min` and `max` of a price, a filter | 58 | 12 | 230 | 9 |
+| `max` of a date, a filter | 50 | 16 | 154 | 9 |
+| `min` and `max` of a date, by flag | 196 | 9 | 665 | 8 |
+| four, by flag and status | 134 | 12 | 747 | 21 |
+| `min` and `max` of `l_orderkey`, by `l_linenumber` | 70 | 7 | 381 | 9 |
+| sum, `max` and `avg`, by flag | 218 | 12 | 1056 | 14 |
+
+With no filter or group the optimizer answers from the statistics, as before. With `PINTAILDB_GPU=force` the corpus fails in
+23 files more than with `off`, all of which check plans or what the CPU's scan counts: the 22 of §12.7, and
+`partition_stats_exactness`, which wants to see the CPU's scan for a `min` and `max`.
