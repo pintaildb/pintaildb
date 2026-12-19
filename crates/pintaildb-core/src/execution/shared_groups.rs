@@ -136,6 +136,7 @@ impl SharedGroups {
         // (texts of 32 bytes, if any: more take no more than the bounds for them)
         let texts = if table.shape().texts() { 4 } else { 0 };
         let block = BLOCK_ROWS * (table.shape().words() + texts + values + 1) * std::mem::size_of::<u64>();
+        // (twice as many wait for a few partitions at a time, and half as many for most)
         block * PARTITIONS * (WAITING_BLOCKS + threads)
     }
 
@@ -287,32 +288,36 @@ impl SharedGroups {
                 rows.busy.push(partition);
             }
         }
-        let waiting = {
-            let mut waiting = self.partitions[partition].waiting.lock();
+        let Partition { waiting, table } = &self.partitions[partition];
+        let enough = {
+            let mut waiting = waiting.lock();
             waiting.bytes += block.bytes.capacity();
             waiting.blocks.push(block);
-            if waiting.blocks.len() < WAITING_BLOCKS && waiting.bytes < WAITING_BYTES {
-                return;
-            }
-            std::mem::take(&mut *waiting)
+            (waiting.blocks.len() / WAITING_BLOCKS).max(waiting.bytes / WAITING_BYTES)
         };
-        self.add_blocks(partition, &waiting.blocks);
-        rows.keep_spare(waiting.blocks);
+        // a thread doesn't wait for another that adds rows to the table now, but leaves its own there, unless too many
+        // come to be there
+        let table = match enough {
+            0 => None,
+            1 => table.try_lock(),
+            _ => Some(table.lock()),
+        };
+        if let Some(mut table) = table {
+            let blocks = std::mem::take(&mut *waiting.lock()).blocks;
+            let before = table.bytes();
+            for block in &blocks {
+                table.add(block);
+            }
+            self.bytes.fetch_add(table.bytes() - before, Ordering::Relaxed);
+            drop(table);
+            rows.keep_spare(blocks);
+        }
     }
 
     /// All partitions, from another one for each call.
     fn in_turn(&self) -> impl Iterator<Item = usize> + use<> {
         let first = self.turn.fetch_add(PARTITIONS / 8 + 1, Ordering::Relaxed);
         (0..PARTITIONS).map(move |at| (first + at) % PARTITIONS)
-    }
-
-    fn add_blocks(&self, partition: usize, blocks: &[RowBlock]) {
-        let mut table = self.partitions[partition].table.lock();
-        let before = table.bytes();
-        for block in blocks {
-            table.add(block);
-        }
-        self.bytes.fetch_add(table.bytes() - before, Ordering::Relaxed);
     }
 
     /// Gives all that a thread has to those that wait.

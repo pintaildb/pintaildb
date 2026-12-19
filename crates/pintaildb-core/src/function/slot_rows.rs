@@ -552,6 +552,10 @@ fn add_wide(words: &mut [u64], value: u128) {
 /// ([`read_key`]): an arbitrary one that no data is likely to have.
 const NULL_KEY: u64 = 0x93c4_67e3_7db0_c7a4;
 
+/// How many rows before its own a row's slot is asked for: a table of tens of thousands of groups is mostly not in the
+/// caches, and the processor then waits for several slots at once.
+const AHEAD: usize = 16;
+
 /// The length of a NULL among texts, which no text has.
 const NULL_TEXT: u64 = u32::MAX as u64;
 
@@ -1055,7 +1059,8 @@ impl KeyTable {
             self.ids.clear();
             match (self.shape.texts, self.shape.words) {
                 (true, _) => {
-                    for row in rows.chunks_exact(width) {
+                    for (at, row) in rows.chunks_exact(width).enumerate() {
+                        self.prefetch_texts(rows, at, width);
                         let slot = self.find_texts(&row[..self.shape.words], &block.bytes);
                         self.ids.push(slot);
                     }
@@ -1084,11 +1089,40 @@ impl KeyTable {
 
     /// Finds the slot of each of `rows`, of `width` words that start with a key of `K` numbers, and counts the row.
     fn find_numbers<const K: usize>(&mut self, rows: &[u64], width: usize) {
-        for row in rows.chunks_exact(width) {
+        let stride = self.rows.stride;
+        let last = self.rows.words.len() / stride - 1;
+        for (at, row) in rows.chunks_exact(width).enumerate() {
+            let ahead = rows.get((at + AHEAD) * width..);
+            if let Some((key, _)) = ahead.and_then(|ahead| ahead.split_first_chunk::<K>()) {
+                let slot = hash_key(key.iter().copied()) as usize >> 8 & last;
+                pintaildb_common::prefetch(&self.rows.words[slot * stride]);
+            }
             let (key, _) = row.split_first_chunk::<K>().expect("a key and values");
             let slot = self.rows.find::<K>(key, &mut self.groups);
             self.rows.words[slot * self.rows.stride] += 1;
             self.ids.push(slot as u32);
+        }
+    }
+
+    /// Has the slots of rows after row `at` of `rows`, of `width` words each, brought into the cache, and then the long
+    /// text that is there ([`AHEAD`]).
+    #[inline(always)]
+    fn prefetch_texts(&self, rows: &[u64], at: usize, width: usize) {
+        let stride = self.rows.stride;
+        let last = self.rows.words.len() / stride - 1;
+        if let Some(hash) = rows.get((at + AHEAD) * width) {
+            pintaildb_common::prefetch(&self.rows.words[(*hash as usize >> 8 & last) * stride]);
+        }
+        if let Some(hash) = rows.get((at + AHEAD / 2) * width) {
+            let key = &self.rows.words[(*hash as usize >> 8 & last) * stride + 1..];
+            // (of the first text, which is mostly the only one)
+            let text = self.shape.kinds.iter().position(|kind| *kind == KeyKind::Text);
+            if key[0] == *hash
+                && let Some(text) = text
+                && let Some(place) = text_place(key[self.shape.starts[text] + 1])
+            {
+                pintaildb_common::prefetch(&self.bytes[place.start]);
+            }
         }
     }
 
