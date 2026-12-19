@@ -6,17 +6,19 @@
 //!
 //! `time(N) = scan ÷ scan rate + rows ÷ CPU rate + exchanged bytes ÷ (N × network rate) + overhead`
 //!
-//! where what runs split (below a split scan or a hash, round-robin or broadcast exchange) takes `1 ÷ N` of its scan
-//! and `1 ÷ (N × 0.95)` of its rows, and what runs in one place all of it. A hash, round-robin or gather exchange sends
+//! with the rates of a thread times the threads of a node. What runs split (below a split scan or a hash, round-robin
+//! or broadcast exchange) takes `0.2 + 0.8 ÷ N` of its scan and rows, and what runs in one place all of it. A hash, round-robin or gather exchange sends
 //! `(N − 1) ÷ N` of its bytes over the network, a broadcast `N − 1` copies. `cost(N) = N × price × time(N)`.
 //!
 //! A query stays on one node when that meets the latency target and its largest hash table or sort fits in a node's
 //! memory. Otherwise it takes the smallest N that meets both; failing that, from the smallest N where the memory fits
 //! it adds nodes, one or several at once, while they still speed it up by at least `alpha` each.
 //!
-//! The default rates are guesses, not measurements: no cluster runs yet (phase 4). Until then it is on only where a
-//! test or `PINTAILDB_COST_MODEL` asks for it, where "nodes" are the copies of each fragment in one process, and where
-//! a connection's workers come with a profile (`Workers::profile`), as those of a server's cluster do.
+//! The default rates were fitted to TPC-H at scale factors 0.3 and 1 on up to 5 worker processes of 2 threads, on one
+//! machine (phase 779, `tools/cluster_rates.py`); the network's is an assumption, as is that a scan from an object
+//! store is as fast. The model is on where a connection's workers come with a profile (`Workers::profile`), as those of
+//! a server's cluster do, and where a test or `PINTAILDB_COST_MODEL` asks for it: there "nodes" are the copies of each
+//! fragment in one process.
 
 use super::distribute::{BROADCAST_CAP_BYTES, JoinStrategy, distribute_with, estimated_bytes};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind as K};
@@ -27,10 +29,11 @@ use std::sync::OnceLock;
 /// separated by commas ([`ClusterProfile::parse`]); an empty value takes the defaults.
 pub const COST_MODEL_VARIABLE: &str = "PINTAILDB_COST_MODEL";
 
-/// The share of a node's CPU rate a split part of the plan gets on each node (Amdahl's losses, §1.1).
-const PARALLEL_EFFICIENCY: f64 = 0.95;
+/// The share of what runs split that more nodes don't make faster (Amdahl's losses, §1.1): split plans go without the
+/// filters that joins give their probe sides, their rows are encoded and decoded, and shares are uneven.
+const SERIAL_SHARE: f64 = 0.2;
 
-/// What the nodes a query may run on are like. The defaults are guesses until a cluster runs (phase 4).
+/// What the nodes a query may run on are like.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClusterProfile {
     /// the most nodes a query may take (`nodes`)
@@ -64,12 +67,12 @@ impl Default for ClusterProfile {
             nodes: 8,
             threads: 8,
             threads_here: 8,
-            scan_bytes_per_second: 500e6,
-            rows_per_second: 25e6,
+            scan_bytes_per_second: 1e9,
+            rows_per_second: 40e6,
             // 10 Gbit/s
             network_bytes_per_second: 1.25e9,
             memory_bytes: 16e9,
-            overhead_seconds: 0.01,
+            overhead_seconds: 0.002,
             target_seconds: 1.0,
             alpha: 0.1,
             price_per_hour: 1.0,
@@ -264,10 +267,9 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
         profile.scan_bytes_per_second * threads,
         profile.rows_per_second * threads,
     );
-    let mut seconds = work.serial_scan / scan
-        + work.split_scan / (n * scan)
-        + work.serial_rows / cpu
-        + work.split_rows / (n * cpu * if nodes > 1 { PARALLEL_EFFICIENCY } else { 1.0 });
+    let split = SERIAL_SHARE + (1.0 - SERIAL_SHARE) / n;
+    let mut seconds =
+        (work.serial_scan + split * work.split_scan) / scan + (work.serial_rows + split * work.split_rows) / cpu;
     if nodes > 1 {
         seconds += work.exchanged / (n * profile.network_bytes_per_second) + profile.overhead_seconds;
     }

@@ -258,20 +258,38 @@ the rows it sent and the bytes of its encoded frames (`Bytes Sent`, once for eac
 
 Phase 695 added the cost model of §1.1 (`optimizer/distribute_cost.rs`). For N from 1 up to the profile's `nodes` it
 runs the pass for N and estimates `time(N)` from the written estimates: scan bytes and rows at a node's rates, the
-part below a split scan or a hash, round-robin or broadcast exchange divided by N (rows by `N × 0.95`), and what the
+part below a split scan or a hash, round-robin or broadcast exchange `0.2 + 0.8 ÷ N` of it, and what the
 exchanges send over the network (`(N − 1) ÷ N` of a hash, round-robin or gather exchange, `N − 1` copies of a
 broadcast) at its rate, plus a fixed overhead; `cost(N) = N × price × time(N)`. It also estimates the largest hash
 table or sort a node holds. A query stays single when one node meets the latency target and holds it; otherwise it
 takes the fewest nodes that meet both, or, when none does, adds nodes from the fewest that hold it, one or several at
 once, while they still speed it up by `alpha` each. Joins run broadcast under the 100 MB cap. `PINTAILDB_COST_MODEL=nodes=8,target_ms=1000,...`
 turns it on (the "nodes" are copies of each fragment in one process until phase 4), and `EXPLAIN` shows a `Cost
-Model` node with the choice and each N's time, memory and bytes sent above the plan. Its rates (4 GB/s of scan and
-200 M rows/s a node, 10 Gbit/s of network, 16 GB) are guesses: fitting them and the check against a sweep of N on
-TPC-H and TPC-DS (within 1.25× of the best N in node-seconds) wait for real runs on several nodes. It found that the
+Model` node with the choice and each N's time, memory and bytes sent above the plan. It found that the
 pass did not split an aggregate with a `sum` of integers that statistics had made a `sum_no_overflow`, so such a query
 read its scan whole and gained nothing from nodes. Since phase 772 it does: the proof that the sum of all rows fits in 64
 bits holds for any of them. A `sum_no_overflow` that a query calls itself still runs in one phase, as it must fail
 when a state overflows.
+
+Phase 779 measured the model on a cluster: `examples/cluster_rates.rs` of `pintaildb-server` times TPC-H from Parquet on
+1 to N worker processes next to what the model takes each query to do, and `tools/cluster_rates.py` fits the rates and
+says what choosing N by them costs against the best N. The first runs showed no speedup from any number of nodes, for
+four reasons, all fixed in the phase: 11 of the 22 queries never went to workers, as fragments could not name the
+arithmetic of DECIMALs; the first copy of a split Parquet scan read every file whole when it read ahead, as it does by
+default; every worker ran its fragments on one thread, as a plan is cut before the query's memory knows its threads
+(now on all the worker has, or fewer where the session lowered `threads`); and exchanges between workers held 1 MiB, the
+cap of the test modes, rather than those of §5.1, which made query 9 at SF0.3 take 5 times as long on 3 nodes.
+
+With the first three fixed, on the build machine, query 1 at SF1 takes 90, 50, 38 and 30 ms on 1, 2, 3 and 5 nodes of two threads, query 6 50, 30, 23
+and 27, and query 8 150, 89, 73 and 66; joins gain less, and query 9 nothing
+(the fourth was then measured on a laptop only: query 9 at SF0.3 on 3 nodes from 533 to 139 ms, against 99 on one). The rates are now of a thread, times the threads a
+worker registered with (the fewest of all workers) or, for one node, those of the session: 1 GB/s of scan, 40 M rows/s,
+2 ms to start a run, and a fifth of what runs split that more nodes don't speed up. With them the median of estimated
+over measured time is between 0.7 and 1.5 for each number of nodes, and the N with the least estimated time took 1.07×
+the time of the best N on average, 1.6× at worst: the goal of 1.25× holds on average only, and was not checked in
+node-seconds. Single queries are up to several times off, where the estimated rows are (query 18: 8 times). What this
+does not say: the nodes were processes of one busy machine, so the network's rate is still the assumed 10 Gbit/s, and
+neither S3, larger data nor TPC-DS were timed.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
@@ -1099,7 +1117,7 @@ parts, but a full pool did it without them too. Such a build now spills when the
 6. Phase 3 started with phase 669: the distribution property and enforcers (§4, "Built so far"), with forced mode
    moved onto the pass. Phase 671 split scans, phase 686 added broadcast joins with a cap and random strategy forcing,
    phase 691 Top-N and LIMIT in each partition and at the gather, phase 694 `EXPLAIN` of the exchanges, estimates for
-   the pass, and profiles summed over copies, phase 695 the cost model (distribute or not, and N; rates unmeasured).
+   the pass, and profiles summed over copies, phase 695 the cost model (distribute or not, and N; rates measured in phase 779).
    Next: the rest of phase 3's table (LIMIT pushdown into scans, co-partition awareness, estimated-against-actual
    logging per query fingerprint), or phase 4's coordinator, which the model needs to be fitted.
 7. Phase 4 needs phase 1 first, so phase 698 started it: the native fragment format (§3), `planner/fragment.rs`.
@@ -1142,7 +1160,7 @@ parts, but a full pool did it without them too. Such a build now spills when the
    751 adds TLS with certificates on both sides, so workers may be on other machines. Phase 758 lets workers read
    object stores, at first with credentials of their own; since phase 763 they have none, and read with URLs signed for
    the query with the session's. Phase 765 makes the server a coordinator (`[cluster]` in its
-   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Next, in no order: the rates of the cost model measured on a cluster, with S3's own; staged starts
+   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Next, in no order: the rates of S3 and of a real network in the cost model, and the 8 queries of TPC-H that run only in part on workers; staged starts
    for gathers below a region; tables of a shared file; SAS URLs for Azure.
 
 **Learned on the way.**
