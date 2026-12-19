@@ -150,6 +150,9 @@
   those to a table of its own (phase 812). With some ten million groups, the places of the next rows
   are asked for ahead of time, and threads don't wait for each other's tables (phase 813); long texts are compared in
   place and go into the result without another copy (phase 814).
+- `GROUP BY` where nearly every row is a group of its own, in no order: the rows wait, by partition and as they are, until
+  the last has come, and each partition's groups are then put together and given out at once, which takes less memory
+  than a group with its states for every row on each thread (phase 823).
 - `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
   once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:

@@ -989,6 +989,13 @@ pub(crate) struct RowBlock {
     pub bytes: Vec<u8>,
 }
 
+impl RowBlock {
+    /// What it takes of memory.
+    pub fn held_bytes(&self) -> usize {
+        self.words.capacity() * std::mem::size_of::<u64>() + self.bytes.capacity()
+    }
+}
+
 /// Groups by their key in a table, each with the states of its aggregates side by side in the slot it has there, so
 /// that a row finds both in one place.
 #[derive(Debug)]
@@ -1000,6 +1007,8 @@ pub(crate) struct KeyTable {
     bytes: Vec<u8>,
     /// the slots of the rows being added, kept from block to block
     ids: Vec<u32>,
+    /// memory for the words when they grow ([`Self::take_spare`])
+    spare: Vec<u64>,
 }
 
 impl KeyTable {
@@ -1023,6 +1032,7 @@ impl KeyTable {
             groups: 0,
             bytes: Vec::new(),
             ids: Vec::new(),
+            spare: Vec::new(),
         })
     }
 
@@ -1039,6 +1049,7 @@ impl KeyTable {
             groups: 0,
             bytes: Vec::new(),
             ids: Vec::new(),
+            spare: Vec::new(),
         }
     }
 
@@ -1074,6 +1085,60 @@ impl KeyTable {
             }
             self.add(block);
         }
+    }
+
+    /// How many blocks are a great many ([`Self::add_many`]).
+    pub const MANY_BLOCKS: usize = 160;
+
+    /// [`Self::add_all`] of blocks that may be a great many: the first of them tell how many groups the others bring, for
+    /// which the table then grows once.
+    pub fn add_many(&mut self, blocks: &[RowBlock]) {
+        const FIRST: usize = 4;
+        if blocks.len() < Self::MANY_BLOCKS {
+            return self.add_all(blocks);
+        }
+        let (first, others) = blocks.split_at(FIRST);
+        let before = self.groups;
+        self.add_all(first);
+        let count = |blocks: &[RowBlock]| -> usize {
+            let rows = blocks.iter().map(|block| block.words.len() / self.row_width(block));
+            rows.sum()
+        };
+        let (rows, more) = (count(first), count(others));
+        if rows > 0 {
+            self.reserve(((self.groups - before) as f64 / rows as f64 * more as f64) as usize);
+            if self.shape.texts && self.groups > before {
+                self.bytes.reserve(others.iter().map(|block| block.bytes.len()).sum());
+            }
+        }
+        self.add_all(others);
+    }
+
+    /// How many rows `blocks` have about, and how many groups, whether or not they are in the table: counted among those
+    /// with one of so many hashes.
+    pub fn groups_among(&self, blocks: &[RowBlock]) -> (usize, usize) {
+        // (the bits next to those that tell the partitions, which the slots of no table are by)
+        const ONE_OF: u64 = 64;
+        let mut hashes = Vec::new();
+        for block in blocks {
+            let keys = block.words.chunks_exact(self.row_width(block));
+            let hashes_of = keys.map(|row| self.shape.hash(|word| row[word]));
+            hashes.extend(hashes_of.filter(|hash| (hash >> 48).is_multiple_of(ONE_OF)));
+        }
+        let rows = hashes.len();
+        hashes.sort_unstable();
+        hashes.dedup();
+        (rows, hashes.len())
+    }
+
+    /// Memory the table may use when it grows, whatever is in it.
+    pub fn take_spare(&mut self, words: Vec<u64>) {
+        self.spare = words;
+    }
+
+    /// The memory of its words.
+    pub fn into_words(self) -> Vec<u64> {
+        self.rows.words
     }
 
     /// Asks for the slot of a key with the hash `hash`.
@@ -1340,7 +1405,15 @@ impl KeyTable {
         }
         let stride = self.rows.stride;
         let slots = ((self.groups + more) * 2).next_power_of_two().max(slots * 2);
-        let before = std::mem::replace(&mut self.rows.words, vec![0; slots * stride]);
+        let mut words = std::mem::take(&mut self.spare);
+        if words.capacity() < slots * stride {
+            // (zeros from the system need not be written)
+            words = vec![0; slots * stride];
+        } else {
+            words.clear();
+            words.resize(slots * stride, 0);
+        }
+        let before = std::mem::replace(&mut self.rows.words, words);
         for row in before.chunks_exact(stride).filter(|row| row[0] > 0) {
             let mut slot = self.shape.hash(|word| row[1 + word]) as usize >> 8 & (slots - 1);
             while self.rows.words[slot * stride] > 0 {
@@ -1528,6 +1601,7 @@ mod tests {
             groups: 0,
             bytes: Vec::new(),
             ids: Vec::new(),
+            spare: Vec::new(),
         };
         const ROWS: usize = 20_000;
         let key = |i: usize| ((i * 7919 % 5000) as i64 - 2500, (i % 3) as u8);
@@ -1679,6 +1753,7 @@ mod tests {
             groups: 0,
             bytes: Vec::new(),
             ids: Vec::new(),
+            spare: Vec::new(),
         };
         // the key's words are its hash, the text's two and the number
         assert_eq!(shape.words(), 4);

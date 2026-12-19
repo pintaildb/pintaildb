@@ -4713,8 +4713,8 @@ const SHARED_TEXTS_FROM: f64 = 85_000.0;
 /// The part of the rows that one group has from which on the groups stay in a table of each thread.
 const MOST_OF_ONE_GROUP: f64 = 0.7;
 
-/// How many groups are too many for shared tables, whose partitions are then too large for the caches as well: hardly
-/// any of the rows of a thread are of the same group, which the threads' tables then don't look up.
+/// From how many groups on the rows of a partition wait for the end in shared tables ([`SharedGroups::new`]): hardly any
+/// of a thread's rows are of the same group, and tables of them all would take more memory than the rows do.
 const SHARED_GROUPS_TO: f64 = 64_000_000.0;
 
 /// How many slots of a range the threads of the merge put together at once ([`PhysicalAggregate::merge_dense`]).
@@ -7496,7 +7496,9 @@ impl PhysicalAggregate {
             return;
         };
         let more = bytes - *reserved;
-        let taken = match bytes <= super::temporary::current().limit() / 2 {
+        // (rows that wait for the end take more once they are in tables, or with the groups threads looked up)
+        let part = if shared.later() { 4 } else { 2 };
+        let taken = match bytes <= super::temporary::current().limit() / part {
             true => spill.memory.try_grow_ahead(more, more),
             false => None,
         };
@@ -7511,8 +7513,7 @@ impl PhysicalAggregate {
 
     /// Whether the rows of a thread go to the tables the threads share from now on, which it then has in its state:
     /// its own table filled up for the first time, with few enough rows of the same group for the groups to be many
-    /// more than it has, but not too many for shared tables either, and not most of a range to keep them by
-    /// ([`Self::starts_dense`]). Its groups so far go there first. Asked for every chunk, so first what costs nothing.
+    /// more than it has, and not most of a range to keep them by ([`Self::starts_dense`]). Its groups so far go there first. Asked for every chunk, so first what costs nothing.
     fn start_shared(
         &self,
         set: &GroupingSet,
@@ -7563,13 +7564,18 @@ impl PhysicalAggregate {
             .iter()
             .any(|ty| ty.physical_type() == pintaildb_common::types::PhysicalType::Varchar);
         let from = if texts { SHARED_TEXTS_FROM } else { SHARED_GROUPS_FROM };
-        if !(from..=SHARED_GROUPS_TO).contains(&expected) || self.dense.as_ref().is_some_and(dense) {
+        // rows of as many groups wait for the end, and what the tables then take is as if there were no more
+        let later = expected > SHARED_GROUPS_TO;
+        if expected < from || self.dense.as_ref().is_some_and(dense) {
             return Ok(false);
         }
         let shared = {
             let mut shared = self.shared.lock();
             if shared.is_none() {
-                let groups = (expected * 1.1) as usize / super::shared_groups::PARTITIONS;
+                let groups = match later {
+                    true => 0,
+                    false => (expected * 1.1) as usize / super::shared_groups::PARTITIONS,
+                };
                 let functions = self
                     .aggregates
                     .iter()
@@ -7579,7 +7585,7 @@ impl PhysicalAggregate {
                     return Ok(false);
                 };
                 let memory = super::temporary::current();
-                let waiting = SharedGroups::waiting_bytes(&table, 2 * self.aggregates.len(), memory.threads());
+                let waiting = SharedGroups::waiting_bytes(&table, 2 * self.aggregates.len(), memory.threads(), later);
                 let bytes = table.bytes() * super::shared_groups::PARTITIONS + waiting;
                 if bytes > memory.limit() / 4 {
                     return Ok(false);
@@ -7588,7 +7594,7 @@ impl PhysicalAggregate {
                     return Ok(false);
                 };
                 spill.reserved.fetch_add(taken, Ordering::Relaxed);
-                *shared = Some(Arc::new(SharedGroups::new(table)));
+                *shared = Some(Arc::new(SharedGroups::new(table, later)));
             }
             match &*shared {
                 Some(shared) if !shared.closed.load(Ordering::Relaxed) => Arc::clone(shared),
@@ -7686,7 +7692,7 @@ impl PhysicalAggregate {
                     .into_partitions()
                     .map(|partition| {
                         move || -> Result<Vec<DataChunk>> {
-                            let mut table = partition.into_table();
+                            let (mut table, spare) = partition.into_table();
                             let texts = table.share_texts();
                             let found = table.found();
                             let mut state = AggregateSinkState::new(types.clone(), &self.aggregates);
@@ -7697,6 +7703,9 @@ impl PhysicalAggregate {
                                 .map(|slots| GroupValues::Chunk(keys_chunk(&table, &texts, types, slots)));
                             let mut output = Vec::new();
                             self.set_output_of(&self.grouping_sets[0], &state, values, &mut output)?;
+                            if let Some(spare) = spare {
+                                spare.keep(table);
+                            }
                             Ok(output)
                         }
                     })
@@ -7707,7 +7716,7 @@ impl PhysicalAggregate {
         let mut hashed = AggregateSinkState::new(types.clone(), &self.aggregates);
         hashed.may_flush = true;
         for partition in shared.into_partitions() {
-            let mut table = partition.into_table();
+            let (mut table, spare) = partition.into_table();
             let texts = table.share_texts();
             let found = table.found();
             let mut hashes = Vec::with_capacity(found.len());
@@ -7718,7 +7727,9 @@ impl PhysicalAggregate {
                 values.push(chunk);
             }
             let states = table.lists(&found);
-            drop(table);
+            if let Some(spare) = spare {
+                spare.keep(table);
+            }
             if !found.is_empty() {
                 self.absorb_values(&mut hashed, &values, &hashes, states, None)?;
             }
@@ -10890,8 +10901,19 @@ mod tests {
             TakenKey,
             Spilled,
             Few,
+            /// the rows wait for the end, as no group came twice at first
+            Later,
+            LaterClosed,
         }
-        for case in [Case::Shared, Case::Closed, Case::TakenKey, Case::Spilled, Case::Few] {
+        for case in [
+            Case::Shared,
+            Case::Closed,
+            Case::TakenKey,
+            Case::Spilled,
+            Case::Few,
+            Case::Later,
+            Case::LaterClosed,
+        ] {
             let types = vec![LogicalType::BIGINT, LogicalType::BIGINT];
             let column = |i: usize| BoundExpr::new(BoundExprKind::Reference(i), LogicalType::BIGINT);
             let count = crate::function::BuiltinFunctions::get()
@@ -10920,14 +10942,19 @@ mod tests {
             }
             let (mut first, mut other) = (aggregate.local_sink_state(), aggregate.local_sink_state());
             // rows that repeat none of their groups say nothing of how many there are, so some come twice
-            sink(&mut first, 0, 8);
+            let later = matches!(case, Case::Later | Case::LaterClosed);
+            if !later {
+                sink(&mut first, 0, 8);
+            }
             sink(&mut first, 0, 200);
             let shared = state(&mut first).shared.as_ref().expect("it shares tables").0.clone();
-            if case == Case::Closed {
+            assert_eq!(shared.later(), later, "{case:?}");
+            let closed = matches!(case, Case::Closed | Case::LaterClosed);
+            if closed {
                 shared.closed.store(true, Ordering::Relaxed);
             }
             sink(&mut first, 200, 100);
-            assert_eq!(state(&mut first).shared.is_some(), case != Case::Closed, "{case:?}");
+            assert_eq!(state(&mut first).shared.is_some(), !closed, "{case:?}");
             drop(shared);
             match case {
                 Case::Few => sink(&mut other, 0, 3),
