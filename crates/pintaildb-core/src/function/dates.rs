@@ -14,7 +14,7 @@ use crate::execution::expression_executor::evaluate_scalar;
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use pintaildb_common::types::{
     Date, DatePart, Interval, LogicalType, LogicalTypeId, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE,
-    MICROS_PER_SEC, Time, TimeTz, Timestamp,
+    MICROS_PER_SEC, NativeType, Time, TimeTz, Timestamp,
 };
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, Vector};
@@ -1627,16 +1627,29 @@ pub(super) fn current_local_time(_args: &DataChunk, result: &mut Vector) -> Resu
     Ok(())
 }
 
+/// `to_years` and the like of a column of `A`, `None` from `value` being out of range.
+fn to_intervals<A: NativeType>(
+    args: &DataChunk,
+    result: &mut Vector,
+    value: impl Fn(A) -> Option<Interval>,
+    failed: impl Fn(A) -> Error,
+) -> Result<()> {
+    executor::unary_fallible::<A, Interval>(args.column(0), result, args.len(), |number| match value(number) {
+        Some(interval) => Ok(Some(interval)),
+        None => Err(failed(number)),
+    })
+}
+
 macro_rules! to_interval {
     ($name:ident, $unit:expr, $input:ident, $value:expr) => {
         fn $name(args: &DataChunk, result: &mut Vector) -> Result<()> {
-            strict_rows(args, result, |row| {
-                let $input = row[0].as_i128().expect("an integer");
-                // `To*Operator`: "Interval value <n> <unit> out of range"
-                let value: Option<Interval> = $value;
-                value
-                    .map(Value::interval)
-                    .ok_or_else(|| out_of_range(&format!("Interval value {} {} out of range", $input, $unit)))
+            let value = |number: i64| {
+                let $input = i128::from(number);
+                $value
+            };
+            // `To*Operator`: "Interval value <n> <unit> out of range"
+            to_intervals(args, result, value, |number| {
+                out_of_range(format!("Interval value {number} {} out of range", $unit))
             })
         }
     };
@@ -1684,24 +1697,17 @@ to_interval!(
 to_interval!(to_microseconds, "microseconds", n, micros_interval(n));
 
 fn to_seconds(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let micros = (seconds_of(&row[0]) * 1e6).round();
-        micros_interval(micros as i128)
-            .map(Value::interval)
-            .ok_or_else(|| out_of_range("Interval value out of range"))
-    })
+    let value = |seconds: f64| micros_interval((seconds * 1e6).round() as i128);
+    to_intervals(args, result, value, |_| out_of_range("Interval value out of range"))
 }
 
 fn to_milliseconds(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let micros = (seconds_of(&row[0]) * 1e3).round();
-        micros_interval(micros as i128)
-            .map(Value::interval)
-            .ok_or_else(|| out_of_range("Interval value out of range"))
-    })
+    let value = |millis: f64| micros_interval((millis * 1e3).round() as i128);
+    to_intervals(args, result, value, |_| out_of_range("Interval value out of range"))
 }
 
 /// `Interval::Add` for a timestamp.
+#[inline]
 pub(crate) fn add_interval(micros: i64, interval: Interval) -> Result<i64> {
     let overflow = || out_of_range("Overflow in interval addition");
     // `Timestamp::FromDatetime`: the moment has to fit, and be finite
@@ -1749,146 +1755,184 @@ fn interval_of(value: &Value) -> Interval {
     }
 }
 
-/// A moment moved by an interval, with infinities staying where they are.
-fn shifted(value: &Value, interval: Interval, ty: &LogicalType) -> Result<Value> {
-    // `Interval::Add(dtime_tz_t)`: the time moves, the offset stays
-    if ty.id() == LogicalTypeId::TimeTz {
-        let ValueData::Int64(bits) = value.data() else {
-            return Ok(Value::null(ty.clone()));
-        };
-        let value = pintaildb_common::types::TimeTz(*bits as u64);
-        let moved = (value.time().0 + interval.micros).rem_euclid(MICROS_PER_DAY);
-        return Ok(Value::time_tz(pintaildb_common::types::TimeTz::new(
-            Time(moved),
-            value.offset(),
-        )));
+/// The moments of a column moved by the intervals of another, or with `back` against them, infinities staying where
+/// they are.
+fn shift_moments(moments: &Vector, intervals: &Vector, result: &mut Vector, count: usize, back: bool) -> Result<()> {
+    if let Some(zone) = icu_zone(moments.logical_type()) {
+        return super::icu::functions::add_intervals(&zone, moments, intervals, result, count, back);
     }
-    if ty.id() == LogicalTypeId::Time {
-        let time = value.as_i128().expect("a TIME") as i64;
-        let moved = (time + interval.micros).rem_euclid(MICROS_PER_DAY);
-        return Ok(Value::time(Time(moved)));
+    let id = moments.logical_type().id();
+    let of_day = matches!(id, LogicalTypeId::Time | LogicalTypeId::TimeTz);
+    if back {
+        shift_moments_by(moments, intervals, result, count, id, |interval| {
+            inverted(interval, of_day)
+        })
+    } else {
+        shift_moments_by(moments, intervals, result, count, id, Ok)
     }
-    // `Interval::TryAdd(timestamp_ns_t)`: the microseconds move, the nanoseconds stay
-    if ty.id() == LogicalTypeId::TimestampNs {
-        let Some(raw) = value.as_i128().map(|raw| raw as i64) else {
-            return Ok(Value::null(ty.clone()));
-        };
-        if raw == i64::MAX || raw == -i64::MAX {
-            return Value::new(ty.clone(), ValueData::Int64(raw));
+}
+
+/// [`shift_moments`] of moments of the type `id` by what `by` makes of each interval.
+fn shift_moments_by(
+    moments: &Vector,
+    intervals: &Vector,
+    result: &mut Vector,
+    count: usize,
+    id: LogicalTypeId,
+    by: impl Fn(Interval) -> Result<Interval>,
+) -> Result<()> {
+    // a time of day takes only the microseconds, past whole days
+    let time_moved =
+        |time: i64, interval: Interval| (time + interval.micros % MICROS_PER_DAY).rem_euclid(MICROS_PER_DAY);
+    match id {
+        LogicalTypeId::Date => {
+            executor::binary_fallible(moments, intervals, result, count, |date: Date, interval: Interval| {
+                let interval = by(interval)?;
+                if !date.is_finite() {
+                    let positive = date == Date::INFINITY;
+                    return Ok(Some(
+                        if positive {
+                            Timestamp::INFINITY
+                        } else {
+                            Timestamp::NINFINITY
+                        }
+                        .0,
+                    ));
+                }
+                let micros = i64::from(date.0)
+                    .checked_mul(MICROS_PER_DAY)
+                    .ok_or_else(|| conversion("Date and time not in timestamp range"))?;
+                add_interval(micros, interval).map(Some)
+            })
         }
-        let failed = || out_of_range("Cannot add interval to timestamp_ns");
-        let (micros, nanos) = (raw.div_euclid(1000), raw.rem_euclid(1000));
-        let moved = add_interval(micros, interval).map_err(|_| failed())?;
-        // `Timestamp::TryCombineUnits`
-        let combined = moved.checked_mul(1000).and_then(|w| w.checked_add(nanos)).or_else(|| {
-            if moved >= 0 {
-                return None;
+        // `Interval::Add(dtime_tz_t)`: the time moves, the offset stays
+        LogicalTypeId::TimeTz => {
+            executor::binary_fallible(moments, intervals, result, count, |time: TimeTz, interval: Interval| {
+                let moved = time_moved(time.time().0, by(interval)?);
+                Ok(Some(TimeTz::new(Time(moved), time.offset())))
+            })
+        }
+        LogicalTypeId::Time => {
+            executor::binary_fallible(moments, intervals, result, count, |time: i64, interval: Interval| {
+                Ok(Some(time_moved(time, by(interval)?)))
+            })
+        }
+        LogicalTypeId::TimestampNs => {
+            executor::binary_fallible(moments, intervals, result, count, |nanos: i64, interval: Interval| {
+                nanos_shifted(nanos, by(interval)?).map(Some)
+            })
+        }
+        LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs => {
+            let scale = if id == LogicalTypeId::TimestampSec {
+                MICROS_PER_SEC
+            } else {
+                1000
+            };
+            executor::binary_fallible(moments, intervals, result, count, |ticks: i64, interval: Interval| {
+                add_interval(ticks.saturating_mul(scale), by(interval)?).map(Some)
+            })
+        }
+        _ => executor::binary_fallible(moments, intervals, result, count, |micros: i64, interval: Interval| {
+            let interval = by(interval)?;
+            if !Timestamp(micros).is_finite() {
+                return Ok(Some(micros));
             }
-            (moved + 1).checked_mul(1000).and_then(|w| w.checked_add(nanos - 1000))
-        });
-        return Value::new(ty.clone(), ValueData::Int64(combined.ok_or_else(failed)?));
+            add_interval(micros, interval).map(Some)
+        }),
     }
-    let Some(moment) = moment(value) else {
-        return match value.as_i128() {
-            Some(raw) => {
-                let positive = raw > 0;
-                Ok(Value::timestamp(if positive {
-                    Timestamp::INFINITY
-                } else {
-                    Timestamp::NINFINITY
-                }))
-            }
-            None => Ok(Value::null(ty.clone())),
-        };
-    };
-    let micros = micros_of(moment).expect("a date or a timestamp");
-    Value::new(ty.clone(), ValueData::Int64(add_interval(micros, interval)?))
+}
+
+/// `Interval::TryAdd(timestamp_ns_t)`: the microseconds move, the nanoseconds stay.
+fn nanos_shifted(raw: i64, interval: Interval) -> Result<i64> {
+    if !Timestamp(raw).is_finite() {
+        return Ok(raw);
+    }
+    let failed = || out_of_range("Cannot add interval to timestamp_ns");
+    let (micros, nanos) = (raw.div_euclid(1000), raw.rem_euclid(1000));
+    let moved = add_interval(micros, interval).map_err(|_| failed())?;
+    // `Timestamp::TryCombineUnits`
+    let combined = moved.checked_mul(1000).and_then(|w| w.checked_add(nanos)).or_else(|| {
+        if moved >= 0 {
+            return None;
+        }
+        (moved + 1).checked_mul(1000).and_then(|w| w.checked_add(nanos - 1000))
+    });
+    combined.ok_or_else(failed)
 }
 
 fn moment_plus_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
-        let (instants, intervals) = (&args.columns()[0], &args.columns()[1]);
-        return super::icu::functions::add_intervals(&zone, instants, intervals, result, args.len(), false);
-    }
-    let ty = result.logical_type().clone();
-    strict_rows(args, result, |row| shifted(&row[0], interval_of(&row[1]), &ty))
+    shift_moments(args.column(0), args.column(1), result, args.len(), false)
 }
 
 fn interval_plus_moment(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if let Some(zone) = icu_zone(args.columns()[1].logical_type()) {
-        let (instants, intervals) = (&args.columns()[1], &args.columns()[0]);
-        return super::icu::functions::add_intervals(&zone, instants, intervals, result, args.len(), false);
-    }
-    let ty = result.logical_type().clone();
-    strict_rows(args, result, |row| shifted(&row[1], interval_of(&row[0]), &ty))
+    shift_moments(args.column(1), args.column(0), result, args.len(), false)
 }
 
 fn moment_minus_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
-        let (instants, intervals) = (&args.columns()[0], &args.columns()[1]);
-        return super::icu::functions::add_intervals(&zone, instants, intervals, result, args.len(), true);
-    }
-    let ty = result.logical_type().clone();
-    strict_rows(args, result, |row| {
-        let interval = interval_of(&row[1]);
-        // `Interval::Invert`, of which a time only takes the micros (`SubtractTimeOperator`)
-        let time = matches!(ty.id(), LogicalTypeId::Time | LogicalTypeId::TimeTz);
-        if !time && interval.days == i32::MIN {
-            return Err(out_of_range("Interval days value out of range"));
-        }
-        if interval.micros == i64::MIN {
-            return Err(out_of_range("Interval micros value out of range"));
-        }
-        if !time && interval.months == i32::MIN {
-            return Err(out_of_range("Interval months value out of range"));
-        }
-        shifted(&row[0], negated(interval), &ty)
-    })
+    shift_moments(args.column(0), args.column(1), result, args.len(), true)
 }
 
-fn days_shifted(value: &Value, days: i128) -> Result<Value> {
-    let raw = value.as_i128().expect("a DATE") as i32;
-    if !Date(raw).is_finite() {
-        return Ok(value.clone());
+/// `Interval::Invert`, of which a time of day only takes the micros (`SubtractTimeOperator`).
+#[inline]
+fn inverted(interval: Interval, of_day: bool) -> Result<Interval> {
+    if !of_day && interval.days == i32::MIN {
+        return Err(out_of_range("Interval days value out of range"));
+    }
+    if interval.micros == i64::MIN {
+        return Err(out_of_range("Interval micros value out of range"));
+    }
+    if !of_day && interval.months == i32::MIN {
+        return Err(out_of_range("Interval months value out of range"));
+    }
+    Ok(negated(interval))
+}
+
+fn days_shifted(date: Date, days: i64) -> Result<Option<Date>> {
+    if !date.is_finite() {
+        return Ok(Some(date));
     }
     // `TryAddOperator`: dates below -infinity are out of range, as input and as result
-    if raw < Date::NINFINITY.0 {
+    if date.0 < Date::NINFINITY.0 {
         return Err(out_of_range("Date out of range"));
     }
-    let moved = i128::from(raw) + days;
-    i32::try_from(moved)
+    i32::try_from(i64::from(date.0) + days)
         .ok()
         .filter(|d| *d > Date::NINFINITY.0 && *d < Date::INFINITY.0)
-        .map(date_value)
+        .map(|d| Some(Date(d)))
         .ok_or_else(|| out_of_range("Date out of range"))
 }
 
 fn date_plus_integer(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        days_shifted(&row[0], row[1].as_i128().expect("an INTEGER"))
+    executor::binary_fallible(args.column(0), args.column(1), result, args.len(), |date, days: i32| {
+        days_shifted(date, i64::from(days))
     })
 }
 
 fn integer_plus_date(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        days_shifted(&row[1], row[0].as_i128().expect("an INTEGER"))
+    executor::binary_fallible(args.column(1), args.column(0), result, args.len(), |date, days: i32| {
+        days_shifted(date, i64::from(days))
     })
 }
 
 fn date_minus_integer(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        days_shifted(&row[0], -row[1].as_i128().expect("an INTEGER"))
+    executor::binary_fallible(args.column(0), args.column(1), result, args.len(), |date, days: i32| {
+        days_shifted(date, -i64::from(days))
     })
 }
 
 fn date_minus_date(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let (left, right) = (row[0].as_i128().expect("a DATE"), row[1].as_i128().expect("a DATE"));
-        if !Date(left as i32).is_finite() || !Date(right as i32).is_finite() {
-            return Err(out_of_range("Date difference of infinite dates"));
-        }
-        Ok(Value::bigint((left - right) as i64))
-    })
+    executor::binary_fallible(
+        args.column(0),
+        args.column(1),
+        result,
+        args.len(),
+        |left: Date, right: Date| {
+            if !left.is_finite() || !right.is_finite() {
+                return Err(out_of_range("Date difference of infinite dates"));
+            }
+            Ok(Some(i64::from(left.0) - i64::from(right.0)))
+        },
+    )
 }
 
 /// `AddOperator::Operation(date_t, dtime_t)`: an infinite date stays infinite.
@@ -2004,25 +2048,27 @@ fn interval_arithmetic(left: Interval, right: Interval) -> Result<Interval> {
 }
 
 fn interval_plus_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        Ok(Value::interval(interval_arithmetic(
-            interval_of(&row[0]),
-            interval_of(&row[1]),
-        )?))
+    executor::binary_fallible(args.column(0), args.column(1), result, args.len(), |left, right| {
+        interval_arithmetic(left, right).map(Some)
     })
 }
 
 /// `SubtractOperator::Operation(interval_t, interval_t)`: each part on its own.
 fn interval_minus_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let (left, right) = (interval_of(&row[0]), interval_of(&row[1]));
-        let failed = |part: &str| out_of_range(format!("Interval {part} subtraction out of range"));
-        Ok(Value::interval(Interval {
-            months: left.months.checked_sub(right.months).ok_or_else(|| failed("months"))?,
-            days: left.days.checked_sub(right.days).ok_or_else(|| failed("days"))?,
-            micros: left.micros.checked_sub(right.micros).ok_or_else(|| failed("micros"))?,
-        }))
-    })
+    let failed = |part: &str| out_of_range(format!("Interval {part} subtraction out of range"));
+    executor::binary_fallible(
+        args.column(0),
+        args.column(1),
+        result,
+        args.len(),
+        |left: Interval, right: Interval| {
+            Ok(Some(Interval {
+                months: left.months.checked_sub(right.months).ok_or_else(|| failed("months"))?,
+                days: left.days.checked_sub(right.days).ok_or_else(|| failed("days"))?,
+                micros: left.micros.checked_sub(right.micros).ok_or_else(|| failed("micros"))?,
+            }))
+        },
+    )
 }
 
 /// `MultiplyOperator::Operation(interval_t, int64_t)`: the factor is cast to INT32 for the months
@@ -2057,17 +2103,23 @@ fn scale_interval(interval: Interval, factor: i64) -> Result<Interval> {
 }
 
 fn interval_times_bigint(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let factor = row[1].as_i128().expect("a BIGINT") as i64;
-        Ok(Value::interval(scale_interval(interval_of(&row[0]), factor)?))
-    })
+    executor::binary_fallible(
+        args.column(0),
+        args.column(1),
+        result,
+        args.len(),
+        |interval, factor| scale_interval(interval, factor).map(Some),
+    )
 }
 
 fn bigint_times_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let factor = row[0].as_i128().expect("a BIGINT") as i64;
-        Ok(Value::interval(scale_interval(interval_of(&row[1]), factor)?))
-    })
+    executor::binary_fallible(
+        args.column(0),
+        args.column(1),
+        result,
+        args.len(),
+        |factor, interval| scale_interval(interval, factor).map(Some),
+    )
 }
 
 /// `TryMultiplyOperator::Operation(interval_t, double)` (PostgreSQL's `interval_mul`): the whole
@@ -2111,31 +2163,38 @@ fn scale_interval_double(interval: Interval, factor: f64) -> Result<Interval> {
 }
 
 fn interval_times_double(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        Ok(Value::interval(scale_interval_double(
-            interval_of(&row[0]),
-            seconds_of(&row[1]),
-        )?))
-    })
+    executor::binary_fallible(
+        args.column(0),
+        args.column(1),
+        result,
+        args.len(),
+        |interval, factor| scale_interval_double(interval, factor).map(Some),
+    )
 }
 
 fn double_times_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        Ok(Value::interval(scale_interval_double(
-            interval_of(&row[1]),
-            seconds_of(&row[0]),
-        )?))
-    })
+    executor::binary_fallible(
+        args.column(0),
+        args.column(1),
+        result,
+        args.len(),
+        |factor, interval| scale_interval_double(interval, factor).map(Some),
+    )
 }
 
 /// `DivideOperator::Operation(interval_t, double)`: a multiplication by the inverse.
 fn interval_divided(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let interval = interval_of(&row[0]);
-        scale_interval_double(interval, 1.0 / seconds_of(&row[1]))
-            .map(Value::interval)
-            .map_err(|_| out_of_range("Overflow in INTERVAL division"))
-    })
+    executor::binary_fallible(
+        args.column(0),
+        args.column(1),
+        result,
+        args.len(),
+        |interval, divisor: f64| {
+            scale_interval_double(interval, 1.0 / divisor)
+                .map(Some)
+                .map_err(|_| out_of_range("Overflow in INTERVAL division"))
+        },
+    )
 }
 
 /// `StrfTimeFormat`.

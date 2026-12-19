@@ -24,7 +24,7 @@ use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_so
 use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector, VectorType};
-use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_common::{Error, ErrorKind, Result, executor};
 
 fn binder_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Binder, message)
@@ -1709,18 +1709,14 @@ fn octet_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// `-interval`.
 fn interval_negate(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let ValueData::Interval(v) = row[0].data() else {
-            unreachable!("an INTERVAL");
-        };
-        let negated = (v.months.checked_neg(), v.days.checked_neg(), v.micros.checked_neg());
-        let (Some(months), Some(days), Some(micros)) = negated else {
-            return Err(Error::new(
+    executor::unary_fallible(args.column(0), result, args.len(), |v: Interval| {
+        match (v.months.checked_neg(), v.days.checked_neg(), v.micros.checked_neg()) {
+            (Some(months), Some(days), Some(micros)) => Ok(Some(Interval::new(months, days, micros))),
+            _ => Err(Error::new(
                 ErrorKind::OutOfRange,
                 format!("Overflow in negation of interval - interval value {v} is out of range"),
-            ));
-        };
-        Ok(Value::interval(Interval::new(months, days, micros)))
+            )),
+        }
     })
 }
 
@@ -1739,7 +1735,7 @@ fn doubles(args: &DataChunk, result: &Vector) -> bool {
 
 fn trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if doubles(args, result) {
-        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::trunc);
+        executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::trunc);
         return Ok(());
     }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).trunc())))
@@ -1747,7 +1743,7 @@ fn trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn floor(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if doubles(args, result) {
-        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::floor);
+        executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::floor);
         return Ok(());
     }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).floor())))
@@ -1755,7 +1751,7 @@ fn floor(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn ceil(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if doubles(args, result) {
-        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::ceil);
+        executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::ceil);
         return Ok(());
     }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).ceil())))
@@ -1763,7 +1759,7 @@ fn ceil(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn round(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if doubles(args, result) {
-        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::round);
+        executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::round);
         return Ok(());
     }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).round())))
@@ -2017,37 +2013,46 @@ fn sign(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// `to_years` and the like, for a unit of `months`, `days` or `micros`.
 fn to_interval(args: &DataChunk, result: &mut Vector, months: i64, days: i64, micros: i64, unit: &str) -> Result<()> {
-    strict_rows(args, result, |row| {
-        // `To*Operator`: "Interval value <n> <unit> out of range"
-        let interval_out_of_range = || {
-            Error::new(
-                ErrorKind::OutOfRange,
-                format!(
-                    "Interval value {} {unit} out of range",
-                    row[0].try_to_string().unwrap_or_default()
-                ),
-            )
-        };
-        let number = |factor: i64| -> Result<i64> {
-            match row[0].data() {
-                ValueData::Double(v) => {
-                    let scaled = (v * factor as f64).round();
-                    if scaled.is_finite() && scaled.abs() < i64::MAX as f64 {
-                        Ok(scaled as i64)
-                    } else {
-                        Err(interval_out_of_range())
-                    }
-                }
-                _ => {
-                    let value = row[0].as_i128().expect("an integer argument") * factor as i128;
-                    i64::try_from(value).map_err(|_| interval_out_of_range())
-                }
-            }
-        };
-        let (m, d, us) = (number(months)?, number(days)?, number(micros)?);
-        let narrow = |v: i64| i32::try_from(v).map_err(|_| interval_out_of_range());
-        Ok(Value::interval(Interval::new(narrow(m)?, narrow(d)?, us)))
-    })
+    // `To*Operator`: "Interval value <n> <unit> out of range"
+    let failed = |number: Value| {
+        let number = number.try_to_string().unwrap_or_default();
+        Error::new(
+            ErrorKind::OutOfRange,
+            format!("Interval value {number} {unit} out of range"),
+        )
+    };
+    let of_whole = |number: i64| {
+        Some(Interval {
+            months: i32::try_from(number.checked_mul(months)?).ok()?,
+            days: i32::try_from(number.checked_mul(days)?).ok()?,
+            micros: number.checked_mul(micros)?,
+        })
+    };
+    let input = args.column(0);
+    match input.logical_type().id() {
+        LogicalTypeId::Double => executor::unary_fallible(input, result, args.len(), |number: f64| {
+            let scaled = |factor: i64| {
+                let scaled = (number * factor as f64).round();
+                (scaled.is_finite() && scaled.abs() < i64::MAX as f64).then_some(scaled as i64)
+            };
+            let interval = || {
+                Some(Interval {
+                    months: i32::try_from(scaled(months)?).ok()?,
+                    days: i32::try_from(scaled(days)?).ok()?,
+                    micros: scaled(micros)?,
+                })
+            };
+            interval().map(Some).ok_or_else(|| failed(Value::double(number)))
+        }),
+        LogicalTypeId::Integer => executor::unary_fallible(input, result, args.len(), |number: i32| {
+            of_whole(i64::from(number))
+                .map(Some)
+                .ok_or_else(|| failed(Value::integer(number)))
+        }),
+        _ => executor::unary_fallible(input, result, args.len(), |number: i64| {
+            of_whole(number).map(Some).ok_or_else(|| failed(Value::bigint(number)))
+        }),
+    }
 }
 
 macro_rules! interval_function {
