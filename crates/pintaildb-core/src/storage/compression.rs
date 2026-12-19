@@ -494,14 +494,12 @@ fn unpack_u32_into(data: &[u8], skip: usize, count: usize, width: usize, what: &
     Ok(())
 }
 
-/// Whether the processor has AVX2: the x86 builds are for any x86-64, and the bit-unpacking loops have a second
-/// copy for AVX2, which the compiler vectorizes as it does the NEON code of ARM (TPC-H Q1 at one thread: 54 ms
-/// without, 44 ms with). The standard library keeps what it found, so a check is a load.
+// The bit-unpacking loops have copies for x86-64-v3 (AVX2's shifts of each lane by its own count unpack eight values at
+// once; TPC-H Q1 at one thread: 54 ms without, 44 ms with), which the compiler vectorizes as it does the NEON code of
+// ARM, and hand-written kernels for AVX-512 VBMI (`vpermb`). Copies the compiler made for AVX-512 without VBMI gained
+// nothing on Zen 5 (TPC-H SF1 at one thread 5% slower) and are gone.
 #[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx2() -> bool {
-    std::arch::is_x86_feature_detected!("avx2")
-}
+use pintaildb_common::simd::{has_avx512_vbmi, has_x86_64_v3};
 
 /// The most bits [`unpack_groups`] takes: a value and the bits before it in its first byte fit one `u64`.
 const MAX_GROUP_WIDTH: usize = 57;
@@ -511,26 +509,36 @@ const MAX_GROUP_WIDTH: usize = 57;
 /// `data` must hold the [`packed_size`] of `count` values.
 fn unpack_groups(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u64])) {
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() {
-        // SAFETY: the processor has AVX2, which is all `unpack_groups_avx2` needs of it.
-        return unsafe { unpack_groups_avx2(data, count, width, each) };
+    if has_avx512_vbmi() {
+        // SAFETY: the processor has the AVX-512 and VBMI features `unpack_groups_vbmi` is compiled for.
+        return unsafe { unpack_groups_vbmi(data, count, width, each) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_x86_64_v3() {
+        // SAFETY: the processor has x86-64-v3, all that `unpack_groups_v3` is compiled for.
+        return unsafe { unpack_groups_v3(data, count, width, each) };
     }
     unpack_groups_any(data, count, width, each)
 }
 
-/// [`unpack_groups`] compiled for AVX2, whose shifts of each lane by its own count unpack eight values at once.
+/// [`unpack_groups`] compiled for x86-64-v3, whose AVX2 shifts of each lane by its own count unpack eight values at once.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn unpack_groups_avx2(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u64])) {
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
+fn unpack_groups_v3(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u64])) {
     unpack_groups_any(data, count, width, each)
 }
 
-#[inline(always)]
-fn unpack_groups_any(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u64])) {
+/// [`unpack_groups`] with AVX-512 VBMI: eight values from a `vpermb`, a shift of each lane and a mask
+/// ([`unpack_32_vbmi`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_groups_vbmi(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u64])) {
     macro_rules! widths {
         ($($width:literal)*) => {
             match width {
-                $($width => unpack_groups_of::<$width>(data, count, &mut each),)*
+                $($width => unpack_groups_of::<$width>(data, count, &mut each, |group, values| {
+                    unpack_32_vbmi::<$width>(group, values)
+                }),)*
                 _ => unreachable!("a bit width past {MAX_GROUP_WIDTH}"),
             }
         };
@@ -540,7 +548,26 @@ fn unpack_groups_any(data: &[u8], count: usize, width: usize, mut each: impl FnM
 }
 
 #[inline(always)]
-fn unpack_groups_of<const W: usize>(data: &[u8], count: usize, each: &mut impl FnMut(&[u64])) {
+fn unpack_groups_any(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u64])) {
+    macro_rules! widths {
+        ($($width:literal)*) => {
+            match width {
+                $($width => unpack_groups_of::<$width>(data, count, &mut each, unpack_32::<$width>),)*
+                _ => unreachable!("a bit width past {MAX_GROUP_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37
+        38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57)
+}
+
+#[inline(always)]
+fn unpack_groups_of<const W: usize>(
+    data: &[u8],
+    count: usize,
+    each: &mut impl FnMut(&[u64]),
+    lanes: impl Fn(&[u8], &mut [u64; ALGORITHM_GROUP_SIZE]),
+) {
     // a group's values read 8 bytes from their first one, up to 8 bytes past the group: the last groups
     // read a copy with room for that
     let group_bytes = ALGORITHM_GROUP_SIZE * W / 8;
@@ -556,7 +583,7 @@ fn unpack_groups_of<const W: usize>(data: &[u8], count: usize, each: &mut impl F
                 &padded[..group_bytes + 8]
             }
         };
-        unpack_32::<W>(group, &mut values);
+        lanes(group, &mut values);
         each(&values[..ALGORITHM_GROUP_SIZE.min(count - start)]);
     }
 }
@@ -571,26 +598,36 @@ const LANE_PADDING: usize = 16;
 /// shuffle bytes.
 fn unpack_groups_u32(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u32])) {
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() {
-        // SAFETY: the processor has AVX2, which is all `unpack_groups_u32_avx2` needs of it.
-        return unsafe { unpack_groups_u32_avx2(data, count, width, each) };
+    if has_avx512_vbmi() {
+        // SAFETY: the processor has the AVX-512 and VBMI features `unpack_groups_u32_vbmi` is compiled for.
+        return unsafe { unpack_groups_u32_vbmi(data, count, width, each) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_x86_64_v3() {
+        // SAFETY: the processor has x86-64-v3, all that `unpack_groups_u32_v3` is compiled for.
+        return unsafe { unpack_groups_u32_v3(data, count, width, each) };
     }
     unpack_groups_u32_any(data, count, width, each)
 }
 
-/// [`unpack_groups_u32`] compiled for AVX2.
+/// [`unpack_groups_u32`] compiled for x86-64-v3.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn unpack_groups_u32_avx2(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u32])) {
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
+fn unpack_groups_u32_v3(data: &[u8], count: usize, width: usize, each: impl FnMut(&[u32])) {
     unpack_groups_u32_any(data, count, width, each)
 }
 
-#[inline(always)]
-fn unpack_groups_u32_any(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u32])) {
+/// [`unpack_groups_u32`] with AVX-512 VBMI: sixteen values from a `vpermb`, a shift of each lane and a mask
+/// ([`unpack_lanes_vbmi`]), as the NEON code of ARM does four.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_groups_u32_vbmi(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u32])) {
     macro_rules! widths {
         ($($width:literal)*) => {
             match width {
-                $($width => unpack_groups_u32_of::<$width>(data, count, &mut each),)*
+                $($width => unpack_groups_u32_of::<$width>(data, count, &mut each, |group, values| {
+                    unpack_lanes_vbmi::<$width>(group, values)
+                }),)*
                 _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
             }
         };
@@ -599,7 +636,27 @@ fn unpack_groups_u32_any(data: &[u8], count: usize, width: usize, mut each: impl
 }
 
 #[inline(always)]
-fn unpack_groups_u32_of<const W: usize>(data: &[u8], count: usize, each: &mut impl FnMut(&[u32])) {
+fn unpack_groups_u32_any(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u32])) {
+    macro_rules! widths {
+        ($($width:literal)*) => {
+            match width {
+                $($width => unpack_groups_u32_of::<$width>(data, count, &mut each, unpack_lanes::<$width>),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25)
+}
+
+/// The groups of 32 values of `W` bits in `data`, each unpacked by `lanes` from a slice with [`LANE_PADDING`] bytes past
+/// it.
+#[inline(always)]
+fn unpack_groups_u32_of<const W: usize>(
+    data: &[u8],
+    count: usize,
+    each: &mut impl FnMut(&[u32]),
+    lanes: impl Fn(&[u8], &mut [u32; ALGORITHM_GROUP_SIZE]),
+) {
     let group_bytes = ALGORITHM_GROUP_SIZE * W / 8;
     let mut padded = [0u8; ALGORITHM_GROUP_SIZE * MAX_LANE_WIDTH / 8 + LANE_PADDING];
     let mut values = [0u32; ALGORITHM_GROUP_SIZE];
@@ -613,7 +670,7 @@ fn unpack_groups_u32_of<const W: usize>(data: &[u8], count: usize, each: &mut im
                 &padded[..group_bytes + LANE_PADDING]
             }
         };
-        unpack_lanes::<W>(group, &mut values);
+        lanes(group, &mut values);
         each(&values[..ALGORITHM_GROUP_SIZE.min(count - start)]);
     }
 }
@@ -621,7 +678,12 @@ fn unpack_groups_u32_of<const W: usize>(data: &[u8], count: usize, each: &mut im
 /// How many runs of 32 of `rows` packed values of `packed_width` bits [`unpack_runs`] can unpack to `width` bytes
 /// each: those with [`LANE_PADDING`] bytes past them.
 fn direct_runs(packed: &[u8], rows: usize, packed_width: usize, width: usize) -> usize {
-    if !cfg!(target_arch = "aarch64") || packed_width > MAX_LANE_WIDTH || !matches!(width, 4 | 8) {
+    // ARM's NEON, and on x86-64 AVX-512 with VBMI ([`unpack_runs_vbmi`])
+    #[cfg(target_arch = "x86_64")]
+    let available = has_avx512_vbmi();
+    #[cfg(not(target_arch = "x86_64"))]
+    let available = cfg!(target_arch = "aarch64");
+    if !available || packed_width > MAX_LANE_WIDTH || !matches!(width, 4 | 8) {
         return 0;
     }
     let Some(bytes) = packed.len().checked_sub(LANE_PADDING) else {
@@ -657,9 +719,134 @@ fn unpack_runs(
     0
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+fn unpack_runs(
+    packed: &[u8],
+    packed_width: usize,
+    frame: u64,
+    carry: Option<u64>,
+    width: usize,
+    out: &mut [u8],
+) -> u64 {
+    assert!(
+        has_avx512_vbmi(),
+        "`direct_runs` gives runs only where the processor has VBMI"
+    );
+    // SAFETY: the processor has the AVX-512 and VBMI features `unpack_runs_vbmi` is compiled for, as just checked.
+    unsafe { unpack_runs_vbmi(packed, packed_width, frame, carry, width, out) }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn unpack_runs(_: &[u8], _: usize, _: u64, _: Option<u64>, _: usize, _: &mut [u8]) -> u64 {
     unreachable!("`direct_runs` gives none")
+}
+
+/// [`unpack_runs`] with AVX-512 VBMI: sixteen values at a time as [`unpack_lanes_vbmi`] unpacks them, with the frame
+/// added, and for DELTA_FOR added up across the lanes in four steps (eight values in three, in 64-bit lanes, where
+/// they are 8 bytes) rather than one value after the other.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_runs_vbmi(
+    packed: &[u8],
+    packed_width: usize,
+    frame: u64,
+    carry: Option<u64>,
+    width: usize,
+    out: &mut [u8],
+) -> u64 {
+    macro_rules! widths {
+        ($($bits:literal)*) => {
+            match (packed_width, width, carry) {
+                $(($bits, 4, None) => unpack_runs_vbmi_of::<$bits, 4, false>(packed, frame, 0, out),
+                ($bits, _, None) => unpack_runs_vbmi_of::<$bits, 8, false>(packed, frame, 0, out),
+                ($bits, 4, Some(carry)) => unpack_runs_vbmi_of::<$bits, 4, true>(packed, frame, carry, out),
+                ($bits, _, Some(carry)) => unpack_runs_vbmi_of::<$bits, 8, true>(packed, frame, carry, out),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25)
+}
+
+/// [`unpack_runs_vbmi`] of values of `W` bits to `SIZE` bytes (4 or 8), with `frame` added; where `DELTA`, each the
+/// sum of `carry`, the values up to it and `frame` for each of them, and the last sum given (else 0).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_runs_vbmi_of<const W: usize, const SIZE: usize, const DELTA: bool>(
+    packed: &[u8],
+    frame: u64,
+    carry: u64,
+    out: &mut [u8],
+) -> u64 {
+    use std::arch::x86_64::*;
+    let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let (runs, _) = out.as_chunks_mut::<SIZE>();
+    let (runs, _) = runs.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
+    assert!(W <= MAX_LANE_WIDTH && matches!(SIZE, 4 | 8) && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    let (bytes, shifts) = const { vbmi_shuffle::<W>() };
+    let read = const { 15 * W / 8 + 4 };
+    let load: u64 = (1 << read) - 1;
+    // the values added up, 16 of at most 25 bits at a time, for the last sum where `SIZE` is 4: the lanes add up only
+    // its low 32 bits
+    let mut total = 0u64;
+    // SAFETY: the processor has AVX-512 F, BW, DQ and VBMI, as this function is compiled for. Run `r` reads as
+    // `unpack_lanes_vbmi` reads a group, from byte `r * run_bytes`: the last byte read is before
+    // `r * run_bytes + 4 * W + 16`, within `packed` by the assertion. It writes 32 values of `SIZE` bytes, the array
+    // `run`, sixteen 4-byte or eight 8-byte lanes at a time; neither the loads nor the stores need alignment.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi32(((1u64 << W) - 1) as i32);
+        let (frame_32, frame_64) = (_mm512_set1_epi32(frame as i32), _mm512_set1_epi64(frame as i64));
+        // the sum before the next lane, in each lane
+        let (mut carry_32, mut carry_64) = (_mm512_set1_epi32(carry as i32), _mm512_set1_epi64(carry as i64));
+        let (last_32, last_64) = (_mm512_set1_epi32(15), _mm512_set1_epi64(7));
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr().cast::<u8>();
+            for half in 0..2 {
+                let packed = _mm512_maskz_loadu_epi8(load, source.add(2 * W * half).cast());
+                let values = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(index, packed), shift), mask);
+                let target = target.add(16 * half * SIZE);
+                if SIZE == 4 {
+                    let mut lanes = _mm512_add_epi32(values, frame_32);
+                    if DELTA {
+                        total = total.wrapping_add(u64::from(_mm512_reduce_add_epi32(values) as u32));
+                        lanes = _mm512_add_epi32(lanes, _mm512_alignr_epi32::<15>(lanes, zero));
+                        lanes = _mm512_add_epi32(lanes, _mm512_alignr_epi32::<14>(lanes, zero));
+                        lanes = _mm512_add_epi32(lanes, _mm512_alignr_epi32::<12>(lanes, zero));
+                        lanes = _mm512_add_epi32(lanes, _mm512_alignr_epi32::<8>(lanes, zero));
+                        lanes = _mm512_add_epi32(lanes, carry_32);
+                        carry_32 = _mm512_permutexvar_epi32(last_32, lanes);
+                    }
+                    _mm512_storeu_si512(target.cast(), lanes);
+                } else {
+                    let halves = [_mm512_castsi512_si256(values), _mm512_extracti64x4_epi64::<1>(values)];
+                    for (k, values) in halves.into_iter().enumerate() {
+                        let mut lanes = _mm512_add_epi64(_mm512_cvtepu32_epi64(values), frame_64);
+                        if DELTA {
+                            lanes = _mm512_add_epi64(lanes, _mm512_alignr_epi64::<7>(lanes, zero));
+                            lanes = _mm512_add_epi64(lanes, _mm512_alignr_epi64::<6>(lanes, zero));
+                            lanes = _mm512_add_epi64(lanes, _mm512_alignr_epi64::<4>(lanes, zero));
+                            lanes = _mm512_add_epi64(lanes, carry_64);
+                            carry_64 = _mm512_permutexvar_epi64(last_64, lanes);
+                        }
+                        _mm512_storeu_si512(target.add(64 * k).cast(), lanes);
+                    }
+                }
+            }
+        }
+        if !DELTA {
+            return 0;
+        }
+        if SIZE == 8 {
+            return _mm_cvtsi128_si64(_mm512_castsi512_si128(carry_64)) as u64;
+        }
+    }
+    let count = (runs.len() * ALGORITHM_GROUP_SIZE) as u64;
+    carry.wrapping_add(total).wrapping_add(frame.wrapping_mul(count))
 }
 
 /// [`unpack_runs`] of values of `W` bits to `SIZE` bytes (4 or 8), with `frame` added.
@@ -756,6 +943,144 @@ fn unpack_alp_runs_of<const W: usize, const FACTOR: bool>(
                 let (low, high) = (vmulq_f64(low, fraction), vmulq_f64(high, fraction));
                 vst1q_f64(target.add(n * 4), low);
                 vst1q_f64(target.add(n * 4 + 2), high);
+            }
+        }
+    }
+}
+
+/// [`unpack_alp_runs`] with AVX-512 VBMI: sixteen values from a `vpermb` as [`unpack_runs_vbmi`] unpacks them, with
+/// the frame added in 64-bit lanes, turned into doubles (AVX-512 DQ) and multiplied by `factor` (where it is not 1)
+/// and then `fraction`, in the order [`AlpFloat::decode`] does them, eight at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_alp_runs_vbmi(packed: &[u8], packed_width: usize, frame: u64, factor: f64, fraction: f64, out: &mut [f64]) {
+    macro_rules! widths {
+        ($($bits:literal)*) => {
+            match (packed_width, factor == 1.0) {
+                $(($bits, true) => unpack_alp_runs_vbmi_of::<$bits, false>(packed, frame, factor, fraction, out),
+                ($bits, false) => unpack_alp_runs_vbmi_of::<$bits, true>(packed, frame, factor, fraction, out),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25);
+}
+
+/// [`unpack_alp_runs_vbmi`] of values of `W` bits; without the product by `factor` where it is 1 (not `FACTOR`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_alp_runs_vbmi_of<const W: usize, const FACTOR: bool>(
+    packed: &[u8],
+    frame: u64,
+    factor: f64,
+    fraction: f64,
+    out: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let (runs, _) = out.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
+    assert!(W <= MAX_LANE_WIDTH && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    let (bytes, shifts) = const { vbmi_shuffle::<W>() };
+    let read = const { 15 * W / 8 + 4 };
+    let load: u64 = (1 << read) - 1;
+    // SAFETY: the processor has AVX-512 F, BW, DQ and VBMI, as this function is compiled for. The reads are those of
+    // `unpack_runs_vbmi_of`, which the assertion checked the same way. Run `r` writes its 32 doubles, the array
+    // `run`, eight at a time from `16 * half + 8 * k` with `half` and `k` 0 or 1: they end at 32 at most. Neither the
+    // loads nor the stores need alignment.
+    unsafe {
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi32(((1u64 << W) - 1) as i32);
+        let frame = _mm512_set1_epi64(frame as i64);
+        let (factor, fraction) = (_mm512_set1_pd(factor), _mm512_set1_pd(fraction));
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr();
+            for half in 0..2 {
+                let packed = _mm512_maskz_loadu_epi8(load, source.add(2 * W * half).cast());
+                let values = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(index, packed), shift), mask);
+                let halves = [_mm512_castsi512_si256(values), _mm512_extracti64x4_epi64::<1>(values)];
+                for (k, values) in halves.into_iter().enumerate() {
+                    let encoded = _mm512_add_epi64(_mm512_cvtepu32_epi64(values), frame);
+                    let mut doubles = _mm512_cvtepi64_pd(encoded);
+                    if FACTOR {
+                        doubles = _mm512_mul_pd(doubles, factor);
+                    }
+                    _mm512_storeu_pd(target.add(16 * half + 8 * k), _mm512_mul_pd(doubles, fraction));
+                }
+            }
+        }
+    }
+}
+
+/// [`unpack_alp_runs_vbmi`] to floats: the frame added in 64-bit lanes, turned into floats eight at a time
+/// (`vcvtqq2ps`, one rounding, as `as f32`), and multiplied by `factor` (where it is not 1) and then `fraction` in
+/// sixteen 32-bit lanes, in the order [`AlpFloat::decode`] does them for `f32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn unpack_alp_runs_vbmi_f32(
+    packed: &[u8],
+    packed_width: usize,
+    frame: u64,
+    factor: f32,
+    fraction: f32,
+    out: &mut [f32],
+) {
+    macro_rules! widths {
+        ($($bits:literal)*) => {
+            match (packed_width, factor == 1.0) {
+                $(($bits, true) => unpack_alp_runs_vbmi_f32_of::<$bits, false>(packed, frame, factor, fraction, out),
+                ($bits, false) => unpack_alp_runs_vbmi_f32_of::<$bits, true>(packed, frame, factor, fraction, out),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25);
+}
+
+/// [`unpack_alp_runs_vbmi_f32`] of values of `W` bits; without the product by `factor` where it is 1 (not `FACTOR`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_alp_runs_vbmi_f32_of<const W: usize, const FACTOR: bool>(
+    packed: &[u8],
+    frame: u64,
+    factor: f32,
+    fraction: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let (runs, _) = out.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
+    assert!(W <= MAX_LANE_WIDTH && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    let (bytes, shifts) = const { vbmi_shuffle::<W>() };
+    let read = const { 15 * W / 8 + 4 };
+    let load: u64 = (1 << read) - 1;
+    // SAFETY: the processor has AVX-512 F, BW, DQ and VBMI, as this function is compiled for. The reads are those of
+    // `unpack_runs_vbmi_of`, which the assertion checked the same way. Run `r` writes its 32 floats, the array `run`,
+    // sixteen at a time from `16 * half` with `half` 0 or 1: they end at 32. Neither the loads nor the stores need
+    // alignment.
+    unsafe {
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi32(((1u64 << W) - 1) as i32);
+        let frame = _mm512_set1_epi64(frame as i64);
+        let (factor, fraction) = (_mm512_set1_ps(factor), _mm512_set1_ps(fraction));
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr();
+            for half in 0..2 {
+                let packed = _mm512_maskz_loadu_epi8(load, source.add(2 * W * half).cast());
+                let values = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(index, packed), shift), mask);
+                let low = _mm512_add_epi64(_mm512_cvtepu32_epi64(_mm512_castsi512_si256(values)), frame);
+                let high = _mm512_add_epi64(_mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64::<1>(values)), frame);
+                let low = _mm512_castps256_ps512(_mm512_cvtepi64_ps(low));
+                let mut floats = _mm512_insertf32x8::<1>(low, _mm512_cvtepi64_ps(high));
+                if FACTOR {
+                    floats = _mm512_mul_ps(floats, factor);
+                }
+                _mm512_storeu_ps(target.add(16 * half), _mm512_mul_ps(floats, fraction));
             }
         }
     }
@@ -932,6 +1257,111 @@ fn unpack_lanes<const W: usize>(group: &[u8], values: &mut [u32; ALGORITHM_GROUP
         let bit = i * W;
         let word = u32::from_le_bytes(group[bit / 8..bit / 8 + 4].try_into().expect("4 bytes"));
         *value = (word >> (bit % 8)) & mask;
+    }
+}
+
+/// For each of sixteen values of `W` bits from the start of a byte: the four bytes it is in, as the indexes of a
+/// `vpermb`, and how far to shift them right. Sixteen values take `2 * W` bytes, so every sixteen start so.
+#[cfg(target_arch = "x86_64")]
+const fn vbmi_shuffle<const W: usize>() -> ([u8; 64], [u32; 16]) {
+    let mut bytes = [0u8; 64];
+    let mut shifts = [0u32; 16];
+    let mut lane = 0;
+    while lane < 16 {
+        let bit = lane * W;
+        shifts[lane] = (bit % 8) as u32;
+        let mut byte = 0;
+        while byte < 4 {
+            bytes[lane * 4 + byte] = (bit / 8 + byte) as u8;
+            byte += 1;
+        }
+        lane += 1;
+    }
+    (bytes, shifts)
+}
+
+/// The 32 values of `W` bits (at most [`MAX_LANE_WIDTH`]) at the start of `group`, which has [`LANE_PADDING`] bytes
+/// past them, sixteen at a time: the bytes of each value moved into its lane by one `vpermb`, shifted and masked.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_lanes_vbmi<const W: usize>(group: &[u8], values: &mut [u32; ALGORITHM_GROUP_SIZE]) {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_loadu_si512, _mm512_maskz_loadu_epi8, _mm512_permutexvar_epi8, _mm512_set1_epi32,
+        _mm512_srlv_epi32, _mm512_storeu_si512,
+    };
+    assert!(W <= MAX_LANE_WIDTH && group.len() >= ALGORITHM_GROUP_SIZE * W / 8 + LANE_PADDING);
+    let (bytes, shifts) = const { vbmi_shuffle::<W>() };
+    // the bytes sixteen values are in: four from the last one's first byte (50 at most)
+    let read = const { 15 * W / 8 + 4 };
+    let load: u64 = (1 << read) - 1;
+    // SAFETY: the processor has AVX-512 F, BW and VBMI, as this function is compiled for. Half `h` (0 or 1) reads
+    // `read` bytes from byte `2 * W * h`: those past them are masked off, and a masked load reads none of them. The
+    // last byte read is before `2 * W + 15 * W / 8 + 4`, at most `4 * W + 16`, the length the assertion checked.
+    // It writes sixteen `u32`s from value `16 * h`, which end at 32 at most, the length of `values`; neither the
+    // loads nor the stores need alignment.
+    unsafe {
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi32(((1u64 << W) - 1) as i32);
+        for half in 0..2 {
+            let packed = _mm512_maskz_loadu_epi8(load, group.as_ptr().add(2 * W * half).cast());
+            let lanes = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi8(index, packed), shift), mask);
+            _mm512_storeu_si512(values.as_mut_ptr().add(16 * half).cast(), lanes);
+        }
+    }
+}
+
+/// For each of eight values of `W` bits from the start of a byte: the eight bytes it is in, as the indexes of a
+/// `vpermb`, and how far to shift them right. Eight values take `W` bytes, so every eight start so.
+#[cfg(target_arch = "x86_64")]
+const fn vbmi_shuffle_64<const W: usize>() -> ([u8; 64], [u64; 8]) {
+    let mut bytes = [0u8; 64];
+    let mut shifts = [0u64; 8];
+    let mut lane = 0;
+    while lane < 8 {
+        let bit = lane * W;
+        shifts[lane] = (bit % 8) as u64;
+        let mut byte = 0;
+        while byte < 8 {
+            bytes[lane * 8 + byte] = (bit / 8 + byte) as u8;
+            byte += 1;
+        }
+        lane += 1;
+    }
+    (bytes, shifts)
+}
+
+/// [`unpack_32`] with AVX-512 VBMI: eight values at a time, the bytes of each moved into its lane by one `vpermb`,
+/// shifted and masked.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+#[inline]
+fn unpack_32_vbmi<const W: usize>(group: &[u8], values: &mut [u64; ALGORITHM_GROUP_SIZE]) {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_loadu_si512, _mm512_maskz_loadu_epi8, _mm512_permutexvar_epi8, _mm512_set1_epi64,
+        _mm512_srlv_epi64, _mm512_storeu_si512,
+    };
+    assert!(W <= MAX_GROUP_WIDTH && group.len() >= ALGORITHM_GROUP_SIZE * W / 8 + 8);
+    let (bytes, shifts) = const { vbmi_shuffle_64::<W>() };
+    // the bytes eight values are in: eight from the last one's first byte (57 at most)
+    let read = const { 7 * W / 8 + 8 };
+    let load: u64 = (1 << read) - 1;
+    let mask = if W == 0 { 0 } else { u64::MAX >> (64 - W) };
+    // SAFETY: the processor has AVX-512 F, BW and VBMI, as this function is compiled for. Quarter `q` (0 to 3) reads
+    // `read` bytes from byte `W * q`: those past them are masked off, and a masked load reads none of them. The last
+    // byte read is before `3 * W + 7 * W / 8 + 8`, at most `4 * W + 8`, the length the assertion checked. It writes
+    // eight `u64`s from value `8 * q`, which end at 32 at most, the length of `values`; neither the loads nor the
+    // stores need alignment.
+    unsafe {
+        let index = _mm512_loadu_si512(bytes.as_ptr().cast());
+        let shift = _mm512_loadu_si512(shifts.as_ptr().cast());
+        let mask = _mm512_set1_epi64(mask as i64);
+        for quarter in 0..4 {
+            let packed = _mm512_maskz_loadu_epi8(load, group.as_ptr().add(W * quarter).cast());
+            let lanes = _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutexvar_epi8(index, packed), shift), mask);
+            _mm512_storeu_si512(values.as_mut_ptr().add(8 * quarter).cast(), lanes);
+        }
     }
 }
 
@@ -1658,17 +2088,22 @@ fn select_groups(
     each: impl FnMut(usize, &[u64; ALGORITHM_GROUP_SIZE], &[u32]),
 ) {
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() {
-        // SAFETY: the processor has AVX2, which is all `select_groups_avx2` needs of it.
-        return unsafe { select_groups_avx2(data, width, rows, delta, each) };
+    if has_avx512_vbmi() {
+        // SAFETY: the processor has the AVX-512 and VBMI features `select_groups_vbmi` is compiled for.
+        return unsafe { select_groups_vbmi(data, width, rows, delta, each) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_x86_64_v3() {
+        // SAFETY: the processor has x86-64-v3, all that `select_groups_v3` is compiled for.
+        return unsafe { select_groups_v3(data, width, rows, delta, each) };
     }
     select_groups_any(data, width, rows, delta, each)
 }
 
-/// [`select_groups`] compiled for AVX2.
+/// [`select_groups`] compiled for x86-64-v3.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn select_groups_avx2(
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
+fn select_groups_v3(
     data: &[u8],
     width: usize,
     rows: &[u32],
@@ -1676,6 +2111,30 @@ fn select_groups_avx2(
     each: impl FnMut(usize, &[u64; ALGORITHM_GROUP_SIZE], &[u32]),
 ) {
     select_groups_any(data, width, rows, delta, each)
+}
+
+/// [`select_groups`] with AVX-512 VBMI ([`unpack_32_vbmi`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi")]
+fn select_groups_vbmi(
+    data: &[u8],
+    width: usize,
+    rows: &[u32],
+    delta: u32,
+    mut each: impl FnMut(usize, &[u64; ALGORITHM_GROUP_SIZE], &[u32]),
+) {
+    macro_rules! widths {
+        ($($width:literal)*) => {
+            match width {
+                $($width => select_groups_of::<$width>(data, rows, delta, &mut each, |group, values| {
+                    unpack_32_vbmi::<$width>(group, values)
+                }),)*
+                _ => unreachable!("a bit width past {MAX_GROUP_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37
+        38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57)
 }
 
 #[inline(always)]
@@ -1689,7 +2148,7 @@ fn select_groups_any(
     macro_rules! widths {
         ($($width:literal)*) => {
             match width {
-                $($width => select_groups_of::<$width>(data, rows, delta, &mut each),)*
+                $($width => select_groups_of::<$width>(data, rows, delta, &mut each, unpack_32::<$width>),)*
                 _ => unreachable!("a bit width past {MAX_GROUP_WIDTH}"),
             }
         };
@@ -1707,6 +2166,7 @@ fn select_groups_of<const W: usize>(
     rows: &[u32],
     delta: u32,
     each: &mut impl FnMut(usize, &[u64; ALGORITHM_GROUP_SIZE], &[u32]),
+    lanes: impl Fn(&[u8], &mut [u64; ALGORITHM_GROUP_SIZE]),
 ) {
     let at = |row: u32| row.wrapping_add(delta) as usize;
     // as [`unpack_groups_of`]: the last runs read a copy with room for the 8 bytes past them
@@ -1735,7 +2195,7 @@ fn select_groups_of<const W: usize>(
                 &padded[..group_bytes + 8]
             }
         };
-        unpack_32::<W>(group, &mut values);
+        lanes(group, &mut values);
         each(start, &values, &rows[first..first + taken]);
         first += taken;
     }
@@ -2714,6 +3174,23 @@ impl AlpFloat for f64 {
         unpack_alp_runs(packed, bit_width, frame, factor as f64, ALP_FRAC_F64[exponent], out);
         true
     }
+    #[cfg(target_arch = "x86_64")]
+    fn decode_runs(
+        packed: &[u8],
+        bit_width: usize,
+        frame: u64,
+        factor: i64,
+        exponent: usize,
+        out: &mut [Self],
+    ) -> bool {
+        if !has_avx512_vbmi() {
+            return false;
+        }
+        // SAFETY: the processor has the AVX-512 and VBMI features `unpack_alp_runs_vbmi` is compiled for, as just
+        // checked.
+        unsafe { unpack_alp_runs_vbmi(packed, bit_width, frame, factor as f64, ALP_FRAC_F64[exponent], out) };
+        true
+    }
     fn from_le(bytes: &[u8]) -> Self {
         f64::from_le_bytes(bytes.try_into().expect("8 bytes"))
     }
@@ -2727,6 +3204,23 @@ impl AlpFloat for f32 {
     const MAX_EXPONENT: u8 = 10;
     fn decode(encoded: i64, factor: i64, exponent: usize) -> Self {
         encoded as f32 * factor as f32 * ALP_FRAC_F32[exponent]
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn decode_runs(
+        packed: &[u8],
+        bit_width: usize,
+        frame: u64,
+        factor: i64,
+        exponent: usize,
+        out: &mut [Self],
+    ) -> bool {
+        if !has_avx512_vbmi() {
+            return false;
+        }
+        // SAFETY: the processor has the AVX-512 and VBMI features `unpack_alp_runs_vbmi_f32` is compiled for, as
+        // just checked.
+        unsafe { unpack_alp_runs_vbmi_f32(packed, bit_width, frame, factor as f32, ALP_FRAC_F32[exponent], out) };
+        true
     }
     fn from_le(bytes: &[u8]) -> Self {
         f32::from_le_bytes(bytes.try_into().expect("4 bytes"))
@@ -3361,6 +3855,30 @@ pub fn decode_dict_fsst_rows_onto(
     Ok(())
 }
 
+/// The places of a range's entries, borrowed from a [`DictFsstSegment`] so that the loop over its rows keeps them in
+/// registers.
+struct Places<'a> {
+    slots: &'a mut [u64],
+    new: &'a mut Vec<u32>,
+    /// the range's epoch, in the high half
+    epoch: u64,
+    before: u32,
+}
+
+impl Places<'_> {
+    /// Where entry `index` is in the entries of this range: the first time it is asked for, after those there before
+    /// and those of `new`, for [`DictFsstSegment::new_entries`] to decode there.
+    #[inline(always)]
+    fn of(&mut self, index: u32) -> u32 {
+        let slot = &mut self.slots[index as usize];
+        if *slot & !u64::from(u32::MAX) != self.epoch {
+            *slot = self.epoch | u64::from(self.before + self.new.len() as u32);
+            self.new.push(index);
+        }
+        *slot as u32
+    }
+}
+
 /// The most codes [`DictFsstSegment::new_entries`] decodes as one stream, so that what they decode to, up to 8 bytes
 /// each, stays in a core's first cache until it is copied.
 const STREAM_CODES: usize = 4096;
@@ -3376,9 +3894,9 @@ pub struct DictFsstSegment {
     ends: Vec<usize>,
     decoder: Option<FsstDecoder>,
     packed_indices: Option<(std::ops::Range<usize>, usize)>,
-    /// by entry, where it went in the entries of the current range, valid where `stamp` is `epoch`
-    position: Vec<u32>,
-    stamp: Vec<u32>,
+    /// by entry: in the high half the epoch of the range it was last placed in, in the low half its place in that
+    /// range's entries; one load per row where two arrays took two
+    slots: Vec<u64>,
     epoch: u32,
     indices: Vec<u32>,
     /// the entries of the current range that are still to be decoded, in the order of their positions
@@ -3414,8 +3932,7 @@ impl DictFsstSegment {
             packed_indices,
             block,
             count,
-            position: vec![0; entries],
-            stamp: vec![0; entries],
+            slots: vec![0; entries],
             epoch: 0,
             indices: Vec::new(),
             new: Vec::new(),
@@ -3474,18 +3991,15 @@ impl DictFsstSegment {
                 ));
             }
             self.next_epoch();
-            selection.reserve(indices.len());
-            selection.extend(
-                indices
-                    .iter()
-                    .map(|&index| self.position_of(index as usize, entries.len())),
-            );
+            let mut places = self.places(entries.len());
+            selection.extend(indices.iter().map(|&index| places.of(index)));
             self.indices = indices;
             return self.new_entries(entries);
         }
         self.unpack_indices(rows.clone())?;
         self.next_epoch();
         let indices = std::mem::take(&mut self.indices);
+        let mut places = self.places(entries.len());
         let result = match keep {
             Some(keep) => {
                 selection.reserve(keep.len());
@@ -3493,16 +4007,12 @@ impl DictFsstSegment {
                     let index = *indices
                         .get(i as usize)
                         .ok_or_else(|| corrupt("a row past the rows of a column"))?;
-                    selection.push(self.position_of(index as usize, entries.len()));
+                    selection.push(places.of(index));
                     Ok(())
                 })
             }
             None => {
-                selection.extend(
-                    indices
-                        .iter()
-                        .map(|&index| self.position_of(index as usize, entries.len())),
-                );
+                selection.extend(indices.iter().map(|&index| places.of(index)));
                 Ok(())
             }
         };
@@ -3510,32 +4020,29 @@ impl DictFsstSegment {
         result.and_then(|()| self.new_entries(entries))
     }
 
-    /// A new range: the entries decoded for the last one are not in `entries` any more.
+    /// A new range: the entries decoded for the last one are not in `entries` any more. Entry 0, a NULL's, is
+    /// always at 0 and never decoded.
     fn next_epoch(&mut self) {
         self.new.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.stamp.fill(0);
+            self.slots.fill(0);
             self.epoch = 1;
         }
+        self.slots[0] = u64::from(self.epoch) << 32;
     }
 
-    /// Where entry `index` is in the entries of this range, of which `before` are there: the first time it is asked
-    /// for, after them and those of `new`, for [`Self::new_entries`] to decode there.
-    #[inline]
-    fn position_of(&mut self, index: usize, before: usize) -> u32 {
-        if index == 0 {
-            return 0;
+    /// Where the entries of this range go, of which `before` are in the entries already: see [`Places::of`].
+    fn places(&mut self, before: usize) -> Places<'_> {
+        Places {
+            slots: &mut self.slots,
+            new: &mut self.new,
+            epoch: u64::from(self.epoch) << 32,
+            before: before as u32,
         }
-        if self.stamp[index] != self.epoch {
-            self.stamp[index] = self.epoch;
-            self.position[index] = (before + self.new.len()) as u32;
-            self.new.push(index as u32);
-        }
-        self.position[index]
     }
 
-    /// Decodes the entries [`Self::position_of`] was asked for the first time onto `entries`: those next to each other
+    /// Decodes the entries [`Places::of`] was asked for the first time onto `entries`: those next to each other
     /// in the dictionary, as those of strings that are mostly distinct are, as one stream.
     fn new_entries(&mut self, entries: &mut StringRows) -> Result<()> {
         let new = std::mem::take(&mut self.new);
@@ -3769,7 +4276,7 @@ mod tests {
             let mut one_by_one = Vec::new();
             for (segment, count) in crate::storage::encode::encode_alp(&data, 8, 262_144, true) {
                 scan_alp(&segment, count, 8, &mut scanned).unwrap();
-                // and every vector without the runs that NEON unpacks at once, as other machines decode them
+                // and every vector without the runs that NEON or VBMI unpack at once, as other machines decode them
                 let mut doubles = [0f64; ALP_VECTOR_SIZE];
                 let mut encoded = vec![0; ALP_VECTOR_BYTES];
                 for vector in alp_vectors(&segment, count, 4, "ALP").unwrap() {
@@ -3782,10 +4289,20 @@ mod tests {
             assert_eq!(one_by_one, data, "{} doubles one by one", values.len());
             let floats: Vec<u8> = values.iter().flat_map(|&value| (value as f32).to_le_bytes()).collect();
             let mut scanned = Vec::new();
+            let mut one_by_one = Vec::new();
             for (segment, count) in crate::storage::encode::encode_alp(&floats, 4, 262_144, true) {
                 scan_alp(&segment, count, 4, &mut scanned).unwrap();
+                // as the doubles: without the runs that VBMI unpacks at once
+                let mut singles = [0f32; ALP_VECTOR_SIZE];
+                let mut encoded = vec![0; ALP_VECTOR_BYTES];
+                for vector in alp_vectors(&segment, count, 4, "ALP").unwrap() {
+                    let (rows, vector) = vector.unwrap();
+                    decode_alp_vector_runs(vector, rows, &mut singles[..rows], &mut encoded, false).unwrap();
+                    one_by_one.extend(singles[..rows].iter().flat_map(|value| value.to_le_bytes()));
+                }
             }
             assert_eq!(scanned, floats, "{} floats", values.len());
+            assert_eq!(one_by_one, floats, "{} floats one by one", values.len());
         }
     }
 
@@ -3814,9 +4331,15 @@ mod tests {
 
     /// Runs of DELTA_FOR values unpack as the values read one bit at a time and added up: at every width, to 4 and 8
     /// bytes, with frames on both sides of the small ones added before the sum (2^25 either way).
-    #[cfg(target_arch = "aarch64")]
     #[test]
     fn delta_runs_add_up_as_the_values_one_by_one() {
+        // ARM, and x86-64 with VBMI: elsewhere there are no direct runs
+        #[cfg(target_arch = "x86_64")]
+        if !has_avx512_vbmi() {
+            return;
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        return;
         let runs = 5;
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
@@ -3941,6 +4464,75 @@ mod tests {
                         lanes.extend(group.iter().map(|&value| u64::from(value)));
                     });
                     assert_eq!(lanes, expected, "{count} values of {width} bits in lanes");
+                }
+            }
+        }
+    }
+
+    /// Each copy of the unpacking loops the processor runs, not only the one the dispatch picks, unpacks as the plain
+    /// one.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn unpacking_copies_agree() {
+        type Groups = Vec<u64>;
+        type Selected = Vec<(usize, Vec<u64>, Vec<u32>)>;
+        let data: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+        let run = |copy: &str, packed: &[u8], count: usize, width: usize, rows: &[u32]| -> (Groups, Groups, Selected) {
+            let (mut wide, mut lanes, mut selected) = (Vec::new(), Vec::new(), Vec::new());
+            let wide_each = |group: &[u64]| wide.extend_from_slice(group);
+            let lanes_each = |group: &[u32]| lanes.extend(group.iter().map(|&value| u64::from(value)));
+            let select_each = |start: usize, values: &[u64; ALGORITHM_GROUP_SIZE], kept: &[u32]| {
+                selected.push((start, values.to_vec(), kept.to_vec()))
+            };
+            let narrow = width <= MAX_LANE_WIDTH;
+            match copy {
+                "any" => {
+                    unpack_groups_any(packed, count, width, wide_each);
+                    if narrow {
+                        unpack_groups_u32_any(packed, count, width, lanes_each);
+                    }
+                    select_groups_any(packed, width, rows, 0, select_each);
+                }
+                // SAFETY: `copies` has "v3" only where the processor has x86-64-v3.
+                "v3" => unsafe {
+                    unpack_groups_v3(packed, count, width, wide_each);
+                    if narrow {
+                        unpack_groups_u32_v3(packed, count, width, lanes_each);
+                    }
+                    select_groups_v3(packed, width, rows, 0, select_each);
+                },
+                // SAFETY: `copies` has "vbmi" only where the processor has the features of `has_avx512_vbmi`.
+                _ => unsafe {
+                    unpack_groups_vbmi(packed, count, width, wide_each);
+                    if narrow {
+                        unpack_groups_u32_vbmi(packed, count, width, lanes_each);
+                    }
+                    select_groups_vbmi(packed, width, rows, 0, select_each);
+                },
+            }
+            (wide, lanes, selected)
+        };
+        let mut copies = Vec::new();
+        if has_x86_64_v3() {
+            copies.push("v3");
+        }
+        if has_avx512_vbmi() {
+            copies.push("vbmi");
+        }
+        for width in 0..=MAX_GROUP_WIDTH {
+            for count in [1, 31, 32, 33, 100, 1000] {
+                let packed = &data[..packed_size(count, width)];
+                // every row, and a sparse few
+                let every: Vec<u32> = (0..count as u32).collect();
+                let few: Vec<u32> = (0..count as u32).step_by(37).collect();
+                for rows in [&every, &few] {
+                    let expected = run("any", packed, count, width, rows);
+                    for &copy in &copies {
+                        assert!(
+                            run(copy, packed, count, width, rows) == expected,
+                            "{copy}: {count} values of {width} bits"
+                        );
+                    }
                 }
             }
         }
@@ -4118,6 +4710,73 @@ mod tests {
             scan(dictionary_segment(90, 100, 24, 2, 1)).is_err(),
             "dictionary over the table"
         );
+    }
+
+    /// A DICT_FSST segment read a range at a time puts each entry a range uses into the entries once, and each kept
+    /// row's place in them into the selection, over ranges that follow each other on the same entries: with all rows,
+    /// most of them and few of them, of strings that are mostly distinct, of a few values, and NULLs, with and
+    /// without FSST.
+    #[test]
+    fn dict_fsst_ranges_point_each_row_at_its_string() {
+        let distinct: Vec<Vec<u8>> = (0..5000)
+            .map(|i| format!("comment {i} of {}", i * 7919 % 997).into_bytes())
+            .collect();
+        let few: Vec<Vec<u8>> = (0..5000)
+            .map(|i| format!("TYPE {}", i * 31 % 13).into_bytes())
+            .collect();
+        for (strings, fsst_limit) in [(&distinct, 1 << 20), (&few, 1 << 20), (&distinct, 1), (&few, 1)] {
+            let valid: Vec<bool> = (0..strings.len()).map(|i| i % 11 != 3).collect();
+            let rows: Vec<&[u8]> = strings
+                .iter()
+                .zip(&valid)
+                .map(|(s, &v)| if v { &s[..] } else { &[][..] })
+                .collect();
+            let mut first = 0;
+            for (segment, count) in crate::storage::dict_fsst_compress::compress(&rows, &valid, 262_144, fsst_limit) {
+                let (dictionary, indices) = decode_dict_fsst(&segment, count).unwrap();
+                let mut reader = DictFsstSegment::open(std::sync::Arc::new(segment), 0, count).unwrap();
+                for keep_every in [None, Some(2), Some(17)] {
+                    let mut entries = StringRows::default();
+                    entries.push_empty(1);
+                    let (mut selection, mut wanted) = (Vec::new(), Vec::new());
+                    let mut start = 0;
+                    while start < count {
+                        let range = start..(start + 2048).min(count);
+                        let keep: Option<Vec<u32>> =
+                            keep_every.map(|every| (0..range.len() as u32).filter(|i| i % every == 1).collect());
+                        if keep.as_ref().is_some_and(|keep| keep.is_empty()) {
+                            start = range.end;
+                            continue;
+                        }
+                        reader
+                            .rows_onto(range.clone(), keep.as_deref(), &mut entries, &mut selection)
+                            .unwrap();
+                        match &keep {
+                            Some(keep) => wanted.extend(keep.iter().map(|&i| range.start + i as usize)),
+                            None => wanted.extend(range.clone()),
+                        }
+                        start = range.end;
+                    }
+                    assert_eq!(selection.len(), wanted.len());
+                    let mut used = vec![false; entries.len()];
+                    for (&place, &row) in selection.iter().zip(&wanted) {
+                        assert_eq!(
+                            entries.get(place as usize),
+                            dictionary.get(indices[row] as usize),
+                            "row {}",
+                            first + row
+                        );
+                        assert_eq!(valid[first + row], indices[row] != 0);
+                        assert_eq!(place == 0, indices[row] == 0);
+                        used[place as usize] = true;
+                    }
+                    // every entry decoded is used: none twice in a range
+                    assert!(used[1..].iter().all(|&used| used), "{keep_every:?}");
+                }
+                first += count;
+            }
+            assert_eq!(first, strings.len());
+        }
     }
 
     #[test]
