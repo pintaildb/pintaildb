@@ -1014,4 +1014,38 @@ GPU tests pass on all three devices; nothing was timed there.
 - `HUGEINT`, `UBIGINT` and decimals of more than 18 digits, whose values do not fit a signed 64-bit integer.
 - `min` and `max` of timestamps more than 71 minutes apart, which need more than 32 bits.
 - `year(d)`, `date_trunc('month', d)` and other expressions of a date, which a lookup by the date could give.
-- `FILTER (WHERE ...)` and `sum(CASE WHEN ... END)`, whose conditions the kernel has by now.
+
+### 12.15 FILTER and CASE (2026-12-19, phase 842)
+
+- **`FILTER (WHERE ...)`** of `count`, `sum`, `avg`, `min` and `max`: the condition becomes part of whether the row has a value, as
+  validity is (§12.8). A group no row of which passes has a count of 0, and so NULL or 0 as the CPU gives.
+- **`CASE`** in what `sum` and `avg` add up, also within arithmetic and widening casts, and in what `count`, `min` and `max` take, if its
+  branches are columns or constants. A program for the value and one for whether it is not NULL are made side by side. A new op, `Select`,
+  takes one of two values.
+- **Every branch is computed for every row**, and wraps where the CPU would fail. That is right as long as the branches the CPU takes do
+  not overflow: the optimizer proves so of a `sum_no_overflow`, whose `CASE` has the bounds of all its branches. Other sums are the CPU's.
+- **A condition on a string that fails for an entry** sends the query to the CPU, also if it is in a branch no row reaches.
+- **Conditions** can be `IN`, `NOT IN`, and `NOT` of others, in `WHERE` too: `NOT` is moved inwards, down to a comparison, as 0 in the
+  kernel stands for both false and NULL.
+
+**A row that adds 0 to a group in a shared table is not added.** Three sums with a `FILTER` by supplier, each with its count, are seven
+atomic additions a row, though a row passes one of the filters: 157 ms, where the CPU takes 122. With a test for 0 before each addition it is
+71 ms, and two counts by hour are 16 ms instead of 31. Sums without a condition pay for the test: by minute 28 ms instead of 26.
+
+Milliseconds with 8 threads, medians of 9 runs (the sixth row: of 6), results the same in all modes (load 5 to 7). The first
+four rows are `lineitem` at SF10 (60M rows), the others a table of 30M rows:
+
+| Query | CPU | GPU | CPU / GPU |
+|---|---|---|---|
+| share of two ship modes in the revenue (`CASE`, as in Q14) | 131 | 12 | 10.9 |
+| two counts by ship mode (`CASE`, as in Q12) | 89 | 8 | 11.1 |
+| two sums and a count, each of some years (`FILTER`) | 61 | 10 | 6.1 |
+| three sums by supplier, one per return flag (`FILTER`) | 120 | 71 | 1.7 |
+| a sum where a boolean holds (`CASE`), and one of all | 14 | 6 | 2.3 |
+| two counts by hour (`FILTER`) | 115 | 16 | 7.2 |
+| by enum: `max` with a `FILTER`, `avg` of a `CASE` | 43 | 8 | 5.4 |
+
+`auto` takes the GPU for all of them once the kernel is compiled. Sums of columns with NULLs take as long as before.
+
+**Left:** a `CASE` of strings, `x IS NOT DISTINCT FROM y` and a condition that is itself added up (`sum((x > 3)::INTEGER)`), arithmetic in
+conditions, and all that §12.14 lists.

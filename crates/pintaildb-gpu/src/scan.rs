@@ -756,12 +756,13 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         s.push_str("            atomic_fetch_add_explicit(&table[at], 1u, memory_order_relaxed);\n");
         for (a, sum) in sums.iter().enumerate() {
             let low = 1 + 2 * a;
-            // most sums are of small values, whose high words are 0: one atomic addition less
+            // most sums are of small values, whose high words are 0, and a row that a condition leaves out adds nothing:
+            // fewer atomic additions
             let _ = writeln!(
                 s,
-                "            {{ ulong x = {sum}; uint low = uint(x);
-              uint old = atomic_fetch_add_explicit(&table[at + {low}], low, memory_order_relaxed);
-              uint high = uint(x >> 32) + (old + low < old ? 1u : 0u);
+                "            {{ ulong x = {sum}; uint low = uint(x), high = uint(x >> 32);
+              if (low != 0) {{ uint old = atomic_fetch_add_explicit(&table[at + {low}], low, memory_order_relaxed);
+                high += old + low < old ? 1u : 0u; }}
               if (high != 0) atomic_fetch_add_explicit(&table[at + {}], high, memory_order_relaxed); }}",
                 low + 1
             );
@@ -769,7 +770,7 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         for a in 0..largest.len() {
             let _ = writeln!(
                 s,
-                "            atomic_fetch_max_explicit(&table[at + {}], m{a}, memory_order_relaxed);",
+                "            if (m{a} != 0) atomic_fetch_max_explicit(&table[at + {}], m{a}, memory_order_relaxed);",
                 1 + 2 * sums.len() + a
             );
         }
@@ -785,17 +786,17 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             let low = 2 * (1 + a);
             let _ = writeln!(
                 s,
-                "            {{ ulong x = {sum}; uint low = uint(x);
-              uint old = atomic_fetch_add_explicit(&table[at + {low}], low, memory_order_relaxed);
-              atomic_fetch_add_explicit(&table[at + {}], uint(x >> 32) + (old + low < old ? 1u : 0u), \
-                 memory_order_relaxed); }}",
+                "            {{ ulong x = {sum}; uint low = uint(x), high = uint(x >> 32);
+              if (low != 0) {{ uint old = atomic_fetch_add_explicit(&table[at + {low}], low, memory_order_relaxed);
+                high += old + low < old ? 1u : 0u; }}
+              if (high != 0) atomic_fetch_add_explicit(&table[at + {}], high, memory_order_relaxed); }}",
                 low + 1
             );
         }
         for a in 0..largest.len() {
             let _ = writeln!(
                 s,
-                "            atomic_fetch_max_explicit(&table[at + {}], m{a}, memory_order_relaxed);",
+                "            if (m{a} != 0) atomic_fetch_max_explicit(&table[at + {}], m{a}, memory_order_relaxed);",
                 2 * (1 + sums.len() + a)
             );
         }

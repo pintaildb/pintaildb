@@ -133,6 +133,7 @@
   a line number 4 times. Keys of wide ranges, such as sparse `BIGINT` ids or two ids together, go into a hash table on the
   GPU: sums by part and supplier (8 million groups) are about 4 times as fast. Filters can be on strings of few different
   values (`=`, `IN`, `LIKE` and others), booleans, enums and times, and groups by the day, hour, minute or second of a timestamp.
+  Aggregates can have a `FILTER`, or a `CASE` in what they add up.
 - On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
   as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
   processor there.

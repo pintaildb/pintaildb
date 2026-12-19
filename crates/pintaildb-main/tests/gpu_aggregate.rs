@@ -858,7 +858,7 @@ fn gpu_adds_up_by_conditions() {
         "SELECT g, sum(v) FILTER (WHERE mode = 'mode 3'), avg(n) FILTER (WHERE v > 0 OR kind IS NULL) FROM t GROUP BY g",
         "SELECT g, min(v) FILTER (WHERE b), max(n) FILTER (WHERE mode LIKE '%2'), max(d) FILTER (WHERE v < 0) FROM t GROUP BY g",
         // no rows left: NULL and 0
-        "SELECT g, sum(v) FILTER (WHERE v > 5000 + g), min(v) FILTER (WHERE mode = 'x' AND n = v), count(*) FILTER (WHERE n > v + 0 AND v > 990) FROM t WHERE g <> 2 GROUP BY g",
+        "SELECT g, sum(v) FILTER (WHERE n = v AND v = 999), min(v) FILTER (WHERE mode = 'x' AND n = v), count(*) FILTER (WHERE n > v AND v > 990) FROM t WHERE g <> 2 GROUP BY g",
         "SELECT mode, sum(v) FILTER (WHERE g = 1 AND n = 1 AND v = 1), count(kind) FILTER (WHERE g = 1) FROM t GROUP BY mode",
         "SELECT sum(CASE WHEN b THEN v ELSE 0 END), sum(CASE WHEN b THEN v END), sum(CASE WHEN b THEN 1 ELSE 0 END) FROM t",
         "SELECT sum(CASE WHEN nb THEN n ELSE v END), sum(CASE WHEN n > 50 THEN n WHEN n IS NULL THEN -1 ELSE v END) FROM t",
@@ -870,17 +870,21 @@ fn gpu_adds_up_by_conditions() {
         "SELECT avg(CASE WHEN b THEN price ELSE 0 END), avg(price) FILTER (WHERE d < DATE '2021-01-01') FROM t",
         "SELECT count(CASE WHEN b THEN 1 END), count(CASE WHEN nb THEN n ELSE 3 END), count(CASE WHEN v > 3 THEN kind END), count(CASE WHEN b THEN 1 ELSE 2 END) FROM t",
         "SELECT g, min(CASE WHEN b THEN v END), max(CASE WHEN b THEN v ELSE -5000 END), max(CASE WHEN nb THEN n ELSE 1234 END) FROM t GROUP BY g",
-        "SELECT min(CASE WHEN v > 5000 - g THEN d END), max(CASE WHEN g = 1 THEN d END) FROM t WHERE v + 0 < 2000 OR b",
+        "SELECT min(CASE WHEN n = v AND v = 999 THEN d END), max(CASE WHEN g = 1 THEN d END) FROM t WHERE v < 900 OR b",
         "SELECT sum(CASE WHEN n NOT IN (3, 5, 70) THEN v ELSE 7 END), sum(v) FILTER (WHERE g IN (0, 3)) FROM t",
         "SELECT count(*) FILTER (WHERE NOT (v > 5 AND n < 50)), count(*) FILTER (WHERE NOT (n BETWEEN 10 AND 20 OR nb)) FROM t",
         "SELECT count(*) FILTER (WHERE NOT (n IS NULL OR v <> 3)), count(*) FILTER (WHERE n NOT BETWEEN 10 AND 90) FROM t",
         "SELECT sum(CASE WHEN b THEN CASE WHEN nb THEN v ELSE n END WHEN g = 3 THEN CASE WHEN n > 9 THEN NULL ELSE 4 END ELSE v END) FROM t",
-        "SELECT i // 2 AS k, sum(v) FILTER (WHERE b), count(CASE WHEN nb THEN 1 END) FROM t GROUP BY k",
+        "SELECT i, sum(v) FILTER (WHERE b), count(CASE WHEN nb THEN 1 END) FROM t GROUP BY i",
         "SELECT i, sum(CASE WHEN b THEN v END) AS s FROM t WHERE n > 98 GROUP BY i",
         "SELECT d, sum(v) FILTER (WHERE mode = 'mode 4'), max(v) FILTER (WHERE nb) FROM t GROUP BY d",
     ];
-    // some are the CPU's: arithmetic that overflows or may, strings of too many values, conditions that fail
+    // some are the CPU's: arithmetic that overflows or may, or is in a condition, strings of too many values, conditions
+    // that fail
     let others = [
+        "SELECT g, sum(v) FILTER (WHERE v > 5000 + g), min(v) FILTER (WHERE mode = 'x' AND n = v), count(*) FILTER (WHERE n > v + 0 AND v > 990) FROM t WHERE g <> 2 GROUP BY g",
+        "SELECT min(CASE WHEN v > 5000 - g THEN d END), max(CASE WHEN g = 1 THEN d END) FROM t WHERE v + 0 < 2000 OR b",
+        "SELECT i // 2 AS k, sum(v) FILTER (WHERE b), count(CASE WHEN nb THEN 1 END) FROM t GROUP BY k",
         "SELECT sum(CASE WHEN b THEN large * large ELSE 0 END) FROM t WHERE i < 0",
         "SELECT sum(large * 1000) FILTER (WHERE i < 5) FROM t",
         "SELECT sum(v) FILTER (WHERE name = 'name 7'), sum(CASE WHEN name < 'name 2' THEN 1 ELSE 0 END) FROM t",

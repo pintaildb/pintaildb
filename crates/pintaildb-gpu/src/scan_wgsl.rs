@@ -69,8 +69,12 @@ fn run_of(t: Tile, i: u32) -> u32 {
 }
 fn add(at: u32, x: u64) {
     let low = u32(x);
-    let old = atomicAdd(&table[at], low);
-    let high = u32(x >> 32u) + select(0u, 1u, old + low < old);
+    var high = u32(x >> 32u);
+    // a row that a condition leaves out adds nothing
+    if (low != 0u) {
+        let old = atomicAdd(&table[at], low);
+        high = high + select(0u, 1u, old + low < old);
+    }
     if (high != 0u) { atomicAdd(&table[at + 1u], high); }
 }
 ";
