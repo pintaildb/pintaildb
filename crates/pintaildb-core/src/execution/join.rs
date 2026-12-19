@@ -217,6 +217,9 @@ pub struct PhysicalJoin {
     operator_name: Option<&'static str>,
     /// the logger of the statement, which a hash join tells whether it spilled
     logger: Option<Arc<crate::logging::LogTarget>>,
+    /// the build columns that neither the operator above nor the predicate reads
+    /// ([`PhysicalOperator::set_columns_read`])
+    unread: Vec<bool>,
 }
 
 /// How many positions of the sorted build side a leaf of [`SecondIndex`] has.
@@ -1961,8 +1964,9 @@ impl FinishedBuild {
     /// Rows `rows` of the build side, as dictionaries of the build columns. Of a small build side those have a cache,
     /// by which what reads them above works once per build row. The VARCHAR columns of a larger one are gathered into
     /// vectors of their own (`TupleDataCollection::Gather`), so that what reads the strings, such as a grouping that
-    /// hashes, matches and copies them, reads them in order rather than all over the build side.
-    fn build_rows(&self, rows: Vec<u32>) -> DataChunk {
+    /// hashes, matches and copies them, reads them in order rather than all over the build side. Those of `unread`
+    /// stay dictionaries: nothing reads them, and gathering them reads the build side at a random place for each row.
+    fn build_rows(&self, rows: Vec<u32>, unread: &[bool]) -> DataChunk {
         let mut chunk = PhysicalJoin::rows_of(&self.data, rows);
         let count = chunk.len();
         if !self.dictionaries.is_empty() {
@@ -1971,8 +1975,8 @@ impl FinishedBuild {
             }
             return chunk;
         }
-        for column in chunk.columns_mut() {
-            if column.physical_type() == PhysicalType::Varchar {
+        for (at, column) in chunk.columns_mut().iter_mut().enumerate() {
+            if column.physical_type() == PhysicalType::Varchar && !unread.get(at).is_some_and(|&unread| unread) {
                 column.flatten(count);
             }
         }
@@ -2321,6 +2325,7 @@ impl PhysicalJoin {
             bounds: Vec::new(),
             operator_name: None,
             logger: crate::logging::current_file_logger(),
+            unread: Vec::new(),
         }
     }
 
@@ -3049,7 +3054,7 @@ impl PhysicalJoin {
             return None;
         }
         let count = rows.len();
-        let right = build.build_rows(rows);
+        let right = build.build_rows(rows, &self.unread);
         if matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti) {
             return Some(right);
         }
@@ -3337,7 +3342,7 @@ impl PhysicalJoin {
                 None => input.columns().to_vec(),
                 Some(left) => Self::rows_of(input, left).columns().to_vec(),
             };
-            columns.extend_from_slice(build.build_rows(right).columns());
+            columns.extend_from_slice(build.build_rows(right, &self.unread).columns());
             return Ok((DataChunk::from_columns(columns, count), OperatorResult::NeedMoreInput));
         }
         let probe = match slot {
@@ -3445,7 +3450,7 @@ impl PhysicalJoin {
             // the pairs' rows, which a join that only marks its rows needs for a predicate only
             let pairs_of = || {
                 let mut columns = Self::rows_of(input, left.clone()).columns().to_vec();
-                columns.extend_from_slice(build.build_rows(right.clone()).columns());
+                columns.extend_from_slice(build.build_rows(right.clone(), &self.unread).columns());
                 DataChunk::from_columns(columns, count)
             };
             let mut pairs = (emit_pairs || self.predicate.is_some()).then(pairs_of);
@@ -3912,6 +3917,27 @@ impl PhysicalJoin {
 }
 
 impl PhysicalOperator for PhysicalJoin {
+    fn set_columns_read(&mut self, reads: &[bool]) {
+        // the joins that give the columns of both sides; the others have none of the build side, or work it out
+        if !matches!(
+            self.join_type,
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer
+        ) {
+            return;
+        }
+        let left = self.children[0].types().len();
+        let mut reads = reads.to_vec();
+        self.predicate
+            .iter()
+            .for_each(|predicate| super::mark_columns_read(predicate, &mut reads));
+        self.unread = reads.iter().skip(left).map(|read| !read).collect();
+        // a join below gives its columns to this one, which reads those of its conditions too
+        reads.truncate(left);
+        for condition in self.conditions.iter().chain(&self.range) {
+            super::mark_columns_read(&condition.left, &mut reads);
+        }
+        self.children[0].set_columns_read(&reads);
+    }
     /// `PhysicalJoin` is a `CachingPhysicalOperator`
     fn caches_output(&self) -> bool {
         true
@@ -4463,6 +4489,29 @@ mod tests {
                     .map(|group| partition.rows(group).to_vec());
                 assert_eq!(found.unwrap_or_default(), rows, "key {n}");
             }
+        }
+    }
+
+    #[test]
+    fn build_columns_nothing_reads_are_not_gathered() {
+        let strings: Vec<String> = (0..DICTIONARY_ROWS + 1)
+            .map(|n| format!("a string of row {n}"))
+            .collect();
+        let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+        let chunk = chunk_of(&vec![7; strings.len()], &strings);
+        let mut build = JoinBuild::new(&[LogicalType::BIGINT, LogicalType::VARCHAR]);
+        PhysicalJoin::append_rows(&mut build, &chunk, Vec::new());
+        let finished = PhysicalJoin::finish_build(&mut build, 1, strings.len(), false);
+        for (unread, kind) in [
+            (&[][..], VectorType::Flat),
+            (&[true, false], VectorType::Flat),
+            (&[false, true], VectorType::Dictionary),
+        ] {
+            let rows = finished.build_rows(vec![9, 3], unread);
+            assert_eq!(rows.columns()[1].vector_type(), kind);
+            // whatever its form, the column has its values
+            assert_eq!(rows.columns()[1].get_value(0), Value::varchar("a string of row 9"));
+            assert_eq!(rows.columns()[1].get_value(1), Value::varchar("a string of row 3"));
         }
     }
 
