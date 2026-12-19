@@ -185,6 +185,9 @@
   of more than 8 million rows too, and VARCHAR keys of 8 to 31 bytes are compared as four words.
 - Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
   found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
+- A join under an aggregate or a projection no longer copies the VARCHAR columns of its build side that nothing above
+  it reads, such as a string key that is only joined on, and VARCHAR keys go into the join's hash table without
+  copies on the way. 20 million rows joined to 5 million on an 18-byte key take 10-20% fewer CPU cycles (phase 790).
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or

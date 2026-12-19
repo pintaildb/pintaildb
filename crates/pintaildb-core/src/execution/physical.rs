@@ -88,6 +88,10 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
         &[]
     }
 
+    /// Tells the operator, before it runs, which of its columns the one above reads (`reads[i]` of column `i`). It
+    /// gives all of them all the same, and as they are; it may only spare work that makes others faster to read.
+    fn set_columns_read(&mut self, _reads: &[bool]) {}
+
     // Source interface
     fn is_source(&self) -> bool {
         false
