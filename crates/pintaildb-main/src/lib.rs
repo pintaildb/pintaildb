@@ -374,7 +374,12 @@ struct SettingsOpener {
     downloads: Arc<pintaildb_common::file_system::DownloadCache>,
     /// `HTTPParams::logger`: the connection's, for the requests its statement sends
     http_log: Arc<pintaildb_core::logging::HttpLog>,
+    azure_http_state: AzureHttpState,
 }
+
+/// `registered_state["azure_http_state"]`: the connection's counters of Azure requests, there from the first one that
+/// was to be counted (`azure_http_stats`).
+type AzureHttpState = Arc<std::sync::OnceLock<Arc<pintaildb_common::file_system::HttpCounters>>>;
 
 impl pintaildb_common::file_system::FileOpener for SettingsOpener {
     fn setting(&self, name: &str) -> Option<Value> {
@@ -426,6 +431,10 @@ impl pintaildb_common::file_system::FileOpener for SettingsOpener {
 
     fn download_cache(&self) -> Option<Arc<pintaildb_common::file_system::DownloadCache>> {
         Some(self.downloads.clone())
+    }
+
+    fn azure_http_state(&self) -> Option<Arc<pintaildb_common::file_system::HttpCounters>> {
+        Some(self.azure_http_state.get_or_init(Arc::default).clone())
     }
 
     fn http_logger(&self) -> Option<Arc<dyn pintaildb_common::file_system::HttpLogger>> {
@@ -2488,6 +2497,7 @@ pub struct ClientContext {
     /// the connection's logger (`ClientContext::logger`), which `write_log` finds by its id
     log_target: Arc<pintaildb_core::logging::LogTarget>,
     log_target_id: u64,
+    azure_http_state: AzureHttpState,
     /// the query running now (`TransactionContext::GetActiveQuery`)
     query_id: u64,
     /// the transaction number of the statement running now
@@ -2844,6 +2854,7 @@ impl ClientContext {
             temp: SessionTemp::new_schema(),
             log_target,
             log_target_id,
+            azure_http_state: Arc::default(),
             query_id: 0,
             statement_transaction: 0,
             profiling: false,
@@ -2944,6 +2955,7 @@ impl ClientContext {
                 ))
             },
             downloads: Arc::default(),
+            azure_http_state: self.azure_http_state.clone(),
             http_log: Arc::new(pintaildb_core::logging::HttpLog {
                 target: self.log_target.clone(),
                 redact: self.setting_text("redact_http_logs") != "false",
@@ -5297,6 +5309,10 @@ impl ClientContext {
         if interrupt::state().is_active() {
             return self.run_statement_inner(statement);
         }
+        // `AzureHTTPState::QueryEnd`; a profile written after the statement still reads its counters
+        if let Some(counters) = self.azure_http_state.get() {
+            counters.reset();
+        }
         // `RunFunctionInTransactionInternal`: a statement that starts a transaction of its own starts uninterrupted,
         // but for an interrupt of the run it is part of
         if self.transaction.is_none() && !self.interrupt_of_run {
@@ -7222,7 +7238,9 @@ impl ClientContext {
                 }
                 Some(..) if shown == "no_output" => String::new(),
                 // the text profile: the summary box, then the tree (`RenderQueryTree`)
-                Some((_, _, time)) => explain::summary_box(time) + &explain::render(&physical, format, upper),
+                Some((_, _, time)) => {
+                    self.state_profile() + &explain::summary_box(time) + &explain::render(&physical, format, upper)
+                }
                 None => explain::render(&physical, format, upper),
             }
         } else {
@@ -8559,7 +8577,7 @@ impl ClientContext {
                 "RESULT_COLLECTOR" => root.children,
                 _ => vec![root],
             });
-            let mut text = explain::summary_box(total);
+            let mut text = self.state_profile() + &explain::summary_box(total);
             for operator in operators.into_iter().flatten() {
                 text.push_str(&explain::render_operator_profile(operator, upper));
             }
@@ -8583,6 +8601,13 @@ impl ClientContext {
         };
         std::fs::write(&output, text)
             .map_err(|error| Error::new(ErrorKind::Io, format!("Cannot open file \"{output}\": {error}")))
+    }
+
+    /// `ClientContextState::WriteProfilingInformation` of the connection's states, above a text profile.
+    fn state_profile(&self) -> String {
+        self.azure_http_state
+            .get()
+            .map_or_else(String::new, |counters| explain::azure_http_box(counters))
     }
 
     /// `GatheredMetrics::WriteMetricsToLog`: a `Metrics` entry for each metric of the query that is tracked, with

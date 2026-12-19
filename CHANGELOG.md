@@ -29,6 +29,8 @@
 
 ### Object storage
 
+- `SET azure_http_stats = true` makes `EXPLAIN ANALYZE` show how many requests the query sent to Azure, by method, and
+  the bytes received and sent. The setting had no effect.
 - Azure requests go through an HTTP proxy: `azure_http_proxy` with `azure_proxy_user_name` and `azure_proxy_password`, or
   a secret's `HTTP_PROXY`, `PROXY_USER_NAME` and `PROXY_PASSWORD`. Setting one was an error. The `HTTP_PROXY` environment
   variable, which Azure requests ignored, is now used for them too.

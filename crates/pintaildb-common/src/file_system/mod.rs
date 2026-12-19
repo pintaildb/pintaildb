@@ -107,6 +107,12 @@ pub trait FileOpener {
         None
     }
 
+    /// `AzureHTTPState::TryGetState`: the counters of the requests this client's statement sends to Azure, which its
+    /// analyzed plans show from now on; `None` for none.
+    fn azure_http_state(&self) -> Option<std::sync::Arc<HttpCounters>> {
+        None
+    }
+
     /// `HTTPParams::logger`: where the HTTP client logs the requests of this client's statement; `None` for nowhere.
     fn http_logger(&self) -> Option<std::sync::Arc<dyn HttpLogger>> {
         None
@@ -157,6 +163,33 @@ impl RemoteStats {
             Some(status) if status < 400 => self.requests_ok.fetch_add(1, Relaxed),
             _ => self.requests_failed.fetch_add(1, Relaxed),
         };
+    }
+}
+
+/// The requests of one statement by method, and the bytes of their bodies (`AzureHTTPState`).
+#[derive(Debug, Default)]
+pub struct HttpCounters {
+    pub head: std::sync::atomic::AtomicU64,
+    pub get: std::sync::atomic::AtomicU64,
+    pub put: std::sync::atomic::AtomicU64,
+    pub post: std::sync::atomic::AtomicU64,
+    pub bytes_received: std::sync::atomic::AtomicU64,
+    pub bytes_sent: std::sync::atomic::AtomicU64,
+}
+
+impl HttpCounters {
+    /// `Reset`, for the next statement.
+    pub fn reset(&self) {
+        for counter in [
+            &self.head,
+            &self.get,
+            &self.put,
+            &self.post,
+            &self.bytes_received,
+            &self.bytes_sent,
+        ] {
+            counter.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 

@@ -44,6 +44,9 @@ pub struct HttpParams {
     pub proxy: Option<Proxy>,
     /// the counters of the database whose client sends the requests
     pub stats: Stats,
+    /// the counters of the statement that sends the requests, where its plan is to show them: Azure's, which adds to
+    /// them itself
+    pub counters: Counters,
     /// `HTTPParams::logger`: where each attempt is logged (`HTTPUtil::LogRequest`)
     pub logger: Logger,
     /// what a log entry hides, in place of what `redact_http_logs` says: Azure's own settings
@@ -152,6 +155,16 @@ impl PartialEq for Stats {
     }
 }
 
+/// The counters of a statement, if any; parameters that differ in them alone are the same.
+#[derive(Debug, Clone, Default)]
+pub struct Counters(pub Option<Arc<pintaildb_common::file_system::HttpCounters>>);
+
+impl PartialEq for Counters {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// The logger of the statement that sends a request, if any; parameters that differ in it alone are the same.
 #[derive(Clone, Default)]
 pub struct Logger(pub Option<Arc<dyn pintaildb_common::file_system::HttpLogger>>);
@@ -196,6 +209,7 @@ impl Default for HttpParams {
             extra_headers: Vec::new(),
             proxy: None,
             stats: Stats::default(),
+            counters: Counters::default(),
             logger: Logger::default(),
             log_redaction: None,
             override_response_cache_policy: false,

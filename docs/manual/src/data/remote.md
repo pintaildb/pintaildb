@@ -372,6 +372,7 @@ Without a secret, PintailDB uses the `azure_*` settings:
 | `azure_write_staged_blocks_per_commit` | UBIGINT | `0` | Commit the uploaded blocks after this many; `0` commits once, when the file is closed |
 | `azure_http_proxy` | VARCHAR | `HTTP_PROXY` | HTTP proxy for Azure requests, as `http://host:port`; the default is the `HTTP_PROXY` environment variable |
 | `azure_proxy_user_name`, `azure_proxy_password` | VARCHAR | NULL | Credentials for the proxy |
+| `azure_http_stats` | BOOLEAN | `false` | Whether `EXPLAIN ANALYZE` shows how many requests a query sent to Azure |
 | `azure_http_logging` | BOOLEAN | `true` | Whether Azure requests appear in the HTTP log, when HTTP logging is on |
 | `azure_http_logging_redact_query_params` | VARCHAR | `sig` | URL parameters whose values the log hides, separated by `;` |
 | `azure_http_logging_redact_headers` | VARCHAR | `Authorization` | Headers whose values the log hides, separated by `;` |
@@ -387,6 +388,10 @@ CALL enable_logging('HTTP');
 SELECT count(*) FROM 'az://my-container/data.parquet';
 SELECT request.type, request.url, response.status FROM pintaildb_logs_parsed('HTTP');
 ```
+
+To see only how many there were, run `SET azure_http_stats = true` and `EXPLAIN ANALYZE` the query. A box above the plan
+gives the number of `HEAD`, `GET`, `PUT` and `POST` requests and the bytes received and sent. A `HEAD` adds the size of
+its file to the bytes received, though the file isn't downloaded; a retry isn't counted.
 
 For Azure, the two `redact` settings above decide what is hidden, not `redact_http_logs`. Keep `sig` and
 `Authorization` in them, or the log will hold credentials. Sign-in requests are never logged.

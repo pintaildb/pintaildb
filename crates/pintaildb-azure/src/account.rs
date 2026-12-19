@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use pintaildb_common::file_system::{FileOpener, SecretRefresher, SecretValues};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_httpfs::NamedRedaction;
-use pintaildb_httpfs::client::{HttpParams, Logger, Method, Proxy, Response};
+use pintaildb_httpfs::client::{Counters, HttpParams, Logger, Method, Proxy, Response};
 use std::sync::Arc;
 
 const DEFAULT_BLOB_ENDPOINT: &str = "blob.core.windows.net";
@@ -333,7 +333,7 @@ impl ProxyOptions {
 }
 
 /// `GetTransportOptions`: `azure_transport_option_type` must be one the SDK knows; the client is pintaildb-httpfs's
-/// either way. With it, what `ToClientOptions` sets up for the HTTP log.
+/// either way. With it, what `ToClientOptions` sets up for the HTTP log and the statistics of a plan.
 fn transport(opener: &dyn FileOpener, proxy: ProxyOptions) -> Result<HttpParams> {
     let transport = setting(opener, "azure_transport_option_type");
     if !transport.is_empty() && transport != "default" && transport != "curl" {
@@ -343,6 +343,9 @@ fn transport(opener: &dyn FileOpener, proxy: ProxyOptions) -> Result<HttpParams>
     }
     let mut params = pintaildb_httpfs::HttpFileSystem::params(opener);
     params.proxy = proxy.parse()?;
+    if setting(opener, "azure_http_stats") == "true" {
+        params.counters = Counters(opener.azure_http_state());
+    }
     if setting(opener, "azure_http_logging") == "false" {
         params.logger = Logger::default();
     }

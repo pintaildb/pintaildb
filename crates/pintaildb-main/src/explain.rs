@@ -1546,6 +1546,32 @@ pub(super) fn render(node: &ExplainNode, format: &str, upper: bool) -> String {
     render_with_query(node, format, upper, None)
 }
 
+/// `AzureHTTPState::WriteProfilingInformation`: the box above the `Summary` one.
+pub(super) fn azure_http_box(counters: &pintaildb_common::file_system::HttpCounters) -> String {
+    use pintaildb_common::string_util::bytes_to_human_readable;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const WIDTH: usize = 35;
+    let bytes = |counter: &AtomicU64| bytes_to_human_readable(counter.load(Relaxed));
+    let lines = [
+        "Azure HTTP Stats".to_string(),
+        String::new(),
+        format!("in: {}", bytes(&counters.bytes_received)),
+        format!("out: {}", bytes(&counters.bytes_sent)),
+        format!("#HEAD: {}", counters.head.load(Relaxed)),
+        format!("#GET: {}", counters.get.load(Relaxed)),
+        format!("#PUT: {}", counters.put.load(Relaxed)),
+        format!("#POST: {}", counters.post.load(Relaxed)),
+    ];
+    let mut text = format!("┌{0}┐\n│┌{1}┐│\n", "─".repeat(WIDTH + 2), "─".repeat(WIDTH));
+    for line in lines {
+        // `QueryProfiler::DrawPadded`: the odd space is on the left
+        let right = (WIDTH - line.len()) / 2;
+        let left = WIDTH - line.len() - right;
+        text += &format!("││{}{line}{}││\n", " ".repeat(left), " ".repeat(right));
+    }
+    text + &format!("│└{1}┘│\n└{0}┘\n", "─".repeat(WIDTH + 2), "─".repeat(WIDTH))
+}
+
 /// The `Summary` box `QueryProfiler::RenderQueryTree` puts above the operator tree.
 pub(super) fn summary_box(time: std::time::Duration) -> String {
     let seconds = time.as_secs_f64();

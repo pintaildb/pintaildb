@@ -1317,7 +1317,8 @@ the same ABI as a loaded one.
   - [x] azure: requests through an HTTP proxy, and HTTP logging with its redaction (phase 780)
   - [ ] azure: the `test/sql/proxy` files with squid, and `http.test`, `fs_logs.test` and `http_log_redaction.test`
     against Azurite
-  - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`)
+  - [x] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (phase 786; `azure.test` and `azure_etag.test` not run since)
+  - [ ] httpfs: `HTTPState::WriteProfilingInformation`, the same box for HTTP and S3 requests
   - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
 - [x] 51a. encodings (phase 378): `pintaildb-encodings`, compiled in behind the default `encodings` feature of
   `pintaildb-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with
