@@ -85,10 +85,10 @@ impl ValidityMask {
         }
     }
 
-    /// Marks each of the rows `start..start + count` as `valid` says of its place among them, 64 at a time.
+    /// Marks each of the rows `start..start + count` as `valid` says of its place among them, 64 at a time. A mask
+    /// without a bitmap gets one only for a row that is not valid.
     pub fn set_range(&mut self, start: usize, count: usize, valid: impl Fn(usize) -> bool) {
         assert!(start + count <= self.capacity, "rows past the capacity");
-        let bits = self.bits_mut();
         let mut done = 0;
         while done < count {
             let row = start + done;
@@ -98,10 +98,13 @@ impl ValidityMask {
             for at in 0..rows {
                 word |= u64::from(valid(done + at)) << at;
             }
-            let mask = (u64::MAX >> (BITS_PER_ENTRY - rows)) << shift;
-            let entry = &mut bits[row / BITS_PER_ENTRY];
-            *entry = (*entry & !mask) | (word << shift);
+            let all = u64::MAX >> (BITS_PER_ENTRY - rows);
             done += rows;
+            if word == all && self.bits.is_none() {
+                continue;
+            }
+            let entry = &mut self.bits_mut()[row / BITS_PER_ENTRY];
+            *entry = (*entry & !(all << shift)) | (word << shift);
         }
     }
 
@@ -186,6 +189,18 @@ impl ValidityMask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_of_valid_rows_makes_no_bitmap() {
+        let mut mask = ValidityMask::new(200);
+        mask.set_range(3, 190, |_| true);
+        assert!(mask.all_valid());
+        mask.set_range(3, 190, |i| i != 100);
+        assert_eq!(mask.count_valid(200), 199);
+        assert!(!mask.is_valid(103));
+        mask.set_range(90, 70, |_| true);
+        assert_eq!(mask.count_valid(200), 200);
+    }
 
     #[test]
     fn set_and_count() {
