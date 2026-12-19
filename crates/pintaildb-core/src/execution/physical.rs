@@ -10776,7 +10776,7 @@ mod tests {
     /// order of their group, when they are not looked up anyway.
     #[test]
     fn lookups_are_not_skipped_for_groups_in_order() {
-        let memory = temporary::QueryMemory::new(temporary::BufferPool::new(1 << 30), None, None);
+        let memory = temporary::QueryMemory::new(crate::storage::buffer_pool::BufferPool::new(1 << 30), None, None);
         memory.set_threads(8);
         let skips = |key: fn(usize) -> i64| {
             let mut state = AggregateSinkState::new(vec![LogicalType::BIGINT], &[]);
