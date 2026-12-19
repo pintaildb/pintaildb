@@ -17,7 +17,7 @@ There are three ways in, and they differ only in where the database comes from:
 
 | Call | Goes to | Database |
 |---|---|---|
-| `con.notebook(notebook=None, *, dir=None, port=8765, open_browser=True)` | `Server::on` | `con`'s database (shared, not reopened) |
+| `con.notebook(notebook=None, *, dir=None, port=8765, open_browser=True, no_stop=False)` | `Server::on` | `con`'s database (shared, not reopened) |
 | `pintaildb.notebook(connection=con, ...)` | `con.notebook(...)` | `con`'s database |
 | `pintaildb.notebook(open_browser=False)` (no files, no connection) | `default_connection().notebook(...)` | the default connection's database |
 | `pintaildb.notebook("sales.db", "q.pnb", read_only=..., ...)` (files, no connection) | `open_notebook` → `Server::open` | a database the notebook opens itself |
@@ -170,7 +170,7 @@ The Untitled notebook's cells are kept in the user's data folder: `PINTAILDB_NOT
 
 ## Step 6: stopping
 
-`stop()`, the `with` exit, Ctrl+C in `wait()`, and the `atexit` hook all do the same thing
+`stop()`, the `with` exit, Ctrl+C in `wait()`, the page's Stop (unless `no_stop=True`), and the `atexit` hook all do the same thing
 ([`serve_until` in server.rs](../../crates/pintaildb-notebook/src/server.rs)):
 
 1. Mark the kernel as closing: runs still waiting for their turn fail with "the kernel thread stopped".
@@ -227,4 +227,4 @@ on 8765) gets a random free port. Always read `nb.url`.
 | Which connection? | its own kernel connection for cells, plus short-lived ones for info and schema requests |
 | Sees | tables, views, global settings, Python functions made with `create_function` |
 | Doesn't see | temporary tables, `register`ed objects, Python variables, the connection's open transaction |
-| Ends | on `stop()`, `with` exit, Ctrl+C in `wait()`, or program exit; not when the object or the connection goes away |
+| Ends | on `stop()`, `with` exit, Ctrl+C in `wait()`, the page's Stop (not with `no_stop=True`), or program exit; not when the object or the connection goes away |

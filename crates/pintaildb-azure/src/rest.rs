@@ -9,6 +9,7 @@
 use crate::credentials::Credential;
 use base64::Engine;
 use bytes::Bytes;
+use pintaildb_common::file_system::HttpCounters;
 use pintaildb_httpfs::client::{self, HttpParams, Method, Response};
 
 /// `x-ms-version`: the REST API version of every request.
@@ -70,7 +71,7 @@ fn encode(text: &str, keep: &[u8]) -> String {
     result
 }
 
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut result = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -260,7 +261,12 @@ pub fn send(
         }
         Credential::Sas(_) | Credential::Anonymous => {}
     }
-    let response = client::request_with_body(method, &url, &headers, body, params).map_err(|error| {
+    let sent = body.len() as u64;
+    let answer = client::request_with_body(method, &url, &headers, body, params);
+    if let Some(counters) = &params.azure_counters.0 {
+        count(counters, method, sent, answer.as_ref().ok());
+    }
+    let response = answer.map_err(|error| {
         let host = url.split('/').take(3).collect::<Vec<_>>().join("/");
         RequestFailure::Other(format!("Fail to get a new connection for: {host}. {}", error.0))
     })?;
@@ -269,6 +275,31 @@ pub fn send(
     } else {
         Err(RequestFailure::Storage(storage_error(&response)))
     }
+}
+
+/// `HttpStatePolicy::Send`: a request counts once, whatever its retries. An answer without a body counts as what its
+/// `Content-Length` says, so a HEAD counts as the size of its blob, and a PATCH only by its bytes, as in C++.
+fn count(counters: &HttpCounters, method: Method, sent: u64, response: Option<&Response>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let requests = match method {
+        Method::Head => Some(&counters.head),
+        Method::Get => Some(&counters.get),
+        Method::Put => Some(&counters.put),
+        Method::Post => Some(&counters.post),
+        _ => None,
+    };
+    if let Some(requests) = requests {
+        requests.fetch_add(1, Relaxed);
+    }
+    counters.bytes_sent.fetch_add(sent, Relaxed);
+    let received = response.map_or(0, |response| match response.body.len() as u64 {
+        0 => response
+            .header("content-length")
+            .and_then(|length| length.parse().ok())
+            .unwrap_or(0),
+        length => length,
+    });
+    counters.bytes_received.fetch_add(received, Relaxed);
 }
 
 #[cfg(test)]

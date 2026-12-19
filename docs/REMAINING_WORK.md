@@ -1314,10 +1314,12 @@ the same ABI as a loaded one.
   pass, and 44 probes give what the C++ baseline 2.0.1 gives with the extension loaded, but for one: an IPv4 address
   that adds too many quibbles to an IPv6 one (`'1:2:3:4:5:6:7:1.2.3.4'`) is an error here, where the extension
   writes past its array and the C++ baseline aborts.
-  - [ ] azure: requests through an HTTP proxy (`azure_http_proxy`, the secret's `http_proxy`), and the
-    `test/sql/proxy` files with squid
-  - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`) and HTTP logging
-    (`http.test`, `fs_logs.test`, `http_log_redaction.test`)
+  - [x] azure: requests through an HTTP proxy, and HTTP logging with its redaction (phase 780)
+  - [ ] azure: the `test/sql/proxy` files with squid, and `http.test`, `fs_logs.test` and `http_log_redaction.test`
+    against Azurite
+  - [x] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (phase 786; `azure.test` and `azure_etag.test` not run since)
+  - [x] httpfs: `HTTPFS HTTP Stats`, the same box for HTTP and S3 requests (phase 787; the request counts of
+    `metadata_cache.test` and `parquet_glob_s3.test` not compared since)
   - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
 - [x] 51a. encodings (phase 378): `pintaildb-encodings`, compiled in behind the default `encodings` feature of
   `pintaildb-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with

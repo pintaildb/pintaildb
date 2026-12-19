@@ -8,10 +8,9 @@
 //! of the Azure SDK. The `azure` secret type and its providers are in pintaildb-main (`secret/azure_secrets.rs`); the
 //! settings are [`SETTINGS`].
 //!
-//! Differences from C++: no HTTP proxy (`azure_http_proxy`, a secret's `http_proxy`: refused when given); no read
-//! buffer (reads are positional, as every remote file system's here), `azure_read_buffer_size` and
-//! `azure_context_caching` are accepted and do nothing; no `azure_http_stats` in EXPLAIN ANALYZE and no HTTP log
-//! (`azure_http_logging*`); a bearer token is sent over TLS, or to this machine (C++: TLS only).
+//! Differences from C++: no read buffer (reads are positional, as every remote file system's here),
+//! `azure_read_buffer_size` and `azure_context_caching` are accepted and do nothing; a proxy is an `http://` one, and a managed identity's endpoint, which is the machine's own, is asked without
+//! it; a bearer token is sent over TLS, or to this machine (C++: TLS only).
 
 #![forbid(unsafe_code)]
 
@@ -80,13 +79,13 @@ pub const SETTINGS: &[Setting] = &[
         name: "azure_http_stats",
         ty: "BOOLEAN",
         default: Some("false"),
-        description: "Accepted for compatibility; has no effect.",
+        description: "Whether `EXPLAIN ANALYZE` and the query tree profile show the number of requests sent to Azure and their size.",
     },
     Setting {
         name: "azure_http_logging",
         ty: "BOOLEAN",
         default: Some("true"),
-        description: "Accepted for compatibility; has no effect. Requests to Azure appear in the HTTP log like any others when HTTP logging is on.",
+        description: "Whether requests to Azure appear in the HTTP log when HTTP logging is on.",
     },
     Setting {
         name: "azure_http_logging_redact_query_params",
@@ -146,13 +145,13 @@ pub const SETTINGS: &[Setting] = &[
         name: "azure_http_proxy",
         ty: "VARCHAR",
         default: None,
-        description: "An HTTP proxy for Azure requests, which starts from the `HTTP_PROXY` environment variable. Requests through a proxy are not supported yet, so setting one makes Azure requests fail.",
+        description: "An HTTP proxy for Azure requests, which starts from the `HTTP_PROXY` environment variable.",
     },
     Setting {
         name: "azure_proxy_user_name",
         ty: "VARCHAR",
         default: None,
-        description: "The user name for `azure_http_proxy`.",
+        description: "The user name for `azure_http_proxy`, sent with Basic authentication.",
     },
     Setting {
         name: "azure_proxy_password",
