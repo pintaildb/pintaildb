@@ -1680,7 +1680,7 @@ mod tests {
         other.add(&second);
         let groups = |table: &KeyTable| {
             let slots = table.found();
-            let [texts, numbers] = [0, 1].map(|i| column_of(&table, i, &types[i], &slots));
+            let [texts, numbers] = [0, 1].map(|i| column_of(table, i, &types[i], &slots));
             let lists = table.lists(&slots);
             let mut groups: Vec<String> = (0..slots.len())
                 .map(|row| {
