@@ -1023,7 +1023,11 @@ fn physical_of(
             None => {
                 let mut aggregate =
                     PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
-                aggregate.perfect_hash = perfect_hash;
+                match perfect_hash {
+                    Some(ranges) if ranges.perfect => aggregate.perfect_hash = Some(ranges.groups),
+                    Some(ranges) => aggregate.dense = Some(ranges.groups),
+                    None => {}
+                }
                 aggregate.partitioned = partitioned;
                 Box::new(aggregate)
             }
