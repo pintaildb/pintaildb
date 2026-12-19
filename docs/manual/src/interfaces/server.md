@@ -22,13 +22,14 @@ cargo build --release -p pintaildb-server
 target/release/pintaildb-server --help
 ```
 
-The binary has four commands:
+The binary has five commands:
 
 | Command | What it does |
 |---|---|
 | `serve --config <file>` | Loads the configuration and serves its databases. |
 | `hash-password <name> [--database <db>]...` | Reads a password from standard input and prints a `[[users]]` entry for the configuration file. Without `--database`, the user may open every database. |
 | `healthcheck [--config <file>] [--address <host:port>]` | Asks a running server's `/readyz` whether it takes clients; exits 0 if so, 1 if not. |
+| `worker --coordinator <host:port>` | Runs parts of the large queries of a server with a [`[cluster]`](#workers) section. Experimental. |
 | `help` | Prints the help of a command. |
 
 ### Docker
@@ -185,6 +186,43 @@ The `[s3]` section says how the server reaches S3 for such databases (`region`, 
 else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Users' statements never see these
 keys.
 
+Keys that expire, such as those with a `session_token`, can be replaced while the server runs: when S3 refuses its
+keys, the server reads `credentials_file` again and goes on with the new ones, so write them there before the old ones
+end. Write a new file (`chmod 600`) and rename it over the old one, so the server never reads half of it. While the
+file has no valid keys, statements that need S3 fail with its refusal, and the server's log says why. Keys from the
+environment are fixed until a restart.
+
+Databases on Cloudflare R2 (`r2://`), Google Cloud Storage (`gs://`, `gcs://`) and Azure (`az://`, `azure://`,
+`abfss://`) each have a section of their own:
+
+```toml
+[r2]
+account_id = "0123456789abcdef"      # or endpoint = "<account>.eu.r2.cloudflarestorage.com"
+credentials_file = "/etc/pintaildb/r2.toml"
+
+[gcs]
+user_project = "my-project"          # only for a bucket whose requester pays
+credentials_file = "/etc/pintaildb/gcs.toml"
+
+[azure]
+account_name = "myaccount"           # not needed where the path or the connection string names the account
+credential_chain = "managed_identity"
+```
+
+The files follow the rules of the S3 one: only the owner may read them, and the server reads them again when the store
+refuses what they hold.
+
+| Section | What `credentials_file` holds |
+|---|---|
+| `[r2]` | `access_key_id`, `secret_access_key` and optionally `session_token` |
+| `[gcs]` | `access_key_id` and `secret_access_key` (an HMAC key), or `bearer_token` (an OAuth token) |
+| `[azure]` | `connection_string`, or `access_token`, or `tenant_id`, `client_id` and `client_secret` |
+
+On Azure the server can also get its own tokens, with no file: `credential_chain` takes `managed_identity`,
+`workload_identity`, `env`, `cli` or `default`, or several with `;` between, tried in order. For a user-assigned
+managed identity, give `managed_identity_client_id` instead. The AWS keys of the environment are never sent to a store
+with a section of its own. Without `[r2]` or `[gcs]`, those paths are read with `[s3]`.
+
 A remote database is read from object storage again each time the server starts. To keep its blocks on local disk
 instead, so a restarted server reads them from there, give a `[remote_block_cache]` section:
 
@@ -196,7 +234,12 @@ max_size = "10GB"                    # the default; past it, the blocks of the f
 
 A remote file that changed (its ETag, modification time or size) is read afresh, and its old blocks are deleted.
 Users' statements cannot move the folder while `external_access` is off. The same cache outside the server is the
-`remote_block_cache_directory` and `remote_block_cache_max_size` settings.
+`remote_block_cache_directory` and `remote_block_cache_max_size` settings. Several servers and shells on one machine can
+share a folder: `max_size` then limits what they cache there together, so give them all the same one.
+
+`SELECT * FROM pintaildb_remote_block_cache()` lists what the cache holds: a row per remote database file, with its
+size, how many of its blocks are cached, the bytes they and its write-ahead log take, when it was last used, and
+its folder. While `external_access` is off, it lists only the database the client is connected to.
 
 ### Users
 
@@ -245,7 +288,7 @@ memory_limit = "4GB"            # per database, before queries spill to disk; de
 threads = 8                     # per database, the threads one query runs on; default: all cores
 max_failed_logins = 20          # failed logins from one address, over both protocols, before its logins
 failed_login_window_secs = 60   # are refused, until the oldest is this old; 0 refuses none
-allow_remote_paths = true       # false: SQL can't read http(s):// and s3:// files
+allow_remote_paths = true       # false: SQL can't read files over HTTP or on object storage
 ```
 
 To give one database (a tenant) its own limits, add a `[tenants.<name>]` section. What it leaves out comes from
@@ -316,6 +359,51 @@ their own. The Connections section is not offered: the server's credentials for 
 With `trusted_header`, a request from one of `trusted_proxies` that carries the header is logged in as the user it
 names, with no password, if that name is one of `[[users]]` (a user without a password, for token logins, is fine).
 From any other address the header is ignored, so a client can't name itself.
+
+### Workers
+
+This is experimental. A server can send its large queries to worker processes, on its own machine or on others:
+
+```toml
+external_access = true          # queries may read files
+
+[cluster]
+listen = "10.0.0.1:31338"       # where the workers register; default 127.0.0.1:31338
+secret_file = "/etc/pintaildb/cluster-secret"  # 16 characters or more, readable by its owner only
+target_ms = 1000                # queries expected to take longer than this go to the workers
+
+[cluster.tls]                   # needed unless every process is on this machine
+ca = "/etc/pintaildb/cluster-ca.crt"
+cert = "/etc/pintaildb/cluster-server.crt"
+key = "/etc/pintaildb/cluster-server.key"
+```
+
+`external_access` is a key of the top level, so it goes above the first section. Start two or more workers of the same
+version, each with the secret in its environment:
+
+```bash
+PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
+  --coordinator 10.0.0.1:31338 --listen 10.0.0.2:31339 \
+  --tls-ca cluster-ca.crt --tls-cert worker.crt --tls-key worker.key
+```
+
+- **What they run.** Queries of Parquet, CSV and JSON files on S3 and web servers, and of local files when every worker
+  is on the server's machine. A query that reads a table runs on the server. `EXPLAIN` shows which it is, and why.
+- **What they may read.** Workers have no credentials. For each S3 object a query reads, the server signs a URL with the
+  secret of the user's session. It reads that object only, and for 15 minutes; the server sends new ones while the
+  query runs. So the store lets a query read on the workers what it lets the user read. Files on Azure, and those read
+  with a bearer token, an encryption key of yours or a proxy, are read by the server.
+- **TLS.** `[cluster.tls]` is apart from the `[tls]` of the clients. Every process has a certificate, for TLS servers and
+  clients, of a CA that signs for this cluster only: whoever has one, and the secret, is a member. Certificates are for
+  the address each process is called at, or all for one `name` (`--tls-name`).
+- **Limits.** A worker's memory and `--threads` are shared by the queries it runs; the limits of `[limits]` and
+  `[tenants]` on memory hold on the server only. `statement_timeout_ms` and cancel requests stop a query on the
+  workers too.
+- **When a worker dies**, the queries it ran fail, and the next run on those left, or on the server when fewer than two
+  are.
+
+`/metrics` has the workers (`pintaildb_cluster_workers`) and the query parts sent to them
+(`pintaildb_cluster_fragments_total`).
 
 ### Logs, audit log and backups
 

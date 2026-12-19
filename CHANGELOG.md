@@ -4,6 +4,10 @@
 
 ### Server
 
+- Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
+  than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
+  need no keys: they read S3 with URLs that the server signs for each object with the secret of the user's session.
+  `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
   on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
@@ -29,6 +33,9 @@
   external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
   unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
   `enable_external_file_cache = false` turns it off.
+- The first read of a remote Parquet file sends two requests fewer: the checks of its footer asked the server for the
+  footer again, and now use what was already read. Over a slow connection, a query on a small file took about twice
+  as long as it had to.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
@@ -42,7 +49,18 @@
   `SET remote_block_cache_directory = '/path'` turns it on (off by default), and `remote_block_cache_max_size`
   (10 GB by default) limits it, deleting the blocks of the files used least recently. A changed file is read afresh.
   The server's `[remote_block_cache]` section (`directory`, `max_size`) does the same for its remote databases, so a
-  restarted server does not read them from object storage again.
+  restarted server does not read them from object storage again. The database's write-ahead log is kept there too,
+  and read again only when it changed. `pintaildb_remote_block_cache()` lists what the cache holds.
+  Several processes may share the folder: `remote_block_cache_max_size` is the limit of all of them together.
+- The server reads its `[s3]` `credentials_file` again when S3 refuses its keys, so session tokens that expire can be
+  replaced without a restart. In Rust, `Database::open_remote_with` does this with a function of your own.
+- The server reads databases on Cloudflare R2, Google Cloud Storage and Azure with sections of their own: `[r2]`,
+  `[gcs]` and `[azure]`. On Azure it can use its managed identity. A credentials file that was replaced is read again
+  when the store refuses the old credentials.
+- `allow_remote_paths = false` keeps the statements of the server's users from Azure paths too. Before, it allowed them.
+- What is wrong with a server's credentials file is said by its line. The message quoted the line, with the key in it.
+- Opening a remote database read-only with keys that the store refuses gives the store's error. It said that the
+  database does not exist.
 
 - A remote file that changed during a query is no longer read from another handle's whole download of the new
   version: a handle that opened the old version gets C++'s error (`Cached contents of file "..." do not match the
@@ -90,6 +108,21 @@
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
   x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 38% less
   time (phases 728, 730).
+- Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
+  left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
+  (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
+  ORDER BY, or in GROUP BY is planned as a join under the aggregate, as one in the select list or WHERE already was
+  (`sum(CASE WHEN k IN (SELECT ...) ...)`: a MARK hash join, 5.3 s to under 0.2 s). A POSITIONAL JOIN reads only the
+  columns the query uses, reads two tables side by side without gathering either, and otherwise copies whole vectors
+  instead of single values (20M x 20M rows: 16.8 s to under 0.2 s).
+- Hash joins that spill to disk use all threads. The partitions in files were read back and joined one after another
+  on one thread, and while the build side went to files its threads waited for each other: they now write their own
+  rows and join the partitions at once.
+- A FULL join builds its hash table on the side with the narrower rows, as LEFT and RIGHT joins do.
+- A join on integer keys that are close together, such as a primary key, finds its rows through an array for builds
+  of more than 8 million rows too, and VARCHAR keys of 8 to 31 bytes are compared as four words.
+- Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
+  found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
@@ -463,9 +496,40 @@
   and 486 MB to 80 ms and 336 MB; two string ones 470 ms and 657 MB to 120 ms and 362 MB; `arg_max(l_comment, ...)`
   over lineitem in 1.5 million groups 580 ms and 606 MB to 120 ms and 353 MB; two of integers in 100,000 groups
   210 ms to 50 ms (phase 678).
+- `SELECT DISTINCT ON (keys) ... ORDER BY keys, ...` runs as a grouped aggregate that keeps each group's best row,
+  as C++ does, rather than sorting every row first. Rows of numbers, dates, strings and the like are kept as bytes,
+  and an ORDER BY of several columns as one sort key. TPC-H SF1, 8 threads: the last line of each order of lineitem
+  1.17 s and 922 MB to 180 ms and 406 MB; the latest order of each customer 340 ms to 170 ms; the cheapest supplier
+  of each part 220 ms to 70 ms; four groups of lineitem 400 ms and 220 MB to 90 ms and 61 MB (phase 709).
 
 ### Fixes
 
+- A filter on a table in a database file no longer loses rows that pass it. A scan skips vectors by the statistics of
+  the file's segments, and went wrong in four ways. `UPDATE`, `DELETE` and Top-N queries use the same scan, so an
+  `UPDATE` or `DELETE` with such a filter left out rows too. The files themselves were right.
+  - After a checkpoint dropped a row group whose rows were all deleted, the rows after it were checked by the statistics
+    of other rows.
+  - Where row groups don't start at a multiple of 2,048 rows (several `INSERT`s with checkpoints), only the statistics
+    of some of a vector's rows were checked, when a segment (of strings, mostly) ended within the vector.
+  - Segments of strings whose largest value begins with 12 bytes of letters outside ASCII (`'ééééééé'`) were taken for
+    segments of only NULLs.
+  - In a file that DuckDB wrote, comparisons of LISTs (`l = [1]`) took every segment for one of only NULLs.
+- Planning a query with a subquery in an aggregate's argument no longer takes seconds once the subquery's tables are in
+  memory: the planner compared such expressions by a text that had all rows of the tables in it (8 s for a table of 20
+  million rows, at every run but the first).
+- A correlated subquery in an ON clause whose own FROM has a subquery that filters a column of the outer query
+  (`EXISTS (SELECT 1 FROM b JOIN (SELECT a.i AS c WHERE a.i > 1) s ON b.k = s.c)`) no longer fails with "Attempted
+  to execute an unresolved column reference".
+- LATERAL joins and POSITIONAL joins keep the side they gather in a temporary file past the memory limit, instead of
+  failing at about 2 GiB.
+- `INSERT INTO t SELECT ... FROM t WHERE ...` no longer fails with `INTERNAL Error: index out of bounds` when the
+  rows of `t` are still in the database file. The filtered scan looked up the table's row groups again for each one it
+  read, and found those the INSERT had added meanwhile; it now reads the rows the table had when the scan started
+  (phase 756).
+- A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
+  of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
+  Each join puts its columns under new names when it compresses them; the operators above now read the last join's
+  (phase 741).
 - A hash join, aggregate or sort gives the memory it holds back when it is done with, not only at the end of the
   query. The recursive part of a recursive CTE is planned again each round, so a recursive CTE with joins in it kept
   the builds of every round counted against `memory_limit`: a query of a few hundred rows (issue 15483's) ran out of

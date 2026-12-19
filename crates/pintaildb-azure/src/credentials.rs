@@ -37,6 +37,25 @@ pub enum Credential {
     Token(Arc<CachedToken>),
 }
 
+/// Whether requests are signed the same: a token is the same where its source is (`CachedToken::shared`).
+impl PartialEq for Credential {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Credential::Anonymous, Credential::Anonymous) => true,
+            (
+                Credential::SharedKey { account, key },
+                Credential::SharedKey {
+                    account: other_account,
+                    key: other_key,
+                },
+            ) => account == other_account && key == other_key,
+            (Credential::Sas(sas), Credential::Sas(other)) => sas == other,
+            (Credential::Token(token), Credential::Token(other)) => Arc::ptr_eq(token, other),
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Debug for Credential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

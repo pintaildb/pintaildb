@@ -490,7 +490,7 @@ fn open_builder_on(input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatc
     });
     // C++ checks what the footer says before anything reads it, and the crate stops at other things first
     if !footer_checked(path) {
-        if let Some(error) = footer_error(path) {
+        if let Some(error) = footer_error(input, path) {
             return Err(error);
         }
         mark_footer_checked(path);
@@ -7320,11 +7320,26 @@ pub(super) fn raw_footer(path: &str) -> Option<ThriftValue> {
     read_thrift_struct(&mut file, size as i64 - 8 - i64::from(length), length)
 }
 
-/// What C++ refuses in the footer of the file at `path`, as it says it, in the order it looks: while
+/// [`raw_footer`] through `input`, which has read the end of the file already: its read heads or the external file cache
+/// hold the footer, so that a remote file is sent no request for it.
+fn raw_footer_on(input: &PrefetchFile) -> Option<ThriftValue> {
+    use parquet::file::reader::Length;
+    let tail_at = input.len().checked_sub(8)?;
+    let tail = input.bytes(tail_at, 8)?;
+    if tail.get(4..)? != b"PAR1" {
+        return None;
+    }
+    let length = i32::from_le_bytes(tail.get(..4)?.try_into().ok()?);
+    let length = u64::try_from(length).ok()?;
+    let bytes = input.bytes(tail_at.checked_sub(length)?, length)?;
+    ThriftReader { bytes: &bytes, at: 0 }.structure()
+}
+
+/// What C++ refuses in the footer of the file that `input` reads, at `path`, as it says it, in the order it looks: while
 /// `ParquetReader::ParseSchema` walks the schema (the leaves of a VARIANT, then the elements outside the tree), and
 /// as `ColumnReader::InitializeRead` starts a column chunk. `None` if the footer is fine, or isn't one to read.
-fn footer_error(path: &str) -> Option<Error> {
-    let footer = raw_footer(path)?;
+fn footer_error(input: &PrefetchFile, path: &str) -> Option<Error> {
+    let footer = raw_footer_on(input)?;
     let schema = footer.field(2)?.items();
     let text = |value: Option<&ThriftValue>| match value {
         Some(ThriftValue::Binary(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
