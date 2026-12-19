@@ -105,11 +105,14 @@ fn groups_beside_one_with_most_rows_are_those_of_their_texts() {
     run(&mut c, "SET threads = 4");
     // after a million rows: of one long text, a short one, a NULL, one after another, and of a number
     let late = |most: &str, other: &str| format!("CASE WHEN i > 1000000 AND h % 10 > 0 THEN {most} ELSE {other} END");
+    // and of one that has nine of ten from the first on
+    let always = |most: &str, other: &str| format!("CASE WHEN h % 10 > 0 THEN {most} ELSE {other} END");
     run(
         &mut c,
         &format!(
             "CREATE TABLE t AS SELECT i, i % 1000 AS v, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 30 END AS wide, \
-             {} AS long, {} AS short, {} AS none, {} AS turns, {} AS number \
+             {} AS long, {} AS short, {} AS none, {} AS turns, {} AS number, \
+             {} AS text_always, {} AS number_always \
              FROM (SELECT i, (hash(i) >> 8)::BIGINT AS h FROM range(2500000) r(i))",
             late(
                 "'the one long text of most'",
@@ -122,24 +125,28 @@ fn groups_beside_one_with_most_rows_are_those_of_their_texts() {
                 "'long enough to be apart ' || h % 250000"
             ),
             late("77", "(h % 250000) * 100003"),
+            always("'the one long text of most'", "'long enough to be apart ' || h"),
+            always("-5", "h"),
         ),
     );
     run(&mut c, "CHECKPOINT");
-    for key in ["long", "short", "none", "turns"] {
+    for key in ["long", "short", "none", "turns", "text_always"] {
         same(&mut c, &[key], "t");
         same(&mut c, &[key, "(i % 2)::VARCHAR"], "t");
     }
     same(&mut c, &["long"], "t WHERE v % 3 > 0");
-    let digest = |c: &mut Connection, list: &str| {
+    let digest = |c: &mut Connection, number: &str, list: &str| {
         one(
             c,
             &format!(
-                "SELECT count(*), sum(hash(number, a, b, d, e, f)) FROM (SELECT number, count(*) AS a, sum(wide) AS b, \
-                 min(v) AS d, max(wide) AS e, avg(v::DOUBLE) AS f FROM t GROUP BY number{list})"
+                "SELECT count(*), sum(hash(number, a, b, d, e, f)) FROM (SELECT {number} AS number, count(*) AS a, \
+                 sum(wide) AS b, min(v) AS d, max(wide) AS e, avg(v::DOUBLE) AS f FROM t GROUP BY {number}{list})"
             ),
         )
     };
-    assert_eq!(digest(&mut c, ""), digest(&mut c, ", [v IS NULL]"));
+    for number in ["t.number", "t.number_always"] {
+        assert_eq!(digest(&mut c, number, ""), digest(&mut c, number, ", [v IS NULL]"));
+    }
     drop(c);
     drop(db);
     std::fs::remove_dir_all(&directory).unwrap();

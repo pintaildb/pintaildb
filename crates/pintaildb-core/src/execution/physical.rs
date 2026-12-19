@@ -4711,7 +4711,11 @@ const SHARED_GROUPS_FROM: f64 = 160_000.0;
 /// with that of its group, which is anywhere in memory.
 const SHARED_TEXTS_FROM: f64 = 85_000.0;
 
-/// The part of the rows that one group has from which on the groups stay in a table of each thread.
+/// How many times the groups a thread's first full table has are expected at most where one group has many of the rows.
+const GROUPS_BESIDE_DOMINANT: usize = 16;
+
+/// The part of the rows that one group has from which on the groups stay in a table of each thread, unless the shared
+/// tables tell its rows at one look ([`super::shared_groups::tells_dominant`]).
 const MOST_OF_ONE_GROUP: f64 = 0.7;
 
 /// From how many groups on the rows of a partition wait for the end in shared tables ([`SharedGroups::new`]): hardly any
@@ -7580,12 +7584,17 @@ impl PhysicalAggregate {
             return Ok(false);
         };
         // (where one has nearly all, each thread finds it at once in its own table, and few rows are of others)
-        if busy > MOST_OF_ONE_GROUP {
+        let keys: Vec<&Vector> = set.groups.iter().map(|&group| &vectors[group]).collect();
+        if busy > MOST_OF_ONE_GROUP && !super::shared_groups::tells_dominant(&shape, &keys) {
             return Ok(false);
         }
         // the rows of a group that has many of them say nothing of how many others there are
         let rows = (state.sink_rows as f64 * (1.0 - busy)) as usize;
-        let expected = expected_groups(table.len(), rows.max(table.len() + 1));
+        let mut expected = expected_groups(table.len(), rows.max(table.len() + 1));
+        if busy > 0.0 {
+            // (how many rows those are is known from one chunk only, and a few too little lets expect any number)
+            expected = expected.min((table.len() * GROUPS_BESIDE_DOMINANT) as f64);
+        }
         let dense =
             |ranges: &Vec<PerfectHashGroup>| expected * DENSE_GROUPS_PART as f64 >= (1u64 << ranges[0].bits) as f64;
         // (texts are compared where they are, far from the table, so that a table of each thread that fills costs more)

@@ -565,6 +565,16 @@ impl FinishedPartition {
     }
 }
 
+/// Whether the rows of a group that has nearly all can be told from the others without reading their keys ([`Sign`]):
+/// those that don't have it are then few, and the only ones looked up.
+pub(super) fn tells_dominant(shape: &KeyShape, keys: &[&Vector]) -> bool {
+    match keys {
+        [column] if shape.texts() => column.dictionary_hashes().is_some(),
+        [_] => shape.words() == 1,
+        _ => false,
+    }
+}
+
 /// The entry that each of the `count` rows of a key of one column has in the column's stored dictionary, with the id of
 /// that; `None` for other keys.
 fn entries_of<'a>(keys: &[&'a Vector], count: usize) -> Option<(&'a [u32], u64)> {
