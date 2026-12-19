@@ -1919,6 +1919,11 @@ impl FinishedBuild {
                     pack_string(bytes).map_or_else(|| JoinKey::Row(RowKey::from_bytes(bytes)), JoinKey::Quad)
                 }
             };
+            // short strings whose words are close together are in an array, and then in no table
+            if let (Some(dense), JoinKey::Word(word)) = (&self.dense, &key) {
+                let (partition, group) = dense.find(*word)?;
+                return Some(self.partitions[partition].rows[group]);
+            }
             let hash = key_hash(&key);
             let partition = &self.partitions[if self.partitioned { partition_of_hash(hash) } else { 0 }];
             partition.group(hash, &key).map(|group| partition.rows[group])

@@ -6936,7 +6936,7 @@ mod tests {
                 0 => Value::double([0.0, -0.0, f64::NAN, f64::NEG_INFINITY][(random() % 4) as usize]),
                 _ => Value::double((random() % 2001) as f64 / 8.0 - 100.0),
             },
-            LogicalTypeId::Boolean => Value::boolean(random() % 2 == 0),
+            LogicalTypeId::Boolean => Value::boolean(random() & 1 == 0),
             LogicalTypeId::Interval => Value::interval(Interval::new(
                 (random() % 5) as i32 - 2,
                 (random() % 90) as i32 - 45,

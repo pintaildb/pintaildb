@@ -56,3 +56,21 @@ fn a_join_on_a_text_is_one_on_the_number_in_it() {
         assert_eq!(rows(&mut connection, sql), ["10000|174972|49995000"]);
     }
 }
+
+/// Short texts of one length are numbers close together, which are looked up in an array: digits alone, beside probe
+/// rows of other lengths, NULLs and none of the build side.
+#[test]
+fn texts_close_together_find_their_rows() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    for sql in [
+        "CREATE TABLE build AS SELECT i::VARCHAR AS s, i * 7 AS v FROM range(8) r(i)",
+        "CREATE TABLE probe AS SELECT CASE j % 4 WHEN 0 THEN NULL WHEN 1 THEN (j % 10)::VARCHAR \
+         WHEN 2 THEN 'a longer text ' || j ELSE (j % 10)::VARCHAR || 'x' END AS s, j FROM range(4000) r(j)",
+    ] {
+        connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // of 1000 odd digits in turn, those but 9
+    let sql = "SELECT count(*), sum(b.v), count(DISTINCT b.s) FROM probe p JOIN build b ON p.s = b.s";
+    assert_eq!(rows(&mut connection, sql), ["800|22400|4"]);
+}
