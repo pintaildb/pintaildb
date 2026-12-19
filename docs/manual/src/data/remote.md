@@ -95,6 +95,9 @@ SELECT current_setting('extra_http_headers');
 └───────────────────────────────────────┘
 ```
 
+To see how many requests a query sends, run `EXPLAIN ANALYZE` on it. Once a connection has read or written a file over
+HTTP or S3, a box above the plan gives the number of requests by method and the bytes received and sent. Retries count.
+
 ## Amazon S3
 
 S3 files are `s3://bucket/key` URLs. `s3a://` and `s3n://` mean the same. You can read them like any other file,

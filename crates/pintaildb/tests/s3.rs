@@ -1070,6 +1070,85 @@ fn retries_what_s3_says_to_retry() {
 }
 
 #[test]
+fn an_analyzed_plan_shows_the_requests_to_http_and_s3() {
+    let server = TestServer::start();
+    server.put("bucket/a.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let plan = |connection: &mut pintaildb::Connection, sql: &str| {
+        let result = connection.query(&format!("EXPLAIN ANALYZE {sql}")).unwrap();
+        result.value(1, 0).try_to_string().unwrap()
+    };
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); CREATE TABLE t AS SELECT range AS i FROM range(10); \
+             SET enable_external_file_cache = false; SET http_retry_wait_ms = 1",
+            server.port
+        ))
+        .unwrap();
+    // nothing before a connection's first request
+    assert!(!plan(&mut connection, "SELECT sum(i) FROM t").contains("HTTP Stats"));
+    let http = format!("SELECT sum(i) FROM read_csv('{}')", server.url("bucket/a.csv"));
+    let statements = [
+        "COPY t TO 's3://bucket/t.parquet'",
+        "SELECT sum(i) FROM 's3://bucket/t.parquet'",
+        "SELECT sum(i) FROM 's3://bucket/*.csv'",
+        http.as_str(),
+        "COPY (SELECT range AS i, 'row number ' || range AS s FROM range(400000)) TO 's3://bucket/big.csv'",
+        "SELECT sum(i) FROM t",
+    ];
+    for (index, sql) in statements.iter().enumerate() {
+        // an attempt that fails counts too
+        server
+            .behaviour
+            .time_out_next
+            .store(usize::from(index == 2), Ordering::SeqCst);
+        server.behaviour.requests.lock().unwrap().clear();
+        server.behaviour.body_bytes.store(0, Ordering::SeqCst);
+        let plan = plan(&mut connection, sql);
+        let seen = server.behaviour.requests.lock().unwrap().clone();
+        for method in ["HEAD", "GET", "PUT", "POST", "DELETE"] {
+            let sent = seen.iter().filter(|(sent, _)| sent == method).count();
+            assert!(
+                plan.contains(&format!(" #{method}: {sent} ")),
+                "{sql} sent {sent} {method}\n{plan}"
+            );
+        }
+        if *sql == http {
+            let received = server.behaviour.body_bytes.load(Ordering::SeqCst);
+            assert!(plan.contains(&format!(" in: {received} bytes ")), "{received} {plan}");
+        }
+    }
+    // the query reads no remote file, but the connection has: the box stays, as in C++
+    let local = plan(&mut connection, "SELECT sum(i) FROM t");
+    let expected = [
+        "┌─────────────────────────────────────┐",
+        "│┌───────────────────────────────────┐│",
+        "││         HTTPFS HTTP Stats         ││",
+        "││                                   ││",
+        "││            in: 0 bytes            ││",
+        "││            out: 0 bytes           ││",
+        "││              #HEAD: 0             ││",
+        "││              #GET: 0              ││",
+        "││              #PUT: 0              ││",
+        "││              #POST: 0             ││",
+        "││             #DELETE: 0            ││",
+        "││            #OPTIONS: 0            ││",
+        "│└───────────────────────────────────┘│",
+        "└─────────────────────────────────────┘",
+    ];
+    assert_eq!(
+        local.lines().take(expected.len()).collect::<Vec<_>>(),
+        expected,
+        "{local}"
+    );
+    // the counters are the connection's own
+    let mut other = database.connect().unwrap();
+    assert!(!plan(&mut other, "SELECT sum(i) FROM t").contains("HTTP Stats"));
+}
+
+#[test]
 fn the_metadata_cache_spares_head_requests() {
     let server = TestServer::start();
     *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {

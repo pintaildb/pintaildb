@@ -107,6 +107,12 @@ pub trait FileOpener {
         None
     }
 
+    /// `HTTPState::TryGetState`: the counters of the requests this client's statement sends over HTTP(S) and S3, which
+    /// its analyzed plans show from now on; `None` for none.
+    fn http_state(&self) -> Option<std::sync::Arc<HttpCounters>> {
+        None
+    }
+
     /// `AzureHTTPState::TryGetState`: the counters of the requests this client's statement sends to Azure, which its
     /// analyzed plans show from now on; `None` for none.
     fn azure_http_state(&self) -> Option<std::sync::Arc<HttpCounters>> {
@@ -166,13 +172,14 @@ impl RemoteStats {
     }
 }
 
-/// The requests of one statement by method, and the bytes of their bodies (`AzureHTTPState`).
+/// The requests of one statement by method, and the bytes of their bodies (`HTTPState`, `AzureHTTPState`).
 #[derive(Debug, Default)]
 pub struct HttpCounters {
     pub head: std::sync::atomic::AtomicU64,
     pub get: std::sync::atomic::AtomicU64,
     pub put: std::sync::atomic::AtomicU64,
     pub post: std::sync::atomic::AtomicU64,
+    pub delete: std::sync::atomic::AtomicU64,
     pub bytes_received: std::sync::atomic::AtomicU64,
     pub bytes_sent: std::sync::atomic::AtomicU64,
 }
@@ -185,6 +192,7 @@ impl HttpCounters {
             &self.get,
             &self.put,
             &self.post,
+            &self.delete,
             &self.bytes_received,
             &self.bytes_sent,
         ] {

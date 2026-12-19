@@ -263,7 +263,7 @@ pub fn send(
     }
     let sent = body.len() as u64;
     let answer = client::request_with_body(method, &url, &headers, body, params);
-    if let Some(counters) = &params.counters.0 {
+    if let Some(counters) = &params.azure_counters.0 {
         count(counters, method, sent, answer.as_ref().ok());
     }
     let response = answer.map_err(|error| {

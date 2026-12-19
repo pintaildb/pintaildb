@@ -149,6 +149,7 @@ fn an_analyzed_plan_shows_the_requests_to_azure() {
     };
     let csv = "SELECT sum(i) FROM 'az://testing-private/l.csv'";
     // off unless it is set
+    // (and what httpfs's client sends for Azure is not httpfs's)
     assert!(!plan(&mut connection, csv).contains("HTTP Stats"));
     connection.query("SET azure_http_stats = true").unwrap();
     for sql in [csv, "SELECT sum(i) FROM 'az://testing-private/l*.parquet'"] {

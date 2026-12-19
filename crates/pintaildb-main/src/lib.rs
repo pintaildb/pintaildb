@@ -374,12 +374,20 @@ struct SettingsOpener {
     downloads: Arc<pintaildb_common::file_system::DownloadCache>,
     /// `HTTPParams::logger`: the connection's, for the requests its statement sends
     http_log: Arc<pintaildb_core::logging::HttpLog>,
-    azure_http_state: AzureHttpState,
+    http_states: HttpStates,
 }
 
-/// `registered_state["azure_http_state"]`: the connection's counters of Azure requests, there from the first one that
-/// was to be counted (`azure_http_stats`).
-type AzureHttpState = Arc<std::sync::OnceLock<Arc<pintaildb_common::file_system::HttpCounters>>>;
+/// The connection's counters of the requests its statements send.
+#[derive(Clone, Default)]
+struct HttpStates {
+    /// `registered_state["http_state"]`: over HTTP(S) and S3
+    httpfs: HttpState,
+    /// `registered_state["azure_http_state"]`: to Azure, where `azure_http_stats` asks for them
+    azure: HttpState,
+}
+
+/// Counters that are there from the first request that was to be counted.
+type HttpState = Arc<std::sync::OnceLock<Arc<pintaildb_common::file_system::HttpCounters>>>;
 
 impl pintaildb_common::file_system::FileOpener for SettingsOpener {
     fn setting(&self, name: &str) -> Option<Value> {
@@ -433,8 +441,12 @@ impl pintaildb_common::file_system::FileOpener for SettingsOpener {
         Some(self.downloads.clone())
     }
 
+    fn http_state(&self) -> Option<Arc<pintaildb_common::file_system::HttpCounters>> {
+        Some(self.http_states.httpfs.get_or_init(Arc::default).clone())
+    }
+
     fn azure_http_state(&self) -> Option<Arc<pintaildb_common::file_system::HttpCounters>> {
-        Some(self.azure_http_state.get_or_init(Arc::default).clone())
+        Some(self.http_states.azure.get_or_init(Arc::default).clone())
     }
 
     fn http_logger(&self) -> Option<Arc<dyn pintaildb_common::file_system::HttpLogger>> {
@@ -2497,7 +2509,7 @@ pub struct ClientContext {
     /// the connection's logger (`ClientContext::logger`), which `write_log` finds by its id
     log_target: Arc<pintaildb_core::logging::LogTarget>,
     log_target_id: u64,
-    azure_http_state: AzureHttpState,
+    http_states: HttpStates,
     /// the query running now (`TransactionContext::GetActiveQuery`)
     query_id: u64,
     /// the transaction number of the statement running now
@@ -2854,7 +2866,7 @@ impl ClientContext {
             temp: SessionTemp::new_schema(),
             log_target,
             log_target_id,
-            azure_http_state: Arc::default(),
+            http_states: HttpStates::default(),
             query_id: 0,
             statement_transaction: 0,
             profiling: false,
@@ -2955,7 +2967,7 @@ impl ClientContext {
                 ))
             },
             downloads: Arc::default(),
-            azure_http_state: self.azure_http_state.clone(),
+            http_states: self.http_states.clone(),
             http_log: Arc::new(pintaildb_core::logging::HttpLog {
                 target: self.log_target.clone(),
                 redact: self.setting_text("redact_http_logs") != "false",
@@ -5309,9 +5321,11 @@ impl ClientContext {
         if interrupt::state().is_active() {
             return self.run_statement_inner(statement);
         }
-        // `AzureHTTPState::QueryEnd`; a profile written after the statement still reads its counters
-        if let Some(counters) = self.azure_http_state.get() {
-            counters.reset();
+        // `QueryEnd` of the two states; a profile written after the statement still reads its counters
+        for counters in [&self.http_states.httpfs, &self.http_states.azure] {
+            if let Some(counters) = counters.get() {
+                counters.reset();
+            }
         }
         // `RunFunctionInTransactionInternal`: a statement that starts a transaction of its own starts uninterrupted,
         // but for an interrupt of the run it is part of
@@ -8605,9 +8619,17 @@ impl ClientContext {
 
     /// `ClientContextState::WriteProfilingInformation` of the connection's states, above a text profile.
     fn state_profile(&self) -> String {
-        self.azure_http_state
+        let httpfs = self
+            .http_states
+            .httpfs
             .get()
-            .map_or_else(String::new, |counters| explain::azure_http_box(counters))
+            .map(|counters| explain::httpfs_box(counters));
+        let azure = self
+            .http_states
+            .azure
+            .get()
+            .map(|counters| explain::azure_http_box(counters));
+        httpfs.unwrap_or_default() + &azure.unwrap_or_default()
     }
 
     /// `GatheredMetrics::WriteMetricsToLog`: a `Metrics` entry for each metric of the query that is tracked, with

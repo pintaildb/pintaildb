@@ -344,7 +344,7 @@ fn transport(opener: &dyn FileOpener, proxy: ProxyOptions) -> Result<HttpParams>
     let mut params = pintaildb_httpfs::HttpFileSystem::params(opener);
     params.proxy = proxy.parse()?;
     if setting(opener, "azure_http_stats") == "true" {
-        params.counters = Counters(opener.azure_http_state());
+        params.azure_counters = Counters(opener.azure_http_state());
     }
     if setting(opener, "azure_http_logging") == "false" {
         params.logger = Logger::default();

@@ -29,6 +29,8 @@
 
 ### Object storage
 
+- `EXPLAIN ANALYZE` shows the requests a query sent over HTTP and to S3, R2 and Google Cloud Storage: how many of each
+  method, retries included, and the bytes received and sent. The box appears from a connection's first such request on.
 - `SET azure_http_stats = true` makes `EXPLAIN ANALYZE` show how many requests the query sent to Azure, by method, and
   the bytes received and sent. The setting had no effect.
 - Azure requests go through an HTTP proxy: `azure_http_proxy` with `azure_proxy_user_name` and `azure_proxy_password`, or
