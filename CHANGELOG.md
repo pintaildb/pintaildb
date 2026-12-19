@@ -165,6 +165,8 @@
 - `GROUP BY` of a table in the order of the key takes less memory where there are many groups: what the groups of a
   thread have for their aggregates waits for the end in a fraction of the room, 8 bytes rather than 32 for a sum of one
   row (phase 825).
+- Casts of integers to `DOUBLE` convert a vector at a time, and those of a `HUGEINT`, as a `sum` is, without a call for
+  each value that fits 64 bits (phase 843).
 - `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
   once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808). With
   one such column, the rows add up by entry first, and then the entries by group (phase 829).

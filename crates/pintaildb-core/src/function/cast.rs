@@ -31,9 +31,10 @@ trait CastNumber: NativeType {
     fn from_number(n: Number) -> Option<Self>;
     /// `ConvertToString::Operation`, for error messages.
     fn render(self) -> String;
-    /// For an integer type and a flat `result` of one: every value of `source` into the rows of `result` from the
-    /// first on, cut to the type of `result`, and whether each fits that type. `None`, with nothing written, for
-    /// other types. A loop without a branch on the values, which a value that doesn't fit only marks.
+    /// For an integer type and a flat `result` of one, or of doubles: every value of `source` into the rows of `result`
+    /// from the first on, cut to the type of `result`, and whether each fits that type; into doubles by way of 64 bits,
+    /// and whether each fits those. `None`, with nothing written, for other types. A loop without a branch on the
+    /// values, which a value that doesn't fit only marks.
     fn cast_integers(_source: &[Self], _result: &mut Vector) -> Option<bool> {
         None
     }
@@ -124,6 +125,24 @@ macro_rules! integer_cast_number {
                     PhysicalType::UInt32 => cut!(u32),
                     PhysicalType::UInt64 => cut!(u64),
                     PhysicalType::UInt128 => cut!(u128),
+                    PhysicalType::Double => {
+                        let out = &mut result.data_mut::<f64>()[..source.len()];
+                        if std::mem::size_of::<$t>() <= std::mem::size_of::<i64>() {
+                            for (double, &value) in out.iter_mut().zip(source) {
+                                *double = value as f64;
+                            }
+                            return Some(true);
+                        }
+                        // 128 bits take a call for each value, also where a branch tells those that fit 64, which the
+                        // compiler makes one with the others
+                        let mut fit = true;
+                        for (double, &value) in out.iter_mut().zip(source) {
+                            let narrow = value as i64;
+                            *double = narrow as f64;
+                            fit &= narrow as $t == value;
+                        }
+                        Some(fit)
+                    }
                     _ => None,
                 }
             }
@@ -1905,6 +1924,53 @@ mod tests {
         let below = 18446742974197923840i128;
         assert_eq!(f32::from_number(Number::Int(below + 1)), Some(below as f32));
         assert_eq!(below as f32 as f64, 18446742974197923840.0);
+    }
+
+    /// Integers side by side become the doubles that each does by itself, those past 64 bits too, and NULLs stay.
+    #[test]
+    fn integers_to_doubles_are_those_of_each() {
+        fn check<S: CastNumber>(ty: LogicalType, values: &[S]) {
+            let mut source = Vector::from_fn::<S>(ty.clone(), values.len() + 1, |i| values[i % values.len()]);
+            source.validity_mut().set_invalid(values.len());
+            let mut result = Vector::new(LogicalType::DOUBLE, values.len() + 1);
+            numeric_to::<S>(&source, &mut result, values.len() + 1, CastMode::Strict).unwrap();
+            for (row, &value) in values.iter().enumerate() {
+                let alone = f64::from_number(value.to_number()).unwrap();
+                assert_eq!(
+                    result.data::<f64>()[row].to_bits(),
+                    alone.to_bits(),
+                    "{ty}: {}",
+                    value.render()
+                );
+                assert!(result.validity().is_valid(row));
+            }
+            assert!(!result.validity().is_valid(values.len()));
+        }
+        // (the last ones are halfway between two doubles, and next to that)
+        let narrow = [
+            0,
+            1,
+            -1,
+            i64::MAX,
+            i64::MIN,
+            (1 << 53) + 1,
+            (1 << 54) + 2,
+            (1 << 54) + 3,
+            -(1 << 54) - 2,
+        ];
+        check(LogicalType::BIGINT, &narrow);
+        check(
+            LogicalType::UBIGINT,
+            &[0, 1, u64::MAX, (1 << 63) + 1024, (1 << 63) + 1025],
+        );
+        check(LogicalType::INTEGER, &[0, i32::MIN, i32::MAX, -7]);
+        check(LogicalType::UTINYINT, &[0u8, 255]);
+        let wide = narrow.map(i128::from);
+        check(LogicalType::HUGEINT, &wide);
+        check(
+            LogicalType::HUGEINT,
+            &[1, i128::MAX, i128::MIN, 1 << 63, -(1 << 63) - 1, (1 << 100) + 1],
+        );
     }
 
     /// The one-pass parse of plain decimals reads what the general one does, and leaves the rest to it.
