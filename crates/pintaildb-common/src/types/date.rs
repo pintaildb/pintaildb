@@ -1,9 +1,10 @@
 // Ported from cpp-baseline/src/common/types/date.cpp and cast_helpers.hpp (DateToStringCast)
 // @ rust-port-baseline
 //
-// The C++ code converts days <-> (year, month, day) with 400-year lookup tables; this uses the
-// equivalent closed-form proleptic Gregorian algorithm (H. Hinnant, "chrono-compatible low-level
-// date algorithms"). Year 0 exists and is displayed as 1 BC.
+// The C++ code converts days <-> (year, month, day) with 400-year lookup tables; this uses
+// equivalent closed forms without a branch that depends on the date, which dates in no order would make
+// the processor guess wrong (C. Neri and L. Schneider, "Euclidean affine functions and their application to
+// calendar algorithms"). Year 0 exists and is displayed as 1 BC.
 
 use std::fmt;
 
@@ -30,7 +31,11 @@ pub struct ParsedDate {
 }
 
 const NORMAL_DAYS: [i32; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-const LEAP_DAYS: [i32; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/// The eras of 400 years added to a date so that none is negative.
+const ERAS: i64 = 14_704;
+/// The days from 1 March of the year 0, [`ERAS`] earlier, to 1970-01-01.
+const DAYS_BEFORE_EPOCH: i64 = 719_468 + ERAS * 146_097;
 
 pub(crate) fn is_space(c: u8) -> bool {
     // StringUtil::CharacterIsSpace
@@ -53,19 +58,18 @@ impl Date {
         self != Self::INFINITY && self != Self::NINFINITY
     }
 
+    #[inline]
     pub fn is_leap_year(year: i32) -> bool {
-        year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        (year % 4 == 0) & ((year % 100 != 0) | (year % 400 == 0))
     }
 
+    #[inline]
     pub fn month_days(year: i32, month: i32) -> i32 {
-        if Self::is_leap_year(year) {
-            LEAP_DAYS[month as usize]
-        } else {
-            NORMAL_DAYS[month as usize]
-        }
+        NORMAL_DAYS[month as usize] + i32::from((month == 2) & Self::is_leap_year(year))
     }
 
     /// Whether `(year, month, day)` is a real date within the C++ baseline's range (`Date::IsValid`).
+    #[inline]
     pub fn is_valid(year: i32, month: i32, day: i32) -> bool {
         if !(1..=12).contains(&month) || day < 1 {
             return false;
@@ -86,30 +90,35 @@ impl Date {
     }
 
     /// `Date::TryFromDate`.
+    #[inline]
     pub fn from_ymd(year: i32, month: i32, day: i32) -> Option<Date> {
         if !Self::is_valid(year, month, day) {
             return None;
         }
-        let y = i64::from(year) - i64::from(month <= 2);
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let mp = i64::from((month + 9) % 12);
-        let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        Some(Date((era * 146_097 + doe - 719_468) as i32))
+        // years start in March, so that a leap day is the last of its year: January and February are months 13 and 14
+        let early = month <= 2;
+        let year = (i64::from(year) + ERAS * 400 - i64::from(early)) as u64;
+        let month = (month + 12 * i32::from(early)) as u32;
+        let century = year / 100;
+        let days = 1461 * year / 4 - century + century / 4 + u64::from((979 * month - 2919) / 32) + day as u64 - 1;
+        Some(Date((days as i64 - DAYS_BEFORE_EPOCH) as i32))
     }
 
     /// `(year, month, day)` of a finite date (`Date::Convert`).
+    #[inline]
     pub fn to_ymd(self) -> (i32, i32, i32) {
-        let z = i64::from(self.0) + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = doy - (153 * mp + 2) / 5 + 1;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = yoe + era * 400 + i64::from(month <= 2);
+        let quarters = 4 * (i64::from(self.0) + DAYS_BEFORE_EPOCH) as u64 + 3;
+        let century = quarters / 146_097;
+        let of_century = (quarters % 146_097) as u32 | 3;
+        // the year of the century above the point and the part of it below: 2939745 is 2^32 / 1461
+        let scaled = 2_939_745 * u64::from(of_century);
+        let day_of_year = scaled as u32 / 2_939_745 / 4;
+        let scaled_month = 2141 * day_of_year + 197_913;
+        // years start in March: from the 306th day on it is January or February of the next
+        let early = day_of_year >= 306;
+        let year = (100 * century + (scaled >> 32)) as i64 - ERAS * 400 + i64::from(early);
+        let month = (scaled_month >> 16) - 12 * u32::from(early);
+        let day = (scaled_month & 0xffff) / 2141 + 1;
         (year as i32, month as i32, day as i32)
     }
 
@@ -372,6 +381,35 @@ mod tests {
             }
             date = Date(date.0 + 1);
         }
+    }
+
+    /// The first and the last days there are, each the day after the one before.
+    #[test]
+    fn walks_the_ends_of_the_range() {
+        for first in [Date::NINFINITY.0 + 1, Date::INFINITY.0 - 1000] {
+            let mut before = Date(first).to_ymd();
+            for days in first + 1..first + 1000 {
+                let (year, month, day) = before;
+                let next = if day < Date::month_days(year, month) {
+                    (year, month, day + 1)
+                } else if month < 12 {
+                    (year, month + 1, 1)
+                } else {
+                    (year + 1, 1, 1)
+                };
+                assert_eq!(Date(days).to_ymd(), next);
+                assert_eq!(Date::from_ymd(next.0, next.1, next.2), Some(Date(days)));
+                before = next;
+            }
+        }
+        assert_eq!(
+            Date(Date::NINFINITY.0 + 1).to_ymd(),
+            (Date::MIN_YEAR, Date::MIN_MONTH, Date::MIN_DAY)
+        );
+        assert_eq!(
+            Date(Date::INFINITY.0 - 1).to_ymd(),
+            (Date::MAX_YEAR, Date::MAX_MONTH, Date::MAX_DAY)
+        );
     }
 
     proptest! {
