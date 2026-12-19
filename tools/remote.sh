@@ -100,9 +100,21 @@ reachable() {
 # The list of the files of the copies, kept in each copy: a file there that is not on it is deleted.
 listed=.remote-sh-files
 
-# Copies folder $1 to $base/$2 on the build machine. In a git checkout that is exactly the files git would track (git's
-# own list, as macOS's rsync does not read .gitignore's `!` lines), and a file of the copy that is gone here is deleted
-# there, so that a deleted test does not still build; target/ there is kept. Any other folder is copied whole.
+# Prints, each ended by a NUL, the files of checkout $1 that git would track (git's own list, as macOS's rsync does not
+# read .gitignore's `!` lines).
+tracked() {
+    # what is not there (a deleted file not yet staged, a link to nothing) is left out: macOS's rsync stops on it
+    (cd "$1" && git ls-files -z -co --exclude-standard |
+        while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done)
+}
+# Run in a copy with a list of files as `tracked` prints it on stdin, prints the files of the copy that are not on it.
+# Plain find, sort and comm, as on any Unix (the repository has no file name with a line break in it).
+not_listed="tr '\\0' '\\n' | LC_ALL=C sort | LC_ALL=C comm -13 - \
+    <(find . \\( -path ./target -o -path ./$listed \\) -prune -o \\( -type f -o -type l \\) -print | sed 's|^\\./||' | LC_ALL=C sort)"
+
+# Copies folder $1 to $base/$2 on the build machine. In a git checkout that is exactly the files of `tracked`, and a file
+# of the copy that is gone here is deleted there, so that a deleted test does not still build; target/ there is kept.
+# Any other folder is copied whole.
 sync() {
     local from="$1" to="$2" list status
     local dest="$base/$(printf %q "$to")"
@@ -111,13 +123,8 @@ sync() {
         return
     fi
     list="$(mktemp)"
-    # what is not there (a deleted file not yet staged, a link to nothing) is left out: macOS's rsync stops on it
-    (cd "$from" && git ls-files -z -co --exclude-standard |
-        while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done) >"$list"
-    # plain find, sort and comm, as on any Unix (the repository has no file name with a line break in it)
-    local prune="cd $dest && LC_ALL=C comm -23 \
-        <(find . \\( -path ./target -o -path ./$listed \\) -prune -o \\( -type f -o -type l \\) -print | sed 's|^\\./||' | LC_ALL=C sort) \
-        <(tr '\\0' '\\n' <$listed | LC_ALL=C sort) | while IFS= read -r f; do rm -f -- \"\$f\"; done"
+    tracked "$from" >"$list"
+    local prune="cd $dest && { $not_listed; } <$listed | while IFS= read -r f; do rm -f -- \"\$f\"; done"
     ssh "${ssh_options[@]}" "$host" "mkdir -p $dest" &&
         rsync -a --from0 --files-from="$list" -e "ssh ${ssh_options[*]}" "$from/" "$host:$base/$to/" &&
         rsync -a -e "ssh ${ssh_options[*]}" "$list" "$host:$base/$to/$listed" &&
@@ -125,6 +132,127 @@ sync() {
     status=$?
     rm -f "$list"
     return $status
+}
+
+# Whether `sync` would change a file of the copy $2 of folder $1; also true when that cannot be told (no copy yet).
+differs() {
+    local from="$1" to="$2" list changes extra status=0
+    local dest="$base/$(printf %q "$to")"
+    if ! git -C "$from" rev-parse --git-dir >/dev/null 2>&1; then
+        changes="$(rsync -ani --delete -e "ssh ${ssh_options[*]}" "$from/" "$host:$base/$to/" 2>/dev/null)" || return 0
+    else
+        list="$(mktemp)"
+        tracked "$from" >"$list"
+        changes="$(rsync -ani --from0 --files-from="$list" -e "ssh ${ssh_options[*]}" "$from/" "$host:$base/$to/" \
+            2>/dev/null)" &&
+            extra="$(ssh "${ssh_options[@]}" "$host" "bash -c $(printf %q "cd $dest && { $not_listed; }")" \
+                <"$list" 2>/dev/null)" || status=1
+        rm -f "$list"
+        [ $status = 0 ] && [ -z "$extra" ] || return 0
+    fi
+    # not a change: the time of a folder (.d), which the command's own files move, and the mode of a link (.L), which
+    # macOS and Linux always see differently
+    printf '%s' "$changes" | grep -qv '^\.[dL]'
+}
+
+# The locks of the copies. Without them a command's files changed under it when another one of the same checkout was
+# copied: on 2026-12-19 sccache then kept a library built from old files under the key of the new ones.
+#
+# Each copy has two lock files next to it, .copy-lock-NAME and .copy-gate-NAME. A command holds the first shared; copying
+# needs it alone. One that waits for it alone holds the gate, which all others pass first, so that a row of commands
+# sharing a copy cannot keep it waiting for ever. They are flock locks: they end with the process that holds them, at a
+# restart too. The wait is at most PINTAILDB_REMOTE_SLOT_WAIT minutes, then the exit status is 75. It comes before the
+# wait for a build slot, so it takes none.
+#
+# From before the copying until this script ends, a process of its own ssh connection holds them, and this script tells
+# it what to take. It ends when the connection does, or when it has heard nothing for 5 minutes (this laptop asleep or
+# off the network, which the other end is not told). The command takes the locks a second time, for itself, so they also
+# stay held while a command goes on after its connection was lost.
+holder='
+base=$1; limit=$2; heard=$SECONDS
+declare -A lock gate
+# Reads a line into `line`, for at most $1 seconds.
+hear() {
+    local status
+    line=
+    IFS= read -r -t "$1" line; status=$?
+    if [ $status = 0 ]; then heard=$SECONDS; return 0; fi
+    [ $status -gt 128 ] && [ $((SECONDS - heard)) -lt 300 ] || exit 1
+    return 1
+}
+# Takes the lock on descriptor $2, with flock option $1 (-s: shared, -x: alone).
+take() {
+    local since=$SECONDS told=$((SECONDS - 58))
+    until flock -n "$1" "$2"; do
+        if [ $((SECONDS - since)) -ge $((limit * 60)) ]; then
+            echo "remote.sh: gave up after $limit minutes: $name there is still in use" >&2
+            echo busy
+            exit 75
+        fi
+        if [ $((SECONDS - told)) -ge 60 ]; then
+            told=$SECONDS
+            echo "remote.sh: waiting for other commands in $name there to end, as its files change" >&2
+        fi
+        hear 1
+    done
+}
+while :; do
+    hear 30 || continue
+    read -r what name <<<"$line"
+    case "$what" in
+        shared)
+            exec {l}>>"$base/.copy-lock-$name" {g}>>"$base/.copy-gate-$name" || exit 1
+            lock[$name]=$l; gate[$name]=$g
+            take -x $g; take -s $l; flock -u $g ;;
+        alone)
+            # let go first: two that share it and both want it alone would wait for each other
+            flock -u ${lock[$name]}; take -x ${gate[$name]}; take -x ${lock[$name]} ;;
+        share) flock -s ${lock[$name]}; flock -u ${gate[$name]} ;;
+        *) continue ;;
+    esac
+    echo ok
+done
+'
+locks_dir=
+beat=
+start_locks() {
+    locks_dir="$(mktemp -d)" && mkfifo "$locks_dir/in" "$locks_dir/out" || return 1
+    trap end_locks EXIT
+    ssh "${ssh_options[@]}" "$host" \
+        "bash -c $(printf %q "$holder") remote-sh-locks $(printf %q "$base") $slot_wait" \
+        <"$locks_dir/in" >"$locks_dir/out" &
+    exec 6>"$locks_dir/in" 7<"$locks_dir/out"
+    # `sleep` does not get descriptor 6, and this ends with the script even if that is killed: the holder then sees the
+    # end of its input
+    (while sleep 5 6>&- 7<&- && kill -0 $$; do echo beat >&6; done) >/dev/null 2>&1 7<&- &
+    beat=$!
+    disown $beat
+}
+end_locks() {
+    [ -n "$locks_dir" ] || return 0
+    [ -z "$beat" ] || kill "$beat" 2>/dev/null
+    exec 6>&- 7<&-
+    rm -rf "$locks_dir"
+    locks_dir=
+}
+# Asks the holder for $1 (shared, alone, share) of copy $2, and waits for it.
+ask() {
+    local reply=
+    # in a subshell, which a closed pipe may end
+    (echo "$1 $2" >&6) 2>/dev/null
+    IFS= read -r reply <&7
+    case "$reply" in
+        ok) return 0 ;;
+        busy) exit 75 ;;
+        *) say "lost the connection that holds the lock on $2"; return 1 ;;
+    esac
+}
+# Makes the copy $2 of folder $1 the same as the folder, and keeps it so until this script ends.
+copy_locked() {
+    ask shared "$2" || return 1
+    differs "$1" "$2" || return 0
+    # the last `ask` also tells that the lock was held all along
+    ask alone "$2" && sync "$1" "$2" && ask share "$2"
 }
 
 withs=()
@@ -178,12 +306,45 @@ if low_space; then
     exit 1
 fi
 
-sync "$root" "$name" || { say "copying $name to $host failed: running here"; cd "$root" && exec "$@"; }
+min_mem="${PINTAILDB_REMOTE_MIN_FREE_MEM_GB:-8}"
+mem_wait="${PINTAILDB_REMOTE_MEM_WAIT:-30}"
+slots="${PINTAILDB_REMOTE_SLOTS:-2}"
+slot_wait="${PINTAILDB_REMOTE_SLOT_WAIT:-120}"
+case "$min_mem$mem_wait$slots$slot_wait" in
+    *[!0-9]*) say "PINTAILDB_REMOTE_MIN_FREE_MEM_GB, _MEM_WAIT, _SLOTS and _SLOT_WAIT take whole numbers"; exit 2 ;;
+esac
+
+# The copies, as lines of name, tab and folder; a folder keeps the name it has here (../cpp-baseline stays cpp-baseline,
+# even as a link), so relative paths still work. They are locked in the order of their names, the same for every
+# command, so that no two commands each wait for a copy the other holds.
+copies="$name"$'\t'"$root"
 for dir in "${withs[@]+"${withs[@]}"}"; do
-    # under the name it has here (../cpp-baseline stays cpp-baseline, even as a link), so relative paths still work
     abs="$(cd "$root" && cd "$dir" && pwd -P)" || { say "no folder $dir"; exit 2; }
-    sync "$abs" "$(basename "$dir")" || { say "copying $dir to $host failed"; exit 1; }
+    copies+=$'\n'"$(basename "$dir")"$'\t'"$abs"
 done
+copies="$(printf '%s\n' "$copies" | LC_ALL=C sort -u)"
+twice="$(printf '%s\n' "$copies" | cut -f1 | uniq -d)"
+[ -z "$twice" ] || { say "two folders would be copied to the same place: $twice"; exit 2; }
+
+start_locks || { say "cannot make the pipes for the locks"; exit 1; }
+# What the command's own shell there does first: take the locks too, on descriptors from 20 on. `closed` closes them, and
+# that of the build slot, for what it starts.
+take_locks=
+closed="8>&-"
+descriptor=20
+while IFS=$'\t' read -r to from <&5; do
+    if ! copy_locked "$from" "$to"; then
+        [ "$from" = "$root" ] || { say "copying $from to $host failed"; exit 1; }
+        say "copying $name to $host failed: running here"
+        end_locks
+        cd "$root" && exec "$@" 5<&-
+    fi
+    take_locks+="exec $descriptor>>$base/.copy-lock-$(printf %q "$to") && flock -n -s $descriptor || {
+        echo 'remote.sh: lost the lock on $to: the command did not run' >&2; exit 75; }
+"
+    closed+=" $descriptor>&-"
+    descriptor=$((descriptor + 1))
+done 5<<<"$copies"
 
 quoted="$(printf '%q ' "$@")"
 say "running on $host in $base/$name: $*"
@@ -210,13 +371,6 @@ prune+=" | awk '{ n = \$2; sub(/-[0-9a-f]+\$/, \"\", n); if (seen[n]++) print \$
 # Several sessions building at once filled the box's memory, and it restarted twice (2026-12-19). So a command waits there
 # until enough memory is free. A build takes a while to reach its full size, so a command that gets in keeps the lock for
 # 20 s more (or until it ends): the next one then sees the memory it uses. The wait ends when the ssh connection does.
-min_mem="${PINTAILDB_REMOTE_MIN_FREE_MEM_GB:-8}"
-mem_wait="${PINTAILDB_REMOTE_MEM_WAIT:-30}"
-slots="${PINTAILDB_REMOTE_SLOTS:-2}"
-slot_wait="${PINTAILDB_REMOTE_SLOT_WAIT:-120}"
-case "$min_mem$mem_wait$slots$slot_wait" in
-    *[!0-9]*) say "PINTAILDB_REMOTE_MIN_FREE_MEM_GB, _MEM_WAIT, _SLOTS and _SLOT_WAIT take whole numbers"; exit 2 ;;
-esac
 gate=
 # Waiting for free memory was not enough: builds that had started together went on growing, and the kernel ended the
 # desktop there (2026-12-19). So only PINTAILDB_REMOTE_SLOTS commands run at once. Each holds a lock (descriptor 8) on
@@ -259,7 +413,7 @@ while :; do
     fi
     sleep 3
 done
-sleep 20 </dev/null >/dev/null 2>&1 8>&- & holder=$!
+sleep 20 </dev/null >/dev/null 2>&1 '"$closed"' & holder=$!
 exec 9>&-
 trap "kill $holder 2>/dev/null" EXIT
 '
@@ -279,7 +433,7 @@ fi
 ooms() { awk "/^oom_kill / { n = \$2 } END { print n + 0 }" "$events" 2>/dev/null || echo 0; }
 before=$(ooms)
 export SCCACHE_SERVER_UDS="${XDG_RUNTIME_DIR:-/tmp}/sccache-remote-$$.sock"
-"${run[@]}" bash -c '"$(printf %q "$quoted")"' 8>&-
+"${run[@]}" bash -c '"$(printf %q "$quoted")"' '"$closed"'
 status=$?
 [ -S "$SCCACHE_SERVER_UDS" ] && { sccache --stop-server >/dev/null 2>&1; rm -f "$SCCACHE_SERVER_UDS" "$SCCACHE_SERVER_UDS.lock"; }
 if [ $status != 0 ] && [ "$(ooms)" -gt "$before" ]; then
@@ -287,9 +441,9 @@ if [ $status != 0 ] && [ "$(ooms)" -gt "$before" ]; then
 fi
 '
 ssh "${ssh_options[@]}" "$host" \
-    "bash -lc $(printf %q "cd $copy || exit 1; $gate
+    "bash -lc $(printf %q "cd $copy || exit 1; $take_locks$gate
 export $env_vars; $run
-$prune; exit \$status")"
+$prune; exit \$status")" 6>&- 7<&-
 status=$?
 if [ "$status" != 0 ] && low_space; then
     say "$base on $host has $free GB free, under $min_free GB: tools/disk_guard.sh there may have stopped the command"
