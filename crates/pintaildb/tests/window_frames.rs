@@ -926,3 +926,30 @@ fn threads_share_frames_with_rows_excluded() {
         }
     }
 }
+
+/// `list` keeps a NULL among the distinct values of a frame, as it does without a frame; a count doesn't.
+#[test]
+fn distinct_lists_keep_null() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    for mode in ["window", "separate"] {
+        connection.query(&format!("SET debug_window_mode = '{mode}'")).unwrap();
+        let found = rows(
+            &mut connection,
+            "SELECT [(list(DISTINCT x ORDER BY x) OVER w)::VARCHAR, (list(DISTINCT x) OVER w)::VARCHAR,
+                (count(DISTINCT x) OVER w)::VARCHAR, (sum(DISTINCT x) OVER w)::VARCHAR]::VARCHAR
+             FROM (VALUES (1, NULL), (2, 2), (3, 2), (4, NULL), (5, 1)) v(i, x)
+             WINDOW w AS (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY i",
+        );
+        assert_eq!(
+            found,
+            [
+                "['[NULL]', '[NULL]', 0, NULL]",
+                "['[2, NULL]', '[NULL, 2]', 1, 2]",
+                "['[2, NULL]', '[NULL, 2]', 1, 2]",
+                "['[2, NULL]', '[2, NULL]', 1, 2]",
+                "['[1, 2, NULL]', '[2, NULL, 1]', 2, 3]",
+            ],
+            "{mode}"
+        );
+    }
+}

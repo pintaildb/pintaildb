@@ -2205,8 +2205,8 @@ impl<'a> Evaluation<'a> {
         rows.extend(self.frame_rows(frame, position, false).into_iter().map(|p| (p, 0)));
         if let Some(keys) = keys.filter(|_| self.window.distinct) {
             let mut seen = HashSet::new();
-            let is_null = |p: usize| self.input.as_ref().is_some_and(|input| !input.is_valid(p));
-            rows.retain(|(p, _)| !is_null(*p) && seen.insert(&keys[*p]));
+            // NULL is a value too: those that don't take any leave it out themselves
+            rows.retain(|(p, _)| seen.insert(&keys[*p]));
         }
     }
 
