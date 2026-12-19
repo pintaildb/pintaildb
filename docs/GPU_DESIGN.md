@@ -9,6 +9,7 @@ for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU
 (§12.5). `gpu = 'auto'` sends queries there where it is expected to be faster (phase 757, §12.6), and
 the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8)
 and columns stored as runs (phase 781, §12.9), and finds `MIN` and `MAX` (phase 783, §12.10).
+Step G4 is done (phase 794, §12.11): the same scan runs on Vulkan, with the CPU's results on every device of the box.
 The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
@@ -229,7 +230,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 | **G1** | `pintaildb-gpu`: backends, registered regions, the kernels of §5.5 on flat typed buffers; tests against the CPU | laptop, box | every kernel matches the CPU on random inputs and edge cases (**met**: M1 Pro, RADV, lavapipe and the NVIDIA card, §12.2) |
 | **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results (**done**: results the same, 1.2–4.4x slower than the CPU, §12.3) |
 | **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why. **Met** (§12.5) |
-| **G4** | Vulkan: the buffer manager's block provider (§5.2), the same operator on Linux and Windows | box (RADV, lavapipe) | right answers; times recorded but not a gate, as the box's iGPU is small |
+| **G4** | Vulkan: the buffer manager's block provider (§5.2), the same operator on Linux and Windows | box (RADV, lavapipe) | right answers; times recorded but not a gate, as the box's iGPU is small. **Met** (§12.11); not run on Windows |
 | **G5** | Wider coverage: NULLs (validity bitmaps), more types, hash GROUP BY with a table in device memory (the experiment's `group_global`) for groups the perfect hash does not cover | laptop, box | each piece gains on the laptop or is not merged |
 | **G6** | CPU and GPU together: the GPU as one more worker, taking runs of row groups from the same morsel queue as the CPU threads | laptop | gains over G3 alone. They share memory bandwidth, so this may give little |
 
@@ -809,8 +810,37 @@ once and keeps it.
   crate now needs `pintaildb-common`, whose zstd needs Windows' C headers.
 
 **`auto` stays on the CPU** outside macOS. The rule of §12.6 was measured on an M1 Pro, and the one shared-memory GPU at
-hand is slower than its CPU (below). A large laptop iGPU may well win, and would need its own numbers first.
+hand loses to its CPU's 16 threads on Q1 and Q6 and gains little elsewhere (below). A large laptop iGPU may well win, and
+would need its own numbers first.
 `PINTAILDB_GPU_DEVICE` picks a device by its number, also one that `gpu` would not choose, for tests.
+
+**Results.** `tests/scan.rs` and the engine's `gpu_aggregate` tests pass on the box's three devices. The corpus with
+`force` (on the iGPU) fails in the same 23 files more than with `off` as on the laptop (§12.10). One file that reads
+from the network failed only with `off`.
+
+`lineitem` on the box, milliseconds, medians of 6 runs in 2 shells each in turn, every result equal to the CPU's. Other
+sessions were building (load 7 to 11), which slows the CPU's 16 threads more than the GPU:
+
+| SF10 | CPU, 16 threads | CPU, 1 thread | AMD iGPU | RTX 5060 Ti | lavapipe, 16 threads |
+|---|---|---|---|---|---|
+| Q1 | 85 | 567 | 170 | 70 | 863 |
+| Q6 | 20 | 89 | 60 | 49 | 198 |
+| `min` and `max` of a date, by flag | 53 | 415 | 37 | 10 | 169 |
+| `min` and `max` of `l_orderkey`, by `l_linenumber` | 43 | 301 | 40 | 6 | 258 |
+
+| SF1 | CPU, 16 threads | CPU, 1 thread | AMD iGPU | RTX 5060 Ti | lavapipe, 16 threads |
+|---|---|---|---|---|---|
+| Q1 | 9 | 53 | 19 | 7 | 44 |
+| Q6 | 2 | 11 | 6 | 5 | 15 |
+| `min` and `max` of a date, by flag | 6 | 40 | 3 | 2 | 7 |
+| `min` and `max` of `l_orderkey`, by `l_linenumber` | 5 | 28 | 5 | 1 | 24 |
+
+- The iGPU's 2 compute units do the work of several CPU threads, but not of 16: Q1 takes it twice as long and Q6 three
+  times. It wins where the CPU has one thread.
+- The discrete card reads the same blocks over PCIe, with no copy in its own memory. It wins on narrow columns and loses
+  on Q6, where more bytes have to cross. It is not a target (§10); this is only what the same code does there.
+- The first run of a query costs about 0.1 to 1 s on the GPUs and 3 s on lavapipe, where the driver compiles the kernel.
+  The very first ones on this box took 6.5 s (iGPU) and 13.5 s (RTX); why was not looked into.
 
 **Metal is unchanged.** On the laptop with `main` merged in, the 22 TPC-H queries at SF10 give the same results with
 `auto` and `off`, and Q6 takes the same time as in phase 783's build, run in turn (12–13 ms on the GPU, 18 ms on the
