@@ -871,21 +871,21 @@ get it: the bits of the first key's tiles say how far apart the values of a vect
 least two rows for every place. With fewer values of one column, the CPU's threads keep their own sums by slot (phase 789),
 which is faster than atomics in shared memory.
 
-`lineitem` at SF10, milliseconds, medians of 3 runs in one shell, results the same in both modes. Other
-sessions were building (load 50 to 56 with 8 threads, 24 to 50 with 1), so the CPU's numbers are worse than on a quiet machine:
+`lineitem` at SF10, milliseconds, medians of 6 runs with 8 threads and of 1 with 1, results the same in both modes, on a fairly quiet
+machine (load 4 to 12):
 
 | Groups | CPU, 8 threads | GPU | CPU, 1 thread | GPU | `auto` |
 |---|---|---|---|---|---|
-| 2,526 dates, 1 sum | 34 | 48 | 104 | 44 | CPU |
-| 2,526 dates, 4 sums and a count | 94 | 103 | 345 | 97 | CPU |
-| date, flag and status, 4 sums and a count | 559 | 106 | 1559 | 104 | GPU |
-| date and line number, 1 sum | 337 | 42 | 966 | 41 | GPU |
-| 100,000 suppliers, 1 sum | 65 | 44 | 567 | 42 | GPU |
-| 100,000 suppliers, 4 sums and a count | 391 | 121 | 1192 | 115 | GPU |
-| 2,000,000 parts, 1 sum | 347 | 56 | 1541 | 75 | GPU |
-| 2,000,000 parts, 4 sums and a count | 1488 | 154 | 3252 | 202 | GPU |
-| 2,000,000 parts, `avg`, `min` and `max` | 815 | 121 | 3737 | 143 | GPU |
-| 15,000,000 orders in a range of 60,000,000, 1 sum | 98 | 114 | 684 | 470 | CPU |
+| 2,526 dates, 1 sum | 16 | 44 | 110 | 45 | CPU |
+| 2,526 dates, 4 sums and a count | 56 | 96 | 350 | 96 | CPU |
+| date, flag and status, 4 sums and a count | 266 | 105 | 1552 | 106 | GPU |
+| date and line number, 1 sum | 164 | 39 | 951 | 40 | GPU |
+| 100,000 suppliers, 1 sum | 35 | 41 | 563 | 45 | GPU |
+| 100,000 suppliers, 4 sums and a count | 271 | 115 | 1119 | 117 | GPU |
+| 2,000,000 parts, 1 sum | 399 | 50 | 1474 | 78 | GPU |
+| 2,000,000 parts, 4 sums and a count | 850 | 142 | 3254 | 208 | GPU |
+| 2,000,000 parts, `avg`, `min` and `max` | 894 | 92 | 3320 | 139 | GPU |
+| 15,000,000 orders in a range of 60,000,000, 1 sum | 120 | 120 | 563 | 332 | CPU |
 
 For the orders the GPU needs 35 ms, and the CPU the rest, to read 60 million places of which a quarter have rows.
 
@@ -920,34 +920,38 @@ A row that finds no place in 256 is counted, not added.
 before they go on, which costs more than the two batches did, so the process remembers the keys and the next query
 by them is the CPU's from the start.
 
-`lineitem` at SF10, milliseconds, medians of 4 runs in one shell with 8 threads and of 2 with 1, results the same in all modes. Other sessions were building
-(load 53 to 80 with 8 threads, 33 to 81 with 1), so the CPU's numbers are worse than on a quiet machine:
+`lineitem` at SF10, milliseconds, medians of 6 runs with 8 threads and of 1 with 1, results the same in all modes (load 3 to 10):
 
-| Groups | CPU, 8 threads | GPU | CPU, 1 thread | `auto`, 1 thread | `auto` |
+| Groups | CPU, 8 threads | GPU | CPU, 1 thread | GPU | `auto` |
 |---|---|---|---|---|---|
-| part, supplier (8M), 1 sum | 2065 | 288 | 4338 | 923 | GPU |
-| part, supplier, 4 sums and a count | 5989 | 1188 | 13541 | 1814 | GPU |
-| part, supplier, of a year (Q20) | 288 | 212 | 2574 | 568 | GPU |
-| supplier, ship date (53M), 1 sum | 1793 | 1986 | 8472 | 6769 | CPU |
-| order, line number (60M), 1 sum | 2239 | 3404 | 13252 | 6385 | CPU |
+| part, supplier (8M), 1 sum | 880 | 225 | 3000 | 494 | GPU |
+| part, supplier, 4 sums and a count | 3603 | 931 | 5009 | 1338 | GPU |
+| part, supplier, of a year (Q20) | 142 | 167 | 660 | 405 | GPU |
+| supplier, ship date (53M), 1 sum | 760 | 1274 | 5024 | 3312 | CPU |
+| order, line number (60M), 1 sum | 566 | 1460 | 4402 | 3394 | CPU |
 
-The last two run the same plan for the CPU in both modes: what they differ by with 1 thread is the machine's load.
-
-A table of 30M rows with sparse `BIGINT` keys, one sum, medians of 4 (load about 60):
+A table of 30M rows with sparse `BIGINT` keys, one sum, medians of 4 (load about 4):
 
 | Groups | CPU, 8 threads | GPU | CPU, 1 thread | GPU |
 |---|---|---|---|---|
-| 3 | 62 | 52 | 333 | 62 |
-| 100 | 144 | 36 | 834 | 35 |
-| 3,000 | 96 | 32 | 334 | 49 |
-| 50,000 | 122 | 32 | 474 | 39 |
-| 1,000,000 | 650 | 72 | 2621 | 116 |
+| 3 | 30 | 48 | 185 | 51 |
+| 100 | 38 | 31 | 222 | 31 |
+| 3,000 | 38 | 27 | 214 | 27 |
+| 50,000 | 60 | 25 | 277 | 28 |
+| 1,000,000 | 306 | 55 | 616 | 83 |
 
-With 3 groups the threads of the GPU wait for each other's additions (45 ms, against 22 with 50,000). In a calmer run the CPU took 36 ms there, and the GPU 50.
+With 8 threads `auto` loses a little in two cases it does not tell apart from the others beforehand: with a handful of groups, where the
+GPU's threads wait for each other's additions (3 groups: 48 ms against 30), and where a filter leaves few rows, as the GPU decodes all of them
+in each pass (Q20's year: 167 against 142).
+
+**Vulkan** gives the CPU's results on the box's three devices, and is slower than its 16 threads in most cases, so `auto` stays with the CPU
+there (load 4 to 16): part and supplier took 1341 ms on the integrated Radeon and 2137 on the GeForce, against 1229 and 1178 on the CPU. The
+Radeon was faster with 2 million parts (607 against 845). The GeForce adds into memory of the host across PCIe, which is worst where few groups are met often: 15 s
+for 2,526 dates, 1.2 s for 2 million parts. It would need its table in its own memory.
 
 **Left:**
 
 - Keys of more than 46 bits together, which need a second word.
 - A plan for the CPU that streams its rows when it takes over.
 - Growing the table on the GPU.
-- More passes than one on Vulkan.
+- More passes than one on Vulkan, and a table in the memory of a GPU that has its own.

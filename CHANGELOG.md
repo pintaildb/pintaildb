@@ -129,9 +129,9 @@
   ones), or have NULLs. It
   starts with the second run or so of a query, once its GPU code is compiled in the background. TPC-H at scale 10 with
   8 threads: Q1 125 ms to 26, Q6 about twice as fast. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
-  'off'` turns it off. Groups can be of many values: sums by 2 million parts are about 6 times as fast, by a date and
-  a line number 8 times. Keys of wide ranges, such as sparse `BIGINT` ids or two ids together, go into a hash table on the
-  GPU: sums by part and supplier (8 million groups) are about 7 times as fast.
+  'off'` turns it off. Groups can be of many values: sums by 2 million parts are 6 to 8 times as fast, by a date and
+  a line number 4 times. Keys of wide ranges, such as sparse `BIGINT` ids or two ids together, go into a hash table on the
+  GPU: sums by part and supplier (8 million groups) are about 4 times as fast.
 - On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
   as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
   processor there.
