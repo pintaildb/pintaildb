@@ -47,9 +47,14 @@ struct WorkerProcess(Child);
 
 impl WorkerProcess {
     fn start(coordinator: SocketAddr, security: &SecurityOptions, more: &[&str]) -> Self {
+        Self::start_on(2, coordinator, security, more)
+    }
+
+    fn start_on(threads: usize, coordinator: SocketAddr, security: &SecurityOptions, more: &[&str]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pintaildb-server"));
         command
-            .args(["worker", "--threads", "2", "--coordinator", &coordinator.to_string()])
+            .args(["worker", "--threads", &threads.to_string()])
+            .args(["--coordinator", &coordinator.to_string()])
             .args(more)
             .env("PINTAILDB_CLUSTER_SECRET", &security.secret)
             // a worker uses no credentials of its own; these would show if it did
@@ -160,6 +165,39 @@ fn run(connection: &mut Connection, sql: &str) -> pintaildb::Result<Vec<Vec<Stri
 
 fn distributed(connection: &mut Connection, sql: &str) -> pintaildb::Result<Vec<Vec<String>>> {
     with_forced_partitions(Some(3), || run(connection, sql))
+}
+
+/// Each copy of a split scan reads its own share of the row groups, on however many threads its worker runs: one that
+/// read all of them on one thread would count rows that others count too.
+#[test]
+fn workers_of_different_threads_read_each_row_once() {
+    let security = plain(&secret());
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+    let _processes: Vec<WorkerProcess> = [1, 4, 1]
+        .into_iter()
+        .map(|threads| WorkerProcess::start_on(threads, cluster.address(), &security, &[]))
+        .collect();
+    assert!(cluster.wait_for_workers(3, Duration::from_secs(60)));
+    let mut connection = connection(&cluster);
+    let file = std::env::temp_dir().join(format!("pintaildb-cluster-threads-{}.parquet", std::process::id()));
+    let at = file.display();
+    let fill = "SELECT i, i % 7 AS g FROM range(100000) r(i)";
+    connection
+        .query(&format!("COPY ({fill}) TO '{at}' (ROW_GROUP_SIZE 5000)"))
+        .unwrap();
+    let sql = format!("SELECT g, count(*), sum(i), min(i) FROM '{at}' GROUP BY g");
+    let expected = run(&mut connection, &sql).unwrap();
+    // with files read ahead and without, which hand out the row groups in different ways
+    for depth in [-1, 0] {
+        connection.query(&format!("SET read_ahead_depth = {depth}")).unwrap();
+        for copies in [2, 3, 5] {
+            let sent = cluster.fragments_sent();
+            let read = with_forced_partitions(Some(copies), || run(&mut connection, &sql)).unwrap();
+            assert_eq!(read, expected, "{copies} copies, read_ahead_depth {depth}");
+            assert!(cluster.fragments_sent() > sent);
+        }
+    }
+    std::fs::remove_file(&file).ok();
 }
 
 #[test]

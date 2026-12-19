@@ -259,9 +259,10 @@ pub(crate) fn create_scan_split(
 
 /// Partition `partition` of `partitions` of a scan: each copy of the region above the scan reads every
 /// `partitions`-th run of the scan's morsels, starting at its own, where its morsels are the same rows whoever reads
-/// them ([`PhysicalOperator::morsel_unit`]): a run is a row group, or the parts of one. Where they aren't, and where
-/// the scan runs on one thread, the first copy reads the whole scan and the others nothing. Every copy decides the
-/// same way, as they are copies of one plan.
+/// them ([`PhysicalOperator::morsel_unit`]): a run is a row group, or the parts of one. A scan that hands its morsels
+/// out in turn may give a share of them ([`PhysicalOperator::share_source`]). Where neither does, the first copy reads
+/// the whole scan and the others nothing. Every copy has to decide the same way, or rows would be read twice or not at
+/// all: so a copy that runs on one thread reads the same share as it would on more, one morsel after another.
 #[derive(Debug)]
 pub struct PhysicalScanSplit {
     scan: Box<dyn PhysicalOperator>,
@@ -270,9 +271,40 @@ pub struct PhysicalScanSplit {
 }
 
 /// What the threads of a [`PhysicalScanSplit`] share: the scan's, and the scan's morsel of each of its own.
-struct SharedScanSplit {
-    scan: SharedSourceState,
-    morsels: Vec<usize>,
+enum SharedScanSplit {
+    Morsels {
+        scan: SharedSourceState,
+        morsels: Vec<usize>,
+    },
+    /// the scan could not say what this copy's share is: its error, which the first morsel gives
+    Failed(pintaildb_common::Error),
+}
+
+/// Where a copy of a [`PhysicalScanSplit`] that runs on one thread is in its rows.
+enum SerialScanSplit {
+    /// in its share: the next of its morsels, of how many, and the chunks of the one before not handed on yet
+    Share {
+        shared: SharedSourceState,
+        next: usize,
+        count: usize,
+        chunks: std::collections::VecDeque<DataChunk>,
+    },
+    /// in the scan that cannot be split, which the first copy reads
+    Whole(SourceState),
+    Nothing,
+}
+
+impl PhysicalScanSplit {
+    /// The runs of the scan's own morsels that are this copy's, where its morsels are the same whoever reads them.
+    fn morsels(&self) -> Option<(SharedSourceState, usize)> {
+        let (scan, count) = self.scan.parallel_source()?;
+        let unit = self.scan.morsel_unit(&scan)?.max(1);
+        let morsels: Vec<usize> = (0..count)
+            .filter(|morsel| (morsel / unit) % self.partitions == self.partition)
+            .collect();
+        let count = morsels.len();
+        Some((Box::new(SharedScanSplit::Morsels { scan, morsels }), count))
+    }
 }
 
 impl PhysicalOperator for PhysicalScanSplit {
@@ -291,15 +323,38 @@ impl PhysicalOperator for PhysicalScanSplit {
     fn is_source(&self) -> bool {
         true
     }
-    /// The scan's state for the first copy; none for the others, which read nothing.
     fn source_state(&self) -> SourceState {
-        Box::new((self.partition == 0).then(|| self.scan.source_state()))
+        Box::new(match self.parallel_source() {
+            Some((shared, count)) => SerialScanSplit::Share {
+                shared,
+                next: 0,
+                count,
+                chunks: std::collections::VecDeque::new(),
+            },
+            None if self.partition == 0 => SerialScanSplit::Whole(self.scan.source_state()),
+            None => SerialScanSplit::Nothing,
+        })
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        let state = state.downcast_mut::<Option<SourceState>>().expect("scan split state");
-        match state {
-            Some(scan) => self.scan.get_data(scan),
-            None => Ok(None),
+        match state.downcast_mut::<SerialScanSplit>().expect("scan split state") {
+            SerialScanSplit::Share {
+                shared,
+                next,
+                count,
+                chunks,
+            } => {
+                while chunks.is_empty() && *next < *count {
+                    let index = *next;
+                    *next += 1;
+                    self.parallel_chunks(shared, index, &mut |chunk| {
+                        chunks.push_back(chunk);
+                        Ok(())
+                    })?;
+                }
+                Ok(chunks.pop_front())
+            }
+            SerialScanSplit::Whole(scan) => self.scan.get_data(scan),
+            SerialScanSplit::Nothing => Ok(None),
         }
     }
     fn push_data(
@@ -307,20 +362,30 @@ impl PhysicalOperator for PhysicalScanSplit {
         state: &mut SourceState,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Option<Result<bool>> {
-        let state = state.downcast_mut::<Option<SourceState>>().expect("scan split state");
-        match state {
-            Some(scan) => self.scan.push_data(scan, emit),
-            None => Some(Ok(false)),
+        match state.downcast_mut::<SerialScanSplit>().expect("scan split state") {
+            SerialScanSplit::Share {
+                shared, next, count, ..
+            } => {
+                if *next >= *count {
+                    return Some(Ok(false));
+                }
+                let index = *next;
+                *next += 1;
+                Some(self.parallel_chunks(shared, index, emit).map(|()| *next < *count))
+            }
+            SerialScanSplit::Whole(scan) => self.scan.push_data(scan, emit),
+            SerialScanSplit::Nothing => Some(Ok(false)),
         }
     }
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
-        let (scan, count) = self.scan.parallel_source()?;
-        let unit = self.scan.morsel_unit(&scan)?.max(1);
-        let morsels: Vec<usize> = (0..count)
-            .filter(|morsel| (morsel / unit) % self.partitions == self.partition)
-            .collect();
-        let count = morsels.len();
-        Some((Box::new(SharedScanSplit { scan, morsels }), count))
+        match self.scan.share_source(self.partition, self.partitions) {
+            Ok(Some((scan, count))) => {
+                let morsels = (0..count).collect();
+                Some((Box::new(SharedScanSplit::Morsels { scan, morsels }), count))
+            }
+            Ok(None) => self.morsels(),
+            Err(error) => Some((Box::new(SharedScanSplit::Failed(error)), 1)),
+        }
     }
     fn morsel_unit(&self, _state: &SharedSourceState) -> Option<usize> {
         Some(1)
@@ -331,8 +396,10 @@ impl PhysicalOperator for PhysicalScanSplit {
         index: usize,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
-        let state: &SharedScanSplit = state.downcast_ref().expect("scan split shared state");
-        self.scan.parallel_chunks(&state.scan, state.morsels[index], emit)
+        match state.downcast_ref().expect("scan split shared state") {
+            SharedScanSplit::Morsels { scan, morsels } => self.scan.parallel_chunks(scan, morsels[index], emit),
+            SharedScanSplit::Failed(error) => Err(error.clone()),
+        }
     }
     fn rows_read(&self) -> Option<u64> {
         self.scan.rows_read()
