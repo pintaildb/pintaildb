@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn written_integers_are_those_displayed() {
         let powers = (0..20).map(|power| 10u64.pow(power));
-        let around = powers.flat_map(|power| [power - 1, power, power + 1, power * 9 / 8]);
+        let around = powers.flat_map(|power| [power - 1, power, power + 1, power + power / 8]);
         // one array for all, as a vector's are written
         let mut out = [0u8; 20];
         for value in around.chain([u64::MAX, u64::MAX - 1, i64::MAX as u64, i64::MIN as u64]) {

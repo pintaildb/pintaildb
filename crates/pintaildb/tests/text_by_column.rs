@@ -37,17 +37,12 @@ fn texts_put_together_by_column_are_those_by_row() {
             "concat_ws(', ', s, texts, l, i)",
             "array_to_string([s] || coalesce(texts, []) || [l, i::VARCHAR], ', ')",
         ),
-        ("concat_ws(l, s, '', i)", "array_to_string([s, '', i::VARCHAR], l)"),
+        ("concat_ws(l, s, '', i)", "coalesce(s || l, '') || l || i"),
         ("concat_ws('-', 'a', NULL, ['b', NULL, 'c'])", "'a-b-c'"),
         ("concat_ws(',', NULL, NULL)", "''"),
     ];
     for (function, other) in same {
         for filter in ["true", "i % 3 = 1", "i = 4321", "s IS NULL"] {
-            // the separator `l` may be NULL, which makes a NULL where `array_to_string` takes a comma
-            let other = match function.starts_with("concat_ws(l") {
-                true => format!("CASE WHEN l IS NOT NULL THEN {other} END"),
-                false => other.to_string(),
-            };
             let sql = format!("SELECT count(*) FROM t WHERE {filter} AND {function} IS DISTINCT FROM {other}");
             assert_eq!(count(&mut connection, &sql), "0", "{sql}");
         }

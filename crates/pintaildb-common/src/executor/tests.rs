@@ -442,12 +442,12 @@ fn strings_put_together_by_row() {
     for text in &texts {
         let constant = Vector::constant(&value(text));
         concat_str(&constant, &flat, &mut result, count);
-        for row in 0..count {
-            assert_eq!(result.get_value(row), both(text, &texts[row]));
+        for (row, other) in texts.iter().enumerate() {
+            assert_eq!(result.get_value(row), both(text, other));
         }
         concat_str(&flat, &constant, &mut result, count);
-        for row in 0..count {
-            assert_eq!(result.get_value(row), both(&texts[row], text));
+        for (row, other) in texts.iter().enumerate() {
+            assert_eq!(result.get_value(row), both(other, text));
         }
         concat_str(&constant, &constant, &mut result, count);
         assert_eq!(result.vector_type(), VectorType::Constant);
