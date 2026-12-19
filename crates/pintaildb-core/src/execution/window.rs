@@ -52,25 +52,61 @@ pub struct PhysicalWindow {
 #[derive(Debug)]
 struct Output {
     order: Arc<Sorted>,
-    /// the columns of the input, by row
-    input: Vec<Vector>,
+    input: Input,
     /// the results of each window by its positions, and where its order is another one, the position of each row
     results: Vec<(Vector, Option<Vec<u32>>)>,
 }
 
+/// The rows of the input of a window.
+#[derive(Debug)]
+enum Input {
+    /// its columns, by row
+    Columns(Vec<Vector>),
+    /// the rows as they came, which is their order, and the position of the first of each chunk
+    Chunks(Arc<Vec<DataChunk>>, Vec<usize>),
+}
+
 impl Output {
+    /// How many vectors of rows there are.
+    fn batches(&self) -> usize {
+        match &self.input {
+            Input::Columns(_) => self.order.rows.len().div_ceil(STANDARD_VECTOR_SIZE),
+            Input::Chunks(chunks, _) => chunks.len(),
+        }
+    }
+
     /// The vector of rows at `batch`, which share the columns; `None` past the last.
     fn chunk(&self, batch: usize) -> Option<DataChunk> {
-        let rows = self.order.rows.chunks(STANDARD_VECTOR_SIZE).nth(batch)?;
-        let first = (batch * STANDARD_VECTOR_SIZE) as u32;
+        if batch >= self.batches() {
+            return None;
+        }
+        let first = match &self.input {
+            Input::Columns(_) => batch * STANDARD_VECTOR_SIZE,
+            Input::Chunks(_, starts) => starts[batch],
+        };
+        let count = match &self.input {
+            Input::Columns(_) => STANDARD_VECTOR_SIZE.min(self.order.rows.len() - first),
+            Input::Chunks(chunks, _) => chunks[batch].len(),
+        };
+        let rows = &self.order.rows[first..first + count];
         let sliced = |column: &Vector, sel: &SelectionVector| {
             let mut column = column.clone();
-            column.slice(sel, rows.len());
+            column.slice(sel, count);
             column
         };
-        let sel = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
-        let mut columns: Vec<Vector> = self.input.iter().map(|column| sliced(column, &sel)).collect();
-        let in_order = SelectionVector::from_vec((first..first + rows.len() as u32).collect());
+        let mut columns: Vec<Vector> = match &self.input {
+            Input::Columns(columns) => {
+                let sel = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
+                columns.iter().map(|column| sliced(column, &sel)).collect()
+            }
+            Input::Chunks(chunks, _) => {
+                let chunk = &chunks[batch];
+                (0..chunk.column_count())
+                    .map(|column| chunk.column(column).clone())
+                    .collect()
+            }
+        };
+        let in_order = SelectionVector::from_vec((first as u32..(first + count) as u32).collect());
         for (result, positions) in &self.results {
             columns.push(match positions {
                 Some(positions) => {
@@ -80,7 +116,7 @@ impl Output {
                 None => sliced(result, &in_order),
             });
         }
-        Some(DataChunk::from_columns(columns, rows.len()))
+        Some(DataChunk::from_columns(columns, count))
     }
 }
 
@@ -422,18 +458,27 @@ impl PhysicalOperator for PhysicalWindow {
         let first_order = first_order.expect("a window operator has windows");
         // the columns of the input, then the results
         let width = self.types.len() - self.windows.len();
-        let mut columns = Vec::with_capacity(self.types.len());
-        for (column, ty) in self.types.iter().enumerate() {
-            let pieces = match column.checked_sub(width) {
-                None => chunks
+        let input = if first_order.in_order && !chunks.iter().any(|chunk| chunk.len() == 0) {
+            let mut starts = Vec::with_capacity(chunks.len());
+            let mut first = 0;
+            for chunk in chunks.iter() {
+                starts.push(first);
+                first += chunk.len();
+            }
+            Input::Chunks(chunks.clone(), starts)
+        } else {
+            let columns = self.types[..width].iter().enumerate().map(|(column, ty)| {
+                let pieces = chunks
                     .iter()
                     .map(|chunk| (chunk.column(column).clone(), chunk.len()))
-                    .collect(),
-                Some(window) => std::mem::take(&mut results[window].1),
-            };
-            columns.push(joined(ty, pieces, count, threads)?);
-        }
-        let evaluated = columns.split_off(width);
+                    .collect();
+                joined(ty, pieces, count, threads)
+            });
+            Input::Columns(columns.collect::<Result<_>>()?)
+        };
+        let evaluated = (results.iter_mut().zip(&self.windows))
+            .map(|((_, pieces), window)| joined(&window.return_type, std::mem::take(pieces), count, threads))
+            .collect::<Result<Vec<Vector>>>()?;
         let results = evaluated
             .into_iter()
             .zip(results)
@@ -450,7 +495,7 @@ impl PhysicalOperator for PhysicalWindow {
             .collect();
         *self.output.lock() = Some(Arc::new(Output {
             order: first_order,
-            input: columns,
+            input,
             results,
         }));
         // the columns of the output keep the strings they share with it
@@ -473,7 +518,7 @@ impl PhysicalOperator for PhysicalWindow {
     /// The rows in their order, some vectors a morsel.
     fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
         let output = self.output.lock().clone()?;
-        let morsels = output.order.rows.len().div_ceil(OUTPUT_MORSEL * STANDARD_VECTOR_SIZE);
+        let morsels = output.batches().div_ceil(OUTPUT_MORSEL);
         (morsels > 1).then(|| (Box::new(output) as SharedSourceState, morsels))
     }
     fn parallel_chunks(
@@ -705,8 +750,25 @@ struct Part {
     range: Range<usize>,
     /// where each partition is
     partitions: Vec<(usize, usize)>,
-    /// the first and the end of the peers of each position
-    peers: Vec<(usize, usize)>,
+    peers: Peers,
+}
+
+/// The first and the end of the peers of each position of a part.
+#[derive(Debug)]
+enum Peers {
+    /// each row is its only one
+    Each,
+    Of(Vec<(usize, usize)>),
+}
+
+impl Peers {
+    #[inline]
+    fn at(&self, position: usize) -> (usize, usize) {
+        match self {
+            Self::Each => (position, position + 1),
+            Self::Of(peers) => peers[position],
+        }
+    }
 }
 
 thread_local! {
@@ -905,7 +967,7 @@ impl Sorted {
             Ok(Part {
                 range,
                 partitions,
-                peers,
+                peers: Peers::Of(peers),
             })
         })?;
         Ok(Self {
@@ -1137,7 +1199,7 @@ struct Evaluation<'a> {
     /// by row
     order_keys: &'a SortKeys,
     partitions: &'a [(usize, usize)],
-    peers: &'a [(usize, usize)],
+    peers: &'a Peers,
     /// by child, by position, as [`Inputs::children`]
     children: Vec<Vec<Value>>,
     /// [`Inputs::input`], by position: partitions share it, so it is built once
@@ -1315,6 +1377,25 @@ impl<'a> Evaluation<'a> {
                 return Ok(result);
             }
         }
+        if !framed
+            && matches!(
+                self.window.function,
+                WindowFunction::RowNumber
+                    | WindowFunction::Rank
+                    | WindowFunction::PercentRank
+                    | WindowFunction::CumeDist
+            )
+        {
+            return self.per_range(|range| {
+                let (first, count) = (range.start, range.len());
+                let mut column = Results::new(self.window, count).column;
+                for (begin, end, positions) in self.partitions_in(range) {
+                    let places = positions.start - first..positions.end - first;
+                    self.rank_rows(begin, end, positions, &mut column, places);
+                }
+                Ok((column, count))
+            });
+        }
         if self.splits() {
             let compares = self.window.distinct || self.extreme();
             if self.window.aggregate.is_some() && self.input.is_some() && compares {
@@ -1369,7 +1450,7 @@ impl<'a> Evaluation<'a> {
                 let (next, frame_end) = match window.end {
                     WindowBoundary::CurrentRowRows => (at + 1, at + 1),
                     WindowBoundary::UnboundedFollowing => (end, end),
-                    _ => (self.peers[at].1, self.peers[at].1),
+                    _ => (self.peers.at(at).1, self.peers.at(at).1),
                 };
                 for (position, &value) in (seen..frame_end).zip(&data[seen..frame_end]) {
                     check_at(position)?;
@@ -1407,8 +1488,8 @@ impl<'a> Evaluation<'a> {
         let mut groups = Vec::new();
         let mut at = begin;
         while at < end {
-            groups.push(self.peers[at]);
-            at = self.peers[at].1;
+            groups.push(self.peers.at(at));
+            at = self.peers.at(at).1;
         }
         groups
     }
@@ -1436,7 +1517,7 @@ impl<'a> Evaluation<'a> {
         let mut group = groups.partition_point(|group| group.1 <= positions.start);
         for (frame, position) in frames.iter_mut().zip(positions) {
             check_at(position)?;
-            let peers = self.peers[position];
+            let peers = self.peers.at(position);
             if groups.get(group).is_some_and(|group| peers.0 >= group.1) {
                 group += 1;
             }
@@ -1566,7 +1647,7 @@ impl<'a> Evaluation<'a> {
         if begin >= end {
             return parts;
         }
-        let peers = self.peers[position];
+        let peers = self.peers.at(position);
         let mut cut = |from: usize, to: usize| parts.push((from.clamp(begin, end), to.clamp(begin, end)));
         match self.window.exclude {
             WindowExclude::NoOther => cut(begin, end),
@@ -1631,14 +1712,6 @@ impl<'a> Evaluation<'a> {
                 }
                 Ok(())
             }
-            RowNumber => {
-                let out = &mut result.column.data_mut::<i64>()[begin..end];
-                for (index, slot) in out.iter_mut().enumerate() {
-                    *slot = index as i64 + 1;
-                }
-                result.len = end;
-                Ok(())
-            }
             Ntile => {
                 for position in positions {
                     check_at(position)?;
@@ -1646,25 +1719,17 @@ impl<'a> Evaluation<'a> {
                 }
                 Ok(())
             }
-            Rank | DenseRank => {
+            DenseRank => {
                 let out = &mut result.column.data_mut::<i64>()[begin..end];
                 for (index, &(from, to)) in groups.iter().enumerate() {
-                    let rank = if window.function == Rank { from - begin } else { index };
-                    out[from - begin..to - begin].fill(rank as i64 + 1);
+                    out[from - begin..to - begin].fill(index as i64 + 1);
                 }
                 result.len = end;
                 Ok(())
             }
-            PercentRank | CumeDist => {
-                let count = end - begin;
-                let out = &mut result.column.data_mut::<f64>()[begin..end];
-                for &(from, to) in groups {
-                    out[from - begin..to - begin].fill(match window.function {
-                        CumeDist => (to - begin) as f64 / count as f64,
-                        _ if count > 1 => (from - begin) as f64 / (count - 1) as f64,
-                        _ => 0.0,
-                    });
-                }
+            RowNumber | Rank | PercentRank | CumeDist => {
+                // their frames had to be looked at, for the errors of offsets
+                self.rank_rows(begin, end, begin..end, &mut result.column, begin..end);
                 result.len = end;
                 Ok(())
             }
@@ -1692,6 +1757,36 @@ impl<'a> Evaluation<'a> {
                     result.push(&row.map_or_else(null, |row| input.get_value(*row)))?;
                 }
                 Ok(())
+            }
+        }
+    }
+
+    /// Writes the numbers or ranks of the `positions` of a partition to the `places` of `column`.
+    fn rank_rows(&self, begin: usize, end: usize, positions: Range<usize>, column: &mut Vector, places: Range<usize>) {
+        let count = end - begin;
+        match self.window.function {
+            WindowFunction::RowNumber => {
+                let out = &mut column.data_mut::<i64>()[places];
+                for (number, position) in out.iter_mut().zip(positions) {
+                    *number = (position - begin) as i64 + 1;
+                }
+            }
+            WindowFunction::Rank => {
+                let out = &mut column.data_mut::<i64>()[places];
+                for (rank, position) in out.iter_mut().zip(positions) {
+                    *rank = (self.peers.at(position).0 - begin) as i64 + 1;
+                }
+            }
+            function => {
+                let out = &mut column.data_mut::<f64>()[places];
+                for (rank, position) in out.iter_mut().zip(positions) {
+                    let (from, to) = self.peers.at(position);
+                    *rank = match function {
+                        WindowFunction::CumeDist => (to - begin) as f64 / count as f64,
+                        _ if count > 1 => (from - begin) as f64 / (count - 1) as f64,
+                        _ => 0.0,
+                    };
+                }
             }
         }
     }

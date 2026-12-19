@@ -636,7 +636,10 @@ impl Evaluation<'_> {
         // C++ folds what is left of the part left out and what is right of it apart
         let (from, to) = match exclude {
             WindowExclude::CurrentRow => (row, row + 1),
-            _ => (self.peers[begin + row].0 - begin, self.peers[begin + row].1 - begin),
+            _ => {
+                let (from, to) = self.peers.at(begin + row);
+                (from - begin, to - begin)
+            }
         };
         let cut = |at: usize| at.clamp(frame.0, frame.1);
         let own = (exclude == WindowExclude::Ties && (frame.0..frame.1).contains(&row)).then_some(row);

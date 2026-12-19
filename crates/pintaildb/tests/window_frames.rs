@@ -269,7 +269,7 @@ fn rows_in_order_give_the_results_of_sorted_ones() {
             ("rises", "i"),
             ("falls", "-i"),
             ("ties", "i // 3"),
-            ("late", "CASE WHEN i = 19000 THEN 5 ELSE i END"),
+            ("late", "CASE WHEN i = 19000 THEN -1 ELSE i END"),
             ("nulls", "CASE WHEN i < 19999 THEN i END"),
             ("dates", "DATE '2000-01-01' + i::INTEGER"),
             ("doubles", "i / 2"),
@@ -284,7 +284,9 @@ fn rows_in_order_give_the_results_of_sorted_ones() {
                 ("count(n)", "ROWS BETWEEN 20 PRECEDING AND 3 FOLLOWING"),
                 ("first_value(n)", "ROWS BETWEEN 20 PRECEDING AND 3 FOLLOWING"),
                 ("sum(n)", "GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING"),
+                ("row_number()", ""),
                 ("rank()", ""),
+                ("cume_dist()", ""),
             ] {
                 for partition in ["", "PARTITION BY p "] {
                     let nulls_first: &[&str] = if name == "nulls" { &[" NULLS FIRST"] } else { &[] };

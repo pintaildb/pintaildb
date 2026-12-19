@@ -2,7 +2,7 @@
 //! and no keys to sort by.
 
 use super::frame_index::written;
-use super::{Part, Sorted, per_chunk};
+use super::{Part, Peers, Sorted, per_chunk};
 use crate::function::aggregates::ordered_as_stored;
 use crate::planner::expression::{BoundExprKind, BoundWindow};
 use pintaildb_common::Result;
@@ -52,10 +52,6 @@ pub(super) fn sorted(
         rows.iter_mut().zip(range).for_each(|(row, position)| *row = position);
         Ok(())
     })?;
-    let peers = written(count, threads, |range, peers: &mut [(usize, usize)]| {
-        (peers.iter_mut().zip(range)).for_each(|(peers, position)| *peers = (position, position + 1));
-        Ok(())
-    })?;
     Ok(Some(Sorted {
         rows,
         in_order: true,
@@ -63,7 +59,7 @@ pub(super) fn sorted(
         parts: vec![Part {
             range: 0..count,
             partitions: vec![(0, count)],
-            peers,
+            peers: Peers::Each,
         }],
     }))
 }
