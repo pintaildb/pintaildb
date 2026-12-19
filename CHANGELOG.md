@@ -556,6 +556,9 @@
 
 ### Fixes
 
+- `SET`, `RESET` and `PRAGMA name = value` on a connection no longer wait while another connection's streamed result is
+  open. A program that read two results in turn, with `SET threads` on the second connection, could wait forever: the
+  `SET` waited for the first result to be read to its end.
 - A filter on a table in a database file no longer loses rows that pass it. A scan skips vectors by the statistics of
   the file's segments, and went wrong in four ways. `UPDATE`, `DELETE` and Top-N queries use the same scan, so an
   `UPDATE` or `DELETE` with such a filter left out rows too. The files themselves were right.
