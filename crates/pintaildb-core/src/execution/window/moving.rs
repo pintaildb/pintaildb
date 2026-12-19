@@ -4,7 +4,9 @@
 //! Frames that go on from the one before by the rows that enter and leave, where EXCLUDE takes some out of their
 //! middle: those are a hole that moves along.
 
+use super::Work;
 use super::distinct::Occurrences;
+use pintaildb_common::Result;
 
 /// No position, or no kind of value.
 const NONE: u32 = u32::MAX;
@@ -26,6 +28,7 @@ pub(super) struct Moving<R> {
     hole: (usize, usize),
     /// the row of the hole that is there nevertheless
     kept: Option<usize>,
+    work: Work,
 }
 
 impl<R: Rows> Moving<R> {
@@ -35,6 +38,7 @@ impl<R: Rows> Moving<R> {
             frame: (0, 0),
             hole: (0, 0),
             kept: None,
+            work: Work::default(),
         }
     }
 
@@ -65,7 +69,15 @@ impl<R: Rows> Moving<R> {
     }
 
     /// Goes on to `frame` without `hole`, but with its row `keep`.
-    pub fn go_to(&mut self, frame: (usize, usize), hole: (usize, usize), keep: Option<usize>) {
+    pub fn go_to(&mut self, frame: (usize, usize), hole: (usize, usize), keep: Option<usize>) -> Result<()> {
+        // at least as many rows as enter and leave: a frame may be far from the one before
+        let moved = frame.0.abs_diff(self.frame.0) + frame.1.abs_diff(self.frame.1);
+        let holes = if hole == self.hole {
+            0
+        } else {
+            (hole.1 - hole.0) + (self.hole.1 - self.hole.0)
+        };
+        self.work.add(moved + holes)?;
         if let Some(kept) = self.kept.take() {
             self.rows.remove(kept);
         }
@@ -74,7 +86,7 @@ impl<R: Rows> Moving<R> {
             (self.frame.0..self.frame.1).for_each(|position| self.set(position, false));
             self.frame = (frame.0, frame.0);
             if empty {
-                return;
+                return Ok(());
             }
         }
         // with the hole that takes fewer rows in or out
@@ -99,6 +111,7 @@ impl<R: Rows> Moving<R> {
             self.rows.add(keep);
             self.kept = Some(keep);
         }
+        Ok(())
     }
 }
 

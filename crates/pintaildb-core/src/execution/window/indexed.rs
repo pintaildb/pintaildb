@@ -8,7 +8,9 @@ use super::columns::with_fixed;
 use super::distinct::{DistinctTree, Occurrences, Sliding};
 use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written};
 use super::moving::{DistinctSum, Kinds, Mode, Moving};
-use super::{Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile, rows_of};
+use super::{
+    CHECK_EVERY, COMPARED, Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile, rows_of, sort_by_runs,
+};
 use crate::execution::{interrupt, workers};
 use crate::function::aggregates::{
     AggregateFunction, AggregateKind, AggregateState, ordered_as_stored, value_key_buffer,
@@ -27,7 +29,7 @@ use pintaildb_parser::ast::WindowExclude;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 /// No position.
 const NONE: u32 = u32::MAX;
@@ -401,9 +403,27 @@ impl Ranked {
         // no two are equal, so any sort gives this order
         let compare = |&a: &u32, &b: &u32| compare(a as usize, b as usize).then(a.cmp(&b));
         if threads < 2 {
-            order.sort_unstable_by(compare);
-        } else {
+            sort_by_runs(&mut order, 1 << 20, compare)?;
+        } else if order.len() < 1 << 20 {
             workers::install(|| order.par_sort_unstable_by(compare));
+        } else {
+            // a sort can't be left half way: once the query is stopped, all are equal, which ends it soon
+            let (state, stopped) = (interrupt::state(), AtomicBool::new(false));
+            workers::install(|| {
+                order.par_sort_unstable_by(|a, b| {
+                    let compared = COMPARED.get().wrapping_add(1);
+                    COMPARED.set(compared);
+                    if compared.is_multiple_of(CHECK_EVERY)
+                        && interrupt::with_state(state.clone(), interrupt::check).is_err()
+                    {
+                        stopped.store(true, Relaxed);
+                    }
+                    if stopped.load(Relaxed) {
+                        return Ordering::Equal;
+                    }
+                    compare(a, b)
+                })
+            });
         }
         interrupt::check()?;
         let place_of: Vec<AtomicU32> = (0..count).map(|_| AtomicU32::new(0)).collect();
@@ -625,7 +645,7 @@ impl Evaluation<'_> {
                         sum += sums.sum(places);
                         count += (places.1 - places.0) as u64;
                     }
-                    (sum, count)
+                    Ok((sum, count))
                 };
                 self.summed(function, frames, &self.ranges(), || &sum_at).map(Some)
             }
@@ -708,7 +728,7 @@ impl Evaluation<'_> {
 
     /// The results of a sum, average or count from the sum and the number of the values of each frame. What `start`
     /// gives is asked for those of the positions of one of the `ranges`, one after another.
-    fn summed<F: FnMut(usize) -> (i128, u64)>(
+    fn summed<F: FnMut(usize) -> Result<(i128, u64)>>(
         &self,
         function: &AggregateFunction,
         frames: Frames,
@@ -732,7 +752,7 @@ impl Evaluation<'_> {
                 let mut result = Results::new(window, count);
                 for position in range {
                     check_at(position)?;
-                    let (sum, values) = sum_at(position);
+                    let (sum, values) = sum_at(position)?;
                     let state = match function.kind {
                         Count => AggregateState::Count(values as i64),
                         _ => self.integer_sum(function, frames, position, sum, values)?,
@@ -746,7 +766,7 @@ impl Evaluation<'_> {
             let mut nulls = Vec::new();
             for (at, (result, position)) in column.data_mut::<i128>().iter_mut().zip(range).enumerate() {
                 check_at(position)?;
-                let (sum, values) = sum_at(position);
+                let (sum, values) = sum_at(position)?;
                 *result = sum;
                 if values == 0 {
                     nulls.push(at);
@@ -953,7 +973,7 @@ impl Evaluation<'_> {
                 .map(|position| {
                     check_at(position)?;
                     let (hole, keep) = self.hole(position);
-                    moving.go_to(frames[position], hole, keep);
+                    moving.go_to(frames[position], hole, keep)?;
                     Ok(moving.rows.first().map_or(NONE, |first| first as u32))
                 })
                 .collect::<Result<Vec<u32>>>()?;
@@ -980,8 +1000,8 @@ impl Evaluation<'_> {
                     let mut moving = Moving::new(DistinctSum::new(&kinds, $value));
                     move |position| {
                         let (hole, keep) = self.hole(position);
-                        moving.go_to(frames[position], hole, keep);
-                        (moving.rows.sum, moving.rows.count)
+                        moving.go_to(frames[position], hole, keep)?;
+                        Ok((moving.rows.sum, moving.rows.count))
                     }
                 })
                 .map(Some)
@@ -1076,15 +1096,16 @@ impl Evaluation<'_> {
         })?;
         if !input.validity().all_valid() {
             let valid = input.validity();
-            let mut at = 0;
+            let (mut at, mut work) = (0, Work::default());
             for position in 0..count {
-                check_at(position)?;
+                let begin = at;
                 for &(from, end) in parts(position).iter() {
                     child
                         .validity_mut()
                         .set_range(at, end - from, |row| valid.is_valid(from + row));
                     at += end - from;
                 }
+                work.add(at - begin)?;
             }
         }
         let empty = (0..count).filter(|&position| ends[position] == if position == 0 { 0 } else { ends[position - 1] });
@@ -1100,15 +1121,17 @@ impl Evaluation<'_> {
         let count = self.rows.len();
         let plain = window.filter.is_none() && self.arg_keys.is_none() && keys.is_none();
         // the rows of a frame, as ranges of those that follow each other
-        let each = |position: usize, add: &mut dyn FnMut(usize, usize)| {
+        let each = |position: usize, add: &mut dyn FnMut(usize, usize)| -> Result<()> {
             if plain {
                 let parts = self.sub_frames(frames[position], position);
-                return parts.iter().for_each(|&(from, to)| add(from, to));
+                parts.iter().for_each(|&(from, to)| add(from, to));
+                return Ok(());
             }
             let mut rows = Vec::new();
-            self.aggregated_rows(frames[position], position, keys, &mut rows);
+            self.aggregated_rows(frames[position], position, keys, &mut rows)?;
             rows.chunk_by(|a, b| a.0 + 1 == b.0)
                 .for_each(|rows| add(rows[0].0, rows[rows.len() - 1].0 + 1));
+            Ok(())
         };
         if function.kind == AggregateKind::List {
             if window.return_type != LogicalType::list(input.logical_type().clone()) {
@@ -1132,7 +1155,7 @@ impl Evaluation<'_> {
                             let child = column.list_child_mut();
                             child.copy_range_from(input, from, to - from, size, StringCopy::Reference);
                             size += to - from;
-                        });
+                        })?;
                         work.add(size - begin)?;
                         let entry = ListEntry::new(begin as u64, (size - begin) as u64);
                         column.data_mut::<ListEntry>()[index] = entry;
@@ -1216,8 +1239,9 @@ impl Evaluation<'_> {
                         }
                         bytes.extend_from_slice(texts.str_at(row));
                     }
-                });
-                work.add((bytes.len() - before) / 8)?;
+                })?;
+                let frame = frames[position];
+                work.add((bytes.len() - before) / 8 + frame.1.saturating_sub(frame.0))?;
                 ends.push(bytes.len());
                 if first {
                     nulls.push(index);
@@ -1319,7 +1343,7 @@ impl Evaluation<'_> {
             let sums = PrefixSums::new(usable.len(), self.threads, |place| value(usable.position(place)))?;
             let sum_at = |position: usize| {
                 let places = usable.places(frames[position]);
-                (sums.sum(places), (places.1 - places.0) as u64)
+                Ok((sums.sum(places), (places.1 - places.0) as u64))
             };
             return self.summed(function, frames, &ranges, || &sum_at);
         }
@@ -1327,14 +1351,14 @@ impl Evaluation<'_> {
             let ranges = self.moving_ranges(frames);
             return self.summed(function, frames, &ranges, || {
                 let mut sliding = Sliding::new(&occurrences, value);
-                move |position| sliding.at(frames[position])
+                move |position| Ok(sliding.at(frames[position]))
             });
         }
         let usable = self.usable_mask(true);
         let value = |position: usize| usable[position].then(|| value(position));
         let previous = |position: usize| occurrences.before(position);
         let results = distinct_sums(usable.len(), frames, previous, value, check_at)?;
-        self.summed(function, frames, &ranges, || |position: usize| results[position])
+        self.summed(function, frames, &ranges, || |position: usize| Ok(results[position]))
     }
 
     /// A fold of the distinct values of each frame.

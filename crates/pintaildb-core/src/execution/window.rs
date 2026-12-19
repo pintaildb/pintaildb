@@ -621,6 +621,34 @@ fn check_at(row: usize) -> Result<()> {
     Ok(())
 }
 
+/// The query's interrupt, checked where the rows of a `frame` are gone through, whether they count or not: frames that
+/// are not checked are so short that [`check_at`] each position is enough.
+fn check_frame(frame: (usize, usize)) -> Result<()> {
+    if frame.1.saturating_sub(frame.0) >= CHECK_EVERY {
+        crate::execution::interrupt::check()?;
+    }
+    Ok(())
+}
+
+/// Sorts `entries` on this thread by runs of `run` entries and then puts these together, with checks of the query's
+/// interrupt in between: a sort that has started can't be left.
+fn sort_by_runs<T>(entries: &mut [T], run: usize, compare: impl Fn(&T, &T) -> std::cmp::Ordering) -> Result<()> {
+    for run in entries.chunks_mut(run) {
+        crate::execution::interrupt::check()?;
+        run.sort_unstable_by(&compare);
+    }
+    let mut width = run;
+    while width < entries.len() {
+        width *= 2;
+        for runs in entries.chunks_mut(width) {
+            crate::execution::interrupt::check()?;
+            // the stable sort finds the two runs and merges them
+            runs.sort_by(&compare);
+        }
+    }
+    Ok(())
+}
+
 fn invalid_input(message: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
 }
@@ -1156,7 +1184,7 @@ fn sort_entries<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize) 
     if threads > 1 {
         sort_by_ranges(entries, threads)?;
     } else {
-        entries.sort_unstable();
+        sort_by_runs(entries, 1 << 24, T::cmp)?;
     }
     Ok(false)
 }
@@ -1183,6 +1211,7 @@ fn sort_by_ranges<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize
     let morsels = morsels(count, threads, 1);
     let shared: &[T] = entries;
     let pieces: Vec<Vec<Vec<T>>> = workers::parts(threads, morsels.len(), |morsel| {
+        crate::execution::interrupt::check()?;
         let entries = &shared[morsels[morsel].clone()];
         let expected = entries.len() / ranges * 5 / 4;
         let mut pieces: Vec<Vec<T>> = (0..ranges).map(|_| Vec::with_capacity(expected)).collect();
@@ -1199,6 +1228,7 @@ fn sort_by_ranges<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize
         (places, rest) = rest.split_at_mut(len);
         let pieces = &pieces;
         tasks.push(move || {
+            crate::execution::interrupt::check()?;
             let mut at = 0;
             for piece in pieces.iter().map(|pieces| &pieces[range]) {
                 places[at..at + piece.len()].copy_from_slice(piece);
@@ -1990,7 +2020,8 @@ impl<'a> Evaluation<'a> {
     }
 
     /// The positions of a frame the function sees, in the order it sees them.
-    fn frame_rows(&self, frame: (usize, usize), position: usize, skip_nulls: bool) -> Vec<usize> {
+    fn frame_rows(&self, frame: (usize, usize), position: usize, skip_nulls: bool) -> Result<Vec<usize>> {
+        check_frame(frame)?;
         let is_null = |p: usize| match &self.input {
             Some(input) => !input.is_valid(p),
             None => self.children.first().is_some_and(|values| values[p].is_null()),
@@ -2004,7 +2035,7 @@ impl<'a> Evaluation<'a> {
         if let Some(keys) = &self.arg_keys {
             rows.sort_by(|a, b| keys[*a].cmp(&keys[*b]).then(a.cmp(b)));
         }
-        rows
+        Ok(rows)
     }
 
     /// Adds the results of the `positions` of a partition, which are all of it unless the function
@@ -2027,7 +2058,7 @@ impl<'a> Evaluation<'a> {
             RowNumber | Rank | PercentRank | CumeDist | Ntile if self.arg_keys.is_some() => {
                 let mut work = Work::default();
                 for (index, position) in positions.enumerate() {
-                    let rows = self.frame_rows(frames[index], position, false);
+                    let rows = self.frame_rows(frames[index], position, false)?;
                     work.add(rows.len())?;
                     result.push(&self.ranking_in_frame(position, &rows)?)?;
                 }
@@ -2064,7 +2095,7 @@ impl<'a> Evaluation<'a> {
             FirstValue | LastValue | NthValue => {
                 let mut work = Work::default();
                 for (index, position) in positions.enumerate() {
-                    let rows = self.frame_rows(frames[index], position, window.ignore_nulls);
+                    let rows = self.frame_rows(frames[index], position, window.ignore_nulls)?;
                     work.add(rows.len())?;
                     let row = match window.function {
                         FirstValue => rows.first(),
@@ -2183,7 +2214,7 @@ impl<'a> Evaluation<'a> {
             None => Value::null(window.return_type.clone()),
         };
         if let Some(keys) = &self.arg_keys {
-            let rows = self.frame_rows(frame, position, window.ignore_nulls);
+            let rows = self.frame_rows(frame, position, window.ignore_nulls)?;
             let own_key = (&keys[position], position);
             // the rows before this one, and if it isn't there, the place where it would go
             let own_row = rows.iter().filter(|r| (&keys[**r], **r) < own_key).count() as i128;
@@ -2206,6 +2237,10 @@ impl<'a> Evaluation<'a> {
         }
         let usable = |p: usize| self.filtered_in[p] && !(window.ignore_nulls && self.children[0][p].is_null());
         let mut remaining = forward.unsigned_abs();
+        if window.ignore_nulls || remaining >= CHECK_EVERY as u128 {
+            // it may be far to that row, from each row again
+            crate::execution::interrupt::check()?;
+        }
         let target = if forward > 0 {
             (position + 1..end).find(|p| {
                 if usable(*p) {
@@ -2232,13 +2267,14 @@ impl<'a> Evaluation<'a> {
         position: usize,
         keys: Option<&SortKeys>,
         rows: &mut Vec<(usize, usize)>,
-    ) {
-        rows.extend(self.frame_rows(frame, position, false).into_iter().map(|p| (p, 0)));
+    ) -> Result<()> {
+        rows.extend(self.frame_rows(frame, position, false)?.into_iter().map(|p| (p, 0)));
         if let Some(keys) = keys.filter(|_| self.window.distinct) {
             let mut seen = HashSet::new();
             // NULL is a value too: those that don't take any leave it out themselves
             rows.retain(|(p, _)| seen.insert(&keys[*p]));
         }
+        Ok(())
     }
 
     /// The state of a frame from its rows one by one, for the errors of sums that overflow on the way.
@@ -2254,7 +2290,7 @@ impl<'a> Evaluation<'a> {
             None
         };
         let mut rows = Vec::new();
-        self.aggregated_rows(frame, position, keys, &mut rows);
+        self.aggregated_rows(frame, position, keys, &mut rows)?;
         let mut states = [function.kind.initial_state()];
         function.update_keyed(self.input.as_ref(), self.rows.len(), &rows, &mut states, keys)?;
         let [state] = states;
@@ -2291,11 +2327,12 @@ impl<'a> Evaluation<'a> {
                         frame.0
                     }
                 };
+                check_frame((from, frame.1))?;
                 rows.extend((from..frame.1).filter(|p| self.filtered_in[*p]).map(|p| (p, 0)));
                 previous = Some(*frame);
             } else {
                 states = [function.kind.initial_state()];
-                self.aggregated_rows(*frame, position, keys, &mut rows);
+                self.aggregated_rows(*frame, position, keys, &mut rows)?;
             }
             // the check goes by the rows summed, not by the frames: a frame that slides is summed again at each row
             work.add(rows.len())?;
@@ -2365,6 +2402,8 @@ impl<'a> Evaluation<'a> {
             let Some(x) = *x else {
                 continue;
             };
+            // the neighbours with values may be far
+            crate::execution::interrupt::check()?;
             let before = neighbours(&mut points[..at].iter().rev());
             let after = neighbours(&mut points[at + 1..].iter());
             let line = match (before.as_slice(), after.as_slice()) {

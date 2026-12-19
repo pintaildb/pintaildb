@@ -271,12 +271,13 @@ const NULL: u32 = u32::MAX;
 
 impl<'a> Distinct<'a> {
     /// `None` where `few` asks for texts that most rows share with others, and they do not.
-    fn of(chunks: &'a [(usize, Vec<Found>)], at: usize, few: bool) -> Option<Self> {
+    fn of(chunks: &'a [(usize, Vec<Found>)], at: usize, few: bool) -> Result<Option<Self>> {
         let mut table: HashTable<u32> = HashTable::new();
         let mut texts: Vec<(u64, &[u8])> = Vec::new();
         let mut ids = Vec::with_capacity(chunks.len());
         let mut rows = 0;
         for (count, read) in chunks {
+            crate::execution::interrupt::check()?;
             let column = read[at].texts();
             let of = |row: usize| {
                 if !column.validity.is_valid(column.sel.get(row)) {
@@ -298,10 +299,10 @@ impl<'a> Distinct<'a> {
             ids.push((0..*count).map(of).collect());
             rows += count;
             if few && texts.len() > rows / 2 + MANY_TEXTS {
-                return None;
+                return Ok(None);
             }
         }
-        Some(Self { ids, texts })
+        Ok(Some(Self { ids, texts }))
     }
 }
 
@@ -322,8 +323,7 @@ impl Ranks {
         const SHARE_BITS: u32 = 4;
         let ranges = ranges(found.len(), threads);
         let distinct = workers::parts(threads, ranges.len(), |range| {
-            crate::execution::interrupt::check()?;
-            Ok(Distinct::of(&found[ranges[range].clone()], at, few))
+            Distinct::of(&found[ranges[range].clone()], at, few)
         })?;
         let Some(distinct) = distinct.into_iter().collect::<Option<Vec<Distinct>>>() else {
             return Ok(None);
@@ -335,6 +335,7 @@ impl Ranks {
             let mut texts: Vec<(u64, &[u8])> = Vec::new();
             let mut places = Vec::with_capacity(distinct.len());
             for distinct in &distinct {
+                crate::execution::interrupt::check()?;
                 let mut own: Vec<(u32, u32)> = Vec::new();
                 for (id, &(hash, text)) in distinct.texts.iter().enumerate() {
                     if hash >> (u64::BITS - SHARE_BITS) != share as u64 {
@@ -625,6 +626,7 @@ fn seen_at(
     let parts = workers::parts(threads, shares.len(), |part| {
         let mut seen = vec![[false; BYTES_AT]; places.len()];
         for (count, read) in shares[part] {
+            crate::execution::interrupt::check()?;
             let column = read[at].texts();
             for row in (0..*count).filter(|&row| column.validity.is_valid(column.sel.get(row))) {
                 let text = column.str_at(row);
@@ -671,6 +673,7 @@ fn sort<W: Word>(
         first += len;
         tasks.push(move || {
             for (at, (len, columns)) in chunks.iter().enumerate() {
+                crate::execution::interrupt::check()?;
                 let entries;
                 (entries, places) = std::mem::take(&mut places).split_at_mut(*len);
                 for entry in entries.iter_mut() {

@@ -61,7 +61,10 @@ impl Occurrences {
             let mask = (rows * 2).next_power_of_two() - 1;
             // of each value found, its hash and where it was last
             let mut last = vec![(0u64, NONE); mask + 1];
-            for &(hash, position) in found.iter().flat_map(|found| &found[share]) {
+            for (row, &(hash, position)) in found.iter().flat_map(|found| &found[share]).enumerate() {
+                if row.is_multiple_of(1 << 16) {
+                    interrupt::check()?;
+                }
                 let mut slot = hash as usize & mask;
                 let before = loop {
                     let (other, at) = last[slot];

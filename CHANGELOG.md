@@ -579,6 +579,8 @@
 
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
+- A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
+  leaves most rows out, `lag` and `lead` of far rows, and the sorts of one thread (phase 809).
 - `list(DISTINCT x)` over the rows of a window frame keeps a NULL among the values, as it does elsewhere (phase 809).
 - A filter on a table in a database file no longer loses rows that pass it. A scan skips vectors by the statistics of
   the file's segments, and went wrong in four ways. `UPDATE`, `DELETE` and Top-N queries use the same scan, so an
