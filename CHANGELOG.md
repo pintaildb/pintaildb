@@ -103,6 +103,9 @@
 
 ### Performance
 
+- On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
+  side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
+  Q17 20%).
 - Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
   left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
   (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
