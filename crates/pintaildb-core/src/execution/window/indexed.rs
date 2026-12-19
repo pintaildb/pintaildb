@@ -4,10 +4,11 @@
 //! The windows whose frames are answered by an index over the rows ([`super::frame_index`]), rather than by going
 //! through the rows of each frame.
 
+use super::columns::with_fixed;
 use super::distinct::{DistinctTree, Occurrences, Sliding};
 use super::frame_index::{Fold, PrefixSums, RankIndex, SegmentTree, Usable, distinct_sums, morsels, written};
 use super::moving::{DistinctSum, Kinds, Mode, Moving};
-use super::{Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile};
+use super::{Evaluation, Pieces, Results, SubFrames, Work, check_at, ntile, rows_of};
 use crate::execution::{interrupt, workers};
 use crate::function::aggregates::{
     AggregateFunction, AggregateKind, AggregateState, ordered_as_stored, value_key_buffer,
@@ -531,7 +532,12 @@ impl Evaluation<'_> {
 
     /// A column that `fill` writes: given it, the index of a result in it and the position whose it is.
     fn filled(&self, fill: impl Fn(&mut Vector, usize, usize) -> Result<()> + Sync) -> Result<Pieces> {
-        self.per_range(|range| {
+        self.filled_in(0, fill)
+    }
+
+    /// [`Self::filled`] for `work` rows gone through in all.
+    fn filled_in(&self, work: usize, fill: impl Fn(&mut Vector, usize, usize) -> Result<()> + Sync) -> Result<Pieces> {
+        self.per_work(work, |range| {
             let count = range.len();
             let mut column = Results::new(self.window, count).column;
             for (index, position) in range.enumerate() {
@@ -899,7 +905,9 @@ impl Evaluation<'_> {
         result_of: impl Fn(F::State) -> Option<T> + Sync,
     ) -> Result<Pieces> {
         let folds = self.folds(&fold, frames)?;
-        self.filled(|column, index, position| {
+        // a state that isn't small is as much work as many rows
+        let work = if F::SMALL { 0 } else { frames.len() * 64 };
+        self.filled_in(work, |column, index, position| {
             match result_of(self.fold_at(&folds, frames, position)) {
                 Some(result) => column.data_mut::<T>()[index] = result,
                 None => column.set_null(index, true),
@@ -985,6 +993,105 @@ impl Evaluation<'_> {
         with_integers!(input, data => of!(|position: usize| i128::from(data[position])), Ok(None))
     }
 
+    /// One buffer of a part for each position, `size` values long and written by `fill`, and where each part ends.
+    /// Threads share the positions by what they write.
+    fn shared_out<T: Copy + Default + Send>(
+        &self,
+        size: impl Fn(usize) -> usize,
+        fill: impl Fn(usize, &mut [T]) + Sync,
+    ) -> Result<(Vec<T>, Vec<usize>)> {
+        let count = self.rows.len();
+        let mut ends = Vec::with_capacity(count);
+        let mut all = 0;
+        for position in 0..count {
+            check_at(position)?;
+            all += size(position);
+            ends.push(all);
+        }
+        let mut values = vec![T::default(); all];
+        self.fill_shares(&ends, &mut values, fill)?;
+        Ok((values, ends))
+    }
+
+    /// Has threads `fill` the part of `values` of each position, which `ends` tells.
+    fn fill_shares<T: Send>(
+        &self,
+        ends: &[usize],
+        values: &mut [T],
+        fill: impl Fn(usize, &mut [T]) + Sync,
+    ) -> Result<()> {
+        let (all, count) = (values.len(), ends.len());
+        let shares = (all / super::PARALLEL_WORK).clamp(1, self.allowed.max(1) * 4);
+        let mut tasks = Vec::with_capacity(shares);
+        let (mut rest, mut first, mut begin) = (values, 0, 0);
+        for share in 1..=shares {
+            let last = match share == shares {
+                true => count,
+                false => ends.partition_point(|&end| end <= all / shares * share).max(first),
+            };
+            let end = if last == 0 { 0 } else { ends[last - 1] };
+            let mut places;
+            (places, rest) = std::mem::take(&mut rest).split_at_mut(end - begin);
+            let (positions, fill) = (first..last, &fill);
+            (first, begin) = (last, end);
+            tasks.push(move || {
+                let mut work = Work::default();
+                for position in positions {
+                    let before = if position == 0 { 0 } else { ends[position - 1] };
+                    let part;
+                    (part, places) = std::mem::take(&mut places).split_at_mut(ends[position] - before);
+                    work.add(part.len())?;
+                    fill(position, part);
+                }
+                Ok(())
+            });
+        }
+        workers::each(tasks).map(|_| ())
+    }
+
+    /// `list` of values of a fixed size, over all rows of each frame but those of EXCLUDE.
+    fn whole_lists<T: NativeType + Copy + Send + Sync>(&self, frames: Frames) -> Result<Pieces> {
+        let input = self.input.as_ref().expect("a list has an argument");
+        let count = self.rows.len();
+        let parts = |position: usize| self.sub_frames(frames[position], position);
+        let mut ends = Vec::with_capacity(count);
+        let mut column = Vector::new(self.window.return_type.clone(), count.max(1));
+        let mut all = 0;
+        for (position, entry) in column.data_mut::<ListEntry>()[..count].iter_mut().enumerate() {
+            check_at(position)?;
+            let size: usize = parts(position).iter().map(|part| part.1 - part.0).sum();
+            *entry = ListEntry::new(all as u64, size as u64);
+            all += size;
+            ends.push(all);
+        }
+        column.set_list_size(all);
+        let data = input.data::<T>();
+        let child = column.list_child_mut();
+        self.fill_shares(&ends, &mut child.data_mut::<T>()[..all], |position, mut to| {
+            for &(from, end) in parts(position).iter() {
+                let place;
+                (place, to) = std::mem::take(&mut to).split_at_mut(end - from);
+                place.copy_from_slice(&data[from..end]);
+            }
+        })?;
+        if !input.validity().all_valid() {
+            let valid = input.validity();
+            let mut at = 0;
+            for position in 0..count {
+                check_at(position)?;
+                for &(from, end) in parts(position).iter() {
+                    child
+                        .validity_mut()
+                        .set_range(at, end - from, |row| valid.is_valid(from + row));
+                    at += end - from;
+                }
+            }
+        }
+        let empty = (0..count).filter(|&position| ends[position] == if position == 0 { 0 } else { ends[position - 1] });
+        empty.for_each(|position| column.set_null(position, true));
+        Ok(vec![(column, count)])
+    }
+
     /// `list` and `string_agg`, from the rows of each frame: their results are as large.
     fn lists(&self, function: &AggregateFunction, frames: Frames) -> Result<Option<Pieces>> {
         let window = self.window;
@@ -1007,8 +1114,14 @@ impl Evaluation<'_> {
             if window.return_type != LogicalType::list(input.logical_type().clone()) {
                 return Ok(None);
             }
+            if plain && self.partitions.len() == 1 {
+                let whole = with_fixed!(input, T => Some(self.whole_lists::<T>(frames)?), None);
+                if whole.is_some() {
+                    return Ok(whole);
+                }
+            }
             return self
-                .per_range(|range| {
+                .per_work(rows_of(frames), |range| {
                     let rows = range.len();
                     let mut column = Vector::new(window.return_type.clone(), rows.max(1));
                     let (mut size, mut work) = (0, Work::default());
@@ -1042,7 +1155,55 @@ impl Evaluation<'_> {
         };
         let texts = texts.to_unified(count);
         let separators = separators.map(|separators| separators.to_unified(count));
-        self.per_range(|range| {
+        // `StringAggBind`: a NULL separator leaves the bound one, a comma
+        let separator = |row: usize| match &separators {
+            Some(separators) if separators.is_valid(row) => separators.str_at(row),
+            _ => b",",
+        };
+        if plain && self.partitions.len() == 1 {
+            let size = |row: usize| match texts.is_valid(row) {
+                true => texts.str_at(row).len() + separator(row).len(),
+                false => 0,
+            };
+            let mut before = vec![0];
+            (0..count).for_each(|row| before.push(before[row] + size(row)));
+            let usable = Usable::new(count, |row| texts.is_valid(row));
+            let first = |position: usize| usable.nth(&self.sub_frames(frames[position], position), 0);
+            let (bytes, ends) = self.shared_out(
+                |position| {
+                    let parts = self.sub_frames(frames[position], position);
+                    let all: usize = parts.iter().map(|part| before[part.1] - before[part.0]).sum();
+                    all - first(position).map_or(0, |first| separator(first).len())
+                },
+                |position, mut to: &mut [u8]| {
+                    let mut add = |bytes: &[u8]| {
+                        let place;
+                        (place, to) = std::mem::take(&mut to).split_at_mut(bytes.len());
+                        place.copy_from_slice(bytes);
+                    };
+                    let first = first(position);
+                    for row in self
+                        .sub_frames(frames[position], position)
+                        .iter()
+                        .flat_map(|part| part.0..part.1)
+                    {
+                        if texts.is_valid(row) {
+                            if first != Some(row) {
+                                add(separator(row));
+                            }
+                            add(texts.str_at(row));
+                        }
+                    }
+                },
+            )?;
+            let mut column = Vector::new(window.return_type.clone(), count.max(1));
+            column.set_strs_owned(bytes, &ends);
+            (0..count)
+                .filter(|&position| first(position).is_none())
+                .for_each(|position| column.set_null(position, true));
+            return Ok(Some(vec![(column, count)]));
+        }
+        self.per_work(rows_of(frames), |range| {
             let rows = range.len();
             let mut work = Work::default();
             let (mut bytes, mut ends, mut nulls) = (Vec::new(), Vec::with_capacity(rows), Vec::new());
@@ -1051,11 +1212,7 @@ impl Evaluation<'_> {
                 each(position, &mut |from, to| {
                     for row in (from..to).filter(|&row| texts.is_valid(row)) {
                         if !std::mem::take(&mut first) {
-                            // `StringAggBind`: a NULL separator leaves the bound one, a comma
-                            bytes.extend_from_slice(match &separators {
-                                Some(separators) if separators.is_valid(row) => separators.str_at(row),
-                                _ => b",",
-                            });
+                            bytes.extend_from_slice(separator(row));
                         }
                         bytes.extend_from_slice(texts.str_at(row));
                     }

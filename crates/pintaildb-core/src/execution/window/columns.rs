@@ -3,7 +3,7 @@
 use super::frame_index::{morsels, written};
 use crate::execution::workers;
 use pintaildb_common::Result;
-use pintaildb_common::types::{Interval, LogicalType, PhysicalType};
+use pintaildb_common::types::{LogicalType, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, StringCopy, Vector};
 
 /// Runs `$body` with `$t` as the type `$ty` stores its values as, where that has a fixed size; otherwise `$other`.
@@ -23,7 +23,7 @@ macro_rules! with_fixed {
             PhysicalType::UInt128 => with_fixed!(@ $t, u128, $body),
             PhysicalType::Float => with_fixed!(@ $t, f32, $body),
             PhysicalType::Double => with_fixed!(@ $t, f64, $body),
-            PhysicalType::Interval => with_fixed!(@ $t, Interval, $body),
+            PhysicalType::Interval => with_fixed!(@ $t, pintaildb_common::types::Interval, $body),
             _ => $other,
         }
     };
@@ -32,6 +32,8 @@ macro_rules! with_fixed {
         $body
     }};
 }
+
+pub(super) use with_fixed;
 
 /// The first rows of each of `columns`, as many as it comes with, in one flat vector.
 fn concatenate(ty: &LogicalType, columns: impl Iterator<Item = (Vector, usize)>, count: usize) -> Vector {

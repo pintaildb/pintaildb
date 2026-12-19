@@ -403,11 +403,12 @@ impl PhysicalOperator for PhysicalWindow {
         if count == 0 {
             return Ok(());
         }
-        let threads = if count >= PARALLEL_ROWS && self.windows.iter().all(parallel_window) {
+        let allowed = if self.windows.iter().all(parallel_window) {
             temporary::current().threads()
         } else {
             1
         };
+        let threads = if count >= PARALLEL_ROWS { allowed } else { 1 };
         // windows over the same partitions and orders share their sort
         let mut sorts: HashMap<String, Arc<Sorted>> = HashMap::new();
         let mut results = Vec::with_capacity(self.windows.len());
@@ -457,8 +458,13 @@ impl PhysicalOperator for PhysicalWindow {
             // a part with more rows than a thread's share has one partition, or few: the threads work on it together,
             // and on the others each on its own
             let together = |part: &Part| threads > 1 && part.range.len() >= PARALLEL_ROWS.max(count / threads);
-            let evaluate =
-                |part: &Part, threads: usize| Evaluation::new(window, &sorted, part, &inputs, threads)?.run(self.naive);
+            let evaluate = |part: &Part, share: usize| {
+                let mut evaluation = Evaluation::new(window, &sorted, part, &inputs, share)?;
+                if threads == 1 {
+                    evaluation.allowed = allowed;
+                }
+                evaluation.run(self.naive)
+            };
             let mut parts = workers::parts(threads, sorted.parts.len(), |part| {
                 let part = &sorted.parts[part];
                 if together(part) {
@@ -592,6 +598,14 @@ impl Work {
         }
         Ok(())
     }
+}
+
+/// Rows gone through, over all frames, that are worth a range of their own for a thread.
+const PARALLEL_WORK: usize = 1 << 16;
+
+/// How many rows `frames` have together.
+fn rows_of(frames: &[(usize, usize)]) -> usize {
+    frames.iter().map(|frame| frame.1.saturating_sub(frame.0)).sum()
 }
 
 /// How many rows a loop over them goes between checks of the query's interrupt.
@@ -1451,6 +1465,8 @@ struct Evaluation<'a> {
     null_order: Vec<bool>,
     /// how many threads work on the part
     threads: usize,
+    /// how many may where its frames are wide, though its rows are few
+    allowed: usize,
 }
 
 impl<'a> Evaluation<'a> {
@@ -1511,6 +1527,7 @@ impl<'a> Evaluation<'a> {
             end: boundary(&inputs.end)?,
             null_order,
             threads,
+            allowed: threads,
         })
     }
 
@@ -1518,6 +1535,20 @@ impl<'a> Evaluation<'a> {
     fn per_range<T: Send>(&self, task: impl Fn(Range<usize>) -> Result<T> + Sync) -> Result<Vec<T>> {
         let ranges = morsels(self.rows.len(), self.threads, 1);
         workers::parts(self.threads, ranges.len(), |range| task(ranges[range].clone()))
+    }
+
+    /// [`Self::per_range`] for `work` rows gone through in all, which may be many more than there are positions.
+    fn per_work<T: Send>(&self, work: usize, task: impl Fn(Range<usize>) -> Result<T> + Sync) -> Result<Vec<T>> {
+        let count = self.rows.len();
+        let ranges = (work / PARALLEL_WORK)
+            .clamp(1, self.allowed.max(1) * 4)
+            .min(count.max(1));
+        if ranges <= morsels(count, self.threads, 1).len() {
+            return self.per_range(task);
+        }
+        workers::parts(self.allowed, ranges, |range| {
+            task(count * range / ranges..count * (range + 1) / ranges)
+        })
     }
 
     /// The partitions with positions in `range`, each with those.
@@ -1645,7 +1676,7 @@ impl<'a> Evaluation<'a> {
                 // once, before the threads need them
                 self.input_keys()?;
             }
-            return self.per_range(|range| {
+            return self.per_work(rows_of(&frames), |range| {
                 let count = range.len();
                 let mut result = Results::new(self.window, count);
                 for (begin, end, positions) in self.partitions_in(range) {
