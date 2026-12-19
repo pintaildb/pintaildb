@@ -257,12 +257,25 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     assert!(analyzed.contains("GPU Time"), "{analyzed}");
     // another constant is the same kernel
     assert!(planned(&mut context, &sql.replace("4000", "3999")));
-    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, and strings of too many
-    // values for their dictionary
+    // groups for a table that all batches share, whose kernel is ready some time after too
+    let many = "SELECT s, v, sum(d), max(i) FROM big GROUP BY s, v";
+    let mut tries = 0;
+    while !planned(&mut context, many) {
+        tries += 1;
+        assert!(tries < 1000, "the kernel is never ready");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let on_gpu = rows(&mut context, many);
+    gpu(&mut context, "off");
+    assert!(rows(&mut context, many) == on_gpu);
+    gpu(&mut context, "auto");
+    // these stay on the CPU however often they run: few rows, few rows the zone maps leave, strings of too many
+    // values for their dictionary, and one integer column of few values
     for sql in [
         "SELECT sum(v) FROM small",
         "SELECT sum(v) FROM big WHERE i < 1000000",
         "SELECT names, count(*) FROM big GROUP BY names",
+        "SELECT v, sum(d) FROM big GROUP BY v",
     ] {
         for _ in 0..5 {
             assert!(!planned(&mut context, sql), "{sql}");

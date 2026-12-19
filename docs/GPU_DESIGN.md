@@ -10,6 +10,7 @@ for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU
 the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8)
 and columns stored as runs (phase 781, §12.9), and finds `MIN` and `MAX` (phase 783, §12.10).
 Step G4 is done (phase 794, §12.11): the same scan runs on Vulkan, with the CPU's results on every device of the box.
+Of G5, groups by many values are built (phase 803, §12.12).
 The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
@@ -231,7 +232,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 | **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results (**done**: results the same, 1.2–4.4x slower than the CPU, §12.3) |
 | **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why. **Met** (§12.5) |
 | **G4** | Vulkan: the buffer manager's block provider (§5.2), the same operator on Linux and Windows | box (RADV, lavapipe) | right answers; times recorded but not a gate, as the box's iGPU is small. **Met** (§12.11); not run on Windows |
-| **G5** | Wider coverage: NULLs (validity bitmaps), more types, hash GROUP BY with a table in device memory (the experiment's `group_global`) for groups the perfect hash does not cover | laptop, box | each piece gains on the laptop or is not merged |
+| **G5** | Wider coverage: NULLs (validity bitmaps), more types, hash GROUP BY with a table in device memory (the experiment's `group_global`) for groups the perfect hash does not cover | laptop, box | each piece gains on the laptop or is not merged. NULLs (§12.8), runs (§12.9), `MIN` and `MAX` (§12.10) and a table with a place for every value of the keys' ranges (§12.12) **do**; left are keys spread over more values than the table has rows, which need hashing, and more types |
 | **G6** | CPU and GPU together: the GPU as one more worker, taking runs of row groups from the same morsel queue as the CPU threads | laptop | gains over G3 alone. They share memory bandwidth, so this may give little |
 
 ## 7. Settings and how a user sees it
@@ -845,3 +846,48 @@ sessions were building (load 7 to 11), which slows the CPU's 16 threads more tha
 **Metal is unchanged.** On the laptop with `main` merged in, the 22 TPC-H queries at SF10 give the same results with
 `auto` and `off`, and Q6 takes the same time as in phase 783's build, run in turn (12–13 ms on the GPU, 18 ms on the
 CPU's 8 threads, load 8). The corpus with `force` fails in the same 23 files more than with `off` as in §12.10.
+
+### 12.12 Groups by many values (2026-12-19, phase 803)
+
+A threadgroup has memory for 2,048 sums, so groups by a date, a supplier or a part were the CPU's. Now, where the groups
+do not fit, **all batches add into one table in the memory the CPU shares** (`Shape::shared`, `GroupTable`), on Metal and on
+Vulkan:
+
+- It has a place for every combination of the values in the keys' ranges, by the columns' statistics: no hashing. There may be
+  up to twice as many places as the table has rows.
+- A group is its rows in one word, two words for each sum (a 64-bit addition is two atomic ones with a carry, and the
+  second is left out where it would add 0), and one for each largest value.
+- A row whose key is outside its range is counted in the table's last word; if there is one, the CPU's plan runs.
+- The table counts against `memory_limit`. Where there is no room for it, the CPU's plan runs, which can spill.
+- The CPU's threads read the groups out of it as morsels of a parallel source, 65,536 places at a time.
+- Strings among the keys have room for a few more than the first batch has. If more come, the CPU's plan runs.
+
+**Passes.** Rows of random groups in a large table are slow: 60M rows into 2M groups took 46 ms for a table of 24 MB, 97
+for 40 MB, 284 for 56 MB and 478 for 72 MB. So a batch goes over its rows several times, each time for a range of groups that
+takes 16 MB, in the same command buffer. The last of those took 120 ms then, and parts of 12 to 32 MB are alike. Sorted keys need one pass, and
+get it: the bits of the first key's tiles say how far apart the values of a vector can be. Only Metal does this so far.
+
+**`auto`** takes such a table for groups by two or more columns, or by one of at least 65,536 values, and where there are at
+least two rows for every place. With fewer values of one column, the CPU's threads keep their own sums by slot (phase 789),
+which is faster than atomics in shared memory.
+
+`lineitem` at SF10, milliseconds, medians of 3 runs in one shell, results the same in both modes. Other
+sessions were building (load 50 to 56 with 8 threads, 24 to 50 with 1), so the CPU's numbers are worse than on a quiet machine:
+
+| Groups | CPU, 8 threads | GPU | CPU, 1 thread | GPU | `auto` |
+|---|---|---|---|---|---|
+| 2,526 dates, 1 sum | 34 | 48 | 104 | 44 | CPU |
+| 2,526 dates, 4 sums and a count | 94 | 103 | 345 | 97 | CPU |
+| date, flag and status, 4 sums and a count | 559 | 106 | 1559 | 104 | GPU |
+| date and line number, 1 sum | 337 | 42 | 966 | 41 | GPU |
+| 100,000 suppliers, 1 sum | 65 | 44 | 567 | 42 | GPU |
+| 100,000 suppliers, 4 sums and a count | 391 | 121 | 1192 | 115 | GPU |
+| 2,000,000 parts, 1 sum | 347 | 56 | 1541 | 75 | GPU |
+| 2,000,000 parts, 4 sums and a count | 1488 | 154 | 3252 | 202 | GPU |
+| 2,000,000 parts, `avg`, `min` and `max` | 815 | 121 | 3737 | 143 | GPU |
+| 15,000,000 orders in a range of 60,000,000, 1 sum | 98 | 114 | 684 | 470 | CPU |
+
+For the orders the GPU needs 35 ms, and the CPU the rest, to read 60 million places of which a quarter have rows.
+
+**Left:** two wide keys together (`l_partkey, l_suppkey`) have a range of 2 * 10^11 and need a hash table. With one thread,
+`auto` leaves dates to the CPU though the GPU is faster there.

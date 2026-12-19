@@ -124,12 +124,13 @@
 ### Performance
 
 - On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
-  sums, averages, counts, `min` and `max` of integers, decimals and dates, with filters on them, for all rows or by a few groups,
+  sums, averages, counts, `min` and `max` of integers, decimals and dates, with filters on them, for all rows or by groups,
   also where the columns are stored as differences (ids that rise, for example) or as runs of equal values (sorted
   ones), or have NULLs. It
   starts with the second run or so of a query, once its GPU code is compiled in the background. TPC-H at scale 10 with
   8 threads: Q1 125 ms to 26, Q6 about twice as fast. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
-  'off'` turns it off.
+  'off'` turns it off. Groups can be of many values: sums by 2 million parts are about 6 times as fast, by a date and
+  a line number 8 times.
 - On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
   as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
   processor there.
