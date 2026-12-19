@@ -10,11 +10,20 @@
 
 use super::{bit_casts, nested_casts, time_casts, variant};
 use pintaildb_common::executor;
-use pintaildb_common::string_cast::{format_double, format_float};
-use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use pintaildb_common::string_cast::{
+    append_blob, append_date, append_decimal, append_double, append_float, append_hugeint, append_time, append_time_tz,
+    append_timestamp, append_timestamp_ns, append_timestamp_tz, append_uhugeint, format_double, format_float,
+    write_integer, write_unsigned, write_uuid,
+};
+use pintaildb_common::types::bit::{bit_length, get_bit};
+use pintaildb_common::types::{
+    Date, Interval, LogicalType, LogicalTypeId, MICROS_PER_SEC, NANOS_PER_MICRO, NativeType, PhysicalType, Time,
+    TimeTz, Timestamp,
+};
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::io::Write;
 
 /// A number on its way between two numeric types.
 #[derive(Clone, Copy)]
@@ -900,8 +909,141 @@ pub fn parses_as(ty: &LogicalType, text: &[u8]) -> Option<bool> {
     })
 }
 
-/// Any value to VARCHAR (`StringCast` and friends), row by row.
+/// The types whose values are not made of others to VARCHAR, written from the typed values; `false` for the other types,
+/// and where a value has no text, which [`to_varchar`] finds again to say which.
+fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool {
+    fn signed<T: NativeType + Into<i64>>(source: &Vector, result: &mut Vector, count: usize) {
+        executor::unary_to_short_str(source, result, count, |value: T, out| write_integer(out, value.into()));
+    }
+    fn unsigned<T: NativeType + Into<u64>>(source: &Vector, result: &mut Vector, count: usize) {
+        executor::unary_to_short_str(source, result, count, |value: T, out| write_unsigned(out, value.into()));
+    }
+    fn decimals<T: NativeType + Into<i128>>(source: &Vector, result: &mut Vector, count: usize) {
+        let (width, scale) = source
+            .logical_type()
+            .decimal_properties()
+            .expect("DECIMAL has properties");
+        executor::unary_to_str(source, result, count, |value: T, out| {
+            append_decimal(out, value.into(), width, scale);
+        });
+    }
+    let ty = source.logical_type();
+    if pintaildb_common::types::extension_type_text(ty).is_some() {
+        return false;
+    }
+    match (ty.id(), ty.physical_type()) {
+        (LogicalTypeId::TinyInt, _) => signed::<i8>(source, result, count),
+        (LogicalTypeId::SmallInt, _) => signed::<i16>(source, result, count),
+        (LogicalTypeId::Integer, _) => signed::<i32>(source, result, count),
+        (LogicalTypeId::BigInt, _) => signed::<i64>(source, result, count),
+        (LogicalTypeId::UTinyInt, _) => unsigned::<u8>(source, result, count),
+        (LogicalTypeId::USmallInt, _) => unsigned::<u16>(source, result, count),
+        (LogicalTypeId::UInteger, _) => unsigned::<u32>(source, result, count),
+        (LogicalTypeId::UBigInt, _) => unsigned::<u64>(source, result, count),
+        (LogicalTypeId::Decimal, PhysicalType::Int16) => decimals::<i16>(source, result, count),
+        (LogicalTypeId::Decimal, PhysicalType::Int32) => decimals::<i32>(source, result, count),
+        (LogicalTypeId::Decimal, PhysicalType::Int64) => decimals::<i64>(source, result, count),
+        (LogicalTypeId::Decimal, PhysicalType::Int128) => decimals::<i128>(source, result, count),
+        (LogicalTypeId::Double, _) => {
+            executor::unary_to_str(source, result, count, |value: f64, out| append_double(out, value));
+        }
+        (LogicalTypeId::Date, _) => {
+            executor::unary_to_str(source, result, count, |days: i32, out| append_date(out, Date(days)));
+        }
+        (LogicalTypeId::Timestamp, _) => {
+            executor::unary_to_str(source, result, count, |micros: i64, out| {
+                append_timestamp(out, Timestamp(micros));
+            });
+        }
+        (LogicalTypeId::Boolean, _) => {
+            executor::unary_to_short_str(source, result, count, |value: bool, out: &mut [u8; 5]| {
+                let text: &[u8] = if value { b"true" } else { b"false" };
+                out[..text.len()].copy_from_slice(text);
+                text.len()
+            })
+        }
+        (LogicalTypeId::HugeInt, _) => {
+            executor::unary_to_str(source, result, count, |value: i128, out| append_hugeint(out, value));
+        }
+        (LogicalTypeId::UHugeInt, _) => {
+            executor::unary_to_str(source, result, count, |value: u128, out| append_uhugeint(out, value));
+        }
+        (LogicalTypeId::Float, _) => {
+            executor::unary_to_str(source, result, count, |value: f32, out| append_float(out, value));
+        }
+        (LogicalTypeId::Uuid, _) => executor::unary_to_short_str(source, result, count, |value: i128, out| {
+            write_uuid(out, value);
+            out.len()
+        }),
+        (LogicalTypeId::Time, _) => {
+            executor::unary_to_str(source, result, count, |time: Time, out| append_time(out, time, 0));
+        }
+        (LogicalTypeId::TimeNs, _) => executor::unary_to_str(source, result, count, |nanos: i64, out| {
+            append_time(out, Time(nanos / NANOS_PER_MICRO), nanos % NANOS_PER_MICRO);
+        }),
+        (LogicalTypeId::TimeTz, _) => {
+            executor::unary_to_str(source, result, count, |time: TimeTz, out| append_time_tz(out, time));
+        }
+        (LogicalTypeId::TimestampNs, _) => {
+            executor::unary_to_str(source, result, count, |nanos: i64, out| append_timestamp_ns(out, nanos));
+        }
+        (LogicalTypeId::TimestampTz, _) => {
+            let zone = pintaildb_common::timezone::current();
+            executor::unary_to_str(source, result, count, |micros: i64, out| {
+                append_timestamp_tz(out, micros, zone.as_deref());
+            });
+        }
+        (id @ (LogicalTypeId::TimestampMs | LogicalTypeId::TimestampSec), _) => {
+            let scale = if id == LogicalTypeId::TimestampMs {
+                1000
+            } else {
+                MICROS_PER_SEC
+            };
+            let mut too_far = false;
+            executor::unary_to_str(source, result, count, |ticks: i64, out| {
+                // the infinities are those of every precision
+                let micros = match ticks.unsigned_abs() == i64::MAX as u64 {
+                    true => Some(ticks),
+                    false => ticks.checked_mul(scale),
+                };
+                match micros {
+                    Some(micros) => append_timestamp(out, Timestamp(micros)),
+                    None => too_far = true,
+                }
+            });
+            return !too_far;
+        }
+        (LogicalTypeId::Interval, _) => executor::unary_to_str(source, result, count, |value: Interval, out| {
+            write!(out, "{value}").expect("writing to memory does not fail");
+        }),
+        (LogicalTypeId::Enum, physical) => {
+            let names = ty.enum_values();
+            let name = |position: usize, out: &mut Vec<u8>| out.extend_from_slice(names[position].as_bytes());
+            match physical {
+                PhysicalType::UInt8 => executor::unary_to_str(source, result, count, |v: u8, out| name(v.into(), out)),
+                PhysicalType::UInt16 => {
+                    executor::unary_to_str(source, result, count, |v: u16, out| name(v.into(), out))
+                }
+                _ => executor::unary_to_str(source, result, count, |v: u32, out| name(v as usize, out)),
+            }
+        }
+        (LogicalTypeId::Blob, _) => {
+            executor::unary_str_to_str(source, result, count, |bytes, out| append_blob(out, bytes));
+        }
+        (LogicalTypeId::Bit, _) => executor::unary_str_to_str(source, result, count, |bits, out| {
+            let bit = |i| if get_bit(bits, i) { b'1' } else { b'0' };
+            out.extend((0..bit_length(bits)).map(bit));
+        }),
+        _ => return false,
+    }
+    true
+}
+
+/// Any value to VARCHAR (`StringCast` and friends): the types of [`plain_to_varchar`] typed, the others row by row.
 fn to_varchar(source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+    if plain_to_varchar(source, result, count) {
+        return Ok(());
+    }
     let constant = source.vector_type() == pintaildb_common::vector::VectorType::Constant;
     let rows = if constant { 1 } else { count };
     result.prepare_flat(rows.max(1));
@@ -1740,6 +1882,212 @@ pub fn cast_value(value: &Value, target: &LogicalType) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TIMESTAMP_S or _MS beyond what microseconds count is still the error it was, from a column too.
+    #[test]
+    fn timestamps_too_far_for_text_fail() {
+        for ty in [
+            LogicalType::new(LogicalTypeId::TimestampSec),
+            LogicalType::new(LogicalTypeId::TimestampMs),
+        ] {
+            let mut column = Vector::new(ty, 2);
+            column.prepare_flat(2);
+            column.data_mut::<i64>().copy_from_slice(&[0, i64::MAX - 1]);
+            let mut result = Vector::new(LogicalType::VARCHAR, 2);
+            let error = cast_vector(&column, &mut result, 2, CastMode::Strict).unwrap_err();
+            assert_eq!(error.message, "Could not convert Timestamp to higher precision.");
+        }
+    }
+
+    /// Columns of the types written from their typed values cast to VARCHAR as each value does on its own: flat, in a
+    /// dictionary and constant, with NULLs.
+    #[test]
+    fn columns_cast_to_text_like_each_value() {
+        let edges = |min: i64, max: i64| vec![0, 1, -1, 9, 10, -10, 99, 100, 101, -100, min, min + 1, max, max - 1];
+        let typed = |ty: LogicalType, values: Vec<i64>| -> Vec<Value> {
+            let fitting = values
+                .into_iter()
+                .filter_map(|v| cast_value(&Value::bigint(v), &ty).ok());
+            fitting.collect()
+        };
+        let mut columns = vec![
+            typed(LogicalType::TINYINT, edges(-128, 127)),
+            typed(LogicalType::SMALLINT, edges(-32_768, 32_767)),
+            typed(LogicalType::INTEGER, edges(i32::MIN.into(), i32::MAX.into())),
+            typed(LogicalType::BIGINT, edges(i64::MIN, i64::MAX)),
+            typed(LogicalType::UTINYINT, edges(0, 255)),
+            typed(LogicalType::USMALLINT, edges(0, 65_535)),
+            typed(LogicalType::UINTEGER, edges(0, u32::MAX.into())),
+            typed(LogicalType::UBIGINT, edges(0, i64::MAX)),
+            typed(LogicalType::HUGEINT, edges(i64::MIN, i64::MAX)),
+            typed(LogicalType::BOOLEAN, vec![0, 1]),
+        ];
+        let texts = |ty: LogicalType, texts: &[&str]| -> Vec<Value> {
+            let values = texts
+                .iter()
+                .map(|text| cast_value(&Value::varchar(*text), &ty).unwrap());
+            values.collect()
+        };
+        for (width, scale) in [
+            (4, 1),
+            (4, 4),
+            (9, 0),
+            (9, 3),
+            (18, 18),
+            (18, 2),
+            (38, 0),
+            (38, 10),
+            (38, 38),
+        ] {
+            let numbers = ["0", "0.1", "-0.1", "0.0999", "-0.25"];
+            columns.push(texts(LogicalType::decimal(width, scale), &numbers));
+        }
+        columns.push(texts(
+            LogicalType::UBIGINT,
+            &["18446744073709551615", "9223372036854775808"],
+        ));
+        columns.push(texts(
+            LogicalType::decimal(38, 2),
+            &["-999999999999999999999999999999999999.99"],
+        ));
+        columns.push(texts(
+            LogicalType::DOUBLE,
+            &[
+                "0",
+                "-0.0",
+                "0.1",
+                "1e300",
+                "-1.5e-7",
+                "nan",
+                "inf",
+                "-inf",
+                "123456789.125",
+            ],
+        ));
+        columns.push(texts(
+            LogicalType::DATE,
+            &[
+                "2026-12-19",
+                "0001-01-01",
+                "10000-01-01",
+                "0044-03-15 (BC)",
+                "infinity",
+                "-infinity",
+            ],
+        ));
+        columns.push(texts(
+            LogicalType::TIMESTAMP,
+            &[
+                "2026-12-19 16:09:01",
+                "1969-12-31 23:59:59.999999",
+                "2026-01-01 00:00:00.5",
+                "0044-03-15 (BC) 01:02:03.000100",
+                "12026-01-01 00:00:00",
+                "infinity",
+                "-infinity",
+            ],
+        ));
+        columns.push(texts(
+            LogicalType::FLOAT,
+            &["0", "-0.5", "0.1", "3.4e38", "16777216", "nan", "-inf"],
+        ));
+        columns.push(texts(
+            LogicalType::HUGEINT,
+            &[
+                "170141183460469231731687303715884105727",
+                "-170141183460469231731687303715884105728",
+            ],
+        ));
+        columns.push(texts(
+            LogicalType::UHUGEINT,
+            &["0", "340282366920938463463374607431768211455"],
+        ));
+        columns.push(texts(
+            LogicalType::UUID,
+            &[
+                "00000000-0000-0000-0000-000000000001",
+                "fedcba98-7654-3210-89ab-cdef01234567",
+            ],
+        ));
+        columns.push(texts(
+            LogicalType::TIME,
+            &["00:00:00", "23:59:59.999999", "24:00:00", "01:02:03.5"],
+        ));
+        columns.push(texts(
+            LogicalType::new(LogicalTypeId::TimeNs),
+            &["00:00:00", "23:59:59.999999999", "01:02:03.00000001"],
+        ));
+        columns.push(texts(
+            LogicalType::new(LogicalTypeId::TimeTz),
+            &["01:02:03+05:30", "23:59:59.5-15:59:59", "00:00:00+00"],
+        ));
+        columns.push(texts(
+            LogicalType::new(LogicalTypeId::TimestampNs),
+            &["2026-12-19 16:09:01.123456789", "1900-01-01 00:00:00", "infinity"],
+        ));
+        columns.push(texts(
+            LogicalType::new(LogicalTypeId::TimestampTz),
+            &["2026-12-19 16:09:01+05:30", "0044-03-15 (BC) 01:02:03+00", "-infinity"],
+        ));
+        columns.push(texts(
+            LogicalType::new(LogicalTypeId::TimestampMs),
+            &["2026-12-19 16:09:01.123", "1969-12-31 23:59:59.999", "infinity"],
+        ));
+        columns.push(texts(
+            LogicalType::new(LogicalTypeId::TimestampSec),
+            &["2026-12-19 16:09:01", "0001-01-01 00:00:00", "-infinity"],
+        ));
+        columns.push(texts(
+            LogicalType::INTERVAL,
+            &["1 year 2 months -3 days 04:05:06.7", "0 days", "-1 month"],
+        ));
+        columns.push(texts(
+            LogicalType::BLOB,
+            &["plain", "\\x00\\xFF a longer one with \\x22", ""],
+        ));
+        columns.push(texts(
+            LogicalType::new(LogicalTypeId::Bit),
+            &["1", "0", "101010101010101010101"],
+        ));
+        for members in [3, 300, 70_000] {
+            let names = (0..members).map(|i| format!("a member of number {i}")).collect();
+            let ty = LogicalType::enum_type(names);
+            columns.push(texts(ty, &["a member of number 0", "a member of number 2"]));
+        }
+        for mut values in columns {
+            assert!(!values.is_empty());
+            let ty = values[0].logical_type().clone();
+            values.insert(1, Value::null(ty.clone()));
+            let cast = |column: &Vector, count: usize| {
+                let mut result = Vector::new(LogicalType::VARCHAR, 1);
+                cast_vector(column, &mut result, count, CastMode::Strict).unwrap();
+                result
+            };
+            let text = |value: &Value| match value.is_null() {
+                true => Value::null(LogicalType::VARCHAR),
+                false => Value::varchar(value.try_to_string().unwrap()),
+            };
+            let mut flat = Vector::new(ty.clone(), values.len());
+            for (row, value) in values.iter().enumerate() {
+                flat.set_value(row, value).unwrap();
+                let one = cast(&Vector::constant(value), 1);
+                assert_eq!(one.vector_type(), VectorType::Constant, "{ty}");
+                assert_eq!(one.get_value(0), text(value), "{ty}");
+            }
+            let column = cast(&flat, values.len());
+            let backwards: Vec<u32> = (0..values.len() as u32).rev().collect();
+            let mut picked = flat.clone();
+            picked.slice(
+                &pintaildb_common::vector::SelectionVector::from_vec(backwards),
+                values.len(),
+            );
+            let reversed = cast(&picked, values.len());
+            for (row, value) in values.iter().enumerate() {
+                assert_eq!(column.get_value(row), text(value), "{ty}");
+                assert_eq!(reversed.get_value(values.len() - 1 - row), text(value), "{ty}");
+            }
+        }
+    }
 
     /// Integers side by side cast to another integer type as each value does on its own: those that all fit, one
     /// that doesn't (an error, or a NULL for TRY_CAST), and NULLs among them.

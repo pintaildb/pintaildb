@@ -130,6 +130,30 @@ impl StringT {
         ))
     }
 
+    /// `self` with `other` after it, where that is short enough to inline (so both are): their words put together,
+    /// with no copy of any length.
+    #[inline]
+    pub fn inlined_concat(&self, other: &StringT) -> Option<StringT> {
+        let len = self.len() + other.len();
+        if len > Self::INLINE_LENGTH {
+            return None;
+        }
+        let word = |string: &StringT| {
+            let (low, high) = string.inlined_words().expect("a part of an inlined string is as short");
+            u128::from(low) | (u128::from(high) << 64)
+        };
+        // the bytes past a string's length are zero, and 12 bytes leave room for those moved up by at most 12
+        let bytes = (word(self) | (word(other) << (8 * self.len()))).to_le_bytes();
+        let [p0, p1, p2, p3, t0, t1, t2, t3, t4, t5, t6, t7, ..] = bytes;
+        Some(Self {
+            len: len as u32,
+            prefix: [p0, p1, p2, p3],
+            tail: Tail {
+                bytes: [t0, t1, t2, t3, t4, t5, t6, t7],
+            },
+        })
+    }
+
     /// The string's bytes.
     ///
     /// # Safety
@@ -318,6 +342,19 @@ impl StringHeapWriter<'_> {
         }
         StringHeap::add_to(&mut self.arena, bytes)
     }
+
+    /// [`Self::add`] of `first` with `second` after it.
+    #[inline]
+    pub fn add_both(&mut self, first: &[u8], second: &[u8]) -> StringT {
+        let len = first.len() + second.len();
+        if len <= StringT::INLINE_LENGTH {
+            let mut bytes = [0; StringT::INLINE_LENGTH];
+            bytes[..first.len()].copy_from_slice(first);
+            bytes[first.len()..len].copy_from_slice(second);
+            return StringT::inlined(&bytes[..len]);
+        }
+        StringHeap::add_parts(&mut self.arena, [first, second])
+    }
 }
 
 impl StringHeap {
@@ -361,19 +398,29 @@ impl StringHeap {
 
     /// Copies `bytes`, longer than an inlined string, into `arena`.
     fn add_to(arena: &mut Arena, bytes: &[u8]) -> StringT {
-        let fits = arena.chunks.last().is_some_and(|c| c.len - arena.used >= bytes.len());
+        Self::add_parts(arena, [bytes])
+    }
+
+    /// Copies `parts` one after another, together longer than an inlined string, into `arena` as one string.
+    #[inline]
+    fn add_parts<const N: usize>(arena: &mut Arena, parts: [&[u8]; N]) -> StringT {
+        let len = parts.iter().map(|part| part.len()).sum::<usize>();
+        let fits = arena.chunks.last().is_some_and(|c| c.len - arena.used >= len);
         if !fits {
-            let size = bytes.len().max(CHUNK_SIZE);
+            let size = len.max(CHUNK_SIZE);
             arena.chunks.push(Chunk::new(size));
             arena.allocated += size;
             arena.used = 0;
         }
-        let used = arena.used;
         let chunk = arena.chunks.last_mut().expect("chunk was just ensured");
-        let ptr = chunk.write(used, bytes);
-        arena.used += bytes.len();
-        // SAFETY: the bytes live in a boxed chunk that is never moved or freed before the heap.
-        unsafe { StringT::from_raw_parts(ptr, bytes.len()) }
+        let ptr = chunk.write(arena.used, &[]);
+        for part in parts {
+            chunk.write(arena.used, part);
+            arena.used += part.len();
+        }
+        // SAFETY: `ptr` is where the first part went and the others follow it without a gap, `len` bytes in all, in a
+        // boxed chunk that is never moved or freed before the heap.
+        unsafe { StringT::from_raw_parts(ptr, len) }
     }
 
     /// Takes `bytes` into the heap as they are, without copying them, and gives where they now are: strings may
@@ -539,6 +586,28 @@ mod tests {
             unsafe { copy_short(&text[..len], to.as_mut_ptr().add(4)) };
             assert_eq!(&to[4..4 + len], &text[..len]);
             assert!(to[..4].iter().chain(&to[4 + len..]).all(|&b| b == 0xEE), "{len}");
+        }
+    }
+
+    /// Two strings put together are the string of their bytes, inlined or in the heap, from inlined strings and not.
+    #[test]
+    fn strings_put_together() {
+        let text: Vec<u8> = (0..60).map(|i| b'0' + i).collect();
+        let heap = StringHeap::new();
+        let mut writer = heap.writer();
+        for a in 0..=30 {
+            for b in 0..=30 {
+                let (first, second) = (&text[..a], &text[a..a + b]);
+                let both = writer.add_both(first, second);
+                // SAFETY: heap is alive.
+                assert_eq!(unsafe { both.as_bytes() }, &text[..a + b], "{a} and {b}");
+                let joined = writer.add(first).inlined_concat(&writer.add(second));
+                assert_eq!(joined.is_some(), a + b <= StringT::INLINE_LENGTH);
+                if let Some(joined) = joined {
+                    assert_eq!(joined.inlined_words(), StringT::inlined(&text[..a + b]).inlined_words());
+                    assert_eq!(joined.len(), a + b);
+                }
+            }
         }
     }
 
