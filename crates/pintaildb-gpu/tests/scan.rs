@@ -295,7 +295,7 @@ fn runs_give_each_row_the_value_of_its_run() {
                 }
                 first += count;
             }
-            let dims = [groups as u64];
+            let dims = [groups];
             let mut shape = Shape::new(3);
             shape.dims = dims.to_vec();
             let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
@@ -371,7 +371,7 @@ fn largest_values_match_the_cpus() {
                 }
                 rows.extend((0..count).map(|i| vec![values[i] as i64, keys[i] as i64, valid[i] as i64 & 1]));
             }
-            let dims = [groups as u64];
+            let dims = [groups];
             let mut shape = Shape::new(3);
             shape.dims = dims.to_vec();
             let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
@@ -458,7 +458,7 @@ fn batches_add_into_one_table() {
                 valid: None,
             }],
         };
-        let dims = [groups as u64];
+        let dims = [groups];
         let mut shape = Shape::new(3);
         shape.dims = dims.to_vec();
         shape.shared = true;

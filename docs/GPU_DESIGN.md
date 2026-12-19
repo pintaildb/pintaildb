@@ -10,7 +10,7 @@ for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU
 the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8)
 and columns stored as runs (phase 781, §12.9), and finds `MIN` and `MAX` (phase 783, §12.10).
 Step G4 is done (phase 794, §12.11): the same scan runs on Vulkan, with the CPU's results on every device of the box.
-Of G5, groups by many values are built (phase 803, §12.12).
+Of G5, groups by many values are built (phase 803, §12.12), and a hash table for keys of wide ranges (phase 810, §12.13).
 The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
@@ -232,7 +232,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 | **G2** | `PhysicalGpuAggregate` fed by the CPU scan: the CPU decodes vectors as today and copies them into registered regions. Q1 and Q6 at SF1 and SF10 | laptop | none: this step is expected to give little, as the CPU still decodes. It proves the operator, planning and results (**done**: results the same, 1.2–4.4x slower than the CPU, §12.3) |
 | **G3** | The GPU decodes storage blocks itself (macOS: blocks are already GPU buffers, §5.2) | laptop | Q1 and Q6 at SF10, 8 threads: at least 1.5x faster than the CPU path, with results the same. **If not, stop here** and write down why. **Met** (§12.5) |
 | **G4** | Vulkan: the buffer manager's block provider (§5.2), the same operator on Linux and Windows | box (RADV, lavapipe) | right answers; times recorded but not a gate, as the box's iGPU is small. **Met** (§12.11); not run on Windows |
-| **G5** | Wider coverage: NULLs (validity bitmaps), more types, hash GROUP BY with a table in device memory (the experiment's `group_global`) for groups the perfect hash does not cover | laptop, box | each piece gains on the laptop or is not merged. NULLs (§12.8), runs (§12.9), `MIN` and `MAX` (§12.10) and a table with a place for every value of the keys' ranges (§12.12) **do**; left are keys spread over more values than the table has rows, which need hashing, and more types |
+| **G5** | Wider coverage: NULLs (validity bitmaps), more types, hash GROUP BY with a table in device memory (the experiment's `group_global`) for groups the perfect hash does not cover | laptop, box | each piece gains on the laptop or is not merged. NULLs (§12.8), runs (§12.9), `MIN` and `MAX` (§12.10) a table with a place for every value of the keys' ranges (§12.12) and a hash table where those are too many (§12.13) **do**; left are more types |
 | **G6** | CPU and GPU together: the GPU as one more worker, taking runs of row groups from the same morsel queue as the CPU threads | laptop | gains over G3 alone. They share memory bandwidth, so this may give little |
 
 ## 7. Settings and how a user sees it
@@ -889,5 +889,65 @@ sessions were building (load 50 to 56 with 8 threads, 24 to 50 with 1), so the C
 
 For the orders the GPU needs 35 ms, and the CPU the rest, to read 60 million places of which a quarter have rows.
 
-**Left:** two wide keys together (`l_partkey, l_suppkey`) have a range of 2 * 10^11 and need a hash table. With one thread,
+Two wide keys together (`l_partkey, l_suppkey`) have a range of 2 * 10^11 and need a hash table: §12.13. **Left:** with one thread,
 `auto` leaves dates to the CPU though the GPU is faster there.
+
+### 12.13 A hash table for wide keys (2026-12-19, phase 810)
+
+Where the keys' ranges have more than twice as many combinations as the table has rows, the shared table of §12.12 becomes a
+hash table (`Shape::hashed`), on Metal and on Vulkan. A group's *number* is its place among all combinations, of up to 46 bits.
+
+**One word claims a place.** A number of more than 32 bits does not fit what an M1's GPU can exchange atomically, and two words need
+threads that wait for each other, which a GPU does not promise to let finish. So the number is mixed (`Scramble`: two rounds of a shift and an
+odd factor, modulo 2^bits) into another of as many bits, and nothing is lost: the mixing can be undone. Its highest bits
+are the first place to look at. The rest of it (up to 23 bits) and how many places further the group lies (8 bits) fit one word
+with a bit that says "taken", which a 32-bit compare-and-exchange writes. The CPU gets the number back from the place and the word.
+A row that finds no place in 256 is counted, not added.
+
+**Growth.** How many groups there are is known only at the end.
+
+- The first batch has 4 row groups and a table that has room if every row is a group.
+- Each batch counts the groups it brought. The next one's are taken to come at up to 1.25 times the last one's rate. If more than 6
+  of 10 places would be taken, the CPU waits for the batches under way and moves the groups into a larger table.
+- As a mixed number's highest bits choose the place, groups keep their order, so each thread moves a part of its own.
+- Where a batch still had rows without a place, the scan starts again with 4 times the places.
+- Both tables count against `memory_limit` while groups are moved. Without room for them the CPU's plan runs.
+
+**Passes** are as in §12.12, 16 MB of places at a time, and always, as mixed numbers are all over the table.
+
+**`auto`** takes hash tables, except where nearly every row is a group: if 9 of 10 rows were one after the second batch, the CPU's plan runs. For
+60M groups the groups themselves are the work, and the CPU has to read them out of a table of 2 GB. That plan's rows are collected
+before they go on, which costs more than the two batches did, so the process remembers the keys and the next query
+by them is the CPU's from the start.
+
+`lineitem` at SF10, milliseconds, medians of 4 runs in one shell with 8 threads and of 2 with 1, results the same in all modes. Other sessions were building
+(load 53 to 80 with 8 threads, 33 to 81 with 1), so the CPU's numbers are worse than on a quiet machine:
+
+| Groups | CPU, 8 threads | GPU | CPU, 1 thread | `auto`, 1 thread | `auto` |
+|---|---|---|---|---|---|
+| part, supplier (8M), 1 sum | 2065 | 288 | 4338 | 923 | GPU |
+| part, supplier, 4 sums and a count | 5989 | 1188 | 13541 | 1814 | GPU |
+| part, supplier, of a year (Q20) | 288 | 212 | 2574 | 568 | GPU |
+| supplier, ship date (53M), 1 sum | 1793 | 1986 | 8472 | 6769 | CPU |
+| order, line number (60M), 1 sum | 2239 | 3404 | 13252 | 6385 | CPU |
+
+The last two run the same plan for the CPU in both modes: what they differ by with 1 thread is the machine's load.
+
+A table of 30M rows with sparse `BIGINT` keys, one sum, medians of 4 (load about 60):
+
+| Groups | CPU, 8 threads | GPU | CPU, 1 thread | GPU |
+|---|---|---|---|---|
+| 3 | 62 | 52 | 333 | 62 |
+| 100 | 144 | 36 | 834 | 35 |
+| 3,000 | 96 | 32 | 334 | 49 |
+| 50,000 | 122 | 32 | 474 | 39 |
+| 1,000,000 | 650 | 72 | 2621 | 116 |
+
+With 3 groups the threads of the GPU wait for each other's additions (45 ms, against 22 with 50,000). In a calmer run the CPU took 36 ms there, and the GPU 50.
+
+**Left:**
+
+- Keys of more than 46 bits together, which need a second word.
+- A plan for the CPU that streams its rows when it takes over.
+- Growing the table on the GPU.
+- More passes than one on Vulkan.
