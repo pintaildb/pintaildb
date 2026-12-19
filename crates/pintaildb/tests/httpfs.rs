@@ -681,11 +681,13 @@ fn parts_of_a_parquet_file_are_asked_for_once() {
              COPY (SELECT (i * 7 % 2000) * 10 AS k, 'name' || (i * 13 % 500) AS s, hash(i) AS h \
                    FROM range(500000) t(i)) TO '{local}/bloom.parquet' (ROW_GROUP_SIZE 50000); \
              COPY (SELECT i AS a, hash(i)::VARCHAR AS b FROM range(200000) t(i)) \
-                   TO '{local}/pages.parquet' (ROW_GROUP_SIZE 200000, WRITE_PAGE_INDEX true, DATA_PAGE_SIZE_LIMIT 20000)"
+                   TO '{local}/pages.parquet' (ROW_GROUP_SIZE 200000, WRITE_PAGE_INDEX true, DATA_PAGE_SIZE_LIMIT 20000); \
+             COPY (SELECT {} FROM range(10000) t(i)) TO '{local}/wide.parquet' (ROW_GROUP_SIZE 2048)",
+            (0..200).map(|c| format!("i + {c} AS c{c}")).collect::<Vec<_>>().join(", ")
         ))
         .unwrap();
     let server = TestServer::start();
-    for name in ["bloom.parquet", "pages.parquet"] {
+    for name in ["bloom.parquet", "pages.parquet", "wide.parquet"] {
         server.put(name, std::fs::read(dir.join(name)).unwrap());
     }
     let groups = 10;
@@ -732,17 +734,31 @@ fn parts_of_a_parquet_file_are_asked_for_once() {
         assert_eq!(distinct.len(), ranges.len(), "{sql}: {ranges:?}");
         ranges.len()
     };
-    // a bloom filter is one read, however many values are looked up in it, and the footer another
+    // the bloom filters of a column are next to each other: one read, however many values are looked up in them, and the
+    // footer another
     for cached in [true, false] {
         for filter in ["k = 12345", "k IN (12345, 777, 33)", "s = 'name1x'"] {
             let sql = format!("SELECT count(*) FROM '{bloom}' WHERE {filter}");
             let sent = requests(&sql, cached, Some("0"));
-            assert!(sent <= groups + 1, "{filter}, cached: {cached}: {sent}");
+            assert!(sent <= 2, "{filter}, cached: {cached}: {sent}");
         }
     }
     // the profiler asks which row groups were read, of filters that were read already
     let sql = format!("EXPLAIN ANALYZE SELECT count(*) FROM '{bloom}' WHERE k = 12345");
-    assert!(requests(&sql, true, None) <= groups + 1);
+    for cached in [true, false] {
+        let sent = requests(&sql, cached, None);
+        assert!(sent <= 2, "cached: {cached}: {sent}");
+    }
+    // a footer longer than the end of the file read ahead is read once, and so is the file that EXPLAIN ANALYZE plans
+    let wide = server.url("wide.parquet");
+    for cached in [true, false] {
+        for explain in ["", "EXPLAIN ANALYZE "] {
+            let sql = format!("{explain}SELECT count(*) FROM '{wide}' WHERE c0 > 99999999");
+            assert_eq!(requests(&sql, cached, None), 2, "{sql}, cached: {cached}");
+        }
+    }
+    let sql = format!("SELECT count(*) FROM parquet_page_index('{paged}')");
+    assert!(requests(&sql, true, Some(&pages.to_string())) <= 2);
     let sql = format!("SELECT count(*) FROM parquet_bloom_probe('{bloom}', 'k', 12345)");
     assert!(requests(&sql, true, Some("10")) <= groups + 1);
     // `strlen` reads the footer the bind parsed: as many requests as the column takes

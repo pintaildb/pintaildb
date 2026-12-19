@@ -40,6 +40,10 @@
   list and again for `EXPLAIN ANALYZE`, where it took two for each value looked up. A filter that uses a file's page
   index sends no request for the header of each page it reads: on a file of 11 MB that was about 400. `strlen` of a
   column, `parquet_metadata`, `parquet_schema` and `parquet_file_metadata` no longer ask for the footer again.
+- The bloom filters of a column that are next to each other in a remote Parquet file are read together, as C++ reads
+  them, divided among the threads of the query: with one thread, a lookup in a file of 10 row groups sends 2 requests,
+  not 11. `parquet_page_index` reads the page index with one request. With `enable_external_file_cache = false`, a long
+  footer is read once, and `EXPLAIN ANALYZE` of a query plans it, and opens its files, once.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
