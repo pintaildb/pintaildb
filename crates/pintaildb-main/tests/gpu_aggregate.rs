@@ -220,7 +220,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
                  CASE WHEN i = 77 THEN NULL ELSE (hash(i) % 900)::INTEGER END AS n, \
                  (i + (i * 7919) % 3)::BIGINT AS d, (hash(i // 50) % 1000)::INTEGER AS runs, \
                  'name ' || (hash(i) % 1000) AS names, (hash(i, 3) % 200000)::BIGINT * 100003001 AS wide, \
-                 TIMESTAMP '2023-01-01' + to_seconds((hash(i, 4) % 20000000)::BIGINT) AS at \
+                 TIMESTAMP '2023-01-01' + to_seconds((hash(i, 4) % 20000000)::BIGINT) AS moment \
              FROM range(6000000) r(i)",
             "CREATE TABLE small AS SELECT * FROM big LIMIT 1000000",
             "CHECKPOINT",
@@ -264,7 +264,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         ("SELECT s, v, sum(d), max(i) FROM big GROUP BY s, v", true),
         ("SELECT wide, sum(d), count(n) FROM big GROUP BY wide", true),
         (
-            "SELECT date_trunc('hour', at) AS h, sum(v), count(s) FROM big WHERE s <> 'b' GROUP BY h",
+            "SELECT date_trunc('hour', moment) AS h, sum(v), count(s) FROM big WHERE s <> 'b' GROUP BY h",
             true,
         ),
         (
