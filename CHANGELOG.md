@@ -160,7 +160,8 @@
   time, which matters most with several aggregates (phase 833). Sums and averages are written from where the groups
   have them, not from a copy of each state (phase 838).
 - `GROUP BY` with several aggregates of the same column and many groups: the column's value is kept once for each row on
-  its way to its group, not once for each aggregate, and `sum` and `avg` of it share their sum (phase 839).
+  its way to its group, not once for each aggregate, and `sum` and `avg` of it share their sum (phase 839). `min` and
+  `max` of numbers no longer look at the type for each group they give (phase 841).
 - `GROUP BY` of a table in the order of the key takes less memory where there are many groups: what the groups of a
   thread have for their aggregates waits for the end in a fraction of the room, 8 bytes rather than 32 for a sum of one
   row (phase 825).

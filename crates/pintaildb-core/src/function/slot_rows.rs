@@ -153,20 +153,24 @@ pub(super) fn is_signed(ty: &LogicalType) -> Option<bool> {
     }
 }
 
-/// The word of a least or greatest value from its key in a [`StateList::Extremes`], and back.
-pub(super) fn word_of_key(of: &ExtremeOf, key: u128) -> u64 {
-    let word = match is_signed(&of.ty) {
-        Some(true) => (key ^ (1 << 127)) as u64 ^ SIGN,
-        _ => key as u64,
-    };
-    if of.least { !word } else { word }
+/// The word of a least or greatest value from its key in a [`StateList::Extremes`], for many of them: what their type
+/// is, is asked once.
+pub(super) fn words_of_keys(of: &ExtremeOf) -> impl Fn(u128) -> u64 + Copy + use<> {
+    let signed = is_signed(&of.ty) == Some(true);
+    let flip = if of.least { u64::MAX } else { 0 };
+    move |key| match signed {
+        true => (key ^ (1 << 127)) as u64 ^ SIGN ^ flip,
+        false => key as u64 ^ flip,
+    }
 }
 
-pub(super) fn key_of_word(of: &ExtremeOf, word: u64) -> u128 {
-    let word = if of.least { !word } else { word };
-    match is_signed(&of.ty) {
-        Some(true) => ((word ^ SIGN) as i64 as i128 as u128) ^ (1 << 127),
-        _ => u128::from(word),
+/// The key of such a word, back.
+pub(super) fn keys_of_words(of: &ExtremeOf) -> impl Fn(u64) -> u128 + Copy + use<> {
+    let signed = is_signed(&of.ty) == Some(true);
+    let flip = if of.least { u64::MAX } else { 0 };
+    move |word| match signed {
+        true => ((word ^ flip ^ SIGN) as i64 as i128 as u128) ^ (1 << 127),
+        false => u128::from(word ^ flip),
     }
 }
 
@@ -445,7 +449,7 @@ impl SlotRows {
                     }
                     (CellKind::Extreme(of), StateList::Extremes(keys, _)) => {
                         if let Some(key) = keys[i] {
-                            row[at] = row[at].max(word_of_key(of, key));
+                            row[at] = row[at].max(words_of_keys(of)(key));
                         }
                     }
                     _ => {}
@@ -546,11 +550,11 @@ impl SlotRows {
                         })
                         .collect(),
                     ),
-                    CellKind::Extreme(of) => StateList::Extremes(
-                        rows.map(|row| (count(row) > 0).then(|| key_of_word(of, row[at])))
-                            .collect(),
-                        of.clone(),
-                    ),
+                    CellKind::Extreme(of) => {
+                        let key = keys_of_words(of);
+                        let keys = rows.map(|row| (count(row) > 0).then(|| key(row[at])));
+                        StateList::Extremes(keys.collect(), of.clone())
+                    }
                 }
             })
             .collect()
@@ -1987,9 +1991,9 @@ mod tests {
                 .collect();
             let unsigned = of(LogicalType::UBIGINT);
             for (of, keys) in [(signed, keys), (unsigned, vec![0, 1, u128::from(u64::MAX)])] {
-                let words: Vec<u64> = keys.iter().map(|&key| word_of_key(&of, key)).collect();
+                let words: Vec<u64> = keys.iter().copied().map(words_of_keys(&of)).collect();
                 assert!(words.is_sorted_by(|a, b| if least { a > b } else { a < b }));
-                let back: Vec<u128> = words.iter().map(|&word| key_of_word(&of, word)).collect();
+                let back: Vec<u128> = words.iter().copied().map(keys_of_words(&of)).collect();
                 assert_eq!(back, keys);
             }
         }

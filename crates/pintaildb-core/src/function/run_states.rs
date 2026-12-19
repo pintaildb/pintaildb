@@ -4,7 +4,7 @@
 //! the system either.
 
 use super::aggregates::{DoubleSum, ExtremeOf, IntegerSum, StateList};
-use super::slot_rows::{is_signed, key_of_word, word_of_key};
+use super::slot_rows::{is_signed, keys_of_words, words_of_keys};
 use std::ops::Range;
 
 /// The states of one aggregate for the groups of a run.
@@ -55,7 +55,7 @@ enum Values {
     Integers(Vec<i64>),
     Narrow(Vec<i64>),
     Doubles(Vec<f64>),
-    /// the least or greatest values of groups that all have one, as words ([`word_of_key`])
+    /// the least or greatest values of groups that all have one, as words ([`words_of_keys`])
     Extremes(Vec<u64>, ExtremeOf),
 }
 
@@ -102,7 +102,8 @@ impl PackedStates {
                 )
             }
             StateList::Extremes(keys, of) if is_signed(&of.ty).is_some() => {
-                let words: Option<Vec<u64>> = keys[range].iter().map(|key| Some(word_of_key(of, (*key)?))).collect();
+                let word = words_of_keys(of);
+                let words: Option<Vec<u64>> = keys[range].iter().map(|key| key.map(word)).collect();
                 (Counts::Same(1), Values::Extremes(words?, of.clone()))
             }
             _ => return None,
@@ -163,7 +164,8 @@ impl PackedStates {
                 StateList::DoubleSums(with_counts(counts, sums, range, |sum, count| DoubleSum { sum, count }))
             }
             Values::Extremes(words, of) => {
-                let keys = words[range].iter().map(|&word| Some(key_of_word(of, word)));
+                let key = keys_of_words(of);
+                let keys = words[range].iter().map(|&word| Some(key(word)));
                 StateList::Extremes(keys.collect(), of.clone())
             }
         }
@@ -240,7 +242,7 @@ mod tests {
         for least in [false, true] {
             let words = |ty: LogicalType, words: [u64; 4]| {
                 let of = ExtremeOf { ty, least };
-                StateList::Extremes(words.iter().map(|&word| Some(key_of_word(&of, word))).collect(), of)
+                StateList::Extremes(words.iter().map(|&word| Some(keys_of_words(&of)(word))).collect(), of)
             };
             same(&words(LogicalType::BIGINT, [0, 1, u64::MAX, 1 << 63]), 32);
             same(&words(LogicalType::UBIGINT, [0, 1, u64::MAX, 1 << 63]), 32);
