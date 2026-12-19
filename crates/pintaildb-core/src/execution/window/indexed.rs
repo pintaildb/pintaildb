@@ -13,6 +13,7 @@ use crate::function::holistic_states::{Dev, is_deviation};
 use crate::planner::expression::WindowFunction;
 use pintaildb_common::Result;
 use pintaildb_common::comparison::DuckOrd;
+use pintaildb_common::types::decimal::MAX_WIDTH;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{SelectionVector, Vector};
 use pintaildb_parser::ast::WindowExclude;
@@ -432,16 +433,49 @@ impl Evaluation<'_> {
                 let usable = self.usable(true);
                 let sums = with_integers!(
                     input,
-                    data => PrefixSums::new((0..usable.len()).map(|place| i128::from(data[usable.position(place)]))),
+                    data => PrefixSums::new(usable.len(), self.threads, |place| i128::from(data[usable.position(place)]))?,
                     return Ok(None)
                 );
-                self.states(|position| {
+                let sum_at = |position: usize| {
                     let (mut sum, mut count) = (0, 0);
                     for &part in self.sub_frames(frames[position], position).iter() {
                         let places = usable.places(part);
                         sum += sums.sum(places);
                         count += (places.1 - places.0) as u64;
                     }
+                    (sum, count)
+                };
+                // the sum is the result: no number of rows adds up 64-bit values to one that doesn't fit
+                let is_result = match function.kind {
+                    SumInteger => window.return_type == LogicalType::HUGEINT,
+                    SumDecimal => window
+                        .return_type
+                        .decimal_properties()
+                        .is_some_and(|(width, _)| width == MAX_WIDTH),
+                    _ => false,
+                };
+                if is_result && !exported {
+                    return self
+                        .per_range(|range| {
+                            let count = range.len();
+                            let mut column = Vector::new(window.return_type.clone(), count.max(1));
+                            let mut nulls = Vec::new();
+                            for (at, (result, position)) in column.data_mut::<i128>().iter_mut().zip(range).enumerate()
+                            {
+                                check_at(position)?;
+                                let (sum, rows) = sum_at(position);
+                                *result = sum;
+                                if rows == 0 {
+                                    nulls.push(at);
+                                }
+                            }
+                            nulls.into_iter().for_each(|at| column.set_null(at, true));
+                            Ok((column, count))
+                        })
+                        .map(Some);
+                }
+                self.states(|position| {
+                    let (sum, count) = sum_at(position);
                     self.integer_sum(function, frames, position, sum, count)
                 })
                 .map(Some)

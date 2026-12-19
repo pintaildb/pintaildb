@@ -1559,7 +1559,7 @@ impl<'a> Evaluation<'a> {
     fn run(&self, naive: bool) -> Result<Pieces> {
         let count = self.rows.len();
         if is_running_extreme(self.window) {
-            let result = match self.window.return_type.physical_type() {
+            return match self.window.return_type.physical_type() {
                 PhysicalType::Int8 => self.running_extreme::<i8>(),
                 PhysicalType::Int16 => self.running_extreme::<i16>(),
                 PhysicalType::Int32 => self.running_extreme::<i32>(),
@@ -1571,8 +1571,7 @@ impl<'a> Evaluation<'a> {
                 PhysicalType::UInt64 => self.running_extreme::<u64>(),
                 PhysicalType::UInt128 => self.running_extreme::<u128>(),
                 other => unreachable!("{other:?} is not ordered as stored"),
-            }?;
-            return Ok(vec![(result, count)]);
+            };
         }
         // a rank goes by the peers alone; offsets are still looked at, for the errors of those that can't be
         let framed = !matches!(
@@ -1673,7 +1672,12 @@ impl<'a> Evaluation<'a> {
 
     /// The results of a window that [`is_running_extreme`]: the position of the least or greatest value so far at each
     /// position, then the values there, all at once.
-    fn running_extreme<T: NativeType + PartialOrd + Copy>(&self) -> Result<Vector> {
+    fn running_extreme<T: NativeType + PartialOrd + Copy + Send + Sync>(&self) -> Result<Pieces> {
+        if self.window.end == WindowBoundary::CurrentRowRows
+            || (self.window.end != WindowBoundary::UnboundedFollowing && matches!(self.peers, Peers::Each))
+        {
+            return self.extreme_so_far::<T>();
+        }
         let window = self.window;
         let least = window.aggregate.as_ref().is_some_and(|f| f.kind == AggregateKind::Min);
         let input = self.input.as_ref().expect("min and max have an argument");
@@ -1722,7 +1726,55 @@ impl<'a> Evaluation<'a> {
         result.slice(&SelectionVector::from_vec(best), count);
         result.flatten(count);
         empty.into_iter().for_each(|position| result.set_null(position, true));
-        Ok(result)
+        Ok(vec![(result, count)])
+    }
+
+    /// [`Self::running_extreme`] of frames that each end with their own row: threads find the extremes of ranges of
+    /// the positions, and then go through these again from the extreme of the ones before in their partition.
+    fn extreme_so_far<T: NativeType + PartialOrd + Copy + Send + Sync>(&self) -> Result<Pieces> {
+        let window = self.window;
+        let least = window.aggregate.as_ref().is_some_and(|f| f.kind == AggregateKind::Min);
+        let input = self.input.as_ref().expect("min and max have an argument");
+        let (data, validity) = (input.data::<T>(), input.validity());
+        let better = |a: Option<T>, b: Option<T>| match (a, b) {
+            (Some(a), Some(b)) => Some(if (least && b < a) || (!least && b > a) { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        let all_count = window.filter.is_none() && validity.all_valid();
+        let value = |position: usize| {
+            (all_count || (self.filtered_in[position] && validity.is_valid(position))).then(|| data[position])
+        };
+        let ranges = morsels(self.rows.len(), self.threads, 1);
+        // the extreme of the last partition of each range but the last one, and whether that starts in it
+        let ends = workers::parts(self.threads, ranges.len() - 1, |range| {
+            let (begin, _, positions) = (self.partitions_in(ranges[range].clone()).last()).expect("a range has rows");
+            let starts_here = begin == positions.start;
+            Ok((positions.map(value).fold(None, better), starts_here))
+        })?;
+        let mut before: Vec<Option<T>> = vec![None];
+        for (extreme, starts_here) in ends {
+            let earlier = if starts_here { None } else { before[before.len() - 1] };
+            before.push(better(earlier, extreme));
+        }
+        workers::parts(self.threads, ranges.len(), |range| {
+            let (first, count) = (ranges[range].start, ranges[range].len());
+            let mut column = Vector::new(window.return_type.clone(), count.max(1));
+            let mut nulls = Vec::new();
+            let results = &mut column.data_mut::<T>()[..count];
+            for (begin, _, positions) in self.partitions_in(ranges[range].clone()) {
+                let mut extreme = if begin < first { before[range] } else { None };
+                for position in positions {
+                    check_at(position)?;
+                    extreme = better(extreme, value(position));
+                    match extreme {
+                        Some(extreme) => results[position - first] = extreme,
+                        None => nulls.push(position - first),
+                    }
+                }
+            }
+            nulls.into_iter().for_each(|at| column.set_null(at, true));
+            Ok((column, count))
+        })
     }
 
     /// The groups of peers of a partition.

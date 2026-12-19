@@ -644,3 +644,54 @@ fn texts_partition_and_order_by_their_bytes() {
         }
     }
 }
+
+/// Totals over all rows so far, or all so far of a partition, are those of adding the rows up here one after another.
+#[test]
+fn running_totals_go_on_between_threads() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    const COUNT: i64 = 100_000;
+    // NULLs at the start and among the others, and values that rise or fall for long
+    let value = |i: i64| (i > 40 && i % 11 > 0).then_some((i * 7919 % 100_003 - 50_000) * (i / 1000 - 50));
+    connection
+        .query(&format!(
+            "CREATE TABLE t AS SELECT i, CASE WHEN i > 40 AND i % 11 > 0
+                THEN (i * 7919 % 100003 - 50000) * (i // 1000 - 50) END AS n, i // 30000 AS p FROM range({COUNT}) r(i)"
+        ))
+        .unwrap();
+    for threads in [1, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for (partition, rows_of) in [("", COUNT), ("PARTITION BY p", 30_000)] {
+            for filtered in [false, true] {
+                let (mut sum, mut least, mut greatest, mut count) = (0i128, i64::MAX, i64::MIN, 0);
+                let mut expected = Vec::new();
+                for i in 0..COUNT {
+                    if i % rows_of == 0 {
+                        (sum, least, greatest, count) = (0, i64::MAX, i64::MIN, 0);
+                    }
+                    if let Some(value) = value(i).filter(|_| !filtered || i % 4 == 1) {
+                        (sum, least, greatest) = (sum + i128::from(value), least.min(value), greatest.max(value));
+                        count += 1;
+                    }
+                    expected.push(match count {
+                        0 => "- - - -".to_string(),
+                        _ => format!("{sum} {sum} {least} {greatest}"),
+                    });
+                }
+                let filter = if filtered { "FILTER (i % 4 = 1)" } else { "" };
+                let of = |function: &str| format!("coalesce(({function} {filter} OVER w)::VARCHAR, '-')");
+                let sql = format!(
+                    "SELECT x FROM (SELECT i, concat_ws(' ', {}, {}, {}, {}) AS x FROM t
+                        WINDOW w AS ({partition} ORDER BY i)) ORDER BY i",
+                    of("sum(n)"),
+                    of("sum(n::DECIMAL(18, 0))"),
+                    of("min(n)"),
+                    of("max(n)"),
+                );
+                let found = rows(&mut connection, &sql);
+                let wrong = found.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(wrong, None, "{threads} threads {partition} {filter}");
+                assert_eq!(found.len(), expected.len());
+            }
+        }
+    }
+}

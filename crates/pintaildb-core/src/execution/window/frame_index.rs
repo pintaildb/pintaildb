@@ -150,15 +150,30 @@ impl Usable {
 pub struct PrefixSums(Vec<i128>);
 
 impl PrefixSums {
-    pub fn new(values: impl ExactSizeIterator<Item = i128>) -> Self {
-        let mut sums = Vec::with_capacity(values.len() + 1);
-        let mut sum = 0i128;
-        sums.push(sum);
-        for value in values {
-            sum += value;
-            sums.push(sum);
+    /// Of `count` values, on up to `threads` threads: those add up ranges of them, and then go through these again
+    /// from the sum of the ones before.
+    pub fn new(count: usize, threads: usize, value: impl Fn(usize) -> i128 + Sync) -> Result<Self> {
+        let ranges = morsels(count + 1, threads, 1);
+        let all_but_last = ranges.len() - 1;
+        let parts = workers::parts(threads, all_but_last, |range| {
+            Ok(ranges[range].clone().map(&value).sum::<i128>())
+        })?;
+        let mut before = vec![0i128];
+        for part in parts {
+            before.push(before[before.len() - 1] + part);
         }
-        Self(sums)
+        written(count + 1, threads, |range, sums: &mut [i128]| {
+            let at = ranges.partition_point(|other| other.end <= range.start);
+            let mut sum = before[at];
+            for (place, to) in range.zip(sums) {
+                *to = sum;
+                if place < count {
+                    sum += value(place);
+                }
+            }
+            Ok(())
+        })
+        .map(Self)
     }
 
     #[inline]
@@ -616,7 +631,7 @@ mod tests {
         assert_eq!(usable.count(&[(0, 4), (6, 8)]), 3);
         assert_eq!(usable.nth(&[(0, 4), (6, 8)], 2), Some(7));
         assert_eq!(usable.nth(&[(0, 4), (6, 8)], 3), None);
-        let sums = PrefixSums::new((0..usable.len()).map(|place| usable.position(place) as i128));
+        let sums = PrefixSums::new(usable.len(), 8, |place| usable.position(place) as i128).unwrap();
         assert_eq!(sums.sum(usable.places((2, 8))), 2 + 4 + 5 + 7);
     }
 

@@ -151,6 +151,8 @@
   row, made from the values themselves, and those over short texts one made from the bytes they differ in (phase 798).
 - Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
   by their places among the different texts (phase 802).
+- All threads work on running sums and averages of integers and decimals, and on running `min` and `max` of numbers,
+  dates and times, within one partition (phase 805).
 - Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
   by their places among the different texts (phase 802).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
