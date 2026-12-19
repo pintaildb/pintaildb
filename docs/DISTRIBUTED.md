@@ -280,16 +280,16 @@ default; every worker ran its fragments on one thread, as a plan is cut before t
 (now on all the worker has, or fewer where the session lowered `threads`); and exchanges between workers held 1 MiB, the
 cap of the test modes, rather than those of §5.1, which made query 9 at SF0.3 take 5 times as long on 3 nodes.
 
-With the first three fixed, on the build machine, query 1 at SF1 takes 90, 50, 38 and 30 ms on 1, 2, 3 and 5 nodes of two threads, query 6 50, 30, 23
-and 27, and query 8 150, 89, 73 and 66; joins gain less, and query 9 nothing
-(the fourth was then measured on a laptop only: query 9 at SF0.3 on 3 nodes from 533 to 139 ms, against 99 on one). The rates are now of a thread, times the threads a
-worker registered with (the fewest of all workers) or, for one node, those of the session: 1 GB/s of scan, 40 M rows/s,
-2 ms to start a run, and a fifth of what runs split that more nodes don't speed up. With them the median of estimated
-over measured time is between 0.7 and 1.5 for each number of nodes, and the N with the least estimated time took 1.07×
-the time of the best N on average, 1.6× at worst: the goal of 1.25× holds on average only, and was not checked in
-node-seconds. Single queries are up to several times off, where the estimated rows are (query 18: 8 times). What this
-does not say: the nodes were processes of one busy machine, so the network's rate is still the assumed 10 Gbit/s, and
-neither S3, larger data nor TPC-DS were timed.
+With the first three fixed, on the build machine, query 1 at SF1 takes 90, 50, 38 and 30 ms on 1, 2, 3 and 5 nodes of
+two threads, query 6 50, 30, 23 and 27, and query 8 150, 89, 73 and 66; joins gain less, and query 9 nothing (the
+fourth was then measured on a laptop only: query 9 at SF0.3 on 3 nodes from 533 to 139 ms, against 99 on one). The
+rates are now of a thread, times the threads a worker registered with (the fewest of all workers) or, for one node,
+those of the session: 1 GB/s of scan, 40 M rows/s, 2 ms to start a run, and a fifth of what runs split that more nodes
+don't speed up. With them the median of estimated over measured time is between 0.7 and 1.5 for each number of nodes,
+and the N with the least estimated time took 1.07× the time of the best N on average, 1.6× at worst: the goal of 1.25×
+holds on average only, and was not checked in node-seconds. Single queries are up to several times off, where the
+estimated rows are (query 18: 8 times). What this does not say: the nodes were processes of one busy machine, so the
+network's rate is still the assumed 10 Gbit/s, and neither S3, larger data nor TPC-DS were timed.
 
 ### 4.1 Pruning and runtime filters (the largest measured gains)
 
