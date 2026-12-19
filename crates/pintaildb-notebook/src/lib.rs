@@ -24,6 +24,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 mod chain;
 pub mod chart;
@@ -79,6 +80,9 @@ pub struct Options {
     /// Open the database read-only.
     #[arg(long)]
     pub read_only: bool,
+    /// Don't let the page stop the server, for one that others use too: only Ctrl+C here does.
+    #[arg(long)]
+    pub no_stop: bool,
     /// Run the notebook's cells here, in order, with no browser, and stop; the exit code is 1 when a cell fails.
     #[arg(long)]
     pub run: bool,
@@ -250,6 +254,8 @@ pub struct App {
     state: Option<state::Store>,
     /// whose app it is, when a shared server ([`shared`]) made it for one of its users
     shared: Option<shared::Owner>,
+    /// what stops the server when the page asks (`/api/stop`); `None`: the page may not
+    stop: Option<Arc<Notify>>,
 }
 
 impl App {
@@ -277,6 +283,7 @@ impl App {
             exports,
             state: None,
             shared: None,
+            stop: None,
         })
     }
 
@@ -288,6 +295,12 @@ impl App {
     /// Keeps the Untitled notebook in `dir` (see [`state`]); without it the page keeps it.
     pub fn with_state(mut self, dir: Option<PathBuf>) -> Self {
         self.state = dir.map(state::Store::new);
+        self
+    }
+
+    /// Lets the page stop the server: `/api/stop` rings `stop`, which whoever serves the app waits for.
+    fn with_stop(mut self, stop: Arc<Notify>) -> Self {
+        self.stop = Some(stop);
         self
     }
 
@@ -430,15 +443,28 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             (Ok(_), None) => 1,
         };
     }
+    let stop = Arc::new(Notify::new());
     let app = match app {
         // the Untitled notebook outlives this run and this port
-        Ok(app) => Arc::new(app.with_state(state::default_dir())),
+        Ok(app) => {
+            let app = app.with_state(state::default_dir());
+            Arc::new(if options.no_stop {
+                app
+            } else {
+                app.with_stop(stop.clone())
+            })
+        }
         Err(error) => {
             eprintln!("pintaildb notebook: {error}");
             return 1;
         }
     };
-    match runtime.block_on(run(app, &options)) {
+    let exports = app.exports.dir().to_path_buf();
+    let served = runtime.block_on(run(app, &options, stop));
+    // a request that can't be interrupted doesn't keep a stopped server going, nor leave its exports behind
+    runtime.shutdown_timeout(server::STOP_WAIT);
+    let _ = std::fs::remove_dir_all(&exports);
+    match served {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("pintaildb notebook: {error}");
@@ -447,7 +473,8 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
     }
 }
 
-async fn run(app: Arc<App>, options: &Options) -> std::io::Result<()> {
+/// Serves `app` until a signal, or the page by ringing `stop`, ends it.
+async fn run(app: Arc<App>, options: &Options, stop: Arc<Notify>) -> std::io::Result<()> {
     let listener = listen(options.port).await?;
     let address = listener.local_addr()?;
     if options.port != 0 && address.port() != options.port {
@@ -464,14 +491,12 @@ async fn run(app: Arc<App>, options: &Options) -> std::io::Result<()> {
     if !options.no_browser && open_browser(&url).is_err() {
         eprintln!("Couldn't open a browser; open the URL above.");
     }
-    let stopping = app.clone();
-    serve(app, listener, async move {
-        stop_signal().await;
-        eprintln!("Stopping…");
-        // a query still running would keep its request, and the server, waiting: stop it
-        stopping.kernel.cancel();
-        stopping.kernel.close_open();
-        let exports = stopping.exports.dir().to_path_buf();
+    let exports = app.exports.dir().to_path_buf();
+    server::serve_until(app, listener, async move {
+        tokio::select! {
+            _ = stop_signal() => eprintln!("Stopping…"),
+            _ = stop.notified() => eprintln!("Stopping, as asked in the notebook page…"),
+        }
         tokio::spawn(async move {
             // a second signal stops at once
             stop_signal().await;
@@ -520,7 +545,10 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
     Router::new()
         .nest(
             "/api",
-            api_routes().route_layer(middleware::from_fn_with_state(app.clone(), require_token)),
+            api_routes()
+                // not of a shared server: there it would end everyone's work
+                .route("/stop", post(stop_server))
+                .route_layer(middleware::from_fn_with_state(app.clone(), require_token)),
         )
         // a link the browser follows to save a file can't send the token: the ticket, made for one export and good
         // once, is the secret instead
@@ -901,6 +929,8 @@ async fn info(State(app): State<Arc<App>>) -> Response {
             "notebook": app.opened,
             // the Untitled notebook is kept by the server (`/api/untitled`)
             "keeps_state": app.state.is_some(),
+            // the page may stop the server (`/api/stop`)
+            "can_stop": app.stop.is_some(),
             // a shared server's user, the databases they may open, and where they log out and pick another
             "shared": app.shared.as_ref().map(|owner| serde_json::json!({
                 "user": owner.user,
@@ -910,6 +940,22 @@ async fn info(State(app): State<Arc<App>>) -> Response {
         .into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
+    }
+}
+
+/// `POST /api/stop`: stops the server and the queries it runs, for every page open on it. 403 when it was started with
+/// `--no-stop`.
+async fn stop_server(State(app): State<Arc<App>>) -> Response {
+    match &app.stop {
+        Some(stop) => {
+            // this answer still goes out: stopping waits for the requests begun
+            stop.notify_one();
+            StatusCode::ACCEPTED.into_response()
+        }
+        None => error(
+            StatusCode::FORBIDDEN,
+            "this server was started with --no-stop (no_stop in Python): stop it where it runs",
+        ),
     }
 }
 
