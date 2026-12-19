@@ -247,6 +247,17 @@ impl Vector {
                     // the buffer and its lock taken once for all rows; a string's bytes are read without it
                     let buffer = self.string_buffer();
                     let mut writer = buffer.writer();
+                    // the string copied last and its copy, which the rows after it that point at the same bytes share:
+                    // an UNNEST or a join can repeat a long string over a whole vector
+                    let mut last: Option<(&[u8], StringT)> = None;
+                    let mut add = |bytes| match last {
+                        Some((copied, string)) if std::ptr::eq::<[u8]>(copied, bytes) => string,
+                        _ => {
+                            let string = writer.add(bytes);
+                            last = Some((bytes, string));
+                            string
+                        }
+                    };
                     let input = u.data::<StringT>();
                     let all_valid = u.validity.all_valid();
                     if append {
@@ -261,7 +272,7 @@ impl Vector {
                             if string.is_inlined() {
                                 string
                             } else {
-                                writer.add(u.str_at(row))
+                                add(u.str_at(row))
                             }
                         });
                     }
@@ -276,7 +287,7 @@ impl Vector {
                             *slot = if string.is_inlined() {
                                 string
                             } else {
-                                writer.add(u.str_at(row))
+                                add(u.str_at(row))
                             };
                         }
                     }
