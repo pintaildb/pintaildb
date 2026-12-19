@@ -27,7 +27,7 @@ fn selective_filters_pass_over_the_other_columns() {
          CASE WHEN i IN (5, 2047, 2048, 40000, 59999, 60000, 60001, 123457, 179999, 249999) \
            OR i BETWEEN 200000 AND 200100 THEN 1000 + i ELSE i % 997 END AS k, \
          'item_' || (i * 31 % 99991) AS s, 'c' || (i % 7) AS c, \
-         CASE WHEN i % 5 = 0 THEN NULL ELSE i % 100 END AS n, i / 3.0 AS d, i % 2 = 0 AS b, \
+         CASE WHEN i % 5 = 0 THEN NULL ELSE i % 100 END AS n, i / 3.0 AS d, make_timestamp(i * 1000003) AS ts, i % 2 = 0 AS b, \
          CASE WHEN i % 3 = 0 THEN NULL ELSE 'x' || i END AS ns FROM range(250000) r(i)",
     );
     // the rows placed above, and no other: nearly every batch keeps none

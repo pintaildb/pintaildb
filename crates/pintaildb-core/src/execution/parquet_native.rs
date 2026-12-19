@@ -7,12 +7,13 @@
 use super::prefetch::PrefetchFile;
 use crate::function::aggregates::{CODE_ENTRIES, count_codes, direct_sums};
 use bytes::Bytes;
-use parquet::basic::{Compression, Encoding, Type as Physical};
+use parquet::basic::{Compression, ConvertedType, Encoding, TimeUnit, Type as Physical};
 use parquet::column::page::{Page, PageReader};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::ChunkReader;
 use parquet::file::serialized_reader::SerializedPageReader;
+use parquet::schema::types::ColumnDescriptor;
 use pintaildb_common::STANDARD_VECTOR_SIZE;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, Vector};
@@ -110,6 +111,11 @@ pub(super) fn native_columns(
             _ if length => return None,
             (Physical::INT32, id) if integer(id) || id == LogicalTypeId::Date => Kind::Int32(physical),
             (Physical::INT64, id) if integer(id) && id != LogicalTypeId::Date => Kind::Int64(physical),
+            // microseconds since the epoch, as TIMESTAMP and TIMESTAMPTZ are in vectors; other units are converted, by
+            // the Arrow reader
+            (Physical::INT64, LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz) if in_microseconds(&column) => {
+                Kind::Int64(physical)
+            }
             (Physical::FLOAT, LogicalTypeId::Float) => Kind::Float,
             (Physical::DOUBLE, LogicalTypeId::Double) => Kind::Double,
             (Physical::BOOLEAN, LogicalTypeId::Boolean) => Kind::Boolean,
@@ -149,6 +155,15 @@ pub(super) fn native_columns(
         });
     }
     Some(columns)
+}
+
+/// Whether `column` is of timestamps in microseconds, by its logical type or, in older files, its converted type.
+fn in_microseconds(column: &ColumnDescriptor) -> bool {
+    match column.logical_type_ref() {
+        Some(parquet::basic::LogicalType::Timestamp(time)) => matches!(time.unit, TimeUnit::MICROS),
+        Some(_) => false,
+        None => column.converted_type() == ConvertedType::TIMESTAMP_MICROS,
+    }
 }
 
 /// Unpacks the 8 values of `W` bits each of `src[..W]` into `out[..8]`. With `W` known, the loop unrolls into shifts
@@ -1700,13 +1715,14 @@ impl NativeColumn {
     }
 
     /// Whether the values of this column can be added up as integers of 64 bits: integers and decimals stored as
-    /// INT32 or INT64, read as a signed type.
+    /// INT32 or INT64, read as a signed type. Not timestamps.
     pub(super) fn adds_up(&self) -> bool {
-        matches!(
-            self.kind,
-            Kind::Int32(PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64)
-                | Kind::Int64(PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64)
-        )
+        !matches!(self.ty.id(), LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz)
+            && matches!(
+                self.kind,
+                Kind::Int32(PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64)
+                    | Kind::Int64(PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64)
+            )
     }
 }
 
