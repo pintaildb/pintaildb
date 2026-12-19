@@ -417,7 +417,12 @@ fn rows_leave_in_the_opposite_order() {
                 "SELECT i, s, m, row_number() OVER (ORDER BY i DESC) AS down, row_number() OVER (ORDER BY i) AS up,
                     lag(s) OVER (ORDER BY i DESC) AS before FROM {from}"
             );
-            let left = rows(&mut connection, &format!("SELECT i FROM ({sql}) LIMIT 5"));
+            let left = rows(
+                &mut connection,
+                &format!(
+                    "SELECT i + 0 * down FROM (SELECT i, row_number() OVER (ORDER BY i DESC) AS down FROM {from}) LIMIT 5"
+                ),
+            );
             assert!(
                 left.is_sorted_by(|a, b| a.parse::<u32>().unwrap() > b.parse().unwrap()),
                 "{left:?}"
@@ -434,6 +439,137 @@ fn rows_leave_in_the_opposite_order() {
             let (all, right) = result.split_once(' ').unwrap();
             assert_eq!(all, right, "{from} {threads}");
             assert!(count == 0 || all == count.to_string(), "{from} {threads}: {all}");
+        }
+    }
+}
+
+/// The rows of partitions and orders of all kinds have the numbers that sorting them here gives.
+#[test]
+fn row_numbers_are_those_of_the_sorted_rows() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    const COUNT: i64 = 30_000;
+    // by name, in SQL and here: few values, many, some NULL, negative ones, those at both ends of a BIGINT, and one value
+    type Column = (&'static str, &'static str, fn(i64) -> Option<i64>);
+    let columns: [Column; 6] = [
+        ("few", "i * 7919 % 10", |i| Some(i * 7919 % 10)),
+        ("many", "i * 7919 % 20011", |i| Some(i * 7919 % 20_011)),
+        ("nulls", "CASE WHEN i % 7 > 0 THEN i * 31 % 1000 - 500 END", |i| {
+            (i % 7 > 0).then_some(i * 31 % 1000 - 500)
+        }),
+        (
+            "ends",
+            "CASE i % 3 WHEN 0 THEN -9223372036854775808 WHEN 1 THEN 9223372036854775807 ELSE i END",
+            |i| Some([i64::MIN, i64::MAX, i][(i % 3) as usize]),
+        ),
+        ("one", "5", |_| Some(5)),
+        ("none", "NULL", |_| None),
+    ];
+    let list: Vec<String> = (columns.iter())
+        .map(|(name, sql, _)| format!("({sql})::BIGINT AS \"{name}\""))
+        .collect();
+    connection
+        .query(&format!(
+            "CREATE TABLE t AS SELECT i, {} FROM range({COUNT}) r(i)",
+            list.join(", ")
+        ))
+        .unwrap();
+    let directions = [(false, true), (false, false), (true, true), (true, false)];
+    for threads in [1, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        for (at, partitions) in [&[][..], &[0], &[1], &[2], &[3], &[5], &[0, 2], &[3, 1], &[4, 0]]
+            .iter()
+            .enumerate()
+        {
+            for (order, (_, _, value)) in columns.iter().enumerate() {
+                let (descending, nulls_first) = directions[(at + order) % 4];
+                let mut sorted: Vec<i64> = (0..COUNT).collect();
+                let partition = |i: i64| -> Vec<Option<i64>> { partitions.iter().map(|&p| columns[p].2(i)).collect() };
+                sorted.sort_by_cached_key(|&i| {
+                    let value = value(i).map(|value| if descending { !value } else { value });
+                    (partition(i), value.is_some() == nulls_first, value, i)
+                });
+                let mut expected = vec![0; COUNT as usize];
+                let (mut number, mut before) = (0, None);
+                for &i in &sorted {
+                    let own = Some(partition(i));
+                    number = if own == before { number + 1 } else { 1 };
+                    before = own;
+                    expected[i as usize] = number;
+                }
+                let names: Vec<String> = partitions.iter().map(|&p| format!("\"{}\"", columns[p].0)).collect();
+                let by = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!("PARTITION BY {}", names.join(", "))
+                };
+                let sql = format!(
+                    "SELECT x FROM (SELECT i, row_number() OVER ({by} ORDER BY \"{}\" {} NULLS {}) AS x FROM t) ORDER BY i",
+                    columns[order].0,
+                    if descending { "DESC" } else { "ASC" },
+                    if nulls_first { "FIRST" } else { "LAST" },
+                );
+                let found: Vec<i64> = rows(&mut connection, &sql).iter().map(|x| x.parse().unwrap()).collect();
+                assert!(found == expected, "{threads} threads: {sql}");
+            }
+        }
+    }
+}
+
+/// Keys of different lengths, also where one is the start of another one, order as their values do.
+#[test]
+fn keys_of_different_lengths_partition_and_order() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    for (name, value) in [
+        ("texts", "'customer ' || (i * 7919 % 1500)"),
+        ("starts", "repeat('a', (i % 9)::BIGINT)"),
+        (
+            "zeros",
+            "unhex(repeat('00', (i % 5)::BIGINT) || CASE WHEN i % 3 = 0 THEN '01' ELSE '' END)",
+        ),
+        ("lists", "[x % 3 FOR x IN range(i % 4)]"),
+        (
+            "nulls",
+            "CASE WHEN i % 4 > 0 THEN chr((65 + i % 26)::INTEGER) ELSE NULL END",
+        ),
+        ("long", "repeat('b', (i % 90)::BIGINT) || i % 11"),
+        ("doubles", "(i % 700 - 350) / 4"),
+        ("huge", "(i % 5)::HUGEINT * 100000000000000000000000000000000000"),
+    ] {
+        connection
+            .query(&format!(
+                "CREATE TABLE {name} AS SELECT i, {value} AS v FROM range(30000) r(i)"
+            ))
+            .unwrap();
+        // the place of each value among the different ones, by the comparisons of a join rather than by sort keys
+        connection
+            .query(&format!(
+                "CREATE TABLE {name}_places AS WITH d AS (SELECT DISTINCT v FROM {name})
+                    SELECT a.v, (SELECT count(*) FROM d b WHERE b.v < a.v OR (a.v IS NULL AND b.v IS NOT NULL)) + 1 AS place
+                    FROM d a"
+            ))
+            .unwrap();
+        for threads in [1, 8] {
+            connection.query(&format!("SET threads = {threads}")).unwrap();
+            let right = format!(
+                "SELECT count(*) FROM (SELECT i, v, dense_rank() OVER (ORDER BY v NULLS LAST) AS place FROM {name}) w
+                    JOIN {name}_places p ON w.v IS NOT DISTINCT FROM p.v WHERE w.place = p.place"
+            );
+            assert_eq!(rows(&mut connection, &right), ["30000"], "{name}, {threads} threads");
+            // in a partition, rows are numbered as they follow each other by `i`
+            let numbered = format!(
+                "SELECT count(*), count(DISTINCT (place, x)), max(x - before) FROM (
+                    SELECT i, p.place, x, coalesce(lag(x) OVER (PARTITION BY p.place ORDER BY i), 0) AS before
+                    FROM (SELECT i, v, row_number() OVER (PARTITION BY v ORDER BY i) AS x FROM {name}) w
+                    JOIN {name}_places p ON w.v IS NOT DISTINCT FROM p.v)"
+            );
+            assert_eq!(
+                rows(
+                    &mut connection,
+                    &format!("SELECT concat_ws(' ', *COLUMNS(*)) FROM ({numbered})")
+                ),
+                ["30000 30000 1"],
+                "{name}, {threads} threads"
+            );
         }
     }
 }

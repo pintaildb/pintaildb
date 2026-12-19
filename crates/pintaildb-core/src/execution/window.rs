@@ -15,6 +15,7 @@ mod columns;
 mod frame_index;
 mod in_order;
 mod indexed;
+mod packed;
 
 use super::expression_executor::{evaluate_scalar, execute};
 use super::ordered_rows::OrderedRows;
@@ -191,7 +192,11 @@ fn key_ranks(keys: &SortKeys, threads: usize) -> Result<Vec<u32>> {
         .iter()
         .flat_map(|(_, distinct)| distinct.iter().copied())
         .collect();
-    all.sort_unstable();
+    if threads > 1 {
+        workers::install(|| all.par_sort_unstable());
+    } else {
+        all.sort_unstable();
+    }
     all.dedup();
     let ranks = workers::parts(threads, found.len(), |range| {
         let (rows, distinct) = &found[range];
@@ -427,12 +432,16 @@ impl PhysicalOperator for PhysicalWindow {
             let sorted = match sorts.get(&key) {
                 Some(sorted) => sorted.clone(),
                 None => {
-                    let in_order = if searches_keys {
+                    // without sort keys, where nothing is searched for in them
+                    let without_keys = if searches_keys {
                         None
                     } else {
-                        in_order::sorted(window, &chunks, count, threads)?
+                        match in_order::sorted(window, &chunks, count, threads)? {
+                            None => packed::sorted(window, &chunks, count, threads)?,
+                            sorted => sorted,
+                        }
                     };
-                    let sorted = match in_order {
+                    let sorted = match without_keys {
                         Some(sorted) => sorted,
                         None => Sorted::new(window, &chunks, count, threads)?,
                     };
@@ -697,8 +706,57 @@ struct OrderKeys {
     keys: SortKeys,
     /// how many bytes all of them start with
     common: usize,
-    /// how many bytes each has, if they all have as many
-    fixed: Option<usize>,
+    /// the places of the bytes that are not the same in all of them, a key that ends before one having 0 there; `None`
+    /// where those are many. No key starts with all of another one, so that these bytes order the keys.
+    differing: Option<Vec<usize>>,
+}
+
+/// The bytes of keys, each of up to [`Shape::BYTES`], that differ from those of the first one.
+struct Shape {
+    first: [u8; Self::BYTES],
+    differs: [u8; Self::BYTES],
+}
+
+impl Shape {
+    const BYTES: usize = 64;
+    /// the most bytes keys can differ in to be sorted by them
+    const DIFFERING: usize = 16;
+
+    /// `None` where a key is longer, or they differ in many bytes.
+    fn of(keys: &SortKeys) -> Option<Self> {
+        let mut shape = Self {
+            first: [0; Self::BYTES],
+            differs: [0; Self::BYTES],
+        };
+        shape.first.get_mut(..keys[0].len())?.copy_from_slice(&keys[0]);
+        let first = shape.first;
+        let length = keys[0].len();
+        for (row, key) in keys.iter().enumerate() {
+            let differs = shape.differs.get_mut(..key.len().max(length))?;
+            let (with, without) = differs.split_at_mut(key.len());
+            for ((differs, byte), first) in with.iter_mut().zip(key).zip(&first) {
+                *differs |= byte ^ first;
+            }
+            for (differs, first) in without.iter_mut().zip(&first[key.len()..]) {
+                *differs |= first;
+            }
+            if row % STANDARD_VECTOR_SIZE == 0 && shape.places().count() > Self::DIFFERING {
+                return None;
+            }
+        }
+        Some(shape)
+    }
+
+    fn and(mut self, other: &Self) -> Self {
+        for at in 0..Self::BYTES {
+            self.differs[at] |= other.differs[at] | (self.first[at] ^ other.first[at]);
+        }
+        self
+    }
+
+    fn places(&self) -> impl Iterator<Item = usize> {
+        (0..Self::BYTES).filter(|&at| self.differs[at] != 0)
+    }
 }
 
 /// The sort key of each row in `orders`, by row, and how many bytes all of them start with.
@@ -712,7 +770,7 @@ fn order_keys(
         return Ok(OrderKeys {
             keys: SortKeys::empty(count),
             common: 0,
-            fixed: Some(0),
+            differing: Some(Vec::new()),
         });
     }
     let ranges = ranges(chunks.len(), threads);
@@ -729,24 +787,36 @@ fn order_keys(
             keys.append(&columns, chunk.len())?;
         }
         let common = keys.common_prefix();
-        let fixed = keys.fixed_length();
-        Ok((keys, common, fixed))
+        let shape = if keys.is_empty() { None } else { Shape::of(&keys) };
+        Ok((keys, common, shape))
     })?;
     let parts: Vec<_> = parts.into_iter().filter(|(keys, ..)| !keys.is_empty()).collect();
-    let (first, common, fixed) = parts.first().expect("a window has rows");
-    let (mut common, mut fixed) = (*common, *fixed);
-    for (keys, part_common, part_fixed) in &parts[1..] {
+    let (first, common, _) = parts.first().expect("a window has rows");
+    let mut common = *common;
+    for (keys, part_common, _) in &parts[1..] {
         let shared = first[0].iter().zip(&keys[0]).take_while(|(a, b)| a == b).count();
         common = common.min(*part_common).min(shared);
-        fixed = fixed.filter(|_| fixed == *part_fixed);
     }
+    let shapes: Option<Vec<&Shape>> = parts.iter().map(|(.., shape)| shape.as_ref()).collect();
+    let differing = shapes.and_then(|shapes| {
+        let nothing = Shape {
+            first: shapes[0].first,
+            differs: [0; Shape::BYTES],
+        };
+        let places: Vec<usize> = shapes.into_iter().fold(nothing, Shape::and).places().collect();
+        (places.len() <= Shape::DIFFERING).then_some(places)
+    });
     let parts: Vec<SortKeys> = parts.into_iter().map(|(keys, ..)| keys).collect();
     let keys = if threads > 1 {
         workers::install(|| SortKeys::concat(parts))
     } else {
         SortKeys::concat(parts)
     };
-    Ok(OrderKeys { keys, common, fixed })
+    Ok(OrderKeys {
+        keys,
+        common,
+        differing,
+    })
 }
 
 /// The rows of a window in order, with their partitions and groups of peers.
@@ -758,7 +828,7 @@ struct Sorted {
     in_order: bool,
     /// whether the rows are from the last to the first
     backwards: bool,
-    /// the sort keys of the order, by row; none where [`in_order::sorted`] needed none
+    /// the sort keys of the order, by row; none where [`in_order::sorted`] or [`packed::sorted`] needed none
     order_keys: SortKeys,
     /// the positions, in parts of whole partitions
     parts: Vec<Part>,
@@ -807,15 +877,19 @@ impl Sorted {
         let OrderKeys {
             keys: partition_keys,
             common: partition_common,
-            fixed: partition_fixed,
+            differing: partition_differing,
         } = order_keys(&partitions, chunks, count, threads)?;
         let orders: Vec<(&BoundExpr, OrderModifiers)> = window.orders.iter().map(|(e, m)| (e, *m)).collect();
-        let OrderKeys { keys, common, fixed } = order_keys(&orders, chunks, count, threads)?;
+        let OrderKeys {
+            keys,
+            common,
+            differing,
+        } = order_keys(&orders, chunks, count, threads)?;
         // Most comparisons are decided by 16 bytes: the two keys after each other, or where a partition's key would
         // take most of them, its place among the partitions and the key of the order. What all keys start with is left out:
         // of a 128-bit sum, that is most of its bytes.
-        let long = match partition_fixed {
-            Some(length) => length - partition_common > 8,
+        let long = match &partition_differing {
+            Some(places) => places.len() > 8,
             None => partition_keys.iter().any(|key| key.len() - partition_common > 8),
         };
         let ranks = if long {
@@ -861,18 +935,32 @@ impl Sorted {
                 .cmp(b_prefix)
                 .then_with(|| compare_partitions(*a, *b).then_with(|| keys[*a].cmp(&keys[*b])))
         };
-        // keys of one length each, whose bytes after the common ones all fit the prefix: the prefix orders the rows
-        // alone, with their row as a sort that keeps order would, and the pairs sort as numbers
-        // (the place among the partitions takes the 4 bytes of a rank where the partitions have ranks)
+        // keys that differ in few bytes: those order the rows alone, with their row as a sort that keeps order would,
+        // and the pairs sort as numbers (the place among the partitions takes the 4 bytes of a rank where the
+        // partitions have ranks)
         let partition_bytes = match &ranks {
             Some(_) => Some(std::mem::size_of::<u32>()),
-            None => partition_fixed.map(|partition| partition.saturating_sub(partition_common)),
+            None => partition_differing.as_ref().map(Vec::len),
         };
         let key_bytes = partition_bytes
-            .zip(fixed)
-            .map(|(partition, order)| partition + order.saturating_sub(common));
-        // the rows in order, and where the prefixes order them alone, the prefix at each position: equal ones are
-        // equal keys. Its last bytes may have the row.
+            .zip(differing.as_ref())
+            .map(|(partition, order)| partition + order.len());
+        let differing_bytes = |row: usize| {
+            let places = |places: &Option<Vec<usize>>, key: &[u8], bytes: u128| {
+                (places.iter().flatten()).fold(bytes, |bytes, &at| bytes << 8 | u128::from(*key.get(at).unwrap_or(&0)))
+            };
+            let partition = match &ranks {
+                Some(ranks) => u128::from(ranks[row]),
+                None => places(&partition_differing, &partition_keys[row], 0),
+            };
+            // to the first bits
+            let unused = 16 - key_bytes.unwrap_or(16) as u32;
+            places(&differing, &keys[row], partition)
+                .checked_shl(unused * 8)
+                .unwrap_or(0)
+        };
+        // the rows in order, and where those bytes order them alone, the bytes at each position: equal ones are equal
+        // keys. The last ones may have the row.
         let mut in_order = false;
         let (rows, prefixes): (Vec<usize>, Option<Prefixes>) = match key_bytes {
             Some(bytes) if bytes <= 16 => {
@@ -880,7 +968,7 @@ impl Sorted {
                 let rows_inside = bytes <= 12 && u32::try_from(count).is_ok();
                 if rows_inside {
                     let entries;
-                    (entries, in_order) = sorted(count, threads, |row| prefix(row) | row as u128)?;
+                    (entries, in_order) = sorted(count, threads, |row| differing_bytes(row) | row as u128)?;
                     let rows = written(count, threads, |range, rows: &mut [usize]| {
                         let entries = &entries[range];
                         rows.iter_mut()
@@ -891,7 +979,7 @@ impl Sorted {
                     (rows, Some(Prefixes::new(entries, partition, 32)))
                 } else {
                     let entries;
-                    (entries, in_order) = sorted(count, threads, |row| (prefix(row), row))?;
+                    (entries, in_order) = sorted(count, threads, |row| (differing_bytes(row), row))?;
                     let (entries, rows) = entries.into_iter().unzip();
                     (rows, Some(Prefixes::new(entries, partition, 0)))
                 }
@@ -915,82 +1003,11 @@ impl Sorted {
             Some(prefixes) => prefixes.same_partition(at),
             None => compare_partitions(rows[at], rows[at - 1]).is_eq(),
         };
-        let are_peers = |at: usize| match &prefixes {
-            Some(prefixes) => prefixes.are_peers(at),
-            None => keys[rows[at]] == keys[rows[at - 1]],
+        let compare_keys = |a: usize, b: usize| match &prefixes {
+            Some(prefixes) => prefixes.compare(a, b),
+            None => keys[rows[a]].cmp(&keys[rows[b]]),
         };
-        // where each partition starts, and at last where the last one ends
-        let positions = ranges(count, threads);
-        let starts = workers::parts(threads, positions.len(), |range| {
-            Ok(positions[range]
-                .clone()
-                .filter(|&at| at == 0 || !same_partition(at))
-                .collect::<Vec<usize>>())
-        })?;
-        let mut starts = starts.concat();
-        starts.push(count);
-        // the partitions of each part
-        let part_rows = if threads > 1 {
-            (count / (threads * 4)).max(PART_ROWS)
-        } else {
-            count
-        };
-        let mut cuts = vec![0];
-        for at in 1..starts.len() {
-            if starts[at] - starts[cuts[cuts.len() - 1]] >= part_rows || at + 1 == starts.len() {
-                cuts.push(at);
-            }
-        }
-        let parts = workers::parts(threads, cuts.len() - 1, |part| {
-            let bounds = &starts[cuts[part]..=cuts[part + 1]];
-            let first = bounds[0];
-            let range = first..bounds[bounds.len() - 1];
-            let first_position = first;
-            let partitions: Vec<(usize, usize)> = bounds.windows(2).map(|b| (b[0] - first, b[1] - first)).collect();
-            let rows = &rows[range.clone()];
-            let peers = if let &[(0, end)] = partitions.as_slice()
-                && end >= count / threads
-            {
-                // the keys of a partition are in order: a thread finds where the peers it starts and ends with do
-                written(end, threads, |range, peers: &mut [(usize, usize)]| {
-                    let (first, last) = (range.start, range.end);
-                    let key = &keys[rows[first]];
-                    let mut from = rows[..first].partition_point(|&row| keys[row] < *key);
-                    let mut position = first;
-                    while position < last {
-                        let mut to = position + 1;
-                        while to < last && are_peers(first_position + to) {
-                            to += 1;
-                        }
-                        let ends = if to == last {
-                            to + rows[to..].partition_point(|&row| keys[row] <= keys[rows[position]])
-                        } else {
-                            to
-                        };
-                        peers[position - first..to - first].fill((from, ends));
-                        (position, from) = (to, to);
-                    }
-                    Ok(())
-                })?
-            } else {
-                let mut peers = vec![(0, 0); rows.len()];
-                for &(begin, end) in &partitions {
-                    let mut peer_start = begin;
-                    for position in begin + 1..=end {
-                        if position == end || !are_peers(first_position + position) {
-                            peers[peer_start..position].fill((peer_start, position));
-                            peer_start = position;
-                        }
-                    }
-                }
-                peers
-            };
-            Ok(Part {
-                range,
-                partitions,
-                peers: Peers::Of(peers),
-            })
-        })?;
+        let parts = parts_of(count, threads, same_partition, compare_keys)?;
         Ok(Self {
             rows,
             in_order,
@@ -1001,29 +1018,131 @@ impl Sorted {
     }
 }
 
+/// The partitions of `count` rows in order, in parts, and their peers: `same_partition` tells whether the row at a
+/// position has the partition of the one before it, and `compare` compares the orders of two in one partition.
+fn parts_of(
+    count: usize,
+    threads: usize,
+    same_partition: impl Fn(usize) -> bool + Sync,
+    compare: impl Fn(usize, usize) -> std::cmp::Ordering + Sync,
+) -> Result<Vec<Part>> {
+    // where each partition starts, and at last where the last one ends
+    let positions = ranges(count, threads);
+    let starts = workers::parts(threads, positions.len(), |range| {
+        Ok(positions[range]
+            .clone()
+            .filter(|&at| at == 0 || !same_partition(at))
+            .collect::<Vec<usize>>())
+    })?;
+    let mut starts = starts.concat();
+    starts.push(count);
+    // the partitions of each part
+    let part_rows = if threads > 1 {
+        (count / (threads * 4)).max(PART_ROWS)
+    } else {
+        count
+    };
+    let mut cuts = vec![0];
+    for at in 1..starts.len() {
+        if starts[at] - starts[cuts[cuts.len() - 1]] >= part_rows || at + 1 == starts.len() {
+            cuts.push(at);
+        }
+    }
+    workers::parts(threads, cuts.len() - 1, |part| {
+        let bounds = &starts[cuts[part]..=cuts[part + 1]];
+        let first = bounds[0];
+        let range = first..bounds[bounds.len() - 1];
+        let first_position = first;
+        let partitions: Vec<(usize, usize)> = bounds.windows(2).map(|b| (b[0] - first, b[1] - first)).collect();
+        let compare = |a: usize, b: usize| compare(first_position + a, first_position + b);
+        let are_peers = |at: usize| compare(at - 1, at).is_eq();
+        // the first position of `positions`, in order, for which `before` does not hold
+        let first_of = |mut positions: Range<usize>, before: &dyn Fn(usize) -> bool| {
+            while !positions.is_empty() {
+                let middle = positions.start + positions.len() / 2;
+                if before(middle) {
+                    positions.start = middle + 1;
+                } else {
+                    positions.end = middle;
+                }
+            }
+            positions.start
+        };
+        let peers = if let &[(0, end)] = partitions.as_slice()
+            && end >= count / threads
+        {
+            // the keys of a partition are in order: a thread finds where the peers it starts and ends with do
+            written(end, threads, |range, peers: &mut [(usize, usize)]| {
+                let (first, last) = (range.start, range.end);
+                let mut from = first_of(0..first, &|at| compare(at, first).is_lt());
+                let mut position = first;
+                while position < last {
+                    let mut to = position + 1;
+                    while to < last && are_peers(to) {
+                        to += 1;
+                    }
+                    let ends = if to == last {
+                        first_of(to..end, &|at| compare(at, position).is_le())
+                    } else {
+                        to
+                    };
+                    peers[position - first..to - first].fill((from, ends));
+                    (position, from) = (to, to);
+                }
+                Ok(())
+            })?
+        } else {
+            let mut peers = vec![(0, 0); range.len()];
+            for &(begin, end) in &partitions {
+                let mut peer_start = begin;
+                for position in begin + 1..=end {
+                    if position == end || !are_peers(position) {
+                        peers[peer_start..position].fill((peer_start, position));
+                        peer_start = position;
+                    }
+                }
+            }
+            peers
+        };
+        Ok(Part {
+            range,
+            partitions,
+            peers: Peers::Of(peers),
+        })
+    })
+}
+
 /// `count` entries in order, of which `entry` gives that of each row, and whether they came in it.
 fn sorted<T: Ord + Copy + Send + Sync>(
     count: usize,
     threads: usize,
     entry: impl Fn(usize) -> T + Sync,
 ) -> Result<(Vec<T>, bool)> {
-    if threads > 1 {
-        let (mut entries, in_order) = workers::install(|| {
-            let entries: Vec<T> = (0..count).into_par_iter().map(&entry).collect();
-            let in_order = entries.par_windows(2).all(|pair| pair[0] <= pair[1]);
-            (entries, in_order)
-        });
-        if !in_order {
-            sort_by_ranges(&mut entries, threads)?;
-        }
-        return Ok((entries, in_order));
+    let mut entries: Vec<T> = if threads > 1 {
+        workers::install(|| (0..count).into_par_iter().map(&entry).collect())
+    } else {
+        (0..count).map(entry).collect()
+    };
+    let in_order = sort_entries(&mut entries, threads)?;
+    Ok((entries, in_order))
+}
+
+/// Sorts `entries`, no two of which are equal, and tells whether they were in order.
+fn sort_entries<T: Ord + Copy + Send + Sync>(entries: &mut [T], threads: usize) -> Result<bool> {
+    let in_order = if threads > 1 {
+        workers::install(|| entries.par_windows(2).all(|pair| pair[0] <= pair[1]))
+    } else {
+        entries.is_sorted()
+    };
+    if in_order {
+        return Ok(true);
     }
-    let mut entries: Vec<T> = (0..count).map(entry).collect();
-    let in_order = entries.is_sorted();
-    if !in_order {
+    if threads > 1 {
+        sort_by_ranges(entries, threads)?;
+    } else {
         entries.sort_unstable();
     }
-    Ok((entries, in_order))
+    Ok(false)
 }
 
 /// Sorts `entries`, no two of which are equal: threads put them into ranges of values, whose bounds a sample gives, and
@@ -1103,10 +1222,10 @@ impl Prefixes {
         (self.by_position[at] ^ self.by_position[at - 1]) & self.partition == 0
     }
 
-    /// Whether the row at `at` has the partition and the order of the one before it.
+    /// How the rows at two positions compare.
     #[inline]
-    fn are_peers(&self, at: usize) -> bool {
-        (self.by_position[at] ^ self.by_position[at - 1]) & self.keys == 0
+    fn compare(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        (self.by_position[a] & self.keys).cmp(&(self.by_position[b] & self.keys))
     }
 }
 
