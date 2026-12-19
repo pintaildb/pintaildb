@@ -655,6 +655,21 @@ impl Keys {
     fn select_flat<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
         kept.clear();
         kept.reserve(values.len());
+        if let Some(bits) = &self.exact {
+            // the masks of all the values first, in one loop the processor's widest copy of runs
+            let mut masks = Vec::new();
+            pintaildb_common::vector::bitmap_masks(
+                bits,
+                self.min,
+                self.max.wrapping_sub(self.min) as u64,
+                values,
+                &mut masks,
+            );
+            for (n, &mask) in masks.iter().enumerate() {
+                push_rows(mask, (n * 64) as u32, kept);
+            }
+            return;
+        }
         for (n, block) in values.chunks(64).enumerate() {
             let mask = match <&[T; 64]>::try_from(block) {
                 Ok(block) => self.mask(block),
@@ -678,22 +693,7 @@ impl Keys {
     /// A bit for each of `block` that is a key, by the bits of all values from `min` to `max`.
     #[inline]
     fn exact_mask<T: Copy + Into<i64>>(&self, bits: &[u64], block: &[T; 64]) -> u64 {
-        // a value out of the range, which wraps to past it where it is below, reads the bit past the last key's,
-        // which is never set
-        let past = (self.max.wrapping_sub(self.min) as u64).wrapping_add(1);
-        // [`SMALL_EXACT_PRF_BITS`] at most, so it fits; in a loop of its own, which runs on vectors
-        let offsets: [u32; 64] =
-            std::array::from_fn(|i| (block[i].into().wrapping_sub(self.min) as u64).min(past) as u32);
-        // the value's bit comes out lowest
-        let word = |at: u32| bits[(at / 64) as usize] >> (at % 64);
-        // four masks of 16 rows, so that a row waits only for every fourth before it; a bit goes in at the top
-        let mut masks = [0u64; 4];
-        for i in 0..16 {
-            for (part, mask) in masks.iter_mut().enumerate() {
-                *mask = (*mask >> 1) | (word(offsets[part * 16 + i]) << 63);
-            }
-        }
-        (masks[0] >> 48) | ((masks[1] >> 48) << 16) | ((masks[2] >> 48) << 32) | ((masks[3] >> 48) << 48)
+        pintaildb_common::vector::bitmap_mask(bits, self.min, self.max.wrapping_sub(self.min) as u64, block)
     }
 
     /// A bit for each of `block` that the Bloom filter lets through.
