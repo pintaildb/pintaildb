@@ -140,6 +140,16 @@
   twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
   instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
   Sums that statistics prove to fit in 64 bits take half the memory, in every `GROUP BY`.
+- Such a `GROUP BY` with several aggregates (`sum`, `avg`, `count`, `min` and `max` of numbers, dates and times) keeps
+  the states of a group side by side, so that a row finds them in one place: with five aggregates and 1 million groups
+  it takes about 0.4 of the time it took (phase 800).
+- `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
+  the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
+  than have a table of all groups each and then put those together (phases 801 and 804). For text,
+  from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
+  those to a table of its own (phase 812).
+- `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
+  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
   each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
