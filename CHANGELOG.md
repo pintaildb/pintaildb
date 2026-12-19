@@ -29,6 +29,12 @@
 
 ### Object storage
 
+- Azure requests go through an HTTP proxy: `azure_http_proxy` with `azure_proxy_user_name` and `azure_proxy_password`, or
+  a secret's `HTTP_PROXY`, `PROXY_USER_NAME` and `PROXY_PASSWORD`. Setting one was an error. The `HTTP_PROXY` environment
+  variable, which Azure requests ignored, is now used for them too.
+- The HTTP log hides of Azure requests what `azure_http_logging_redact_query_params` and
+  `azure_http_logging_redact_headers` name, and shows the rest. `azure_http_logging = false` leaves them out, and requests
+  that sign in are never logged. These settings had no effect.
 - Remote files read by `read_parquet`, `read_csv`, `read_json`, `read_text` and `read_blob` are kept in the
   external file cache, as C++ keeps them: reading the same S3 or HTTP file again sends no GET while its ETag is
   unchanged, and `pintaildb_external_file_cache()` lists its blocks. Before, only local files could be cached.
