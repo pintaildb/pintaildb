@@ -35,6 +35,10 @@
 
 ### Object storage
 
+- `EXPLAIN ANALYZE` shows the requests a query sent over HTTP and to S3, R2 and Google Cloud Storage: how many of each
+  method, retries included, and the bytes received and sent. The box appears from a connection's first such request on.
+- `SET azure_http_stats = true` makes `EXPLAIN ANALYZE` show how many requests the query sent to Azure, by method, and
+  the bytes received and sent. The setting had no effect.
 - Azure requests go through an HTTP proxy: `azure_http_proxy` with `azure_proxy_user_name` and `azure_proxy_password`, or
   a secret's `HTTP_PROXY`, `PROXY_USER_NAME` and `PROXY_PASSWORD`. Setting one was an error. The `HTTP_PROXY` environment
   variable, which Azure requests ignored, is now used for them too.
@@ -119,6 +123,11 @@
 
 ### Performance
 
+- Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
+  variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
+  `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
+  `percent_rank`, `cume_dist` and `ntile` with an ORDER BY of their own look each frame up in an index over the rows,
+  also with EXCLUDE and FILTER. `SET debug_window_mode = 'separate'` goes through the rows as before (phase 785).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).

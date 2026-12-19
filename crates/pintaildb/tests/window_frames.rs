@@ -1,0 +1,202 @@
+//! The frames of windows answered from an index over the rows give what going through the rows of each frame gives
+//! (`SET debug_window_mode = 'separate'`).
+
+use pintaildb::{Connection, Database};
+
+const ROWS: usize = 700;
+
+fn rows(connection: &mut Connection, sql: &str) -> Vec<String> {
+    let result = connection.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    (0..result.row_count())
+        .map(|row| result.value(0, row).try_to_string().unwrap())
+        .collect()
+}
+
+fn connection() -> Connection {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE TABLE t AS SELECT i, hash(i) % 3 AS p, (hash(i + 1) % 40)::INTEGER AS o,
+                CASE WHEN hash(i + 2) % 9 > 0 THEN (hash(i + 3) % 50)::BIGINT - 25 END AS n,
+                CASE WHEN hash(i + 4) % 9 > 0 THEN (hash(i + 5) % 64)::DOUBLE / 4 - 8 END AS d,
+                ((hash(i + 6) % 1000) / 10)::DECIMAL(9, 2) AS m, (hash(i + 7) % 90)::HUGEINT AS h,
+                'a long enough string ' || hash(i + 8) % 60 AS s, DATE '2020-01-01' + (hash(i + 9) % 99)::INTEGER AS dt,
+                hash(i + 10) % 4 > 0 AS f, (hash(i + 11) % 12)::INTEGER AS w, [n, o] AS l
+             FROM range({ROWS}) r(i)"
+        ))
+        .unwrap();
+    connection
+}
+
+const FRAMES: &[&str] = &[
+    "ROWS BETWEEN 40 PRECEDING AND 3 FOLLOWING",
+    "ROWS BETWEEN w PRECEDING AND o FOLLOWING",
+    "ROWS BETWEEN 5 FOLLOWING AND 90 FOLLOWING",
+    "ROWS BETWEEN UNBOUNDED PRECEDING AND w PRECEDING",
+    "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+    "RANGE BETWEEN 4 PRECEDING AND 2 FOLLOWING",
+    "GROUPS BETWEEN 3 PRECEDING AND 1 FOLLOWING",
+    "ROWS BETWEEN 40 PRECEDING AND 30 FOLLOWING EXCLUDE CURRENT ROW",
+    "ROWS BETWEEN 40 PRECEDING AND 30 FOLLOWING EXCLUDE GROUP",
+    "ROWS BETWEEN 40 PRECEDING AND 30 FOLLOWING EXCLUDE TIES",
+];
+
+/// Both ways of computing `functions`, over every frame, with and without partitions.
+fn check(functions: &[&str]) {
+    let mut connection = connection();
+    for function in functions {
+        // the ranks take no EXCLUDE
+        let ranks = function.contains("(ORDER BY") || function.starts_with("ntile");
+        for frame in FRAMES.iter().filter(|frame| !(ranks && frame.contains("EXCLUDE"))) {
+            for partition in ["", "PARTITION BY p "] {
+                // a RANGE needs one order; the ties of the others are broken, for rows in the same order both ways
+                let order = if frame.contains("RANGE") || frame.contains("GROUP") || frame.contains("TIES") {
+                    "o"
+                } else {
+                    "o, i"
+                };
+                let sql = format!("SELECT {function} OVER ({partition}ORDER BY {order} {frame}) FROM t ORDER BY i");
+                connection.query("SET debug_window_mode = 'window'").unwrap();
+                let indexed = rows(&mut connection, &sql);
+                connection.query("SET debug_window_mode = 'separate'").unwrap();
+                let naive = rows(&mut connection, &sql);
+                assert_eq!(indexed.len(), ROWS);
+                assert_eq!(indexed, naive, "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn counts_and_sums() {
+    // the numbers of `d` are sums of quarters, which are exact in any order
+    check(&[
+        "count(*)",
+        "count(n)",
+        "count(n) FILTER (f)",
+        "sum(n)",
+        "sum(o) FILTER (f)",
+        "avg(n)",
+        "sum(m)",
+        "avg(m)",
+        "sum(h)",
+        "sum(d)",
+        "avg(d) FILTER (f)",
+    ]);
+}
+
+#[test]
+fn extremes_and_places() {
+    check(&[
+        "min(n)",
+        "max(d) FILTER (f)",
+        "min(s)",
+        "max(dt)",
+        "max(l)",
+        "min(DISTINCT n)",
+        "first(n)",
+        "last(s)",
+        "any_value(n)",
+        "first(s ORDER BY d, i)",
+        "first_value(n)",
+        "last_value(s IGNORE NULLS)",
+        "last_value(n IGNORE NULLS)",
+        "nth_value(n, 3)",
+        "nth_value(s, w IGNORE NULLS)",
+        "nth_value(n, 4 ORDER BY m DESC, i)",
+        "last_value(l ORDER BY s, i)",
+    ]);
+}
+
+#[test]
+fn distinct_values() {
+    check(&[
+        "count(DISTINCT n)",
+        "count(DISTINCT s) FILTER (f)",
+        "sum(DISTINCT n)",
+        "avg(DISTINCT o)",
+        "sum(DISTINCT m)",
+    ]);
+}
+
+#[test]
+fn quantiles() {
+    check(&[
+        "median(n)",
+        "median(d) FILTER (f)",
+        "median(s)",
+        "median(dt)",
+        "median(m)",
+        "quantile_cont(d, 0.3)",
+        "quantile_cont(n, [0.1, 0.5, 0.95])",
+        "quantile_disc(s, 0.7)",
+        "quantile_disc(n, -0.2)",
+        "quantile_disc(m, [0.25, 0.75])",
+        "mad(n)",
+        "mad(d) FILTER (f)",
+    ]);
+}
+
+#[test]
+fn ranks_by_their_own_order() {
+    check(&[
+        "rank(ORDER BY n)",
+        "row_number(ORDER BY d DESC, i)",
+        "percent_rank(ORDER BY s)",
+        "cume_dist(ORDER BY n DESC)",
+        "ntile(4 ORDER BY m)",
+    ]);
+}
+
+/// They round, and the segment tree puts them together in another order than the rows have, as the C++ baseline does.
+#[test]
+fn variances_are_near_those_of_the_rows() {
+    let mut connection = connection();
+    for function in ["var_pop", "stddev_samp", "sem"] {
+        let sql = |mode: &str| {
+            (
+                format!("SET debug_window_mode = '{mode}'"),
+                format!("SELECT {function}(d) OVER (ORDER BY i ROWS BETWEEN 60 PRECEDING AND CURRENT ROW) FROM t"),
+            )
+        };
+        let mut results = ["window", "separate"].map(|mode| {
+            let (set, query) = sql(mode);
+            connection.query(&set).unwrap();
+            rows(&mut connection, &query)
+        });
+        let naive = results[1].split_off(0);
+        for (indexed, naive) in results[0].iter().zip(&naive) {
+            match (indexed.parse::<f64>(), naive.parse::<f64>()) {
+                (Ok(a), Ok(b)) => assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0), "{function}: {a} {b}"),
+                _ => assert_eq!(indexed, naive),
+            }
+        }
+    }
+}
+
+#[test]
+fn sums_that_overflow_fail() {
+    let mut connection = connection();
+    let error = connection
+        .query(
+            "SELECT sum(CASE WHEN i IN (5, 6) THEN 170141183460469231731687303715884105727::HUGEINT ELSE 0 END)
+                OVER (ORDER BY i ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) FROM t",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Overflow in HUGEINT addition"), "{error}");
+}
+
+/// Which partitions a thread gets depends on how many threads there are; how sums round must not.
+#[test]
+fn rounding_does_not_depend_on_the_threads() {
+    let mut connection = connection();
+    let sql = "SELECT sum(d / 7) OVER (PARTITION BY w ORDER BY i ROWS BETWEEN 30 PRECEDING AND 1 FOLLOWING) FROM t
+        ORDER BY i";
+    let results = [1, 2, 8].map(|threads| {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        rows(&mut connection, sql)
+    });
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+}
