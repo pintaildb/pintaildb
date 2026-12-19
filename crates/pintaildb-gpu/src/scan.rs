@@ -363,10 +363,13 @@ impl ScanQuery {
         let mut constants: Vec<i64> = self
             .programs()
             .flat_map(|p| &p.0)
-            .filter_map(|op| match op {
-                Op::Constant(k) => Some(*k),
-                _ => None,
+            .flat_map(|op| match *op {
+                Op::Constant(k) => [Some(k), None],
+                // and 2^64 divided by it, for the GPU to multiply by: it takes far longer to divide
+                Op::DivBy(by) => [Some(by), Some((u64::MAX / by.max(1) as u64) as i64)],
+                _ => [None; 2],
             })
+            .flatten()
             .collect();
         if constants.is_empty() {
             // a buffer has to have something in it
@@ -388,6 +391,11 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
             }
             Op::Neg => format!("(0ul - {})", stack.pop().ok_or("an op without operands")?),
             Op::Not => format!("ulong({} == 0)", stack.pop().ok_or("an op without operands")?),
+            Op::DivBy(_) => {
+                *constants += 2;
+                let of = stack.pop().ok_or("an op without operands")?;
+                format!("divided({of}, k[{}], k[{}])", *constants - 2, *constants - 1)
+            }
             op => {
                 let b = stack.pop().ok_or("an op without operands")?;
                 let a = stack.pop().ok_or("an op without operands")?;
@@ -396,7 +404,6 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Add => format!("({a} + {b})"),
                     Op::Sub => format!("({a} - {b})"),
                     Op::Mul => format!("({a} * {b})"),
-                    Op::Div => format!("floor_div(as_type<long>({a}), as_type<long>({b}))"),
                     Op::Lt => compare("<"),
                     Op::Le => compare("<="),
                     Op::Gt => compare(">"),
@@ -405,7 +412,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Ne => format!("ulong({a} != {b})"),
                     Op::And => format!("ulong(({a} != 0) & ({b} != 0))"),
                     Op::Or => format!("ulong(({a} != 0) | ({b} != 0))"),
-                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not => unreachable!("handled above"),
+                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) => unreachable!("handled above"),
                 }
             }
         };
@@ -421,7 +428,11 @@ const HEAD: &str = "#include <metal_stdlib>
 using namespace metal;
 struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint first; uint table; uint running;
     device const uint2 *runs; };
-static inline ulong floor_div(long a, long b) { return as_type<ulong>(a / b - long(a % b < 0)); }
+// `x` / `by` rounded down, of signed numbers: what `inverse` gives is that or 1 less
+static inline ulong divided(ulong x, ulong by, ulong inverse) {
+    ulong sign = as_type<ulong>(as_type<long>(x) >> 63), n = x ^ sign, q = mulhi(n, inverse);
+    return (q + ulong(n - q * by >= by)) ^ sign;
+}
 static inline ulong narrow(Tile t, uint i) {
     uint at = t.first + i * t.bits, shift = at & 31;
     device const uint *p = t.data + (at >> 5);

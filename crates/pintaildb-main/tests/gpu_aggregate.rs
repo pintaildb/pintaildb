@@ -219,7 +219,8 @@ fn auto_picks_the_gpu_where_it_is_faster() {
                  CASE i % 3 WHEN 0 THEN 'a' WHEN 1 THEN 'b' ELSE 'c' END AS s, \
                  CASE WHEN i = 77 THEN NULL ELSE (hash(i) % 900)::INTEGER END AS n, \
                  (i + (i * 7919) % 3)::BIGINT AS d, (hash(i // 50) % 1000)::INTEGER AS runs, \
-                 'name ' || (hash(i) % 1000) AS names, (hash(i, 3) % 200000)::BIGINT * 100003001 AS wide \
+                 'name ' || (hash(i) % 1000) AS names, (hash(i, 3) % 200000)::BIGINT * 100003001 AS wide, \
+                 TIMESTAMP '2023-01-01' + to_seconds((hash(i, 4) % 20000000)::BIGINT) AS at \
              FROM range(6000000) r(i)",
             "CREATE TABLE small AS SELECT * FROM big LIMIT 1000000",
             "CHECKPOINT",
@@ -263,6 +264,10 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         ("SELECT s, v, sum(d), max(i) FROM big GROUP BY s, v", true),
         ("SELECT wide, sum(d), count(n) FROM big GROUP BY wide", true),
         (
+            "SELECT date_trunc('hour', at) AS h, sum(v), count(s) FROM big WHERE s <> 'b' GROUP BY h",
+            true,
+        ),
+        (
             "SELECT count(*), sum(x) FROM (SELECT i, v, sum(d) AS x FROM big GROUP BY i, v)",
             false,
         ),
@@ -298,7 +303,7 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     }
     // rows after the file's are the CPU's to decode, the rest still the GPU's
     context
-        .query("INSERT INTO big VALUES (6000000, 1, 'a', NULL, 1, 1, 'b', 5)")
+        .query("INSERT INTO big VALUES (6000000, 1, 'a', NULL, 1, 1, 'b', 5, NULL)")
         .unwrap();
     gpu(&mut context, "off");
     let cpu = rows(&mut context, sql);

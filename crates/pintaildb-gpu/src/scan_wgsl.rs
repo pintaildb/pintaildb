@@ -34,7 +34,19 @@ struct Words { w: array<u32>, }
 @group(0) @binding(1) var<storage, read> rows: array<u32>;
 @group(0) @binding(2) var<storage, read> k: array<u64>;
 @group(0) @binding(3) var<storage, read> lookups: array<u32>;
-fn floor_div(a: i64, b: i64) -> u64 { return bitcast<u64>(a / b - select(0li, 1li, a % b < 0li)); }
+fn mulhi(a: u64, b: u64) -> u64 {
+    let half = 0xfffffffflu;
+    let one = (a >> 32u) * (b & half) + (((a & half) * (b & half)) >> 32u);
+    let two = (a & half) * (b >> 32u) + (one & half);
+    return (a >> 32u) * (b >> 32u) + (one >> 32u) + (two >> 32u);
+}
+fn divided(x: u64, by: u64, inverse: u64) -> u64 {
+    let below = bitcast<i64>(x) < 0li;
+    let n = select(x, ~x, below);
+    let less = mulhi(n, inverse);
+    let q = less + select(0lu, 1lu, n - less * by >= by);
+    return select(q, ~q, below);
+}
 fn narrow(t: Tile, i: u32) -> u64 {
     let at = t.first + i * t.bits; let shift = at & 31u; let p = (t.at >> 2u) + (at >> 5u);
     var x = u64(buffers[t.buffer].w[p]);
@@ -77,6 +89,10 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
             }
             Op::Neg => format!("(0lu - {})", pop()?),
             Op::Not => truth(format!("{} == 0lu", pop()?)),
+            Op::DivBy(_) => {
+                *constants += 2;
+                format!("divided({}, k[{}], k[{}])", pop()?, *constants - 2, *constants - 1)
+            }
             op => {
                 let (b, a) = (pop()?, pop()?);
                 let compare = |sign: &str| truth(format!("bitcast<i64>({a}) {sign} bitcast<i64>({b})"));
@@ -84,7 +100,6 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Add => format!("({a} + {b})"),
                     Op::Sub => format!("({a} - {b})"),
                     Op::Mul => format!("({a} * {b})"),
-                    Op::Div => format!("floor_div(bitcast<i64>({a}), bitcast<i64>({b}))"),
                     Op::Lt => compare("<"),
                     Op::Le => compare("<="),
                     Op::Gt => compare(">"),
@@ -93,7 +108,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Ne => truth(format!("{a} != {b}")),
                     Op::And => truth(format!("({a} != 0lu) & ({b} != 0lu)")),
                     Op::Or => truth(format!("({a} != 0lu) | ({b} != 0lu)")),
-                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not => unreachable!("handled above"),
+                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) => unreachable!("handled above"),
                 }
             }
         };
@@ -536,7 +551,15 @@ mod tests {
                         lookup: vec![true, false, false, false],
                         filter: rich.then(|| Program(filter.clone())),
                         keys: vec![column(0)],
-                        sums: vec![Program(vec![Column(1), Column(2), Add, Neg, Constant(2), Mul])],
+                        sums: vec![Program(vec![
+                            Column(1),
+                            Column(2),
+                            Add,
+                            Neg,
+                            Op::DivBy(7),
+                            Constant(2),
+                            Mul,
+                        ])],
                         largest: Vec::from_iter(rich.then(|| Largest {
                             value: Program(vec![Column(2), Constant(1), Sub]),
                             valid: Some(column(3)),

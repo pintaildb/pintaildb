@@ -696,7 +696,7 @@ fn division_rounds_down() {
     let Some(gpu) = Gpu::get() else { return };
     let scanner = gpu.scanner();
     let mut random = Random(0x1CE_B00DA);
-    use Op::{Add, Column, Constant, Div};
+    use Op::{Add, Column, Constant, DivBy};
     for (by, base, bits) in [
         (86_400_000_000i64, -3_000_000_000_000i64, 43),
         (3_600_000_000, 1_577_836_800_000_000, 38),
@@ -704,6 +704,9 @@ fn division_rounds_down() {
         (7, -100, 8),
         (1 << 40, i64::MIN, 64),
         (i64::MAX, i64::MIN, 64),
+        (3, i64::MIN, 64),
+        (i64::MAX - 1, 0, 63),
+        (1 << 62, -1, 63),
     ] {
         let of = |row: i64| row.div_euclid(by);
         let mut batch = Batch::new(1);
@@ -725,7 +728,7 @@ fn division_rounds_down() {
         // where that is few groups, also by them
         let groups = most.abs_diff(least) + 1;
         let by_group = groups <= 200;
-        let quotient = [Column(0), Constant(by), Div];
+        let quotient = [Column(0), DivBy(by)];
         let query = ScanQuery {
             columns: 1,
             lookup: vec![false],

@@ -127,8 +127,8 @@ pub enum Op {
     And,
     Or,
     Not,
-    /// rounded down, by a number above 0 (only in a [`crate::scan::ScanQuery`])
-    Div,
+    /// divided by this number above 0, rounded down (only in a [`crate::scan::ScanQuery`])
+    DivBy(i64),
 }
 
 impl Op {
@@ -149,7 +149,7 @@ impl Op {
             Op::And => 13,
             Op::Or => 14,
             Op::Not => 15,
-            Op::Div => 16,
+            Op::DivBy(_) => 16,
         }
     }
 
@@ -157,7 +157,7 @@ impl Op {
     fn pops(self) -> usize {
         match self {
             Op::Column(_) | Op::Constant(_) => 0,
-            Op::Neg | Op::Not => 1,
+            Op::Neg | Op::Not | Op::DivBy(_) => 1,
             _ => 2,
         }
     }
@@ -176,6 +176,11 @@ impl Program {
                 && usize::from(*c) >= columns
             {
                 return Err(format!("column {c} of {columns}"));
+            }
+            if let Op::DivBy(by) = op
+                && *by <= 0
+            {
+                return Err(format!("a division by {by}"));
             }
             depth = depth
                 .checked_sub(op.pops())
@@ -200,6 +205,7 @@ impl Program {
                 Op::Constant(k) => k,
                 Op::Neg => stack.pop().unwrap_or(0).wrapping_neg(),
                 Op::Not => i64::from(stack.pop().unwrap_or(0) == 0),
+                Op::DivBy(by) => stack.pop().unwrap_or(0).checked_div_euclid(by).unwrap_or(0),
                 op => {
                     let b = stack.pop().unwrap_or(0);
                     let a = stack.pop().unwrap_or(0);
@@ -207,7 +213,6 @@ impl Program {
                         Op::Add => a.wrapping_add(b),
                         Op::Sub => a.wrapping_sub(b),
                         Op::Mul => a.wrapping_mul(b),
-                        Op::Div => a.checked_div_euclid(b).unwrap_or(0),
                         Op::Lt => i64::from(a < b),
                         Op::Le => i64::from(a <= b),
                         Op::Gt => i64::from(a > b),

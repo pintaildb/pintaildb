@@ -848,7 +848,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
         let integers = match &of_time {
             Some(of_time) => {
                 operand(of_time.of, &mut inputs, &mut ops)?;
-                ops.extend([Op::Constant(of_time.every), Op::Div]);
+                ops.push(Op::DivBy(of_time.every));
                 true
             }
             None => integer_key(&expr, most, &mut inputs, &mut ops).is_some(),
@@ -1031,7 +1031,10 @@ impl Scan {
     /// Whether the GPU is expected to be faster with a [`GroupTable`] of `groups` groups (§12.12). The CPU's threads do well
     /// with one integer column of few values, and about as well where the table has few rows a group.
     fn shared_is_faster(&self, groups: usize) -> bool {
-        (self.keys.len() > 1 || groups >= AUTO_MIN_GROUPS) && groups <= self.table.row_count() / 2
+        // which it has to compute where it is of a time
+        let computed = |key: &Program| key.0.iter().any(|op| matches!(op, Op::DivBy(_)));
+        (self.keys.len() > 1 || groups >= AUTO_MIN_GROUPS || self.query.keys.iter().any(computed))
+            && groups <= self.table.row_count() / 2
     }
 
     /// Tells what the scan groups by: a table as long as it is, and columns. Two that are the same only make the slower plan
