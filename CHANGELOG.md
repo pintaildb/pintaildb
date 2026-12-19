@@ -148,6 +148,8 @@
   than have a table of all groups each and then put those together (phases 801 and 804). For text,
   from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
   those to a table of its own (phase 812).
+- Casts of integers to `DOUBLE` convert a vector at a time, and those of a `HUGEINT`, as a `sum` is, without a call for
+  each value that fits 64 bits (phase 843).
 - `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
   once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
