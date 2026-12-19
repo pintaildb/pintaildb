@@ -528,6 +528,8 @@ fn rows_sorting_before_compares_a_first_integer_as_its_key() {
     }
 }
 
+// Not under Miri: `SortKeys::concat` uses rayon, see `sorts_on_a_pool_as_on_one_thread`.
+#[cfg_attr(miri, ignore)]
 #[test]
 fn concatenated_keys_are_those_of_the_parts() {
     let part = |values: &[&str]| {
