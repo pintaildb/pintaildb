@@ -157,7 +157,8 @@
   the last has come, and each partition's groups are then put together and given out at once, which takes less memory
   than a group with its states for every row on each thread (phase 823).
   The groups are then kept one after another, with a small index to find them, and go into the result a chunk at a
-  time, which matters most with several aggregates (phase 833).
+  time, which matters most with several aggregates (phase 833). Sums and averages are written from where the groups
+  have them, not from a copy of each state (phase 838).
 - `GROUP BY` of a table in the order of the key takes less memory where there are many groups: what the groups of a
   thread have for their aggregates waits for the end in a fraction of the room, 8 bytes rather than 32 for a sum of one
   row (phase 825).
