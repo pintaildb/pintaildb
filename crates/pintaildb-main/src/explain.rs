@@ -6,6 +6,7 @@
 //! `TextTreeRenderer` (in [`text_tree_renderer`]) or as JSON. A physical plan takes its details from the logical plan it came from, whose
 //! expressions still have their names.
 
+use pintaildb_common::file_system::HttpCounters;
 use pintaildb_common::sort_key::OrderType;
 use pintaildb_core::execution::physical::PhysicalOperator;
 use pintaildb_core::optimizer::join_order::PlanEstimate;
@@ -15,6 +16,7 @@ use pintaildb_core::planner::expression::{BoundAggregate, BoundExpr, BoundWindow
 use pintaildb_core::planner::logical::{
     BoundOrderByNode, JoinAlgorithm, JoinCondition, LogicalOperator, LogicalOperatorKind as K,
 };
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::text_tree_renderer::{self, TextTreeConfig, TreeNode, split_lines, strip_outer_parens};
 
@@ -1544,6 +1546,46 @@ fn render_yaml_node(node: &ExplainNode, indent: usize, out: &mut String) {
 /// How EXPLAIN shows a plan: `format` is that of the statement, and `upper` is `operator_casing`.
 pub(super) fn render(node: &ExplainNode, format: &str, upper: bool) -> String {
     render_with_query(node, format, upper, None)
+}
+
+/// `HTTPState::WriteProfilingInformation`.
+pub(super) fn httpfs_box(counters: &HttpCounters) -> String {
+    let mut lines = request_lines(counters);
+    lines.push(format!("#DELETE: {}", counters.delete.load(Relaxed)));
+    // the client never sends one
+    lines.push("#OPTIONS: 0".to_string());
+    http_box("HTTPFS HTTP Stats", lines)
+}
+
+/// `AzureHTTPState::WriteProfilingInformation`.
+pub(super) fn azure_http_box(counters: &HttpCounters) -> String {
+    http_box("Azure HTTP Stats", request_lines(counters))
+}
+
+/// What the two boxes both say.
+fn request_lines(counters: &HttpCounters) -> Vec<String> {
+    let bytes = |counter: &AtomicU64| pintaildb_common::string_util::bytes_to_human_readable(counter.load(Relaxed));
+    vec![
+        format!("in: {}", bytes(&counters.bytes_received)),
+        format!("out: {}", bytes(&counters.bytes_sent)),
+        format!("#HEAD: {}", counters.head.load(Relaxed)),
+        format!("#GET: {}", counters.get.load(Relaxed)),
+        format!("#PUT: {}", counters.put.load(Relaxed)),
+        format!("#POST: {}", counters.post.load(Relaxed)),
+    ]
+}
+
+/// The box of a file system's requests, above the `Summary` one.
+fn http_box(title: &str, lines: Vec<String>) -> String {
+    const WIDTH: usize = 35;
+    let mut text = format!("┌{0}┐\n│┌{1}┐│\n", "─".repeat(WIDTH + 2), "─".repeat(WIDTH));
+    for line in [title.to_string(), String::new()].into_iter().chain(lines) {
+        // `QueryProfiler::DrawPadded`: the odd space is on the left
+        let right = (WIDTH - line.len()) / 2;
+        let left = WIDTH - line.len() - right;
+        text += &format!("││{}{line}{}││\n", " ".repeat(left), " ".repeat(right));
+    }
+    text + &format!("│└{1}┘│\n└{0}┘\n", "─".repeat(WIDTH + 2), "─".repeat(WIDTH))
 }
 
 /// The `Summary` box `QueryProfiler::RenderQueryTree` puts above the operator tree.
