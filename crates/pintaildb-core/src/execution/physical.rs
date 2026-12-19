@@ -7382,6 +7382,13 @@ impl PhysicalAggregate {
         count: usize,
         state: &mut AggregateSinkState,
     ) -> Result<bool> {
+        // (an argument that is a CASE of a column is the column, of the rows its condition holds for: `case_of_column`)
+        let plain = |input: &AggregateInput| {
+            input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none()
+        };
+        if !inputs.iter().all(plain) {
+            return Ok(false);
+        }
         if state.shared.is_none() && !self.start_shared(state)? {
             return Ok(false);
         }
