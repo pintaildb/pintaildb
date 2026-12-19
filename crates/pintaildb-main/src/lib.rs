@@ -378,7 +378,7 @@ struct SettingsOpener {
 }
 
 /// The connection's counters of the requests its statements send.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 struct HttpStates {
     /// `registered_state["http_state"]`: over HTTP(S) and S3
     httpfs: HttpState,
