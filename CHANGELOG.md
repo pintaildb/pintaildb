@@ -107,6 +107,9 @@
 
 ### Performance
 
+- On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
+  side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
+  Q17 20%).
 - ASOF joins run on all threads and compare typed keys. They kept the right side as single values, and looked up and
   wrote one row at a time behind a lock: they now sort the right side by key on all threads and look up a chunk of
   left rows at once. 5 million trades against 5 million quotes took 37 times as long as the C++ baseline on an x86
