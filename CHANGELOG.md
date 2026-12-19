@@ -123,6 +123,9 @@
 
 ### Performance
 
+- Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
+  both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
+  again, as C++ does. TPC-H Q16 at SF1 takes 6% less time on one thread and 1% less on 8 (phase 783).
 - TIMESTAMP and TIMESTAMPTZ columns stored in microseconds are read from Parquet files by PintailDB's own decoder.
   One such column in a query sent the whole scan to the slower Arrow reader. And where a filter keeps no row of a
   batch, the other columns' pages are now passed over without decompressing them, in every codec. A `SELECT *` that
