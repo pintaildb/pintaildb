@@ -88,6 +88,10 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
         &[]
     }
 
+    /// Tells the operator, before it runs, which of its columns the one above reads (`reads[i]` of column `i`). It
+    /// gives all of them all the same, and as they are; it may only spare work that makes others faster to read.
+    fn set_columns_read(&mut self, _reads: &[bool]) {}
+
     // Source interface
     fn is_source(&self) -> bool {
         false
@@ -5547,7 +5551,7 @@ impl PhysicalAggregate {
                     return Ok(());
                 }
                 None => {
-                    spill.memory.hold(more)?;
+                    spill.memory.grow(more)?;
                     more
                 }
             },
@@ -6419,10 +6423,13 @@ impl PhysicalAggregate {
                 piece.states.push(list);
             }
         }
+        // each piece's share of the table's rows, which its values were gathered from: measuring the values walked
+        // every string of every group (2% of TPC-DS Q4's samples at 8 threads, grouped by eight string columns)
+        let bytes_per_group = table.row_bytes() / table.len().max(1);
         let bytes = pieces
             .iter()
             .map(|piece| {
-                piece.value_bytes()
+                piece.hashes.len() * bytes_per_group
                     + piece.hashes.capacity() * std::mem::size_of::<u64>()
                     + piece.states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
             })

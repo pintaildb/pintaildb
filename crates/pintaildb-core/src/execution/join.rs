@@ -217,6 +217,9 @@ pub struct PhysicalJoin {
     operator_name: Option<&'static str>,
     /// the logger of the statement, which a hash join tells whether it spilled
     logger: Option<Arc<crate::logging::LogTarget>>,
+    /// the build columns that neither the operator above nor the predicate reads
+    /// ([`PhysicalOperator::set_columns_read`])
+    unread: Vec<bool>,
 }
 
 /// How many positions of the sorted build side a leaf of [`SecondIndex`] has.
@@ -517,6 +520,7 @@ impl KeyList {
         }
     }
 
+    #[inline]
     fn push(&mut self, key: JoinKey) {
         match (&mut *self, key) {
             (Self::Words(words), JoinKey::Word(word)) => push_grown(words, word),
@@ -646,6 +650,7 @@ impl KeyRows {
         self.rows.is_empty()
     }
 
+    #[inline]
     fn push(&mut self, key: JoinKey, hash: u64, row: u32) {
         self.keys.push(key);
         push_grown(&mut self.hashes, hash);
@@ -1048,16 +1053,34 @@ fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -
 fn string_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
     let format = vector.to_unified(count);
     (0..count)
-        .map(|row| {
-            format.is_valid(row).then(|| {
-                let bytes = format.str_at(row);
-                match pack_short_string(bytes) {
-                    Some(word) => JoinKey::Word(word),
-                    None => pack_string(bytes).map_or_else(|| JoinKey::Row(RowKey::from_bytes(bytes)), JoinKey::Quad),
-                }
-            })
-        })
+        .map(|row| format.is_valid(row).then(|| string_key(format.str_at(row))))
         .collect()
+}
+
+/// The key of the string of `bytes`; see [`string_keys_of`].
+#[inline]
+fn string_key(bytes: &[u8]) -> JoinKey {
+    match pack_short_string(bytes) {
+        Some(word) => JoinKey::Word(word),
+        None => pack_string(bytes).map_or_else(|| JoinKey::Row(RowKey::from_bytes(bytes)), JoinKey::Quad),
+    }
+}
+
+/// Adds the keys of rows `first..` of a build, the first `count` strings of `vector`, to the partitions of their hash
+/// in `lists`, each straight from its string, as [`push_words`] does with words. Whether a key was NULL.
+fn push_strings(lists: &mut [KeyRows], vector: &Vector, count: usize, first: usize) -> bool {
+    let format = vector.to_unified(count);
+    let mut has_null = false;
+    for row in 0..count {
+        if !format.is_valid(row) {
+            has_null = true;
+            continue;
+        }
+        let key = string_key(format.str_at(row));
+        let hash = key_hash(&key);
+        lists[partition_of_hash(hash)].push(key, hash, (first + row) as u32);
+    }
+    has_null
 }
 
 /// A string of at most 7 bytes as one word: its length in the low byte and its bytes above it, so that two such
@@ -1169,6 +1192,7 @@ fn split_of_hash(hash: u64, splits: u32) -> usize {
 }
 
 /// The hash of a key, which picks both its partition and its slot in the partition's table.
+#[inline]
 fn key_hash(key: &JoinKey) -> u64 {
     match key {
         JoinKey::Word(word) => hash_word(*word),
@@ -1176,7 +1200,7 @@ fn key_hash(key: &JoinKey) -> u64 {
         JoinKey::Quad(words) => {
             let mut hasher = KeyHasher::default();
             for word in words {
-                hasher.write(&word.to_le_bytes());
+                hasher.write_u64(*word);
             }
             hasher.finish()
         }
@@ -1367,8 +1391,11 @@ impl JoinBuild {
         let count = self.count;
         let room = if done { count } else { count.next_power_of_two() };
         let copy = |target: &mut Vector, sources: Vec<(Vector, usize, usize)>| {
-            if target.capacity() < count {
-                target.resize(room);
+            if sources.first().is_some_and(|&(_, offset, _)| offset == 0) {
+                // no row yet
+                *target = Vector::with_room(target.logical_type().clone(), room);
+            } else if target.capacity() < count {
+                target.reserve(room);
             }
             // each chunk's rows in order: a flat chunk is copied as it is (`copy_range_from`), others row by row
             for (source, offset, len) in sources {
@@ -1481,6 +1508,32 @@ impl Partition {
     /// The partition of the keys of the build, `keys`, and of those threads handed over after them, `segments`.
     /// Each list goes once it is read: copying them into one first would take the room of all of them again.
     fn new((keys, segments): PartitionKeys) -> Self {
+        macro_rules! of_one_kind {
+            ($kind:ident) => {{
+                let is_kind = |list: &KeyRows| list.is_empty() || matches!(list.keys, KeyList::$kind(_));
+                if is_kind(&keys) && segments.iter().all(|segment| is_kind(&segment.keys)) {
+                    let lists = std::iter::once((keys, 0))
+                        .chain(segments.into_iter().map(|segment| (segment.keys, segment.first)))
+                        .filter_map(|(list, first)| match list.keys {
+                            KeyList::$kind(keys) => Some((keys, list.hashes, list.rows, first)),
+                            _ => None,
+                        })
+                        .collect();
+                    return Self::of_items(lists, KeyList::$kind);
+                }
+            }};
+        }
+        // the kind of the first keys there are: an empty list may be of any
+        let some = std::iter::once(&keys)
+            .chain(segments.iter().map(|segment| &segment.keys))
+            .find(|list| !list.is_empty())
+            .map(|list| &list.keys);
+        match some {
+            Some(KeyList::Words(_)) => of_one_kind!(Words),
+            Some(KeyList::Pairs(_)) => of_one_kind!(Pairs),
+            Some(KeyList::Quads(_)) => of_one_kind!(Quads),
+            Some(KeyList::Keys(_)) | None => {}
+        }
         let count = keys.len() + segments.iter().map(|segment| segment.keys.len()).sum::<usize>();
         let keys = keys.into_iter().chain(segments.into_iter().flat_map(|segment| {
             let first = segment.first;
@@ -1530,6 +1583,57 @@ impl Partition {
             partition.keys.shrink();
         }
         partition.arrange(&sizes, group_of, rows_in_order);
+        partition
+    }
+
+    /// [`Self::new`] of `lists` of keys of one size, with the hashes and the rows of each and where its rows start: the
+    /// keys are read where they are, with no [`JoinKey`] made of each. While every key is new (a primary key), a row's
+    /// group is its place, and no group is kept for it, as in [`Self::new_dense`].
+    fn of_items<K: Copy + PartialEq>(lists: Vec<ItemList<K>>, list_of: fn(Vec<K>) -> KeyList) -> Self {
+        const AHEAD: usize = 16;
+        let count = lists.iter().map(|(keys, ..)| keys.len()).sum::<usize>();
+        let mut table = Slots::with_capacity(count);
+        let mut found: Vec<K> = Vec::with_capacity(count);
+        let mut rows_in_order = Vec::with_capacity(count);
+        let mut repeated: Option<(Vec<u32>, Vec<u32>)> = None;
+        for (keys, hashes, rows, first) in lists {
+            for (at, ((key, &hash), row)) in keys.iter().zip(&hashes).zip(rows).enumerate() {
+                if let Some(&ahead) = hashes.get(at + AHEAD) {
+                    table.prefetch(ahead);
+                }
+                match table.find(hash, |group| found[group] == *key) {
+                    Ok(group) => {
+                        let (sizes, group_of) = repeated
+                            .get_or_insert_with(|| (vec![1; found.len()], (0..rows_in_order.len() as u32).collect()));
+                        sizes[group] += 1;
+                        group_of.push(group as u32);
+                    }
+                    Err(slot) => {
+                        let group = found.len() as u32;
+                        table.insert(slot.expect("there are slots for every key"), hash, group);
+                        found.push(*key);
+                        if let Some((sizes, group_of)) = &mut repeated {
+                            sizes.push(1);
+                            group_of.push(group);
+                        }
+                    }
+                }
+                rows_in_order.push(row + first);
+            }
+        }
+        // room for every row's key was taken; most of it unused when keys repeat
+        if found.len() * 2 < count {
+            found.shrink_to_fit();
+        }
+        let mut partition = Self {
+            table,
+            keys: list_of(found),
+            ..Self::default()
+        };
+        match repeated {
+            Some((sizes, group_of)) => partition.arrange(&sizes, group_of, rows_in_order),
+            None => partition.rows = rows_in_order,
+        }
         partition
     }
 
@@ -1860,8 +1964,9 @@ impl FinishedBuild {
     /// Rows `rows` of the build side, as dictionaries of the build columns. Of a small build side those have a cache,
     /// by which what reads them above works once per build row. The VARCHAR columns of a larger one are gathered into
     /// vectors of their own (`TupleDataCollection::Gather`), so that what reads the strings, such as a grouping that
-    /// hashes, matches and copies them, reads them in order rather than all over the build side.
-    fn build_rows(&self, rows: Vec<u32>) -> DataChunk {
+    /// hashes, matches and copies them, reads them in order rather than all over the build side. Those of `unread`
+    /// stay dictionaries: nothing reads them, and gathering them reads the build side at a random place for each row.
+    fn build_rows(&self, rows: Vec<u32>, unread: &[bool]) -> DataChunk {
         let mut chunk = PhysicalJoin::rows_of(&self.data, rows);
         let count = chunk.len();
         if !self.dictionaries.is_empty() {
@@ -1870,8 +1975,8 @@ impl FinishedBuild {
             }
             return chunk;
         }
-        for column in chunk.columns_mut() {
-            if column.physical_type() == PhysicalType::Varchar {
+        for (at, column) in chunk.columns_mut().iter_mut().enumerate() {
+            if column.physical_type() == PhysicalType::Varchar && !unread.get(at).is_some_and(|&unread| unread) {
                 column.flatten(count);
             }
         }
@@ -1961,6 +2066,9 @@ impl FinishedBuild {
 /// The keys of a partition: those in the build, and those threads handed over after them.
 type PartitionKeys = (KeyRows, Vec<KeySegment>);
 
+/// Keys of one size, the hash and the row of each, and where the rows of the list start.
+type ItemList<K> = (Vec<K>, Vec<u64>, Vec<u32>, u32);
+
 /// The keys of a partition that one thread handed over, by their row among its rows, which start at `first`.
 #[derive(Debug)]
 struct KeySegment {
@@ -2036,13 +2144,13 @@ impl LocalBuild {
             self.columns = chunk
                 .columns()
                 .iter()
-                .map(|column| Vector::new(column.logical_type().clone(), chunk.len().max(STANDARD_VECTOR_SIZE)))
+                .map(|column| Vector::with_room(column.logical_type().clone(), chunk.len().max(STANDARD_VECTOR_SIZE)))
                 .collect();
         }
         let rows = self.rows + chunk.len();
         for (target, source) in self.columns.iter_mut().zip(chunk.columns()) {
             if target.capacity() < rows {
-                target.resize(rows.next_power_of_two());
+                target.reserve(rows.next_power_of_two());
             }
             target.copy_range_from(source, 0, chunk.len(), self.rows, StringCopy::Reference);
         }
@@ -2220,6 +2328,7 @@ impl PhysicalJoin {
             bounds: Vec::new(),
             operator_name: None,
             logger: crate::logging::current_file_logger(),
+            unread: Vec::new(),
         }
     }
 
@@ -2519,10 +2628,10 @@ impl PhysicalJoin {
                     build.reserved += bytes;
                 } else if build.count >= MIN_SPILL_ROWS {
                     self.spill_partitions(build, spill)?;
-                } else if self.memory.hold(bytes).is_ok() {
+                } else if self.memory.try_hold(bytes) {
                     build.reserved += bytes;
                 } else {
-                    // the pool's out-of-memory error: the rows, this chunk's among them, go to files instead
+                    // the pool is full: the rows, this chunk's among them, go to files instead
                     self.spill_partitions(build, spill)?;
                 }
             }
@@ -2595,7 +2704,7 @@ impl PhysicalJoin {
         if bytes == 0 || !lots.routed() {
             return;
         }
-        if self.memory.try_grow(bytes) || (lots.rows < MIN_SPILL_ROWS && self.memory.hold(bytes).is_ok()) {
+        if self.memory.try_grow(bytes) || (lots.rows < MIN_SPILL_ROWS && self.memory.try_hold(bytes)) {
             lots.charge();
         } else {
             lots.spill_largest();
@@ -2854,12 +2963,13 @@ impl PhysicalJoin {
         if let Some(file) = file {
             let mut reader = file.into_reader()?;
             while let Some(chunk) = reader.next_chunk()? {
-                let grown = memory.grow(estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY);
+                let bytes = estimated_bytes(&chunk) + chunk.len() * BYTES_PER_KEY;
                 chunks.push(chunk);
-                let too_large = match grown {
-                    Err(error) if !may_split => return Err(error),
-                    Err(_) => true,
-                    Ok(()) => forced && memory.bytes() > FORCED_SPLIT_BYTES,
+                let too_large = if may_split {
+                    !memory.try_grow(bytes) || (forced && memory.bytes() > FORCED_SPLIT_BYTES)
+                } else {
+                    memory.grow(bytes, &self.memory)?;
+                    false
                 };
                 if too_large {
                     // what it read goes to files again, and its memory back to the pool meanwhile
@@ -2948,7 +3058,7 @@ impl PhysicalJoin {
             return None;
         }
         let count = rows.len();
-        let right = build.build_rows(rows);
+        let right = build.build_rows(rows, &self.unread);
         if matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti) {
             return Some(right);
         }
@@ -3236,7 +3346,7 @@ impl PhysicalJoin {
                 None => input.columns().to_vec(),
                 Some(left) => Self::rows_of(input, left).columns().to_vec(),
             };
-            columns.extend_from_slice(build.build_rows(right).columns());
+            columns.extend_from_slice(build.build_rows(right, &self.unread).columns());
             return Ok((DataChunk::from_columns(columns, count), OperatorResult::NeedMoreInput));
         }
         let probe = match slot {
@@ -3344,7 +3454,7 @@ impl PhysicalJoin {
             // the pairs' rows, which a join that only marks its rows needs for a predicate only
             let pairs_of = || {
                 let mut columns = Self::rows_of(input, left.clone()).columns().to_vec();
-                columns.extend_from_slice(build.build_rows(right.clone()).columns());
+                columns.extend_from_slice(build.build_rows(right.clone(), &self.unread).columns());
                 DataChunk::from_columns(columns, count)
             };
             let mut pairs = (emit_pairs || self.predicate.is_some()).then(pairs_of);
@@ -3811,6 +3921,27 @@ impl PhysicalJoin {
 }
 
 impl PhysicalOperator for PhysicalJoin {
+    fn set_columns_read(&mut self, reads: &[bool]) {
+        // the joins that give the columns of both sides; the others have none of the build side, or work it out
+        if !matches!(
+            self.join_type,
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer
+        ) {
+            return;
+        }
+        let left = self.children[0].types().len();
+        let mut reads = reads.to_vec();
+        self.predicate
+            .iter()
+            .for_each(|predicate| super::mark_columns_read(predicate, &mut reads));
+        self.unread = reads.iter().skip(left).map(|read| !read).collect();
+        // a join below gives its columns to this one, which reads those of its conditions too
+        reads.truncate(left);
+        for condition in self.conditions.iter().chain(&self.range) {
+            super::mark_columns_read(&condition.left, &mut reads);
+        }
+        self.children[0].set_columns_read(&reads);
+    }
     /// `PhysicalJoin` is a `CachingPhysicalOperator`
     fn caches_output(&self) -> bool {
         true
@@ -3906,6 +4037,11 @@ impl PhysicalOperator for PhysicalJoin {
             Some(words) => {
                 let first = local.push_rows(chunk);
                 local.has_null_key |= push_words(&mut local.keys, &words, first, true);
+            }
+            None if !self.keys_only() && key_kind(&self.conditions) == KeyKind::String => {
+                let keys = execute(&self.conditions[0].right, chunk)?;
+                let first = local.push_rows(chunk);
+                local.has_null_key |= push_strings(&mut local.keys, &keys, chunk.len(), first);
             }
             None => {
                 let mut keys = self.build_keys(chunk, true)?;
@@ -4286,6 +4422,101 @@ mod tests {
                 .group(key_hash(&JoinKey::Word(8)), &JoinKey::Word(8))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn strings_go_to_the_partitions_their_keys_go_to_one_by_one() {
+        let strings = [
+            "",
+            "short",
+            "eighteen bytes: 01",
+            "a string of more than thirty-one bytes",
+            "short",
+        ];
+        let chunk = chunk_of(&[0; 5], &strings);
+        let mut vector = chunk.columns()[1].clone();
+        vector.flatten(5);
+        vector.set_null(1, true);
+        let mut lists: Vec<KeyRows> = (0..PARTITIONS).map(|_| KeyRows::default()).collect();
+        assert!(push_strings(&mut lists, &vector, 5, 10));
+        let mut pushed: Vec<_> = lists
+            .into_iter()
+            .enumerate()
+            .flat_map(|(partition, list)| {
+                list.into_iter()
+                    .map(move |(key, hash, row)| (row, partition, hash, key))
+            })
+            .collect();
+        pushed.sort_by_key(|&(row, ..)| row);
+        let expected: Vec<_> = string_keys_of(&vector, 5)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, key)| key.map(|key| (row as u32 + 10, partition_of(&key), key_hash(&key), key)))
+            .collect();
+        assert_eq!(expected.len(), 4);
+        assert_eq!(pushed, expected);
+    }
+
+    #[test]
+    fn partitions_of_one_kind_of_keys_group_their_rows() {
+        let quad = |n: u64| JoinKey::Quad([n, 0, n, 9]);
+        let list = |keys: &[JoinKey]| {
+            let mut list = KeyRows::default();
+            for (row, key) in keys.iter().enumerate() {
+                list.push(key.clone(), key_hash(key), row as u32);
+            }
+            list
+        };
+        let segment = |keys: &[JoinKey], first| KeySegment {
+            keys: list(keys),
+            first,
+        };
+        // all different, then a key again in a later list and one within it; an empty list of words is no other kind
+        for (second, rows) in [
+            (vec![quad(3), quad(4)], vec![vec![0], vec![1], vec![2], vec![3]]),
+            (
+                vec![quad(1), quad(3), quad(3)],
+                vec![vec![0, 2], vec![1], vec![3, 4], vec![]],
+            ),
+            // one of another kind among them
+            (
+                vec![JoinKey::Word(1), quad(1)],
+                vec![vec![0, 3], vec![1], vec![], vec![]],
+            ),
+        ] {
+            let segments = vec![segment(&[quad(1), quad(2)], 0), segment(&[], 2), segment(&second, 2)];
+            let partition = Partition::new((KeyRows::default(), segments));
+            for (n, rows) in (1..).zip(rows) {
+                let key = quad(n);
+                let found = partition
+                    .group(key_hash(&key), &key)
+                    .map(|group| partition.rows(group).to_vec());
+                assert_eq!(found.unwrap_or_default(), rows, "key {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn build_columns_nothing_reads_are_not_gathered() {
+        let strings: Vec<String> = (0..DICTIONARY_ROWS + 1)
+            .map(|n| format!("a string of row {n}"))
+            .collect();
+        let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+        let chunk = chunk_of(&vec![7; strings.len()], &strings);
+        let mut build = JoinBuild::new(&[LogicalType::BIGINT, LogicalType::VARCHAR]);
+        PhysicalJoin::append_rows(&mut build, &chunk, Vec::new());
+        let finished = PhysicalJoin::finish_build(&mut build, 1, strings.len(), false);
+        for (unread, kind) in [
+            (&[][..], VectorType::Flat),
+            (&[true, false], VectorType::Flat),
+            (&[false, true], VectorType::Dictionary),
+        ] {
+            let rows = finished.build_rows(vec![9, 3], unread);
+            assert_eq!(rows.columns()[1].vector_type(), kind);
+            // whatever its form, the column has its values
+            assert_eq!(rows.columns()[1].get_value(0), Value::varchar("a string of row 9"));
+            assert_eq!(rows.columns()[1].get_value(1), Value::varchar("a string of row 3"));
+        }
     }
 
     #[test]
