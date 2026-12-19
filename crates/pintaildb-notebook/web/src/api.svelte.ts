@@ -64,8 +64,9 @@ export class ApiError extends Error {
 }
 
 /** Whether the last request reached the server; the header shows it, and a banner when it is gone. `refused`: it
- * answered, but not to this page's token, as after `pintaildb notebook` started again (a new link, a new token). */
-export const connection = $state({ online: true, refused: false });
+ * answered, but not to this page's token, as after `pintaildb notebook` started again (a new link, a new token).
+ * `stopped`: this page stopped it, so its silence is no surprise. */
+export const connection = $state({ online: true, refused: false, stopped: false });
 /** requests sent so far, and the latest one refused */
 let sent = 0;
 let refusedAt = 0;
@@ -135,6 +136,8 @@ export interface Info {
   notebook: string | null;
   /** the server keeps the Untitled notebook, for every notebook this user runs; else the page does */
   keeps_state?: boolean;
+  /** the page may stop the server; not a shared one, nor one started with --no-stop */
+  can_stop?: boolean;
   /** on a shared server: who is logged in, and the databases they may open */
   shared?: { user: string; databases: string[] } | null;
 }
@@ -142,7 +145,15 @@ export interface Info {
 export async function info(): Promise<Info> {
   const response = await send('/info');
   if (!response.ok) throw await failure(response);
+  connection.stopped = false;
   return response.json();
+}
+
+/** Stops the notebook server, for every page open on it. */
+export async function stopServer(): Promise<void> {
+  const response = await send('/stop', { method: 'POST' });
+  if (!response.ok) throw await failure(response);
+  connection.stopped = true;
 }
 
 /** An error of the SQL, with its place in the cell when the engine gave one. */
