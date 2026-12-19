@@ -1322,6 +1322,7 @@ the same ABI as a loaded one.
     `metadata_cache.test` and `parquet_glob_s3.test` not compared since)
   - [x] httpfs: partitioned globs list no further than their types need, and `union_by_name` reads schemas in parallel
     while the glob is listed (phase 795)
+  - [x] httpfs: a filter on hive partitions leaves directories out of an S3 glob's listing (phase 806)
   - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
 - [x] 51a. encodings (phase 378): `pintaildb-encodings`, compiled in behind the default `encodings` feature of
   `pintaildb-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with

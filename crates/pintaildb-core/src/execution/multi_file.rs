@@ -258,6 +258,10 @@ struct FileListState {
     allow_empty: bool,
     /// the hive partitions every file has to have, where the bind settled their types before every file was found
     partitions: Option<HivePartitions>,
+    /// the directories whose files are wanted, where a filter on the hive partitions rules out others
+    wanted: Option<pintaildb_common::file_system::DirectoryFilter>,
+    /// a listing left out directories, whose files are not known
+    left_out: bool,
     /// an expansion failed: every later ask fails as it did
     failed: Option<pintaildb_common::Error>,
 }
@@ -361,7 +365,10 @@ impl FileListState {
                     None => {
                         let (pattern, found) = (pattern.clone(), *found);
                         self.current = None;
-                        if !found && !self.allow_empty {
+                        let left_out = glob.left_out();
+                        self.left_out |= left_out;
+                        // what a directory left out has is not known, so the pattern may find files
+                        if !found && !left_out && !self.allow_empty {
                             return Err(no_files(&pattern));
                         }
                     }
@@ -376,7 +383,10 @@ impl FileListState {
                 && pintaildb_common::file_system::is_remote(&pattern)
                 && pintaildb_common::file_system::has_glob(&pattern)
             {
-                let glob = crate::execution::file_system::try_glob_files(&pattern)?;
+                let mut glob = crate::execution::file_system::try_glob_files(&pattern)?;
+                if let Some(pruned) = self.wanted.as_ref().and_then(|wanted| glob.pruned(wanted)) {
+                    glob = pruned;
+                }
                 self.current = Some((pattern, glob, false));
                 continue;
             }
@@ -417,7 +427,7 @@ impl serde::Serialize for FileList {
         let form = {
             let state = self.0.lock();
             // a glob listed part way has a listing that can't be written; a list that failed fails when it is asked
-            if state.current.is_some() || state.failed.is_some() {
+            if state.current.is_some() || state.failed.is_some() || (state.wanted.is_some() && !state.done()) {
                 return Err(crate::planner::fragment::failed(format!(
                     "{} a file list in the middle of listing",
                     crate::planner::fragment::UNSUPPORTED
@@ -458,6 +468,8 @@ impl<'de> serde::Deserialize<'de> for FileList {
             extension,
             allow_empty: form.allow_empty,
             partitions: form.partitions,
+            wanted: None,
+            left_out: false,
             failed: None,
         }))
     }
@@ -481,6 +493,8 @@ impl FileList {
             extension: "",
             allow_empty: true,
             partitions: None,
+            wanted: None,
+            left_out: false,
             failed: None,
         })
     }
@@ -496,6 +510,8 @@ impl FileList {
             extension,
             allow_empty,
             partitions: None,
+            wanted: None,
+            left_out: false,
             failed: None,
         })
     }
@@ -554,6 +570,51 @@ impl FileList {
         state.files.iter().try_for_each(|path| partitions.check(path))?;
         state.partitions = Some(partitions);
         Ok(())
+    }
+
+    /// The files of this list without those of the directories `wanted` is false for, which are then not listed where
+    /// that is possible: the rest is listed on its own, and this list, which other scans may share, stays as it is.
+    /// Files of such directories may still be among them. `None` if no listing is left to do.
+    pub fn pruned(&self, wanted: pintaildb_common::file_system::DirectoryFilter) -> Option<Self> {
+        if !self.listing() {
+            return None;
+        }
+        let state = self.0.lock();
+        if state.failed.is_some() {
+            return None;
+        }
+        let current = match &state.current {
+            Some((pattern, glob, found)) => Some((pattern.clone(), glob.pruned(&wanted)?, *found)),
+            None => None,
+        };
+        Some(Self::with_state(FileListState {
+            given: state.given.clone(),
+            files: state.files.clone(),
+            patterns: state.patterns.clone(),
+            current,
+            extension: state.extension,
+            allow_empty: state.allow_empty,
+            partitions: state.partitions.clone(),
+            wanted: Some(wanted),
+            left_out: state.left_out,
+            failed: None,
+        }))
+    }
+
+    /// Of the files found, a list of those `keep` says.
+    pub fn keep(&self, keep: &[bool]) -> Self {
+        let mut keep = keep.iter();
+        let mut files = self.known();
+        files.retain(|_| keep.next().copied().unwrap_or(true));
+        let kept = Self::new(files);
+        kept.0.lock().left_out = self.left_out();
+        kept
+    }
+
+    /// Whether directories were left out of the listing ([`FileList::pruned`]), so that how many files there are
+    /// without the filters is not known.
+    pub fn left_out(&self) -> bool {
+        self.0.lock().left_out
     }
 
     /// `UnionByName::ReadUnionData`: what `read` gives for each file after the first, in their order, on up to

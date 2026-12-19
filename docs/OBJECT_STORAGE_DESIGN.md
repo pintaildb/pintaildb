@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689, and of partitioned globs and `union_by_name` in phase 795; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780, and its requests in EXPLAIN ANALYZE in phase 786, those over HTTP and to S3 in phase 787. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689, and of partitioned globs and `union_by_name` in phase 795; listing only the directories a partition filter allows in phase 806; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780, and its requests in EXPLAIN ANALYZE in phase 786, those over HTTP and to S3 in phase 787. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -1050,6 +1050,28 @@ scan of several files runs on threads, as C++'s `CSVGlobalState` hands threads t
 - Left: the CSV and JSON scans on several threads still need every file (CSV splits only one file among threads;
   JSON reads its files whole first; done in phase 689).
 
+**Done, phase 806:** a filter on hive partitions leaves directories out of an S3 glob's listing. **Not in C++**, which
+lists every file and then leaves some out (`HivePartitioning::ApplyFiltersToFileList`).
+- It works where the glob is still being listed when the optimizer has the filters: where phase 795 settled the
+  partitions' types early (`hive_types`, `hive_types_autocast = false`, or asked-for partitions found to be VARCHAR).
+  Types detected from the values still need every file at bind.
+- `prune_files` (`optimizer/scan_filters.rs`) gives the `FileList` the filters that read only hive partitions
+  (`DirectoryFilters`). They are worked out for a directory's path as for a file's: a filter that reads a partition not
+  yet in the path, or that can't be worked out (a value that can't be cast), says nothing. The files found are then
+  filtered as before, so the files read are the same.
+- `FileList::pruned` is a list of its own that goes on from where the bind stopped, as other scans of the query may share
+  the bind's list. `GlobFiles::pruned` gives it a copy of the S3 glob, with the directories already listed or still
+  to list, less those ruled out.
+- By directory, the glob doesn't go into a directory that is ruled out. Flat, when a page ends in one, the next page
+  starts after it (`start-after`), so it takes never more pages than the whole listing. A server that begins again
+  instead doesn't know `start-after`: that page is dropped, and the glob goes on page by page.
+- Not known of directories left out: their number of files (`EXPLAIN`'s `Scanning Files` shows only those read), files
+  with other partitions than the first's, and whether a later pattern finds any file (no error then).
+- A filter that reads no hive partition and no file name no longer lists every file.
+- Test: `a_partition_filter_lists_only_the_directories_it_allows` in `crates/pintaildb/tests/s3.rs`.
+- Left: Azure's globs, which list everything when they are opened; types detected from the values; a filter on the file
+  name; skipping several flat directories in a row with one request (each takes a page).
+
 **Done, phase 795:** partitioned globs stop listing where the files after can't change what the bind finds, and
 `union_by_name` reads the files' schemas in parallel while the glob is listed.
 - `hive_partition_columns` (`planner/binder/copy.rs`) takes the `FileList` and goes through it file by file:
@@ -1068,8 +1090,7 @@ scan of several files runs on threads, as C++'s `CSVGlobalState` hands threads t
   threads.
 - Tests, in `crates/pintaildb/tests/s3.rs`: `a_partitioned_glob_lists_no_further_than_its_types_need` and
   `union_by_name_reads_the_schemas_while_the_glob_is_listed`.
-- Left: a filter on a partition still lists every file to leave some out, as in C++. Listing only the directories the
-  filter allows would need the filter before the list is made, and the types given.
+- Left: a filter on a partition still lists every file to leave some out, as in C++ (done in phase 806).
 
 **Done, phase 679:** `read_csv` and `read_json` find their files as they are asked for, as `read_parquet` does
 since phase 676.

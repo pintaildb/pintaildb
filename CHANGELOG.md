@@ -35,6 +35,11 @@
 
 ### Object storage
 
+- A filter on the partitions of an S3 glob (`WHERE year = 2025`) lists only the directories it allows, or skips over the
+  others' files, when the types of the partitions are known before every file is listed (see the entry on `LIMIT`
+  below), for example with `hive_types = {'year': 'INTEGER'}`. It listed the whole glob. `EXPLAIN` then shows how many
+  files are read, without how many there are in all. Files in the directories left out are not checked for other
+  partitions than the first file's.
 - `union_by_name = true` reads the columns of the files on all of the query's threads, and starts while an S3 glob is
   still being listed. It read them one file after another.
 - A query with a `LIMIT` over a partitioned S3 glob lists only the pages it needs when the types of the partitions are

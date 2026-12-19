@@ -83,6 +83,8 @@ pub struct Behaviour {
     pub wrong_region_answers: AtomicUsize,
     /// a listing has at most this many keys a page; 0 for all
     pub list_page_size: AtomicUsize,
+    /// listings take no notice of `start-after`
+    pub ignore_start_after: AtomicBool,
     /// the listings asked for
     pub lists: AtomicUsize,
     /// the next this many listings of this prefix get 503 `SlowDown`
@@ -558,6 +560,12 @@ impl TestServer {
             keys.into_iter().map(|(key, size)| (key, Some(size))).collect()
         };
         keys.sort();
+        let after = parameter("start-after");
+        let start = if after.is_empty() || self.behaviour.ignore_start_after.load(Ordering::SeqCst) {
+            start
+        } else {
+            keys.partition_point(|(key, _)| *key <= after)
+        };
         let page = match self.behaviour.list_page_size.load(Ordering::SeqCst) {
             0 => keys.len(),
             size => size,

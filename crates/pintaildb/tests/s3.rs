@@ -3323,3 +3323,134 @@ fn union_by_name_reads_the_schemas_while_the_glob_is_listed() {
         assert!(message.contains("f0250.parquet"), "{threads} threads: {message}");
     }
 }
+
+/// A filter on a hive partition lists only the directories it allows, where the types are known before every file is
+/// found: by directory it goes into no other, and flat it skips from a page that ends in another to what is after it.
+/// The rows are those of the whole listing.
+#[test]
+fn a_partition_filter_lists_only_the_directories_it_allows() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    // 10 years of 2 months of 150 files, `i` the number of the file
+    for file in 0..3000 {
+        let (year, month) = (2000 + file / 300, 1 + file % 300 / 150);
+        server.put(
+            &format!("bucket/csv/y={year}/m={month}/f{file:04}.csv"),
+            format!("i\n{file}\n").into_bytes(),
+        );
+        if file < 1500 {
+            server.put(
+                &format!("bucket/json/y={year}/m={month}/f{file:04}.json"),
+                format!("{{\"i\": {file}}}\n").into_bytes(),
+            );
+        }
+    }
+    // a partition whose value is no number, after the others
+    server.put("bucket/odd/y=1/f.csv", b"i\n1\n".to_vec());
+    for file in 0..300 {
+        server.put(&format!("bucket/odd/y=2/f{file:03}.csv"), b"i\n2\n".to_vec());
+    }
+    server.put("bucket/odd/y=x/f.csv", b"i\n3\n".to_vec());
+    let b = &server.behaviour;
+    b.list_page_size.store(100, Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "SET enable_external_file_cache = false; \
+             CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET async_threads = 1",
+            server.port
+        ))
+        .unwrap();
+    let mut run = |query: &str| {
+        b.lists.store(0, Ordering::SeqCst);
+        b.targets.lock().unwrap().clear();
+        let result = connection.query(query);
+        let lists = b.lists.load(Ordering::SeqCst);
+        let first = result.map(|result| {
+            (0..result.row_count())
+                .map(|row| {
+                    let columns = (0..result.column_count())
+                        .map(|column| result.value(column, row).try_to_string().unwrap())
+                        .collect::<Vec<_>>();
+                    columns.join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        (first.map_err(|error| error.to_string()), lists)
+    };
+    let typed = "hive_types = {'y': 'INTEGER', 'm': 'INTEGER'}";
+    let csv = format!("read_csv('s3://bucket/csv/*/*/*.csv', {typed})");
+    let json = format!("read_json('s3://bucket/json/*/*/*.json', {typed})");
+    let sums = "count(*), min(i), max(i)";
+    for flat in [true, false] {
+        run(&format!("SET s3_allow_recursive_globbing = {}", !flat)).0.unwrap();
+        // every page: 30, or by directory more
+        let (all, whole) = run(&format!("SELECT {sums} FROM {csv}"));
+        assert_eq!(all.unwrap(), "3000 0 2999");
+        assert!(whole >= 30, "{flat}: {whole}");
+        for (filter, rows, most) in [
+            // the first page, one for each of the years before 2005 but the first, three of 2005, one of each after it
+            ("y = 2005", "300 1500 1799", 14),
+            ("y = 2005 AND m = 2", "150 1650 1799", 14),
+            ("y >= 2008", "600 2400 2999", 16),
+            ("y IN (2001, 2003)", "600 300 1199", 17),
+            // read in the order of the files, whatever is left out before them
+            ("y = 2000 AND m = 1", "150 0 149", 13),
+            // a filter that doesn't read partitions alone rules out no directory
+            ("y + i = 2005", "1 5 5", usize::MAX),
+            // nor does one that reads a partition below it before that one
+            ("y = 2009 OR m = 3", "300 2700 2999", usize::MAX),
+            ("y = 1999", "0 NULL NULL", 13),
+        ] {
+            let (result, lists) = run(&format!("SELECT {sums} FROM {csv} WHERE {filter}"));
+            assert_eq!(result.unwrap(), rows, "{flat}: {filter}");
+            assert!(lists <= most, "{flat}: {filter}: {lists} lists");
+        }
+        let (result, lists) = run(&format!("SELECT {sums} FROM {json} WHERE y = 2003"));
+        assert_eq!(result.unwrap(), "300 900 1199");
+        assert!(lists <= 9, "{flat}: {lists}");
+        // two scans of one query, each with a filter of its own or none
+        let (result, _) = run(&format!(
+            "WITH t AS NOT MATERIALIZED (FROM {csv}) SELECT (SELECT count(*) FROM t WHERE y = 2001), \
+             (SELECT count(*) FROM t), (SELECT count(*) FROM t WHERE y = 2002 AND m = 1)"
+        ));
+        assert_eq!(result.unwrap(), "300 3000 150");
+        // a second pattern whose every directory is left out is no pattern without files
+        let (result, _) = run(&format!(
+            "SELECT {sums} FROM read_csv(['s3://bucket/csv/y=2001/*/*.csv', 's3://bucket/csv/y=200[2-9]/*/*.csv'], \
+             {typed}) WHERE y = 2001"
+        ));
+        assert_eq!(result.unwrap(), "300 300 599", "{flat}");
+        // types not given take every file
+        let (result, lists) = run(&format!(
+            "SELECT {sums} FROM read_csv('s3://bucket/csv/*/*/*.csv') WHERE y = 2005"
+        ));
+        assert_eq!(result.unwrap(), "300 1500 1799");
+        assert!(lists >= 30, "{flat}: {lists}");
+        // EXPLAIN tells how many files there are in all only if they were listed
+        let plan = run(&format!("EXPLAIN SELECT i FROM {csv} WHERE y = 2005")).0.unwrap();
+        assert!(plan.contains("File Filters") && plan.contains("300"), "{plan}");
+        assert!(!plan.contains("300/"), "{plan}");
+        let plan = run("EXPLAIN SELECT i FROM read_csv('s3://bucket/csv/*/*/*.csv') WHERE y = 2005")
+            .0
+            .unwrap();
+        assert!(plan.contains("300/3000"), "{plan}");
+        // a partition that can't be cast is the query's error unless another filter leaves it out
+        let odd = "read_csv('s3://bucket/odd/*/*.csv', hive_types = {'y': 'INTEGER'})";
+        let (result, _) = run(&format!("SELECT count(*) FROM {odd} WHERE y = 1"));
+        assert!(result.unwrap_err().contains("Unable to cast 'x'"), "{flat}");
+    }
+    // a server that takes no notice of `start-after` lists all, once, and one page more to find out
+    run("SET s3_allow_recursive_globbing = false").0.unwrap();
+    b.ignore_start_after.store(true, Ordering::SeqCst);
+    let (result, lists) = run(&format!("SELECT {sums} FROM {csv} WHERE y = 2005"));
+    assert_eq!((result.unwrap().as_str(), lists), ("300 1500 1799", 31));
+}

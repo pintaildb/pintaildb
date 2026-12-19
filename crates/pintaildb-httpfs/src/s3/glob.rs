@@ -9,10 +9,15 @@
 //!
 //! It is lazy (`LazyMultiFileList`): each [`GlobFiles::next_files`] lists one more page (`ExpandNextPath`), so a caller
 //! that needs only the first files does not list the rest.
+//!
+//! Not in C++: a caller that wants only some directories (a filter on hive partitions) goes on with a copy of the glob
+//! that leaves out the others ([`GlobFiles::pruned`]). Listing by directory, it doesn't go into them. Listing flat, a
+//! page that ends in one is followed by a page that starts after it (`start-after`), which is never more pages than
+//! without.
 
-use super::{Requester, xml};
+use super::{ListFrom, Requester, xml};
 use crate::client::is_throttled_status;
-use pintaildb_common::file_system::{FileOpener, GlobFiles, MetadataCache, glob_match};
+use pintaildb_common::file_system::{DirectoryFilter, FileOpener, GlobFiles, MetadataCache, glob_match};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -80,7 +85,7 @@ enum GlobType {
 }
 
 /// A listing that failed, and whether S3 was throttling it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ListError {
     error: Error,
     throttled: bool,
@@ -90,7 +95,7 @@ struct ListError {
 type PrefixResult = std::result::Result<(xml::Listing, u32), ListError>;
 
 /// `Prefix`: a directory still to list, from its next page.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Prefix {
     continuation_token: String,
     result: Option<PrefixResult>,
@@ -99,7 +104,7 @@ struct Prefix {
 }
 
 /// `Entry`: an object the listing found, or a directory to list.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
     /// the key, decoded
     key: String,
@@ -108,8 +113,9 @@ struct Entry {
 }
 
 /// `S3GlobResult`.
+#[derive(Clone)]
 pub(super) struct Glob {
-    requester: Requester,
+    requester: Arc<Requester>,
     /// where the objects found are remembered (`enable_http_metadata_cache`)
     metadata_cache: Option<Arc<MetadataCache>>,
     /// the pattern as it is shown (`glob_pattern`, without URL parameters)
@@ -132,12 +138,20 @@ pub(super) struct Glob {
     recursive: bool,
     /// `finished`: the last page was listed
     finished: bool,
+    /// the directories wanted, where not all are
+    wanted: Option<DirectoryFilter>,
+    /// directories that are not wanted were not listed
+    left_out: bool,
+    /// the last key of the last flat page
+    last_key: Option<String>,
+    /// the server takes `start-after`, as far as is known
+    starts_after: bool,
 }
 
 /// `S3GlobResult::Request`, of any thread.
-fn request(requester: &Requester, url: &str, prefix: Option<&str>, token: &str, mode: ListMode) -> PrefixResult {
+fn request(requester: &Requester, url: &str, prefix: Option<&str>, from: ListFrom<'_>, mode: ListMode) -> PrefixResult {
     requester
-        .list_page(url, prefix, token, mode == ListMode::Hierarchical)
+        .list_page(url, prefix, from, mode == ListMode::Hierarchical)
         .map_err(|(error, status)| ListError {
             error,
             throttled: status.is_some_and(is_throttled_status),
@@ -146,7 +160,13 @@ fn request(requester: &Requester, url: &str, prefix: Option<&str>, token: &str, 
 
 /// `ListPrefix`: the next page of the directory `key`.
 fn list_prefix(requester: &Requester, bucket_path: &str, key: &str, token: &str) -> PrefixResult {
-    request(requester, bucket_path, Some(key), token, ListMode::Hierarchical)
+    request(
+        requester,
+        bucket_path,
+        Some(key),
+        ListFrom::Token(token),
+        ListMode::Hierarchical,
+    )
 }
 
 /// `TaskScheduler::NumberOfAsyncThreads`: the setting, or `GetSystemMaxAsyncThreads` (four a core, at most 256).
@@ -179,7 +199,7 @@ impl Glob {
             .setting("s3_allow_recursive_globbing")
             .is_some_and(|value| matches!(value.data(), pintaildb_common::value::ValueData::Bool(false)));
         Self {
-            requester,
+            requester: Arc::new(requester),
             metadata_cache: opener.metadata_cache(),
             pattern: pattern.to_string(),
             shared_path: shared_path.to_string(),
@@ -194,6 +214,10 @@ impl Glob {
             glob_type: GlobType::Unknown,
             recursive,
             finished: false,
+            wanted: None,
+            left_out: false,
+            last_key: None,
+            starts_after: true,
         }
     }
 
@@ -206,9 +230,31 @@ impl Glob {
         Ok(found)
     }
 
-    /// `S3GlobResult::Request`: a page of the keys under `prefix`, with how often S3 throttled it.
-    fn request(&self, url: &str, prefix: Option<&str>, token: &str, mode: ListMode) -> PrefixResult {
-        request(&self.requester, url, prefix, token, mode)
+    /// `S3GlobResult::Request`: a page of the keys under the shared path.
+    fn request(&self, from: ListFrom<'_>, mode: ListMode) -> Result<xml::Listing> {
+        match request(&self.requester, &self.shared_path, None, from, mode) {
+            Ok((listing, _)) => Ok(listing),
+            Err(error) => Err(error.error),
+        }
+    }
+
+    /// Whether files below the directory `key` (which ends in `/`) are wanted.
+    fn wants(&self, key: &str) -> bool {
+        self.wanted
+            .as_ref()
+            .is_none_or(|wanted| wanted(&format!("{}{key}", self.bucket_path)))
+    }
+
+    /// The key that the next flat page can start after, where the last one ended in a directory that is not wanted:
+    /// one after every key of that directory, and before every key after it but the one it is itself.
+    fn skip_to(&self) -> Option<String> {
+        if self.wanted.is_none() || !self.starts_after {
+            return None;
+        }
+        let last = self.last_key.as_ref()?;
+        let (end, _) = last.match_indices('/').find(|(at, _)| !self.wants(&last[..=*at]))?;
+        // '0' comes right after '/'
+        Some(format!("{}0", &last[..end]))
     }
 
     /// `AWSListObjectV2::AppendFileList`: the objects of a page, decoded, without the "directories" (keys ending in `/`).
@@ -240,6 +286,10 @@ impl Glob {
         for prefix in &listing.common_prefixes {
             let path = super::url::decode(prefix)?;
             if segments_match(&split(&path), &split(&self.key_pattern), MatchMode::Prefix) {
+                if !self.wants(&path) {
+                    self.left_out = true;
+                    continue;
+                }
                 self.entries.push(Entry {
                     key: path,
                     object: None,
@@ -375,13 +425,36 @@ impl Glob {
         } else {
             ListMode::Flat
         };
-        let (mut listing, _) = self
-            .request(&self.shared_path, None, &self.main_continuation_token, mode)
-            .map_err(|error| error.error)?;
+        let mut skipped = None;
+        if mode == ListMode::Flat
+            && !self.main_continuation_token.is_empty()
+            && let Some(after) = self.skip_to()
+        {
+            let listing = self.request(ListFrom::After(&after), mode)?;
+            let first = Self::files(&listing)?.into_iter().next();
+            if first.is_some_and(|first| first.key <= after) {
+                // a server that doesn't know `start-after` began again: it goes on page by page
+                self.starts_after = false;
+            } else {
+                self.left_out = true;
+                skipped = Some(listing);
+            }
+        }
+        let mut listing = match skipped {
+            Some(listing) => listing,
+            None => self.request(ListFrom::Token(&self.main_continuation_token), mode)?,
+        };
         if self.glob_type == GlobType::Unknown && self.recursive && !listing.continuation_token.is_empty() {
             self.select_glob_type(&mut listing)?;
         }
         self.main_continuation_token.clone_from(&listing.continuation_token);
+        if self.glob_type != GlobType::Hierarchical {
+            self.last_key = listing
+                .objects
+                .last()
+                .map(|object| super::url::decode(&object.key))
+                .transpose()?;
+        }
         self.append_page(&listing)
     }
 
@@ -393,15 +466,7 @@ impl Glob {
             self.glob_type = GlobType::Listing;
             return Ok(());
         }
-        *listing = self
-            .request(
-                &self.shared_path,
-                None,
-                &self.main_continuation_token,
-                ListMode::Hierarchical,
-            )
-            .map_err(|error| error.error)?
-            .0;
+        *listing = self.request(ListFrom::Token(&self.main_continuation_token), ListMode::Hierarchical)?;
         self.glob_type = GlobType::Hierarchical;
         Ok(())
     }
@@ -456,6 +521,29 @@ impl GlobFiles for Glob {
             self.finished = true;
         }
         Ok(Some(found))
+    }
+
+    fn pruned(&self, wanted: &DirectoryFilter) -> Option<Box<dyn GlobFiles>> {
+        let mut glob = self.clone();
+        glob.wanted = Some(wanted.clone());
+        let (kept, left_out): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut glob.entries)
+            .into_iter()
+            .partition(|entry| entry.prefix.is_none() || glob.wants(&entry.key));
+        glob.entries = kept;
+        if !left_out.is_empty() {
+            glob.left_out = true;
+            glob.prefetched_count -= left_out
+                .iter()
+                .filter(|entry| entry.prefix.as_ref().is_some_and(|prefix| prefix.result.is_some()))
+                .count();
+            // nothing is left to list, where an empty glob that is not finished starts over
+            glob.finished |= glob.entries.is_empty() && glob.main_continuation_token.is_empty();
+        }
+        Some(Box::new(glob))
+    }
+
+    fn left_out(&self) -> bool {
+        self.left_out
     }
 }
 
