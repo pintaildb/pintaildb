@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests on the build machine that tools/remote.sh does not change the files of a copy while a command runs in it, and
 # that commands which need no change still run side by side. It uses two small checkouts and a folder of copies of its
-# own there, next to the real one, so it takes no build slot from other commands. Its four parts run at the same time, each
-# with its own checkouts and copies. It takes about 40 seconds.
+# own there, next to the real one, so it takes no build slot from other commands. Its five parts run at the same time, each
+# with its own checkouts and copies. It takes about 30 seconds.
 #
 # Usage: tools/remote_lock_test.sh [REMOTE_SH]    REMOTE_SH: the script to test (default: the remote.sh next to this one)
 set -u
@@ -126,12 +126,34 @@ part4() {
     check "the next one sees the files of now" [ "$(seen b start)" = "newer,newer deleted,file,link" ]
 }
 
-for part in 1 2 3 4; do
+# 5. --clean and --clean-all keep a copy that a command uses, and delete it afterwards.
+part5() {
+    git init -q "$work/duckrs-gone"
+    echo old >"$work/duckrs-gone/file"
+    run one a 12 & pids=$!
+    run duckrs-gone b 12 & pids+=" $!"
+    started a
+    started b
+    mv "$work/duckrs-gone" "$work/moved" # --clean-all deletes the copies of checkouts that are gone
+    (cd "$work/one" && "$remote" --clean; echo $? >"$work/clean"; "$remote" --clean-all; echo $? >"$work/clean-all") \
+        >>"$work/output" 2>&1
+    local during="$(there "cd $base && ls -d one/file duckrs-gone/file | paste -sd, -")"
+    wait $pids
+    (cd "$work/one" && "$remote" --clean && "$remote" --clean-all) >>"$work/output" 2>&1
+    local status=$? left="$(there "ls $base | grep -v log")"
+    finish
+    check "--clean and --clean-all keep copies in use" [ "$during" = "duckrs-gone/file,one/file" ]
+    check "and exit with status 75" [ "$(cat "$work/clean" "$work/clean-all" | paste -sd, -)" = 75,75 ]
+    check "the commands in them run to their end" [ -n "$(at a end)" -a -n "$(at b end)" ]
+    check "unused copies are deleted" [ "$status$left" = 0 ]
+}
+
+for part in 1 2 3 4 5; do
     (setup $part; part$part; exit $failed) >"$all_work/result$part" 2>&1 &
     parts[$part]=$!
     sleep 3 # so that they do not all connect at once
 done
-for part in 1 2 3 4; do
+for part in 1 2 3 4 5; do
     wait "${parts[$part]}" || failed=1
     cat "$all_work/result$part"
 done
