@@ -134,6 +134,67 @@ fn requests_go_through_the_proxy_of_the_settings_or_the_secret() {
 }
 
 #[test]
+fn an_analyzed_plan_shows_the_requests_to_azure() {
+    let (server, _database, mut connection) = server_with_files("stats");
+    connection
+        .query(&format!(
+            "SET azure_storage_connection_string = '{}'; SET enable_external_file_cache = false; \
+             SET enable_http_metadata_cache = false",
+            server.connection_string()
+        ))
+        .unwrap();
+    let plan = |connection: &mut pintaildb::Connection, sql: &str| {
+        let result = connection.query(&format!("EXPLAIN ANALYZE {sql}")).unwrap();
+        result.value(1, 0).try_to_string().unwrap()
+    };
+    let csv = "SELECT sum(i) FROM 'az://testing-private/l.csv'";
+    // off unless it is set
+    // (and what httpfs's client sends for Azure is not httpfs's)
+    assert!(!plan(&mut connection, csv).contains("HTTP Stats"));
+    connection.query("SET azure_http_stats = true").unwrap();
+    for sql in [csv, "SELECT sum(i) FROM 'az://testing-private/l*.parquet'"] {
+        // what was counted before is not in it
+        for _ in 0..2 {
+            server.take_log();
+            let plan = plan(&mut connection, sql);
+            let log = server.take_log();
+            let sent = |method: &str| log.iter().filter(|(sent, _, _)| sent == method).count();
+            assert!(sent("GET") > 0);
+            for method in ["HEAD", "GET", "PUT", "POST"] {
+                assert!(
+                    plan.contains(&format!(" #{method}: {} ", sent(method))),
+                    "{log:?}\n{plan}"
+                );
+            }
+        }
+    }
+    // the box is above the summary; a write sends bytes, and receives none
+    let write = plan(
+        &mut connection,
+        "COPY (SELECT repeat('x', 2047) AS s) TO 'az://writes/stats.csv' (HEADER false)",
+    );
+    let lines: Vec<&str> = write.lines().collect();
+    assert_eq!(
+        lines[..4],
+        [
+            "┌─────────────────────────────────────┐",
+            "│┌───────────────────────────────────┐│",
+            "││          Azure HTTP Stats         ││",
+            "││                                   ││",
+        ],
+        "{write}"
+    );
+    assert!(lines[5].contains("out: 2."), "{write}");
+    assert!(lines[10..13].join("").contains("┘│└"), "{write}");
+    assert!(lines[12].starts_with("╭─ Summary"), "{write}");
+    // JSON has no such box
+    let json = connection
+        .query(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {csv}"))
+        .unwrap();
+    assert!(!json.value(1, 0).try_to_string().unwrap().contains("HTTP Stats"));
+}
+
+#[test]
 fn requests_are_logged_without_what_the_azure_settings_hide() {
     let server = TestServer::start();
     server.put("public", "x.csv", b"a\n1\n2\n".to_vec());
