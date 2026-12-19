@@ -49,7 +49,7 @@ use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{KeyHasher, RowKey, create_row_keys};
 use pintaildb_common::sync::SleepingMutex;
-use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
+use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType, StringT};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, StringCopy, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -1031,10 +1031,19 @@ fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -
         PhysicalType::UInt64 => find!(u64),
         other => unreachable!("{other} keys are not words"),
     }
+    matched_rows(right)
+}
+
+/// The probe rows with a build row, `None` for all of them in order, and the build row of each.
+type MatchedRows = (Option<Vec<u32>>, Vec<u32>);
+
+/// The rows that have a build row in `right`, which holds `u32::MAX` for one without, and those build rows: `None` for
+/// the rows where every row has one.
+fn matched_rows(mut right: Vec<u32>) -> MatchedRows {
     if !right.contains(&u32::MAX) {
         return (None, right);
     }
-    let left: Vec<u32> = (0..count as u32)
+    let left: Vec<u32> = (0..right.len() as u32)
         .filter(|&row| right[row as usize] != u32::MAX)
         .collect();
     right.retain(|&build_row| build_row != u32::MAX);
@@ -1169,6 +1178,7 @@ fn split_of_hash(hash: u64, splits: u32) -> usize {
 }
 
 /// The hash of a key, which picks both its partition and its slot in the partition's table.
+#[inline]
 fn key_hash(key: &JoinKey) -> u64 {
     match key {
         JoinKey::Word(word) => hash_word(*word),
@@ -1614,6 +1624,7 @@ impl Partition {
     }
 
     /// The group of `key`, whose hash is `hash`.
+    #[inline]
     fn group(&self, hash: u64, key: &JoinKey) -> Option<usize> {
         self.table.find(hash, |group| self.keys.is_at(group, key)).ok()
     }
@@ -1887,6 +1898,32 @@ impl FinishedBuild {
         self.partitions[partition]
             .group(hash, key)
             .map(|group| (partition, group))
+    }
+
+    /// The build row of each string of `vector`, `u32::MAX` for one without, of a build whose keys have one row each:
+    /// each string is looked up as it is read, with no key, hash or group of it kept.
+    fn unique_string_rows(&self, vector: &Vector, count: usize) -> Vec<u32> {
+        let format = vector.to_unified(count);
+        let strings = format.data::<StringT>();
+        let find = |row: usize| {
+            let index = format.sel.get(row);
+            if !format.validity.is_valid(index) {
+                return None;
+            }
+            let string = &strings[index];
+            let key = match string.inlined_words() {
+                // [`pack_short_string`], from the words the string is
+                Some((head, _)) if string.len() <= 7 => JoinKey::Word((head << 8) | string.len() as u64),
+                _ => {
+                    let bytes = format.str_at(row);
+                    pack_string(bytes).map_or_else(|| JoinKey::Row(RowKey::from_bytes(bytes)), JoinKey::Quad)
+                }
+            };
+            let hash = key_hash(&key);
+            let partition = &self.partitions[if self.partitioned { partition_of_hash(hash) } else { 0 }];
+            partition.group(hash, &key).map(|group| partition.rows[group])
+        };
+        (0..count).map(|row| find(row).unwrap_or(u32::MAX)).collect()
     }
 
     /// [`Self::find`] of each key, a window of them at a time: the slots of a window's keys, then the keys of
@@ -3139,6 +3176,28 @@ impl PhysicalJoin {
             .collect())
     }
 
+    /// The rows of `input` with a build row and that of each, as [`unique_matches`] gives them, where the keys are of a
+    /// kind that is looked up one by one and each has one build row; `None` for the others.
+    fn unique_pairs(&self, build: &FinishedBuild, kind: KeyKind, input: &DataChunk) -> Result<Option<MatchedRows>> {
+        match (kind, &build.dense) {
+            (KeyKind::Word, Some(dense)) => {
+                let Some(build_rows) = &dense.rows else {
+                    return Ok(None);
+                };
+                let keys = execute(&self.conditions[0].left, input)?;
+                Ok(Some(unique_matches(&keys, input.len(), dense.min, build_rows)))
+            }
+            // (larger tables are read a window of keys at a time, [`FinishedBuild::find_all`])
+            (KeyKind::String, _)
+                if build.cached && build.partitions.iter().all(|partition| partition.offsets.is_empty()) =>
+            {
+                let keys = execute(&self.conditions[0].left, input)?;
+                Ok(Some(matched_rows(build.unique_string_rows(&keys, input.len()))))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Probes `build` with `input`: `PhysicalJoin::ExecuteInternal`. With `defer`, the rows whose
     /// keys are in spilled partitions go to the files of their partitions instead.
     fn probe_with(
@@ -3217,20 +3276,16 @@ impl PhysicalJoin {
             };
             return Ok((result, OperatorResult::NeedMoreInput));
         }
-        // an INNER join on one integer key that each has one build row: a row gives at most one, so the pairs of the
-        // chunk are found at once, and where every row has one, the chunk's columns stay as they are
+        // an INNER join on one integer or string key that each has one build row: a row gives at most one, so the pairs
+        // of the chunk are found at once, and where every row has one, the chunk's columns stay as they are
         if slot.is_none()
             && kept.is_none()
             && self.join_type == JoinType::Inner
             && self.predicate.is_none()
             && build.range.is_none()
-            && kind == KeyKind::Word
-            && let Some(dense) = &build.dense
-            && let Some(build_rows) = &dense.rows
             && !(defer && build.spilled.iter().any(|&spilled| spilled))
+            && let Some((left, right)) = self.unique_pairs(build, kind, input)?
         {
-            let keys = execute(&self.conditions[0].left, input)?;
-            let (left, right) = unique_matches(&keys, input.len(), dense.min, build_rows);
             let count = right.len();
             if count == 0 {
                 return Ok((empty_chunk(), OperatorResult::NeedMoreInput));

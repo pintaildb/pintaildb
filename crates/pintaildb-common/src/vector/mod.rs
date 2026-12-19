@@ -850,7 +850,7 @@ impl Vector {
             let mut bytes = [0u8; N];
             for (row, slot) in strings[..rows].iter_mut().enumerate() {
                 match produce(row, &mut bytes) {
-                    Some(length) if length <= StringT::INLINE_LENGTH => *slot = StringT::inlined(&bytes[..length]),
+                    Some(length) if length <= StringT::INLINE_LENGTH => *slot = StringT::inlined_start(&bytes, length),
                     Some(length) => *slot = buffer.add(&bytes[..length]),
                     None => nulls.push(row),
                 }

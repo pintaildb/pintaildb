@@ -130,6 +130,8 @@
   (phase 817).
 - `min` and `max` of `DOUBLE`, `FLOAT`, `BOOLEAN`, `INTERVAL` and `VARCHAR` with many groups keep the values themselves
   rather than a key and a value apart for each group (phase 817).
+- An inner join on a text key that is unique on a build side of up to 65,536 keys looks each probe row up as it
+  is read, as one on an integer key does (phase 817).
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
   TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).

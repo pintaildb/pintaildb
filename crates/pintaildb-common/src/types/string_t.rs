@@ -46,6 +46,7 @@ impl StringT {
     pub const MAX_LENGTH: usize = u32::MAX as usize;
 
     /// An inlined string. Panics if `bytes` is longer than [`Self::INLINE_LENGTH`].
+    #[inline]
     pub fn inlined(bytes: &[u8]) -> Self {
         assert!(bytes.len() <= Self::INLINE_LENGTH, "string too long to inline");
         // Zero the padding so equal strings have equal prefixes and bytes.
@@ -143,15 +144,31 @@ impl StringT {
             u128::from(low) | (u128::from(high) << 64)
         };
         // the bytes past a string's length are zero, and 12 bytes leave room for those moved up by at most 12
-        let bytes = (word(self) | (word(other) << (8 * self.len()))).to_le_bytes();
-        let [p0, p1, p2, p3, t0, t1, t2, t3, t4, t5, t6, t7, ..] = bytes;
-        Some(Self {
+        Some(Self::inlined_word(word(self) | (word(other) << (8 * self.len())), len))
+    }
+
+    /// The first `len` of `bytes` as an inlined string, whatever comes after them: one load and a mask. Panics if
+    /// they are more than [`Self::INLINE_LENGTH`] or than there are.
+    #[inline]
+    pub fn inlined_start<const N: usize>(bytes: &[u8; N], len: usize) -> Self {
+        assert!(len <= Self::INLINE_LENGTH.min(N), "string too long to inline");
+        let mut word = [0u8; 16];
+        let loaded = N.min(16);
+        word[..loaded].copy_from_slice(&bytes[..loaded]);
+        Self::inlined_word(u128::from_le_bytes(word) & ((1 << (8 * len)) - 1), len)
+    }
+
+    /// The inlined string of `len` bytes, the low ones of `word`, whose others are zero.
+    #[inline]
+    fn inlined_word(word: u128, len: usize) -> Self {
+        let [p0, p1, p2, p3, t0, t1, t2, t3, t4, t5, t6, t7, ..] = word.to_le_bytes();
+        Self {
             len: len as u32,
             prefix: [p0, p1, p2, p3],
             tail: Tail {
                 bytes: [t0, t1, t2, t3, t4, t5, t6, t7],
             },
-        })
+        }
     }
 
     /// The string's bytes.
@@ -619,6 +636,23 @@ mod tests {
             let string = StringT::inlined(&text[..len]);
             // SAFETY: an inlined string holds its own bytes.
             assert_eq!(unsafe { string.as_bytes() }, &text[..len]);
+            // of the start of an array of any size, as of those bytes alone
+            assert_eq!(
+                StringT::inlined_start(text, len).inlined_words(),
+                string.inlined_words()
+            );
+            let long = [*text, *text].concat();
+            let long: &[u8; 24] = long.as_slice().try_into().unwrap();
+            assert_eq!(
+                StringT::inlined_start(long, len).inlined_words(),
+                string.inlined_words()
+            );
+            if let Some(len) = Some(len).filter(|&len| len <= 5) {
+                assert_eq!(
+                    StringT::inlined_start(b"abcde", len).inlined_words(),
+                    string.inlined_words()
+                );
+            }
             let mut padded = [0u8; 12];
             padded[..len].copy_from_slice(&text[..len]);
             assert_eq!(string.prefix(), padded[..4]);
