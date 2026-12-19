@@ -511,6 +511,22 @@ impl Evaluation<'_> {
     }
 
     fn indexed_counts(&self, frames: Frames, usable: &Usable) -> Result<Pieces> {
+        let function = self
+            .window
+            .aggregate
+            .as_ref()
+            .expect("an aggregate window has a function");
+        if function.export.is_none() && self.window.return_type == LogicalType::BIGINT {
+            return self.per_range(|range| {
+                let count = range.len();
+                let mut column = Vector::new(LogicalType::BIGINT, count.max(1));
+                for (result, position) in column.data_mut::<i64>().iter_mut().zip(range) {
+                    check_at(position)?;
+                    *result = usable.count(&self.sub_frames(frames[position], position)) as i64;
+                }
+                Ok((column, count))
+            });
+        }
         self.states(|position| {
             let count = usable.count(&self.sub_frames(frames[position], position));
             Ok(AggregateState::Count(count as i64))

@@ -8,9 +8,12 @@
 //! where the frames slide and not where they only grow.
 //!
 //! Many rows are worked on by all threads: ranges of rows for the keys and the arguments, the sort, and then parts of
-//! whole partitions ([`Part`]), each with results of its own. The rows leave in the same order as on one thread.
+//! whole partitions ([`Part`]), each with results of its own; all of them work on a partition with most of the rows.
+//! Rows that arrive in their order are not sorted ([`in_order`]). The rows leave in the same order as on one thread.
 
+mod columns;
 mod frame_index;
+mod in_order;
 mod indexed;
 
 use super::expression_executor::{evaluate_scalar, execute};
@@ -19,6 +22,7 @@ use super::physical::{LocalSinkState, PhysicalOperator, SharedSourceState, Sourc
 use super::{temporary, workers};
 use crate::function::aggregates::{AggregateKind, AggregateState, ordered_as_stored, value_key_buffer};
 use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
+use columns::{joined, reordered};
 use frame_index::{morsels, written};
 use parking_lot::Mutex;
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
@@ -361,12 +365,31 @@ impl PhysicalOperator for PhysicalWindow {
             }
         }
         let mut first_order = None;
+        // the frames of RANGE with an offset are searched for in the sort keys
+        let searches_keys = self.windows.iter().any(|window| {
+            let by_range = |boundary| {
+                matches!(
+                    boundary,
+                    WindowBoundary::ExprPrecedingRange | WindowBoundary::ExprFollowingRange
+                )
+            };
+            by_range(window.start) || by_range(window.end)
+        });
         for (at, window) in self.windows.iter().enumerate() {
             let key = format!("{:?}{:?}", window.partitions, window.orders);
             let sorted = match sorts.get(&key) {
                 Some(sorted) => sorted.clone(),
                 None => {
-                    let sorted = Arc::new(Sorted::new(window, &chunks, count, threads)?);
+                    let in_order = if searches_keys {
+                        None
+                    } else {
+                        in_order::sorted(window, &chunks, count, threads)?
+                    };
+                    let sorted = match in_order {
+                        Some(sorted) => sorted,
+                        None => Sorted::new(window, &chunks, count, threads)?,
+                    };
+                    let sorted = Arc::new(sorted);
                     sorts.insert(key, sorted.clone());
                     sorted
                 }
@@ -399,17 +422,17 @@ impl PhysicalOperator for PhysicalWindow {
         let first_order = first_order.expect("a window operator has windows");
         // the columns of the input, then the results
         let width = self.types.len() - self.windows.len();
-        let mut columns = workers::parts(threads, self.types.len(), |column| {
-            let ty = &self.types[column];
-            if column < width {
-                let columns = chunks.iter().map(|chunk| (chunk.column(column).clone(), chunk.len()));
-                return Ok(concatenate(ty, columns, count));
-            }
-            Ok(match results[column - width].1.as_slice() {
-                [(result, _)] => result.clone(),
-                parts => concatenate(&self.windows[column - width].return_type, parts.iter().cloned(), count),
-            })
-        })?;
+        let mut columns = Vec::with_capacity(self.types.len());
+        for (column, ty) in self.types.iter().enumerate() {
+            let pieces = match column.checked_sub(width) {
+                None => chunks
+                    .iter()
+                    .map(|chunk| (chunk.column(column).clone(), chunk.len()))
+                    .collect(),
+                Some(window) => std::mem::take(&mut results[window].1),
+            };
+            columns.push(joined(ty, pieces, count, threads)?);
+        }
         let evaluated = columns.split_off(width);
         let results = evaluated
             .into_iter()
@@ -517,17 +540,6 @@ fn out_of_range(message: &str) -> Error {
     Error::new(ErrorKind::OutOfRange, message)
 }
 
-/// The first rows of each of `columns`, as many as it comes with, in one flat vector.
-fn concatenate(ty: &LogicalType, columns: impl Iterator<Item = (Vector, usize)>, count: usize) -> Vector {
-    let mut all = Vector::new(ty.clone(), count.max(1));
-    let mut at = 0;
-    for (column, len) in columns {
-        all.copy_range_from(&column, 0, len, at, StringCopy::Reference);
-        at += len;
-    }
-    all
-}
-
 /// What `of` is for each of the chunks, which threads go through in ranges.
 fn per_chunk<T: Send>(
     chunks: &[DataChunk],
@@ -550,7 +562,7 @@ fn per_chunk<T: Send>(
 /// What `expr` is for each of the rows, by row, in one flat vector.
 fn evaluate_vector(expr: &BoundExpr, chunks: &[DataChunk], count: usize, threads: usize) -> Result<Vector> {
     let columns = per_chunk(chunks, threads, |chunk| Ok((execute(expr, chunk)?, chunk.len())))?;
-    Ok(concatenate(&expr.return_type, columns.into_iter(), count))
+    joined(&expr.return_type, columns, count, threads)
 }
 
 /// Results of rows that follow each other, each with how many it has.
@@ -678,7 +690,9 @@ fn order_keys(
 struct Sorted {
     /// position -> row
     rows: Vec<usize>,
-    /// the sort keys of the order, by row
+    /// whether each row is at its own position
+    in_order: bool,
+    /// the sort keys of the order, by row; none where [`in_order::sorted`] needed none
     order_keys: SortKeys,
     /// the positions, in parts of whole partitions
     parts: Vec<Part>,
@@ -776,16 +790,14 @@ impl Sorted {
             .map(|(partition, order)| partition + order.saturating_sub(common));
         // the rows in order, and where the prefixes order them alone, the prefix at each position: equal ones are
         // equal keys. Its last bytes may have the row.
+        let mut in_order = false;
         let (rows, prefixes): (Vec<usize>, Option<Prefixes>) = match key_bytes {
             Some(bytes) if bytes <= 16 => {
                 let partition = partition_bytes.expect("part of the bytes of the keys");
                 let rows_inside = bytes <= 12 && u32::try_from(count).is_ok();
-                let entries = if rows_inside {
-                    sorted(count, threads, |row| prefix(row) | row as u128)
-                } else {
-                    Vec::new()
-                };
                 if rows_inside {
+                    let entries;
+                    (entries, in_order) = sorted(count, threads, |row| prefix(row) | row as u128);
                     let rows = written(count, threads, |range, rows: &mut [usize]| {
                         let entries = &entries[range];
                         rows.iter_mut()
@@ -795,7 +807,9 @@ impl Sorted {
                     })?;
                     (rows, Some(Prefixes::new(entries, partition, 32)))
                 } else {
-                    let (entries, rows) = sorted(count, threads, |row| (prefix(row), row)).into_iter().unzip();
+                    let entries;
+                    (entries, in_order) = sorted(count, threads, |row| (prefix(row), row));
+                    let (entries, rows) = entries.into_iter().unzip();
                     (rows, Some(Prefixes::new(entries, partition, 0)))
                 }
             }
@@ -896,24 +910,31 @@ impl Sorted {
         })?;
         Ok(Self {
             rows,
+            in_order,
             order_keys: keys,
             parts,
         })
     }
 }
 
-/// `count` entries in order, of which `entry` gives that of each row.
-fn sorted<T: Ord + Send>(count: usize, threads: usize, entry: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// `count` entries in order, of which `entry` gives that of each row, and whether they came in it.
+fn sorted<T: Ord + Send + Sync>(count: usize, threads: usize, entry: impl Fn(usize) -> T + Sync) -> (Vec<T>, bool) {
     if threads > 1 {
         return workers::install(|| {
             let mut entries: Vec<T> = (0..count).into_par_iter().map(&entry).collect();
-            entries.par_sort_unstable();
-            entries
+            let in_order = entries.par_windows(2).all(|pair| pair[0] <= pair[1]);
+            if !in_order {
+                entries.par_sort_unstable();
+            }
+            (entries, in_order)
         });
     }
     let mut entries: Vec<T> = (0..count).map(entry).collect();
-    entries.sort_unstable();
-    entries
+    let in_order = entries.is_sorted();
+    if !in_order {
+        entries.sort_unstable();
+    }
+    (entries, in_order)
 }
 
 /// The keys of the rows in order, as numbers: that of the partition, that of the order, and bits that are of neither.
@@ -1152,13 +1173,11 @@ impl<'a> Evaluation<'a> {
             }
             rows.iter().map(|r| values[*r].clone()).collect()
         };
-        let input = inputs.input.as_ref().map(|input| {
-            let mut input = input.clone();
-            let sel = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
-            input.slice(&sel, count);
-            input.flatten(count);
-            input
-        });
+        let input = match &inputs.input {
+            Some(input) if sorted.in_order && count == sorted.rows.len() => Some(input.clone()),
+            Some(input) => Some(reordered(input, rows, threads)?),
+            None => None,
+        };
         let unified = input.as_ref().map(|input| input.to_unified(count));
         let filtered_in = match &inputs.filter {
             Some(filter) => rows.iter().map(|r| filter[*r]).collect(),

@@ -257,3 +257,59 @@ fn threads_share_a_partition() {
         }
     }
 }
+
+/// Rows that arrive in the order of their window are not sorted: they give what the same rows give in any other order.
+#[test]
+fn rows_in_order_give_the_results_of_sorted_ones() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    for threads in [1, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        // in order; from the last to the first; with equal rows; with one out of its place; with a NULL at the end
+        for (name, order) in [
+            ("rises", "i"),
+            ("falls", "-i"),
+            ("ties", "i // 3"),
+            ("late", "CASE WHEN i = 19000 THEN 5 ELSE i END"),
+            ("nulls", "CASE WHEN i < 19999 THEN i END"),
+            ("dates", "DATE '2000-01-01' + i::INTEGER"),
+            ("doubles", "i / 2"),
+        ] {
+            connection
+                .query(&format!(
+                    "CREATE OR REPLACE TABLE {name} AS
+                        SELECT i, {order} AS o, (hash(i) % 1000)::INTEGER AS n, i // 500 AS p FROM range(20000) r(i)"
+                ))
+                .unwrap();
+            for (function, frame) in [
+                ("count(n)", "ROWS BETWEEN 20 PRECEDING AND 3 FOLLOWING"),
+                ("first_value(n)", "ROWS BETWEEN 20 PRECEDING AND 3 FOLLOWING"),
+                ("sum(n)", "GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING"),
+                ("rank()", ""),
+            ] {
+                for partition in ["", "PARTITION BY p "] {
+                    let nulls_first: &[&str] = if name == "nulls" { &[" NULLS FIRST"] } else { &[] };
+                    for direction in ["", " DESC"].iter().chain(nulls_first) {
+                        let sql = |table: &str, order: &str| {
+                            format!(
+                                "SELECT bit_xor(hash(i, x)) FROM (SELECT i, {function} OVER
+                                    ({partition}ORDER BY {order}{direction}, i {frame}) AS x FROM {table})"
+                            )
+                        };
+                        // with `i` after it the keys are made; without it, rows in order need none
+                        let expected = rows(&mut connection, &sql(name, "o"));
+                        let shuffled = format!("(FROM {name} ORDER BY hash(i))");
+                        assert_eq!(
+                            expected,
+                            rows(&mut connection, &sql(&shuffled, "o")),
+                            "{name} {function}"
+                        );
+                        if name != "ties" {
+                            let alone = sql(name, "o").replace(", i ", " ");
+                            assert_eq!(expected, rows(&mut connection, &alone), "{name}: {alone}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
