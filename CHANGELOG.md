@@ -151,6 +151,8 @@
   row, made from the values themselves, and those over short texts one made from the bytes they differ in (phase 798).
 - Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
   by their places among the different texts (phase 802).
+- Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
+  by their places among the different texts (phase 802).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
