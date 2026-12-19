@@ -347,8 +347,9 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     }
     /// What the file says about a column per group, without reading its values.
     fn zones(&self, column: usize) -> Result<Vec<ColumnZone>>;
-    /// `ColumnSegment` statistics: per segment of a column, or of the field at `path` of a STRUCT column, the row
-    /// it starts at, its rows and what is known of its values. None where the source keeps none.
+    /// `ColumnSegment` statistics: per segment of a column, or of the field at `path` of a STRUCT column, the id of
+    /// the row it starts at ([`Self::row_ids`], which leave gaps where row groups were dropped), its rows as they are
+    /// stored and what is known of its values. None where the source keeps none.
     fn segment_zones(&self, _column: usize, _path: &[usize]) -> Result<Vec<(usize, usize, ColumnZone)>> {
         Ok(Vec::new())
     }
@@ -619,7 +620,6 @@ pub struct LoggedAlter {
 }
 
 /// A table (`TableCatalogEntry`) and its rows.
-#[derive(Debug)]
 pub struct TableCatalogEntry {
     pub schema: String,
     /// the name of the catalog (database) of its schema
@@ -1092,6 +1092,18 @@ impl ReferencedTable {
             Some(TableOrView::Table(table)) => table,
             _ => unreachable!("a referenced table can't be dropped"),
         }
+    }
+}
+
+/// Its name and which entry it is, not its rows: the planner compares expressions by this text, and a subquery in one
+/// has the tables it reads in it.
+impl std::fmt::Debug for TableCatalogEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "TableCatalogEntry({:?}.{:?}.{:?} at {:p})",
+            self.catalog, self.schema, self.name, self
+        )
     }
 }
 

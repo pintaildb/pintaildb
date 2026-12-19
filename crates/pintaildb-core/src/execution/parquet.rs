@@ -441,7 +441,8 @@ fn read_error(path: &str, prefix: &str, error: impl std::fmt::Display) -> Error 
 /// What C++ says of the corruption behind an error of the crate: as the crate says it, then by looking at the pages
 /// (which only a read that failed does).
 fn known_error(path: &str, message: &str) -> Option<Error> {
-    corrupt_file_error(path, message)
+    page_index::offset_index_error(message)
+        .or_else(|| corrupt_file_error(path, message))
         .or_else(|| super::parquet_pages::page_error(path))
         .or_else(|| super::parquet_pages::dictionary_error(message))
 }
@@ -490,7 +491,7 @@ fn open_builder_on(input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatc
     });
     // C++ checks what the footer says before anything reads it, and the crate stops at other things first
     if !footer_checked(path) {
-        if let Some(error) = footer_error(path) {
+        if let Some(error) = footer_error(input, path) {
             return Err(error);
         }
         mark_footer_checked(path);
@@ -1848,6 +1849,7 @@ fn row_groups_to_scan(
     scan: &ParquetScanData,
     filter: Option<&crate::planner::expression::BoundExpr>,
     metadata: &ParquetMetaData,
+    input: &PrefetchFile,
     path: &str,
     only: Option<usize>,
 ) -> Option<Vec<usize>> {
@@ -1883,7 +1885,6 @@ fn row_groups_to_scan(
         .map(|column| element_leaf(scan, metadata, column, path))
         .collect();
     let normalized = normalized_interval_blooms(metadata);
-    let mut file = None;
     let selected = metadata
         .row_groups()
         .iter()
@@ -2000,8 +2001,7 @@ fn row_groups_to_scan(
                     &element_leaves,
                     group,
                     filter,
-                    &mut file,
-                    path,
+                    input,
                     normalized,
                 )
         })
@@ -2031,7 +2031,7 @@ fn plan_file(
     // the accepted column gap the page index is read with: as pinned, or as the reader has it now
     let gap = scan.prefetch.column_gap.unwrap_or_else(|| input.heads.lock().gap());
     let count = metadata.num_row_groups();
-    let selected = row_groups_to_scan(scan, filter, metadata, path, only);
+    let selected = row_groups_to_scan(scan, filter, metadata, input, path, only);
     let mut plan = FilePlan {
         groups: Vec::new(),
         events: Vec::new(),
@@ -2083,8 +2083,7 @@ fn bloom_rules_out(
     elements: &[Option<(usize, LogicalType)>],
     group: &parquet::file::metadata::RowGroupMetaData,
     expr: &crate::planner::expression::BoundExpr,
-    file: &mut Option<File>,
-    path: &str,
+    file: &PrefetchFile,
     normalized: bool,
 ) -> bool {
     use crate::planner::expression::BoundExprKind as E;
@@ -2107,7 +2106,7 @@ fn bloom_rules_out(
             ordered.sort_by_key(|child| first_column(child));
             if ordered
                 .iter()
-                .any(|child| bloom_rules_out(scan, metadata, leaves, elements, group, child, file, path, normalized))
+                .any(|child| bloom_rules_out(scan, metadata, leaves, elements, group, child, file, normalized))
             {
                 return true;
             }
@@ -2139,12 +2138,12 @@ fn bloom_rules_out(
                         },
                         LogicalType::BOOLEAN,
                     );
-                    matched && bloom_rules_out(scan, metadata, leaves, elements, group, &equal, file, path, normalized)
+                    matched && bloom_rules_out(scan, metadata, leaves, elements, group, &equal, file, normalized)
                 })
         }
         E::Conjunction { and: false, children } => children
             .iter()
-            .all(|child| bloom_rules_out(scan, metadata, leaves, elements, group, child, file, path, normalized)),
+            .all(|child| bloom_rules_out(scan, metadata, leaves, elements, group, child, file, normalized)),
         // `x BETWEEN c AND c` is `x = c` (or never true, with an exclusive bound)
         E::Between {
             input, lower, upper, ..
@@ -2158,7 +2157,7 @@ fn bloom_rules_out(
                     },
                     LogicalType::BOOLEAN,
                 );
-                bloom_rules_out(scan, metadata, leaves, elements, group, &equal, file, path, normalized)
+                bloom_rules_out(scan, metadata, leaves, elements, group, &equal, file, normalized)
             }
             _ => false,
         },
@@ -2193,13 +2192,7 @@ fn bloom_rules_out(
             {
                 return false;
             }
-            if file.is_none() {
-                *file = File::open(path).ok();
-            }
-            let Some(file) = file.as_mut() else {
-                return false;
-            };
-            bloom_excludes(file, path, group.column(leaf), ty, &value, normalized).unwrap_or(false)
+            bloom_excludes(file, group.column(leaf), ty, std::slice::from_ref(&value), normalized).unwrap_or(false)
         }
         // an IN list is ruled out where every value of it that isn't NULL is
         E::Operator {
@@ -2235,15 +2228,7 @@ fn bloom_rules_out(
             {
                 return false;
             }
-            if file.is_none() {
-                *file = File::open(path).ok();
-            }
-            let Some(file) = file.as_mut() else {
-                return false;
-            };
-            values
-                .iter()
-                .all(|value| bloom_excludes(file, path, group.column(leaf), ty, value, normalized).unwrap_or(false))
+            bloom_excludes(file, group.column(leaf), ty, &values, normalized).unwrap_or(false)
         }
         _ => false,
     }
@@ -7307,24 +7292,37 @@ fn logical_type_text(logical: &parquet::basic::LogicalType) -> Option<String> {
 
 /// The footer of a file as Thrift values, for what the crate leaves out.
 pub(super) fn raw_footer(path: &str) -> Option<ThriftValue> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path).ok()?;
-    let size = file.seek(SeekFrom::End(0)).ok()?;
-    file.seek(SeekFrom::Start(size.checked_sub(8)?)).ok()?;
-    let mut tail = [0u8; 8];
-    file.read_exact(&mut tail).ok()?;
-    if &tail[4..] != b"PAR1" {
-        return None;
-    }
-    let length = i32::from_le_bytes(tail[..4].try_into().ok()?);
-    read_thrift_struct(&mut file, size as i64 - 8 - i64::from(length), length)
+    raw_footer_on(&PrefetchFile::open_unlogged(path).ok()?)
 }
 
-/// What C++ refuses in the footer of the file at `path`, as it says it, in the order it looks: while
+/// [`raw_footer`] through `input`.
+fn raw_footer_on(input: &PrefetchFile) -> Option<ThriftValue> {
+    let bytes = footer_bytes(input)?;
+    ThriftReader { bytes: &bytes, at: 0 }.structure()
+}
+
+/// The footer that `input`'s file ends with, as it is stored; `None` where the file is not one that ends in `PAR1`.
+/// A scan's `input` has read the end of the file already: its read heads or the external file cache hold the footer, so
+/// that a remote file is sent no request for it.
+fn footer_bytes(input: &PrefetchFile) -> Option<bytes::Bytes> {
+    use parquet::file::reader::Length;
+    let length = footer_length(input)?;
+    input.bytes((input.len() - 8).checked_sub(length)?, length)
+}
+
+/// The length of the footer of a Parquet file: the little-endian `u32` before the closing `PAR1`.
+fn footer_length(input: &PrefetchFile) -> Option<u64> {
+    use parquet::file::reader::Length;
+    let tail = input.bytes(input.len().checked_sub(8)?, 8)?;
+    let (length, magic) = tail.split_first_chunk::<4>()?;
+    (magic == b"PAR1").then(|| u64::from(u32::from_le_bytes(*length)))
+}
+
+/// What C++ refuses in the footer of the file that `input` reads, at `path`, as it says it, in the order it looks: while
 /// `ParquetReader::ParseSchema` walks the schema (the leaves of a VARIANT, then the elements outside the tree), and
 /// as `ColumnReader::InitializeRead` starts a column chunk. `None` if the footer is fine, or isn't one to read.
-fn footer_error(path: &str) -> Option<Error> {
-    let footer = raw_footer(path)?;
+fn footer_error(input: &PrefetchFile, path: &str) -> Option<Error> {
+    let footer = raw_footer_on(input)?;
     let schema = footer.field(2)?.items();
     let text = |value: Option<&ThriftValue>| match value {
         Some(ThriftValue::Binary(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
@@ -7844,11 +7842,8 @@ impl ThriftReader<'_> {
 }
 
 /// A Thrift struct of a file, at `offset` and `length` bytes long.
-fn read_thrift_struct(file: &mut File, offset: i64, length: i32) -> Option<ThriftValue> {
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::Start(u64::try_from(offset).ok()?)).ok()?;
-    let mut bytes = vec![0u8; usize::try_from(length).ok()?];
-    file.read_exact(&mut bytes).ok()?;
+fn read_thrift_struct(input: &PrefetchFile, offset: i64, length: i32) -> Option<ThriftValue> {
+    let bytes = input.bytes(u64::try_from(offset).ok()?, u64::try_from(length).ok()?)?;
     ThriftReader { bytes: &bytes, at: 0 }.structure()
 }
 
@@ -7859,19 +7854,7 @@ fn lenient_metadata(
     path: &str,
     options: Option<&parquet::file::metadata::ParquetMetaDataOptions>,
 ) -> Option<ParquetMetaData> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path).ok()?;
-    let size = file.seek(SeekFrom::End(0)).ok()?;
-    file.seek(SeekFrom::Start(size.checked_sub(8)?)).ok()?;
-    let mut tail = [0u8; 8];
-    file.read_exact(&mut tail).ok()?;
-    if &tail[4..] != b"PAR1" {
-        return None;
-    }
-    let length = u64::from(u32::from_le_bytes(tail[..4].try_into().ok()?));
-    file.seek(SeekFrom::Start(size.checked_sub(8 + length)?)).ok()?;
-    let mut footer = vec![0u8; usize::try_from(length).ok()?];
-    file.read_exact(&mut footer).ok()?;
+    let footer = footer_bytes(&PrefetchFile::open_unlogged(path).ok()?)?;
     let mut copier = ThriftCopier {
         reader: ThriftReader { bytes: &footer, at: 0 },
         out: Vec::with_capacity(footer.len()),
@@ -8006,16 +7989,16 @@ fn push_varint(out: &mut Vec<u8>, mut value: u64) {
 /// (`ParquetPageIndexProcessor`).
 pub fn page_index_rows(path: &str) -> Result<Vec<String>> {
     let (metadata, _) = read_metadata(path)?;
-    let mut file = File::open(path)?;
+    let input = PrefetchFile::open_unlogged(path)?;
     let mut rows = Vec::new();
     for (group, row_group) in metadata.row_groups().iter().enumerate() {
         for (column, chunk) in row_group.columns().iter().enumerate() {
             let offset_index = match (chunk.offset_index_offset(), chunk.offset_index_length()) {
-                (Some(offset), Some(length)) => read_thrift_struct(&mut file, offset, length),
+                (Some(offset), Some(length)) => read_thrift_struct(&input, offset, length),
                 _ => None,
             };
             let column_index = match (chunk.column_index_offset(), chunk.column_index_length()) {
-                (Some(offset), Some(length)) => read_thrift_struct(&mut file, offset, length),
+                (Some(offset), Some(length)) => read_thrift_struct(&input, offset, length),
                 _ => None,
             };
             let locations = offset_index
@@ -8116,19 +8099,41 @@ fn normalized_interval_blooms(metadata: &ParquetMetaData) -> bool {
     })
 }
 
-/// Whether the bloom filter of the column chunk rules out `value`, of the type `ty` the column is read as
-/// (`ParquetStatisticsUtils::BloomFilterExcludes`).
+/// Whether the bloom filter of the column chunk rules out every one of `values`, of the type `ty` the column is read as
+/// (`ParquetStatisticsUtils::BloomFilterExcludes`). The filter is read once, through `input`.
 fn bloom_excludes(
-    file: &mut File,
-    path: &str,
+    input: &PrefetchFile,
+    chunk: &parquet::file::metadata::ColumnChunkMetaData,
+    ty: &LogicalType,
+    values: &[Value],
+    normalized: bool,
+) -> Result<bool> {
+    if values.is_empty() {
+        return Ok(true);
+    }
+    let Some(offset) = chunk.bloom_filter_offset().filter(|offset| *offset > 0) else {
+        return Ok(false);
+    };
+    let mut hashes = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(of_value) = bloom_hashes(chunk, ty, value, normalized)? else {
+            return Ok(false);
+        };
+        hashes.extend(of_value);
+    }
+    let length = chunk.bloom_filter_length().map(i64::from);
+    Ok(read_bloom_filter(input, offset as u64, length)
+        .is_some_and(|filter| hashes.iter().all(|hash| !filter.contains(*hash))))
+}
+
+/// The hashes a bloom filter of the column chunk has of `value`, or of what equals it; `None` where the filter says
+/// nothing of it.
+fn bloom_hashes(
     chunk: &parquet::file::metadata::ColumnChunkMetaData,
     ty: &LogicalType,
     value: &Value,
     normalized: bool,
-) -> Result<bool> {
-    let Some(offset) = chunk.bloom_filter_offset().filter(|offset| *offset > 0) else {
-        return Ok(false);
-    };
+) -> Result<Option<Vec<u64>>> {
     let (mut probe, mut probe_type) = (value.clone(), ty.clone());
     // the unit the file stores timestamps in
     if ty.id() == LogicalTypeId::Timestamp
@@ -8153,8 +8158,8 @@ fn bloom_excludes(
     // `BloomFilterExcludes`: equal floats are 0 and -0, and all NaNs, which hash apart
     let mut hashes = Vec::with_capacity(2);
     match value.data() {
-        ValueData::Float(f) if f.is_nan() => return Ok(false),
-        ValueData::Double(d) if d.is_nan() => return Ok(false),
+        ValueData::Float(f) if f.is_nan() => return Ok(None),
+        ValueData::Double(d) if d.is_nan() => return Ok(None),
         ValueData::Float(f) if *f == 0.0 => {
             hashes.push(crate::execution::parquet_writer::encoding::xxhash64(
                 &0.0f32.to_le_bytes(),
@@ -8175,24 +8180,22 @@ fn bloom_excludes(
         // normalization saturates and keeps whole days in its microseconds, which files of other versions hash apart
         ValueData::Interval(interval) => {
             if !normalized || interval.normalize_saturating().micros >= Interval::MICROS_PER_DAY {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(hash) = crate::execution::parquet_writer::interval_hash_normalized(*interval) else {
-                return Ok(false);
+                return Ok(None);
             };
             hashes.push(hash);
         }
         _ => {
             let Some(hash) = crate::execution::parquet_writer::bloom_probe_hash(&probe_type, &probe, normalized)?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             hashes.push(hash);
         }
     }
-    let length = chunk.bloom_filter_length().map(i64::from);
-    Ok(read_bloom_filter(file, offset as u64, length, path)
-        .is_some_and(|filter| hashes.iter().all(|hash| !filter.contains(*hash))))
+    Ok(Some(hashes))
 }
 
 /// `parquet_bloom_probe`: for each row group of a file, whether the bloom filter of `column` rules `value` out
@@ -8212,7 +8215,7 @@ pub fn bloom_probe_rows(path: &str, column: &str, value: &Value) -> Result<Vec<S
         )
     })?;
     let normalized = normalized_interval_blooms(&metadata);
-    let mut file = File::open(path)?;
+    let input = PrefetchFile::open_unlogged(path)?;
     let mut rows = Vec::new();
     for (group, row_group) in metadata.row_groups().iter().enumerate() {
         let Some(chunk) = row_group
@@ -8222,7 +8225,7 @@ pub fn bloom_probe_rows(path: &str, column: &str, value: &Value) -> Result<Vec<S
         else {
             continue;
         };
-        let excludes = bloom_excludes(&mut file, path, chunk, ty, &probe, normalized)?;
+        let excludes = bloom_excludes(&input, chunk, ty, std::slice::from_ref(&probe), normalized)?;
         rows.push(format!("({}, {group}::BIGINT, {excludes})", sql_text(path)));
     }
     Ok(rows)
@@ -8232,13 +8235,12 @@ pub fn bloom_probe_rows(path: &str, column: &str, value: &Value) -> Result<Vec<S
 /// The bloom filter at `offset`, of `length` bytes with its header where the column says so; `None` where it is
 /// not one the C++ baseline can use or doesn't fit in the file (the checks of `ParquetStatisticsUtils::BloomFilterExcludes`).
 fn read_bloom_filter(
-    file: &mut File,
+    input: &PrefetchFile,
     offset: u64,
     length: Option<i64>,
-    path: &str,
 ) -> Option<crate::execution::parquet_writer::BloomFilter> {
-    use std::io::{Read, Seek, SeekFrom};
-    let file_size = file.size();
+    use parquet::file::reader::Length;
+    let file_size = input.len();
     if offset == 0 || offset >= file_size {
         return None;
     }
@@ -8253,10 +8255,8 @@ fn read_bloom_filter(
         }
         None => None,
     };
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut header = vec![0u8; 64];
-    let read = file.read(&mut header).ok()?;
-    header.truncate(read);
+    // the header and the bits in one read, or where the length isn't known, the bits after the header
+    let header = input.bytes_apart(offset, length.unwrap_or(64).min(file_size - offset))?;
     let mut at = 0usize;
     let mut num_bytes = None;
     // Thrift's compact protocol: field headers, then the values; only `numBytes` (1) matters
@@ -8335,11 +8335,10 @@ fn read_bloom_filter(
     {
         return None;
     }
-    let mut data = vec![0u8; size];
-    file.seek(SeekFrom::Start(data_start)).ok()?;
-    file.read_exact(&mut data).ok()?;
-    // `ParquetBloomFilter`: the header and the bits are one read
-    crate::logging::log_file_system(path, "READ", Some((at as i64 + size as i64, offset)));
+    let data = match header.get(at..at + size) {
+        Some(data) => data.to_vec(),
+        None => input.bytes_apart(data_start, size as u64)?.to_vec(),
+    };
     Some(crate::execution::parquet_writer::BloomFilter { data })
 }
 
@@ -8348,7 +8347,10 @@ pub fn file_metadata_row(path: &str) -> Result<String> {
     let (metadata, size) = read_metadata(path)?;
     let file = metadata.file_metadata();
     // `ParquetFileMetadataCache::footer_size`: the length the file's last 8 bytes give the footer
-    let footer_size = footer_length(path).unwrap_or(0);
+    let footer_size = PrefetchFile::open_unlogged(path)
+        .ok()
+        .and_then(|input| footer_length(&input))
+        .unwrap_or(0);
     // `ConvertParquetElementToString` of each `ColumnOrder`, as Thrift prints it
     let column_orders = match file.column_orders() {
         Some(orders) => format!(
@@ -8377,16 +8379,6 @@ pub fn file_metadata_row(path: &str) -> Result<String> {
     ))
 }
 
-/// The length of the footer of a Parquet file: the little-endian `u32` before the closing `PAR1`.
-fn footer_length(path: &str) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = File::open(path).ok()?;
-    file.seek(SeekFrom::End(-8)).ok()?;
-    let mut tail = [0u8; 8];
-    file.read_exact(&mut tail).ok()?;
-    Some(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64)
-}
-
 /// The part of `ParquetScanFunction::ProjectionExpressionPushdown` that reads the file: whether the column of the
 /// scan's (only) file at `column` can be read as the byte lengths of its values. Its values are stored without
 /// `DELTA_LENGTH_BYTE_ARRAY` in every row group.
@@ -8394,10 +8386,8 @@ pub fn reads_byte_length(scan: &ParquetScanData, column: usize) -> bool {
     let (Some(path), Some(name)) = (scan.files.first().ok().flatten(), scan.names.get(column)) else {
         return false;
     };
-    let Ok(file) = File::open(&path) else {
-        return false;
-    };
-    let Ok(metadata) = ParquetMetaDataReader::new().parse_and_finish(&file) else {
+    // the footer the bind parsed
+    let Ok((metadata, _)) = scan.footers.metadata(&path) else {
         return false;
     };
     let schema = metadata.file_metadata().schema_descr();

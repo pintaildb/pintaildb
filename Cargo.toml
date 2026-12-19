@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pintaildb", "crates/pintaildb-aws", "crates/pintaildb-azure", "crates/pintaildb-capi", "crates/pintaildb-cli", "crates/pintaildb-avro", "crates/pintaildb-common", "crates/pintaildb-core", "crates/pintaildb-encodings", "crates/pintaildb-excel", "crates/pintaildb-ext-host", "crates/pintaildb-extension", "crates/pintaildb-extension-abi", "crates/pintaildb-gpu", "extensions/demo", "extensions/excel", "crates/pintaildb-fts", "crates/pintaildb-httpfs", "crates/pintaildb-iceberg", "crates/pintaildb-inet", "crates/pintaildb-main", "crates/pintaildb-notebook", "crates/pintaildb-server", "crates/pintaildb-parser", "crates/pintaildb-python", "crates/pintaildb-tpch", "crates/pintaildb-tpcds", "tools/benchmark", "tools/sqllogictest"]
+members = ["crates/pintaildb", "crates/pintaildb-aws", "crates/pintaildb-azure", "crates/pintaildb-capi", "crates/pintaildb-cli", "crates/pintaildb-cluster", "crates/pintaildb-avro", "crates/pintaildb-common", "crates/pintaildb-core", "crates/pintaildb-encodings", "crates/pintaildb-excel", "crates/pintaildb-ext-host", "crates/pintaildb-extension", "crates/pintaildb-extension-abi", "crates/pintaildb-gpu", "extensions/demo", "extensions/excel", "crates/pintaildb-fts", "crates/pintaildb-httpfs", "crates/pintaildb-iceberg", "crates/pintaildb-inet", "crates/pintaildb-main", "crates/pintaildb-notebook", "crates/pintaildb-server", "crates/pintaildb-parser", "crates/pintaildb-python", "crates/pintaildb-tpch", "crates/pintaildb-tpcds", "tools/benchmark", "tools/sqllogictest"]
 
 [workspace.package]
 version = "0.1.3"
@@ -27,6 +27,7 @@ bytes = "1"
 pintaildb = { path = "crates/pintaildb", version = "=0.1.3" }
 pintaildb-aws = { path = "crates/pintaildb-aws", version = "=0.1.3" }
 pintaildb-azure = { path = "crates/pintaildb-azure", version = "=0.1.3" }
+pintaildb-cluster = { path = "crates/pintaildb-cluster", version = "=0.1.3" }
 pintaildb-common = { path = "crates/pintaildb-common", version = "=0.1.3" }
 pintaildb-core = { path = "crates/pintaildb-core", version = "=0.1.3" }
 pintaildb-avro = { path = "crates/pintaildb-avro", version = "=0.1.3" }

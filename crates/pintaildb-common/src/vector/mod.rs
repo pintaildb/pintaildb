@@ -1,6 +1,7 @@
 // Ported from cpp-baseline/src/common/types/vector.cpp and cpp-baseline/src/include/pintaildb/common/types/vector.hpp
 // @ rust-port-baseline
 
+mod bit_lookup;
 mod buffer;
 mod cache;
 mod chunk;
@@ -10,6 +11,7 @@ mod gather;
 mod selection;
 mod validity;
 
+pub use bit_lookup::{bitmap_mask, bitmap_masks};
 pub use buffer::StringBuffer;
 pub use cache::VectorCache;
 pub use chunk::DataChunk;
@@ -1225,6 +1227,7 @@ impl UnifiedFormat {
     }
 
     /// The underlying values; index them with `sel.get(i)`.
+    #[inline]
     pub fn data<T: NativeType>(&self) -> &[T] {
         assert_eq!(T::PHYSICAL, self.physical, "type mismatch reading a unified format");
         self.data.as_slice()
@@ -1236,6 +1239,7 @@ impl UnifiedFormat {
     }
 
     /// The string at logical row `i` (which must be valid) of a VARCHAR/BLOB format.
+    #[inline]
     pub fn str_at(&self, i: usize) -> &[u8] {
         let s = &self.data::<StringT>()[self.sel.get(i)];
         // SAFETY: the format holds the vector's string buffer (`_strings`), which keeps every

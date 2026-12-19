@@ -7,7 +7,7 @@
 
 /// The Arrow crate the record batches of [`Connection::query_arrow`] are of.
 pub use ::arrow;
-pub use pintaildb_common::file_system::{RemoteStats, is_remote};
+pub use pintaildb_common::file_system::{RemoteStats, SecretValues, is_remote};
 pub use pintaildb_common::interrupt::InterruptHandle;
 pub use pintaildb_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time, Timestamp};
 pub use pintaildb_common::value::Value;
@@ -28,6 +28,7 @@ pub use pintaildb_parser::ast;
 pub fn is_data_file(path: &std::path::Path) -> bool {
     pintaildb_core::storage::is_open_file(path)
 }
+pub use pintaildb_main::{RemoteAccess, RemoteSecretRefresh};
 pub use pintaildb_main::{StatementProperties, StatementReturnType, StatementType};
 pub use pintaildb_main::{TableDescription, TableDescriptionColumn};
 
@@ -178,8 +179,22 @@ impl Database {
     /// `s3_access_key_id`, ...) given to that file alone: its blocks are read with them, while the statements run on
     /// the database see only their own settings and secrets. [`Database::open`] of a remote path is this with none.
     pub fn open_remote(path: &str, read_only: bool, settings: Vec<(String, Value)>) -> Result<Self> {
+        Self::open_remote_with(
+            path,
+            read_only,
+            RemoteAccess {
+                settings,
+                ..RemoteAccess::default()
+            },
+        )
+    }
+
+    /// [`Database::open_remote`] with a secret as well, as R2, Google Cloud Storage and Azure need, and with credentials
+    /// that are replaced while the database is open, such as session tokens: when the store refuses the keys the file
+    /// is read with, `access.refresh` is asked for the secret as it is now, and the request is sent once more with it.
+    pub fn open_remote_with(path: &str, read_only: bool, access: RemoteAccess) -> Result<Self> {
         Ok(Self {
-            instance: DatabaseInstance::open_remote_file(Path::new(path), read_only, settings)?,
+            instance: DatabaseInstance::open_remote_file(Path::new(path), read_only, access)?,
             path: Some(PathBuf::from(path)),
             read_only,
         })
@@ -211,6 +226,25 @@ impl Database {
     /// Whether `self` and `other` are the same database: one opened, or opened again while it was open.
     pub fn same_database(&self, other: &Database) -> bool {
         Arc::ptr_eq(&self.instance, &other.instance)
+    }
+
+    /// `count` workers in this process for the fragments of queries on this database (`docs/DISTRIBUTED.md` §7),
+    /// each running a fragment on `threads` threads: a connection given them with [`Connection::set_workers`] sends
+    /// them each fragment it can as an envelope, which they read and run apart from it.
+    pub fn local_workers(
+        &self,
+        count: usize,
+        threads: usize,
+    ) -> pintaildb_core::execution::exchange::workers::LocalWorkers {
+        self.instance.local_workers(count, threads)
+    }
+
+    /// Gives every connection made from now on `workers`, as [`Connection::set_workers`] gives them to one.
+    pub fn set_workers(
+        &self,
+        workers: Option<std::sync::Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>,
+    ) {
+        self.instance.set_workers(workers);
     }
 
     pub fn connect(&self) -> Result<Connection> {
@@ -527,6 +561,15 @@ impl Connection {
     /// backup through `ATTACH`; SQL cannot reach it, and other connections keep the database's `allowed_paths`.
     pub fn allow_path(&mut self, path: &str) {
         self.context.allow_path(path);
+    }
+
+    /// Sends the fragments of this connection's queries to `workers` (`docs/DISTRIBUTED.md` §7), or, with none, runs
+    /// them in this process. [`Database::local_workers`] makes workers in this process.
+    pub fn set_workers(
+        &mut self,
+        workers: Option<std::sync::Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>,
+    ) {
+        self.context.set_workers(workers);
     }
 
     /// The current value of setting `name` for this connection (`current_setting`), or `None` for no such setting.

@@ -118,9 +118,9 @@ The sources, the configuration examples and the tests.
 
 | File | What it does |
 |---|---|
-| `src/main.rs` | The `pintaildb-server` binary: `serve` loads the configuration, starts the listeners and handles SIGHUP (reload users, reopen the audit log) and shutdown signals; also the `healthcheck` and `hash-password` commands. |
+| `src/main.rs` | The `pintaildb-server` binary: `serve` loads the configuration, starts the listeners and handles SIGHUP (reload users, reopen the audit log) and shutdown signals; also the `worker`, `healthcheck` and `hash-password` commands. |
 | `src/lib.rs` | `Server`: opens the databases, accepts Postgres clients (`serve`), checks logins, keeps the sessions, answers readiness and metrics (`readiness`, `render_metrics`), reloads users (`reload_users`) and shuts down gracefully (`shutdown`); `hash_password` makes a SCRAM salted password. |
-| `src/config.rs` | `Config`: the TOML configuration (listen address, `data_dir`, `[[databases]]`, `[[users]]`, `[tls]`, `[http]`, `[flight]`, `[backup]`, `[audit]`, `[oidc]`, `[log]`, `[limits]`, S3 settings and per-database tenants). |
+| `src/config.rs` | `Config`: the TOML configuration (listen address, `data_dir`, `[[databases]]`, `[[users]]`, `[tls]`, `[cluster]`, `[http]`, `[flight]`, `[backup]`, `[audit]`, `[oidc]`, `[log]`, `[limits]`, S3 settings and per-database tenants). |
 | `src/session.rs` | `Session`: one Postgres client's connection, the simple and extended query protocols on it (`Parser`, `Statement`), and statement logging. |
 | `src/runs.rs` | `Runs`: the queries taken and the backup being written, each with an interrupt handle of its own, which cancel requests (`cancel`) and shutdown (`stop`) interrupt. |
 | `src/compat.rs` | What Postgres clients query that the engine lacks: `setup` makes per-session TEMP macros for `pg_catalog` functions and tables, and `translate` rewrites statements and handles `SET` / `SHOW` of client settings. |

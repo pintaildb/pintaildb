@@ -277,6 +277,11 @@ impl std::fmt::Debug for CsvFiles {
 }
 
 impl CsvFiles {
+    /// [`crate::execution::multi_file::FileList::paths`]
+    pub fn paths(&self) -> Vec<String> {
+        self.list.paths()
+    }
+
     /// The files of `list`, laid out as `first`, its first file.
     pub fn same(list: crate::execution::multi_file::FileList, first: CsvFile) -> Self {
         Self {

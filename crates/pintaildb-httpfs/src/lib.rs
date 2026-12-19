@@ -26,7 +26,9 @@
 //! Differences from C++, for now: the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
+mod grants;
 mod log;
+pub use log::NamedRedaction;
 pub mod s3;
 mod status;
 #[cfg(any(test, feature = "test-server"))]
@@ -34,6 +36,7 @@ pub mod test_server;
 
 use bytes::Bytes;
 use client::{HttpParams, Method, RequestError, Response};
+pub use grants::{GrantedFiles, object};
 use parking_lot::Mutex;
 use pintaildb_common::file_system::metadata_cache::now_micros;
 use pintaildb_common::file_system::{
@@ -1362,6 +1365,16 @@ impl FileSystem for HttpFileSystem {
             ));
         }
         Ok(vec![pattern.to_string()])
+    }
+
+    fn read_grants(
+        &self,
+        paths: &[String],
+        _lifetime: std::time::Duration,
+        look: bool,
+        opener: &dyn FileOpener,
+    ) -> Result<Option<Vec<pintaildb_common::file_system::ReadGrant>>> {
+        Self::grants(paths, look, opener)
     }
 
     /// `HTTPFileSystem::FileExists`: whether it opens.

@@ -152,6 +152,7 @@ Every source file, by module.
 | `execution/exchange/operators.rs` | `PhysicalExchangeSink` (hash, broadcast, gather; pauses parallel workers at morsel ends when full) and `PhysicalExchangeSource`. |
 | `execution/exchange/forced.rs` | Forced exchanges, a test mode (`PINTAILDB_FORCE_EXCHANGE=N`): the frame encoding and byte cap of their exchanges. |
 | `execution/exchange/plan.rs` | The physical plan of logical exchanges: each gather and the regions below it as fragments that each write one exchange, placeholder exchanges bound to the in-memory transport, run by `PhysicalFragmentGather`; `PhysicalScanSplit`, one partition's share of a split scan. |
+| `execution/exchange/workers.rs` | Workers that run the fragments of a query from envelope bytes: `Workers` (what a coordinator sends to), `with_workers`, `Worker::run_envelope` (check, read against its own catalog, run with its own context), `LocalWorkers` (workers in this process; `PINTAILDB_WORKERS`). |
 | `execution/exchange/tests.rs` | Unit tests of the exchange protocol and operators. |
 | `execution/external_sort.rs` | `SortRows`: the rows of an ORDER BY, gathered on several threads, sorted in memory or, beyond `memory_limit`, in runs that go to temporary files and are merged stably. |
 | `execution/file_system.rs` | Globbing and whole or ranged file reads through the statement's virtual file system: `FileReader`, `StatementFiles`, `file_stats`, `~`/`file:` paths, `file_search_path`, compressed files. |
@@ -191,7 +192,8 @@ Every source file, by module.
 | `execution/result_collection.rs` | `ResultCollection`, `ResultChunks`, `Gatherer`: a materialized result kept in memory or spilled to a temporary file. |
 | `execution/result_stream.rs` | `result_stream`, `ResultSender`, `StreamItem`: streams result chunks to the reader through a bounded channel. |
 | `execution/scan_read_ahead.rs` | `ReadAhead` of scans: `TaskExecutor`, `MemoryGovernor`, `IoTask`, `Job`; reads row groups ahead on async threads within memory and file-descriptor budgets. |
-| `execution/special_joins.rs` | `PhysicalAsOfJoin`, `PhysicalPositionalJoin`, `PhysicalMarkJoin`, `PhysicalDelimJoin`: joins that are not equi-joins on key pairs. |
+| `execution/asof_join.rs` | `PhysicalAsOfJoin`: the build rows sorted by key and order, which threads look the closest row up in. |
+| `execution/special_joins.rs` | `PhysicalPositionalJoin`, `PhysicalMarkJoin`, `PhysicalDelimJoin`: joins that are not equi-joins on key pairs. |
 | `execution/streaming_window.rs` | `PhysicalStreamingWindow` and `is_streaming`: windows over all rows in arrival order, computed as rows pass. |
 | `execution/text_copy.rs` | `PhysicalCopyToFile`: `COPY ... TO` CSV, JSON and BLOB files, whose text is made on several threads and written in order. |
 | `execution/temporary.rs` | `QueryMemory`, `OperatorMemory`, `SpillFile`: per-query memory reservations from the instance's `BufferPool` and spilling to temporary files. |

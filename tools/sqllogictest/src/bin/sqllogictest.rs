@@ -106,6 +106,11 @@ struct Args {
     #[arg(long)]
     verify_fragments: bool,
 
+    /// With --force-exchange: send each query's fragments to N workers in the pintail process (`PINTAILDB_WORKERS`),
+    /// which get them only as envelopes they read; results are checked as --force-exchange does.
+    #[arg(long, value_name = "N", requires = "force_exchange")]
+    workers: Option<usize>,
+
     /// With --verify-fragments: append each plan's outcome to FILE (`PINTAILDB_VERIFY_FRAGMENTS_LOG`), one line each:
     /// `ok`, or `unsupported` and why.
     #[arg(long, value_name = "FILE", requires = "verify_fragments")]
@@ -575,6 +580,9 @@ fn run_isolated(args: &Args, root: &std::path::Path, file: &str, index: usize) -
     }
     if args.force_spill {
         command.arg("--force-spill").env("PINTAILDB_FORCE_SPILL", "1");
+    }
+    if let Some(workers) = args.workers {
+        command.env("PINTAILDB_WORKERS", workers.to_string());
     }
     if args.verify_fragments {
         command.env("PINTAILDB_VERIFY_FRAGMENTS", "1");
