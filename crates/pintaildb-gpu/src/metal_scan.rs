@@ -24,7 +24,7 @@ use crate::PAGE;
 pub use crate::batch::{Batch, FilledTable, FilledView, GroupTable, Place};
 use crate::metal::{GpuBuffer, Result, Shared};
 use crate::query::Op;
-use crate::scan::{self, LANES, ScanQuery, Shape, THREADS, Tile};
+use crate::scan::{self, COUNTS, LANES, ScanQuery, Shape, THREADS, Tile};
 
 const MAX_THREADGROUPS: usize = 1024;
 /// How much of a [`GroupTable`] rows may go to at random in one pass. On an M1 Pro, adding 60 million rows into 2 million groups
@@ -76,6 +76,8 @@ pub struct Pending<'a> {
     buffers: Vec<Shared>,
     /// 0 where the sums are in a table all batches share
     slots: usize,
+    /// whether that is a hash table, so that the kernel writes [`COUNTS`] instead
+    hashed: bool,
     /// that table, which the GPU writes until then
     _table: Option<Arc<Shared>>,
     /// the query, for how its slots are put together
@@ -95,15 +97,22 @@ impl Drop for Pending<'_> {
 
 impl Pending<'_> {
     /// Waits for the GPU and gives the sums: per group its rows, sums and largest values, as 128-bit integers, then the rows that
-    /// passed the filter; and the seconds the GPU took. Of a batch that adds into a [`GroupTable`], no sums.
+    /// passed the filter; and the seconds the GPU took. Of a batch that adds into a [`GroupTable`], no sums; if it is a
+    /// hash table, its [`COUNTS`].
     pub fn wait(self) -> Result<(Vec<i128>, f64)> {
         self.commands.waitUntilCompleted();
         if self.commands.status() != MTLCommandBufferStatus::Completed {
             let error = self.commands.error().map(|e| e.localizedDescription().to_string());
             return Err(format!("the scan kernel failed: {}", error.unwrap_or_default()));
         }
-        let mut sums = vec![0i128; self.slots];
         let out = self.buffers.last().ok_or("no results")?.as_slice::<u32>();
+        if self.hashed {
+            return Ok((
+                out[..COUNTS].iter().map(|&count| count.into()).collect(),
+                self.commands.GPUEndTime() - self.commands.GPUStartTime(),
+            ));
+        }
+        let mut sums = vec![0i128; self.slots];
         for partial in out[..2 * self.slots * self.threadgroups].chunks_exact((2 * self.slots).max(1)) {
             for (at, (sum, words)) in sums.iter_mut().zip(partial.chunks_exact(2)).enumerate() {
                 let value = i128::from((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
@@ -141,15 +150,15 @@ impl Scanner {
         self.device.maxBufferLength()
     }
 
-    /// A table for batches whose shape has `groups` groups and is [`Shape::shared`].
-    pub fn table(&self, query: &ScanQuery, groups: usize) -> Result<GroupTable> {
-        let bytes = query.shared_table(groups).ok_or("too many groups")? * 4;
+    /// A table for batches of `shape`, which is [`Shape::shared`]; with [`Shape::hashed`], of `1 << places` places.
+    pub fn table(&self, query: &ScanQuery, shape: &Shape, places: u32) -> Result<GroupTable> {
+        let bytes = GroupTable::bytes(query, shape, places).ok_or("a table of no such size")?;
         // a new buffer is all 0
         let buffer = self
             .device
             .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| format!("Metal did not allocate {bytes} bytes"))?;
-        GroupTable::new(Shared::of(buffer, bytes), query, groups)
+        GroupTable::new(Shared::of(buffer, bytes), query, shape, places)
     }
 
     /// Lets go of the buffers of blocks that are gone.
@@ -303,8 +312,7 @@ impl Scanner {
         batch: Batch,
         table: Option<&GroupTable>,
     ) -> Result<Pending<'_>> {
-        // the kernel writes as far as its shape's groups go
-        if table.map(|t| t.words) != shape.shared.then(|| query.shared_table(shape.groups())).flatten() {
+        if table.is_some() != shape.shared || table.is_some_and(|t| !t.is_of(query, shape)) {
             return Err("a table of other groups".into());
         }
         let vectors = batch.rows.len();
@@ -332,7 +340,10 @@ impl Scanner {
         k.as_mut_slice::<i64>()[..constants.len()].copy_from_slice(&constants);
         let mut tables = self.buffer(batch.tables.len() * 4)?;
         tables.as_mut_slice::<u32>()[..batch.tables.len()].copy_from_slice(&batch.tables);
-        let out = self.buffer(threadgroups * slots * 8)?;
+        let mut out = self.buffer(threadgroups * slots * 8)?;
+        if shape.hashed.is_some() {
+            out.as_mut_slice::<u32>()[..COUNTS].fill(0);
+        }
         let buffers = vec![tiles, rows, k, tables, out];
 
         let commands = self.queue.commandBuffer().ok_or("no command buffer")?;
@@ -364,13 +375,17 @@ impl Scanner {
             height: 1,
             depth: 1,
         };
-        let groups = shape.groups();
-        let passes = if shape.shared { passes(query, shape, &batch) } else { 1 };
+        if let (Some(_), Some(counts)) = (shape.hashed, buffers.last()) {
+            // SAFETY: a live Metal buffer with room for what the kernel counts, which `Pending` keeps as the others.
+            unsafe { encoder.setBuffer_offset_atIndex(Some(counts.buffer()), 0, buffers.len() + 2) };
+        }
+        let groups = table.map_or(1, GroupTable::places);
+        let passes = table.map_or(1, |table| passes(query, shape, &batch, table.buffer.len()));
         let step = groups.div_ceil(passes);
         for first in (0..groups).step_by(step) {
-            let range = [first as u32, step as u32];
-            // SAFETY: `range` is valid for its 8 bytes, which Metal copies into the command buffer now.
-            unsafe { encoder.setBytes_length_atIndex(NonNull::from(&range).cast(), 8, buffers.len() + 1) };
+            let range = [first as u32, step as u32, table.map_or(0, GroupTable::place_bits), 0];
+            // SAFETY: `range` is valid for its 16 bytes, which Metal copies into the command buffer now.
+            unsafe { encoder.setBytes_length_atIndex(NonNull::from(&range).cast(), 16, buffers.len() + 1) };
             encoder.dispatchThreadgroups_threadsPerThreadgroup(size(threadgroups), size(THREADS));
         }
         encoder.endEncoding();
@@ -380,6 +395,7 @@ impl Scanner {
             batch,
             buffers,
             slots,
+            hashed: shape.hashed.is_some(),
             _table: table.map(|t| t.buffer.clone()),
             query: query.clone(),
             threadgroups,
@@ -389,11 +405,14 @@ impl Scanner {
     }
 }
 
-/// In how many passes over the rows to add `batch` into a [`GroupTable`], each for a part of the groups: more than one
+/// In how many passes over the rows to add `batch` into a [`GroupTable`] of `bytes` bytes, each for a part of the groups: more than one
 /// where rows next to each other are of groups all over a large table. Sorted or clustered keys are not, which the first key's
 /// tiles tell where it is a column: how far apart the values of a vector can be.
-fn passes(query: &ScanQuery, shape: &Shape, batch: &Batch) -> usize {
-    let bytes = shape.groups() * query.shared_words() * 4;
+fn passes(query: &ScanQuery, shape: &Shape, batch: &Batch, bytes: usize) -> usize {
+    if shape.hashed.is_some() {
+        // sorted or not, they are all over it
+        return bytes.div_ceil(PASS_BYTES);
+    }
     let (Some(key), Some(&dim)) = (query.keys.first(), shape.dims.first()) else {
         return 1;
     };

@@ -644,14 +644,20 @@ fn gpu_groups_by_many_values() {
         "SELECT count(*), sum(c), max(total) FROM (SELECT k, count(*) AS c, sum(v) AS total FROM t GROUP BY k)",
         "SELECT a.k, a.c, b.c FROM (SELECT k, count(*) AS c FROM t GROUP BY k) a \
              JOIN (SELECT big - 5000000000 AS k, count(*) AS c FROM t GROUP BY big) b ON a.k = b.k",
-        // a place for every value of their ranges would be mostly empty
+        // a place for every value of their ranges would be mostly empty: these take a hash table
         "SELECT apart, sum(v) FROM t GROUP BY apart",
         "SELECT k, big, sum(v) FROM t GROUP BY k, big",
-        // known only once the strings are
+        // which is known only once the strings are
         "SELECT s, g, big, sum(v) FROM t GROUP BY s, g, big",
+        // two wide columns and one with NULLs
+        "SELECT k, n, big, count(*), sum(money), avg(v), min(day), max(n) FROM t WHERE v < 4000 GROUP BY k, n, big",
+        "SELECT count(*), sum(c), sum(total) FROM \
+             (SELECT i, k, count(*) AS c, sum(v) AS total FROM t GROUP BY i, k)",
+        // too wide for a hash table as well
+        "SELECT i, k, day, money, count(*) FROM t GROUP BY i, k, day, money",
     ];
     // what is not planned as the GPU's, for what it has of ranges or expressions
-    let on_cpu = ["g2", "apart", "k, big", "g, big"];
+    let on_cpu = ["g2", "day, money"];
     let check = |context: &mut ClientContext, changed: bool| {
         for sql in queries {
             for threads in if changed { &[4][..] } else { &[1, 4] } {

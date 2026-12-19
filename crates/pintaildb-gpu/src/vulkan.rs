@@ -447,6 +447,10 @@ pub struct Shared {
 // writes, until it has waited for them).
 unsafe impl Send for Shared {}
 
+// SAFETY: as above, and through `&self` its contents can only be read. What is shared while the GPU writes it (a
+// `batch::GroupTable`) gives out nothing to read until the GPU is done.
+unsafe impl Sync for Shared {}
+
 impl GpuBuffer for Shared {
     fn vk_buffer(&self) -> vk::Buffer {
         self.buffer.buffer

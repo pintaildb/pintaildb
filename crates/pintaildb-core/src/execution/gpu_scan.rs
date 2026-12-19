@@ -19,7 +19,8 @@
 //!
 //! With few groups each batch gives its sums, which the CPU adds up. With more, all batches add into one table in memory
 //! that the CPU shares ([`GroupTable`]), with a place for every value the keys' ranges have: so those may have as many as
-//! the table has rows. Threads then read the groups out of it, as morsels of a parallel source.
+//! the table has rows. Threads then read the groups out of it, as morsels of a parallel source. Where the ranges have more,
+//! as those of two wide keys together do, the table is a hash table, which grows between batches ([`Filling`]).
 //!
 //! What only the data tells can still rule the GPU out: a string column without a small dictionary, more groups
 //! than there is memory for. Then nothing has been given out yet, and the plan made without the GPU runs instead
@@ -37,7 +38,7 @@ use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE, interrupt};
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::query::{Op, Program};
-use pintaildb_gpu::scan::{self, Largest, ScanQuery, Shape};
+use pintaildb_gpu::scan::{self, Largest, ScanQuery, Scramble, Shape};
 use pintaildb_gpu::scanner::{Batch, FilledTable, GroupTable, Pending, Place};
 use pintaildb_parser::ast::ComparisonOp;
 
@@ -58,6 +59,11 @@ use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 const BATCH_GROUPS: usize = 32;
 /// Batches the GPU has at once: it runs one while the next waits, and the CPU gathers another.
 const IN_FLIGHT: usize = 3;
+/// Row groups of the first batch where the groups go into a hash table: how many groups it has tells how large the table
+/// has to be for the next.
+const FIRST_BATCH_GROUPS: usize = 4;
+/// How many of a hash table's places may have a group, in tenths: with more, a few groups are far from their place.
+const MAX_LOAD_TENTHS: usize = 6;
 /// Groups of a [`GroupTable`] that a thread reads at a time.
 const MORSEL_GROUPS: usize = 1 << 16;
 /// The most strings of a dictionary whose codes are groups.
@@ -758,10 +764,21 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
 
 /// Whether a GPU can have `groups` groups of `query` for a table of `rows` rows: those a threadgroup has memory for, or
 /// no more than the table has rows (a table of them would be mostly empty, and reading it out takes the CPU longer than
-/// the GPU takes to fill it). A [`GroupTable`] counts rows in 32 bits.
+/// the GPU takes to fill it), or those whose numbers a hash table takes. A [`GroupTable`] counts rows in 32 bits.
 fn fits(query: &ScanQuery, groups: usize, rows: usize) -> bool {
     query.slots(groups) <= scan::MAX_SLOTS
-        || (groups / 2 <= rows && u32::try_from(rows).is_ok() && query.shared_table(groups).is_some())
+        || (u32::try_from(rows).is_ok() && (has_places(query, groups, rows) || number_bits(groups).is_some()))
+}
+
+/// Whether a [`GroupTable`] has a place for each of `groups` groups, for a table of `rows` rows.
+fn has_places(query: &ScanQuery, groups: usize, rows: usize) -> bool {
+    groups / 2 <= rows && query.shared_table(groups).is_some()
+}
+
+/// The bits a hash table takes the numbers of `groups` groups as, if it can.
+fn number_bits(groups: usize) -> Option<u32> {
+    let bits = groups.checked_next_power_of_two()?.ilog2();
+    (bits <= *Scramble::BITS.end()).then_some(bits.max(*Scramble::BITS.start()))
 }
 
 /// Set once the GPU fails a query of `gpu = 'auto'`: the process goes on without it.
@@ -790,7 +807,7 @@ impl Scan {
         }
         // an error is the query's to find
         let (start, place) = self.sample(&*source, &groups).ok()??;
-        if start.shape.shared && !self.shared_is_faster(start.shape.groups()) {
+        if start.shape.shared && start.shape.hashed.is_none() && !self.shared_is_faster(start.shape.groups()) {
             return None;
         }
         match Gpu::opened() {
@@ -981,6 +998,8 @@ enum Stop {
     Error(Error),
     /// the data is not for the GPU
     Unfit(&'static str),
+    /// a hash table of so many bits of places had too few
+    Full(u32),
     /// the GPU failed
     Gpu(String),
 }
@@ -995,6 +1014,7 @@ type Scanned<T> = std::result::Result<T, Stop>;
 
 const NOT_FOR_GPU: &str = "a string column without a small dictionary, or a NULL the statistics do not know of";
 const NO_PLACE: &str = "rows in no group the GPU knows";
+const MOSTLY_GROUPS: &str = "nearly every row is a group of its own";
 const NO_MEMORY: &str = "no memory for the table of its groups";
 const MANY_GROUPS: &str = "more groups than the GPU has sums for";
 
@@ -1026,6 +1046,10 @@ impl Scan {
                 if let Key::Entries(_) = key {
                     *dim = (*dim + 1).next_power_of_two();
                 }
+            }
+            let groups = shape.groups();
+            if !has_places(&self.query, groups, self.table.row_count()) {
+                shape.hashed = number_bits(groups);
             }
         }
     }
@@ -1077,13 +1101,8 @@ impl Scan {
         Ok(Some(columns))
     }
 
-    /// Adds a batch's sums to the totals, and gives the seconds it took the GPU.
-    fn add_up(&self, dims: &[u32], done: Pending<'_>, totals: &mut BTreeMap<Vec<u32>, Vec<i128>>) -> Scanned<f64> {
-        let (sums, seconds) = done.wait().map_err(Stop::Gpu)?;
-        if sums.is_empty() {
-            // they are in the table of all batches
-            return Ok(seconds);
-        }
+    /// Adds a batch's sums to the totals.
+    fn add_up(&self, dims: &[u32], sums: &[i128], totals: &mut BTreeMap<Vec<u32>, Vec<i128>>) -> Scanned<()> {
         let (passed, groups) = sums.split_last().ok_or_else(|| Stop::Gpu("no sums".into()))?;
         let mut counted = 0;
         for (group, sums) in groups.chunks(self.query.per_group()).enumerate() {
@@ -1105,7 +1124,7 @@ impl Scan {
         if counted != *passed {
             return Err(Stop::Unfit(NO_PLACE));
         }
-        Ok(seconds)
+        Ok(())
     }
 
     /// The aggregate's rows.
@@ -1206,19 +1225,20 @@ impl Groups {
     fn emit(&self, scan: &Scan, index: usize, emit: &mut dyn FnMut(DataChunk) -> Result<()>) -> Result<()> {
         let view = self.table.view();
         let first = index * MORSEL_GROUPS;
-        let last = (first + MORSEL_GROUPS).min(self.table.groups());
-        let mut strides = vec![1; self.dims.len()];
+        let last = (first + MORSEL_GROUPS).min(self.table.places());
+        let mut strides = vec![1u64; self.dims.len()];
         for at in (1..strides.len()).rev() {
-            strides[at - 1] = strides[at] * self.dims[at] as usize;
+            strides[at - 1] = strides[at] * u64::from(self.dims[at]);
         }
         let sums = scan.query.sums.len();
-        let mut groups: Vec<usize> = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+        // their places and numbers
+        let mut groups: Vec<(usize, u64)> = Vec::with_capacity(STANDARD_VECTOR_SIZE);
         let mut next = first;
         while next < last {
             groups.clear();
             while next < last && groups.len() < STANDARD_VECTOR_SIZE {
                 if view.rows(next) > 0 {
-                    groups.push(next);
+                    groups.push((next, view.number(next)));
                 }
                 next += 1;
             }
@@ -1228,11 +1248,11 @@ impl Groups {
             emit(scan.chunk_of(
                 groups.len(),
                 &self.entries,
-                |row, key| (groups[row] / strides[key] % self.dims[key] as usize) as u32,
+                |row, key| (groups[row].1 / strides[key] % u64::from(self.dims[key])) as u32,
                 |row, slot| match slot {
-                    0 => view.rows(groups[row]).into(),
-                    slot if slot <= sums => view.sum(groups[row], slot - 1).into(),
-                    slot => view.largest(groups[row], slot - 1 - sums).into(),
+                    0 => view.rows(groups[row].0).into(),
+                    slot if slot <= sums => view.sum(groups[row].0, slot - 1).into(),
+                    slot => view.largest(groups[row].0, slot - 1 - sums).into(),
                 },
             )?)?;
         }
@@ -1240,27 +1260,122 @@ impl Groups {
     }
 
     fn morsels(&self) -> usize {
-        self.table.groups().div_ceil(MORSEL_GROUPS)
+        self.table.places().div_ceil(MORSEL_GROUPS)
+    }
+}
+
+/// The [`GroupTable`] of a scan, while batches add into it.
+struct Filling {
+    table: GroupTable,
+    held: Held,
+    /// the bits of a hash table's places; 0 where every group has one
+    places: u32,
+    /// groups and rows of the batches that are done, and the rows of those the GPU has
+    groups: usize,
+    rows: usize,
+    under_way: usize,
+    /// in a thousand rows of the last of them, how many groups the table did not have, and some more
+    fresh: usize,
+}
+
+impl Filling {
+    /// How many groups it may have once batches of `rows` rows more are done.
+    fn expected(&self, rows: usize) -> usize {
+        self.groups + (self.under_way + rows) * self.fresh / 1000
+    }
+
+    fn has_room(&self, rows: usize) -> bool {
+        self.places == 0 || self.expected(rows) <= (1 << self.places) / 10 * MAX_LOAD_TENTHS
+    }
+
+    /// Takes what the kernel counted of a batch of `rows` rows.
+    fn count(&mut self, counts: &[i128], rows: usize) -> Scanned<()> {
+        self.under_way -= rows;
+        if self.places == 0 {
+            return Ok(());
+        }
+        let &[fresh, outside, full] = counts else {
+            return Err(Stop::Gpu("a batch without counts".into()));
+        };
+        if outside > 0 {
+            return Err(Stop::Unfit(NO_PLACE));
+        }
+        if full > 0 {
+            return Err(Stop::Full(self.places));
+        }
+        let fresh = fresh as usize;
+        self.groups += fresh;
+        self.rows += rows;
+        self.fresh = (fresh * 1250 / rows.max(1) + 1).min(1000);
+        Ok(())
+    }
+
+    /// Whether most rows are groups of their own, as far as the second batch tells (in the first, they are with any large
+    /// number of groups). Then the CPU is about as fast: the groups are the work, and reading them out takes it either way.
+    fn mostly_groups(&self) -> bool {
+        self.places > 0 && self.rows >= STANDARD_VECTOR_SIZE * 60 * BATCH_GROUPS && self.groups >= self.rows / 10 * 9
+    }
+}
+
+/// What a scan did so far.
+#[derive(Default)]
+struct Progress {
+    /// by each key's number (its place in the key's range or values), the group's rows and sums
+    totals: BTreeMap<Vec<u32>, Vec<i128>>,
+    /// where there are too many of them for that
+    table: Option<Filling>,
+    batches: usize,
+    /// the GPU took
+    seconds: f64,
+}
+
+/// A batch the GPU has: how many values each key had, and its rows.
+type UnderWay<'a> = (Vec<u32>, usize, Pending<'a>);
+
+impl Progress {
+    /// Waits for a batch and adds it up.
+    fn finish(&mut self, scan: &Scan, (dims, rows, pending): UnderWay<'_>) -> Scanned<()> {
+        let (sums, seconds) = pending.wait().map_err(Stop::Gpu)?;
+        self.seconds += seconds;
+        match &mut self.table {
+            Some(table) => table.count(&sums, rows),
+            None => scan.add_up(&dims, &sums, &mut self.totals),
+        }
     }
 }
 
 impl GpuScanPlan {
     /// The aggregate's rows, and the batches and seconds it took the GPU.
     fn run(&self) -> Scanned<(Output, usize, f64)> {
+        let mut places = 0;
+        loop {
+            match self.run_with(places) {
+                // rare, as it takes many more new groups in a batch than in the one before: from the start, with more room
+                Err(Stop::Full(had)) => places = had + 2,
+                done => return done,
+            }
+        }
+    }
+
+    /// [`Self::run`], where a hash table has at least `1 << places` places.
+    fn run_with(&self, places: u32) -> Scanned<(Output, usize, f64)> {
         let scan = &self.scan;
         let source = scan.table.source().ok_or(Stop::Unfit("the rows are in memory"))?;
         let scanner = self.gpu.scanner();
         scanner.forget_dead_blocks();
         let mut entries = self.start.entries.clone();
         let mut shape = self.start.shape.clone();
-        // by each key's number (its place in the key's range or values), the group's rows and sums
-        let mut totals: BTreeMap<Vec<u32>, Vec<i128>> = BTreeMap::new();
-        let mut pending: VecDeque<(Vec<u32>, Pending<'_>)> = VecDeque::new();
-        // where there are too many of them for that
-        let mut table: Option<(GroupTable, Held)> = None;
-        let (mut batches, mut seconds) = (0, 0.0);
+        let mut progress = Progress::default();
+        let mut pending: VecDeque<UnderWay<'_>> = VecDeque::new();
         let threads = temporary::current().threads();
-        for groups in scan.groups(&*source).chunks(BATCH_GROUPS) {
+        let groups = scan.groups(&*source);
+        let first = {
+            let mut shape = shape.clone();
+            scan.lay_out(&entries, &mut shape);
+            shape.hashed.map_or(0, |_| FIRST_BATCH_GROUPS.min(groups.len()))
+        };
+        let (first, rest) = groups.split_at(first);
+        for groups in first.chunks(FIRST_BATCH_GROUPS).chain(rest.chunks(BATCH_GROUPS)) {
             interrupt::check()?;
             // where the values are is in the blocks, so finding it reads a little of each: on all threads, as it takes
             // the CPU longer than adding up takes the GPU
@@ -1273,39 +1388,66 @@ impl GpuScanPlan {
             if batch.vectors() == 0 {
                 continue;
             }
-            if let Some((table, _)) = &table {
+            let rows: usize = groups.iter().map(|&group| source.group_rows(group)).sum();
+            if progress.table.is_some() {
                 let outgrown = scan.dims(&entries).iter().zip(&shape.dims).any(|(now, had)| now > had);
                 if outgrown {
                     return Err(Stop::Unfit(MANY_GROUPS));
                 }
-                debug_assert!(table.groups() == shape.groups());
             } else {
                 scan.lay_out(&entries, &mut shape);
                 if shape.shared {
-                    if batches > 0 {
+                    if progress.batches > 0 {
                         return Err(Stop::Unfit(MANY_GROUPS));
                     }
-                    table = Some(self.table(&shape)?);
+                    let places = shape.hashed.map_or(0, |bits| {
+                        let rows = rows * 10 / MAX_LOAD_TENTHS;
+                        places
+                            .max(rows.next_power_of_two().ilog2())
+                            .clamp(Scramble::new(bits).min_places(), bits)
+                    });
+                    progress.table = Some(self.table(&shape, places)?);
                 }
             }
             if !scanner.takes(&scan.query, &shape, &batch) {
                 return Err(Stop::Unfit(MANY_GROUPS));
             }
-            if pending.len() >= IN_FLIGHT
-                && let Some((dims, done)) = pending.pop_front()
-            {
-                seconds += scan.add_up(&dims, done, &mut totals)?;
+            if self.auto && progress.table.as_ref().is_some_and(Filling::mostly_groups) {
+                return Err(Stop::Unfit(MOSTLY_GROUPS));
             }
-            let into = table.as_ref().map(|(table, _)| table);
+            while let Some(table) = &progress.table
+                && !table.has_room(rows)
+                && let Some(done) = pending.pop_front()
+            {
+                progress.finish(scan, done)?;
+            }
+            if progress.table.as_ref().is_some_and(|table| !table.has_room(rows)) {
+                progress.table = progress.table.take().map(|t| self.grown(t, &shape, rows)).transpose()?;
+            }
+            if pending.len() >= IN_FLIGHT
+                && let Some(done) = pending.pop_front()
+            {
+                progress.finish(scan, done)?;
+            }
+            let into = progress.table.as_ref().map(|filling| &filling.table);
             let running = scanner.submit_into(&scan.query, &mut shape, batch, into);
             let running = running.map_err(Stop::Gpu)?;
-            batches += 1;
-            pending.push_back((shape.dims.clone(), running));
+            if let Some(table) = &mut progress.table {
+                table.under_way += rows;
+            }
+            progress.batches += 1;
+            pending.push_back((shape.dims.clone(), rows, running));
         }
-        while let Some((dims, done)) = pending.pop_front() {
-            seconds += scan.add_up(&dims, done, &mut totals)?;
+        for done in pending {
+            progress.finish(scan, done)?;
         }
-        let Some((table, held)) = table else {
+        let Progress {
+            totals,
+            table,
+            batches,
+            seconds,
+        } = progress;
+        let Some(Filling { table, held, .. }) = table else {
             return Ok((Output::Chunks(vec![scan.rows_of(totals, &entries)?]), batches, seconds));
         };
         let table = table.filled().map_err(Stop::Gpu)?;
@@ -1321,13 +1463,12 @@ impl GpuScanPlan {
         Ok((Output::Groups(Box::new(groups)), batches, seconds))
     }
 
-    /// A table for all batches of `shape`, and what it holds of the query's memory.
-    fn table(&self, shape: &Shape) -> Scanned<(GroupTable, Held)> {
+    /// A table for all batches of `shape`, and what it holds of the query's memory. A hash table has `1 << places` places.
+    fn table(&self, shape: &Shape, places: u32) -> Scanned<Filling> {
         let query = &self.scan.query;
-        let groups = shape.groups();
         let scanner = self.gpu.scanner();
-        let bytes = query.shared_table(groups).map_or(usize::MAX, |words| words * 4);
-        if !fits(query, groups, self.scan.table.row_count()) || bytes > scanner.max_table_bytes() {
+        let bytes = GroupTable::bytes(query, shape, places).unwrap_or(usize::MAX);
+        if !fits(query, shape.groups(), self.scan.table.row_count()) || bytes > scanner.max_table_bytes() {
             return Err(Stop::Unfit(MANY_GROUPS));
         }
         let mut held = temporary::current().held(MemoryTag::HashTable);
@@ -1335,7 +1476,26 @@ impl GpuScanPlan {
             // the CPU's plan can spill
             return Err(Stop::Unfit(NO_MEMORY));
         }
-        Ok((scanner.table(query, groups).map_err(Stop::Gpu)?, held))
+        Ok(Filling {
+            table: scanner.table(query, shape, places).map_err(Stop::Gpu)?,
+            held,
+            places,
+            groups: 0,
+            rows: 0,
+            under_way: 0,
+            fresh: 1000,
+        })
+    }
+
+    /// A larger hash table with what is in `filling`, which no batch adds into now, with room for `rows` rows more.
+    fn grown(&self, filling: Filling, shape: &Shape, rows: usize) -> Scanned<Filling> {
+        let needed = filling.expected(rows) * 10 / MAX_LOAD_TENTHS;
+        let places = needed.next_power_of_two().ilog2().max(filling.places + 1);
+        let mut grown = self.table(shape, places)?;
+        (grown.groups, grown.rows, grown.fresh) = (filling.groups, filling.rows, filling.fresh);
+        let threads = temporary::current().threads();
+        filling.table.move_to(&mut grown.table, threads).map_err(Stop::Gpu)?;
+        Ok(grown)
     }
 
     /// Adds the vectors of a row group of `rows` rows to `batch`.
@@ -1468,6 +1628,7 @@ impl PhysicalGpuScan {
         let (output, ran) = match self.plan.run() {
             Ok((output, batches, seconds)) => (output, Ran::OnGpu { batches, seconds }),
             Err(Stop::Error(error)) => return Err(error),
+            Err(Stop::Full(_)) => (self.run_fallback()?, Ran::OnCpu(MANY_GROUPS.into())),
             Err(Stop::Unfit(why)) => (self.run_fallback()?, Ran::OnCpu(why.into())),
             // a GPU that failed once is not tried again
             Err(Stop::Gpu(why)) if self.plan.auto => {

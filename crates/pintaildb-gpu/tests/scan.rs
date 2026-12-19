@@ -1,11 +1,12 @@
 //! The generated kernels (`pintaildb_gpu::scan`) against sums the CPU makes of the same values: every width, values
 //! that start anywhere in a word, deltas, lookups, masked groups and the threadgroup's table, several batches at once.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use pintaildb_gpu::device::Gpu;
 use pintaildb_gpu::query::{Op, Program};
-use pintaildb_gpu::scan::{Largest, ScanQuery, Shape, VECTOR_ROWS};
+use pintaildb_gpu::scan::{COUNTS, Largest, ScanQuery, Scramble, Shape, VECTOR_ROWS};
 use pintaildb_gpu::scanner::Batch;
 
 /// On Linux, has storage blocks where the GPU can read them, as in the shell.
@@ -461,7 +462,7 @@ fn batches_add_into_one_table() {
         let mut shape = Shape::new(3);
         shape.dims = dims.to_vec();
         shape.shared = true;
-        let table = scanner.table(&query, shape.groups()).unwrap();
+        let table = scanner.table(&query, &shape, 0).unwrap();
         let mut rows = Vec::new();
         let mut pending = Vec::new();
         for _ in 0..3 {
@@ -512,7 +513,7 @@ fn batches_add_into_one_table() {
         let expected = reference(&query, &dims, &rows);
         let table = table.filled().unwrap();
         let view = table.view();
-        assert_eq!(table.groups(), groups as usize);
+        assert_eq!(table.places(), groups as usize);
         let mut counted = 0;
         for (group, expected) in expected[..expected.len() - 1].chunks(query.per_group()).enumerate() {
             let got: [i128; 4] = [
@@ -542,11 +543,144 @@ fn a_table_is_not_read_while_the_gpu_has_it() {
     let mut shape = Shape::new(1);
     shape.dims = vec![10_000];
     shape.shared = true;
-    let table = scanner.table(&query, 10_000).unwrap();
+    let table = scanner.table(&query, &shape, 0).unwrap();
     let mut batch = Batch::new(1);
     batch.vector(5).unwrap();
     batch.tile(None, 0, 0, 77, 0, false, 0).unwrap();
     let pending = scanner.submit_into(&query, &mut shape, batch, Some(&table)).unwrap();
     assert!(table.filled().is_err());
     drop(pending);
+}
+
+#[test]
+fn mixed_numbers_come_back() {
+    let mut random = Random(0x1357_9BDF_0246_8ACE);
+    for bits in Scramble::BITS {
+        let scramble = Scramble::new(bits);
+        let most = (1u64 << bits) - 1;
+        let random = (0..1000).map(|_| random.next() & most);
+        for number in (0..1000).chain(most - 1000..=most).chain(random) {
+            let mixed = scramble.mixed(number);
+            assert!(mixed <= most);
+            assert_eq!(scramble.number(mixed), number, "{bits} bits");
+        }
+    }
+}
+
+/// Batches add into a hash table, which is moved to a larger one between two of them: numbers of as many bits as it takes and
+/// of few, rows outside the keys' ranges, and a table too small for its groups.
+#[test]
+fn batches_add_into_a_hash_table() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0x0DDB_A11D_EADB_EEF5);
+    use Op::{Add, Column, Constant, Mul};
+    for (dims, bits, first, then, batches) in [
+        ([1u32 << 23, 1 << 23], 46, 23, 24, 2),
+        ([100_003, 7], 32, 20, 22, 2),
+        ([100_000, 1 << 16], 33, 20, 20, 1),
+        // sixteen groups for every ten places
+        ([1 << 20, 1 << 12], 32, 20, 20, 1),
+    ] {
+        let query = ScanQuery {
+            columns: 3,
+            lookup: vec![false; 3],
+            filter: None,
+            keys: vec![Program(vec![Column(0)]), Program(vec![Column(1)])],
+            sums: vec![
+                Program(vec![Column(2), Constant(0x7000_0001), Mul]),
+                Program(vec![Column(2), Constant(-300), Add]),
+            ],
+            largest: vec![Largest {
+                value: Program(vec![Column(2), Constant(1), Add]),
+                valid: None,
+            }],
+        };
+        let crowded = dims[0] == 1 << 20;
+        let stray = dims[0] == 100_000;
+        let vectors = if crowded { 820 } else { 60 };
+        let mut shape = Shape::new(3);
+        shape.dims = dims.to_vec();
+        shape.shared = true;
+        shape.hashed = Some(bits);
+        assert!(scanner.table(&query, &shape, bits - 24).is_err(), "too few places");
+        let mut table = scanner.table(&query, &shape, first).unwrap();
+        let mut expected: HashMap<u64, [i128; 4]> = HashMap::new();
+        let (mut fresh, mut outside) = (0, 0);
+        for at in 0..batches {
+            if at > 0 {
+                let mut larger = scanner.table(&query, &shape, then).unwrap();
+                table.move_to(&mut larger, 1 + 4 * at).unwrap();
+                table = larger;
+            }
+            let mut batch = Batch::new(3);
+            for v in 0..vectors {
+                let range = u64::from(dims[0]) + if stray { 1000 } else { 0 };
+                // most groups have several rows, from several batches too
+                let a: Vec<u64> = (0..VECTOR_ROWS)
+                    .map(|_| {
+                        if crowded {
+                            random.next() % range
+                        } else {
+                            random.next() % 9000 * 931 % range
+                        }
+                    })
+                    .collect();
+                let b: Vec<u64> = (0..VECTOR_ROWS)
+                    .map(|_| if crowded { random.next() } else { random.next() % 3 * 1_000_003 } % u64::from(dims[1]))
+                    .collect();
+                let x: Vec<u64> = (0..VECTOR_ROWS).map(|_| random.next() % (1 << 16)).collect();
+                let mut block = pack(&a, 23);
+                let mut starts = vec![0];
+                for (values, bits) in [(&b, 23), (&x, 16)] {
+                    starts.push(block.len());
+                    block.extend(pack(values, bits));
+                }
+                let place = scanner.block(&mut batch, &Arc::new(block)).unwrap();
+                let count = if v == 1 { 77 } else { VECTOR_ROWS };
+                batch.vector(count).unwrap();
+                for (start, bits) in starts.into_iter().zip([23, 23, 16]) {
+                    batch.tile(Some(place), start, bits, 0, 0, false, 0).unwrap();
+                }
+                for i in 0..count {
+                    if a[i] >= u64::from(dims[0]) {
+                        outside += 1;
+                        continue;
+                    }
+                    let x = i128::from(x[i]);
+                    let group = expected.entry(a[i] * u64::from(dims[1]) + b[i]).or_default();
+                    group[0] += 1;
+                    group[1] += x * 0x7000_0001;
+                    group[2] += x - 300;
+                    group[3] = group[3].max(x + 1);
+                }
+            }
+            let running = scanner.submit_into(&query, &mut shape, batch, Some(&table)).unwrap();
+            let (counts, _) = running.wait().unwrap();
+            assert_eq!(counts.len(), COUNTS);
+            fresh += counts[0];
+            assert_eq!(counts[1], if at + 1 == batches { outside } else { counts[1] });
+            assert_eq!(counts[2] > 0, crowded, "{dims:?}");
+        }
+        assert_eq!(outside > 0, stray);
+        if crowded {
+            continue;
+        }
+        assert_eq!(fresh, expected.len() as i128);
+        let table = table.filled().unwrap();
+        assert_eq!(table.places(), 1 << if batches > 1 { then } else { first });
+        let view = table.view();
+        let mut met = 0;
+        for place in (0..table.places()).filter(|&place| view.rows(place) > 0) {
+            let got: [i128; 4] = [
+                view.rows(place).into(),
+                view.sum(place, 0).into(),
+                view.sum(place, 1).into(),
+                view.largest(place, 0).into(),
+            ];
+            assert_eq!(expected.get(&view.number(place)), Some(&got), "{dims:?}");
+            met += 1;
+        }
+        assert_eq!(met, expected.len());
+    }
 }

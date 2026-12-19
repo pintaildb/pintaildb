@@ -19,7 +19,7 @@ use ash::vk;
 use pintaildb_common::alloc::regions;
 
 pub use crate::batch::{Batch, FilledTable, FilledView, GroupTable, Place};
-use crate::scan::{MAX_SLOTS, ScanQuery, Shape, Tile};
+use crate::scan::{COUNTS, MAX_SLOTS, ScanQuery, Shape, Tile};
 use crate::scan_wgsl;
 use crate::vulkan::{Buffer, GpuBuffer, Inner, Plain, Result, Shared, failed};
 
@@ -85,6 +85,8 @@ pub struct Pending<'a> {
     buffers: Vec<Shared>,
     /// 0 where the sums are in a table all batches share
     slots: usize,
+    /// whether that is a hash table, so that the kernel writes [`COUNTS`] instead
+    hashed: bool,
     /// that table, which the GPU writes until then
     _table: Option<Arc<Shared>>,
     /// the query, for how its slots are put together
@@ -125,7 +127,7 @@ impl Pending<'_> {
 
     /// Waits for the GPU and gives the sums: per group its rows, sums and largest values, as 128-bit integers, then the
     /// rows that passed the filter; and the seconds the GPU took (where it does not say, since it got the batch). Of a batch
-    /// that adds into a [`GroupTable`], no sums.
+    /// that adds into a [`GroupTable`], no sums; if it is a hash table, its [`COUNTS`].
     pub fn wait(mut self) -> Result<(Vec<i128>, f64)> {
         self.finish()?;
         let mut seconds = self.submitted.elapsed().as_secs_f64();
@@ -147,8 +149,11 @@ impl Pending<'_> {
             .map_err(failed("vkGetQueryPoolResults"))?;
             seconds = ticks[1].saturating_sub(ticks[0]) as f64 * f64::from(period) / 1e9;
         }
-        let mut sums = vec![0i128; self.slots];
         let out = self.buffers.last().ok_or("no results")?.as_slice::<u32>();
+        if self.hashed {
+            return Ok((out[..COUNTS].iter().map(|&count| count.into()).collect(), seconds));
+        }
+        let mut sums = vec![0i128; self.slots];
         for partial in out[..2 * self.slots * self.workgroups].chunks_exact((2 * self.slots).max(1)) {
             for (at, (sum, words)) in sums.iter_mut().zip(partial.chunks_exact(2)).enumerate() {
                 let value = i128::from((u64::from(words[0]) | u64::from(words[1]) << 32) as i64);
@@ -222,12 +227,12 @@ impl Scanner {
         usize::try_from(self.inner.info.max_storage_buffer_range).unwrap_or(usize::MAX)
     }
 
-    /// A table for batches whose shape has `groups` groups and is [`Shape::shared`].
-    pub fn table(&self, query: &ScanQuery, groups: usize) -> Result<GroupTable> {
-        let words = query.shared_table(groups).ok_or("too many groups")?;
-        let mut buffer = self.inner.shared(words * 4)?;
+    /// A table for batches of `shape`, which is [`Shape::shared`]; with [`Shape::hashed`], of `1 << places` places.
+    pub fn table(&self, query: &ScanQuery, shape: &Shape, places: u32) -> Result<GroupTable> {
+        let bytes = GroupTable::bytes(query, shape, places).ok_or("a table of no such size")?;
+        let mut buffer = self.inner.shared(bytes)?;
         buffer.as_mut_slice::<u32>().fill(0);
-        GroupTable::new(buffer, query, groups)
+        GroupTable::new(buffer, query, shape, places)
     }
 
     fn has_memory(&self, query: &ScanQuery, shape: &Shape) -> bool {
@@ -484,8 +489,7 @@ impl Scanner {
         batch: Batch,
         table: Option<&GroupTable>,
     ) -> Result<Pending<'_>> {
-        // the kernel writes as far as its shape's groups go
-        if table.map(|t| t.words) != shape.shared.then(|| query.shared_table(shape.groups())).flatten() {
+        if table.is_some() != shape.shared || table.is_some_and(|t| !t.is_of(query, shape)) {
             return Err("a table of other groups".into());
         }
         let vectors = batch.rows.len();
@@ -502,14 +506,18 @@ impl Scanner {
         for (to, tile) in tiles.as_mut_slice::<Tile>().iter_mut().zip(&batch.tiles) {
             *to = *tile;
         }
-        let mut rows = self.buffer((1 + vectors) * 4)?;
+        let mut rows = self.buffer((2 + vectors) * 4)?;
         rows.as_mut_slice::<u32>()[0] = vectors as u32;
         rows.as_mut_slice::<u32>()[1..=vectors].copy_from_slice(&batch.rows);
+        rows.as_mut_slice::<u32>()[1 + vectors] = table.map_or(0, GroupTable::place_bits);
         let mut k = self.buffer(constants.len() * 8)?;
         k.as_mut_slice::<i64>()[..constants.len()].copy_from_slice(&constants);
         let mut tables = self.buffer(batch.tables.len() * 4)?;
         tables.as_mut_slice::<u32>()[..batch.tables.len()].copy_from_slice(&batch.tables);
-        let out = self.buffer(workgroups * slots * 8)?;
+        let mut out = self.buffer(workgroups * slots * 8)?;
+        if shape.hashed.is_some() {
+            out.as_mut_slice::<u32>()[..COUNTS].fill(0);
+        }
         let nowhere = rows.vk_buffer();
         let buffers = vec![tiles, rows, k, tables, out];
 
@@ -521,8 +529,11 @@ impl Scanner {
                 .range(vk::WHOLE_SIZE)
         };
         let mut fixed: Vec<_> = buffers.iter().map(|b| whole(b.vk_buffer())).collect();
-        if let (Some(table), Some(out)) = (table, fixed.last_mut()) {
-            *out = whole(table.buffer.vk_buffer());
+        // what the kernel counts of a batch for a hash table: the kernels of others have no such binding
+        let counts = fixed[scan_wgsl::OUT as usize];
+        fixed.push(counts);
+        if let Some(table) = table {
+            fixed[scan_wgsl::OUT as usize] = whole(table.buffer.vk_buffer());
         }
         // what no tile points into is still a buffer
         let mut array = vec![whole(nowhere); self.array];
@@ -549,6 +560,7 @@ impl Scanner {
             batch,
             buffers,
             slots,
+            hashed: shape.hashed.is_some(),
             _table: table.map(|t| t.buffer.clone()),
             query: query.clone(),
             workgroups,

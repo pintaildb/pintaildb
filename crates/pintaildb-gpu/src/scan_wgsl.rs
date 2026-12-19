@@ -10,17 +10,19 @@
 use std::fmt::Write;
 
 use crate::query::{Op, Program};
-use crate::scan::{MAX_SLOTS, Running, ScanQuery, Shape, THREADS, VECTOR_ROWS};
+use crate::scan::{MAX_SLOTS, Running, ScanQuery, Scramble, Shape, THREADS, VECTOR_ROWS};
 
 /// The bindings: the tiles (vector by vector, a tile a column); how many vectors there are, then the rows of each; the
-/// constants; the lookup tables; the partial sums it writes (per workgroup its slots, each as two words); and the array of
-/// buffers that tiles point into.
+/// constants; the lookup tables; the partial sums it writes (per workgroup its slots, each as two words), or the table all
+/// batches share; what it counts of a batch for a hash table (`scan::COUNTS`); and the array of buffers that tiles point into.
+/// After the vectors' rows come the bits of how many places a hash table has.
 pub const TILES: u32 = 0;
 pub const ROWS: u32 = 1;
 pub const CONSTANTS: u32 = 2;
 pub const TABLES: u32 = 3;
 pub const OUT: u32 = 4;
-pub const BUFFERS: u32 = 5;
+pub const COUNTS: u32 = 5;
+pub const BUFFERS: u32 = 6;
 
 /// Rows of a vector each thread takes, where differences are added up.
 const ROWS_PER_THREAD: usize = VECTOR_ROWS / THREADS;
@@ -128,7 +130,10 @@ pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize) -> Result<String
     if groups == 0 || (!shape.shared && slots > MAX_SLOTS) {
         return Err(format!("{slots} sums"));
     }
-    let shared_table = query.shared_table(groups).ok_or_else(|| format!("{groups} groups"))?;
+    let shared_table = match shape.hashed {
+        None => query.shared_table(groups).ok_or_else(|| format!("{groups} groups"))?,
+        Some(_) => 1,
+    };
     let masked = !shape.shared && query.masked(groups);
     let mut constants = 0;
     let mut expressions = |programs: &[Program]| {
@@ -162,6 +167,29 @@ var<workgroup> table: array<atomic<u32>, {}>;",
             )
         }
     );
+    if shape.hashed.is_some() {
+        let _ = write!(
+            s,
+            "@group(0) @binding({COUNTS}) var<storage, read_write> counts: array<atomic<u32>>;
+var<private> taken: u32;
+fn place_of(first: u32, word: u32, mask: u32) -> u32 {{
+    for (var d = 0u; d < {}u; d = d + 1u) {{
+        let at = ((first + d) & mask) * {}u; let own = word | d;
+        var seen = atomicLoad(&table[at]);
+        while (seen == 0u) {{
+            let tried = atomicCompareExchangeWeak(&table[at], 0u, own);
+            seen = tried.old_value;
+            if (tried.exchanged) {{ taken = taken + 1u; seen = own; }}
+        }}
+        if (seen == own) {{ return at; }}
+    }}
+    return 0xFFFFFFFFu;
+}}
+",
+            Scramble::PROBES,
+            query.hashed_words()
+        );
+    }
     let word = |c: usize| {
         if shape.running[c] == Running::Wide {
             "u64"
@@ -180,6 +208,7 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
     @builtin(num_workgroups) group_count: vec3<u32>) {{
     var passed = 0u;
     var found = 0u;
+    var full = 0u;
 "
     );
     if masked {
@@ -280,12 +309,16 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
     );
     // a key outside its values must not land in another group: the row then is in none, and the counts tell
     let mut stride = groups;
-    let mut group = String::from("0u");
+    let wide = shape.hashed.is_some();
+    let mut group = String::from(if wide { "0lu" } else { "0u" });
     let mut inside = String::from("true");
     for (at, (key, dim)) in keys.iter().zip(&shape.dims).enumerate() {
         stride /= *dim as usize;
         let _ = writeln!(s, "            let key{at} = {key};");
-        let _ = write!(group, " + u32(key{at}) * {stride}u");
+        let _ = match wide {
+            true => write!(group, " + key{at} * {stride}lu"),
+            false => write!(group, " + u32(key{at}) * {stride}u"),
+        };
         let _ = write!(inside, " && key{at} < {dim}lu");
     }
     for (a, (value, valid)) in largest.iter().enumerate() {
@@ -327,13 +360,25 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
         } else {
             (2 * per_group, 2, 2 * (1 + sums.len()))
         };
-        let _ = writeln!(
-            s,
-            "            if (!within) {{ continue; }}
-            found = found + 1u;
-            let at = ({group}) * {words}u;
-            atomicAdd(&table[at], 1u);"
-        );
+        s.push_str("            if (!within) { continue; }\n            found = found + 1u;\n");
+        if let Some(bits) = shape.hashed {
+            // a group's words come after the one that says whose they are
+            let _ = writeln!(
+                s,
+                "            var x = {group}; {}
+            let places = rows[rows[0] + 1u]; let rest = {bits}u - places;
+            let word = {}u | (u32(x & ((1lu << rest) - 1lu)) << {}u);
+            let place = place_of(u32(x >> rest), word, (1u << places) - 1u);
+            if (place == 0xFFFFFFFFu) {{ full = full + 1u; continue; }}
+            let at = place + 1u;",
+                Scramble::new(bits).mixing("lu"),
+                Scramble::TAKEN,
+                Scramble::PROBE_BITS
+            );
+        } else {
+            let _ = writeln!(s, "            let at = ({group}) * {words}u;");
+        }
+        s.push_str("            atomicAdd(&table[at], 1u);\n");
         for (a, sum) in sums.iter().enumerate() {
             let _ = writeln!(s, "            add(at + {}u, {sum});", first + 2 * a);
         }
@@ -354,6 +399,16 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
                 let _ = writeln!(s, "    atomicMax(&table[{}], m{g}_{a});", at + 2 * (1 + sums.len() + a));
             }
         }
+    }
+    if shape.hashed.is_some() {
+        s.push_str(
+            "    if (taken != 0u) { atomicAdd(&counts[0], taken); }
+    if (passed != found) { atomicAdd(&counts[1], passed - found); }
+    if (full != 0u) { atomicAdd(&counts[2], full); }
+}
+",
+        );
+        return Ok(s);
     }
     if shape.shared {
         let _ = write!(
@@ -463,7 +518,15 @@ mod tests {
             filter.push(join);
         }
         filter.push(Not);
-        for (groups, shared) in [(1u32, false), (3, false), (300, false), (300, true), (5_000_000, true)] {
+        for (groups, shared, hashed) in [
+            (1u32, false, None),
+            (3, false, None),
+            (300, false, None),
+            (300, true, None),
+            (5_000_000, true, None),
+            (u32::MAX, true, Some(32)),
+            (u32::MAX, true, Some(46)),
+        ] {
             for running in [Running::No, Running::Narrow, Running::Wide] {
                 for rich in [false, true] {
                     let query = ScanQuery {
@@ -480,6 +543,7 @@ mod tests {
                     let mut shape = Shape::new(4);
                     shape.dims = vec![groups];
                     shape.shared = shared;
+                    shape.hashed = hashed;
                     shape.running[2] = running;
                     shape.runs[1] = rich;
                     shape.delta[1] = rich;

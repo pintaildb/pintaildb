@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::metal::Shared;
 #[cfg(target_os = "macos")]
 use crate::metal_scan::Held;
-use crate::scan::{ScanQuery, Shape, Tile, VECTOR_ROWS};
+use crate::scan::{ScanQuery, Scramble, Shape, Tile, VECTOR_ROWS};
 #[cfg(not(target_os = "macos"))]
 use crate::vulkan::Shared;
 #[cfg(not(target_os = "macos"))]
@@ -155,34 +155,103 @@ impl Batch {
     }
 }
 
-/// A table of every group's rows, sums and largest values that all batches of a scan add into ([`Shape::shared`]). It can
-/// be read once the GPU is done with them all ([`Self::filled`]).
+/// A table of every group's rows, sums and largest values that all batches of a scan add into ([`Shape::shared`]): with a place
+/// for every group, or a hash table ([`Shape::hashed`]). It can be read once the GPU is done with them all ([`Self::filled`]).
 pub struct GroupTable {
     /// each batch the GPU has holds it too
     pub(crate) buffer: Arc<Shared>,
+    layout: Layout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
     /// of the whole table
-    pub(crate) words: usize,
+    words: usize,
+    /// of a place
+    per_place: usize,
     sums: usize,
-    groups: usize,
+    places: usize,
+    /// of a hash table, how its numbers are mixed and the bits of `places`
+    hashed: Option<(u32, u32)>,
 }
 
 impl GroupTable {
-    /// Over `buffer`, all 0, of at least the words that `groups` groups of `query` take.
-    pub(crate) fn new(buffer: Shared, query: &ScanQuery, groups: usize) -> Result<Self> {
-        let words = query.shared_table(groups).ok_or_else(|| format!("{groups} groups"))?;
-        if buffer.len() < words * 4 {
-            return Err(format!("{} bytes for {words} words", buffer.len()));
+    /// Bytes of a table for batches of `shape`, whose hash table has `1 << places` places.
+    pub fn bytes(query: &ScanQuery, shape: &Shape, places: u32) -> Option<usize> {
+        Layout::of(query, shape, places).map(|layout| layout.words * 4)
+    }
+
+    /// Over `buffer`, all 0, of at least [`Self::bytes`].
+    pub(crate) fn new(buffer: Shared, query: &ScanQuery, shape: &Shape, places: u32) -> Result<Self> {
+        let layout = Layout::of(query, shape, places).ok_or("a table of no such size")?;
+        if buffer.len() < layout.words * 4 {
+            return Err(format!("{} bytes for {} words", buffer.len(), layout.words));
         }
         Ok(Self {
             buffer: Arc::new(buffer),
-            words,
-            sums: query.sums.len(),
-            groups,
+            layout,
         })
     }
 
-    pub fn groups(&self) -> usize {
-        self.groups
+    /// Whether the kernel of `query` for batches of `shape` stays within it: it writes as far as its shape's groups go, or
+    /// as many places as it is told.
+    pub(crate) fn is_of(&self, query: &ScanQuery, shape: &Shape) -> bool {
+        Layout::of(query, shape, self.place_bits()) == Some(self.layout)
+    }
+
+    /// How many places it has: where it is no hash table, one for each group.
+    pub fn places(&self) -> usize {
+        self.layout.places
+    }
+
+    /// Of a hash table, the bits of [`Self::places`].
+    pub(crate) fn place_bits(&self) -> u32 {
+        self.layout.hashed.map_or(0, |(_, places)| places)
+    }
+
+    /// Moves what the batches added up to so far into `to`, all 0 and of more places, on up to `threads` threads. An error
+    /// while the GPU has one of the batches still.
+    pub fn move_to(self, to: &mut GroupTable, threads: usize) -> Result<()> {
+        let from = self.filled()?;
+        let (Some((bits, places)), Some((to_bits, to_places))) = (from.layout.hashed, to.layout.hashed) else {
+            return Err("only a hash table grows".into());
+        };
+        let n = from.layout.per_place;
+        if bits != to_bits || n != to.layout.per_place || to_places <= places {
+            return Err("a table of another query".into());
+        }
+        let to = Arc::get_mut(&mut to.buffer).ok_or("the GPU has the table already")?;
+        let to = &mut to.as_mut_slice::<u32>()[..n << to_places];
+        let scramble = Scramble::new(bits);
+        let from = from.words();
+        // places after one another stay so: each thread has a part of both tables, and leaves the few groups that come to
+        // lie past the end of its part
+        let part = (from.len() / n).div_ceil(threads.clamp(1, 64));
+        let larger = to_places - places;
+        let mut left = Vec::new();
+        std::thread::scope(|scope| {
+            let parts = from.chunks(part * n).zip(to.chunks_mut((part * n) << larger));
+            let parts = parts.enumerate().map(|(at, (from, to))| {
+                let start = at * part;
+                scope.spawn(move || move_part(scramble, (places, to_places), n, start, from, to))
+            });
+            let parts: Vec<_> = parts.collect();
+            for part in parts {
+                left.extend(part.join().map_err(|_| "a thread that moves groups failed")?);
+            }
+            Ok::<_, String>(())
+        })?;
+        for at in left {
+            let group = &from[at * n..][..n];
+            let (first, word) = scramble.place(scramble.at(at as u32, group[0], places), to_places);
+            let place = |d: u32| (first.wrapping_add(d) & ((1 << to_places) - 1)) as usize * n;
+            let d = (0..Scramble::PROBES).find(|&d| to[place(d)] == 0);
+            let d = d.ok_or("a larger table without room")?;
+            let place = &mut to[place(d)..][..n];
+            place.copy_from_slice(group);
+            place[0] = word | d;
+        }
+        Ok(())
     }
 
     /// What the batches added up to. An error while the GPU has one of them still.
@@ -190,9 +259,64 @@ impl GroupTable {
         let buffer = Arc::try_unwrap(self.buffer).map_err(|_| "the GPU still adds into the table")?;
         Ok(FilledTable {
             buffer,
-            words: self.words,
-            sums: self.sums,
-            groups: self.groups,
+            layout: self.layout,
+        })
+    }
+}
+
+/// Moves the groups of `from`, whose first place is `start` of `1 << places.0`, into `to`, the same part of a table of
+/// `1 << places.1`. Gives the places of those that belong outside it.
+fn move_part(
+    scramble: Scramble,
+    places: (u32, u32),
+    n: usize,
+    start: usize,
+    from: &[u32],
+    to: &mut [u32],
+) -> Vec<usize> {
+    let to_start = start << (places.1 - places.0);
+    let mut left = Vec::new();
+    for (at, group) in from.chunks_exact(n).enumerate() {
+        if group[0] == 0 {
+            continue;
+        }
+        let at = start + at;
+        let (first, word) = scramble.place(scramble.at(at as u32, group[0], places.0), places.1);
+        let own = (first as usize)
+            .checked_sub(to_start)
+            .and_then(|first| to.get_mut(first * n..));
+        let places = own.unwrap_or_default().chunks_exact_mut(n).zip(0..Scramble::PROBES);
+        let mut free = places.filter(|(place, _)| place[0] == 0);
+        if let Some((place, d)) = free.next() {
+            place.copy_from_slice(group);
+            place[0] = word | d;
+        } else {
+            left.push(at);
+        }
+    }
+    left
+}
+
+impl Layout {
+    fn of(query: &ScanQuery, shape: &Shape, places: u32) -> Option<Self> {
+        let sums = query.sums.len();
+        let Some(bits) = shape.hashed else {
+            let groups = shape.groups();
+            return Some(Self {
+                words: query.shared_table(groups).filter(|_| shape.shared)?,
+                per_place: query.shared_words(),
+                sums,
+                places: groups,
+                hashed: None,
+            });
+        };
+        let fits = Scramble::BITS.contains(&bits) && (Scramble::new(bits).min_places()..=bits).contains(&places);
+        Some(Self {
+            words: query.hashed_table(places).filter(|_| fits)?,
+            per_place: query.hashed_words(),
+            sums,
+            places: 1 << places,
+            hashed: Some((bits, places)),
         })
     }
 }
@@ -200,28 +324,33 @@ impl GroupTable {
 /// A [`GroupTable`] that the GPU is done with.
 pub struct FilledTable {
     buffer: Shared,
-    words: usize,
-    sums: usize,
-    groups: usize,
+    layout: Layout,
 }
 
 impl FilledTable {
-    pub fn groups(&self) -> usize {
-        self.groups
+    pub fn places(&self) -> usize {
+        self.layout.places
+    }
+
+    fn words(&self) -> &[u32] {
+        &self.buffer.as_slice::<u32>()[..self.layout.places * self.layout.per_place]
     }
 
     /// How many rows passed the filter but have a key outside its values, or another value that is. (Modulo 2^32, which
-    /// no batch has.)
+    /// no batch has.) Of a hash table, each batch says so itself.
     pub fn lost(&self) -> u32 {
-        self.buffer.as_slice::<u32>()[self.words - 1]
+        match self.layout.hashed {
+            None => self.buffer.as_slice::<u32>()[self.layout.words - 1],
+            Some(_) => 0,
+        }
     }
 
     /// All of it, to read many groups.
     pub fn view(&self) -> FilledView<'_> {
         FilledView {
-            words: &self.buffer.as_slice::<u32>()[..self.words - 1],
-            per_group: (self.words - 1) / self.groups,
-            sums: self.sums,
+            words: self.words(),
+            layout: self.layout,
+            first: usize::from(self.layout.hashed.is_some()),
         }
     }
 }
@@ -229,23 +358,35 @@ impl FilledTable {
 #[derive(Clone, Copy)]
 pub struct FilledView<'a> {
     words: &'a [u32],
-    per_group: usize,
-    sums: usize,
+    layout: Layout,
+    /// the first of a group's words in its place
+    first: usize,
 }
 
 impl FilledView<'_> {
-    /// How many rows group `group` has.
-    pub fn rows(&self, group: usize) -> u32 {
-        self.words[group * self.per_group]
+    /// How many rows the group at `place` has: 0 where there is none.
+    pub fn rows(&self, place: usize) -> u32 {
+        self.words[place * self.layout.per_place + self.first]
     }
 
-    pub fn sum(&self, group: usize, sum: usize) -> i64 {
-        let at = group * self.per_group + 1 + 2 * sum;
+    /// The number of the group at `place`, where there is one.
+    pub fn number(&self, place: usize) -> u64 {
+        match self.layout.hashed {
+            None => place as u64,
+            Some((bits, places)) => {
+                let scramble = Scramble::new(bits);
+                scramble.number(scramble.at(place as u32, self.words[place * self.layout.per_place], places))
+            }
+        }
+    }
+
+    pub fn sum(&self, place: usize, sum: usize) -> i64 {
+        let at = place * self.layout.per_place + self.first + 1 + 2 * sum;
         (u64::from(self.words[at]) | u64::from(self.words[at + 1]) << 32) as i64
     }
 
     /// The largest value, or 0 where no row has one.
-    pub fn largest(&self, group: usize, largest: usize) -> u32 {
-        self.words[group * self.per_group + 1 + 2 * self.sums + largest]
+    pub fn largest(&self, place: usize, largest: usize) -> u32 {
+        self.words[place * self.layout.per_place + self.first + 1 + 2 * self.layout.sums + largest]
     }
 }

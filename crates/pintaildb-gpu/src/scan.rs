@@ -86,6 +86,9 @@ pub struct Shape {
     pub runs: Vec<bool>,
     /// whether all batches add into one table of all groups (`batch::GroupTable`), rather than each threadgroup into its own
     pub shared: bool,
+    /// and where those are too many for a place each, the bits of a group's number: the table is a hash table then
+    /// ([`Scramble`])
+    pub hashed: Option<u32>,
 }
 
 impl Shape {
@@ -98,6 +101,7 @@ impl Shape {
             running: vec![Running::No; columns],
             runs: vec![false; columns],
             shared: false,
+            hashed: None,
         }
     }
 
@@ -159,13 +163,119 @@ impl Shape {
                 return Err("codes stored as runs".into());
             }
         }
+        if let Some(bits) = self.hashed
+            && (!self.shared || !Scramble::BITS.contains(&bits) || self.groups() > 1 << bits)
+        {
+            return Err(format!("{} groups by {bits} bits", self.groups()));
+        }
         Ok(())
     }
 
     pub fn groups(&self) -> usize {
-        self.dims.iter().map(|&d| d as usize).product()
+        self.dims.iter().fold(1, |groups, &d| groups.saturating_mul(d as usize))
     }
 }
+
+/// How a hash table finds the place of a group's number, of `bits` bits: the number is mixed into another one of as many
+/// bits, which no other number gives. Its highest bits are the first place to look at, and the rest, with how many places
+/// further the group is, fit the one word that says which group has a place. So a single atomic exchange takes a place (the
+/// GPUs of Apple's M1 have none of 64 bits), and nothing ever has to wait for another thread. As the highest bits choose,
+/// a table of twice the places has the groups in the same order.
+#[derive(Debug, Clone, Copy)]
+pub struct Scramble {
+    bits: u32,
+}
+
+impl Scramble {
+    /// The bits a number can have: at most what the word and 2^[`Self::MIN_PLACES`] places tell apart.
+    pub const BITS: std::ops::RangeInclusive<u32> = 32..=46;
+    /// The bits of the places, at least.
+    pub const MIN_PLACES: u32 = 20;
+    /// A place's word where a group has it.
+    pub(crate) const TAKEN: u32 = 1 << 31;
+    /// How many places are looked at before the table counts as full.
+    pub(crate) const PROBES: u32 = 1 << Self::PROBE_BITS;
+    pub(crate) const PROBE_BITS: u32 = 8;
+    const REST_BITS: u32 = 31 - Self::PROBE_BITS;
+    const FACTORS: [u64; 2] = [0x9E37_79B9_7F4A_7C15, 0xBF58_476D_1CE4_E5B9];
+    /// What undoes multiplying by each, the last first.
+    const INVERSES: [u64; 2] = [Self::inverse(Self::FACTORS[1]), Self::inverse(Self::FACTORS[0])];
+
+    /// The number that gives 1 with odd `factor`: each step of Newton's doubles how many of its bits are right, from 3.
+    const fn inverse(factor: u64) -> u64 {
+        let mut x = factor;
+        let mut step = 0;
+        while step < 5 {
+            x = x.wrapping_mul(2u64.wrapping_sub(factor.wrapping_mul(x)));
+            step += 1;
+        }
+        x
+    }
+
+    pub fn new(bits: u32) -> Self {
+        assert!(Self::BITS.contains(&bits), "{bits} bits");
+        Self { bits }
+    }
+
+    /// The fewest bits of places with which a word tells the groups apart.
+    pub fn min_places(self) -> u32 {
+        (self.bits - Self::REST_BITS).max(Self::MIN_PLACES)
+    }
+
+    fn mask(self) -> u64 {
+        (1 << self.bits) - 1
+    }
+
+    pub fn mixed(self, number: u64) -> u64 {
+        let shift = self.bits.div_ceil(2);
+        let x = Self::FACTORS.iter().fold(number, |x, factor| {
+            (x ^ (x >> shift)).wrapping_mul(*factor) & self.mask()
+        });
+        x ^ (x >> shift)
+    }
+
+    /// The number that [`Self::mixed`] made `x` of.
+    pub fn number(self, x: u64) -> u64 {
+        // a shift by half the bits undoes itself
+        let shift = self.bits.div_ceil(2);
+        let x = Self::INVERSES
+            .iter()
+            .fold(x, |x, inverse| (x ^ (x >> shift)).wrapping_mul(*inverse) & self.mask());
+        x ^ (x >> shift)
+    }
+
+    /// Of a mixed number and `1 << places` places: the first to look at, and the word of its group there.
+    pub(crate) fn place(self, x: u64, places: u32) -> (u32, u32) {
+        let rest = self.bits - places;
+        let word = Self::TAKEN | ((x & ((1 << rest) - 1)) as u32) << Self::PROBE_BITS;
+        ((x >> rest) as u32, word)
+    }
+
+    /// The mixed number of the group that has place `at` with `word`.
+    pub(crate) fn at(self, at: u32, word: u32, places: u32) -> u64 {
+        let first = at.wrapping_sub(word % Self::PROBES) & ((1 << places) - 1);
+        u64::from(first) << (self.bits - places) | u64::from((word & !Self::TAKEN) >> Self::PROBE_BITS)
+    }
+
+    /// The statements that mix `x`, in Metal's language or WGSL, whose 64-bit numbers end in `suffix`.
+    pub(crate) fn mixing(self, suffix: &str) -> String {
+        let shift = self.bits.div_ceil(2);
+        let mut steps = String::new();
+        for factor in Self::FACTORS {
+            let _ = write!(
+                steps,
+                "x = x ^ (x >> {shift}u); x = (x * {factor}{suffix}) & {}{suffix}; ",
+                self.mask()
+            );
+        }
+        let _ = write!(steps, "x = x ^ (x >> {shift}u);");
+        steps
+    }
+}
+
+/// What the kernel counts of a batch that adds into a hash table: groups new to the table, rows with a value outside its
+/// range, and rows the table was too full for.
+pub const COUNTS: usize = 3;
 
 /// A column of a vector: value `row` is `base + row * delta + packed[row]`, wrapping, where `packed[row]` is the `bits`
 /// bits from bit `first + row * bits` at `address`; with `running`, all of `packed[0..=row]` added up.
@@ -205,7 +315,7 @@ impl ScanQuery {
 
     /// All slots: those of each group, then the rows that passed the filter, which the groups' rows must add up to.
     pub fn slots(&self, groups: usize) -> usize {
-        groups * self.per_group() + 1
+        groups.saturating_mul(self.per_group()).saturating_add(1)
     }
 
     /// Words of a group in a table of [`Shape::shared`]: its rows, then two for each sum, then one for each largest value.
@@ -217,6 +327,17 @@ impl ScanQuery {
     pub fn shared_table(&self, groups: usize) -> Option<usize> {
         // the kernel counts them in 32 bits
         let words = groups.checked_mul(self.shared_words())?.checked_add(1)?;
+        u32::try_from(words).is_ok().then_some(words)
+    }
+
+    /// Words of a place in a hash table: which group has it, then the words of a group.
+    pub fn hashed_words(&self) -> usize {
+        1 + self.shared_words()
+    }
+
+    /// Words of a hash table of `1 << places` places.
+    pub fn hashed_table(&self, places: u32) -> Option<usize> {
+        let words = 1usize.checked_shl(places)?.checked_mul(self.hashed_words())?;
         u32::try_from(words).is_ok().then_some(words)
     }
 
@@ -387,6 +508,7 @@ pub const KERNEL: &str = "scan";
 /// Its buffers: the tiles (vector by vector, a tile a column), the rows of each vector, the constants, the lookup
 /// tables, the partial sums it writes (per threadgroup its slots, each as two words) or the table of all groups
 /// ([`Shape::shared`]), how many vectors there are, and for such a table which groups to add to: the first, and how many.
+/// Of a hash table those are places, and then come the bits of how many there are, and a buffer for the batch's [`COUNTS`].
 pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     query.check()?;
     let n = query.columns;
@@ -398,7 +520,10 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     if groups == 0 || (!shape.shared && slots > MAX_SLOTS) {
         return Err(format!("{slots} sums"));
     }
-    let shared_table = query.shared_table(groups).ok_or_else(|| format!("{groups} groups"))?;
+    let shared_table = match shape.hashed {
+        None => query.shared_table(groups).ok_or_else(|| format!("{groups} groups"))?,
+        Some(_) => 1,
+    };
     let masked = !shape.shared && query.masked(groups);
     let mut constants = 0;
     let filter = query
@@ -424,12 +549,33 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     }
 
     let mut s = String::from(HEAD);
+    if shape.hashed.is_some() {
+        let _ = write!(
+            s,
+            "uint place_of(device atomic_uint *table, uint first, uint word, uint mask, thread uint &taken) {{
+    for (uint d = 0; d < {}; d++) {{
+        uint at = ((first + d) & mask) * {}, own = word | d;
+        uint seen = atomic_load_explicit(&table[at], memory_order_relaxed);
+        while (seen == 0) {{
+            if (atomic_compare_exchange_weak_explicit(&table[at], &seen, own, memory_order_relaxed, memory_order_relaxed)) {{
+                taken += 1; seen = own;
+            }}
+        }}
+        if (seen == own) return at;
+    }}
+    return ~0u;
+}}
+",
+            Scramble::PROBES,
+            query.hashed_words()
+        );
+    }
     // writing to a String does not fail
     let _ = write!(
         s,
         "kernel void {KERNEL}(device const Tile *tiles [[buffer(0)]], device const uint *rows [[buffer(1)]],
     constant ulong *k [[buffer(2)]], device const uint *tables [[buffer(3)]], device {} [[buffer(4)]],
-    constant uint &vectors [[buffer(5)]], constant uint2 &range [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
+    constant uint &vectors [[buffer(5)]], constant uint4 &range [[buffer(6)]],{} uint tid [[thread_index_in_threadgroup]],
     uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {{
 ",
@@ -437,6 +583,11 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             "atomic_uint *table"
         } else {
             "uint *out"
+        },
+        if shape.hashed.is_some() {
+            " device atomic_uint *counts [[buffer(7)]],"
+        } else {
+            ""
         }
     );
     if masked {
@@ -451,7 +602,7 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             }
         }
     } else if shape.shared {
-        s.push_str("    uint passed = 0, found = 0;\n");
+        s.push_str("    uint passed = 0, found = 0, taken = 0, full = 0;\n");
     } else {
         let _ = write!(
             s,
@@ -510,12 +661,16 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     );
     // a key outside its values must not land in another group: the row then is in none, and the counts tell
     let mut stride = groups;
-    let mut group = String::from("0u");
+    let wide = shape.hashed.is_some();
+    let mut group = String::from(if wide { "0ul" } else { "0u" });
     let mut inside = String::from("true");
     for (at, (key, dim)) in keys.iter().zip(&shape.dims).enumerate() {
         stride /= *dim as usize;
         let _ = writeln!(s, "            ulong key{at} = {key};");
-        let _ = write!(group, " + uint(key{at}) * {stride}u");
+        let _ = match wide {
+            true => write!(group, " + key{at} * {stride}ul"),
+            false => write!(group, " + uint(key{at}) * {stride}u"),
+        };
         let _ = write!(inside, " && key{at} < {dim}ul");
     }
     for (a, (value, valid)) in largest.iter().enumerate() {
@@ -552,14 +707,33 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     } else if shape.shared {
         let _ = writeln!(
             s,
-            "            if (!(pass && {inside})) continue;
-            found += 1;
-            uint g = {group};
-            if (g - range.x >= range.y) continue;
-            uint at = g * {};
-            atomic_fetch_add_explicit(&table[at], 1u, memory_order_relaxed);",
-            query.shared_words()
+            "            if (!(pass && {inside})) continue;\n            found += 1;"
         );
+        if let Some(bits) = shape.hashed {
+            // a group's words come after the one that says whose they are
+            let _ = writeln!(
+                s,
+                "            ulong x = {group}; {}
+            uint rest = {bits}u - range.z, first = uint(x >> rest);
+            if (first - range.x >= range.y) continue;
+            uint word = {}u | (uint(x & ((1ul << rest) - 1ul)) << {});
+            uint at = place_of(table, first, word, (1u << range.z) - 1u, taken);
+            if (at == ~0u) {{ full += 1; continue; }}
+            at += 1;",
+                Scramble::new(bits).mixing("ul"),
+                Scramble::TAKEN,
+                Scramble::PROBE_BITS
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "            uint g = {group};
+            if (g - range.x >= range.y) continue;
+            uint at = g * {};",
+                query.shared_words()
+            );
+        }
+        s.push_str("            atomic_fetch_add_explicit(&table[at], 1u, memory_order_relaxed);\n");
         for (a, sum) in sums.iter().enumerate() {
             let low = 1 + 2 * a;
             // most sums are of small values, whose high words are 0: one atomic addition less
@@ -657,6 +831,14 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     }}
 }}
 "
+        );
+    } else if shape.hashed.is_some() {
+        s.push_str(
+            "    if (taken != 0) atomic_fetch_add_explicit(&counts[0], taken, memory_order_relaxed);
+    if (passed != found && range.x == 0) atomic_fetch_add_explicit(&counts[1], passed - found, memory_order_relaxed);
+    if (full != 0) atomic_fetch_add_explicit(&counts[2], full, memory_order_relaxed);
+}
+",
         );
     } else if shape.shared {
         let _ = write!(
