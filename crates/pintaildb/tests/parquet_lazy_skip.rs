@@ -30,6 +30,18 @@ fn selective_filters_pass_over_the_other_columns() {
          CASE WHEN i % 5 = 0 THEN NULL ELSE i % 100 END AS n, i / 3.0 AS d, i % 2 = 0 AS b, \
          CASE WHEN i % 3 = 0 THEN NULL ELSE 'x' || i END AS ns FROM range(250000) r(i)",
     );
+    // the rows placed above, and no other: nearly every batch keeps none
+    assert_eq!(
+        rows(&mut connection, "SELECT count(*) FROM t WHERE k >= 1000"),
+        [["111"]]
+    );
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT count(*) FROM t WHERE k BETWEEN 201000 AND 201050"
+        ),
+        [["51"]]
+    );
     for (name, options) in [
         ("default", ""),
         ("snappy_small", ", DATA_PAGE_SIZE_LIMIT 4096"),
@@ -49,13 +61,13 @@ fn selective_filters_pass_over_the_other_columns() {
         for threads in [1, 4] {
             rows(&mut connection, &format!("SET threads = {threads}"));
             for filter in [
-                "k > 900",
-                "k > 900 AND c = 'c3'",
-                "k > 900 AND n IS NULL",
-                "c = 'c1' AND k > 900",
+                "k >= 1000",
+                "k >= 1000 AND c = 'c3'",
+                "k >= 1000 AND n IS NULL",
+                "c = 'c1' AND k >= 1000",
                 "k = 1005",
                 "k > 1000000",
-                "k BETWEEN 200000 AND 200050",
+                "k BETWEEN 201000 AND 201050",
             ] {
                 let of = |from: &str| format!("SELECT * FROM {from} WHERE {filter} ORDER BY id");
                 assert_eq!(
@@ -65,14 +77,16 @@ fn selective_filters_pass_over_the_other_columns() {
                 );
             }
             // the Top-N of the rows a filter keeps, and an aggregate over them
-            let top = |from: &str| format!("SELECT * FROM {from} WHERE k > 900 ORDER BY ALL LIMIT 7");
+            let top = |from: &str| format!("SELECT * FROM {from} WHERE k >= 1000 ORDER BY ALL LIMIT 7");
             assert_eq!(
                 rows(&mut connection, &top(&format!("read_parquet('{file}')"))),
                 rows(&mut connection, &top("t")),
                 "top: {name}, {threads} threads"
             );
             let sums = |from: &str| {
-                format!("SELECT count(*), sum(hash(s)), sum(hash(ns)), sum(n), sum(d) FROM {from} WHERE k > 900")
+                format!(
+                    "SELECT count(*), sum(hash(s)), sum(hash(ns)), sum(n), sum(hash(d)) FROM {from} WHERE k >= 1000"
+                )
             };
             assert_eq!(
                 rows(&mut connection, &sums(&format!("read_parquet('{file}')"))),
