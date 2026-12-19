@@ -4,6 +4,7 @@ Writes listed_functions.tsv: the baseline's rows of pintaildb_functions() for th
 whose rows its typed registry doesn't make (scalar functions bound by name, table functions, pragmas)."""
 import csv, io, subprocess, sys
 pintaildb, pintail, out = sys.argv[1:4]
+OWN = [('table', 'pintaildb_remote_block_cache')]
 
 def rows(binary, sql, extra=()):
     r = subprocess.run([binary, *extra, '-csv', '-c', sql], capture_output=True, text=True, check=True)
@@ -55,5 +56,8 @@ with open(out, 'w') as f:
     for r in base:
         if (r['t'], r['n']) in known:
             f.write('\t'.join([r['t'], r['n'], r['r'], r['p'], r['pt'], r['s'], r['st']]) + '\n')
+    # PintailDB's own, which the baseline doesn't have
+    for t, n in OWN:
+        f.write('\t'.join([t, n, '', '', '', '', '']) + '\n')
 from collections import Counter
 print('candidates', len(candidates), 'known', len(known), Counter(t for t, _ in known))

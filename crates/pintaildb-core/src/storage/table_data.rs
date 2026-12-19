@@ -1335,8 +1335,10 @@ impl TableSource for DiskTable {
             };
         }
         let mut result = Vec::new();
-        let mut group_start = 0usize;
         for group in 0..self.table.row_groups.len() {
+            // the ids of the rows, not their count so far: a row group whose rows were all deleted is gone from the
+            // file, and the ids of those after it stay
+            let group_start = self.table.row_groups[group].row_start as usize;
             let root = self.persistent_column(group, column)?;
             let mut stored: &PersistentColumn = &root;
             for &field in path {
@@ -1345,15 +1347,16 @@ impl TableSource for DiskTable {
                     None => return Ok(Vec::new()),
                 }
             }
-            // the NULLs of each segment, from the validity segments over the same rows; without them, maybe
-            let validity: Vec<(usize, usize, bool)> = match &stored.validity {
+            // the NULLs of each segment, and whether it has other values, from the validity segments over the same
+            // rows; without them, maybe
+            let validity: Vec<(usize, usize, bool, bool)> = match &stored.validity {
                 Some(validity) => {
                     let mut start = 0;
                     validity
                         .pointers
                         .iter()
                         .map(|p| {
-                            let range = (start, p.tuple_count, p.statistics.has_null);
+                            let range = (start, p.tuple_count, p.statistics.has_null, p.statistics.has_no_null);
                             start += p.tuple_count;
                             range
                         })
@@ -1365,10 +1368,9 @@ impl TableSource for DiskTable {
             let mut start = 0usize;
             for pointer in &stored.pointers {
                 let rows = pointer.tuple_count;
-                let has_null = stored.validity.is_none()
-                    || validity
-                        .iter()
-                        .any(|&(s, n, null)| null && s < start + rows && start < s + n);
+                let over = || validity.iter().filter(|&&(s, n, ..)| s < start + rows && start < s + n);
+                let has_null = stored.validity.is_none() || over().any(|&(.., null, _)| null);
+                let has_valid = stored.validity.is_none() || over().any(|&(.., valid)| valid);
                 let (min, max) = if varchar {
                     string_bounds(pointer.statistics.strings.as_ref())
                 } else {
@@ -1378,7 +1380,10 @@ impl TableSource for DiskTable {
                     )
                 };
                 let zone = ColumnZone {
-                    unknown: min.is_none() && pointer.statistics.has_no_null,
+                    // no bounds at all are those of a segment of only NULLs, but also of a type that has none (a LIST),
+                    // which only the validity tells apart; one without the other is a bound that can't be told (a cut
+                    // maximum that no string is known to sort after)
+                    unknown: min.is_some() != max.is_some() || (min.is_none() && has_valid),
                     min,
                     max,
                     has_null,
@@ -1387,7 +1392,6 @@ impl TableSource for DiskTable {
                 result.push((group_start + start, rows, zone));
                 start += rows;
             }
-            group_start += self.table.row_groups[group].tuple_count as usize;
         }
         Ok(result)
     }

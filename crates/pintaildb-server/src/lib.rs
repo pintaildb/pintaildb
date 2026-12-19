@@ -82,6 +82,8 @@ pub struct Server {
     audit: Option<Arc<audit::AuditLog>>,
     /// the token logins of `config.oidc`
     oidc: Option<Arc<oidc::Verifier>>,
+    /// `[cluster]`: the workers that large queries go to
+    cluster: Option<Arc<pintaildb_cluster::Cluster>>,
     /// whether the tasks of the server's own (fetching `[oidc]` keys) were started
     background: std::sync::Once,
     /// the quotas of `config.tenants` that hold sessions and queries, by database
@@ -164,6 +166,7 @@ impl Server {
             .transpose()?
             .map(Arc::new);
         let oidc = config.oidc.as_ref().map(oidc::Verifier::new).transpose()?.map(Arc::new);
+        let cluster = config.cluster.as_ref().map(start_cluster).transpose()?;
         let semaphore = |permits: Option<usize>| permits.map(|permits| Arc::new(Semaphore::new(permits)));
         let tenants = config
             .tenants
@@ -195,6 +198,7 @@ impl Server {
             flight_sessions: Mutex::default(),
             audit,
             oidc,
+            cluster,
             background: std::sync::Once::new(),
             tenants,
             users: std::sync::RwLock::new(config.users.clone().into()),
@@ -306,6 +310,11 @@ impl Server {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The workers of `[cluster]`, if the server has the section.
+    pub fn cluster(&self) -> Option<&Arc<pintaildb_cluster::Cluster>> {
+        self.cluster.as_ref()
     }
 
     /// Starts the server's own tasks, once, on the runtime that serves it: fetching the keys of `[oidc]
@@ -441,15 +450,21 @@ impl Server {
             return Ok(database.clone());
         }
         let database = match (self.config.database_entry(name), &self.config.data_dir) {
-            // its file is read with the server's `[s3]`, which no statement sees
+            // its file is read with the server's `[s3]`, `[r2]`, `[gcs]` or `[azure]`, which no statement sees
             (Some(entry), _) if entry.is_remote() => {
-                let settings = match &self.config.s3 {
-                    Some(s3) => s3
-                        .settings()
-                        .map_err(|error| pintaildb::Error::new(pintaildb::ErrorKind::Io, error))?,
-                    None => Vec::new(),
-                };
-                Database::open_remote(&entry.path, entry.read_only, settings)?
+                let mut access = self.config.remote_access(entry).map_err(|error| {
+                    // the reason names a file of the server, which is not the client's to know
+                    tracing::error!(target: "pintaildb_server::object_store", database = %name, %error, "no credentials");
+                    pintaildb::Error::new(
+                        pintaildb::ErrorKind::Io,
+                        format!("database \"{name}\": the server cannot read its credentials; its log says why"),
+                    )
+                })?;
+                // its blocks are cached on disk from the start, the catalog's included
+                access
+                    .settings
+                    .extend(self.config.remote_block_cache.iter().flat_map(|cache| cache.settings()));
+                Database::open_remote_with(&entry.path, entry.read_only, access)?
             }
             (Some(entry), _) => Database::open(&entry.path, entry.read_only)?,
             (None, Some(dir)) => Database::open(dir.join(format!("{name}.db")), false)?,
@@ -474,7 +489,11 @@ impl Server {
         }
         if !self.config.limits.allow_remote_paths {
             // statements open no remote file; the database's own file was opened above, and its handle reads on
-            settings.push("SET GLOBAL disabled_filesystems = 'HTTPFileSystem,S3FileSystem'".into());
+            settings.push(
+                "SET GLOBAL disabled_filesystems = 'HTTPFileSystem,S3FileSystem,\
+                 AzureBlobStorageFileSystem,AzureDfsStorageFileSystem'"
+                    .into(),
+            );
         }
         if self.config.database_entry(name).is_some_and(|entry| entry.is_remote())
             && let Some(dir) = &self.config.data_dir
@@ -487,6 +506,15 @@ impl Server {
                     .to_string()
                     .replace('\'', "''")
             ));
+        }
+        // the disk cache its file opened with stays on for its queries, before external access is turned off
+        if self.config.database_entry(name).is_some_and(|entry| entry.is_remote())
+            && let Some(cache) = &self.config.remote_block_cache
+        {
+            for (setting, value) in cache.settings() {
+                let value = value.try_to_string().unwrap_or_default().replace('\'', "''");
+                settings.push(format!("SET GLOBAL {setting} = '{value}'"));
+            }
         }
         if !self.config.external_access {
             // no file or URL of the server's, and no SET that would allow one or lift a limit
@@ -503,6 +531,9 @@ impl Server {
         }
         if !settings.is_empty() {
             database.connect()?.query(&settings.join("; "))?;
+        }
+        if let Some(cluster) = &self.cluster {
+            database.set_workers(Some(cluster.clone()));
         }
         let database = Arc::new(database);
         databases.insert(name.to_string(), database.clone());
@@ -621,6 +652,10 @@ impl Server {
             uptime: self.started.elapsed(),
             memory,
             remote,
+            cluster: self
+                .cluster
+                .as_ref()
+                .map(|cluster| (cluster.worker_count(), cluster.fragments_sent())),
         })
     }
 
@@ -727,6 +762,17 @@ impl Server {
         }
         report
     }
+}
+
+/// The cluster of `[cluster]`, listening for its workers.
+fn start_cluster(config: &config::Cluster) -> Result<Arc<pintaildb_cluster::Cluster>, String> {
+    let cluster = pintaildb_cluster::Cluster::listen(config.listen, &config.security()?)
+        .map_err(|error| format!("[cluster]: {}", error.message))?;
+    cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
+        target_seconds: config.target_ms as f64 / 1e3,
+        ..Default::default()
+    }));
+    Ok(cluster)
 }
 
 /// The salt and SCRAM-SHA-256 salted password of `password`, as a `[[users]]` entry of the configuration holds them.

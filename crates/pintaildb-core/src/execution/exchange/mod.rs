@@ -27,9 +27,10 @@ mod operators;
 pub mod plan;
 #[cfg(test)]
 mod tests;
+pub mod workers;
 
 pub use compression::{CompressionChoice, StreamCompression};
-pub use memory::InMemoryTransport;
+pub use memory::{InMemoryTransport, is_echo};
 pub use operators::{PhysicalExchangeSink, PhysicalExchangeSource};
 
 use super::interrupt;
@@ -278,6 +279,21 @@ impl FragmentContext {
     }
 }
 
+/// Where a placeholder exchange's rows are, which execution binds it to: the transport, and the query whose
+/// exchanges it holds.
+#[derive(Debug, Clone)]
+pub struct ExchangeLocation {
+    pub transport: Arc<dyn ExchangeTransport>,
+    pub query: u64,
+}
+
+impl ExchangeLocation {
+    /// The location as a placeholder holds it ([`crate::planner::logical::ExchangeSource::location`]).
+    pub fn bound(transport: Arc<dyn ExchangeTransport>, query: u64) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::new(Self { transport, query })
+    }
+}
+
 /// Runs `fragments` at once, each on a thread of its own, as a query's fragments in one process. When one fails,
 /// the exchanges in `exchanges` fail too, so that the others stop instead of waiting for rows that won't come. The
 /// first error is the result.
@@ -286,7 +302,17 @@ pub fn run_fragments(
     exchanges: &[ExchangeId],
     fragments: Vec<Fragment<'_>>,
 ) -> Result<()> {
-    let context = FragmentContext::capture();
+    run_fragments_in(transport, exchanges, fragments, Some(FragmentContext::capture()))
+}
+
+/// [`run_fragments`], each fragment in `context` where there is one, or on a thread that has none of a query's (a
+/// worker's fragment, which sets up its own).
+pub(crate) fn run_fragments_in(
+    transport: &dyn ExchangeTransport,
+    exchanges: &[ExchangeId],
+    fragments: Vec<Fragment<'_>>,
+    context: Option<FragmentContext>,
+) -> Result<()> {
     let results: Vec<Result<()>> = std::thread::scope(|scope| {
         let handles: Vec<_> = fragments
             .into_iter()
@@ -295,7 +321,10 @@ pub fn run_fragments(
                 scope.spawn(move || {
                     // a panic fails the exchanges too, or the other fragments would wait for it forever; it goes
                     // on at the join below
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context.enter(fragment)));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match context {
+                        Some(context) => context.enter(fragment),
+                        None => fragment(),
+                    }));
                     let message = match &result {
                         Ok(Ok(())) => None,
                         Ok(Err(error)) => Some(error.to_string()),

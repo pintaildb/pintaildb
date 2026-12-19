@@ -7,8 +7,9 @@
 
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
+use pintaildb_common::simd;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
-use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType};
+use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
 use pintaildb_parser::ast::JoinType;
@@ -396,8 +397,52 @@ fn keys_of(vector: &Vector, count: usize) -> Vec<Option<Key>> {
         .collect()
 }
 
+/// [`extreme_rows`] of strings, whose sort keys order as their bytes do, so none are made: the first row of each, found
+/// by `threads` threads where there are many.
+fn extreme_strings(vector: &Vector, count: usize, threads: usize) -> Option<(usize, usize)> {
+    type End<'a> = (&'a [u8], usize);
+    /// `ends` and the keys `low` and `high`: the earlier of two that are the same stays.
+    fn wider<'a>(ends: Option<(End<'a>, End<'a>)>, low: End<'a>, high: End<'a>) -> Option<(End<'a>, End<'a>)> {
+        let (least, most) = ends.unwrap_or((low, high));
+        Some((
+            if low.0 < least.0 { low } else { least },
+            if high.0 > most.0 { high } else { most },
+        ))
+    }
+    let unified = vector.to_unified(count);
+    let ends_of = |part: usize| {
+        let first = part * PARALLEL_KEYS;
+        let mut ends: Option<(End, End)> = None;
+        for row in (first..(first + PARALLEL_KEYS).min(count)).filter(|&row| unified.is_valid(row)) {
+            let key = (unified.str_at(row), row);
+            ends = wider(ends, key, key);
+        }
+        ends
+    };
+    let parts = count.div_ceil(PARALLEL_KEYS);
+    let ends = if threads > 1 && parts > 1 {
+        super::workers::parts(threads, parts, |part| {
+            Ok(ends_of(part).map(|(low, high)| (low.1, high.1)))
+        })
+        .ok()?
+        .into_iter()
+        .flatten()
+        .fold(None, |ends, (low, high)| {
+            wider(ends, (unified.str_at(low), low), (unified.str_at(high), high))
+        })
+    } else {
+        (0..parts)
+            .filter_map(ends_of)
+            .fold(None, |ends, (low, high)| wider(ends, low, high))
+    };
+    ends.map(|(low, high)| (low.1, high.1))
+}
+
 /// The rows of the smallest and the largest key of `count` rows of `vector`, NULLs left out.
-fn extreme_rows(vector: &Vector, count: usize) -> Option<(usize, usize)> {
+fn extreme_rows(vector: &Vector, count: usize, threads: usize) -> Option<(usize, usize)> {
+    if vector.physical_type() == PhysicalType::Varchar {
+        return extreme_strings(vector, count, threads);
+    }
     let mut ends: Option<(usize, usize)> = None;
     if supported(vector.logical_type()) {
         let mut bounds = (i64::MAX, i64::MIN);
@@ -651,8 +696,15 @@ impl Keys {
 
 impl Keys {
     /// The rows of `values` that [`Self::may_contain`], into `kept`: 64 rows at a time into a bit each, so that rows
-    /// that go nowhere, the usual case, are not written one by one.
+    /// that go nowhere, the usual case, are not written one by one. Compiled for the highest x86-64 level the
+    /// processor has ([`simd::dispatch`]): the hash's multiplies and the shifts of the bits by a count in any register
+    /// (BMI2) are most of the work, and AVX2 takes several rows at once.
     fn select_flat<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
+        simd::dispatch(|| self.select_flat_in(values, kept))
+    }
+
+    #[inline(always)]
+    fn select_flat_in<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
         kept.clear();
         kept.reserve(values.len());
         for (n, block) in values.chunks(64).enumerate() {
@@ -713,8 +765,20 @@ impl Keys {
 }
 
 /// Adds the rows of `0..count` to `kept` that `test` passes, which gets 64 values at a time and gives a bit for each;
-/// of NULLs, all where `null_passes`.
+/// of NULLs, all where `null_passes`. Compiled for the highest x86-64 level the processor has, as
+/// [`Keys::select_flat`] is, `test` with it.
 pub(super) fn select_blocks<T: NativeType>(
+    unified: &UnifiedFormat,
+    count: usize,
+    null_passes: bool,
+    kept: &mut Vec<u32>,
+    test: impl Fn(&[T; 64]) -> u64,
+) {
+    simd::dispatch(|| select_blocks_in(unified, count, null_passes, kept, test))
+}
+
+#[inline(always)]
+fn select_blocks_in<T: NativeType>(
     unified: &UnifiedFormat,
     count: usize,
     null_passes: bool,
@@ -1182,7 +1246,9 @@ impl JoinFilter {
             .map(|parallel| parallel.extremes)
             .or(flat)
             .map(|extremes| (extremes.low, extremes.high));
-        let published = complete.then(|| self.finalize_filters(keys, count, extremes)).flatten();
+        let published = complete
+            .then(|| self.finalize_filters(keys, count, extremes, threads))
+            .flatten();
         let runtime = match &published {
             Some(Published::In(values)) => self.runtime_filter(values.first(), values.last(), count),
             Some(Published::Range(min, max)) => self.runtime_filter(Some(min), Some(max), count),
@@ -1224,7 +1290,13 @@ impl JoinFilter {
     /// `FinalizeFilters`: one key, an IN list of a few, or their range. NULL keys match no row
     /// with `=`; with `IS NOT DISTINCT FROM` the NULL rows of the scan stay anyway.
     /// `extremes`: the rows of the smallest and largest key, where they were found already.
-    fn finalize_filters(&self, keys: &Vector, count: usize, extremes: Option<(usize, usize)>) -> Option<Published> {
+    fn finalize_filters(
+        &self,
+        keys: &Vector,
+        count: usize,
+        extremes: Option<(usize, usize)>,
+        threads: usize,
+    ) -> Option<Published> {
         if count > MAX_KEYS {
             return None;
         }
@@ -1232,7 +1304,7 @@ impl JoinFilter {
             // `FinalizeMinMax`: too many keys for an IN list, so only the smallest and largest
             let (low, high) = match extremes {
                 Some(rows) => rows,
-                None => extreme_rows(keys, count)?,
+                None => extreme_rows(keys, count, threads)?,
             };
             let mut ends = keys.clone();
             ends.slice(&SelectionVector::from_vec(vec![low as u32, high as u32]), 2);
@@ -2169,10 +2241,54 @@ mod tests {
         for keys in [vec![5], vec![3, -7, 9, 9, -7, 0], spread, sorted] {
             let vector = bigints(&keys);
             let flat = flat_extremes(&vector, keys.len()).expect("flat keys without NULLs");
-            let (low, high) = extreme_rows(&vector, keys.len()).expect("keys");
+            let (low, high) = extreme_rows(&vector, keys.len(), 1).expect("keys");
             assert_eq!((flat.min, flat.max), (keys[low], keys[high]));
             assert_eq!((keys[flat.low], keys[flat.high]), (flat.min, flat.max));
         }
+    }
+
+    /// The extremes of strings are the first rows of those their sort keys give, on one thread and on several: inlined
+    /// strings and longer ones, an empty one, bytes of 0 and 1, one a prefix of another, ties, and NULLs.
+    #[test]
+    fn extremes_of_strings_are_those_of_their_sort_keys() {
+        let n = 3 * PARALLEL_KEYS + 11;
+        let spread = |row: usize| (row * 7919) % n;
+        let long: Vec<String> = (0..n)
+            .map(|row| format!("a longer key #{:09}", spread(row) / 2))
+            .collect();
+        let short: Vec<String> = (0..n).map(|row| format!("{}", spread(row) / 3)).collect();
+        let odd = ["b", "a\u{1}", "a", "a\0", "zz\0", "zz", "é", "a", "é"];
+        let odd_with_empty: Vec<&str> = odd.iter().copied().chain(["", "b", ""]).collect();
+        let lists: Vec<Vec<&str>> = vec![
+            long.iter().map(String::as_str).collect(),
+            short.iter().map(String::as_str).collect(),
+            odd.to_vec(),
+            odd_with_empty,
+            vec!["x"],
+        ];
+        for strings in lists {
+            for nulls in [false, true] {
+                let count = strings.len();
+                let mut vector = Vector::new(LogicalType::VARCHAR, count);
+                for (row, text) in strings.iter().enumerate() {
+                    vector.set_str(row, text.as_bytes());
+                }
+                if nulls {
+                    for row in (0..count).step_by(5) {
+                        vector.set_null(row, true);
+                    }
+                }
+                let orders = create_sort_keys(&[(&vector, ASCENDING)], count).expect("sort keys");
+                let valid = || (0..count).filter(|row| !nulls || row % 5 != 0);
+                let low = valid().min_by(|&a, &b| orders[a].cmp(&orders[b]));
+                let high = valid().rev().max_by(|&a, &b| orders[a].cmp(&orders[b]));
+                for threads in [1, 4] {
+                    assert_eq!(extreme_rows(&vector, count, threads), low.zip(high));
+                }
+            }
+        }
+        let empty = Vector::new(LogicalType::VARCHAR, 1);
+        assert_eq!(extreme_rows(&empty, 0, 4), None);
     }
 
     /// The rows a block at a time are those a value at a time, for the filter of `keys`.
@@ -2185,6 +2301,20 @@ mod tests {
             .filter(|&row| filter.may_contain(values[row as usize]))
             .collect();
         assert_eq!(kept, expected);
+        // the copy for each x86-64 level the processor has, not only the highest, which `select_flat` runs; and
+        // `select_blocks` with the filter as its test
+        let vector = bigints(values);
+        let unified = vector.to_unified(values.len());
+        for level in [simd::Level::Any, simd::Level::V3, simd::Level::V4] {
+            let mut at_level = Vec::new();
+            simd::dispatch_at(level, || filter.select_flat_in(values, &mut at_level));
+            assert_eq!(at_level, expected, "select_flat at {level:?}");
+            let mut blocks = Vec::new();
+            simd::dispatch_at(level, || {
+                select_blocks_in::<i64>(&unified, values.len(), false, &mut blocks, |block| filter.mask(block))
+            });
+            assert_eq!(blocks, expected, "select_blocks at {level:?}");
+        }
         // every key passes, and with a bit per value nothing else does
         for (row, value) in values.iter().enumerate() {
             let passed = kept.binary_search(&(row as u32)).is_ok();
@@ -2223,7 +2353,7 @@ mod tests {
             let flat = FlatKeys::of(&unified, vector.logical_type(), n).expect("flat");
             let parallel = ParallelKeys::new(flat, 4).expect("enough keys");
             let extremes = parallel.extremes;
-            assert_eq!(Some((extremes.low, extremes.high)), extreme_rows(&vector, n));
+            assert_eq!(Some((extremes.low, extremes.high)), extreme_rows(&vector, n, 1));
             for prefix_range in [false, true] {
                 let one = Keys::new(&vector, n, prefix_range);
                 let many = Keys::build(&vector, n, prefix_range, Some(parallel), None);

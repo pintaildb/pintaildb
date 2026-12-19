@@ -61,6 +61,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+/// The variable that makes every connection send its fragments to workers in this process (`PINTAILDB_WORKERS=N`).
+pub const WORKERS_VARIABLE: &str = "PINTAILDB_WORKERS";
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `TableDescription`: a table and its columns, as [`ClientContext::table_info`] finds them.
@@ -111,6 +114,10 @@ pub struct DatabaseInstance {
     name: String,
     /// What `ATTACH` added to this database, which connections go to with `USE` or by name.
     attached: RwLock<BTreeMap<String, Arc<DatabaseInstance>>>,
+    /// the workers that the connections made from now on send their fragments to
+    workers: RwLock<Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>>,
+    /// `PINTAILDB_WORKERS`: the workers in this process that every connection's fragments run on, made once
+    env_workers: std::sync::OnceLock<Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>>,
     /// databases detached from this one that a transaction still holds, whose files can't be attached again yet
     /// (`DatabaseFilePathManager` keeps their paths until they close)
     detaching: Mutex<Vec<std::sync::Weak<DatabaseInstance>>>,
@@ -452,19 +459,74 @@ fn secret_values(
     Ok(None)
 }
 
-/// The opener of a database that opens its own file, outside any statement: the settings it was given, and the
+/// Gives the secret a remote database's file is read with as it is now, asked when the store refuses the keys it has;
+/// `None` where there is none to be had. It is called by whichever thread was refused, by several at once if so.
+pub type RemoteSecretRefresh = Arc<dyn Fn() -> Option<pintaildb_common::file_system::SecretValues> + Send + Sync>;
+
+/// What a remote database's file is read with, in place of a client's settings and secrets.
+#[derive(Clone, Default)]
+pub struct RemoteAccess {
+    /// `s3_region`, `s3_endpoint`, `s3_access_key_id`, ...
+    pub settings: Vec<(String, Value)>,
+    /// a secret of type `s3`, `r2`, `gcs` or `azure` with the keys and provider `CREATE SECRET` gives one; R2, Google
+    /// Cloud Storage and Azure take more from a secret than from settings
+    pub secret: Option<pintaildb_common::file_system::SecretValues>,
+    /// what replaces the secret, or the keys of the settings, when the store refuses them
+    pub refresh: Option<RemoteSecretRefresh>,
+}
+
+/// The opener of a database that opens its own file, outside any statement: the access it was given, and the
 /// counters of its file system.
 struct FixedOpener {
-    settings: Vec<(String, Value)>,
+    access: RemoteAccess,
     stats: Arc<pintaildb_common::file_system::RemoteStats>,
+}
+
+/// `secret` with all three keys of an S3 one, empty where it lacks them: the file system takes what a secret lacks from
+/// the settings and the environment, and the session token or the key of something else is not this secret's.
+fn with_all_keys(
+    mut secret: pintaildb_common::file_system::SecretValues,
+) -> pintaildb_common::file_system::SecretValues {
+    if matches!(secret.secret_type.as_str(), "s3" | "r2" | "gcs") {
+        for key in ["key_id", "secret", "session_token"] {
+            if !secret
+                .values
+                .iter()
+                .any(|(name, value)| name == key && !value.is_null())
+            {
+                secret.values.push((key.to_string(), Value::varchar("")));
+            }
+        }
+    }
+    secret
 }
 
 impl pintaildb_common::file_system::FileOpener for FixedOpener {
     fn setting(&self, name: &str) -> Option<Value> {
-        self.settings
+        self.access
+            .settings
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
+    }
+
+    /// The database's own secret, whatever the path: its file and its log are all that is opened with it.
+    fn secret(&self, _path: &str, types: &[&str]) -> Result<Option<pintaildb_common::file_system::SecretValues>> {
+        Ok(self
+            .access
+            .secret
+            .clone()
+            .filter(|secret| types.contains(&secret.secret_type.as_str()))
+            .map(with_all_keys))
+    }
+
+    fn secret_refresher(&self) -> Option<pintaildb_common::file_system::SecretRefresher> {
+        let refresh = self.access.refresh.clone()?;
+        Some(Arc::new(move |_path: &str, types: &[&str]| {
+            Ok(refresh()
+                .filter(|secret| types.contains(&secret.secret_type.as_str()))
+                .map(with_all_keys))
+        }))
     }
 
     fn remote_stats(&self) -> Option<Arc<pintaildb_common::file_system::RemoteStats>> {
@@ -479,6 +541,27 @@ fn block_prefetch_mode(value: Option<Value>) -> pintaildb_core::storage::buffer_
         .and_then(|value| value.try_to_string().ok())
         .and_then(|name| pintaildb_core::storage::buffer_pool::StorageBlockPrefetch::from_name(&name))
         .unwrap_or_default()
+}
+
+/// `remote_block_cache_directory` and `remote_block_cache_max_size` (as `SET` shows it, a size such as "9.3 GiB"), as
+/// the pool's disk cache of remote blocks takes them: off, and 10 GB, where they are not set.
+fn configure_remote_block_cache(
+    pool: &pintaildb_core::storage::buffer_pool::BufferPool,
+    directory: Option<Value>,
+    max_size: Option<Value>,
+) {
+    let text = |value: Option<Value>| {
+        value
+            .filter(|value| !value.is_null())
+            .and_then(|value| value.try_to_string().ok())
+    };
+    let max_size = text(max_size)
+        .and_then(|size| pintaildb_core::execution::temporary::parse_memory_limit(&size).ok())
+        .map_or(pintaildb_core::storage::remote_block_cache::DEFAULT_MAX_SIZE, |size| {
+            size.unwrap_or(u64::MAX)
+        });
+    pool.remote_block_cache()
+        .configure(&text(directory).unwrap_or_default(), max_size);
 }
 
 /// `VirtualFileSystem` of a new database: the local files, with the `httpfs` feature `http(s)://` and S3 ones, and
@@ -617,6 +700,8 @@ impl DatabaseInstance {
             log_sync_failed: AtomicBool::new(false),
             name: DEFAULT_CATALOG.to_string(),
             attached: RwLock::default(),
+            workers: RwLock::default(),
+            env_workers: std::sync::OnceLock::new(),
             detaching: Mutex::default(),
             detached: AtomicBool::new(false),
             log_manager: Arc::default(),
@@ -674,6 +759,79 @@ impl DatabaseInstance {
     /// `DBConfig::TryGetCurrentSetting`: the database's value of a setting, or its default.
     pub fn lookup_setting(&self, name: &str) -> Option<(Value, settings::SettingLookupScope)> {
         settings::lookup_setting(name, &self.settings.read(), &SettingValues::default())
+    }
+
+    /// Gives every connection made from now on `workers` ([`ClientContext::set_workers`]).
+    pub fn set_workers(&self, workers: Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>) {
+        *self.workers.write() = workers;
+    }
+
+    /// `PINTAILDB_WORKERS=N`: `N` workers in this process ([`Self::local_workers`]) that every connection to this
+    /// database sends its fragments to, as a test of the path to workers in other processes.
+    fn env_workers(self: &Arc<Self>) -> Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>> {
+        self.env_workers
+            .get_or_init(|| {
+                let count = std::env::var(WORKERS_VARIABLE).ok()?.parse::<usize>().ok()?;
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+                (count > 0).then(|| {
+                    Arc::new(self.local_workers(count, threads))
+                        as Arc<dyn pintaildb_core::execution::exchange::workers::Workers>
+                })
+            })
+            .clone()
+    }
+
+    /// `count` workers in this process for the fragments of queries on this database (`docs/DISTRIBUTED.md` §7), each
+    /// running a fragment on `threads` threads ([`Self::fragment_worker`]).
+    pub fn local_workers(
+        self: &Arc<Self>,
+        count: usize,
+        threads: usize,
+    ) -> pintaildb_core::execution::exchange::workers::LocalWorkers {
+        use pintaildb_core::execution::exchange::{InMemoryTransport, forced::forced_encoding, workers::LocalWorkers};
+        let workers = (0..count).map(|_| self.fragment_worker(threads)).collect();
+        LocalWorkers::new(workers, Arc::new(InMemoryTransport::encoded(forced_encoding())))
+    }
+
+    /// A worker that runs fragments on `threads` threads: it finds tables in the committed catalogs of this database
+    /// and those attached to it, reads files as its thread's statement does, takes memory from its buffer pool, and spills
+    /// where it spills. It holds the database only weakly, as what uses the worker holds it.
+    pub fn fragment_worker(self: &Arc<Self>, threads: usize) -> pintaildb_core::execution::exchange::workers::Worker {
+        use pintaildb_core::execution::temporary::{QueryMemory, forced_spill_from_environment, parse_setting_bytes};
+        let db = Arc::downgrade(self);
+        let tables: pintaildb_core::planner::fragment::TableLookup =
+            Arc::new(move |catalog: &str, schema: &str, name: &str| {
+                let missing = || {
+                    Error::new(
+                        ErrorKind::Catalog,
+                        format!("Table {catalog}.{schema}.{name} does not exist"),
+                    )
+                };
+                let db = db.upgrade().ok_or_else(missing)?;
+                let catalog = db.catalog_named(catalog).ok_or_else(missing)?;
+                catalog.get_table(Some(schema), name).map_err(|_| missing())
+            });
+        let db = Arc::downgrade(self);
+        pintaildb_core::execution::exchange::workers::Worker {
+            capabilities: pintaildb_core::planner::envelope::Capabilities::of_this_build(Vec::new()),
+            tables,
+            threads,
+            memory: Arc::new(move || {
+                let db = db.upgrade().expect("workers run while their database is open");
+                let text = |name: &str| {
+                    db.lookup_setting(name)
+                        .map(|(value, _)| value)
+                        .filter(|value| !value.is_null())
+                        .and_then(|value| value.try_to_string().ok())
+                };
+                let directory = text("temp_directory").filter(|d| !d.is_empty()).map(PathBuf::from);
+                let max_temp_size =
+                    text("max_temp_directory_size").and_then(|size| parse_setting_bytes(&size).ok().flatten());
+                let memory = QueryMemory::new(db.buffer_pool.clone(), directory, max_temp_size);
+                memory.set_force_spill(forced_spill_from_environment());
+                memory
+            }),
+        }
     }
 
     /// `FileSystem::GetFileSystem(db)`: the database's file system, with the opener of the statement this thread
@@ -751,7 +909,7 @@ impl DatabaseInstance {
         if pintaildb_common::file_system::is_remote(&path.to_string_lossy())
             && pintaildb_core::execution::file_system::current_file_system().is_none()
         {
-            return Self::open_remote_file(path, read_only, Vec::new());
+            return Self::open_remote_file(path, read_only, RemoteAccess::default());
         }
         let options = AttachOptions {
             read_only,
@@ -767,14 +925,15 @@ impl DatabaseInstance {
         Self::open_with(path, &options)
     }
 
-    /// A database in the remote file `path` (`s3://`, `https://`, ...), read with a file system of its own and
-    /// `settings` (`s3_region`, `s3_access_key_id`, ...) in place of a client's: what a server opens with credentials
-    /// that its users' statements never see. The file's handle keeps them for the blocks it reads later.
-    pub fn open_remote_file(path: &Path, read_only: bool, settings: Vec<(String, Value)>) -> Result<Arc<Self>> {
+    /// A database in the remote file `path` (`s3://`, `https://`, ...), read with a file system of its own and `access`
+    /// in place of a client's settings and secrets: what a server opens with credentials that its users' statements
+    /// never see. The file's handle keeps them for the blocks it reads later, until the store refuses its keys and
+    /// `access.refresh` gives others.
+    pub fn open_remote_file(path: &Path, read_only: bool, access: RemoteAccess) -> Result<Arc<Self>> {
         use pintaildb_core::execution::file_system::{StatementFiles, with_file_system};
         let file_system = new_file_system();
         let opener = Arc::new(FixedOpener {
-            settings,
+            access,
             stats: file_system.remote_stats().clone(),
         });
         let options = AttachOptions {
@@ -860,7 +1019,14 @@ impl DatabaseInstance {
     /// a local file go through the file system.
     fn open_remote(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
         let text = path.to_string_lossy();
-        let exists = pintaildb_core::execution::file_system::file_stats(&text);
+        use pintaildb_common::file_system::FileSystem as _;
+        use pintaildb_core::execution::file_system::{file_stats, file_system, opener};
+        let exists = if options.read_only {
+            // a store that refuses the request has not said that there is no file: its error is the open's
+            file_system().stats(&text, &*opener())?
+        } else {
+            file_stats(&text)
+        };
         if exists.is_none() && options.read_only {
             return Err(Error::new(
                 ErrorKind::Io,
@@ -951,6 +1117,18 @@ impl DatabaseInstance {
         let prefetch =
             settings::current_value("storage_block_prefetch", &db.settings.read(), &SettingValues::default());
         db.buffer_pool.set_block_prefetch(block_prefetch_mode(prefetch));
+        // and where the blocks of a remote file are cached on disk: as set, or as the opener of a remote file says
+        // (`open_remote_file`, the server's `[remote_block_cache]`)
+        let current = |name| {
+            settings::current_value(name, &db.settings.read(), &SettingValues::default())
+                .filter(|value| !value.is_null() && value.try_to_string().is_ok_and(|text| !text.is_empty()))
+                .or_else(|| pintaildb_core::execution::file_system::opener().setting(name))
+        };
+        configure_remote_block_cache(
+            &db.buffer_pool,
+            current("remote_block_cache_directory"),
+            current("remote_block_cache_max_size"),
+        );
         let buffer = storage::load_database(
             path,
             &db.catalog,
@@ -2331,6 +2509,9 @@ pub struct ClientContext {
     /// EXPLAIN ANALYZE asks the statement it runs to keep the tree of its plan, with what each operator did
     capture_analyzed: bool,
     analyzed: Option<explain::ExplainNode>,
+    /// the workers that the fragments of this connection's queries run on (`docs/DISTRIBUTED.md` §7); none runs
+    /// them in this connection's process
+    workers: Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>,
 }
 
 /// `FileSystem::ExtractExtension`: what follows the last `.` of the file's name.
@@ -2629,6 +2810,8 @@ impl ClientContext {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         db.connections.fetch_add(1, AtomicOrdering::SeqCst);
+        let given = db.workers.read().clone();
+        let workers = given.or_else(|| db.env_workers());
         let log_target = Self::new_log_target(&db, id);
         let log_target_id = pintaildb_core::logging::register_target(&log_target);
         let context = Self {
@@ -2669,6 +2852,7 @@ impl ClientContext {
             analyzed_profile: None,
             trigger_tables: Vec::new(),
             capture_analyzed: false,
+            workers,
             analyzed: None,
         };
         context.sync_logging_settings();
@@ -2683,6 +2867,12 @@ impl ClientContext {
     /// `ClientContext::TryGetCurrentSetting`: the current value of a setting and where it comes from.
     pub fn lookup_setting(&self, name: &str) -> Option<(Value, settings::SettingLookupScope)> {
         settings::lookup_setting(name, &self.home.settings.read(), &self.settings)
+    }
+
+    /// Sends the fragments of this connection's queries to `workers` (`docs/DISTRIBUTED.md` §7), or, with none, runs
+    /// them in this process.
+    pub fn set_workers(&mut self, workers: Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>) {
+        self.workers = workers;
     }
 
     /// Lets this connection, and no other, read and write the file `path` while `enable_external_access` is off,
@@ -3140,6 +3330,11 @@ impl ClientContext {
             pool.set_limit(limit);
         }
         pool.set_block_prefetch(block_prefetch_mode(self.setting("storage_block_prefetch")));
+        configure_remote_block_cache(
+            pool,
+            self.setting("remote_block_cache_directory"),
+            self.setting("remote_block_cache_max_size"),
+        );
         let memory = QueryMemory::new(self.home.buffer_pool.clone(), directory, max_temp_size);
         memory.set_encrypt_files(text("temp_file_encryption").is_some_and(|value| value == "true"));
         memory.set_force_spill(
@@ -3343,6 +3538,43 @@ impl ClientContext {
                         .information()
                         .into_iter()
                         .map(|block| (block.path, block.nr_bytes, block.location, block.loaded, block.spilled))
+                        .collect()
+                })
+            }),
+            remote_block_cache: Some({
+                let db = self.home.clone();
+                let directory = self.setting("remote_block_cache_directory");
+                let max_size = self.setting("remote_block_cache_max_size");
+                let all = settings::external_access_enabled(&self.home.settings.read(), &self.settings);
+                Arc::new(move || {
+                    // the settings as they are now: the pool has those of the last query that ran
+                    configure_remote_block_cache(&db.buffer_pool, directory.clone(), max_size.clone());
+                    // the folder may be shared with other databases, whose files a client without external access
+                    // is not told of: only those it has attached
+                    let attached = |url: &str| {
+                        let is = |database: &DatabaseInstance| {
+                            database
+                                .file
+                                .as_ref()
+                                .is_some_and(|file| file.path.to_string_lossy() == url)
+                        };
+                        is(&db) || db.attached.read().values().any(|database| is(database))
+                    };
+                    db.buffer_pool
+                        .remote_block_cache()
+                        .files()
+                        .into_iter()
+                        .filter(|file| all || attached(&file.url))
+                        .map(|file| pintaildb_core::planner::binder::RemoteBlockCacheRow {
+                            path: file.url,
+                            etag: file.etag,
+                            file_size: file.size,
+                            blocks: file.blocks,
+                            block_bytes: file.block_bytes,
+                            log_bytes: file.log_bytes,
+                            last_used: file.last_used,
+                            directory: file.folder.to_string_lossy().into_owned(),
+                        })
                         .collect()
                 })
             }),
@@ -6907,7 +7139,9 @@ impl ClientContext {
         let mut logical_optimized = explain::logical_tree(&plan, Some(&estimate), true);
         pintaildb_core::execution::join_filter::note_probe_estimates(&plan);
         let asof_plans = self.asof_plans(&plan);
-        let distributed = pintaildb_core::execution::distributed_planning();
+        use pintaildb_core::execution::exchange::workers::with_workers;
+        let workers = self.workers.clone();
+        let distributed = with_workers(workers.clone(), pintaildb_core::execution::distributed_planning);
         if distributed {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
         }
@@ -6916,7 +7150,7 @@ impl ClientContext {
         pintaildb_core::execution::check_plan(&plan)?;
         // a choice of an earlier plan is not this one's
         pintaildb_core::optimizer::distribute_cost::take_last_choice();
-        let plan = pintaildb_core::execution::prepare_plan(plan);
+        let plan = with_workers(workers, || pintaildb_core::execution::prepare_plan(plan));
         // with forced exchanges or the cost model the optimized plan shows the exchanges and split scans the
         // distributed planner placed, and the cost model's choice above them
         if distributed {
@@ -8103,7 +8337,11 @@ impl ClientContext {
         let asof_plans = self.asof_plans(&plan);
         let binding_start = profiling.map(|_| std::time::Instant::now());
         // the distributed planner's pass plans after the bindings are resolved, from the estimates of before
-        if pintaildb_core::execution::distributed_planning() {
+        let workers = self.workers.clone();
+        if pintaildb_core::execution::exchange::workers::with_workers(
+            workers.clone(),
+            pintaildb_core::execution::distributed_planning,
+        ) {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
         }
         resolve_column_bindings(&mut plan)?;
@@ -8130,7 +8368,7 @@ impl ClientContext {
             plan
         };
         let creating = profiling.map(|_| std::time::Instant::now());
-        let plan = create_plan(plan);
+        let plan = pintaildb_core::execution::exchange::workers::with_workers(workers, || create_plan(plan));
         let physical = profiling.map(|_| std::time::Instant::now());
         // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved
         let physical_steps = match (binding_start, bound_columns, creating, physical) {

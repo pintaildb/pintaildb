@@ -90,6 +90,8 @@ pub struct BufferPool {
     caches: Mutex<Vec<Weak<dyn EvictableCache>>>,
     /// `DatabaseInstance::GetExternalFileCache`: made when it is first asked for
     external_file_cache: std::sync::OnceLock<Arc<ExternalFileCache>>,
+    /// the disk cache of remote databases' blocks (`remote_block_cache_directory`)
+    remote_block_cache: Arc<super::remote_block_cache::RemoteBlockCache>,
     /// `temp_directory`, where it is set: without one, nothing can be offloaded
     temporary_directory: RwLock<Option<PathBuf>>,
     /// `GetTemporaryMemoryManager`: what each operator may hold before it spills
@@ -149,6 +151,7 @@ impl BufferPool {
             clock: AtomicU64::new(0),
             caches: Mutex::default(),
             external_file_cache: std::sync::OnceLock::new(),
+            remote_block_cache: super::remote_block_cache::RemoteBlockCache::new(),
             temporary_directory: RwLock::default(),
             temporary_memory: Arc::default(),
             connections: AtomicUsize::new(1),
@@ -233,6 +236,12 @@ impl BufferPool {
         "\nDatabase is launched in in-memory mode and no temporary directory is specified.\nUnused blocks cannot be \
          offloaded to disk.\n\nLaunch the database with a persistent storage back-end\nOr set SET \
          temp_directory='/path/to/tmp.tmp'"
+    }
+
+    /// The disk cache of the blocks of the instance's remote databases, which `remote_block_cache_directory` and
+    /// `remote_block_cache_max_size` configure.
+    pub fn remote_block_cache(&self) -> Arc<super::remote_block_cache::RemoteBlockCache> {
+        self.remote_block_cache.clone()
     }
 
     /// `ExternalFileCache::Get`: the external file cache of the instance.

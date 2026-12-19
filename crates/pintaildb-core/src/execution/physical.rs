@@ -366,7 +366,10 @@ struct TableScanState {
     remaining: usize,
     /// per row group, whether its rows can pass the filter
     groups: Vec<bool>,
-    /// Reads the table from its file, if its rows are still there.
+    /// The rows as they were when the scan started, if they are in a file: what the statement appends meanwhile
+    /// (`INSERT INTO t FROM t`) adds row groups to those `TableCatalogEntry::source` gives.
+    source: Option<Arc<dyn TableSource>>,
+    /// Reads the table from `source`.
     cursor: Option<FileScan>,
     /// How far an index scan got in `index_rows`.
     next_index_row: usize,
@@ -457,7 +460,6 @@ impl PhysicalTableScan {
         first_row: usize,
         count: usize,
     ) -> Option<crate::catalog::ColumnZone> {
-        let vector = first_row / STANDARD_VECTOR_SIZE;
         let fields: &[(usize, crate::planner::logical::PushedExtract)] =
             self.vector_fields().map_or(&[], |(_, fields)| fields);
         let cache = self.vector_zones.get_or_init(|| {
@@ -469,7 +471,7 @@ impl PhysicalTableScan {
             let zones = cache
                 .get(index)?
                 .get_or_init(|| super::zone_map::vector_zones_of(&self.table, *column, Some(extract)));
-            return zones.get(vector).filter(|zone| !zone.unknown).cloned();
+            return super::zone_map::zone_of_rows(zones, first_row, count).map(Cow::into_owned);
         }
         match *self.column_ids.get(index)? {
             COLUMN_IDENTIFIER_ROW_ID => Some(crate::catalog::ColumnZone {
@@ -485,7 +487,7 @@ impl PhysicalTableScan {
                 let zones = cache
                     .get(index)?
                     .get_or_init(|| super::zone_map::vector_zones_of(&self.table, column, extract));
-                zones.get(vector).filter(|zone| !zone.unknown).cloned()
+                super::zone_map::zone_of_rows(zones, first_row, count).map(Cow::into_owned)
             }
         }
     }
@@ -540,9 +542,8 @@ impl PhysicalTableScan {
             Some((op, column, constant)) => {
                 let zone = self
                     .column_zones(column)
-                    .and_then(|zones| zones.get(first_row / STANDARD_VECTOR_SIZE))
-                    .filter(|zone| !zone.unknown);
-                super::zone_map::zone_comparison_fails(op, zone, constant)
+                    .and_then(|zones| super::zone_map::zone_of_rows(zones, first_row, count));
+                super::zone_map::zone_comparison_fails(op, zone.as_deref(), constant)
             }
             None => super::zone_map::never_true(&zone, passes),
         })
@@ -877,7 +878,7 @@ impl PhysicalTableScan {
     fn parallel_file_source(&self, source: Arc<dyn TableSource>) -> Option<(SharedSourceState, usize)> {
         let group_rows = self.table.row_group_size();
         let groups = source.group_count();
-        let rows = self.table.row_count();
+        let rows = source.row_count();
         if groups == 0 || rows < MIN_PARALLEL_ROWS {
             return None;
         }
@@ -1130,9 +1131,12 @@ fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
 
 impl PhysicalTableScan {
     /// The chunks of the next row group a filtered scan reads (of those before `rows`, that the zone maps and a
-    /// top N leave), into `emit`; `false` once no group is left.
+    /// top N leave), into `emit`; `false` once no group is left. `source` is the table's as the scan started, whose
+    /// groups start at `starts`.
+    #[allow(clippy::too_many_arguments, reason = "the parts of the state of a scan")]
     fn next_filtered_group(
         &self,
+        source: &dyn TableSource,
         next_group: &mut usize,
         starts: &[usize],
         rows: usize,
@@ -1140,9 +1144,8 @@ impl PhysicalTableScan {
         ids: &RowIds,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<bool> {
-        let source = self.table.source().expect("a filtered scan reads a file");
         let group_rows = self.table.row_group_size();
-        let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(&*source, group_rows);
+        let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(source, group_rows);
         loop {
             if *next_group >= source.group_count() {
                 return Ok(false);
@@ -1157,7 +1160,7 @@ impl PhysicalTableScan {
                 continue;
             }
             let group_rows = source.group_rows(group).min(rows - first_row);
-            self.scan_group_filtered(&*source, group, first_row, group_rows, 0..group_rows, ids, emit)?;
+            self.scan_group_filtered(source, group, first_row, group_rows, 0..group_rows, ids, emit)?;
             return Ok(true);
         }
     }
@@ -1919,9 +1922,12 @@ impl PhysicalOperator for PhysicalTableScan {
     /// (so that `INSERT INTO t FROM t` ends): the next chunk and how many rows remain.
     fn source_state(&self) -> SourceState {
         self.rows_read.store(0, std::sync::atomic::Ordering::Relaxed);
-        let remaining = self.table.row_count();
-        let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), remaining);
         let source = self.table.source();
+        let remaining = match &source {
+            Some(source) => source.row_count(),
+            None => self.table.row_count(),
+        };
+        let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), remaining);
         // the VARIANT fields are read by row group, where the chunks are those of the file's groups
         let group_rows = self.table.row_group_size();
         let group_aligned = source.as_ref().is_some_and(|source| {
@@ -1942,8 +1948,9 @@ impl PhysicalOperator for PhysicalTableScan {
         let ids = self.table.row_ids(remaining);
         // a filter on a table in its file is applied while its row groups are read
         let filtered = source
+            .as_ref()
             .filter(|_| self.filter.is_some() && self.index_rows.is_none())
-            .map(|source| (0, group_starts(&*source), std::collections::VecDeque::new()));
+            .map(|source| (0, group_starts(&**source), std::collections::VecDeque::new()));
         // `TableScanState::Initialize`: a seeded sample seeds the scan's engine, and a sample of rows
         // starts at a random phase of its own engine
         let sampling = self.sample.as_ref().map(|sample| {
@@ -1961,6 +1968,7 @@ impl PhysicalOperator for PhysicalTableScan {
             next: 0,
             remaining,
             groups,
+            source,
             cursor,
             next_index_row: 0,
             filtered,
@@ -1994,6 +2002,7 @@ impl PhysicalOperator for PhysicalTableScan {
             ids,
             remaining,
             groups,
+            source,
             filtered,
             ..
         } = state.downcast_mut().expect("table scan state");
@@ -2004,7 +2013,8 @@ impl PhysicalOperator for PhysicalTableScan {
                 return Some(Err(error));
             }
         }
-        Some(self.next_filtered_group(next_group, starts, *remaining, groups, ids, emit))
+        let source = source.as_deref().expect("a filtered scan reads a file");
+        Some(self.next_filtered_group(source, next_group, starts, *remaining, groups, ids, emit))
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let TableScanState {
@@ -2012,6 +2022,7 @@ impl PhysicalOperator for PhysicalTableScan {
             next,
             remaining,
             groups,
+            source,
             cursor,
             next_index_row,
             filtered,
@@ -2025,14 +2036,16 @@ impl PhysicalOperator for PhysicalTableScan {
             return self.next_index_chunk(rows, next_index_row);
         }
         if let Some((next_group, starts, pending)) = filtered {
+            let source = source.as_deref().expect("a filtered scan reads a file");
             loop {
                 if let Some(chunk) = pending.pop_front() {
                     return Ok(Some(chunk));
                 }
-                let more = self.next_filtered_group(next_group, starts, *remaining, groups, ids, &mut |chunk| {
-                    pending.push_back(chunk);
-                    Ok(())
-                })?;
+                let more =
+                    self.next_filtered_group(source, next_group, starts, *remaining, groups, ids, &mut |chunk| {
+                        pending.push_back(chunk);
+                        Ok(())
+                    })?;
                 if !more {
                     return Ok(None);
                 }
@@ -2105,9 +2118,9 @@ impl PhysicalOperator for PhysicalTableScan {
                 let per_group = self.table.chunks_per_row_group();
                 let group = index / per_group;
                 if field_group.as_ref().is_none_or(|(at, _)| *at != group) {
-                    let source = self.table.source().expect("a scan of a file");
+                    let source = source.as_deref().expect("a scan of a file");
                     let rows = source.group_rows(group);
-                    *field_group = Some((group, self.group_fields(&*source, group, fields, rows)?));
+                    *field_group = Some((group, self.group_fields(source, group, fields, rows)?));
                 }
                 let (_, group_fields) = field_group.as_ref().expect("just set");
                 let local = (index % per_group) * STANDARD_VECTOR_SIZE;
@@ -2122,13 +2135,10 @@ impl PhysicalOperator for PhysicalTableScan {
             } else if count < chunk.len() {
                 result.slice(&SelectionVector::from_vec((0..count as u32).collect()), count);
             }
-            let source = cursor
-                .as_ref()
-                .and_then(|_| self.table.source())
-                .filter(|_| *group_aligned);
             let group = source
-                .as_ref()
-                .map(|source| (&**source, index / self.table.chunks_per_row_group()));
+                .as_deref()
+                .filter(|_| *group_aligned)
+                .map(|source| (source, index / self.table.chunks_per_row_group()));
             match self.finish_chunk_with(result, fields, group)? {
                 Some(result) => return Ok(Some(result)),
                 None => continue,
@@ -5966,7 +5976,7 @@ impl PhysicalAggregate {
         let table = state.table.as_ref()?;
         let groups = table.len();
         // groups in order ([`GroupTable::take_ordered`]) go to runs, which are not looked up again
-        if groups == 0 || table.hashes().len() != groups {
+        if groups == 0 || table.has_ordered() || table.hashes().len() != groups {
             return None;
         }
         let seen = state.seen_groups.get_or_insert_with(Default::default);

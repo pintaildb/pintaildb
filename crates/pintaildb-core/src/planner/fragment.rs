@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 /// What a fragment starts with, and the version of its layout: a reader refuses any other.
 const MAGIC: &[u8; 4] = b"PTLF";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 
 /// The start of the message of an error for what a fragment cannot hold.
 pub const UNSUPPORTED: &str = "fragment serialization does not support";
@@ -44,6 +44,8 @@ pub type TableLookup = Arc<dyn Fn(&str, &str, &str) -> Result<Arc<TableCatalogEn
 struct Writing {
     /// the id of each shared collection written so far, by its address
     shared: HashMap<usize, u32>,
+    /// of each shared collection, by its address: how often it was written, and how many hold it
+    held: HashMap<usize, (usize, usize)>,
     /// the functions, by address, that binding their name again with their children gives back ([`rebind`])
     rebindable: std::collections::HashSet<usize>,
 }
@@ -166,10 +168,40 @@ mod erased {
 /// The fragment of `plan`. An error whose message starts with [`UNSUPPORTED`] is a plan the format cannot hold yet;
 /// [`is_unsupported`] tells.
 pub fn write_fragment(plan: &LogicalOperator) -> Result<Vec<u8>> {
+    write_with(MAGIC, plan, plan)
+}
+
+/// `value` after `magic` and the version of the layout, where `plan` is the plan it holds, which an error names the
+/// part of that has no form.
+pub(crate) fn write_with<T: Serialize>(magic: &[u8; 4], value: &T, plan: &LogicalOperator) -> Result<Vec<u8>> {
+    write_with_shared(magic, value, plan).map(|(bytes, _)| bytes)
+}
+
+/// Of a collection of rows that operators share ([`shared_rows`]), written by [`write_with_shared`]: its address, how
+/// often it was written, and how many hold it.
+pub(crate) type SharedRows = (usize, usize, usize);
+
+/// [`write_with`], and the collections of rows it wrote that operators share.
+pub(crate) fn write_with_shared<T: Serialize>(
+    magic: &[u8; 4],
+    value: &T,
+    plan: &LogicalOperator,
+) -> Result<(Vec<u8>, Vec<SharedRows>)> {
     take_reason();
-    let body = {
+    let (body, shared) = {
         let _scope = Scope::enter(&WRITING, Writing::default());
-        postcard::to_allocvec(plan)
+        let body = postcard::to_allocvec(value);
+        let shared = WRITING.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|writing| {
+                    let held = writing.held.iter();
+                    held.map(|(&address, &(written, holders))| (address, written, holders))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+        (body, shared)
     };
     let body = match body {
         Ok(body) => body,
@@ -182,10 +214,10 @@ pub fn write_fragment(plan: &LogicalOperator) -> Result<Vec<u8>> {
             return Err(Error::new(ErrorKind::InvalidInput, reason));
         }
     };
-    let mut bytes = MAGIC.to_vec();
+    let mut bytes = magic.to_vec();
     bytes.extend_from_slice(&VERSION.to_le_bytes());
     bytes.extend_from_slice(&body);
-    Ok(bytes)
+    Ok((bytes, shared))
 }
 
 /// Whether `error`, from [`write_fragment`], is a plan the format cannot hold yet.
@@ -195,17 +227,27 @@ pub fn is_unsupported(error: &Error) -> bool {
 
 /// The plan of a fragment that [`write_fragment`] wrote, with its tables from `tables`.
 pub fn read_fragment(bytes: &[u8], tables: TableLookup) -> Result<LogicalOperator> {
+    read_with(MAGIC, "plan fragment", bytes, tables)
+}
+
+/// What [`write_with`] wrote after `magic`: `what` names it in errors.
+pub(crate) fn read_with<T: serde::de::DeserializeOwned>(
+    magic: &[u8; 4],
+    what: &str,
+    bytes: &[u8],
+    tables: TableLookup,
+) -> Result<T> {
     let invalid = |message: String| Error::new(ErrorKind::Serialization, message);
     let body = bytes
-        .strip_prefix(MAGIC.as_slice())
-        .ok_or_else(|| invalid("not a plan fragment".to_string()))?;
+        .strip_prefix(magic.as_slice())
+        .ok_or_else(|| invalid(format!("not a {what}")))?;
     let (version, body) = body
         .split_first_chunk::<4>()
-        .ok_or_else(|| invalid("a plan fragment without a version".to_string()))?;
+        .ok_or_else(|| invalid(format!("a {what} without a version")))?;
     let version = u32::from_le_bytes(*version);
     if version != VERSION {
         return Err(invalid(format!(
-            "a plan fragment of version {version}, where this build reads {VERSION}"
+            "a {what} of version {version}, where this build reads {VERSION}"
         )));
     }
     take_reason();
@@ -217,19 +259,16 @@ pub fn read_fragment(bytes: &[u8], tables: TableLookup) -> Result<LogicalOperato
                 shared: HashMap::new(),
             },
         );
-        postcard::take_from_bytes::<LogicalOperator>(body)
+        postcard::take_from_bytes::<T>(body)
     };
-    let (plan, rest) = read.map_err(|error| {
+    let (value, rest) = read.map_err(|error| {
         let reason = take_reason().unwrap_or_else(|| error.to_string());
-        invalid(format!("could not read the fragment: {reason}"))
+        invalid(format!("could not read the {what}: {reason}"))
     })?;
     if !rest.is_empty() {
-        return Err(invalid(format!(
-            "a plan fragment with {} bytes after its plan",
-            rest.len()
-        )));
+        return Err(invalid(format!("a {what} with {} bytes after its plan", rest.len())));
     }
-    Ok(plan)
+    Ok(value)
 }
 
 /// A table, written by catalog, schema and name and found by the reader's [`TableLookup`].
@@ -263,6 +302,7 @@ pub mod shared_rows {
             .with(|cell| {
                 let mut writing = cell.borrow_mut();
                 let writing = writing.as_mut()?;
+                writing.held.entry(address).or_insert((0, Arc::strong_count(rows))).0 += 1;
                 let next = writing.shared.len() as u32;
                 let id = *writing.shared.entry(address).or_insert(next);
                 Some((id, id == next))
@@ -299,6 +339,58 @@ pub mod shared_rows {
 
 /// What a variant that is never written reads (`#[serde(skip_serializing)]`, which, unlike `skip`, keeps the
 /// indices of the other variants the same for writing and reading): an error, as nothing writes it.
+/// The place of a placeholder exchange ([`crate::planner::logical::ExchangeSource`]) that is not bound to a transport
+/// yet: that of one read from a fragment, until its worker binds it.
+pub fn unbound_location() -> Arc<dyn std::any::Any + Send + Sync> {
+    Arc::new(Unbound)
+}
+
+/// See [`unbound_location`].
+struct Unbound;
+
+/// A placeholder exchange: which exchange and partition it reads, and the columns of its rows. Where it is, which only
+/// one process knows, is not written. An exchange that is no placeholder is not written: only the cut of a plan into
+/// fragments ([`crate::planner::envelope`]) makes the placeholders a fragment reads.
+pub mod placeholder {
+    use super::*;
+    use crate::planner::expression::ColumnBinding;
+    use crate::planner::logical::ExchangeSource;
+
+    #[derive(Serialize, Deserialize)]
+    struct Form {
+        exchange: u32,
+        partition: usize,
+        types: Vec<LogicalType>,
+        bindings: Vec<ColumnBinding>,
+    }
+
+    pub fn serialize<S: Serializer>(source: &Option<ExchangeSource>, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let Some(source) = source else {
+            return Err(failed(format!(
+                "{UNSUPPORTED} an exchange that is not cut into fragments"
+            )));
+        };
+        Form {
+            exchange: source.exchange,
+            partition: source.partition,
+            types: source.types.clone(),
+            bindings: source.bindings.clone(),
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<ExchangeSource>, D::Error> {
+        let form = Form::deserialize(d)?;
+        Ok(Some(ExchangeSource {
+            exchange: form.exchange,
+            partition: form.partition,
+            types: form.types,
+            bindings: form.bindings,
+            location: unbound_location(),
+        }))
+    }
+}
+
 pub fn never<'de, T, D: Deserializer<'de>>(_: D) -> std::result::Result<T, D::Error> {
     Err(failed_read::<D::Error>("a variant that fragments never hold"))
 }
@@ -699,6 +791,8 @@ pub const VERIFY_LOG_VARIABLE: &str = "PINTAILDB_VERIFY_FRAGMENTS_LOG";
 thread_local! {
     /// [`with_verification`] on this thread
     static VERIFYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`without_verification`] on this thread
+    static SUSPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// what [`round_trip`] made of the plans of this thread: how many it read back, and how many it could not write
     static COUNTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -706,8 +800,18 @@ thread_local! {
 /// Whether [`VERIFY_VARIABLE`] is set, or this thread is in [`with_verification`].
 pub fn verify_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    VERIFYING.with(std::cell::Cell::get)
-        || *ON.get_or_init(|| std::env::var(VERIFY_VARIABLE).is_ok_and(|v| !v.is_empty() && v != "0"))
+    !SUSPENDED.with(std::cell::Cell::get)
+        && (VERIFYING.with(std::cell::Cell::get)
+            || *ON.get_or_init(|| std::env::var(VERIFY_VARIABLE).is_ok_and(|v| !v.is_empty() && v != "0")))
+}
+
+/// `f` with verification off on this thread, as it is for the physical plans of fragments: a cut nested in one
+/// (`planner::envelope`) is part of a plan that was verified, or not, as a whole.
+pub fn without_verification<R>(f: impl FnOnce() -> R) -> R {
+    let before = SUSPENDED.with(|v| v.replace(true));
+    let result = f();
+    SUSPENDED.with(|v| v.set(before));
+    result
 }
 
 /// Runs `f` with [`round_trip`] on for the plans this thread runs, as [`VERIFY_VARIABLE`] turns it on for all.
@@ -724,9 +828,9 @@ pub fn take_counts() -> (u64, u64) {
 }
 
 /// What [`round_trip`] made of a plan.
-pub enum RoundTrip {
+pub enum RoundTrip<T = LogicalOperator> {
     /// the plan read back from its fragment, which writes the same bytes again
-    Read(Box<LogicalOperator>),
+    Read(Box<T>),
     /// a plan the format cannot hold yet, and why
     Unsupported(String),
 }
@@ -734,7 +838,24 @@ pub enum RoundTrip {
 /// Writes `plan` as a fragment, reads it back with `tables`, and checks that what it read writes the same bytes: the
 /// check of the format that [`VERIFY_VARIABLE`] runs on every plan, which then runs the plan it read.
 pub fn round_trip(plan: &LogicalOperator, tables: TableLookup) -> Result<RoundTrip> {
-    let bytes = match write_fragment(plan) {
+    round_trip_with(
+        plan,
+        || write_fragment(plan),
+        |bytes| read_fragment(bytes, tables.clone()),
+        write_fragment,
+    )
+}
+
+/// [`round_trip`] of what holds `plan`: `write` writes it, `read` reads it back (with the plan it holds), and
+/// `write_again` writes what was read, which must give the same bytes. The caches of the scans of `plan` go to those
+/// of the plan read back.
+pub(crate) fn round_trip_with<T: HoldsPlan>(
+    plan: &LogicalOperator,
+    write: impl FnOnce() -> Result<Vec<u8>>,
+    read: impl FnOnce(&[u8]) -> Result<T>,
+    write_again: impl FnOnce(&T) -> Result<Vec<u8>>,
+) -> Result<RoundTrip<T>> {
+    let bytes = match write() {
         Ok(bytes) => bytes,
         Err(error) if is_unsupported(&error) => {
             not_written(&error.message);
@@ -742,8 +863,8 @@ pub fn round_trip(plan: &LogicalOperator, tables: TableLookup) -> Result<RoundTr
         }
         Err(error) => return Err(error),
     };
-    let read = read_fragment(&bytes, tables)?;
-    let again = write_fragment(&read)?;
+    let mut value = read(&bytes)?;
+    let again = write_again(&value)?;
     if again != bytes {
         return Err(Error::new(
             ErrorKind::Internal,
@@ -756,9 +877,19 @@ pub fn round_trip(plan: &LogicalOperator, tables: TableLookup) -> Result<RoundTr
     }
     COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
     note("ok");
-    let mut read = read;
-    carry_caches(plan, &mut read);
-    Ok(RoundTrip::Read(Box::new(read)))
+    carry_caches(plan, value.plan_mut());
+    Ok(RoundTrip::Read(Box::new(value)))
+}
+
+/// What holds a plan: a plan, or the envelope of a fragment.
+pub(crate) trait HoldsPlan {
+    fn plan_mut(&mut self) -> &mut LogicalOperator;
+}
+
+impl HoldsPlan for LogicalOperator {
+    fn plan_mut(&mut self) -> &mut LogicalOperator {
+        self
+    }
 }
 
 /// Gives the scans of `read`, the plan read back from the fragment of `plan`, the caches of those of `plan`: what a

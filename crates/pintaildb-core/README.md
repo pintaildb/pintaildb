@@ -152,6 +152,7 @@ Every source file, by module.
 | `execution/exchange/operators.rs` | `PhysicalExchangeSink` (hash, broadcast, gather; pauses parallel workers at morsel ends when full) and `PhysicalExchangeSource`. |
 | `execution/exchange/forced.rs` | Forced exchanges, a test mode (`PINTAILDB_FORCE_EXCHANGE=N`): the frame encoding and byte cap of their exchanges. |
 | `execution/exchange/plan.rs` | The physical plan of logical exchanges: each gather and the regions below it as fragments that each write one exchange, placeholder exchanges bound to the in-memory transport, run by `PhysicalFragmentGather`; `PhysicalScanSplit`, one partition's share of a split scan. |
+| `execution/exchange/workers.rs` | Workers that run the fragments of a query from envelope bytes: `Workers` (what a coordinator sends to), `with_workers`, `Worker::run_envelope` (check, read against its own catalog, run with its own context), `LocalWorkers` (workers in this process; `PINTAILDB_WORKERS`). |
 | `execution/exchange/tests.rs` | Unit tests of the exchange protocol and operators. |
 | `execution/external_sort.rs` | `SortRows`: the rows of an ORDER BY, gathered on several threads, sorted in memory or, beyond `memory_limit`, in runs that go to temporary files and are merged stably. |
 | `execution/file_system.rs` | Globbing and whole or ranged file reads through the statement's virtual file system: `FileReader`, `StatementFiles`, `file_stats`, `~`/`file:` paths, `file_search_path`, compressed files. |
@@ -334,6 +335,7 @@ Every source file, by module.
 | `planner/collation.rs` | Collations (`nocase`, `noaccent`, `nfc`, ICU): `push_collation`, `apply_collations`, `CollationType`. |
 | `planner/column_binding_resolver.rs` | `resolve_column_bindings`: column bindings into positions in each operator's input chunk. |
 | `planner/delim_join_cte.rs` | `rewrite_delim_joins`: a flattened subquery's duplicate-eliminated join as materialized CTEs. |
+| `planner/envelope.rs` | Envelopes of plan fragments: `cut` cuts the plan below a gather at its exchanges into copies of fragments, each with the contract of the exchange it writes and the build that wrote it; `Capabilities::check` refuses one of another build; `verify_cut` round-trips a cut. |
 | `planner/fragment.rs` | Plan fragments in their native format: `write_fragment` and `read_fragment` (serde, postcard), with tables found by name, scalar functions by their overload or bound again from their children, and shared rows by id; `round_trip` checks a plan against its fragment (`PINTAILDB_VERIFY_FRAGMENTS`). |
 | `planner/sql_export.rs` | `export_plan`, `export_query`: `EXPLAIN (SQL)`, SQL that computes what an optimized plan computes. |
 | `planner/statement_names.rs` | `for_each_table_name`, `referenced_names`, `body_dependencies`: the table names a parsed statement refers to. |

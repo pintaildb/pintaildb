@@ -2176,6 +2176,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pintaildb-cluster"
+version = "0.1.3"
+dependencies = [
+ "arrow-flight",
+ "bytes",
+ "futures",
+ "parking_lot 0.13.0",
+ "pintaildb-common",
+ "pintaildb-core",
+ "pintaildb-httpfs",
+ "pintaildb-main",
+ "postcard",
+ "prost",
+ "tokio",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "pintaildb-common"
 version = "0.1.3"
 dependencies = [
@@ -2429,6 +2448,8 @@ dependencies = [
  "hyper-util",
  "pgwire",
  "pintaildb",
+ "pintaildb-azure",
+ "pintaildb-cluster",
  "pintaildb-common",
  "pintaildb-core",
  "pintaildb-httpfs",
