@@ -5309,12 +5309,12 @@ impl AggregateFunction {
                 *n += count as i64;
                 Ok(true)
             }
-            // numbers, dates, times and booleans: the best row of the vector, then a key of it alone
+            // numbers, dates, times, intervals and booleans: the best row of the vector, then a key of it alone
             (Min | Max, Some(input), state @ AggregateState::Extreme(_))
                 if ordered_as_stored(input.logical_type())
                     || matches!(
                         input.logical_type().id(),
-                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean
+                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean | LogicalTypeId::Interval
                     ) =>
             {
                 let row = match input.logical_type().physical_type() {
@@ -5331,6 +5331,7 @@ impl AggregateFunction {
                     PhysicalType::Float => self.extreme_row::<f32>(input, count),
                     PhysicalType::Double => self.extreme_row::<f64>(input, count),
                     PhysicalType::Bool => self.extreme_row::<bool>(input, count),
+                    PhysicalType::Interval => self.extreme_interval(input, count),
                     _ => return Ok(false),
                 };
                 if let Some(row) = row {
@@ -5593,6 +5594,25 @@ impl AggregateFunction {
         best.map(|(row, _)| row)
     }
 
+    /// [`Self::extreme_row`] of intervals, whose parts are carried into one another once a row to be compared.
+    fn extreme_interval(&self, input: &Vector, count: usize) -> Option<usize> {
+        let least = self.kind == AggregateKind::Min;
+        let u = input.to_unified(count);
+        let data = u.data::<pintaildb_common::types::Interval>();
+        let mut best: Option<(usize, (i64, i64, i64))> = None;
+        for row in 0..count {
+            let index = u.sel.get(row);
+            if !u.validity.is_valid(index) {
+                continue;
+            }
+            let value = data[index].normalize();
+            if best.is_none_or(|(_, have)| if least { value < have } else { value > have }) {
+                best = Some((row, value));
+            }
+        }
+        best.map(|(row, _)| row)
+    }
+
     /// [`Self::update`] of every row of `input` into the state of its group, from the rows of the chunk in the
     /// order of their groups (`UpdateStatesClustered`): counts, and the sums of integers of 64 bits or fewer without
     /// NULLs. False, with `states` untouched, for the others and where a total would overflow, which then take their
@@ -5827,12 +5847,12 @@ impl AggregateFunction {
                     other => unreachable!("{other:?} is not ordered as stored"),
                 }
             }
-            // and floating point numbers and booleans, by the order of their keys
+            // and floating point numbers, booleans and intervals, by the order of their keys
             Min | Max
                 if keys.is_none()
                     && matches!(
                         input.logical_type().id(),
-                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean
+                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean | LogicalTypeId::Interval
                     )
                     && states.len() <= LOCAL_SUM_GROUPS
                     && rows.len() >= states.len() =>
@@ -5841,7 +5861,10 @@ impl AggregateFunction {
                     PhysicalType::Float => self.update_extreme_native::<f32>(input, count, rows, states)?,
                     PhysicalType::Double => self.update_extreme_native::<f64>(input, count, rows, states)?,
                     PhysicalType::Bool => self.update_extreme_native::<bool>(input, count, rows, states)?,
-                    other => unreachable!("{other:?} is not a float or a boolean"),
+                    PhysicalType::Interval => {
+                        self.update_extreme_native::<pintaildb_common::types::Interval>(input, count, rows, states)?;
+                    }
+                    other => unreachable!("{other:?} is not a float, a boolean or an interval"),
                 }
             }
             Min | Max => {

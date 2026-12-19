@@ -148,3 +148,37 @@ fn the_ends_of_the_types_hold() {
         assert!(error.contains(expected), "{sql}: {error}");
     }
 }
+
+/// `min` and `max` of intervals take the first of those that are the same length of time, however it is written, over
+/// all rows, for few groups and for many, where each group keeps its own.
+#[test]
+fn the_least_and_greatest_intervals() {
+    let mut connection = connect();
+    connection
+        .query(
+            "CREATE TABLE v AS SELECT i, to_days(d::INT) + to_months(m::INT) - to_seconds(s) AS v, \
+             (d + m * 30) * 86400 - s AS length FROM (SELECT i, CASE WHEN i % 11 <> 0 THEN (i * 7919) % 5003 END AS d, \
+             (i * 31) % 17 - 8 AS m, (i * 104729) % 9999991 AS s FROM range(20000) r(i))",
+        )
+        .unwrap();
+    for groups in [1, 7, 6000] {
+        // the length of an interval in seconds, with months of 30 days
+        let sql = format!(
+            "SELECT count(*) FROM (SELECT min(v) AS least, max(v) AS most, min(length) AS l, max(length) AS m \
+             FROM (SELECT i % {groups} AS g, v, length FROM v) GROUP BY g) \
+             WHERE least IS DISTINCT FROM to_seconds(l) OR most IS DISTINCT FROM to_seconds(m)"
+        );
+        assert_eq!(one(&mut connection, &sql), "0", "{sql}");
+    }
+    let sql = "SELECT (min(v) = (SELECT v FROM v WHERE v IS NOT NULL ORDER BY v LIMIT 1)) AND \
+               (max(v) = (SELECT v FROM v WHERE v IS NOT NULL ORDER BY v DESC LIMIT 1)) FROM v";
+    assert_eq!(one(&mut connection, sql), "true");
+    assert_eq!(one(&mut connection, "SELECT max(v) FROM v WHERE i % 11 = 0"), "NULL");
+    // 1 month, 30 days and 720 hours are equal: the first is kept
+    let sql = "SELECT max(v) FROM (VALUES (INTERVAL 30 DAY), (INTERVAL 1 MONTH), (INTERVAL 720 HOUR)) t(v)";
+    assert_eq!(one(&mut connection, sql), "30 days");
+    // a difference whose microseconds do not fit 64 bits: 1449 times 400 years, and a day
+    let sql = "SELECT max(ts - '290000-01-01'::TIMESTAMP) FROM (SELECT '289601-01-01 (BC)'::TIMESTAMP + to_days(i::INT) \
+               AS ts FROM range(2) r(i))";
+    assert_eq!(one(&mut connection, sql), "-211694552 days");
+}

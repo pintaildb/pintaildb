@@ -2026,7 +2026,17 @@ fn infinite_difference() -> Error {
 }
 
 /// `Interval::GetDifference` of two finite timestamps in microseconds.
+#[inline]
 fn timestamp_difference(left: i64, right: i64) -> Result<Interval> {
+    if let Some(micros) = left.checked_sub(right)
+        && let Ok(days) = i32::try_from(micros / MICROS_PER_DAY)
+    {
+        return Ok(Interval {
+            months: 0,
+            days,
+            micros: micros % MICROS_PER_DAY,
+        });
+    }
     // the days between two finite timestamps always fit, even when their microseconds do not
     let difference = i128::from(left) - i128::from(right);
     let per_day = i128::from(MICROS_PER_DAY);
