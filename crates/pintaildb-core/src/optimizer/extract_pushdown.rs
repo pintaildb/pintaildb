@@ -237,18 +237,13 @@ fn leads_into(prefix: &Path, path: &Path) -> bool {
 }
 
 /// Plans with operators that hold bindings or expressions other than those of `expressions_mut` and the
-/// join conditions are left as they are.
+/// join conditions are left as they are. An INSERT and an UPDATE read their child's columns by position, so as a
+/// whole, and the expressions of an ON CONFLICT read rows of the table: the query below is free to read fields. A
+/// DELETE and a MERGE INTO read their child through expressions, as a projection does.
 fn supported(op: &LogicalOperator) -> bool {
     let own = !matches!(
         op.kind,
-        K::MatchRecognize { .. }
-            | K::ExceptIntersect { .. }
-            | K::EmptyResult { .. }
-            | K::LateralJoin { .. }
-            | K::Insert { .. }
-            | K::Delete { .. }
-            | K::Update { .. }
-            | K::MergeInto { .. }
+        K::MatchRecognize { .. } | K::ExceptIntersect { .. } | K::EmptyResult { .. } | K::LateralJoin { .. }
     );
     own && op.children.iter().all(supported)
 }
@@ -305,7 +300,8 @@ fn read_by_position(
     uses: &mut HashMap<ColumnBinding, Uses>,
 ) {
     let reads = match op.kind {
-        K::Projection { .. } | K::Aggregate { .. } => false,
+        // a DELETE reads the row id, and a MERGE INTO what its actions do, through expressions
+        K::Projection { .. } | K::Aggregate { .. } | K::Delete { .. } | K::MergeInto { .. } => false,
         K::Filter { .. }
         | K::Order { .. }
         | K::TopN { .. }

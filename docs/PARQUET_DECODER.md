@@ -109,7 +109,8 @@ in the Snappy page reader); the rest of a page is decoded and dropped.
 
 ## Later phases
 
-1. TIMESTAMP and TIME of every unit, FIXED_LEN_BYTE_ARRAY decimals and UUIDs, BLOB.
+1. TIMESTAMP of milliseconds and nanoseconds and TIME of every unit (TIMESTAMP and TIMESTAMPTZ of microseconds are
+   read since phase 706), FIXED_LEN_BYTE_ARRAY decimals and UUIDs, BLOB.
 2. DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT.
 3. Page skipping (the page index's row ranges) in the native reader.
 4. Strings of plain pages shared with the page buffer rather than copied (`set_strs_shared` with the length
