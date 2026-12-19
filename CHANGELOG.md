@@ -106,6 +106,13 @@
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
+- ASOF joins run on all threads and compare typed keys. They kept the right side as single values, and looked up and
+  wrote one row at a time behind a lock: they now sort the right side by key on all threads and look up a chunk of
+  left rows at once. 5 million trades against 5 million quotes took 37 times as long as the C++ baseline on an x86
+  machine; on an M1 Pro with 8 threads it now takes 0.33 s against the baseline's 0.93 s (phase 747).
+- Joins on two inequalities (`p.t >= i.start AND p.t < i.stop`) compare integers instead of byte strings in their
+  index. 1 million points in 1 million intervals: 7.7 times the C++ baseline's time before, on the x86 machine;
+  1.2 times now, on the M1 Pro with 8 threads (phase 747).
 - Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
   left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
   (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or

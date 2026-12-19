@@ -7,6 +7,7 @@
 //! the calling thread.
 
 pub mod art;
+pub mod asof_join;
 pub mod asof_loop_join;
 pub mod catalog_scan;
 pub mod copy_batch;
@@ -1264,15 +1265,14 @@ fn physical_of(
             op,
             right,
             predicate,
-        } => Box::new(special_joins::PhysicalAsOfJoin {
+        } => Box::new(asof_join::PhysicalAsOfJoin::new(
             types,
             join_type,
             conditions,
-            inequality: (left, op, right),
+            (left, op, right),
             predicate,
             children,
-            build: Mutex::default(),
-        }),
+        )),
         LogicalOperatorKind::PositionalJoin => special_joins::positional_join(types, children),
         LogicalOperatorKind::MarkJoin {
             conditions, predicate, ..

@@ -1,13 +1,13 @@
-// Ported from cpp-baseline/src/execution/operator/join/{physical_asof_join,physical_positional_join}.cpp
+// Ported from cpp-baseline/src/execution/operator/join/physical_positional_join.cpp
 // and the MARK handling of physical_hash_join.cpp @ rust-port-baseline
 //
-//! The joins that are not about pairs of equal keys: ASOF, POSITIONAL and MARK. They keep the
-//! right side's rows. ASOF and MARK work row by row: the morsel-wise versions come with Phase 8.
+//! The joins that are not about pairs of equal keys: POSITIONAL and MARK (ASOF is in `asof_join`). They keep the
+//! right side's rows. MARK works row by row: the morsel-wise version comes with Phase 8.
 
 use super::expression_executor::execute;
 use super::join::PhysicalJoin;
 use super::physical::{
-    OperatorResult, OperatorState, PhysicalEmptyResult, PhysicalOperator, SourceState, check_buffered_rows, group_keys,
+    OperatorResult, OperatorState, PhysicalEmptyResult, PhysicalOperator, SourceState, check_buffered_rows,
 };
 use super::result_collection::{Gatherer, ResultCollection};
 use super::temporary::{Buffered, OperatorMemory};
@@ -15,219 +15,19 @@ use crate::execution::LocalSinkState;
 use crate::planner::expression::BoundExpr;
 use crate::planner::logical::JoinCondition;
 use parking_lot::Mutex;
+use pintaildb_common::Result;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{RowKeySet, create_row_keys};
 use pintaildb_common::types::LogicalType;
-use pintaildb_common::value::{Value, ValueData};
+use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
-use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn row_values(chunk: &DataChunk, row: usize) -> Vec<Value> {
     chunk.columns().iter().map(|c| c.get_value(row)).collect()
-}
-
-fn nulls(types: &[LogicalType]) -> Vec<Value> {
-    types.iter().map(|t| Value::null(t.clone())).collect()
-}
-
-/// `PhysicalAsOfJoin`: each left row meets the closest right row with equal `conditions`, on the
-/// right side of the inequality, of the ones `predicate` lets through.
-#[derive(Debug)]
-pub struct PhysicalAsOfJoin {
-    pub types: Vec<LogicalType>,
-    pub join_type: JoinType,
-    pub conditions: Vec<JoinCondition>,
-    /// left `op` right
-    pub inequality: (BoundExpr, ComparisonOp, BoundExpr),
-    pub predicate: Option<BoundExpr>,
-    pub children: Vec<Box<dyn PhysicalOperator>>,
-    pub build: Mutex<AsOfBuild>,
-}
-
-#[derive(Debug, Default)]
-pub struct AsOfBuild {
-    rows: Vec<Vec<Value>>,
-    /// per key, the order key and row of the rows that can match, sorted
-    groups: HashMap<Vec<u8>, Vec<(Vec<u8>, u32)>>,
-    matched: Vec<bool>,
-}
-
-impl PhysicalAsOfJoin {
-    /// The key of each row, `None` when a key column that is not null-safe is NULL.
-    fn keys(&self, chunk: &DataChunk, left: bool) -> Result<Vec<Option<Vec<u8>>>> {
-        if self.conditions.is_empty() {
-            return Ok(vec![Some(Vec::new()); chunk.len()]);
-        }
-        let vectors = self
-            .conditions
-            .iter()
-            .map(|c| execute(if left { &c.left } else { &c.right }, chunk))
-            .collect::<Result<Vec<_>>>()?;
-        let references: Vec<&Vector> = vectors.iter().collect();
-        let keys = group_keys(&references, chunk.len())?;
-        let checked: Vec<_> = self
-            .conditions
-            .iter()
-            .zip(&vectors)
-            .filter(|(c, _)| !c.null_safe())
-            .map(|(_, v)| v.to_unified(chunk.len()))
-            .collect();
-        Ok(keys
-            .into_iter()
-            .enumerate()
-            .map(|(row, key)| checked.iter().all(|u| u.is_valid(row)).then_some(key))
-            .collect())
-    }
-
-    fn order_keys(&self, chunk: &DataChunk, expr: &BoundExpr) -> Result<Vec<Option<Vec<u8>>>> {
-        let vector = execute(expr, chunk)?;
-        let keys = group_keys(&[&vector], chunk.len())?;
-        let unified = vector.to_unified(chunk.len());
-        Ok(keys
-            .into_iter()
-            .enumerate()
-            .map(|(row, key)| unified.is_valid(row).then_some(key))
-            .collect())
-    }
-
-    /// The right rows `left_key` can pair with, closest first.
-    fn candidates<'b>(&self, group: &'b [(Vec<u8>, u32)], key: &[u8]) -> Box<dyn Iterator<Item = u32> + 'b> {
-        let (_, op, _) = &self.inequality;
-        match op {
-            ComparisonOp::GreaterThanOrEqual => {
-                let end = group.partition_point(|e| e.0.as_slice() <= key);
-                Box::new(group[..end].iter().rev().map(|e| e.1))
-            }
-            ComparisonOp::GreaterThan => {
-                let end = group.partition_point(|e| e.0.as_slice() < key);
-                Box::new(group[..end].iter().rev().map(|e| e.1))
-            }
-            ComparisonOp::LessThanOrEqual => {
-                let start = group.partition_point(|e| e.0.as_slice() < key);
-                Box::new(group[start..].iter().map(|e| e.1))
-            }
-            _ => {
-                let start = group.partition_point(|e| e.0.as_slice() <= key);
-                Box::new(group[start..].iter().map(|e| e.1))
-            }
-        }
-    }
-
-    fn passes(&self, left: &[Value], right: &[Value]) -> Result<bool> {
-        let Some(predicate) = &self.predicate else {
-            return Ok(true);
-        };
-        let mut chunk = DataChunk::new(&self.types);
-        let mut row = left.to_vec();
-        row.extend_from_slice(right);
-        chunk.append_row(&row)?;
-        let result = super::expression_executor::as_join_condition(|| execute(predicate, &chunk))?;
-        Ok(matches!(result.get_value(0).data(), ValueData::Bool(true)))
-    }
-}
-
-impl PhysicalOperator for PhysicalAsOfJoin {
-    fn explain_details(&self) -> Vec<String> {
-        vec![format!("Join Type: {}", self.join_type.name())]
-    }
-    fn name(&self) -> &'static str {
-        "ASOF_JOIN"
-    }
-    fn types(&self) -> &[LogicalType] {
-        &self.types
-    }
-    fn children(&self) -> &[Box<dyn PhysicalOperator>] {
-        &self.children
-    }
-    fn is_sink(&self) -> bool {
-        true
-    }
-    fn sink_child(&self) -> usize {
-        1
-    }
-    fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        let keys = self.keys(chunk, false)?;
-        let orders = self.order_keys(chunk, &self.inequality.2)?;
-        let mut build = self.build.lock();
-        for (row, (key, order)) in keys.into_iter().zip(orders).enumerate() {
-            let index = build.rows.len() as u32;
-            build.rows.push(row_values(chunk, row));
-            if let (Some(key), Some(order)) = (key, order) {
-                build.groups.entry(key).or_default().push((order, index));
-            }
-        }
-        check_buffered_rows(self.children[1].types(), build.rows.len())
-    }
-    fn finalize(&self) -> Result<()> {
-        let mut build = self.build.lock();
-        for group in build.groups.values_mut() {
-            group.sort();
-        }
-        build.matched = vec![false; build.rows.len()];
-        Ok(())
-    }
-    fn operator_state(&self) -> OperatorState {
-        Box::new(())
-    }
-    fn execute_stateful(&self, input: &DataChunk, _state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
-        let keys = self.keys(input, true)?;
-        let orders = self.order_keys(input, &self.inequality.0)?;
-        let mut build = self.build.lock();
-        let build = &mut *build;
-        let right_types = self.children[1].types();
-        let mut output = DataChunk::new(&self.types);
-        for row in 0..input.len() {
-            let left = row_values(input, row);
-            let mut found = None;
-            if let (Some(key), Some(order)) = (&keys[row], &orders[row])
-                && let Some(group) = build.groups.get(key)
-            {
-                for candidate in self.candidates(group, order) {
-                    if self.passes(&left, &build.rows[candidate as usize])? {
-                        found = Some(candidate);
-                        break;
-                    }
-                }
-            }
-            let right = match found {
-                Some(candidate) => {
-                    build.matched[candidate as usize] = true;
-                    build.rows[candidate as usize].clone()
-                }
-                None if matches!(self.join_type, JoinType::Left | JoinType::Outer) => nulls(right_types),
-                None => continue,
-            };
-            let mut values = left;
-            values.extend(right);
-            output.append_row(&values)?;
-        }
-        Ok((output, OperatorResult::NeedMoreInput))
-    }
-    fn has_unmatched_source(&self) -> bool {
-        matches!(self.join_type, JoinType::Right | JoinType::Outer)
-    }
-    fn source_state(&self) -> SourceState {
-        Box::new(0usize)
-    }
-    fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        let next = state.downcast_mut::<usize>().expect("join source state");
-        let build = self.build.lock();
-        let mut output = DataChunk::new(&self.types);
-        while *next < build.rows.len() && output.len() < STANDARD_VECTOR_SIZE {
-            if !build.matched[*next] {
-                let mut values = nulls(self.children[0].types());
-                values.extend_from_slice(&build.rows[*next]);
-                output.append_row(&values)?;
-            }
-            *next += 1;
-        }
-        Ok((!output.is_empty()).then_some(output))
-    }
 }
 
 /// The rows of one side of a join, gathered before the other side runs: in the order one thread would have given them,
