@@ -782,7 +782,7 @@ macro_rules! native_extreme_value {
 native_extreme_value!(f32, f64, bool, Interval);
 
 /// The least or greatest text of a group, whose bytes order as its sort key does.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExtremeText {
     /// its first 8 bytes, zeros past its end, as a number that orders as they do: what most texts differ in
     head: u64,
@@ -791,16 +791,35 @@ pub struct ExtremeText {
 
 /// The bytes of an [`ExtremeText`] after its first 8. Those of most texts are in the state itself: with many groups,
 /// an allocation for each in every thread, freed by the thread that puts them together, takes longer than all else.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum TextRest {
     /// of a text of at most [`ExtremeText::INLINE`] bytes, zeros past its end, and the length of the whole text
     Inline(u8, [u8; ExtremeText::INLINE - 8]),
+    /// of a longer one that was its group's first: `length` bytes from `start` on of those of all such texts of its
+    /// chunk. A text that takes the place of another has its own ([`Self::Apart`]), so that at most the first text of
+    /// each group stays there unused.
+    Shared {
+        bytes: Arc<Vec<u8>>,
+        start: u32,
+        length: u32,
+    },
     Apart(Bytes),
+    /// while [`ExtremeText::update`] goes through a chunk, the row of it whose text this is
+    Row(u32),
+}
+
+impl PartialEq for ExtremeText {
+    fn eq(&self, other: &Self) -> bool {
+        self.head == other.head && self.length_and_rest() == other.length_and_rest()
+    }
 }
 
 impl ExtremeText {
     /// The longest text with no bytes apart, which fills the 32 bytes of a state.
     const INLINE: usize = 30;
+
+    /// The longest text that shares an allocation: copying the bytes of a longer one takes longer than allocating them.
+    const SHARED: usize = 256;
 
     fn new(bytes: &[u8]) -> Self {
         let rest = &bytes[bytes.len().min(8)..];
@@ -836,14 +855,77 @@ impl ExtremeText {
                 let length = usize::from(*length);
                 (length, &rest[..length.saturating_sub(8)])
             }
+            TextRest::Shared { bytes, start, length } => {
+                let rest = &bytes[*start as usize..][..*length as usize];
+                (8 + rest.len(), rest)
+            }
             TextRest::Apart(rest) => (8 + rest.len(), rest),
+            TextRest::Row(_) => unreachable!("a text of the chunk at hand"),
+        }
+    }
+
+    /// `bytes` in place of this text, in its allocation where that is as long.
+    fn replace(&mut self, bytes: &[u8]) {
+        if let TextRest::Apart(rest) = &mut self.rest
+            && bytes.len() == 8 + rest.len()
+        {
+            rest.copy_from_slice(&bytes[8..]);
+            self.head = Self::head_of(bytes);
+        } else {
+            *self = Self::new(bytes);
+        }
+    }
+
+    /// Gives the texts of `groups` that are still those of rows of a chunk ([`TextRest::Row`]) their bytes, `text` of
+    /// the row, all in one allocation.
+    fn settle<'a>(values: &mut [Option<Self>], groups: &[usize], text: impl Fn(usize) -> &'a [u8]) {
+        let row_of = |value: &Option<Self>| match value {
+            Some(Self {
+                rest: TextRest::Row(row),
+                ..
+            }) => Some(*row as usize),
+            _ => None,
+        };
+        let rows = groups.iter().filter_map(|&group| row_of(&values[group]));
+        let (count, length) = rows.fold((0, 0), |(count, length), row| (count + 1, length + text(row).len() - 8));
+        if count < 2 || u32::try_from(length).is_err() {
+            for &group in groups {
+                if let Some(row) = row_of(&values[group]) {
+                    values[group] = Some(Self::new(text(row)));
+                }
+            }
+            return;
+        }
+        let mut bytes = Vec::with_capacity(length);
+        let mut starts = Vec::with_capacity(count);
+        for &group in groups {
+            if let Some(row) = row_of(&values[group]) {
+                starts.push((group, bytes.len() as u32));
+                bytes.extend_from_slice(&text(row)[8..]);
+            }
+        }
+        let ends = starts.iter().skip(1).map(|&(_, start)| start);
+        let ends: Vec<u32> = ends.chain([bytes.len() as u32]).collect();
+        let bytes = Arc::new(bytes);
+        for ((group, start), end) in starts.into_iter().zip(ends) {
+            if let Some(value) = &mut values[group] {
+                value.rest = TextRest::Shared {
+                    bytes: bytes.clone(),
+                    start,
+                    length: end - start,
+                };
+            }
         }
     }
 
     /// How a text of `bytes`, whose first 8 are those of this one, compares with it. Where they agree in all bytes one
-    /// of them has, the shorter is less: zeros stand in the first 8 for those a text has not.
-    fn order_after_head(&self, bytes: &[u8]) -> std::cmp::Ordering {
-        let (length, rest) = self.length_and_rest();
+    /// of them has, the shorter is less: zeros stand in the first 8 for those a text has not. `text` is that of a row
+    /// of the chunk at hand, for a [`TextRest::Row`].
+    fn order_after_head<'a>(&'a self, bytes: &[u8], text: impl Fn(usize) -> &'a [u8]) -> std::cmp::Ordering {
+        let (length, rest) = match self.rest {
+            TextRest::Row(row) => (text(row as usize).len(), &text(row as usize)[8..]),
+            _ => self.length_and_rest(),
+        };
         bytes[bytes.len().min(8)..]
             .cmp(rest)
             .then_with(|| bytes.len().cmp(&length))
@@ -869,6 +951,14 @@ impl ExtremeValue for ExtremeText {
         let wins = if least { Less } else { Greater };
         let u = input.to_unified(count);
         let strings = u.data::<StringT>();
+        // the groups whose first text is of this chunk and long: the row of it until all rows are through, as a later
+        // one may take its place
+        let mut first: Vec<usize> = Vec::new();
+        let is_long = |text: &[u8]| text.len() > Self::INLINE && text.len() <= Self::SHARED;
+        let of_row = |text: &[u8], row: usize| Self {
+            head: Self::head_of(text),
+            rest: TextRest::Row(row as u32),
+        };
         for (row, group) in rows.pairs() {
             let index = u.sel.get(row);
             if !u.validity.is_valid(index) {
@@ -876,7 +966,13 @@ impl ExtremeValue for ExtremeText {
             }
             let slot = &mut values[group];
             let Some(have) = slot else {
-                *slot = Some(Self::new(u.str_at(row)));
+                let text = u.str_at(row);
+                *slot = Some(if is_long(text) {
+                    first.push(group);
+                    of_row(text, row)
+                } else {
+                    Self::new(text)
+                });
                 continue;
             };
             // what the string itself holds of its first bytes, and only of those that agree there the others
@@ -887,10 +983,18 @@ impl ExtremeValue for ExtremeText {
                     .cmp(&((have.head >> 32) as u32))
                     .then_with(|| Self::head_of(u.str_at(row)).cmp(&have.head)),
             };
-            let order = order.then_with(|| have.order_after_head(u.str_at(row)));
+            let order = order.then_with(|| have.order_after_head(u.str_at(row), |row| u.str_at(row)));
             if order == wins {
-                *have = Self::new(u.str_at(row));
+                let text = u.str_at(row);
+                if matches!(have.rest, TextRest::Row(_)) && is_long(text) {
+                    *have = of_row(text, row);
+                } else {
+                    have.replace(text);
+                }
             }
+        }
+        if !first.is_empty() {
+            Self::settle(values, &first, |row| u.str_at(row));
         }
     }
 
@@ -6728,8 +6832,67 @@ mod tests {
                 assert_eq!(x.beats(y, false), a > b, "{a:?} and {b:?}");
                 assert_eq!(x == y, a == b, "{a:?} and {b:?}");
                 if x.head == y.head {
-                    assert_eq!(y.order_after_head(a.as_bytes()), a.cmp(b), "{a:?} and {b:?}");
+                    let order = y.order_after_head(a.as_bytes(), |_| unreachable!("no row"));
+                    assert_eq!(order, a.cmp(b), "{a:?} and {b:?}");
                 }
+            }
+        }
+    }
+
+    /// The least and greatest texts of groups, long ones too, whose first come in one chunk with others that take their
+    /// place in it or later, are those of the groups' texts; those that stay share an allocation.
+    #[test]
+    fn long_texts_of_groups_are_the_extremes() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below) as usize
+        };
+        let of = |text: &str| Some(ExtremeText::new(text.as_bytes()));
+        for (groups, count) in [(1, 300), (40, 300), (500, 300)] {
+            for least in [true, false] {
+                let mut values: Vec<Option<ExtremeText>> = vec![None; groups];
+                let mut expected: Vec<Option<String>> = vec![None; groups];
+                for _ in 0..4 {
+                    // of few beginnings, so that many differ late, and of lengths on both sides of each limit
+                    let texts: Vec<String> = (0..count)
+                        .map(|_| {
+                            let length = [3, 12, 29, 30, 31, 40, 40, 60, 256, 257, 400][random(11)];
+                            let end = random(1000).to_string();
+                            format!("{}{end}", ["m", "n"][random(2)].repeat(length - end.len().min(length)))
+                        })
+                        .collect();
+                    let mut input = Vector::new(LogicalType::VARCHAR, count);
+                    ExtremeText::write(&mut input, &texts.iter().map(|text| of(text)).collect::<Vec<_>>());
+                    let mut rows = Vec::new();
+                    for (row, text) in texts.iter().enumerate() {
+                        if random(20) == 0 {
+                            input.set_null(row, true);
+                        }
+                        let group = random(groups as u64);
+                        rows.push((row, group));
+                        let have = &mut expected[group];
+                        let wins = |have: &String| if least { text < have } else { text > have };
+                        if input.validity().is_valid(row) && have.as_ref().is_none_or(wins) {
+                            *have = Some(text.clone());
+                        }
+                    }
+                    ExtremeText::update(&input, count, rows.as_slice(), &mut values, least);
+                    let right: Vec<_> = expected.iter().map(|text| text.as_deref().and_then(of)).collect();
+                    assert!(values == right, "{groups} groups, least {least}");
+                }
+                let shared = values
+                    .iter()
+                    .flatten()
+                    .filter(|text| matches!(text.rest, TextRest::Shared { .. }));
+                let shared = shared.count();
+                assert!(if groups == 1 {
+                    shared == 0
+                } else {
+                    groups < 500 || shared > 0
+                });
             }
         }
     }
