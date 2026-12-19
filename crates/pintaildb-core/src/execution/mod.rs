@@ -47,6 +47,7 @@ pub mod profiler;
 pub mod result_collection;
 pub mod result_stream;
 pub mod scan_read_ahead;
+mod shared_groups;
 pub mod temporary;
 pub mod tpc_generate;
 pub mod user_copy;
