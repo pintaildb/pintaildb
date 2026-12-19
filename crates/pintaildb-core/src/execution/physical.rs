@@ -4636,6 +4636,9 @@ pub struct PhysicalAggregate {
     /// `PhysicalPerfectHashAggregate`, which C++ plans for groups of small integer ranges: their ranges, by which
     /// the tables of groups find most rows' groups at once ([`GroupTable::enable_direct`])
     pub perfect_hash: Option<Vec<PerfectHashGroup>>,
+    /// the range of the one group column of a hash aggregate, when the statistics have it and it is not too large:
+    /// threads that find its values to be most of the range keep their states by slot ([`Self::starts_dense`])
+    pub dense: Option<Vec<PerfectHashGroup>>,
     /// whether the groups of a perfect hash aggregate go to states by slot ([`Self::slot_ranges`]): `SLOTS_UNDECIDED`
     /// until the first chunk a thread sinks says, then the same for every thread, as states by slot and tables of
     /// groups don't go together
@@ -4681,6 +4684,14 @@ const LOOKUP_SAMPLE_ROWS: usize = 1 << 20;
 /// A thread's table that put together fewer than this part of the rows of a fill takes the rows of the next ones
 /// as groups without looking them up (`RadixHTAdaptivity::MINIMUM_SMALL_TABLE_REDUCTION`).
 const MINIMUM_SMALL_TABLE_REDUCTION: f64 = 0.05;
+
+/// A thread whose one group column has a known range keeps its states by slot of the range, rather than look its groups
+/// up, once it has seen at least this part of the range ([`PhysicalAggregate::starts_dense`]): a table of those groups
+/// takes as much memory as the slots.
+const DENSE_GROUPS_PART: usize = 8;
+
+/// How many slots of a range the threads of the merge put together at once ([`PhysicalAggregate::merge_dense`]).
+const DENSE_MERGE_SLOTS: usize = 1 << 15;
 
 /// How far the count of a [`HyperLogLog`] of [`crate::function::hyperloglog::PRECISION`] may be under the truth.
 const SEEN_GROUPS_ERROR_RATE: f64 = 1.04 / 32.0;
@@ -5207,6 +5218,7 @@ impl PhysicalAggregate {
             children,
             spill: None,
             perfect_hash: None,
+            dense: None,
             slot_choice: std::sync::atomic::AtomicU8::new(SLOTS_UNDECIDED),
             partitioned: false,
             grouping_sets: sets,
@@ -5656,7 +5668,10 @@ impl PhysicalAggregate {
         state: &mut AggregateSinkState,
     ) -> Result<bool> {
         use crate::function::aggregates::UncountedValues;
-        let Some(ranges) = self.slot_ranges() else {
+        if state.slots.is_none() && self.starts_dense(state)? {
+            self.start_dense(state)?;
+        }
+        let Some(ranges) = self.slot_ranges().or_else(|| self.dense_ranges(state)) else {
             return Ok(false);
         };
         let ([range], [group]) = (ranges, set.groups.as_slice()) else {
@@ -5716,6 +5731,7 @@ impl PhysicalAggregate {
         }
         let slot_count = slots.rows.len();
         let mut integers = Vec::new();
+        let mut narrow = Vec::new();
         let mut doubles = Vec::new();
         for ((aggregate, input), states) in self.aggregates.iter().zip(inputs).zip(states.iter_mut()) {
             match aggregate.function.uncounted_values(input.input.as_ref(), count, states) {
@@ -5723,6 +5739,7 @@ impl PhysicalAggregate {
                 Some(UncountedValues::Integers(values, sums)) if sums.len() >= slot_count => {
                     integers.push((values, sums))
                 }
+                Some(UncountedValues::Narrow(values, sums)) if sums.len() >= slot_count => narrow.push((values, sums)),
                 Some(UncountedValues::Doubles(values, sums)) if sums.len() >= slot_count => {
                     doubles.push((values, sums))
                 }
@@ -5740,8 +5757,16 @@ impl PhysicalAggregate {
         let ids = &slots.ids[..count];
         let rows = slots.rows.as_mut_slice();
         let slot_count = rows.len();
-        match (integers.as_mut_slice(), doubles.as_mut_slice()) {
-            ([(integers, integer_sums)], [(doubles, double_sums)]) => {
+        match (integers.as_mut_slice(), narrow.as_mut_slice(), doubles.as_mut_slice()) {
+            ([], [(values, sums)], []) => {
+                let (values, sums): (&[i64], &mut [_]) = (values, &mut sums[..slot_count]);
+                for (&id, &value) in ids.iter().zip(values) {
+                    let id = id as usize;
+                    rows[id] += 1;
+                    sums[id].sum = sums[id].sum.wrapping_add(value);
+                }
+            }
+            ([(integers, integer_sums)], [], [(doubles, double_sums)]) => {
                 let (integers, doubles): (&[i64], &[f64]) = (integers, doubles);
                 let integer_sums = &mut integer_sums[..slot_count];
                 let double_sums = &mut double_sums[..slot_count];
@@ -5752,7 +5777,7 @@ impl PhysicalAggregate {
                     double_sums[id].sum += double;
                 }
             }
-            (integers, doubles) => {
+            (integers, narrow, doubles) => {
                 for &id in ids {
                     rows[id as usize] += 1;
                 }
@@ -5760,6 +5785,12 @@ impl PhysicalAggregate {
                     let (values, sums): (&[i64], &mut [_]) = (values, &mut sums[..slot_count]);
                     for (&id, &value) in ids.iter().zip(values) {
                         sums[id as usize].sum += i128::from(value);
+                    }
+                }
+                for (values, sums) in narrow {
+                    let (values, sums): (&[i64], &mut [_]) = (values, &mut sums[..slot_count]);
+                    for (&id, &value) in ids.iter().zip(values) {
+                        sums[id as usize].sum = sums[id as usize].sum.wrapping_add(value);
                     }
                 }
                 for (values, sums) in doubles {
@@ -5785,7 +5816,7 @@ impl PhysicalAggregate {
         if set.groups.is_empty() {
             return Ok(RowGroups::ungrouped(count));
         }
-        if let Some(ranges) = self.slot_ranges() {
+        if let Some(ranges) = self.slot_ranges().or_else(|| self.dense_ranges(state)) {
             if state.slots.is_none() && state.is_fresh() && self.slots_chosen(ranges, set, vectors, count) {
                 self.start_slots(ranges, state)?;
             }
@@ -6801,6 +6832,14 @@ impl PhysicalOperator for PhysicalAggregate {
         if local.len() == 1 && local[0].slots.is_none() && local[0].is_fresh() && self.slot_ranges().is_some() {
             return Ok(());
         }
+        if local.len() == 1 && self.dense_ranges(&local[0]).is_some() {
+            let mut local = local.pop().expect("one state");
+            if let Some(slots) = &mut local.slots {
+                slots.settle_all(&mut local.states)?;
+            }
+            self.locals.lock().push(local);
+            return Ok(());
+        }
         if local.len() == 1 && local[0].slots.is_some() {
             let local = local.pop().expect("one state");
             let mut states = self.state.lock();
@@ -6840,6 +6879,26 @@ impl PhysicalOperator for PhysicalAggregate {
             self.finish_slots(state)?;
         }
         let mut locals = std::mem::take(&mut *self.locals.lock());
+        if locals.iter().any(|local| local.slots.is_some()) {
+            // with what spilled, or what one thread sank apart, the groups of the slots are put together as others are
+            let alone = !self.merged_locals.load(Ordering::Relaxed)
+                && states.len() == 1
+                && states[0].is_fresh()
+                && locals.iter().all(|local| !local.full);
+            if alone {
+                let output = self.merge_dense(locals)?;
+                if let Some(spill) = &self.spill {
+                    spill.spilled.store(false, Ordering::Relaxed);
+                    spill.pending.lock().clear();
+                    spill.memory.release(spill.reserved.swap(0, Ordering::Relaxed));
+                }
+                *self.output.lock() = output;
+                return Ok(());
+            }
+            for local in &mut locals {
+                self.leave_dense(local)?;
+            }
+        }
         if let Some(spill) = &self.spill
             && locals.iter().any(|local| local.full)
             && !self.merged_locals.load(Ordering::Relaxed)
@@ -7205,6 +7264,244 @@ impl PhysicalAggregate {
             state.group_values.append(&DataChunk::from_columns(columns, part.len()));
         }
         state.group_count = slots.len();
+        Ok(())
+    }
+
+    /// The range of the one group column of a hash aggregate, for a thread that has its states by slot of it.
+    fn dense_ranges(&self, state: &AggregateSinkState) -> Option<&[PerfectHashGroup]> {
+        state.slots.as_ref()?;
+        self.dense.as_deref()
+    }
+
+    /// What a state by slot for every one of `slots` takes: the states, the rows that had it, and for each aggregate
+    /// those it has not counted ([`SlotState::behind`]).
+    fn dense_bytes(&self, state: &AggregateSinkState, slots: usize) -> usize {
+        let rows = std::mem::size_of::<u64>();
+        slots
+            * (rows
+                + state
+                    .states
+                    .iter()
+                    .map(|states| states.state_size() + rows)
+                    .sum::<usize>())
+    }
+
+    /// Whether a thread that looked its groups up so far is to have its states by slot of the range of its group
+    /// column from now on: its rows are many for the range, its groups are a good part of it
+    /// ([`DENSE_GROUPS_PART`]), so that others are likely to be in it too, and half of the thread's part of the memory
+    /// limit has room for all slots, which are then taken from it. Asked for every chunk, so first what costs nothing.
+    fn starts_dense(&self, state: &mut AggregateSinkState) -> Result<bool> {
+        let Some([range]) = self.dense.as_deref() else {
+            return Ok(false);
+        };
+        let slots = 1usize << range.bits;
+        if !state.may_flush || state.full || state.sink_rows < slots / 4 || !state.runs.is_empty() {
+            return Ok(false);
+        }
+        let Some(table) = state.table.as_ref().filter(|table| !table.has_ordered()) else {
+            return Ok(false);
+        };
+        let Some(spill) = &self.spill else {
+            return Ok(false);
+        };
+        let filled = table.len() >= state.sink_groups;
+        if !filled && table.len() < slots / DENSE_GROUPS_PART {
+            return Ok(false);
+        }
+        if self.grouping_sets.len() != 1
+            || self.grouping_sets[0].groups.len() != 1
+            || self.bytes_per_row() != 0
+            || self.aggregates.iter().any(|a| a.distinct || !a.order_by.is_empty())
+            || !state.states.iter().all(StateList::is_plain)
+        {
+            return Ok(false);
+        }
+        if table.len() < slots / DENSE_GROUPS_PART {
+            // the groups it gave its partitions before count too, roughly
+            let seen = state.seen_groups.get_or_insert_with(Default::default);
+            for &hash in table.hashes() {
+                seen.insert(hash);
+            }
+            if (seen.count().max(0) as usize) < slots / DENSE_GROUPS_PART {
+                return Ok(false);
+            }
+        }
+        let memory = super::temporary::current();
+        let bytes = self.dense_bytes(state, slots);
+        if bytes > memory.limit() / memory.threads().max(1) / 2 {
+            return Ok(false);
+        }
+        // what it holds now counts until it is in the slots
+        let Some(taken) = spill.memory.try_grow_ahead(bytes, 0) else {
+            return Ok(false);
+        };
+        spill.reserved.fetch_add(taken, Ordering::Relaxed);
+        state.reserved += taken;
+        Ok(true)
+    }
+
+    /// Gives the thread `state` its states by slot, with those of the groups it has: room for them is taken already
+    /// ([`Self::starts_dense`]).
+    fn start_dense(&self, state: &mut AggregateSinkState) -> Result<()> {
+        let Some(ranges) = self.dense.as_deref() else {
+            return Ok(());
+        };
+        self.flush_table(state, false)?;
+        Self::hand_over_rows(state);
+        state.table = None;
+        state.table_bytes = 0;
+        state.dictionary_groups = None;
+        state.seen_groups = None;
+        state.group_count = 0;
+        let slots = 1usize << ranges[0].bits;
+        for (states, aggregate) in state.states.iter_mut().zip(&self.aggregates) {
+            *states = state_list(aggregate);
+            states.resize(slots, aggregate.function.kind);
+        }
+        state.slots = Some(SlotState {
+            rows: vec![0; slots],
+            behind: vec![None; self.aggregates.len()],
+            ids: Vec::new(),
+        });
+        state.bytes = self.dense_bytes(state, slots);
+        let (parts, runs) = (std::mem::take(&mut state.parts), std::mem::take(&mut state.runs));
+        state.part_groups = 0;
+        state.unlooked = false;
+        self.absorb_dense(ranges, state, parts, runs)
+    }
+
+    /// Puts the groups of `parts` and `runs` into the states by slot of `state`, whose counts are settled.
+    fn absorb_dense(
+        &self,
+        ranges: &[PerfectHashGroup],
+        state: &mut AggregateSinkState,
+        parts: Vec<Vec<PartData>>,
+        runs: Vec<OrderedRun>,
+    ) -> Result<()> {
+        let pieces = parts
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.hashes.is_empty())
+            .map(|mut part| Ok((part.take_values()?, part.states)))
+            .chain(runs.into_iter().map(|run| Ok((run.values, run.states))));
+        let AggregateSinkState {
+            slots: Some(slots),
+            states: merged,
+            ..
+        } = state
+        else {
+            return Err(Error::new(ErrorKind::Internal, "groups for slots a thread has not"));
+        };
+        for piece in pieces {
+            let (values, states) = piece?;
+            let mut targets = Vec::new();
+            let mut chunks = Vec::with_capacity(values.len());
+            for chunk in &values {
+                let found = crate::execution::group_table::perfect_hash_slots(ranges, chunk)?;
+                for &slot in &found {
+                    // a row more, for the slot to have a group: no aggregate lags behind the rows now
+                    slots.rows[slot as usize] += 1;
+                }
+                targets.extend(found.into_iter().map(|slot| slot as usize));
+                chunks.push((chunk.len(), false));
+            }
+            for ((merged, aggregate), states) in merged.iter_mut().zip(&self.aggregates).zip(states) {
+                let before = merged.len();
+                merged.absorb(states, &chunks, &targets, before, &mut [], aggregate.function.kind)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The output of threads of which some have their states by slot ([`Self::starts_dense`]), with their counts
+    /// settled: the groups of the others go into the slots of one, then threads take a stretch of the slots each, put
+    /// the states of all together and give the output of the slots that had a row, in the order of the values.
+    fn merge_dense(&self, locals: Vec<AggregateSinkState>) -> Result<Vec<DataChunk>> {
+        let ranges = self.dense.as_deref().expect("a thread has its states by slot");
+        let set = &self.grouping_sets[0];
+        let (mut dense, others): (Vec<_>, Vec<_>) = locals.into_iter().partition(|local| local.slots.is_some());
+        for mut other in others {
+            let (parts, runs) = (std::mem::take(&mut other.parts), std::mem::take(&mut other.runs));
+            self.absorb_dense(ranges, &mut dense[0], parts, runs)?;
+        }
+        let types = dense[0].group_values.types().to_vec();
+        let slots = 1usize << ranges[0].bits;
+        let dense: Vec<(Vec<u64>, Vec<StateList>)> = dense
+            .into_iter()
+            .filter_map(|local| Some((local.slots?.rows, local.states)))
+            .collect();
+        let (types, dense) = (&types, &dense);
+        let outputs = super::workers::each(
+            (0..slots)
+                .step_by(DENSE_MERGE_SLOTS)
+                .map(|start| {
+                    move || -> Result<Vec<DataChunk>> {
+                        let range = start..(start + DENSE_MERGE_SLOTS).min(slots);
+                        let mut state = AggregateSinkState::new(types.clone(), &self.aggregates);
+                        let mut seen = vec![false; range.len()];
+                        for (rows, states) in dense {
+                            let had: Vec<bool> = rows[range.clone()].iter().map(|&rows| rows > 0).collect();
+                            for ((into, states), aggregate) in state.states.iter_mut().zip(states).zip(&self.aggregates)
+                            {
+                                let states = states.range(range.clone());
+                                if into.is_empty() {
+                                    *into = states;
+                                } else {
+                                    into.combine_each(states, aggregate.function.kind, &had)?;
+                                }
+                            }
+                            seen.iter_mut().zip(had).for_each(|(seen, had)| *seen |= had);
+                        }
+                        state.states.iter_mut().for_each(|states| states.retain_mask(&seen));
+                        let found: Vec<u32> = range
+                            .zip(&seen)
+                            .filter_map(|(slot, &seen)| seen.then_some(slot as u32))
+                            .collect();
+                        state.group_count = found.len();
+                        let values = found.chunks(STANDARD_VECTOR_SIZE).map(|slots| {
+                            let columns = crate::execution::group_table::perfect_hash_values(ranges, types, slots);
+                            GroupValues::Chunk(DataChunk::from_columns(columns, slots.len()))
+                        });
+                        let mut output = Vec::new();
+                        self.set_output_of(set, &state, values, &mut output)?;
+                        Ok(output)
+                    }
+                })
+                .collect(),
+        )?;
+        Ok(outputs.into_iter().flatten().collect())
+    }
+
+    /// The groups of a thread that has its states by slot, with their counts settled, in partitions, as those of a
+    /// thread that looked them up are.
+    fn leave_dense(&self, local: &mut AggregateSinkState) -> Result<()> {
+        let Some(ranges) = self.dense_ranges(local) else {
+            return Ok(());
+        };
+        let Some(slots) = local.slots.take() else {
+            return Ok(());
+        };
+        let seen: Vec<bool> = slots.rows.iter().map(|&rows| rows > 0).collect();
+        let found: Vec<u32> = (0..seen.len() as u32).filter(|&slot| seen[slot as usize]).collect();
+        let mut states = std::mem::take(&mut local.states);
+        states.iter_mut().for_each(|states| states.retain_mask(&seen));
+        let types = local.group_values.types().to_vec();
+        let mut hashes = Vec::with_capacity(found.len());
+        let mut values = Vec::new();
+        for slots in found.chunks(STANDARD_VECTOR_SIZE) {
+            let columns = crate::execution::group_table::perfect_hash_values(ranges, &types, slots);
+            let chunk = DataChunk::from_columns(columns, slots.len());
+            hashes.extend(GroupTable::hash(&chunk)?);
+            values.push(chunk);
+        }
+        let mut hashed = AggregateSinkState::new(types, &self.aggregates);
+        hashed.may_flush = true;
+        (hashed.bytes, hashed.reserved) = (local.bytes, local.reserved);
+        self.absorb_values(&mut hashed, &values, &hashes, states, None)?;
+        self.flush_table(&mut hashed, false)?;
+        Self::hand_over_rows(&mut hashed);
+        hashed.table = None;
+        *local = hashed;
         Ok(())
     }
 
