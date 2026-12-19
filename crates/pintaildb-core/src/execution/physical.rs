@@ -28,6 +28,7 @@ use crate::execution::run_plan;
 use crate::execution::shared_groups::{SharedGroups, SharedRows};
 use crate::execution::temporary::{self, Buffered, PartitionedSpill, SpillFile};
 use crate::function::aggregates::{AggregateState, ClusteredRows, StateList, combine_states, value_keys};
+use crate::function::run_states::{PackedStates, RunStates};
 use crate::function::slot_rows::{KeyShape, KeyTable, SlotRows, is_key};
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{
@@ -5254,7 +5255,14 @@ struct OrderedRun {
     range: (i128, i128),
     values: Vec<DataChunk>,
     /// per aggregate, the states of the groups, in the order of the values
-    states: Vec<StateList>,
+    states: Vec<RunStates>,
+}
+
+impl OrderedRun {
+    /// The values of the groups and their states, as those of other groups.
+    fn into_lists(self) -> (Vec<DataChunk>, Vec<StateList>) {
+        (self.values, self.states.into_iter().map(RunStates::into_list).collect())
+    }
 }
 
 /// A row an aggregate with ORDER BY has yet to see.
@@ -6175,52 +6183,75 @@ impl PhysicalAggregate {
             return Ok(());
         };
         let groups = table.len();
-        // the table filled up, and fills up again as large: the lists of its next groups get room for as many from
-        // the start, so that they don't grow by doubling, each time on fresh memory and with a copy
-        let fresh: Vec<StateList> = state.states.iter().map(|states| states.empty_like(groups)).collect();
-        // what the limit is to know of: the room of the fresh lists, which the groups that fill them don't grow, and
-        // the pieces the groups are copied into, less the lists they leave (counted as they grew)
         let listed = |lists: &[StateList]| lists.iter().filter_map(StateList::listed_bytes).sum::<usize>();
-        let fresh_bytes = listed(&fresh);
-        let mut states = std::mem::replace(&mut state.states, fresh);
-        let left_bytes = listed(&states);
-        let mut pieces_bytes = left_bytes;
-        match table.take_ordered() {
-            Some(stretches) => {
-                // a run per stretch, from the last, whose states are the end of the lists; the first stretch's are
-                // what is left of them, which it takes as they are
-                let first = state.runs.len();
-                for ((ids, range), values) in stretches.into_iter().rev() {
-                    let states = states
-                        .iter_mut()
-                        .map(|states| match ids.start {
-                            0 => std::mem::replace(states, states.empty_like(0)),
-                            start => states.split_off(start),
-                        })
-                        .collect();
-                    state.runs.push(OrderedRun { range, values, states });
-                }
-                state.runs[first..].reverse();
-            }
-            None => {
-                // a table that fills again: the groups it gave before and its next ones go to more partitions, from
-                // the next fill on as their rows are made (`RadixHTLocalSinkState::Repartition`)
-                let more = merge_partitions(true);
-                if filled && state.flushes > 0 && !table.has_partitions() && state.parts.len() < more {
-                    self.split_parts(&mut state.parts, more)?;
-                }
-                let partitions = match state.parts.is_empty() {
-                    true => merge_partitions(false),
-                    false => state.parts.len(),
+        if let Some(stretches) = table.take_ordered() {
+            // a run per stretch, with its part of the states of each aggregate: packed, and the lists are then there for
+            // the next groups, or as they are
+            let mut by_run: Vec<Vec<RunStates>> = stretches.iter().map(|_| Vec::new()).collect();
+            for states in &mut state.states {
+                let ranges = stretches.iter().map(|((ids, _), _)| ids.clone());
+                let packed: Option<Vec<PackedStates>> =
+                    ranges.clone().map(|ids| PackedStates::of(states, ids)).collect();
+                let of_runs: Vec<RunStates> = match packed {
+                    Some(packed) => {
+                        states.clear();
+                        let packed: Vec<RunStates> = packed.into_iter().map(RunStates::Packed).collect();
+                        state.bytes += packed.iter().map(RunStates::bytes).sum::<usize>();
+                        packed
+                    }
+                    None => {
+                        // (those that leave were counted as they grew, and the room of the fresh list is not yet)
+                        let fresh = states.empty_like(groups);
+                        state.bytes += fresh.listed_bytes().unwrap_or(0);
+                        let mut left = std::mem::replace(states, fresh);
+                        // from the last run, whose states are the end of the list; the first takes what is left
+                        let mut lists: Vec<RunStates> = ranges
+                            .rev()
+                            .map(|ids| {
+                                RunStates::List(match ids.start {
+                                    0 => std::mem::replace(&mut left, states.empty_like(0)),
+                                    start => left.split_off(start),
+                                })
+                            })
+                            .collect();
+                        lists.reverse();
+                        lists
+                    }
                 };
-                pieces_bytes = match table.has_partitions() {
-                    true => self.pieces_of_partitions(table, states, &mut state.parts),
-                    false => self.partition_table(table, states, &mut state.parts, partitions),
-                };
-                state.flushes += 1;
+                for (run, states) in by_run.iter_mut().zip(of_runs) {
+                    run.push(states);
+                }
             }
+            let runs = stretches.into_iter().zip(by_run);
+            state
+                .runs
+                .extend(runs.map(|(((_, range), values), states)| OrderedRun { range, values, states }));
+        } else {
+            // the table filled up, and fills up again as large: the lists of its next groups get room for as many from
+            // the start, so that they don't grow by doubling, each time on fresh memory and with a copy
+            let fresh: Vec<StateList> = state.states.iter().map(|states| states.empty_like(groups)).collect();
+            // what the limit is to know of: the room of the fresh lists, which the groups that fill them don't grow,
+            // and the pieces the groups are copied into, less the lists they leave (counted as they grew)
+            let fresh_bytes = listed(&fresh);
+            let states = std::mem::replace(&mut state.states, fresh);
+            let left_bytes = listed(&states);
+            // a table that fills again: the groups it gave before and its next ones go to more partitions, from
+            // the next fill on as their rows are made (`RadixHTLocalSinkState::Repartition`)
+            let more = merge_partitions(true);
+            if filled && state.flushes > 0 && !table.has_partitions() && state.parts.len() < more {
+                self.split_parts(&mut state.parts, more)?;
+            }
+            let partitions = match state.parts.is_empty() {
+                true => merge_partitions(false),
+                false => state.parts.len(),
+            };
+            let pieces_bytes = match table.has_partitions() {
+                true => self.pieces_of_partitions(table, states, &mut state.parts),
+                false => self.partition_table(table, states, &mut state.parts, partitions),
+            };
+            state.flushes += 1;
+            state.bytes = (state.bytes + pieces_bytes + fresh_bytes).saturating_sub(left_bytes);
         }
-        state.bytes = (state.bytes + pieces_bytes + fresh_bytes).saturating_sub(left_bytes);
         state.part_groups += groups;
         state.group_count = 0;
         state.dictionary_groups = None;
@@ -7631,7 +7662,14 @@ impl PhysicalAggregate {
                 all = false;
             }
         }
-        state.runs.retain(|run| !shared.absorb(&run.values, &run.states));
+        for run in std::mem::take(&mut state.runs) {
+            let range = run.range;
+            let (values, states) = run.into_lists();
+            if !shared.absorb(&values, &states) {
+                let states = states.into_iter().map(RunStates::List).collect();
+                state.runs.push(OrderedRun { range, values, states });
+            }
+        }
         if all && state.runs.is_empty() {
             state.parts.clear();
             state.part_groups = 0;
@@ -7873,7 +7911,7 @@ impl PhysicalAggregate {
             .flatten()
             .filter(|part| !part.hashes.is_empty())
             .map(|mut part| Ok((part.take_values()?, part.states)))
-            .chain(runs.into_iter().map(|run| Ok((run.values, run.states))));
+            .chain(runs.into_iter().map(|run| Ok(run.into_lists())));
         let AggregateSinkState {
             slots: Some(slots),
             states: merged,
@@ -8239,12 +8277,13 @@ impl PhysicalAggregate {
         // runs of a table read in order go into pieces like the groups of other tables
         for local in &mut locals {
             for run in std::mem::take(&mut local.runs) {
-                let table = GroupTable::from_values(types.clone(), &run.values)?;
+                let (values, states) = run.into_lists();
+                let table = GroupTable::from_values(types.clone(), &values)?;
                 let partitions = match local.parts.is_empty() {
                     true => merge_partitions(false),
                     false => local.parts.len(),
                 };
-                let _ = self.partition_table(&table, run.states, &mut local.parts, partitions);
+                let _ = self.partition_table(&table, states, &mut local.parts, partitions);
             }
         }
         let files = spill.target.take()?;
@@ -8588,9 +8627,10 @@ impl PhysicalAggregate {
                 runs.into_iter()
                     .map(|run| {
                         move || -> Result<Vec<Vec<PartData>>> {
-                            let table = GroupTable::from_values(types.clone(), &run.values)?;
+                            let (values, states) = run.into_lists();
+                            let table = GroupTable::from_values(types.clone(), &values)?;
                             let mut parts = Vec::new();
-                            self.partition_table(&table, run.states, &mut parts, partitions);
+                            self.partition_table(&table, states, &mut parts, partitions);
                             Ok(parts)
                         }
                     })
@@ -8671,6 +8711,16 @@ impl PhysicalAggregate {
     /// and the next starts with (a group whose rows two threads read): the state of that one is put together, and
     /// each run gives its output as it is, with no lookup. The groups come out in the order of their values.
     fn merge_runs(&self, mut runs: Vec<OrderedRun>, types: &[LogicalType]) -> Result<Vec<DataChunk>> {
+        /// The states as a list, which they are from then on.
+        fn as_list(states: &mut RunStates) -> &mut StateList {
+            if let RunStates::Packed(packed) = states {
+                *states = RunStates::List(packed.range(0..packed.len()));
+            }
+            match states {
+                RunStates::List(list) => list,
+                RunStates::Packed(_) => unreachable!("made a list above"),
+            }
+        }
         for next in 1..runs.len() {
             let (before, after) = runs.split_at_mut(next);
             let (run, next) = (&mut before[next - 1], &mut after[0]);
@@ -8681,6 +8731,8 @@ impl PhysicalAggregate {
             for ((aggregate, states), next_states) in self.aggregates.iter().zip(&mut run.states).zip(&mut next.states)
             {
                 let kind = aggregate.function.kind;
+                // (one of the sums may not fit any more, and few runs share a group where nearly every row is one)
+                let (states, next_states) = (as_list(states), as_list(next_states));
                 let (Some(state), false) = (states.pop(), next_states.is_empty()) else {
                     return Err(Error::new(ErrorKind::Internal, "a run of groups without a state"));
                 };
@@ -8700,9 +8752,30 @@ impl PhysicalAggregate {
                 .map(|run| {
                     move || -> Result<Vec<DataChunk>> {
                         let mut state = AggregateSinkState::new(types.to_vec(), &self.aggregates);
-                        state.states = run.states;
                         let mut output = Vec::new();
-                        self.set_output_of(set, &state, run.values.into_iter().map(GroupValues::Chunk), &mut output)?;
+                        let packed: Option<Vec<&PackedStates>> = run
+                            .states
+                            .iter()
+                            .map(|states| match states {
+                                RunStates::Packed(packed) => Some(packed),
+                                RunStates::List(_) => None,
+                            })
+                            .collect();
+                        if let Some(packed) = packed {
+                            // a chunk at a time: the lists of its states stay in the caches
+                            let mut first = 0;
+                            for chunk in run.values {
+                                let groups = first..first + chunk.len();
+                                first = groups.end;
+                                state.states = packed.iter().map(|packed| packed.range(groups.clone())).collect();
+                                let values = std::iter::once(GroupValues::Chunk(chunk));
+                                self.set_output_of(set, &state, values, &mut output)?;
+                            }
+                            return Ok(output);
+                        }
+                        let (values, states) = run.into_lists();
+                        state.states = states;
+                        self.set_output_of(set, &state, values.into_iter().map(GroupValues::Chunk), &mut output)?;
                         Ok(output)
                     }
                 })
@@ -8787,11 +8860,12 @@ impl PhysicalAggregate {
             }
         }
         for run in std::mem::take(&mut local.runs) {
+            let (values, states) = run.into_lists();
             let mut hashes = Vec::new();
-            for chunk in &run.values {
+            for chunk in &values {
                 hashes.extend(GroupTable::hash(chunk)?);
             }
-            self.absorb_values(state, &run.values, &hashes, run.states, None)?;
+            self.absorb_values(state, &values, &hashes, states, None)?;
         }
         // a thread that found no group of a set with groups adds nothing (a set without them has its one group)
         if local.table.is_none() && local.group_count == 0 && !local.group_values.types().is_empty() {

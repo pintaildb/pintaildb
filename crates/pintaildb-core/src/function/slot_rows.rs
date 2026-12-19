@@ -84,7 +84,7 @@ impl CellKind {
 }
 
 /// Whether the integers values of `ty` are stored as have a sign; `None` for those of more than 64 bits, and others.
-fn is_signed(ty: &LogicalType) -> Option<bool> {
+pub(super) fn is_signed(ty: &LogicalType) -> Option<bool> {
     use PhysicalType::*;
     match ty.physical_type() {
         Int8 | Int16 | Int32 | Int64 => Some(true),
@@ -94,7 +94,7 @@ fn is_signed(ty: &LogicalType) -> Option<bool> {
 }
 
 /// The word of a least or greatest value from its key in a [`StateList::Extremes`], and back.
-fn word_of_key(of: &ExtremeOf, key: u128) -> u64 {
+pub(super) fn word_of_key(of: &ExtremeOf, key: u128) -> u64 {
     let word = match is_signed(&of.ty) {
         Some(true) => (key ^ (1 << 127)) as u64 ^ SIGN,
         _ => key as u64,
@@ -102,7 +102,7 @@ fn word_of_key(of: &ExtremeOf, key: u128) -> u64 {
     if of.least { !word } else { word }
 }
 
-fn key_of_word(of: &ExtremeOf, word: u64) -> u128 {
+pub(super) fn key_of_word(of: &ExtremeOf, word: u64) -> u128 {
     let word = if of.least { !word } else { word };
     match is_signed(&of.ty) {
         Some(true) => ((word ^ SIGN) as i64 as i128 as u128) ^ (1 << 127),
