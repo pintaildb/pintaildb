@@ -728,6 +728,11 @@
 
 ### Fixes
 
+- **Wrong results:** `min` and `max` of a text column, without `GROUP BY`, gave a cut-off text when the table was in a
+  database file and had texts longer than 12 bytes: `max` of `Clerk#000001000` gave `Clerk#000002`. This happened after a
+  checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
+  affected, nor `min` and `max` with `GROUP BY`, and the files are not damaged: the same query gives the right text now
+  (phase 864).
 - Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
   `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
