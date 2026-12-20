@@ -874,52 +874,74 @@ fn micros_of(moment: Moment) -> Option<i64> {
     split(moment).map(|(days, time)| i64::from(days) * MICROS_PER_DAY + time)
 }
 
-fn epoch_scaled(args: &DataChunk, result: &mut Vector, scale: i128) -> Result<()> {
-    let ty = result.logical_type().clone();
-    strict_rows(args, result, |row| {
-        let id = row[0].logical_type().id();
-        // a TIMESTAMP_NS keeps its nanoseconds
-        if scale == 1_000_000
-            && matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs)
-            && let Some(raw) = row[0].as_i128().map(|raw| raw as i64)
-        {
-            if raw == i64::MAX || raw == -i64::MAX {
-                return Ok(Value::null(ty.clone()));
-            }
-            return Ok(Value::bigint(raw));
-        }
-        let Some(m) = moment(&row[0]) else {
-            return Ok(Value::null(ty.clone()));
-        };
+/// `epoch_ms`, `epoch_us` and `epoch_ns` of a DATE or a timestamp: `scale` is 1, 1000 or 1,000,000 units a millisecond.
+/// NULL for an infinite DATE or timestamp in microseconds; the other precisions scale theirs like any value.
+fn epoch_scaled(args: &DataChunk, result: &mut Vector, scale: i64) -> Result<()> {
+    let (input, count) = (args.column(0), args.len());
+    let id = input.logical_type().id();
+    if id == LogicalTypeId::Date {
         // `Date::EpochMilliseconds`, and the `TryMultiplyOperator` of the finer units
-        if let Moment::Date(days) = m {
-            let (per_day, unit) = match scale {
-                1 => (MICROS_PER_DAY / 1000, "milliseconds"),
-                1000 => (MICROS_PER_DAY, "microseconds"),
-                _ => (MICROS_PER_DAY * 1000, "nanoseconds"),
-            };
-            return i64::from(days)
-                .checked_mul(per_day)
-                .map(Value::bigint)
-                .ok_or_else(|| conversion(format!("Could not convert DATE ({}) to {unit}", Date(days))));
-        }
-        let Some(micros) = micros_of(m) else {
-            return Ok(Value::null(ty.clone()));
+        let (per_day, unit) = match scale {
+            1 => (MICROS_PER_DAY / 1000, "milliseconds"),
+            1000 => (MICROS_PER_DAY, "microseconds"),
+            _ => (MICROS_PER_DAY * 1000, "nanoseconds"),
         };
-        Ok(Value::bigint(match scale {
-            // `CastTimestampPrecisionOperation` to milliseconds rounds away from the epoch
-            1 if !matches!(m, Moment::Date(_)) => {
-                let half = micros / 500;
-                (if half < 0 { half - 1 } else { half + 1 }) / 2
+        return executor::unary_fallible::<i32, i64>(input, result, count, |days| {
+            if !Date(days).is_finite() {
+                return Ok(None);
             }
-            1 => micros / 1000,
-            1000 => micros,
-            _ => micros.checked_mul(1000).ok_or_else(|| match m {
-                Moment::Date(days) => conversion(format!("Could not convert DATE ({}) to nanoseconds", Date(days))),
-                _ => conversion("Could not convert Timestamp(US) to Timestamp(NS)".to_string()),
-            })?,
-        }))
-    })
+            match i64::from(days).checked_mul(per_day) {
+                Some(value) => Ok(Some(value)),
+                None => Err(conversion(format!("Could not convert DATE ({}) to {unit}", Date(days)))),
+            }
+        });
+    }
+    let nanos = matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs);
+    // a TIMESTAMP_NS keeps its nanoseconds
+    if nanos && scale == 1_000_000 {
+        executor::unary_nullable::<i64, i64>(input, result, count, |raw| Timestamp(raw).is_finite().then_some(raw));
+        return Ok(());
+    }
+    match id {
+        LogicalTypeId::TimestampSec => micros_scaled(input, result, count, scale, |raw| {
+            Some(raw.saturating_mul(MICROS_PER_SEC))
+        }),
+        LogicalTypeId::TimestampMs => micros_scaled(input, result, count, scale, |raw| Some(raw.saturating_mul(1000))),
+        _ if nanos => micros_scaled(input, result, count, scale, |raw| Some(raw.div_euclid(1000))),
+        _ => micros_scaled(input, result, count, scale, |raw| {
+            Timestamp(raw).is_finite().then_some(raw)
+        }),
+    }
+}
+
+/// The microseconds `micros` makes of each row, in the unit of `scale` (see [`epoch_scaled`]).
+fn micros_scaled(
+    input: &Vector,
+    result: &mut Vector,
+    count: usize,
+    scale: i64,
+    micros: impl Fn(i64) -> Option<i64>,
+) -> Result<()> {
+    match scale {
+        // `CastTimestampPrecisionOperation` to milliseconds rounds away from the epoch
+        1 => executor::unary_nullable::<i64, i64>(input, result, count, |raw| {
+            let half = micros(raw)? / 500;
+            Some((if half < 0 { half - 1 } else { half + 1 }) / 2)
+        }),
+        1000 => executor::unary_nullable::<i64, i64>(input, result, count, micros),
+        _ => {
+            return executor::unary_fallible::<i64, i64>(input, result, count, |raw| match micros(raw) {
+                None => Ok(None),
+                Some(micros) => match micros.checked_mul(1000) {
+                    Some(nanos) => Ok(Some(nanos)),
+                    None => Err(conversion(
+                        "Could not convert Timestamp(US) to Timestamp(NS)".to_string(),
+                    )),
+                },
+            });
+        }
+    }
+    Ok(())
 }
 
 fn epoch_ms(args: &DataChunk, result: &mut Vector) -> Result<()> {

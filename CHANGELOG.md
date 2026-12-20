@@ -195,6 +195,8 @@
   segments of the longest strings do, so that their dictionaries are not decoded twice. Reading `ps_comment` of TPC-H
   SF1 at 8 threads peaks at 67 MiB instead of 201, and `DISTINCT ON (ps_partkey) *` of `partsupp` at 137 MiB instead of
   240 (the C++ baseline: 132), as fast or faster (phase 784).
+- `epoch_ms`, `epoch_us` and `epoch_ns` of dates and timestamps work on whole vectors instead of one value at a time, and
+  text of the form `YYYY-MM-DD HH:MM:SS` casts to a timestamp without going through the parser of all forms (phase 851).
 - Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
   both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
   again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
