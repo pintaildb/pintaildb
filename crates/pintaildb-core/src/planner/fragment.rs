@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 /// What a fragment starts with, and the version of its layout: a reader refuses any other.
 const MAGIC: &[u8; 4] = b"PTLF";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// The start of the message of an error for what a fragment cannot hold.
 pub const UNSUPPORTED: &str = "fragment serialization does not support";
@@ -440,6 +440,8 @@ enum Source {
     Overload(u32),
     /// a [`FunctionResolver`]
     Resolver,
+    /// DECIMAL arithmetic of the types it was resolved to, checked for overflow or not
+    Decimal { checked: bool },
     /// its binder, run again with its children as they were read ([`rebind`])
     Rebind,
 }
@@ -675,6 +677,8 @@ fn overload(name: &str, index: usize, arguments: &[LogicalType]) -> Option<Scala
     }
 }
 
+use crate::function::operators::resolved_decimal_arithmetic as decimal;
+
 /// Where the reader finds `function`, without binding it again: its overload in the registry, or a resolver.
 fn source_of(function: &ScalarFunction) -> Option<Source> {
     let count = BuiltinFunctions::get()
@@ -684,6 +688,13 @@ fn source_of(function: &ScalarFunction) -> Option<Source> {
         overload(&function.name, index, &function.arguments).is_some_and(|found| same_function(&found, function))
     }) {
         return Some(Source::Overload(index as u32));
+    }
+    // the arithmetic of DECIMALs resolves to other types when its resolved ones are resolved again
+    if let Some(checked) = [false, true].into_iter().find(|&checked| {
+        decimal(&function.name, &function.arguments, &function.return_type, checked)
+            .is_some_and(|found| same_function(&found, function))
+    }) {
+        return Some(Source::Decimal { checked });
     }
     resolved(&function.name, &function.arguments, &function.return_type)
         .is_some_and(|found| same_function(&found, function) && function.resolve_types.is_none())
@@ -756,6 +767,7 @@ pub mod scalar {
         let found = match r.source {
             Source::Overload(index) => overload(&r.name, index as usize, &r.arguments),
             Source::Resolver => resolved(&r.name, &r.arguments, &r.return_type),
+            Source::Decimal { checked } => decimal(&r.name, &r.arguments, &r.return_type, checked),
             // bound again with its children by the expression that holds it
             Source::Rebind => Some(ScalarFunction::new(
                 r.name.as_str(),

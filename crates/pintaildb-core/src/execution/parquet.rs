@@ -4577,6 +4577,42 @@ impl std::fmt::Debug for ScanJob {
 }
 
 impl PhysicalParquetScan {
+    /// The row groups of every file, in the order of their rows; a file without row groups is there too, for what
+    /// opening it checks.
+    fn all_morsels(&self) -> Result<Vec<(usize, Option<usize>)>> {
+        let mut morsels = Vec::new();
+        for (file, path) in self.scan.files.all()?.iter().enumerate() {
+            let (metadata, _) = self.scan.footers.metadata(path)?;
+            match metadata.num_row_groups() {
+                0 => morsels.push((file, None)),
+                groups => morsels.extend((0..groups).map(|group| (file, Some(group)))),
+            }
+        }
+        Ok(morsels)
+    }
+
+    /// What threads share that read `morsels`, and how many those are.
+    fn source_of(
+        &self,
+        morsels: Vec<(usize, Option<usize>)>,
+        logger: Option<Arc<crate::logging::LogTarget>>,
+        file_logger: Option<Arc<crate::logging::LogTarget>>,
+    ) -> (super::physical::SharedSourceState, usize) {
+        let count = morsels.len();
+        let read_ahead = self.read_ahead_scan(Cursor::Morsels {
+            morsels: morsels.clone(),
+            next: 0,
+        });
+        let shared = ParallelParquetScan {
+            morsels: Morsels::All(morsels),
+            logger,
+            file_logger,
+            prefetch: Mutex::new(ScanPrefetch::default()),
+            read_ahead,
+        };
+        (Box::new(shared), count)
+    }
+
     /// `InitializeReadAhead`: the read-ahead of the scan over `cursor`, if the settings have one.
     fn read_ahead_scan(&self, cursor: Cursor) -> Option<Arc<ReadAheadScan>> {
         let logger = self.logger.clone().or_else(crate::logging::current_file_logger);
@@ -5060,33 +5096,22 @@ impl PhysicalOperator for PhysicalParquetScan {
             };
             return Some((Box::new(shared), 0));
         }
-        let mut morsels = Vec::new();
-        // the files at once: every one is listed (an error is the scan's, read in order)
-        let files = self.scan.files.all().ok()?;
-        for (file, path) in files.iter().enumerate() {
-            // a file that can't be read gives its error where the files are read in order
-            let (metadata, _) = self.scan.footers.metadata(path).ok()?;
-            match metadata.num_row_groups() {
-                0 => morsels.push((file, None)),
-                groups => morsels.extend((0..groups).map(|group| (file, Some(group)))),
-            }
-        }
+        // an error is the scan's, read in order
+        let morsels = self.all_morsels().ok()?;
         if morsels.len() < 2 {
             return None;
         }
-        let count = morsels.len();
-        let read_ahead = self.read_ahead_scan(Cursor::Morsels {
-            morsels: morsels.clone(),
-            next: 0,
-        });
-        let shared = ParallelParquetScan {
-            morsels: Morsels::All(morsels),
-            logger,
-            file_logger,
-            prefetch: Mutex::new(ScanPrefetch::default()),
-            read_ahead,
-        };
-        Some((Box::new(shared), count))
+        Some(self.source_of(morsels, logger, file_logger))
+    }
+    /// Every `shares`-th row group: they are as they are in the files, whoever reads them.
+    fn share_source(&self, share: usize, shares: usize) -> Result<Option<(super::physical::SharedSourceState, usize)>> {
+        if !self.filter.as_ref().is_none_or(super::physical::parallel_expression) {
+            return Ok(None);
+        }
+        let morsels = self.all_morsels()?.into_iter().skip(share).step_by(shares).collect();
+        let file_logger = crate::logging::current_file_logger();
+        let logger = self.logger.clone().or_else(|| file_logger.clone());
+        Ok(Some(self.source_of(morsels, logger, file_logger)))
     }
     /// A morsel is a row group, unless files are read ahead: then each morsel claims the next job.
     fn morsel_unit(&self, state: &super::physical::SharedSourceState) -> Option<usize> {

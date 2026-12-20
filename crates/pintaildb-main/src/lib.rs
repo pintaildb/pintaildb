@@ -7222,7 +7222,11 @@ impl ClientContext {
         let asof_plans = self.asof_plans(&plan);
         use pintaildb_core::execution::exchange::workers::with_workers;
         let workers = self.workers.clone();
-        let distributed = with_workers(workers.clone(), pintaildb_core::execution::distributed_planning);
+        let distributed = with_workers(
+            workers.clone(),
+            self.thread_count(),
+            pintaildb_core::execution::distributed_planning,
+        );
         if distributed {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
         }
@@ -7231,7 +7235,9 @@ impl ClientContext {
         pintaildb_core::execution::check_plan(&plan)?;
         // a choice of an earlier plan is not this one's
         pintaildb_core::optimizer::distribute_cost::take_last_choice();
-        let plan = with_workers(workers, || pintaildb_core::execution::prepare_plan(plan));
+        let plan = with_workers(workers, self.thread_count(), || {
+            pintaildb_core::execution::prepare_plan(plan)
+        });
         // with forced exchanges or the cost model the optimized plan shows the exchanges and split scans the
         // distributed planner placed, and the cost model's choice above them
         if distributed {
@@ -8437,6 +8443,7 @@ impl ClientContext {
         let workers = self.workers.clone();
         if pintaildb_core::execution::exchange::workers::with_workers(
             workers.clone(),
+            self.thread_count(),
             pintaildb_core::execution::distributed_planning,
         ) {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
@@ -8465,7 +8472,9 @@ impl ClientContext {
             plan
         };
         let creating = profiling.map(|_| std::time::Instant::now());
-        let plan = pintaildb_core::execution::exchange::workers::with_workers(workers, || create_plan(plan));
+        let plan = pintaildb_core::execution::exchange::workers::with_workers(workers, self.thread_count(), || {
+            create_plan(plan)
+        });
         let physical = profiling.map(|_| std::time::Instant::now());
         // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved
         let physical_steps = match (binding_start, bound_columns, creating, physical) {
