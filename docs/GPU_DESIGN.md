@@ -1095,5 +1095,6 @@ Phase 847, on a branch of its own, gives dates a typed kernel too: about 240 ms 
 
 **Checks.** On the laptop all GPU tests and clippy pass, and the corpus, with the GPU forced and off, fails in the files it failed in before this
 phase, and in files that read from the internet, which did not answer in time.
+On the box clippy is clean and the GPU tests pass on all three devices; nothing was timed there.
 
 **Left:** `day`, `dayofyear`, `week` and `decade`, and conditions on parts that the optimizer does not turn into ranges.
