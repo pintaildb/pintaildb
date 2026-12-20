@@ -763,6 +763,11 @@
 
 ### Fixes
 
+- **Wrong results in 0.1.0 to 0.1.3:** after an `UPDATE` gave a column values beyond its earlier least or greatest one,
+  a query for those values could find no rows when another connection of the same process queried the table at the same
+  moment. The same query was right afterwards, but a transaction that began at that moment could keep the mistake until
+  its end. `max` and `min` of the column could be wrong in the same way. Until you update,
+  `SET disabled_optimizers = 'statistics_propagation'` avoids it (phase 872).
 - **Wrong results in 0.1.0 to 0.1.3:** a query of a table in a database file could count rows twice or miss rows, or fail
   with "index out of bounds", while another connection of the same process added many rows to that table, as an `INSERT`
   of 200,000 rows does. A transaction that began just then could see the same. Each query now sees all rows of such a

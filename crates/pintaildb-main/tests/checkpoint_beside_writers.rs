@@ -392,3 +392,67 @@ fn queries_beside_inserts_find_whole_inserts() {
         assert_eq!(texts(&db, "SELECT count(*) FROM t"), [(START + 12 * ROWS).to_string()]);
     }
 }
+
+/// What is known of a column's values takes in those of an UPDATE when a query first needs it: the queries that run at
+/// once then all have to find the new values, as has a transaction that begins just then.
+#[test]
+fn queries_at_once_after_a_change() {
+    const THREADS: usize = 6;
+    let in_file = DatabaseInstance::open_file(&file("change"), false).unwrap();
+    for (name, db, rounds) in [("in memory", DatabaseInstance::new(), 60), ("in a file", in_file, 20)] {
+        let setup = "CREATE TABLE t AS SELECT range::INTEGER AS i, (range % 1000)::INTEGER AS v, \
+                     'k' || (range % 1000) AS s FROM range(30000); CHECKPOINT";
+        run_all(&db, &[SETTINGS.to_string(), setup.to_string()]);
+        let barrier = std::sync::Barrier::new(THREADS);
+        let warm = "SELECT count(*) FROM t WHERE v = 1 AND s = 'k1'";
+        run_all(&db, &[warm.to_string()]);
+        for round in 0..rounds {
+            let (value, row) = (1000 + round, round % 1000);
+            let change = match round % 4 {
+                0 => format!("INSERT INTO t SELECT -1, {value}, 'z{value}' FROM range(30)"),
+                1 => {
+                    format!("BEGIN; UPDATE t SET v = {value}, s = 'z{value}' WHERE i >= 0 AND i % 1000 = {row}; COMMIT")
+                }
+                2 => format!(
+                    "DELETE FROM t WHERE i = {row} + 2000; UPDATE t SET v = {value}, s = 'z{value}' WHERE i >= 0 AND \
+                     i % 1000 = {row} + 1"
+                ),
+                _ => format!("UPDATE t SET v = {value}, s = 'z{value}' WHERE i >= 0 AND i % 1000 = {row}"),
+            };
+            run_all(&db, &[change]);
+            let ask = |connection: &mut ClientContext| {
+                let sql = [
+                    format!("SELECT count(*) FROM t WHERE v = {value}"),
+                    format!("SELECT count(*) FROM t WHERE s = 'z{value}'"),
+                    "SELECT max(v) FROM t".to_string(),
+                ];
+                sql.map(|sql| {
+                    let result = connection.query(&sql).unwrap();
+                    result.value(0, 0).try_to_string().unwrap()
+                })
+            };
+            let found: Vec<_> = std::thread::scope(|scope| {
+                let running: Vec<_> = (0..THREADS)
+                    .map(|thread| {
+                        let (db, barrier, ask) = (&db, &barrier, &ask);
+                        scope.spawn(move || {
+                            let mut connection = ClientContext::new(db.clone());
+                            barrier.wait();
+                            if thread % 2 == 1 {
+                                connection.query("BEGIN").unwrap();
+                            }
+                            ask(&mut connection)
+                        })
+                    })
+                    .collect();
+                running.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            let expected = ask(&mut ClientContext::new(db.clone()));
+            assert_eq!(expected[2], value.to_string());
+            assert!(expected[0] != "0" && expected[0] == expected[1]);
+            for found in &found {
+                assert_eq!(found, &expected, "{name}, round {round}");
+            }
+        }
+    }
+}
