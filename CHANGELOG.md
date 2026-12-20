@@ -156,6 +156,9 @@
 
 ### Performance
 
+- Queries clear less memory that they then write over: the results of arithmetic, number casts and packed text keys, the
+  rows of a GROUP BY's table and long texts go into memory as it is. TPC-DS Q4 at SF1 takes about 3% less time on
+  8 threads, Q78 about 2%.
 - `date_trunc` of a DATE column works on the days of a whole vector, as it did on timestamps, where it made a general
   value of each row. Revenue and count of TPC-H SF10 `lineitem` by `date_trunc('month', l_shipdate)`, at 8 threads on an
   M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms (phase 847).
