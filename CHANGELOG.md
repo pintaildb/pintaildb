@@ -791,6 +791,8 @@
 - A `CHECKPOINT`, also an automatic one, could come between an `INSERT` or `CREATE TABLE AS` of another connection and its
   entry in the log. With many rows, the file could then not be read after it was opened again ("Corrupt database file:
   block ... is past the end of the file"). A commit now keeps checkpoints out until the log has it.
+- A query on one connection could miss rows, or fail with "index out of bounds", while an `INSERT`, `CREATE TABLE AS` or
+  `COPY ... FROM` of many rows on another connection was writing its entry in the log. Queries now wait for that entry.
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that

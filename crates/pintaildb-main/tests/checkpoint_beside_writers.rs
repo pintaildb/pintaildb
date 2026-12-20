@@ -335,3 +335,48 @@ fn a_commit_that_fails_in_the_log() {
     let db = DatabaseInstance::open_file(&path, false).unwrap();
     assert_eq!(texts(&db, "SELECT count(*), sum(i) FROM t"), ["10", "45"]);
 }
+
+/// A commit moves the rows it appended from memory to blocks: whoever reads meanwhile finds all of them or none.
+#[test]
+fn queries_beside_inserts_find_whole_inserts() {
+    let path = file("queries");
+    let db = DatabaseInstance::open_file(&path, false).unwrap();
+    let done = AtomicBool::new(false);
+    let queries = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let running: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut connection = ClientContext::new(db.clone());
+                    while !done.load(Ordering::SeqCst) {
+                        // none before the table is there
+                        let sql = "SELECT count(*), coalesce(sum(i), 0) FROM t WHERE i >= 0";
+                        let result = match connection.query(sql) {
+                            Err(error) if error.kind == ErrorKind::Catalog => continue,
+                            result => result.unwrap(),
+                        };
+                        let count: usize = result.value(0, 0).try_to_string().unwrap().parse().unwrap();
+                        let sum: usize = result.value(1, 0).try_to_string().unwrap().parse().unwrap();
+                        assert!(count > 0 && count.is_multiple_of(ROWS), "{count} rows");
+                        assert_eq!(sum, count / ROWS * (ROWS * (ROWS - 1) / 2));
+                        queries.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        let mut writer = ClientContext::new(db.clone());
+        for _ in 0..12 {
+            let create = format!("CREATE OR REPLACE TABLE t AS SELECT range::INTEGER AS i FROM range({ROWS})");
+            let insert = format!("INSERT INTO t SELECT range FROM range({ROWS})");
+            for sql in [&create, &insert, &insert] {
+                writer.query(sql).unwrap();
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        assert!(
+            running.into_iter().all(|reader| reader.join().is_ok()),
+            "a query failed"
+        );
+    });
+    assert!(queries.into_inner() > 0);
+}

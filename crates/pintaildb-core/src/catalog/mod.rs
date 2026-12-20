@@ -1449,9 +1449,13 @@ impl TableCatalogEntry {
 
     /// The rows of the table are now `source`, which a commit made of them, writing those it appended to blocks.
     pub fn set_appended(&self, source: Arc<dyn TableSource>) {
-        self.set_row_ids(source.row_ids());
-        *self.storage.write() = ColumnDataCollection::new(self.types());
-        *self.source.write() = Some(source);
+        let ids = source.row_ids();
+        // both at once, in the order of `load_rows`: in between, the rows would be nowhere
+        let mut current = self.source.write();
+        let mut storage = self.storage.write();
+        *storage = ColumnDataCollection::new(self.types());
+        *current = Some(source);
+        self.set_row_ids(ids);
     }
 
     /// [`Self::write_full_row_groups`] of `WRITE_BUFFER_ROW_GROUP_COUNT` row groups, with the writer of the table's database.

@@ -1336,11 +1336,12 @@ impl DatabaseInstance {
     /// `threshold` bytes and nobody is in the middle of a transaction. A checkpoint that fails is the error it
     /// returns, with whether the commit is durable anyway, being in the log (`DuckTransactionManager::CommitTransaction`).
     ///
-    /// `held` is the lock of this database, kept since what is committed was written: until the log has that, no
-    /// checkpoint may come between, as the blocks an append left open have no place in the file yet.
+    /// `held` is the lock of this database, kept since what is committed was written. Until the log has that, no
+    /// checkpoint may come between, as the blocks an append left open have no place in the file yet, nor may anybody
+    /// read, as the rows it appended move from memory to blocks here.
     fn log_commit(
         &self,
-        held: Option<parking_lot::RwLockReadGuard<'_, ()>>,
+        held: Option<parking_lot::RwLockWriteGuard<'_, ()>>,
         threshold: u64,
         entry_limit: u64,
         abort: &str,
@@ -1353,7 +1354,7 @@ impl DatabaseInstance {
             std::thread::sleep(std::time::Duration::from_millis(pause));
         }
         // what a statement is in the middle of isn't committed, nor are its rows all there
-        let reading = held.unwrap_or_else(|| self.statements.read());
+        let reading = held.is_none().then(|| self.statements.read());
         let blocks = file.buffer.block_manager();
         let mut log = file.log.lock();
         let identifier = blocks.main_header().db_identifier;
@@ -1365,7 +1366,7 @@ impl DatabaseInstance {
             let size = log.commit_unlogged(&self.catalog, &file.name, blocks.block_size())?;
             let updates = log.last_commit_updates();
             drop(log);
-            drop(reading);
+            drop((held, reading));
             if size >= threshold
                 && (!updates || self.transactions.lock().open.is_empty())
                 && !self.catalog.has_writers()
@@ -1399,7 +1400,7 @@ impl DatabaseInstance {
         if crash {
             const CRASH: &str = "Simulated crash before WAL_FLUSH write";
             drop(log);
-            drop(reading);
+            drop((held, reading));
             self.invalidate(CRASH);
             return Err(Error::new(ErrorKind::Fatal, CRASH));
         }
@@ -1409,7 +1410,7 @@ impl DatabaseInstance {
         // that updated, deleted or dropped something does not, as they may need what was there before
         let updates = log.last_commit_updates();
         drop(log);
-        drop(reading);
+        drop((held, reading));
         if full && (!updates || self.transactions.lock().open.is_empty()) && !self.catalog.has_writers() {
             let _writing = self.statements.write();
             return Ok(self.write_checkpoint_with(abort).err().map(|error| (error, true)));
@@ -4977,7 +4978,7 @@ impl ClientContext {
                             return Err(error);
                         }
                         if is_modified(&databases[at]) {
-                            held = Some(parking_lot::RwLockWriteGuard::downgrade(writing));
+                            held = Some(writing);
                         }
                     }
                 }
@@ -5034,7 +5035,7 @@ impl ClientContext {
     fn log_commit_of(
         &self,
         database: &Arc<DatabaseInstance>,
-        held: Option<parking_lot::RwLockReadGuard<'_, ()>>,
+        held: Option<parking_lot::RwLockWriteGuard<'_, ()>>,
     ) -> Result<()> {
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
         let entry_limit = self
@@ -5817,7 +5818,7 @@ impl ClientContext {
             }
             // also for a SELECT, as `nextval` is one; not with the lock of a database that `USE` has left
             let held = writing.take().filter(|_| Arc::ptr_eq(&db, &self.db));
-            self.log_commit_of(&self.db.clone(), held.map(parking_lot::RwLockWriteGuard::downgrade))?;
+            self.log_commit_of(&self.db.clone(), held)?;
             // the sequences of another database the statement advanced commit there
             if let Some(database) = sequence_database.filter(|database| !Arc::ptr_eq(database, &self.db)) {
                 self.log_commit_of(&database, None)?;
