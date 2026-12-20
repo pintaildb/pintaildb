@@ -1497,6 +1497,19 @@ impl TableSource for DiskTable {
         })))
     }
 
+    fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
+        // (each part would ask for the blocks of the whole group)
+        if self.alive[group].is_some() || columns.is_empty() || self.buffer.prefetch_enabled() {
+            return Ok(None);
+        }
+        let columns = columns
+            .iter()
+            .map(|&column| Ok((self.persistent_column(group, column)?, &self.table.columns[column].ty)))
+            .collect::<Result<Vec<_>>>()?;
+        let rows = self.table.row_groups[group].tuple_count as usize;
+        Ok(super::column_scan::part_starts(&columns, rows, parts))
+    }
+
     fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
         if self.alive[group].is_some() {
             return Ok(None);

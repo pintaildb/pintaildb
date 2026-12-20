@@ -97,6 +97,24 @@ impl StringT {
         }
     }
 
+    /// [`Self::from_raw_parts`] of a string longer than an inlined one whose first bytes are `prefix`, without reading
+    /// any of it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::from_raw_parts`].
+    pub(crate) unsafe fn with_prefix(ptr: *const u8, len: usize, prefix: [u8; 4]) -> Self {
+        assert!(
+            len > Self::INLINE_LENGTH && len <= Self::MAX_LENGTH,
+            "a string of another length"
+        );
+        Self {
+            len: len as u32,
+            prefix,
+            tail: Tail { ptr },
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len as usize
     }

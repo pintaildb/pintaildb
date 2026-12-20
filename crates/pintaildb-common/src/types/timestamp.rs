@@ -155,6 +155,33 @@ pub fn try_convert_timestamp_tz<'a>(
     convert_tz(buf, true, nanos)
 }
 
+/// The timestamp of a text of exactly the form `YYYY-MM-DD HH:MM:SS` (or with a `T`), the one most files have, read by
+/// its positions. `None` for any other text, and for a date or a time of day that does not exist: those are for the
+/// whole parser, which also finds the error.
+#[inline]
+fn fixed_width(buf: &[u8]) -> Option<Timestamp> {
+    let buf: &[u8; 19] = buf.try_into().ok()?;
+    let separators = buf[4] == b'-' && buf[7] == b'-' && matches!(buf[10], b' ' | b'T') && buf[13] == b':';
+    if !separators || buf[16] != b':' {
+        return None;
+    }
+    let mut largest = 0;
+    let mut two = |at: usize| {
+        let (tens, ones) = (buf[at].wrapping_sub(b'0'), buf[at + 1].wrapping_sub(b'0'));
+        largest = largest.max(tens).max(ones);
+        i32::from(tens) * 10 + i32::from(ones)
+    };
+    let year = two(0) * 100 + two(2);
+    let (month, day) = (two(5), two(8));
+    let (hour, minute, second) = (two(11), two(14), two(17));
+    if largest > 9 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let date = Date::from_ymd(year, month, day)?;
+    let seconds = i64::from((hour * 60 + minute) * 60 + second);
+    Timestamp::from_datetime(date, Time(seconds * MICROS_PER_SEC))
+}
+
 /// `Timestamp::TryConvertTimestampTZ`: returns the timestamp and any trailing zone name.
 fn convert_tz<'a>(
     buf: &'a [u8],
@@ -166,6 +193,9 @@ fn convert_tz<'a>(
         has_offset: false,
         zone: None,
     };
+    if let Some(timestamp) = fixed_width(buf) {
+        return Ok(plain(timestamp));
+    }
     let parsed = Date::try_convert(buf, false).map_err(|e| match e {
         DateCastError::IncorrectFormat => TimestampCastError::IncorrectFormat,
         DateCastError::Range => TimestampCastError::Range,
@@ -440,6 +470,52 @@ pub fn timestamp_sec_to_string(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A text of the fixed form gives what the same text gives the whole parser, which a space in front sends it to.
+    #[test]
+    fn fixed_width_texts_parse_as_the_others_do() {
+        let same = |text: &str| {
+            let (mut short, mut long) = (7, 7);
+            let whole = format!(" {text}");
+            assert_eq!(fixed_width(whole.as_bytes()), None);
+            let expected = Timestamp::try_convert(whole.as_bytes(), Some(&mut long)).map_err(|e| format!("{e:?}"));
+            let got = Timestamp::try_convert(text.as_bytes(), Some(&mut short)).map_err(|e| format!("{e:?}"));
+            assert_eq!(got, expected, "{text}");
+            assert_eq!(short, long, "{text}");
+            got.is_ok()
+        };
+        let (mut read, mut refused) = (0, 0);
+        let mut check = |text: &str| if same(text) { read += 1 } else { refused += 1 };
+        for year in [
+            "0000", "0001", "1582", "1899", "1900", "1970", "2000", "2009", "2024", "9999",
+        ] {
+            for month in ["00", "01", "02", "04", "12", "13"] {
+                for day in ["00", "01", "28", "29", "30", "31", "32"] {
+                    for time in [
+                        "00:00:00", "23:59:59", "24:00:00", "24:00:01", "12:60:00", "12:00:60", "99:00:00",
+                    ] {
+                        check(&format!("{year}-{month}-{day} {time}"));
+                    }
+                }
+            }
+        }
+        // every position with another character
+        let text = b"2009-01-04T02:52:00";
+        for at in 0..text.len() {
+            for other in [
+                b' ', b'-', b':', b'T', b'/', b'.', b'9', b'a', b'+', b'Z', 0, 0x80, 0xff,
+            ] {
+                let mut changed = text.to_vec();
+                changed[at] = other;
+                if let Ok(changed) = std::str::from_utf8(&changed) {
+                    check(changed);
+                }
+            }
+        }
+        assert!(read > 500 && refused > 500, "{read} read, {refused} refused");
+        let fast = fixed_width(text).map(|t| t.to_string());
+        assert_eq!(fast.as_deref(), Some("2009-01-04 02:52:00"));
+    }
 
     #[test]
     fn formatting_matches_pintaildb() {
