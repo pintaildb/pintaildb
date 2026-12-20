@@ -97,7 +97,8 @@ output, or deletes it (you can undo that). **SQL** and **Result** in a SQL cell'
 line) or its result (to the line with the row count and time). The notebook file keeps the folds.
 
 Every cell runs on the same connection, so what one cell sets up, the next one sees: `SET`, `USE`, temporary tables,
-an open transaction. A cell may hold several statements; it shows the result of the last one.
+an open transaction. A cell may hold several statements; it shows the result of the last one. To start over, see
+[Restart the session](#restart-the-session).
 
 ### Keys
 
@@ -130,6 +131,21 @@ its queries.
 
 A Markdown cell that is shown, not being edited, has no border or tint, so it reads as part of the page. It gets them
 back while it is selected or being edited.
+
+### Restart the session
+
+**Restart the session…** in the **⋯** menu gives the cells a new connection, without stopping the server. It is the way
+to check that a notebook works from its first cell on, or to get out of a setting or a transaction you no longer want.
+
+- What the cells set up is gone: `SET`, `USE`, temporary tables and the views of [named cells](#named-cells). Changes
+  in a transaction that wasn't committed are rolled back.
+- The database stays as it is, with its tables, attached databases and connections, also when it is in memory.
+- Queries that run or wait end, as with Stop.
+- The results shown stay, marked [out of date](#out-of-date-results). Rows that weren't read yet are gone; run the cell
+  again to see them.
+
+**Restart and run all** then runs every cell from the top. All the notebooks and tabs you have open on one server use
+the same session, so a restart is for all of them.
 
 ### Named cells
 
@@ -182,7 +198,8 @@ under it are dimmed. A result is out of date when:
 
 - its SQL was edited since it ran;
 - a named cell it reads (or one that cell reads) ran with other SQL since;
-- an input it reads (directly or through a named cell) changed since.
+- an input it reads (directly or through a named cell) changed since;
+- the [session was restarted](#restart-the-session) since.
 
 Changing an input runs its cells again, so they are out of date only when that run stopped before them. A named cell
 run again with the same SQL leaves its readers as they are. Changes to tables (an `INSERT` in another cell) are not

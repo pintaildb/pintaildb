@@ -35,6 +35,9 @@
 
 ### Notebook
 
+- **Restart the session…** in the notebook's **⋯** menu gives the cells a new connection without stopping the server:
+  settings, temporary tables and an open transaction are gone, the database stays. **Restart and run all** then runs
+  every cell from the top.
 - The Inputs panel: the panel on the right has an **Inputs** tab beside **Tables**, with every input of the notebook
   as a card to set, and **+ New input** to make one with a label, a help line and, for a number, a range. An input
   made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
