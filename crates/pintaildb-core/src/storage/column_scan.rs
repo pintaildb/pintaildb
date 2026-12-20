@@ -668,7 +668,8 @@ impl ColumnReader {
         };
         let width = *width;
         let row_of = |row: u32| row.wrapping_add(delta) as usize;
-        let mut vector = self.cache.take(&self.ty, rows.len().max(STANDARD_VECTOR_SIZE));
+        // (room for about the rows there are, as a new vector's is zeroed)
+        let mut vector = self.cache.take(&self.ty, rows.len().next_power_of_two().max(64));
         let target = vector.number_bytes_mut();
         let mut from = 0;
         while from < rows.len() {

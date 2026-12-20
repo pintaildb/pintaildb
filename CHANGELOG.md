@@ -188,6 +188,9 @@
   they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of
   `l_shipdate`, at 8 threads on an M1 Pro: `week` 450 to 148 ms, `dayofweek` 374 to 69 ms, `epoch` 472 to 205 ms,
   `last_day` 370 to 104 ms, `monthname` 743 to 81 ms, `date_diff` in days 1189 to 179 ms (phase 858).
+- Queries clear less memory that they then write over: the results of arithmetic, number casts and packed text keys, the
+  rows of a GROUP BY's table and long texts go into memory as it is. TPC-DS Q4 at SF1 takes about 3% less time on
+  8 threads, Q78 about 2%.
 - Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
   for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
   takes less time (phase 857).
