@@ -7,9 +7,9 @@
 - **Wrong results in 0.1.0 to 0.1.3, with database files of a storage version before 2.0:** filters on a text column
   could miss rows, also in `DELETE` and `UPDATE`, which may have to be run again. If such a file was raised to 2.0 and
   written to, its statistics may be wrong until you run `CHECKPOINT` on it once with this release. See Fixes.
-- **Several connections of one process, in 0.1.0 to 0.1.3:** queries beside a large `INSERT` could count rows twice or miss
-  some, and queries just after an `UPDATE` could miss the changed rows. In rare cases, a `CHECKPOINT` beside a statement
-  that added more than 614,400 rows made the database file unreadable. See Fixes.
+- **Several connections of one process, in 0.1.0 to 0.1.3:** queries beside a large `INSERT` could count rows twice or
+  miss some, and queries just after an `UPDATE` could miss the changed rows. In rare cases, a `CHECKPOINT` beside
+  statements that added many rows made the database file unreadable. See Fixes.
 - **Wrong results in 0.1.0 to 0.1.3:** `min` and `max` of a text column in a database file could give a cut-off text. See
   Fixes.
 - **Security, in 0.1.0 to 0.1.3:** preparing a statement could show the columns of a file that only another database's
@@ -801,9 +801,10 @@
 - With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
   that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
 - **Unreadable files, in 0.1.0 to 0.1.3:** a `CHECKPOINT`, also an automatic one, could come between an `INSERT` or
-  `CREATE TABLE AS` of another connection and its entry in the log. When the statement added more than 614,400 rows, the
-  file could then not be read after it was opened again ("Corrupt database file: block ... is past the end of the file").
-  This was rare. A commit now keeps checkpoints out until the log has it (phase 872).
+  `CREATE TABLE AS` of another connection and its entry in the log. When more than 614,400 rows of a table were on their
+  way into the file, from one statement or from several connections at once, the file could then not be read after it was
+  opened again ("Corrupt database file: block ... is past the end of the file"). This was rare. A commit now keeps
+  checkpoints out until the log has it (phase 872).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
