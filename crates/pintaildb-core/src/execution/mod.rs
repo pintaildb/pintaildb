@@ -1450,6 +1450,8 @@ struct Pipeline<'a> {
     sink: &'a dyn PhysicalOperator,
     /// which of the sink's children this pipeline comes from
     input: usize,
+    /// what the batches of its morsels count from: those of a UNION's branches follow one another
+    first_batch: usize,
     /// the last pipeline of this input of the sink
     finish_input: bool,
     finalize: bool,
@@ -1670,7 +1672,8 @@ impl Pipeline<'_> {
                 let profiler = profiler::current();
                 let mut started = profiler.as_ref().map(|_| std::time::Instant::now());
                 let mut sink = |chunk: &DataChunk| -> Result<()> {
-                    self.sink.sink_local_input(self.input, &mut local, index, chunk)?;
+                    self.sink
+                        .sink_local_input(self.input, &mut local, self.first_batch + index, chunk)?;
                     Self::push_direct(direct, &mut consumer_states, chunk, &mut |position, d, chunk| {
                         d.sink
                             .sink_local_input(d.input, &mut consumer_locals[position], base + index, chunk)
@@ -1696,7 +1699,7 @@ impl Pipeline<'_> {
                 }
                 // the rows held back are of this batch (`PARTITIONED`: a cache spans no two of them)
                 self.flush_caches(&mut states, &mut sink)?;
-                self.sink.batch_done_local(&mut local, index)?;
+                self.sink.batch_done_local(&mut local, self.first_batch + index)?;
                 for (d, consumer_local) in direct.iter().zip(consumer_locals.iter_mut()) {
                     d.sink.batch_done_local(consumer_local, base + index)?;
                 }
@@ -1872,48 +1875,84 @@ fn constant_rows(rows: &[Vec<BoundExpr>], types: &[pintaildb_common::types::Logi
 /// pipelines that feed `sink` and the ones they depend on.
 fn build_pipelines<'a>(sink: &'a dyn PhysicalOperator, pipelines: &mut Vec<Pipeline<'a>>) {
     for input in sink.sink_children() {
-        let mut operators = Vec::new();
-        let mut current = sink.children()[input].as_ref();
-        // walk down through the streaming operators to this pipeline's source
-        while !current.is_source() {
-            operators.push(current);
-            if current.is_sink() {
-                // a join: its build side runs first
-                build_pipelines(current, pipelines);
-            }
-            current = current.children()[0].as_ref();
+        let mut branches = 0;
+        build_branch(
+            sink,
+            input,
+            sink.children()[input].as_ref(),
+            &[],
+            &mut branches,
+            pipelines,
+        );
+        pipelines.last_mut().expect("just added").finish_input = true;
+    }
+    pipelines.last_mut().expect("just added").finalize = true;
+}
+
+/// Whether the rows of a UNION can go on into `sink` through the operators `above` it as its branches give them,
+/// rather than being kept: each branch is then a pipeline of its own (`MetaPipeline::CreateUnionPipeline`). It takes a
+/// parallel sink that does not depend on the order of its rows (an aggregate), through parallel operators; other sinks
+/// get the rows of the branches in their order, from the UNION.
+fn streams_union(sink: &dyn PhysicalOperator, input: usize, above: &[&dyn PhysicalOperator]) -> bool {
+    use physical::ExternalInput;
+    sink.external_input() != ExternalInput::Unsupported
+        && sink.parallel_sink_input(input)
+        && above
+            .iter()
+            .all(|op| op.external_input() != ExternalInput::Unsupported && op.parallel_operator())
+}
+
+/// The pipelines of the rows of `current`, which go through the operators `above` it, the topmost first, into input
+/// `input` of `sink`. `branches` counts the pipelines with a source of their own into that input.
+fn build_branch<'a>(
+    sink: &'a dyn PhysicalOperator,
+    input: usize,
+    mut current: &'a dyn PhysicalOperator,
+    above: &[&'a dyn PhysicalOperator],
+    branches: &mut usize,
+    pipelines: &mut Vec<Pipeline<'a>>,
+) {
+    let mut operators = above.to_vec();
+    // walk down through the streaming operators to this pipeline's source
+    while !current.is_source() {
+        operators.push(current);
+        if current.is_sink() {
+            // a join: its build side runs first
+            build_pipelines(current, pipelines);
         }
+        current = current.children()[0].as_ref();
+    }
+    let pipeline = |source, operators, first_batch| Pipeline {
+        source,
+        operators,
+        sink,
+        input,
+        first_batch,
+        finish_input: false,
+        finalize: false,
+    };
+    if current.is_union() && streams_union(sink, input, &operators) {
+        operators.push(current);
+        for child in current.children() {
+            build_branch(sink, input, child.as_ref(), &operators, branches, pipelines);
+        }
+    } else {
         if current.is_sink() {
             // the source is also a sink (e.g. INSERT): its own input pipeline runs first
             build_pipelines(current, pipelines);
         }
-        operators.reverse();
-        // the rows of RIGHT and FULL joins that nothing matched go through the operators above them
-        let unmatched: Vec<Pipeline<'a>> = operators
-            .iter()
-            .enumerate()
-            .filter(|(_, op)| op.has_unmatched_source())
-            .map(|(position, op)| Pipeline {
-                source: *op,
-                operators: operators[position + 1..].to_vec(),
-                sink,
-                input,
-                finish_input: false,
-                finalize: false,
-            })
-            .collect();
-        pipelines.push(Pipeline {
-            source: current,
-            operators,
-            sink,
-            input,
-            finish_input: false,
-            finalize: false,
-        });
-        pipelines.extend(unmatched);
-        pipelines.last_mut().expect("just added").finish_input = true;
+        let through = operators.iter().rev().copied().collect();
+        pipelines.push(pipeline(current, through, *branches << morsel_order::PIPELINE_SHIFT));
+        *branches += 1;
     }
-    pipelines.last_mut().expect("just added").finalize = true;
+    // The rows of RIGHT and FULL joins that nothing matched go through the operators above them, the lowest join's
+    // first. Those of a join above a UNION come once, after all its branches.
+    for position in (above.len()..operators.len()).rev() {
+        if operators[position].has_unmatched_source() {
+            let through = operators[..position].iter().rev().copied().collect();
+            pipelines.push(pipeline(operators[position], through, 0));
+        }
+    }
 }
 
 /// Runs a plan with resolved column bindings, and returns its rows.

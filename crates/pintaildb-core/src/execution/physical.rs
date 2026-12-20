@@ -345,6 +345,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
         ExternalInput::Unsupported
     }
 
+    /// Whether it is a UNION ALL, whose branches can be pipelines of their own.
+    fn is_union(&self) -> bool {
+        false
+    }
+
     /// The materialized CTE this operator is, if it is one.
     fn as_materialized_cte(&self) -> Option<&PhysicalMaterializedCte> {
         None
@@ -3684,7 +3689,8 @@ impl PhysicalOperator for PhysicalLateralJoin {
     }
 }
 
-/// `PhysicalUnion`: collects the rows of its children, and emits them in that order.
+/// `PhysicalUnion`: collects the rows of its children, and emits them in that order. Below an aggregate it keeps no
+/// rows: its children's pipelines push them through it into the aggregate (`streams_union`).
 #[derive(Debug)]
 pub struct PhysicalUnion {
     pub types: Vec<LogicalType>,
@@ -3711,6 +3717,18 @@ impl PhysicalOperator for PhysicalUnion {
     }
     fn children(&self) -> &[Box<dyn PhysicalOperator>] {
         &self.children
+    }
+    fn is_union(&self) -> bool {
+        true
+    }
+    fn external_input(&self) -> ExternalInput {
+        ExternalInput::Pipelined
+    }
+    fn parallel_operator(&self) -> bool {
+        true
+    }
+    fn execute(&self, input: DataChunk) -> Result<DataChunk> {
+        Ok(input)
     }
     fn is_sink(&self) -> bool {
         true

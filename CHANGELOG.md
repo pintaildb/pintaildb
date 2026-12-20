@@ -169,6 +169,9 @@
 
 ### Performance
 
+- The rows of a `UNION ALL` below a `GROUP BY` or another aggregate go into it as each branch gives them, where they were
+  all kept first. Such a query takes the memory of its groups rather than of its rows, and no longer fails with "keeping
+  more than 2 GiB of rows, which needs spilling to disk, is not yet ported" (phase 865).
 - Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
   for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
   takes less time (phase 857).
