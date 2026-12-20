@@ -507,11 +507,70 @@ export async function renameNotebook(from: string, to: string, base: string, cop
   return (await response.json()).version;
 }
 
-/** Deletes notebook `path`, if its file is still at `version`. */
-export async function deleteNotebook(path: string, version: string): Promise<void> {
+/** Moves notebook `path` to the trash, if its file is still at `version`; what it is called there, or null when there
+ * was no file any more. */
+export async function deleteNotebook(path: string, version: string): Promise<number | null> {
   const response = await send(`${notebookUrl(path)}?version=${encodeURIComponent(version)}`, { method: 'DELETE' });
   if (response.status === 409) throw new Conflict((await response.json()).version ?? null);
-  if (!response.ok && response.status !== 404) throw await failure(response);
+  if (response.status === 404) return null;
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).id;
+}
+
+/** When each earlier version of notebook `path` was saved (ms, which names it), the newest first. */
+export async function listVersions(path: string): Promise<number[]> {
+  const response = await send(`/versions?path=${encodeURIComponent(path)}`);
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).versions;
+}
+
+export interface ChangeLine {
+  kind: 'plain' | 'head' | 'added' | 'removed' | 'hunk';
+  text: string;
+}
+
+/** What changed from version `id` to the notebook's file as it is. */
+export async function versionChanges(path: string, id: number): Promise<ChangeLine[]> {
+  const response = await send(`/versions/changes?path=${encodeURIComponent(path)}&id=${id}`);
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).changes;
+}
+
+/** Makes the notebook what it was at version `id`, if its file is still at `base`. */
+export async function restoreVersion(path: string, id: number, base: string): Promise<void> {
+  const response = await send('/versions/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, id, base_version: base }),
+  });
+  if (response.status === 409) throw new Conflict((await response.json()).version ?? null);
+  if (!response.ok) throw await failure(response);
+}
+
+export interface Trashed {
+  /** when it was deleted (ms), which names it */
+  id: number;
+  path: string;
+}
+
+/** The notebooks deleted, the latest first, and how many days each is kept. */
+export async function listTrash(): Promise<{ trash: Trashed[]; days: number }> {
+  const response = await send('/trash');
+  if (!response.ok) throw await failure(response);
+  return response.json();
+}
+
+/** Puts a deleted notebook back; its path, another than it had when that is taken. */
+export async function restoreTrashed(id: number): Promise<string> {
+  const response = await send(`/trash/${id}/restore`, { method: 'POST' });
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).path;
+}
+
+/** Removes a deleted notebook for good. */
+export async function removeTrashed(id: number): Promise<void> {
+  const response = await send(`/trash/${id}`, { method: 'DELETE' });
+  if (!response.ok) throw await failure(response);
 }
 
 export interface SchemaColumn {
