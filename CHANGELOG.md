@@ -183,6 +183,8 @@
 
 ### Performance
 
+- A GROUP BY on several threads copies its counts and sums less while its groups grow: a thread takes room for all the
+  groups it keeps once it has more than 2,048, not 8,192. TPC-DS Q78 at SF1 takes about 3% less time on 8 threads.
 - Every part of a DATE column (`week`, `dayofweek`, `epoch`, `date_part('isoyear', d)`, ...), `last_day`, `monthname` and
   `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
   they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of

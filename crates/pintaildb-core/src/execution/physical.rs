@@ -4883,10 +4883,11 @@ const DENSE_MERGE_SLOTS: usize = 1 << 15;
 /// How far the count of a [`HyperLogLog`] of [`crate::function::hyperloglog::PRECISION`] may be under the truth.
 const SEEN_GROUPS_ERROR_RATE: f64 = 1.04 / 32.0;
 
-/// From how many groups a thread's table that may flush gives its state lists room for all it holds before it goes
-/// out (`AggregateSinkState::sink_groups`) at once, rather than growing them by doubling: a table of a few thousand
-/// groups keeps lists of its own size.
-const SIZED_LIST_FROM: usize = 8192;
+/// Past how many groups a thread's table that may flush gives its state lists room for all it holds before it goes
+/// out (`AggregateSinkState::sink_groups`) at once, rather than growing them by doubling: one chunk's worth, as a table
+/// with more mostly fills up, and few states are copied then. From 8192 groups, TPC-DS Q78 took 4% more cycles. Pages
+/// of the room that are never written mostly take no memory: 6321 groups on 8 threads peaked at 116 MB instead of 110.
+const SIZED_LIST_FROM: usize = STANDARD_VECTOR_SIZE;
 
 /// How many partitions the groups of a thread's table go into when they leave it, a power of two: many, so that
 /// a partition's table in the merge stays small enough for the caches and threads that are slower (efficiency cores)
@@ -6795,7 +6796,7 @@ impl PhysicalAggregate {
             // sums say what they take; for the others, an estimate per group
             let size = table.size_in_bytes();
             let listed_before: usize = state.states.iter().filter_map(StateList::listed_bytes).sum();
-            // a thread's table that got this far fills up, as most do once they pass a few thousand groups: its lists
+            // a thread's table that got this far fills up, as most do once they pass a chunk of groups: its lists
             // take room for all the groups it holds before it goes out now, where doubling them up to there copied
             // each one five times more (TPC-DS Q78 at 8 threads: 118 MB of sums copied per run). After a flush the
             // fresh lists have that room already
