@@ -5030,12 +5030,7 @@ impl ClientContext {
         Ok(Self::success())
     }
 
-    /// A commit, as far as this connection can fail one.
-    fn log_commit(&self) -> Result<()> {
-        self.log_commit_of(&self.db.clone(), None)
-    }
-
-    /// `log_commit` of `database`, whose lock is `held` since it was written, if it is.
+    /// A commit to `database`, as far as this connection can fail one. Its lock is `held` since it was written, if it is.
     fn log_commit_of(
         &self,
         database: &Arc<DatabaseInstance>,

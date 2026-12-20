@@ -1,7 +1,7 @@
 //! Statements that write while other connections run CHECKPOINT, with and without a streamed result open: the database
 //! ends as it would with one statement after the other, and so it does once its file is opened again.
 
-use pintaildb_common::error::ErrorKind;
+use pintaildb_common::ErrorKind;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::DataChunk;
