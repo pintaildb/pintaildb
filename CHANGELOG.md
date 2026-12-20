@@ -4,9 +4,29 @@
 
 ### Server
 
+- **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more;
+  those come only from the server's configuration. `CREATE SECRET`, `DROP SECRET`, the settings with keys, tokens,
+  headers or proxy passwords (`s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `extra_http_headers`,
+  `http_proxy_username`, `http_proxy_password`, `azure_storage_connection_string`, `azure_credential_chain`,
+  `azure_proxy_user_name`, `azure_proxy_password`) and URLs with a password or a signature are refused over Postgres,
+  Flight SQL and the notebook (SQLSTATE 42501). Statements read remote files anonymously: private files in S3, Google
+  Cloud Storage, R2, Azure and on web servers can't be read with SQL on a server, but for the folders that
+  `[[remote_files]]` lists (next point). Remote `[[databases]]` open as before.
+  The shell, Python, the C API and embedded databases are unchanged; an application can have the same with
+  `Database::refuse_client_credentials`.
+- `[[remote_files]]` in the server's configuration lists folders on object storage (`paths`) that the statements of some
+  databases (`databases`) may read with the server's own keys, those of `[s3]`, `[r2]`, `[gcs]` or `[azure]`. There are
+  none by default. The files can be read and not written, users never see the keys, and their settings, such as
+  `s3_endpoint`, don't count there. It works with `external_access = false` too: statements then read those folders and no
+  other file. Applications have it as `Database::grant_remote_files`.
+- Security: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in a server's environment, which `[s3]` takes its keys
+  from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
+  use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
+  users who should not have its keys, replace the keys.
 - Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
   than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
-  need no keys: they read S3 with URLs that the server signs for each object with the secret of the user's session.
+  need no keys: they read S3 with URLs that the server makes for each object. On a
+  server these are the folders of `[[remote_files]]`, and objects that everyone may read.
   `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
@@ -123,6 +143,10 @@
 
 ### Performance
 
+- Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
+  both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
+  again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
+  on 8, and about 6% less time on one thread, on x86-64 Linux (phase 783).
 - `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
   an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
   and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
@@ -231,7 +255,8 @@
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
   more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged
-  (phase 734).
+  (phase 734). Rows that come in the order of their group are left alone: they were never looked up, and stay in runs
+  that are put together without a hash (phase 834).
 - A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
   table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
   the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a

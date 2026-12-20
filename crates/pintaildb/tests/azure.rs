@@ -308,6 +308,43 @@ fn the_secret_of_an_open_remote_database_is_its_files_alone() {
 }
 
 #[test]
+fn a_granted_container_is_read_with_the_keys_of_the_database() {
+    let server = TestServer::start();
+    server.put("private", "open/x.csv", b"a\n1\n".to_vec());
+    server.put("private", "y.csv", b"a\n1\n".to_vec());
+    let access = pintaildb::RemoteAccess {
+        secret: Some(pintaildb::SecretValues {
+            secret_type: "azure".into(),
+            provider: "config".into(),
+            values: vec![(
+                "connection_string".into(),
+                pintaildb::Value::varchar(server.connection_string()),
+            )],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let database = Database::open_in_memory().unwrap();
+    database.refuse_client_credentials();
+    database.grant_remote_files("az://private/open", access).unwrap();
+    let mut connection = database.connect().unwrap();
+    // the client's account and endpoint do not count there
+    connection
+        .query("SET azure_account_name = 'mine'; SET azure_endpoint = 'example.invalid'")
+        .unwrap();
+    for path in ["az://private/open/x.csv", "az://private/open/*.csv"] {
+        assert_eq!(text(&mut connection, &format!("SELECT sum(a) FROM '{path}'")), "1");
+    }
+    let refused = error(&mut connection, "COPY (SELECT 1) TO 'az://private/open/new.csv'");
+    assert!(refused.contains("may only read"), "{refused}");
+    connection.query("RESET azure_account_name").unwrap();
+    assert_eq!(
+        error(&mut connection, "SELECT * FROM 'az://private/y.csv'"),
+        "Invalid Input Error: No valid Azure credentials found!"
+    );
+}
+
+#[test]
 fn reads_and_globs_blobs() {
     let (server, _database, mut connection) = server_with_files("read");
     connection.query("LOAD azure").unwrap();

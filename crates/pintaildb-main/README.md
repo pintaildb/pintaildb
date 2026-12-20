@@ -97,7 +97,7 @@ own in the query's transaction, and the query reads their rows as a table (`dml_
 
 | To add | Start in |
 |---|---|
-| a setting | its definition, generated into `settings_table.rs` by `tools/generate_settings.py`; checks and conversions on SET in `on_set` in `settings.rs` |
+| a setting | its definition, generated into `settings_table.rs` by `tools/generate_settings.py`; checks and conversions on SET in `on_set` in `settings.rs`; one that holds credentials is also listed in `client_credentials.rs` |
 | a statement the client runs itself | `run_statement_inner` and `execute_statement` in `lib.rs`, or a file of its own like `triggers.rs` |
 | an ATTACH option | `attach` in `lib.rs`, kept in `AttachOptions` |
 | a compiled-in extension | an optional dependency and feature in `Cargo.toml`, its registration in `new_user_functions` / `new_replacement_scans`, and a `LOAD` arm in `lib.rs` if it has settings |
@@ -111,6 +111,8 @@ Every source file, by module.
 | File | What it does |
 |---|---|
 | `src/lib.rs` | `DatabaseInstance` (open in memory, from a file or remote, `AttachOptions`), `ClientContext` (`query`, `prepare`, `execute_prepared`, `query_stream`), `MaterializedQueryResult`, `PreparedStatementData` and `TableDescription`. |
+| `src/client_credentials.rs` | `refuse_client_credentials`: a database, such as a server's, whose connections can neither give credentials for remote files nor use or see those of the machine. |
+| `src/remote_grants.rs` | `grant_remote_files`: the folders of remote files a database's connections may read with keys that are not theirs, such as a server's. |
 | `src/dml_cte.rs` | INSERT, UPDATE, DELETE, MERGE and COPY as CTE bodies of a top-level query: each runs first, in the query's transaction, and its rows are read as a table of that name. |
 | `src/explain.rs` | EXPLAIN output: plans become `ExplainNode` trees rendered as text boxes, JSON or the HTML page. |
 | `src/export.rs` | `EXPORT DATABASE` (a COPY of each table plus `schema.sql` and `load.sql`) and `IMPORT DATABASE`. |

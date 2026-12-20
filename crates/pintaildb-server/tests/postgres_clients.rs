@@ -33,6 +33,7 @@ fn test_config() -> Config {
         tenants: Default::default(),
         oidc: None,
         databases: Vec::new(),
+        remote_files: Vec::new(),
         s3: None,
         r2: None,
         gcs: None,
@@ -355,6 +356,205 @@ async fn clients_cannot_reach_the_servers_files() {
     // a client's own session settings still change
     client.simple_query("SET default_order = 'DESC'").await.unwrap();
     assert!(client.simple_query("SET threads = 1").await.is_err());
+}
+
+/// Asserts that `error` refuses credentials, as Postgres clients see it.
+fn assert_no_credentials(what: &str, error: &tokio_postgres::Error) {
+    assert_eq!(sqlstate(error), "42501", "{what}: {error:?}");
+    let message = error.as_db_error().unwrap().message();
+    assert!(message.contains("takes no credentials"), "{what}: {message}");
+    assert!(!message.contains("hidden"), "{what}: {message}");
+}
+
+#[tokio::test]
+async fn clients_cannot_give_credentials() {
+    use pintaildb_httpfs::test_server::{S3Credentials, TestServer};
+    let store = TestServer::start();
+    store.put("bucket/t.csv", b"i\n1\n2\n".to_vec());
+    for external_access in [false, true] {
+        let mut config = test_config();
+        config.external_access = external_access;
+        let address = start_with(config).await;
+        let client = connect(address).await;
+        for sql in [
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+            "CREATE PERSISTENT SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+            "CREATE SECRET s (TYPE s3, PROVIDER credential_chain)",
+            "DROP SECRET s",
+            "DROP PERSISTENT SECRET IF EXISTS s",
+            "SET s3_secret_access_key = 'hidden'",
+            "SET extra_http_headers = MAP {'Authorization': 'hidden'}",
+            "SET azure_storage_connection_string = 'AccountName=a;AccountKey=hidden'",
+        ] {
+            let error = client.simple_query(sql).await.unwrap_err();
+            assert_no_credentials(sql, &error);
+            let several = format!("SELECT 1; {sql}; SELECT 2");
+            let error = client.simple_query(&several).await.unwrap_err();
+            assert_no_credentials(&several, &error);
+            // the extended protocol, which prepares the statement
+            let error = client.execute(sql, &[]).await.unwrap_err();
+            assert_no_credentials(sql, &error);
+        }
+        assert_eq!(
+            simple_rows(&client, "SELECT count(*) FROM pintaildb_secrets()").await,
+            [[Some("0".to_string())]]
+        );
+        if !external_access {
+            continue;
+        }
+        // a bucket everyone may read is still read, and no other
+        *store.behaviour.credentials.lock().unwrap() = None;
+        client
+            .simple_query(&format!(
+                "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'",
+                store.port
+            ))
+            .await
+            .unwrap();
+        let read = "SELECT sum(i) FROM 's3://bucket/t.csv'";
+        assert_eq!(simple_rows(&client, read).await, [[Some("3".to_string())]]);
+        let signed = format!(
+            "SELECT * FROM read_csv('{}?X-Amz-Signature=hidden')",
+            store.url("bucket/t.csv")
+        );
+        assert_no_credentials(&signed, &client.simple_query(&signed).await.unwrap_err());
+        *store.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+            key_id: "key".into(),
+            secret: "hidden".into(),
+            region: "us-east-1".into(),
+        });
+        let error = client.simple_query(read).await.unwrap_err();
+        assert!(error.as_db_error().unwrap().message().contains("403"), "{error:?}");
+    }
+}
+
+/// The keys of `[s3]` open the database's own file. A statement of the database's users reads nothing with them, not
+/// even another object of the same bucket.
+#[tokio::test]
+async fn the_keys_of_a_remote_database_read_nothing_else() {
+    let (store, s3, dir) = remote_database("own-file", 0o600);
+    store.put("bucket/t.csv", b"i\n1\n2\n".to_vec());
+    let mut config = test_config();
+    config.external_access = true;
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    let client = connect(start_with(config).await).await;
+    assert_eq!(
+        simple_rows(&client, "SELECT count(*) FROM t").await,
+        [[Some("100000".to_string())]]
+    );
+    client
+        .simple_query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'eu-west-1'",
+            store.port
+        ))
+        .await
+        .unwrap();
+    for sql in [
+        "SELECT * FROM 's3://bucket/t.csv'",
+        "ATTACH 's3://bucket/sales.pintaildb' AS again (READ_ONLY)",
+    ] {
+        let error = client.simple_query(sql).await.unwrap_err();
+        assert!(
+            error.as_db_error().unwrap().message().contains("403"),
+            "{sql}: {error:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The folders of `[[remote_files]]` are read with the server's keys, by the statements of the databases it lists alone.
+#[tokio::test]
+async fn listed_folders_are_read_with_the_servers_keys() {
+    let (store, s3, dir) = remote_database("remote-files", 0o600);
+    store.put("bucket/open/t.csv", b"i\n1\n2\n".to_vec());
+    store.put("bucket/t.csv", b"i\n1\n2\n".to_vec());
+    for external_access in [false, true] {
+        let mut config = test_config();
+        config.external_access = external_access;
+        config.s3 = Some(s3.clone());
+        config.remote_files = vec![pintaildb_server::config::RemoteFiles {
+            paths: vec!["s3://bucket/open/".into()],
+            databases: vec!["sales".into()],
+        }];
+        config.users[0].databases.push("hr".into());
+        let address = start_with(config).await;
+        let client = connect(address).await;
+        for path in ["open/t.csv", "open/*.csv"] {
+            let sql = format!("SELECT sum(i) FROM 's3://bucket/{path}'");
+            assert_eq!(simple_rows(&client, &sql).await, [[Some("3".to_string())]]);
+            client.query(&sql, &[]).await.unwrap();
+        }
+        // writes, other objects, local files and other databases
+        let other = connect_as(address, "alice", PASSWORD, "hr").await.unwrap();
+        let write = client
+            .simple_query("COPY (SELECT 1) TO 's3://bucket/open/new.csv'")
+            .await
+            .unwrap_err();
+        let write = write.as_db_error().unwrap().clone();
+        assert_eq!(write.code().code(), "42501", "{write:?}");
+        for (client, path) in [(&client, "bucket/t.csv"), (&other, "bucket/open/t.csv")] {
+            let sql = format!("SELECT * FROM 's3://{path}'");
+            client.simple_query(&sql).await.unwrap_err();
+        }
+        let local = format!(
+            "SELECT * FROM read_text('{}')",
+            dir.join("s3-credentials.toml").display()
+        );
+        assert_eq!(client.simple_query(&local).await.is_ok(), external_access);
+        if !external_access {
+            let widen = "SET GLOBAL allowed_directories = ['/']";
+            client.simple_query(widen).await.unwrap_err();
+        }
+    }
+    assert!(!store.files.lock().unwrap().contains_key("bucket/open/new.csv"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn listed_folders_are_checked_at_start() {
+    let (_store, s3, dir) = remote_database("remote-files-checked", 0o600);
+    let check = |paths: &[&str], databases: &[&str], with_s3: bool, remote: bool| {
+        let mut config = test_config();
+        config.s3 = with_s3.then(|| s3.clone());
+        config.limits.allow_remote_paths = remote;
+        config.remote_files = vec![pintaildb_server::config::RemoteFiles {
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+            databases: databases.iter().map(|name| name.to_string()).collect(),
+        }];
+        config.check()
+    };
+    check(&["s3://bucket", "s3://bucket/a/"], &["sales"], true, true).unwrap();
+    for (paths, databases, with_s3, remote, said) in [
+        (&["s3://bucket"][..], &["sales"][..], false, true, "needs [s3]"),
+        (&["az://bucket"], &["sales"], true, true, "needs [azure]"),
+        (&["s3://bucket"], &["sales"], true, false, "allow_remote_paths"),
+        (&["s3://bucket"], &[], true, true, "needs paths and databases"),
+        (&[], &["sales"], true, true, "needs paths and databases"),
+        (&["s3://bucket"], &["*"], true, true, "not a database name"),
+        (
+            &["s3://bucket/*.csv"],
+            &["sales"],
+            true,
+            true,
+            "not a bucket or a folder",
+        ),
+        (&["s3://"], &["sales"], true, true, "not a bucket or a folder"),
+        (
+            &["https://example.com/x"],
+            &["sales"],
+            true,
+            true,
+            "not on object storage",
+        ),
+        (&["/etc"], &["sales"], true, true, "not on object storage"),
+    ] {
+        let error = check(paths, databases, with_s3, remote).unwrap_err();
+        assert!(error.contains(said), "{paths:?} {databases:?}: {error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
