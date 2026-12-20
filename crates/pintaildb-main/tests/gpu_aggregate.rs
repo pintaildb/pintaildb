@@ -568,7 +568,11 @@ fn gpu_finds_the_least_and_most() {
                  DATE '1960-01-01' + (hash(i, 6) % 20000)::INTEGER AS day, \
                  CASE WHEN hash(i, 7) % 3 = 0 OR hash(i, 8) % 7 = 2 THEN NULL ELSE (hash(i, 9) % 500)::INTEGER END AS n, \
                  (hash(i, 8) % 7)::SMALLINT AS g, (hash(i, 10) % 300)::SMALLINT AS many, \
-                 'name ' || (hash(i, 11) % 4) AS s, NULL::INTEGER AS none \
+                 'name ' || (hash(i, 11) % 4) AS s, NULL::INTEGER AS none, \
+                 TIMESTAMP '2021-01-01' + to_microseconds((hash(i, 12) % 100000000000000)::BIGINT) AS at, \
+                 CASE WHEN hash(i, 8) % 7 <> 3 AND hash(i, 13) % 4 > 0 \
+                     THEN TIMESTAMP '1965-01-01' + to_seconds((hash(i, 14) % 300000000)::BIGINT) END AS seen, \
+                 TIMESTAMP '2000-01-01' + to_seconds((i * 400)::BIGINT) AS steady, (hash(i, 15) % 100003)::INTEGER AS most \
              FROM range(600123) r(i)",
             "CHECKPOINT",
         ] {
@@ -587,7 +591,15 @@ fn gpu_finds_the_least_and_most() {
         "SELECT s, max(v) FROM t GROUP BY s",
         "SELECT min(v), max(n) FROM t WHERE v > 500 AND v < 501",
         "SELECT g, min(i), max(i) FROM t WHERE i >= 400000 GROUP BY g",
-        // these are the CPU's: a range of more than 32 bits, nothing but NULLs, strings
+        // ranges of more than 32 bits: of few groups, of a table of them, and of more than a threadgroup has memory for
+        "SELECT min(at), max(at), min(seen), max(seen), count(*) FROM t WHERE v <> 3",
+        "SELECT g, min(seen), max(seen), max(at), sum(v), min(v) FROM t GROUP BY g",
+        "SELECT many, min(at), max(seen), count(seen), max(n) FROM t GROUP BY many",
+        "SELECT most, min(at), max(at), min(seen), sum(v), max(v) FROM t GROUP BY most",
+        "SELECT most, g, max(at), min(seen), min(v) FROM t GROUP BY most, g",
+        "SELECT many, min(steady), max(steady) FROM t WHERE v < 900 GROUP BY many",
+        "SELECT g, min(at) FILTER (WHERE v > 990), max(CASE WHEN n > 10 THEN seen END) FROM t GROUP BY g",
+        // these are the CPU's: a range of more than 62 bits, nothing but NULLs, strings
         "SELECT g, min(wide), max(wide) FROM t GROUP BY g",
         "SELECT g, min(none), max(v) FROM t GROUP BY g",
         "SELECT g, min(s), max(v) FROM t GROUP BY g",
@@ -604,17 +616,19 @@ fn gpu_finds_the_least_and_most() {
             }
         }
     };
-    check(&mut context, 10);
+    check(&mut context, 17);
     context
         .query("CREATE TABLE few AS SELECT * FROM t WHERE i < 10")
         .unwrap();
     context.query("BEGIN").unwrap();
     for change in [
         // just past what the file has, and far past it
-        "INSERT INTO t SELECT i, 1001, tiny, u, big, wide, money, day, 500, g, many, s, none FROM few WHERE i = 7",
-        "INSERT INTO t SELECT i, -1001, tiny, u, 1, wide, money, DATE '1200-01-01', -1, g, many, s, 4 FROM few WHERE i = 9",
+        "INSERT INTO t SELECT i, 1001, tiny, u, big, wide, money, day, 500, g, many, s, none, at, seen, steady, most FROM few WHERE i = 7",
+        "INSERT INTO t SELECT i, -1001, tiny, u, 1, wide, money, DATE '1200-01-01', -1, g, many, s, 4, TIMESTAMP '1960-01-01', seen, steady, most FROM few WHERE i = 9",
         "UPDATE t SET v = 2000000000, day = DATE '5000-01-01' WHERE i % 100000 = 5",
         "DELETE FROM t WHERE v > 900",
+        "UPDATE t SET at = TIMESTAMP '-infinity' WHERE i % 200000 = 5",
+        "UPDATE t SET seen = TIMESTAMP 'infinity', at = TIMESTAMP '9999-01-01' WHERE i % 200000 = 6",
     ] {
         context.query(change).unwrap();
         check(&mut context, 0);

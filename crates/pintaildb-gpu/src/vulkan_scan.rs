@@ -344,8 +344,8 @@ impl Scanner {
     }
 
     /// The kernel of `query` for batches of `shape`, compiled the first time it is asked for.
-    fn pipeline(&self, query: &ScanQuery, shape: &Shape) -> Result<vk::Pipeline> {
-        let source = scan_wgsl::source(query, shape, self.array)?;
+    fn pipeline(&self, query: &ScanQuery, shape: &Shape, again: bool) -> Result<vk::Pipeline> {
+        let source = scan_wgsl::source(query, shape, self.array, again)?;
         if let Some(&pipeline) = self.cache().pipelines.get(&source) {
             return Ok(pipeline);
         }
@@ -385,13 +385,20 @@ impl Scanner {
 
     /// Whether the kernel of `query` for batches of `shape` is compiled: if not, the first batch waits for it.
     pub fn is_compiled(&self, query: &ScanQuery, shape: &Shape) -> Result<bool> {
-        let source = scan_wgsl::source(query, shape, self.array)?;
-        Ok(self.cache().pipelines.contains_key(&source))
+        for &again in kernels(query, shape) {
+            let source = scan_wgsl::source(query, shape, self.array, again)?;
+            if !self.cache().pipelines.contains_key(&source) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Compiles the kernel of `query` for batches of `shape`, if it is not yet.
     pub fn compile(&self, query: &ScanQuery, shape: &Shape) -> Result<()> {
-        self.pipeline(query, shape).map(|_| ())
+        kernels(query, shape)
+            .iter()
+            .try_for_each(|&again| self.pipeline(query, shape, again).map(|_| ()))
     }
 
     /// What a submission needs: what another is done with, or new.
@@ -497,7 +504,10 @@ impl Scanner {
             return Err(format!("{vectors} vectors with {} tiles", batch.tiles.len()));
         }
         shape.add(&batch.shape);
-        let pipeline = self.pipeline(query, shape)?;
+        let pipelines = kernels(query, shape)
+            .iter()
+            .map(|&again| self.pipeline(query, shape, again))
+            .collect::<Result<Vec<_>>>()?;
         let slots = if shape.shared { 0 } else { query.slots(shape.groups()) };
         let workgroups = (vectors / VECTORS_PER_WORKGROUP).clamp(1, MAX_WORKGROUPS);
 
@@ -550,7 +560,7 @@ impl Scanner {
         let mut writes: Vec<_> = fixed.chunks(1).enumerate().map(|(b, info)| write(b, info)).collect();
         writes.push(write(FIXED, &array));
         let submitted = Instant::now();
-        if let Err(e) = self.start(&run, pipeline, &writes, workgroups as u32) {
+        if let Err(e) = self.start(&run, &pipelines, &writes, workgroups as u32) {
             self.destroy(run);
             return Err(e);
         }
@@ -568,11 +578,11 @@ impl Scanner {
         })
     }
 
-    /// Records and submits `run`; after an error, the GPU does not have it.
+    /// Records and submits `run`, which runs `pipelines` one after another; after an error, the GPU does not have it.
     fn start(
         &self,
         run: &Run,
-        pipeline: vk::Pipeline,
+        pipelines: &[vk::Pipeline],
         writes: &[vk::WriteDescriptorSet],
         workgroups: u32,
     ) -> Result<()> {
@@ -581,6 +591,11 @@ impl Scanner {
         let to_host = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        // Batches that add into one table may run at once, as their additions and maxima come to the same in any order. Not
+        // so with a second kernel: that has to see all of the first, and neither may meet another batch's.
+        let between = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
         let submission = [commands];
         let submit = [vk::SubmitInfo::default().command_buffers(&submission)];
         // SAFETY: the run is new or its last submission was waited on (`Drop for Pending`), so its set, commands and fence
@@ -597,7 +612,6 @@ impl Scanner {
                 d.cmd_reset_query_pool(commands, queries, 0, 2);
                 d.cmd_write_timestamp(commands, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
             }
-            d.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(
                 commands,
                 vk::PipelineBindPoint::COMPUTE,
@@ -606,7 +620,22 @@ impl Scanner {
                 &[run.set],
                 &[],
             );
-            d.cmd_dispatch(commands, workgroups, 1, 1);
+            for &pipeline in pipelines {
+                if pipelines.len() > 1 {
+                    // also after the batches submitted before: the barrier is for all commands the queue got before it
+                    d.cmd_pipeline_barrier(
+                        commands,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &between,
+                        &[],
+                        &[],
+                    );
+                }
+                d.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, pipeline);
+                d.cmd_dispatch(commands, workgroups, 1, 1);
+            }
             d.cmd_pipeline_barrier(
                 commands,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -641,5 +670,14 @@ impl Drop for Scanner {
             d.destroy_pipeline_layout(self.pipeline_layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
         }
+    }
+}
+
+/// Which kernels a batch runs one after another, by whether it is the one that reads the rows again (`scan_wgsl::source`).
+fn kernels(query: &ScanQuery, shape: &Shape) -> &'static [bool] {
+    if shape.shared && query.refines() {
+        &[false, true]
+    } else {
+        &[false]
     }
 }

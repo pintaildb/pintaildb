@@ -383,10 +383,19 @@ impl Scanner {
         let passes = table.map_or(1, |table| passes(query, shape, &batch, table.buffer.len()));
         let step = groups.div_ceil(passes);
         for first in (0..groups).step_by(step) {
-            let range = [first as u32, step as u32, table.map_or(0, GroupTable::place_bits), 0];
-            // SAFETY: `range` is valid for its 16 bytes, which Metal copies into the command buffer now.
-            unsafe { encoder.setBytes_length_atIndex(NonNull::from(&range).cast(), 16, buffers.len() + 1) };
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(size(threadgroups), size(THREADS));
+            // the encoder is serial, and Metal tracks the table: what a kernel wrote there is there for the next, in this
+            // command buffer and in those after it
+            for refine in 0..=u32::from(table.is_some() && query.refines()) {
+                let range = [
+                    first as u32,
+                    step as u32,
+                    table.map_or(0, GroupTable::place_bits),
+                    refine,
+                ];
+                // SAFETY: `range` is valid for its 16 bytes, which Metal copies into the command buffer now.
+                unsafe { encoder.setBytes_length_atIndex(NonNull::from(&range).cast(), 16, buffers.len() + 1) };
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(size(threadgroups), size(THREADS));
+            }
         }
         encoder.endEncoding();
         let pending = Pending {

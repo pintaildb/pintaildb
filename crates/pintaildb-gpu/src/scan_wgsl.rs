@@ -10,7 +10,7 @@
 use std::fmt::Write;
 
 use crate::query::{Op, Program};
-use crate::scan::{MAX_SLOTS, Running, ScanQuery, Scramble, Shape, THREADS, VECTOR_ROWS};
+use crate::scan::{MAX_SLOTS, Running, ScanQuery, Scramble, Shape, THREADS, VECTOR_ROWS, largest_at};
 
 /// The bindings: the tiles (vector by vector, a tile a column); how many vectors there are, then the rows of each; the
 /// constants; the lookup tables; the partial sums it writes (per workgroup its slots, each as two words), or the table all
@@ -154,8 +154,10 @@ pub fn workgroup_bytes(query: &ScanQuery, shape: &Shape) -> usize {
     table + running.sum::<usize>() * THREADS
 }
 
-/// The WGSL source of `query`'s kernel for batches of `shape`, over tiles that point into up to `buffers` buffers.
-pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize) -> Result<String, String> {
+/// The WGSL source of `query`'s kernel for batches of `shape`, over tiles that point into up to `buffers` buffers. Where they add
+/// into one table, a query with wide largest values has a second kernel, `again`: it reads the rows again for the low words of
+/// those, once no other kernel adds into the table.
+pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize, again: bool) -> Result<String, String> {
     query.check()?;
     shape.check(query)?;
     let n = query.columns;
@@ -171,6 +173,10 @@ pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize) -> Result<String
         Some(_) => 1,
     };
     let masked = !shape.shared && query.masked(groups);
+    let refines = query.refines() && !masked;
+    if again && !(refines && shape.shared) {
+        return Err("a second kernel where one does".into());
+    }
     let mut constants = 0;
     let mut expressions = |programs: &[Program]| {
         programs
@@ -185,7 +191,7 @@ pub fn source(query: &ScanQuery, shape: &Shape, buffers: usize) -> Result<String
     let mut largest = Vec::new();
     for l in &query.largest {
         let value = expressions(std::slice::from_ref(&l.value))?.remove(0);
-        largest.push((value, expressions(l.valid.as_slice())?.pop()));
+        largest.push((value, expressions(l.valid.as_slice())?.pop(), l.wide));
     }
 
     let mut s = format!(
@@ -253,10 +259,17 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
             for a in 0..sums.len() {
                 let _ = writeln!(s, "    var s{g}_{a} = 0lu;");
             }
-            for a in 0..largest.len() {
-                let _ = writeln!(s, "    var m{g}_{a} = 0u;");
+            for (a, (.., wide)) in largest.iter().enumerate() {
+                let _ = writeln!(s, "    var m{g}_{a} = {};", if *wide { "0lu" } else { "0u" });
             }
         }
+    }
+    if refines {
+        s.push_str(match (shape.shared, again) {
+            (true, false) => "    let refine = 0u;\n",
+            (true, true) => "    let refine = 1u;\n",
+            (false, _) => "    for (var refine = 0u; refine < 2u; refine = refine + 1u) {\n    workgroupBarrier();\n",
+        });
     }
     s.push_str(
         "    for (var v = group_id.x; v < rows[0]; v = v + group_count.x) {
@@ -357,18 +370,23 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
         };
         let _ = write!(inside, " && key{at} < {dim}lu");
     }
-    for (a, (value, valid)) in largest.iter().enumerate() {
+    for (a, (value, valid, wide)) in largest.iter().enumerate() {
         let valid = valid.as_ref().map_or("true".into(), |v| format!("{v} != 0lu"));
+        let (m, end) = match wide {
+            true => (format!("select(0lu, l{a}, has{a})"), "0x3FFFFFFFFFFFFFFFlu"),
+            false => (format!("select(0u, u32(l{a}), has{a})"), "0xFFFFFFFFlu"),
+        };
         // 0 wraps to far outside
         let _ = writeln!(
             s,
-            "            let l{a} = {value}; let has{a} = {valid}; let m{a} = select(0u, u32(l{a}), has{a});"
+            "            let l{a} = {value}; let has{a} = {valid}; let m{a} = {m};"
         );
-        let _ = write!(inside, " && !(has{a} && l{a} - 1lu >= 0xFFFFFFFFlu)");
+        let _ = write!(inside, " && !(has{a} && l{a} - 1lu >= {end})");
     }
+    let first = if refines { " && refine == 0u" } else { "" };
     let _ = writeln!(
         s,
-        "            passed = passed + select(0u, 1u, chosen);
+        "            passed = passed + select(0u, 1u, chosen{first});
             let within = chosen && {inside};"
     );
     if masked {
@@ -384,19 +402,30 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
             for a in 0..sums.len() {
                 let _ = writeln!(s, "              s{g}_{a} = s{g}_{a} + select(0lu, v{a}, m);");
             }
-            for a in 0..largest.len() {
-                let _ = writeln!(s, "              m{g}_{a} = max(m{g}_{a}, select(0u, m{a}, m));");
+            for (a, (.., wide)) in largest.iter().enumerate() {
+                let _ = match wide {
+                    true => writeln!(
+                        s,
+                        "              m{g}_{a} = select(m{g}_{a}, m{a}, m && m{a} > m{g}_{a});"
+                    ),
+                    false => writeln!(s, "              m{g}_{a} = max(m{g}_{a}, select(0u, m{a}, m));"),
+                };
             }
             s.push_str("            }\n");
         }
     } else {
         // a workgroup's slots are all of two words
-        let (words, first, after) = if shape.shared {
-            (query.shared_words(), 1, 1 + 2 * sums.len())
+        let (words, first) = if shape.shared {
+            (query.shared_words(), 1)
         } else {
-            (2 * per_group, 2, 2 * (1 + sums.len()))
+            (2 * per_group, 2)
         };
-        s.push_str("            if (!within) { continue; }\n            found = found + 1u;\n");
+        s.push_str("            if (!within) { continue; }\n");
+        s.push_str(if refines {
+            "            found = found + select(0u, 1u, refine == 0u);\n"
+        } else {
+            "            found = found + 1u;\n"
+        });
         if let Some(bits) = shape.hashed {
             // a group's words come after the one that says whose they are
             let _ = writeln!(
@@ -414,16 +443,42 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
         } else {
             let _ = writeln!(s, "            let at = ({group}) * {words}u;");
         }
+        if refines {
+            // where a row's value has the high word that is the group's largest, its low word counts
+            s.push_str("            if (refine != 0u) {\n");
+            for a in (0..largest.len()).filter(|&a| largest[a].2) {
+                let low = largest_at(query, shape.shared, a);
+                let _ = writeln!(
+                    s,
+                    "              if (m{a} != 0lu && atomicLoad(&table[at + {}u]) == u32(m{a} >> 32u)) {{
+                atomicMax(&table[at + {low}u], u32(m{a})); }}",
+                    low + 1
+                );
+            }
+            s.push_str("              continue;\n            }\n");
+        }
         s.push_str("            atomicAdd(&table[at], 1u);\n");
         for (a, sum) in sums.iter().enumerate() {
             let _ = writeln!(s, "            add(at + {}u, {sum});", first + 2 * a);
         }
-        for a in 0..largest.len() {
-            let at = after + a * if shape.shared { 1 } else { 2 };
-            let _ = writeln!(s, "            atomicMax(&table[at + {at}u], m{a});");
+        for (a, (.., wide)) in largest.iter().enumerate() {
+            let low = largest_at(query, shape.shared, a);
+            let _ = match wide {
+                // a batch before this one may have left the low word of a smaller value
+                true => writeln!(
+                    s,
+                    "            {{ let high = u32(m{a} >> 32u);
+              if (high != 0u && atomicMax(&table[at + {}u], high) < high) {{ atomicStore(&table[at + {low}u], 0u); }} }}",
+                    low + 1
+                ),
+                false => writeln!(s, "            atomicMax(&table[at + {low}u], m{a});"),
+            };
         }
     }
     s.push_str("        }\n    }\n");
+    if refines && !shape.shared {
+        s.push_str("    }\n");
+    }
     if masked {
         for g in 0..groups {
             let at = 2 * g * per_group;
@@ -431,8 +486,25 @@ fn main(@builtin(local_invocation_index) tid: u32, @builtin(workgroup_id) group_
             for a in 0..sums.len() {
                 let _ = writeln!(s, "    add({}u, s{g}_{a});", at + 2 * (1 + a));
             }
-            for a in 0..largest.len() {
-                let _ = writeln!(s, "    atomicMax(&table[{}], m{g}_{a});", at + 2 * (1 + sums.len() + a));
+            for (a, (.., wide)) in largest.iter().enumerate() {
+                let low = at + largest_at(query, false, a);
+                let _ = match wide {
+                    true => writeln!(s, "    atomicMax(&table[{}], u32(m{g}_{a} >> 32u));", low + 1),
+                    false => writeln!(s, "    atomicMax(&table[{low}], m{g}_{a});"),
+                };
+            }
+        }
+        if query.refines() {
+            s.push_str("    workgroupBarrier();\n");
+        }
+        for g in 0..groups {
+            for a in (0..largest.len()).filter(|&a| largest[a].2) {
+                let low = 2 * g * per_group + largest_at(query, false, a);
+                let _ = writeln!(
+                    s,
+                    "    if (atomicLoad(&table[{}]) == u32(m{g}_{a} >> 32u)) {{ atomicMax(&table[{low}], u32(m{g}_{a})); }}",
+                    low + 1
+                );
             }
         }
     }
@@ -564,7 +636,7 @@ mod tests {
             (1 << 46, true, Some(46)),
         ] {
             for running in [Running::No, Running::Narrow, Running::Wide] {
-                for rich in [false, true] {
+                for (rich, wide) in [(false, false), (true, false), (true, true)] {
                     let query = ScanQuery {
                         columns: 4,
                         lookup: vec![true, false, false, false],
@@ -582,6 +654,7 @@ mod tests {
                         largest: Vec::from_iter(rich.then(|| Largest {
                             value: Program(vec![Column(2), Constant(1), Sub]),
                             valid: Some(column(3)),
+                            wide,
                         })),
                     };
                     let mut shape = Shape::new(4);
@@ -592,8 +665,14 @@ mod tests {
                     shape.runs[1] = rich;
                     shape.delta[1] = rich;
                     shape.wide[2] = rich;
-                    let words = spirv(&source(&query, &shape, 16).unwrap()).unwrap();
-                    assert_eq!(words[0], 0x0723_0203);
+                    for again in [false, true] {
+                        let source = source(&query, &shape, 16, again);
+                        if again && !(wide && shared) {
+                            assert!(source.is_err());
+                            continue;
+                        }
+                        assert_eq!(spirv(&source.unwrap()).unwrap()[0], 0x0723_0203);
+                    }
                     assert!(workgroup_bytes(&query, &shape) < 16 << 10);
                 }
             }

@@ -1189,3 +1189,21 @@ suppliers with three `FILTER`s, which the GPU does in 70 ms and the CPU in 104, 
 **Checks.** On the box clippy is clean and the Vulkan tests pass on all three devices, with the snapshot test of §12.17 in its final form.
 On the laptop clippy and the Metal tests pass, and the corpus with the GPU forced has no new failure (5,988 files pass). With the new limits `auto`
 leaves both groupings by 100,000 suppliers, and part and supplier with 4 sums, to the CPU; its other choices in the table of §12.17 are the same.
+
+### 12.19 `MIN` and `MAX` over more than 32 bits (2026-12-20, phase 870)
+
+The GPU kept 32 bits of a largest value (§12.10), so `min` and `max` of microsecond timestamps more than 71 minutes apart were the CPU's. Now
+a largest value is `wide` where the column's range needs it, and has 64 bits. An M1 has atomic maxima of 32 bits only, so how depends on who
+shares a value:
+
+- **Few groups,** where each thread has its own: a 64-bit maximum. Between lanes, the largest high word, then the largest low word of the lanes
+  that have it.
+- **A table that threads share,** the threadgroup's or the one of all batches: the rows are read twice. The first time each group gets its largest
+  high word, and its rows and sums. The second time, a row whose high word is its group's adds its low word.
+- **Between batches:** one that raises a group's high word sets the low one, of a smaller value, to 0. So the second read of a batch may not meet
+  the first of another: Metal runs the kernels that write one table one after another, and on Vulkan such a batch has a barrier before each kernel.
+- Where no value is wide, the kernels are the same as before, and read the rows once.
+
+**The limit is 2^62, not 2^63.** The distance from the column's smallest value is a subtraction modulo 2^64. A row that the statistics do not know of,
+`-infinity`, less a timestamp after 1970 comes out just below 2^63 and would pass for a large value. Below 2^62 it cannot, for columns whose
+bounds are within 2^62 of 0; others are the CPU's.

@@ -8,7 +8,9 @@
 //! up to the row's instead of the row's own ([`Running`]). Of values stored once for a run of rows, a row takes the packed
 //! value of its run, which a bitmap of where runs start tells ([`Tile::runs`]). Strings of a small dictionary are their packed codes looked up in a table.
 //!
-//! Besides sums there are largest values ([`Largest`]), of 32 bits: an M1's threadgroups have no atomic maximum of 64.
+//! Besides sums there are largest values ([`Largest`]). An M1 has no atomic maximum of 64 bits: where several threads keep one
+//! value that is wide, the rows are read twice, first for the largest high words, then for the largest low words of the values
+//! that have those.
 //!
 //! Three ways to add a row to its group. With few sums in all, every thread keeps those of all groups and adds the row to
 //! each group under a mask. With more, they no longer fit its registers, and the kernel gets many times slower at once
@@ -48,13 +50,14 @@ pub struct ScanQuery {
     pub largest: Vec<Largest>,
 }
 
-/// The largest value of a group's rows, of those that have one; 0 where none has. Values are 1 to 2^32 - 1: a row with
-/// another is put in no group, as one whose key is outside its values.
+/// The largest value of a group's rows, of those that have one; 0 where none has. Values are 1 to 2^32 - 1, or 2^62 - 1 where
+/// they are `wide`: a row with another is put in no group, as one whose key is outside its values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Largest {
     pub value: Program,
     /// whether the row has a value (not 0), if not all have
     pub valid: Option<Program>,
+    pub wide: bool,
 }
 
 /// Whether a kernel adds up the packed values of a column before it uses them, for tiles stored as differences. Then each
@@ -296,6 +299,13 @@ pub(crate) struct Tile {
     pub runs: u64,
 }
 
+/// Which of the words of a group's largest values in a [`Shape::shared`] table is the first of value `at`, where the bits of
+/// `wide` say which have two.
+pub(crate) fn largest_word(wide: u64, at: usize) -> usize {
+    let before = 1u64.checked_shl(at as u32).map_or(u64::MAX, |bit| bit - 1);
+    at + (wide & before).count_ones() as usize
+}
+
 impl ScanQuery {
     /// Slots of a group: its rows, then its sums, then its largest values.
     pub fn per_group(&self) -> usize {
@@ -318,9 +328,21 @@ impl ScanQuery {
         groups.saturating_mul(self.per_group()).saturating_add(1)
     }
 
-    /// Words of a group in a table of [`Shape::shared`]: its rows, then two for each sum, then one for each largest value.
+    /// Words of a group in a table of [`Shape::shared`]: its rows, then two for each sum, then one for each largest value, or
+    /// two (the low one first) where it is wide.
     pub fn shared_words(&self) -> usize {
-        1 + 2 * self.sums.len() + self.largest.len()
+        1 + 2 * self.sums.len() + largest_word(self.wide(), self.largest.len())
+    }
+
+    /// Which of its largest values are wide, a bit for each.
+    pub(crate) fn wide(&self) -> u64 {
+        let bits = self.largest.iter().take(64).enumerate();
+        bits.fold(0, |wide, (at, l)| wide | u64::from(l.wide) << at)
+    }
+
+    /// Whether the rows have to be read again where threads share a group's values, for the low words of wide ones.
+    pub(crate) fn refines(&self) -> bool {
+        self.wide() != 0
     }
 
     /// Words of such a table: after the groups', how many rows that passed the filter are in none.
@@ -350,6 +372,9 @@ impl ScanQuery {
     pub fn check(&self) -> Result<(), String> {
         if self.columns == 0 || self.columns > 64 || self.lookup.len() != self.columns {
             return Err(format!("{} columns", self.columns));
+        }
+        if self.largest.len() > 64 {
+            return Err(format!("{} largest values", self.largest.len()));
         }
         for program in self.programs() {
             program.check(self.columns)?;
@@ -528,6 +553,36 @@ fn running_head(s: &mut String, shape: &Shape, running: &[usize]) {
     }
 }
 
+fn word_of(wide: bool) -> &'static str {
+    if wide { "ulong" } else { "uint" }
+}
+
+/// Which of a group's words is the (low) one of largest value `at`: in a `shared` table, or in a threadgroup's, whose slots are
+/// all of two.
+pub(crate) fn largest_at(query: &ScanQuery, shared: bool, at: usize) -> usize {
+    let sums = query.sums.len();
+    match shared {
+        true => 1 + 2 * sums + largest_word(query.wide(), at),
+        false => 2 * (1 + sums + at),
+    }
+}
+
+/// What a row of the group at `at` does when the rows are read again: where its value has the high word that is the group's
+/// largest, its low word counts.
+fn refined(s: &mut String, query: &ScanQuery, shared: bool) {
+    s.push_str("            if (refine != 0) {\n");
+    for a in (0..query.largest.len()).filter(|&a| query.largest[a].wide) {
+        let low = largest_at(query, shared, a);
+        let _ = writeln!(
+            s,
+            "              if (m{a} != 0 && atomic_load_explicit(&table[at + {}], memory_order_relaxed) == uint(m{a} >> 32))
+                atomic_fetch_max_explicit(&table[at + {low}], uint(m{a}), memory_order_relaxed);",
+            low + 1
+        );
+    }
+    s.push_str("              continue;\n            }\n");
+}
+
 /// The name of the generated kernel.
 pub const KERNEL: &str = "scan";
 
@@ -537,6 +592,8 @@ pub const KERNEL: &str = "scan";
 /// tables, the partial sums it writes (per threadgroup its slots, each as two words) or the table of all groups
 /// ([`Shape::shared`]), how many vectors there are, and for such a table which groups to add to: the first, and how many.
 /// Of a hash table those are places, and then come the bits of how many there are, and a buffer for the batch's [`COUNTS`].
+/// The last of those four words is 1 where the kernel reads the rows again for wide largest values, which it does once no other
+/// kernel adds into the table.
 pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     query.check()?;
     let n = query.columns;
@@ -553,6 +610,8 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         Some(_) => 1,
     };
     let masked = !shape.shared && query.masked(groups);
+    // read the rows a second time, with `refine` 1
+    let refines = query.refines() && !masked;
     let mut constants = 0;
     let filter = query
         .filter
@@ -573,7 +632,7 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
     for l in &query.largest {
         let value = expression(&l.value, &mut constants)?;
         let valid = l.valid.as_ref().map(|v| expression(v, &mut constants)).transpose()?;
-        largest.push((value, valid));
+        largest.push((value, valid, l.wide));
     }
 
     let mut s = String::from(HEAD);
@@ -625,12 +684,15 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             for a in 0..sums.len() {
                 let _ = writeln!(s, "    ulong s{g}_{a} = 0;");
             }
-            for a in 0..largest.len() {
-                let _ = writeln!(s, "    uint m{g}_{a} = 0;");
+            for (a, (.., wide)) in largest.iter().enumerate() {
+                let _ = writeln!(s, "    {} m{g}_{a} = 0;", word_of(*wide));
             }
         }
     } else if shape.shared {
         s.push_str("    uint passed = 0, found = 0, taken = 0, full = 0;\n");
+        if refines {
+            s.push_str("    uint refine = range.w;\n");
+        }
     } else {
         let _ = write!(
             s,
@@ -641,6 +703,12 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
 ",
             2 * slots
         );
+        if refines {
+            s.push_str(
+                "    for (uint refine = 0; refine < 2; refine++) {
+    if (refine != 0) threadgroup_barrier(mem_flags::mem_threadgroup);\n",
+            );
+        }
     }
     if running.is_empty() {
         s.push_str("    for (uint v = tg; v < vectors; v += ntg) {\n");
@@ -701,16 +769,22 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
         };
         let _ = write!(inside, " && key{at} < {dim}ul");
     }
-    for (a, (value, valid)) in largest.iter().enumerate() {
+    for (a, (value, valid, wide)) in largest.iter().enumerate() {
         let valid = valid.as_ref().map_or("true".into(), |v| format!("{v} != 0"));
         // 0 wraps to far outside
         let _ = writeln!(
             s,
-            "            ulong x{a} = {value}; bool has{a} = {valid}; uint m{a} = has{a} ? uint(x{a}) : 0;"
+            "            ulong x{a} = {value}; bool has{a} = {valid}; {0} m{a} = has{a} ? {0}(x{a}) : 0;",
+            word_of(*wide)
         );
-        let _ = write!(inside, " && !(has{a} && x{a} - 1 >= 0xFFFFFFFFul)");
+        let end = if *wide { "0x3FFFFFFFFFFFFFFFul" } else { "0xFFFFFFFFul" };
+        let _ = write!(inside, " && !(has{a} && x{a} - 1 >= {end})");
     }
-    s.push_str("            passed += uint(pass);\n");
+    s.push_str(if refines {
+        "            passed += uint(pass && refine == 0);\n"
+    } else {
+        "            passed += uint(pass);\n"
+    });
     if masked {
         let _ = writeln!(
             s,
@@ -727,15 +801,17 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
             for a in 0..sums.len() {
                 let _ = writeln!(s, "              s{g}_{a} += v{a} & mask;");
             }
-            for a in 0..largest.len() {
-                let _ = writeln!(s, "              m{g}_{a} = max(m{g}_{a}, m{a} & uint(mask));");
+            for (a, (.., wide)) in largest.iter().enumerate() {
+                let word = word_of(*wide);
+                let _ = writeln!(s, "              m{g}_{a} = max(m{g}_{a}, m{a} & {word}(mask));");
             }
             s.push_str("            }\n");
         }
     } else if shape.shared {
         let _ = writeln!(
             s,
-            "            if (!(pass && {inside})) continue;\n            found += 1;"
+            "            if (!(pass && {inside})) continue;\n            found += {};",
+            if refines { "uint(refine == 0)" } else { "1" }
         );
         if let Some(bits) = shape.hashed {
             // a group's words come after the one that says whose they are
@@ -761,6 +837,9 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
                 query.shared_words()
             );
         }
+        if refines {
+            refined(&mut s, query, true);
+        }
         s.push_str("            atomic_fetch_add_explicit(&table[at], 1u, memory_order_relaxed);\n");
         for (a, sum) in sums.iter().enumerate() {
             let low = 1 + 2 * a;
@@ -775,21 +854,33 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
                 low + 1
             );
         }
-        for a in 0..largest.len() {
-            let _ = writeln!(
-                s,
-                "            if (m{a} != 0) atomic_fetch_max_explicit(&table[at + {}], m{a}, memory_order_relaxed);",
-                1 + 2 * sums.len() + a
-            );
+        for (a, (.., wide)) in largest.iter().enumerate() {
+            let low = largest_at(query, true, a);
+            // a batch before this one may have left the low word of a smaller value
+            let _ = match wide {
+                true => writeln!(
+                    s,
+                    "            {{ uint high = uint(m{a} >> 32);
+              if (high != 0 && atomic_fetch_max_explicit(&table[at + {}], high, memory_order_relaxed) < high)
+                atomic_store_explicit(&table[at + {low}], 0u, memory_order_relaxed); }}",
+                    low + 1
+                ),
+                false => writeln!(
+                    s,
+                    "            if (m{a} != 0) atomic_fetch_max_explicit(&table[at + {low}], m{a}, memory_order_relaxed);"
+                ),
+            };
         }
     } else {
         let _ = writeln!(
             s,
-            "            if (!(pass && {inside})) continue;
-            uint at = ({group}) * {};
-            atomic_fetch_add_explicit(&table[at], 1u, memory_order_relaxed);",
+            "            if (!(pass && {inside})) continue;\n            uint at = ({group}) * {};",
             2 * per_group
         );
+        if refines {
+            refined(&mut s, query, false);
+        }
+        s.push_str("            atomic_fetch_add_explicit(&table[at], 1u, memory_order_relaxed);\n");
         for (a, sum) in sums.iter().enumerate() {
             let low = 2 * (1 + a);
             let _ = writeln!(
@@ -801,15 +892,22 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
                 low + 1
             );
         }
-        for a in 0..largest.len() {
+        for (a, (.., wide)) in largest.iter().enumerate() {
+            let low = largest_at(query, false, a);
+            let (value, at) = match wide {
+                true => (format!("uint(m{a} >> 32)"), low + 1),
+                false => (format!("m{a}"), low),
+            };
             let _ = writeln!(
                 s,
-                "            if (m{a} != 0) atomic_fetch_max_explicit(&table[at + {}], m{a}, memory_order_relaxed);",
-                2 * (1 + sums.len() + a)
+                "            if (m{a} != 0) atomic_fetch_max_explicit(&table[at + {at}], {value}, memory_order_relaxed);"
             );
         }
     }
     s.push_str("        }\n    }\n");
+    if refines && !shape.shared {
+        s.push_str("    }\n");
+    }
     let total = slots - 1;
     if masked {
         // each SIMD group adds its lanes up in parts of at most 22 bits, which 32 lanes cannot overflow
@@ -835,11 +933,18 @@ pub fn source(query: &ScanQuery, shape: &Shape) -> Result<String, String> {
       if (lane == 0) sums[simd * {slots} + {slot}] = ulong(p) + (ulong(q) << 22) + (ulong(r) << 43); }}"
                 );
             }
-            for a in 0..largest.len() {
+            for (a, (.., wide)) in largest.iter().enumerate() {
                 let slot = g * per_group + 1 + sums.len() + a;
+                let x = match wide {
+                    true => format!(
+                        "uint own = uint(m{g}_{a} >> 32), high = simd_max(own);
+      ulong x = ulong(high) << 32 | simd_max(own == high ? uint(m{g}_{a}) : 0u);"
+                    ),
+                    false => format!("uint x = simd_max(m{g}_{a});"),
+                };
                 let _ = writeln!(
                     s,
-                    "    {{ uint x = simd_max(m{g}_{a}); if (lane == 0) sums[simd * {slots} + {slot}] = ulong(x); }}"
+                    "    {{ {x} if (lane == 0) sums[simd * {slots} + {slot}] = ulong(x); }}"
                 );
             }
         }

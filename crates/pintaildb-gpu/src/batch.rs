@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::metal::Shared;
 #[cfg(target_os = "macos")]
 use crate::metal_scan::Held;
-use crate::scan::{ScanQuery, Scramble, Shape, Tile, VECTOR_ROWS};
+use crate::scan::{ScanQuery, Scramble, Shape, Tile, VECTOR_ROWS, largest_word};
 #[cfg(not(target_os = "macos"))]
 use crate::vulkan::Shared;
 #[cfg(not(target_os = "macos"))]
@@ -170,6 +170,8 @@ struct Layout {
     /// of a place
     per_place: usize,
     sums: usize,
+    /// which largest values have two words, a bit for each
+    wide: u64,
     places: usize,
     /// of a hash table, how its numbers are mixed and the bits of `places`
     hashed: Option<(u32, u32)>,
@@ -306,6 +308,7 @@ impl Layout {
                 words: query.shared_table(groups).filter(|_| shape.shared)?,
                 per_place: query.shared_words(),
                 sums,
+                wide: query.wide(),
                 places: groups,
                 hashed: None,
             });
@@ -315,6 +318,7 @@ impl Layout {
             words: query.hashed_table(places).filter(|_| fits)?,
             per_place: query.hashed_words(),
             sums,
+            wide: query.wide(),
             places: 1 << places,
             hashed: Some((bits, places)),
         })
@@ -386,7 +390,16 @@ impl FilledView<'_> {
     }
 
     /// The largest value, or 0 where no row has one.
-    pub fn largest(&self, place: usize, largest: usize) -> u32 {
-        self.words[place * self.layout.per_place + self.first + 1 + 2 * self.layout.sums + largest]
+    pub fn largest(&self, place: usize, largest: usize) -> u64 {
+        let Layout {
+            per_place, sums, wide, ..
+        } = self.layout;
+        let at = place * per_place + self.first + 1 + 2 * sums + largest_word(wide, largest);
+        let high = if wide >> largest & 1 == 1 {
+            self.words[at + 1]
+        } else {
+            0
+        };
+        u64::from(self.words[at]) | u64::from(high) << 32
     }
 }

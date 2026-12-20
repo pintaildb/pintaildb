@@ -53,7 +53,7 @@ fn reference(query: &ScanQuery, dims: &[u64], rows: &[Vec<i64>]) -> Vec<i128> {
         }
         let Some(group) = group else { continue };
         let of = |l: &Largest| (l.valid.as_ref().is_none_or(|v| v.eval(row) != 0)).then(|| l.value.eval(row));
-        let outside = |l: &Largest| of(l).is_some_and(|v| !(1..1 << 32).contains(&v));
+        let outside = |l: &Largest| of(l).is_some_and(|v| !(1..if l.wide { 1 << 62 } else { 1 << 32 }).contains(&v));
         if query.largest.iter().any(outside) {
             continue;
         }
@@ -326,7 +326,7 @@ fn runs_outside_their_block_are_refused() {
 }
 
 /// The largest values of groups, under masks and in the threadgroup's table, with rows that have none, groups that have
-/// none, the ends of the 32 bits, and values outside them.
+/// none, the ends of the 32 bits, and values outside them; and wide ones, many of which share their high word.
 #[test]
 fn largest_values_match_the_cpus() {
     let Some(gpu) = Gpu::get() else { return };
@@ -334,11 +334,19 @@ fn largest_values_match_the_cpus() {
     let mut random = Random(0x0DDB_1A5E_5BAD_5EED);
     use Op::{Add, Column, Constant, Ge, Sub};
     for groups in [1u64, 2, 3, 40, 300] {
-        for (what, highest) in [
-            ("small", 1000),
-            ("to the end", u64::from(u32::MAX)),
-            ("outside", 1 << 33),
+        for (what, highest, wide) in [
+            ("small", 1000, false),
+            ("to the end", u64::from(u32::MAX), false),
+            ("outside", 1 << 33, false),
+            ("small", 1000, true),
+            ("wide", 1 << 39, true),
+            ("outside", 1 << 39, true),
         ] {
+            let below = if wide && what == "outside" {
+                highest / 2
+            } else {
+                highest
+            };
             let query = ScanQuery {
                 columns: 3,
                 lookup: vec![false; 3],
@@ -349,11 +357,13 @@ fn largest_values_match_the_cpus() {
                     Largest {
                         value: Program(vec![Column(0)]),
                         valid: None,
+                        wide,
                     },
                     // the smallest of column 0, and only of the rows that have one
                     Largest {
-                        value: Program(vec![Constant(highest as i64), Column(0), Sub, Constant(1), Add]),
+                        value: Program(vec![Constant(below as i64), Column(0), Sub, Constant(1), Add]),
                         valid: Some(Program(vec![Column(2)])),
+                        wide,
                     },
                 ],
             };
@@ -375,7 +385,11 @@ fn largest_values_match_the_cpus() {
             let mut shape = Shape::new(3);
             shape.dims = dims.to_vec();
             let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
-            assert_eq!(got, reference(&query, &dims, &rows), "{groups} groups, {what}");
+            assert_eq!(
+                got,
+                reference(&query, &dims, &rows),
+                "{groups} groups, {what}, wide: {wide}"
+            );
             let counted: i128 = got[..got.len() - 1].iter().step_by(query.per_group()).sum();
             assert_eq!(counted < got[got.len() - 1], what == "outside", "rows outside are told");
         }
@@ -428,6 +442,22 @@ fn storage_blocks_are_read_where_they_are() {
     assert!((2..=4).contains(&regions), "{regions} regions, imported once each");
 }
 
+/// A wide value of `column`, whose values are below 2^16: 16 high words, and the larger the value, the smaller the low one. So
+/// a low word left over from a smaller value would be the larger one.
+fn wide_of(column: u8) -> Program {
+    use Op::{Add, Column, Constant, DivBy, Mul, Sub};
+    Program(vec![
+        Column(column),
+        DivBy(4096),
+        Constant(1 << 32),
+        Mul,
+        Constant(70_000),
+        Column(column),
+        Sub,
+        Add,
+    ])
+}
+
 /// Several batches that add into one table: many groups and few, sums that carry into their high word and of values below 0,
 /// largest values, differences, and rows of no group.
 #[test]
@@ -453,10 +483,18 @@ fn batches_add_into_one_table() {
                 Program(vec![Column(1), Constant(0x7000_0001), Mul]),
                 Program(vec![Column(2)]),
             ],
-            largest: vec![Largest {
-                value: Program(vec![Column(1), Constant(1), Add]),
-                valid: None,
-            }],
+            largest: vec![
+                Largest {
+                    value: wide_of(1),
+                    valid: None,
+                    wide: true,
+                },
+                Largest {
+                    value: Program(vec![Column(1), Constant(1), Add]),
+                    valid: None,
+                    wide: false,
+                },
+            ],
         };
         let dims = [groups];
         let mut shape = Shape::new(3);
@@ -516,11 +554,12 @@ fn batches_add_into_one_table() {
         assert_eq!(table.places(), groups as usize);
         let mut counted = 0;
         for (group, expected) in expected[..expected.len() - 1].chunks(query.per_group()).enumerate() {
-            let got: [i128; 4] = [
+            let got: [i128; 5] = [
                 view.rows(group).into(),
                 view.sum(group, 0).into(),
                 view.sum(group, 1).into(),
                 view.largest(group, 0).into(),
+                view.largest(group, 1).into(),
             ];
             assert_eq!(got, expected, "group {group} of {groups}");
             counted += expected[0];
@@ -591,10 +630,18 @@ fn batches_add_into_a_hash_table() {
                 Program(vec![Column(2), Constant(0x7000_0001), Mul]),
                 Program(vec![Column(2), Constant(-300), Add]),
             ],
-            largest: vec![Largest {
-                value: Program(vec![Column(2), Constant(1), Add]),
-                valid: None,
-            }],
+            largest: vec![
+                Largest {
+                    value: Program(vec![Column(2), Constant(1), Add]),
+                    valid: None,
+                    wide: false,
+                },
+                Largest {
+                    value: wide_of(2),
+                    valid: None,
+                    wide: true,
+                },
+            ],
         };
         let crowded = dims[0] == 1 << 20;
         let stray = dims[0] == 100_000;
@@ -610,7 +657,7 @@ fn batches_add_into_a_hash_table() {
             continue;
         }
         let mut table = scanner.table(&query, &shape, first).unwrap();
-        let mut expected: HashMap<u64, [i128; 4]> = HashMap::new();
+        let mut expected: HashMap<u64, [i128; 5]> = HashMap::new();
         let (mut fresh, mut outside) = (0, 0);
         for at in 0..batches {
             if at > 0 {
@@ -658,6 +705,7 @@ fn batches_add_into_a_hash_table() {
                     group[1] += x * 0x7000_0001;
                     group[2] += x - 300;
                     group[3] = group[3].max(x + 1);
+                    group[4] = group[4].max((x / 4096 << 32) + 70_000 - x);
                 }
             }
             let running = scanner.submit_into(&query, &mut shape, batch, Some(&table)).unwrap();
@@ -677,11 +725,12 @@ fn batches_add_into_a_hash_table() {
         let view = table.view();
         let mut met = 0;
         for place in (0..table.places()).filter(|&place| view.rows(place) > 0) {
-            let got: [i128; 4] = [
+            let got: [i128; 5] = [
                 view.rows(place).into(),
                 view.sum(place, 0).into(),
                 view.sum(place, 1).into(),
                 view.largest(place, 0).into(),
+                view.largest(place, 1).into(),
             ];
             assert_eq!(expected.get(&view.number(place)), Some(&got), "{dims:?}");
             met += 1;

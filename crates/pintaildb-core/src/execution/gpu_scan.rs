@@ -169,7 +169,7 @@ enum Aggregate {
 }
 
 /// What the GPU keeps the largest of, to know a column's smallest or largest value: how far each is from the other end of
-/// the column's range, plus 1, as 0 is for no value. So it takes 32 bits where the range does.
+/// the column's range, plus 1, as 0 is for no value. So it takes 32 bits where the range does, which the GPU is faster with.
 #[derive(Debug, Clone, Copy)]
 enum Distance {
     /// for `max`: from the range's smallest value
@@ -706,8 +706,8 @@ fn bounds_of(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Optio
     })
 }
 
-/// What to keep the largest of for the `min` or `max` of `expr` in the rows `filter` holds for, if `statistics` say its
-/// values are within 32 bits. The kernel tells where one is not within what they say.
+/// What to keep the largest of for the `min` or `max` of `expr` in the rows `filter` holds for, if `statistics` say what its
+/// values are between. The kernel tells where one is not.
 fn extreme(
     expr: &BoundExpr,
     max: bool,
@@ -718,7 +718,11 @@ fn extreme(
     inputs: &mut Vec<usize>,
 ) -> Option<(Largest, Distance)> {
     let (least, most) = bounds_of(expr, statistics)??;
-    if most.checked_sub(least)? >= i64::from(u32::MAX) {
+    // The GPU subtracts modulo 2^64. A value past `least` or `most`, which it has to tell, must not come out as a distance below
+    // 2^62: `-infinity` less a timestamp after 1970 would, with a higher limit than that.
+    const MOST: i64 = 1 << 62;
+    let range = most.checked_sub(least).filter(|&range| range < MOST - 1)?;
+    if least > MOST || most < -MOST {
         return None;
     }
     let Valued { value: mut ops, valid } = valued(expr, nullable, strings, inputs)?;
@@ -735,6 +739,7 @@ fn extreme(
     let largest = Largest {
         value: Program(ops),
         valid: (!valid.is_empty()).then_some(Program(valid)),
+        wide: range >= i64::from(u32::MAX),
     };
     Some((largest, distance))
 }
