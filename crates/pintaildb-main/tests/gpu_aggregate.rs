@@ -569,7 +569,7 @@ fn gpu_finds_the_least_and_most() {
                  CASE WHEN hash(i, 7) % 3 = 0 OR hash(i, 8) % 7 = 2 THEN NULL ELSE (hash(i, 9) % 500)::INTEGER END AS n, \
                  (hash(i, 8) % 7)::SMALLINT AS g, (hash(i, 10) % 300)::SMALLINT AS many, \
                  'name ' || (hash(i, 11) % 4) AS s, NULL::INTEGER AS none, \
-                 TIMESTAMP '2021-01-01' + to_microseconds((hash(i, 12) % 100000000000000)::BIGINT) AS at, \
+                 TIMESTAMP '2021-01-01' + to_microseconds((hash(i, 12) % 100000000000000)::BIGINT) AS stamp, \
                  CASE WHEN hash(i, 8) % 7 <> 3 AND hash(i, 13) % 4 > 0 \
                      THEN TIMESTAMP '1965-01-01' + to_seconds((hash(i, 14) % 300000000)::BIGINT) END AS seen, \
                  TIMESTAMP '2000-01-01' + to_seconds((i * 400)::BIGINT) AS steady, (hash(i, 15) % 100003)::INTEGER AS most, \
@@ -595,20 +595,20 @@ fn gpu_finds_the_least_and_most() {
         "SELECT min(v), max(n) FROM t WHERE v > 500 AND v < 501",
         "SELECT g, min(i), max(i) FROM t WHERE i >= 400000 GROUP BY g",
         // ranges of more than 32 bits: of few groups, of a table of them, and of more than a threadgroup has memory for
-        "SELECT min(at), max(at), min(seen), max(seen), count(*) FROM t WHERE v <> 3",
-        "SELECT g, min(seen), max(seen), max(at), sum(v), min(v) FROM t GROUP BY g",
-        "SELECT many, min(at), max(seen), count(seen), max(n) FROM t GROUP BY many",
-        "SELECT most, min(at), max(at), min(seen), sum(v), max(v) FROM t GROUP BY most",
-        "SELECT most, g, max(at), min(seen), min(v) FROM t GROUP BY most, g",
+        "SELECT min(stamp), max(stamp), min(seen), max(seen), count(*) FROM t WHERE v <> 3",
+        "SELECT g, min(seen), max(seen), max(stamp), sum(v), min(v) FROM t GROUP BY g",
+        "SELECT many, min(stamp), max(seen), count(seen), max(n) FROM t GROUP BY many",
+        "SELECT most, min(stamp), max(stamp), min(seen), sum(v), max(v) FROM t GROUP BY most",
+        "SELECT most, g, max(stamp), min(seen), min(v) FROM t GROUP BY most, g",
         "SELECT many, min(steady), max(steady) FROM t WHERE v < 900 GROUP BY many",
-        "SELECT g, min(at) FILTER (WHERE v > 990), max(CASE WHEN n > 10 THEN seen END) FROM t GROUP BY g",
+        "SELECT g, min(stamp) FILTER (WHERE v > 990), max(CASE WHEN n > 10 THEN seen END) FROM t GROUP BY g",
         // no rows, and groups that are left without any
-        "SELECT min(at), max(seen), count(*) FROM t WHERE v > 500 AND v < 501",
-        "SELECT many, min(at), max(seen) FROM t WHERE many < 5 AND v > 900 GROUP BY many",
+        "SELECT min(stamp), max(seen), count(*) FROM t WHERE v > 500 AND v < 501",
+        "SELECT many, min(stamp), max(seen) FROM t WHERE many < 5 AND v > 900 GROUP BY many",
         // the ends of a timestamp's range
         "SELECT g, min(ends), max(ends), min(open), max(open) FROM t GROUP BY g",
         "SELECT most, min(ends), max(open) FROM t GROUP BY most",
-        "SELECT g, min(never), max(never), max(at) FROM t GROUP BY g",
+        "SELECT g, min(never), max(never), max(stamp) FROM t GROUP BY g",
         // these are the CPU's: a range of more than 62 bits, nothing but NULLs, strings
         "SELECT g, min(wide), max(wide) FROM t GROUP BY g",
         "SELECT g, min(none), max(v) FROM t GROUP BY g",
@@ -633,12 +633,12 @@ fn gpu_finds_the_least_and_most() {
     context.query("BEGIN").unwrap();
     for change in [
         // just past what the file has, and far past it
-        "INSERT INTO t SELECT i, 1001, tiny, u, big, wide, money, day, 500, g, many, s, none, at, seen, steady, most, at, ends, open FROM few WHERE i = 7",
+        "INSERT INTO t SELECT i, 1001, tiny, u, big, wide, money, day, 500, g, many, s, none, stamp, seen, steady, most, stamp, ends, open FROM few WHERE i = 7",
         "INSERT INTO t SELECT i, -1001, tiny, u, 1, wide, money, DATE '1200-01-01', -1, g, many, s, 4, TIMESTAMP '1960-01-01', seen, steady, most, never, ends, open FROM few WHERE i = 9",
         "UPDATE t SET v = 2000000000, day = DATE '5000-01-01' WHERE i % 100000 = 5",
         "DELETE FROM t WHERE v > 900",
-        "UPDATE t SET at = TIMESTAMP '-infinity' WHERE i % 200000 = 5",
-        "UPDATE t SET seen = TIMESTAMP 'infinity', at = TIMESTAMP '9999-01-01' WHERE i % 200000 = 6",
+        "UPDATE t SET stamp = TIMESTAMP '-infinity' WHERE i % 200000 = 5",
+        "UPDATE t SET seen = TIMESTAMP 'infinity', stamp = TIMESTAMP '9999-01-01' WHERE i % 200000 = 6",
     ] {
         context.query(change).unwrap();
         check(&mut context, 0);
