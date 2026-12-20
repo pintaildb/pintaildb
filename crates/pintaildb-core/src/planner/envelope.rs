@@ -565,6 +565,110 @@ pub fn verify_cut(envelopes: Vec<FragmentEnvelope>) -> Result<Vec<FragmentEnvelo
 /// them, or where they share rows with each other or with the plan around the cut, as [`verify_cut`] says, each
 /// counted as not written.
 pub fn write_cut(envelopes: &[FragmentEnvelope]) -> Result<Option<Vec<Vec<u8>>>> {
+    Ok(match write_each(envelopes)? {
+        Ok(written) => Some(written),
+        Err(why) => {
+            count_not_written(envelopes, &why);
+            None
+        }
+    })
+}
+
+/// Why a cut was not written.
+enum NotWritten {
+    /// the format cannot hold one of its envelopes
+    Unsupported(String),
+    /// its fragments share rows with each other or with the plan around it
+    SharesRows,
+}
+
+/// Counts the envelopes of a cut that was not written ([`fragment::take_counts`]).
+fn count_not_written(envelopes: &[FragmentEnvelope], why: &NotWritten) {
+    let why = match why {
+        NotWritten::Unsupported(why) => why.clone(),
+        NotWritten::SharesRows => format!("{} rows shared between fragments", fragment::UNSUPPORTED),
+    };
+    for _ in envelopes {
+        fragment::not_written(&why);
+    }
+}
+
+/// The envelopes of a cut, for workers.
+pub enum ForWorkers {
+    Written(Vec<Vec<u8>>),
+    /// They read rows that the plan around the cut makes before it runs (those of a materialized CTE, or of a delim
+    /// join): they can be written once the rows are there ([`write_with_rows`]).
+    OnceRowsAreThere,
+    /// The cut can't go to other processes.
+    Not,
+}
+
+/// Writes the envelopes of a cut for workers, or says when they can be.
+pub fn write_for_workers(envelopes: &[FragmentEnvelope]) -> Result<ForWorkers> {
+    Ok(match write_each(envelopes)? {
+        Ok(written) => ForWorkers::Written(written),
+        Err(NotWritten::SharesRows) if envelopes.iter().all(|envelope| only_reads_rows(&envelope.plan)) => {
+            ForWorkers::OnceRowsAreThere
+        }
+        Err(why) => {
+            count_not_written(envelopes, &why);
+            ForWorkers::Not
+        }
+    })
+}
+
+/// The most values of shared rows, and the most bytes, that the envelopes of a cut take to the workers.
+const MOST_SHARED_VALUES: usize = 1 << 20;
+const MOST_BYTES_WITH_ROWS: usize = 32 << 20;
+
+/// Writes the envelopes of a cut that [`ForWorkers::OnceRowsAreThere`] was said of, each with the shared rows it reads;
+/// none where they are many, which then stay in this process with what reads them.
+pub fn write_with_rows(envelopes: &[FragmentEnvelope]) -> Result<Option<Vec<Vec<u8>>>> {
+    fn values(op: &LogicalOperator) -> usize {
+        let own = match &op.kind {
+            LogicalOperatorKind::CteRef { data: rows, .. } | LogicalOperatorKind::DelimGet { delim: rows, .. } => {
+                let rows = rows.lock();
+                rows.len() * rows.column_count()
+            }
+            _ => 0,
+        };
+        own + op.children.iter().map(values).sum::<usize>()
+    }
+    if envelopes.iter().map(|envelope| values(&envelope.plan)).sum::<usize>() > MOST_SHARED_VALUES {
+        return Ok(None);
+    }
+    let mut written = Vec::with_capacity(envelopes.len());
+    let mut bytes = 0;
+    for envelope in envelopes {
+        match write_envelope(envelope) {
+            Ok(one) => {
+                bytes += one.len();
+                written.push(one);
+            }
+            Err(error) if fragment::is_unsupported(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        if bytes > MOST_BYTES_WITH_ROWS {
+            return Ok(None);
+        }
+    }
+    Ok(Some(written))
+}
+
+/// Whether the plan `op` only reads rows that operators share, and makes none itself.
+fn only_reads_rows(op: &LogicalOperator) -> bool {
+    !matches!(
+        op.kind,
+        LogicalOperatorKind::DelimJoin { .. }
+            | LogicalOperatorKind::MaterializedCte { .. }
+            | LogicalOperatorKind::RecursiveCte { .. }
+            | LogicalOperatorKind::WorkingTable { .. }
+            | LogicalOperatorKind::LateralJoin { .. }
+    ) && op.children.iter().all(only_reads_rows)
+}
+
+/// Writes each envelope of a cut, or says why they cannot all be.
+fn write_each(envelopes: &[FragmentEnvelope]) -> Result<std::result::Result<Vec<Vec<u8>>, NotWritten>> {
     let mut written = Vec::with_capacity(envelopes.len());
     // of each collection of shared rows: the envelope that wrote it, how often the cut holds it, and how many hold it
     let mut seen: std::collections::HashMap<usize, (usize, usize, usize)> = std::collections::HashMap::new();
@@ -584,22 +688,16 @@ pub fn write_cut(envelopes: &[FragmentEnvelope]) -> Result<Option<Vec<Vec<u8>>>>
         }
     }
     apart &= seen.values().all(|&(_, held, holders)| held == holders);
-    let why = match written.iter().find_map(|w| w.as_ref().err()) {
-        Some(why) => Some(why.clone()),
-        None => (!apart).then(|| format!("{} rows shared between fragments", fragment::UNSUPPORTED)),
-    };
-    if let Some(why) = why {
-        for _ in envelopes {
-            fragment::not_written(&why);
-        }
-        return Ok(None);
+    if let Some(why) = written.iter().find_map(|w| w.as_ref().err()) {
+        return Ok(Err(NotWritten::Unsupported(why.clone())));
     }
-    Ok(Some(
-        written
-            .into_iter()
-            .map(|w| w.expect("every envelope was written"))
-            .collect(),
-    ))
+    if !apart {
+        return Ok(Err(NotWritten::SharesRows));
+    }
+    Ok(Ok(written
+        .into_iter()
+        .map(|w| w.expect("every envelope was written"))
+        .collect()))
 }
 
 impl fragment::HoldsPlan for FragmentEnvelope {

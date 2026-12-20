@@ -165,7 +165,10 @@ carry no serialization code, and workers resolve functions against their own reg
   partition leaves the exchange: what comes for it is dropped, so that its producers end too. With verification on, each cut's envelopes are
   written and read back and the read ones run, all or none: none where one cannot be written, or where fragments
   share rows with each other or with the plan around the cut (a CTE buffer across an exchange, a delim join above
-  the gather and its gets below), which separate workers could not.
+  the gather and its gets below), which separate workers could not. Fragments that only read such rows go to workers
+  all the same since phase 852 (`write_with_rows`): the gather writes their envelopes when it runs, by when the rows
+  are there, each with the rows it reads. Where those are more than 2^20 values, or the envelopes more than 32 MiB,
+  the cut runs in the coordinator's process, which has planned it too.
 - The worker's physical planner may choose differently from the coordinator. That is fine except where
   partitioning or order is part of the exchange contract, so the contract is stated on the exchange
   operator, never inferred.
@@ -1167,9 +1170,9 @@ parts, but a full pool did it without them too. Such a build now spills when the
    751 adds TLS with certificates on both sides, so workers may be on other machines. Phase 758 lets workers read
    object stores, at first with credentials of their own; since phase 763 they have none, and read with URLs signed for
    the query with the session's. Phase 765 makes the server a coordinator (`[cluster]` in its
-   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Next, in no order: the rates of S3 and of a real network in the cost model, and the 5 queries of TPC-H that run only in part on workers (2, 17, 20 and 21 with
-   a delim join, 15 with a CTE; 11, 16 and 22 run whole since phase 852, which cuts gathers in the middle of a
-   region): the rows they share have to reach the workers; tables of a shared file; SAS URLs for Azure.
+   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Next, in no order: the rates of S3 and of a real network in the cost model, and the 3 queries of TPC-H that run only in part on workers (17, 20 and 21, where
+   a delim join is below an exchange: the gathers in it go to workers, the cut around it does not; 2, 11, 15, 16 and
+   22 run whole since phase 852, which cuts gathers in the middle of a region and sends shared rows along); tables of a shared file; SAS URLs for Azure.
 
 **Learned on the way.**
 
