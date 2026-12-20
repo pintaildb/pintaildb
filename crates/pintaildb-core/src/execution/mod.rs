@@ -47,6 +47,7 @@ pub mod profiler;
 pub mod result_collection;
 pub mod result_stream;
 pub mod scan_read_ahead;
+mod shared_groups;
 pub mod temporary;
 pub mod tpc_generate;
 pub mod user_copy;
@@ -722,7 +723,8 @@ pub(crate) fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperat
                     child_cardinality,
                     cte_fanout,
                 } = *build;
-                let children = children.into_iter().map(create_physical).collect();
+                let mut children: Vec<_> = children.into_iter().map(create_physical).collect();
+                tell_columns_read(&kind, &mut children);
                 return physical_of(kind, types, children, partitioned, child_cardinality, cte_fanout);
             }
         }
@@ -780,6 +782,41 @@ fn prepare(mut op: LogicalOperator) -> Prepared {
         child_cardinality,
         cte_fanout,
     }))
+}
+
+/// Tells the child of a projection or an aggregate which of its columns `kind` reads
+/// ([`PhysicalOperator::set_columns_read`]). C++'s `ColumnLifetimeAnalyzer` takes the others out of the joins below.
+fn tell_columns_read(kind: &LogicalOperatorKind, children: &mut [Box<dyn PhysicalOperator>]) {
+    let [child] = children else {
+        return;
+    };
+    let mut reads = vec![false; child.types().len()];
+    let mut read = |expr: &BoundExpr| mark_columns_read(expr, &mut reads);
+    match kind {
+        LogicalOperatorKind::Projection { expressions, .. } => expressions.iter().for_each(&mut read),
+        LogicalOperatorKind::Aggregate { groups, aggregates, .. } => {
+            groups.iter().for_each(&mut read);
+            for aggregate in aggregates {
+                aggregate.children.iter().for_each(&mut read);
+                aggregate.filter.iter().for_each(&mut read);
+                aggregate.order_by.iter().for_each(|(key, _)| read(key));
+                aggregate.distinct_key.iter().for_each(&mut read);
+            }
+        }
+        _ => return,
+    }
+    child.set_columns_read(&reads);
+}
+
+/// Marks in `reads` the columns `expr` reads of the chunk it is for.
+pub(super) fn mark_columns_read(expr: &BoundExpr, reads: &mut [bool]) {
+    expr.walk(&mut |e| {
+        if let BoundExprKind::Reference(index) = e.kind
+            && let Some(read) = reads.get_mut(index)
+        {
+            *read = true;
+        }
+    });
 }
 
 /// The physical operator of `kind`, over its planned `children`.
@@ -1379,11 +1416,7 @@ impl OutputCache {
     }
 
     fn append(&mut self, output: &DataChunk) {
-        let cache = self.chunk.get_or_insert_with(|| {
-            let mut chunk = DataChunk::with_capacity(&output.types(), pintaildb_common::STANDARD_VECTOR_SIZE);
-            chunk.set_len(0);
-            chunk
-        });
+        let cache = self.chunk.get_or_insert_with(|| DataChunk::with_room(&output.types()));
         let rows = cache.len();
         for (column, source) in cache.columns_mut().iter_mut().zip(output.columns()) {
             column.copy_range_from(
