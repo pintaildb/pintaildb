@@ -1013,7 +1013,7 @@ GPU tests pass on all three devices; nothing was timed there.
   does not decode.
 - `HUGEINT`, `UBIGINT` and decimals of more than 18 digits, whose values do not fit a signed 64-bit integer.
 - `min` and `max` of timestamps more than 71 minutes apart, which need more than 32 bits.
-- `year(d)`, `date_trunc('month', d)` and other expressions of a date, which a lookup by the date could give.
+- ~~`year(d)`, `date_trunc('month', d)` and other expressions of a date.~~ Done in phase 846 (§12.16).
 
 ### 12.15 FILTER and CASE (2026-12-19, phase 842)
 
@@ -1053,3 +1053,46 @@ devices; nothing was timed there.
 
 **Left:** a `CASE` of strings, `x IS NOT DISTINCT FROM y` and a condition that is itself added up (`sum((x > 3)::INTEGER)`), arithmetic in
 conditions, and all that §12.14 lists.
+
+### 12.16 Groups by the calendar (2026-12-20, phase 846)
+
+Groups of a `DATE` or `TIMESTAMP` column whose bounds the statistics know:
+
+- **`date_trunc`** to the year, quarter, month, week and day, of both types, and a cast of that to `DATE`. Down to the second it was there
+  for timestamps (§12.14).
+- **Parts:** `year`, `quarter`, `month`, `dayofweek` and `isodow`, and of timestamps `hour` and `minute`. `extract` and `date_part` with a
+  constant part are bound as these functions.
+
+**A month is computed, not looked up.** A new op, `Month`, gives a day's month counted from January of the year 0, in 32-bit integers,
+with the years starting in March so that the leap day comes last. Years and quarters are that divided by 12 and 3. A lookup table by the
+date, which §12.14 had in mind, would need an entry per day of the column's range. Weeks and weekdays are divisions by 7. A unit test
+compares the op with the CPU's calendar for every day of the years 1 to 9999, and a kernel test runs it on the GPU.
+
+A part that starts over again (month, weekday, hour) always has all its groups, so it needs few places in the table whatever the
+column's range.
+
+**The CPU keeps** columns with an infinite value or, for the calendar, one outside the years 1 to 9999; `TIMESTAMPTZ`, `TIME`, `decade`,
+`week`, `day`, `dayofyear`, `yearweek`; and expressions of a part, such as `year(d) + 1`.
+
+Milliseconds with 8 threads, medians of 6 runs, results the same in all modes (load 8 to 11). The first four rows are `lineitem` at
+SF10 (60M rows), the others a table of 30M rows:
+
+| Query | CPU | GPU | CPU / GPU |
+|---|---|---|---|
+| revenue by month (`date_trunc` of a `DATE`) | 1,362 (540) | 13 | 105 (about 40) |
+| revenue by year | 130 | 16 | 7.9 |
+| by year, month and ship mode | 354 | 23 | 15.4 |
+| by week (`date_trunc` of a `DATE`) | 1,134 (270) | 16 | 73 (about 17) |
+| timestamps by month | 310 | 10 | 29.6 |
+| by weekday and hour | 124 | 12 | 9.9 |
+| by hour of the day | 32 | 12 | 2.8 |
+
+**Two of these say more about the CPU than about the GPU:** its `date_trunc` of a `DATE` column goes one `Value` at a time, as only
+timestamps have a typed kernel. In brackets is the CPU with the column cast to `TIMESTAMP` first, which takes that kernel.
+
+`auto` takes the GPU for all of them once the kernel is compiled.
+
+**Checks.** On the laptop all GPU tests pass, and the corpus, with the GPU forced and off, fails in the files it failed in before this
+phase, and in files that read from the internet, which did not answer in time.
+
+**Left:** `day`, `dayofyear`, `week` and `decade`, and conditions on parts that the optimizer does not turn into ranges.
