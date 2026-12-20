@@ -200,3 +200,39 @@ fn check(version: &str) {
     }
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// A table that was empty when it was made has its statistics read back from what a checkpoint wrote, in the session
+/// that filled it.
+#[test]
+fn cut_bounds_are_not_taken_as_texts_after_a_checkpoint() {
+    for version in ["v1.0.0", "v1.5.0", "v2.0.0"] {
+        let name = format!("pintail-cut-text-bounds-same-{version}-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let db = Database::open_in_memory().unwrap();
+        let mut connection = db.connect().unwrap();
+        for sql in [
+            format!("ATTACH '{}' AS file (STORAGE_VERSION '{version}')", path.display()),
+            "CREATE TABLE file.days (day VARCHAR)".to_string(),
+            "INSERT INTO file.days SELECT ['Friday', 'Monday', 'Wednesday'][1 + i % 3] FROM range(9) r(i)".to_string(),
+            "CHECKPOINT file".to_string(),
+        ] {
+            connection.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for (sql, expected) in [
+            ("SELECT count(*) FROM file.days WHERE day = 'Friday'", "3"),
+            ("SELECT count(*) FROM file.days WHERE day <= 'Friday'", "3"),
+            ("SELECT count(CASE WHEN day = 'Friday' THEN 1 END) FROM file.days", "3"),
+            (
+                "SELECT count(*) FROM file.days JOIN (SELECT 'Friday' AS day) d USING (day)",
+                "3",
+            ),
+            ("SELECT max(day) FROM file.days", "Wednesday"),
+        ] {
+            assert_eq!(rows(&mut connection, sql), [[expected]], "{version}: {sql}");
+        }
+        drop(connection);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+}
