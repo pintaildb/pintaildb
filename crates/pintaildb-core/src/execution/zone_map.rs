@@ -272,6 +272,7 @@ fn merge_zone(into: &mut ColumnZone, zone: &ColumnZone) {
     wider(&mut into.max, &zone.max, ComparisonOp::GreaterThan);
     into.has_null |= zone.has_null;
     into.unknown |= zone.unknown;
+    into.cut |= zone.cut;
     into.has_unicode |= zone.has_unicode;
     into.lengths = match (into.lengths, zone.lengths) {
         (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
@@ -307,6 +308,7 @@ fn zone_of_stats(
             max: stats.max.clone(),
             has_null: stats.can_be_null,
             unknown: false,
+            cut: false,
             lengths: strings
                 .filter(|_| stats.can_be_valid)
                 .and_then(|strings| Some((strings.min_length?, strings.max_length?))),
