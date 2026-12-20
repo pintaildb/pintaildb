@@ -18,6 +18,7 @@ pub mod account;
 pub mod blob;
 pub mod credentials;
 pub mod dfs;
+pub mod glob;
 pub mod rest;
 #[cfg(any(test, feature = "test-server"))]
 pub mod test_server;
@@ -28,7 +29,7 @@ pub use blob::AzureBlobFileSystem;
 pub use dfs::AzureDfsFileSystem;
 
 use account::Account;
-use pintaildb_common::file_system::{FileHandle, FileOpener, glob_match};
+use pintaildb_common::file_system::{FileHandle, FileOpener, MetadataCache, glob_match};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_httpfs::client::Method;
 use rest::RequestFailure;
@@ -279,10 +280,10 @@ pub fn segments_match(key: &[&str], pattern: &[&str]) -> bool {
     }
 }
 
-/// The properties a listing gave of a file, in the opener's metadata cache, so that opening it asks nothing (C++
+/// The properties a listing or a request gave of a file, in the opener's metadata cache, so that opening it asks nothing (C++
 /// hands them to the handle, `ExtendedOpenFileInfo`).
-fn remember_listed(opener: &dyn FileOpener, path: &str, properties: &Properties) {
-    if let (Some(cache), Some(last_modified)) = (opener.metadata_cache(), properties.last_modified)
+fn remember_listed(cache: Option<&MetadataCache>, path: &str, properties: &Properties) {
+    if let (Some(cache), Some(last_modified)) = (cache, properties.last_modified)
         && !properties.etag.is_empty()
         && !properties.is_directory
     {

@@ -8,6 +8,7 @@
 //! pattern's segments match, and a pattern that ends in `**` lists the rest recursively.
 
 use crate::account::{self, Account};
+use crate::glob::{Glob, Listed, Lister, Page};
 use crate::rest::{self, RequestFailure};
 use crate::url::{DFS_PREFIXES, ParsedUrl, parse_url};
 use crate::{
@@ -16,9 +17,10 @@ use crate::{
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
-use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags, glob_match};
+use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, FoundFiles, GlobFiles, OpenFlags};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_httpfs::client::{Method, Response};
+use std::sync::Arc;
 
 const NAME: &str = "AzureDfsStorageFileSystem";
 
@@ -26,18 +28,8 @@ const NAME: &str = "AzureDfsStorageFileSystem";
 #[derive(Debug, Default)]
 pub struct AzureDfsFileSystem;
 
-/// A path of a listing (`PathItem`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ListedPath {
-    pub name: String,
-    pub is_directory: bool,
-    pub size: u64,
-    pub last_modified: Option<i64>,
-    pub etag: String,
-}
-
 /// The `paths` of a `List Paths` answer.
-pub fn parse_paths(body: &[u8]) -> Option<Vec<ListedPath>> {
+pub fn parse_paths(body: &[u8]) -> Option<Vec<Listed>> {
     let json: serde_json::Value = serde_json::from_slice(body).ok()?;
     let text = |value: &serde_json::Value| match value {
         serde_json::Value::String(text) => text.clone(),
@@ -48,12 +40,14 @@ pub fn parse_paths(body: &[u8]) -> Option<Vec<ListedPath>> {
         json["paths"]
             .as_array()?
             .iter()
-            .map(|path| ListedPath {
+            .map(|path| Listed {
                 name: text(&path["name"]),
-                is_directory: text(&path["isDirectory"]) == "true",
-                size: text(&path["contentLength"]).parse().unwrap_or(0),
-                last_modified: http_date_micros(&text(&path["lastModified"])),
-                etag: text(&path["etag"]),
+                properties: Properties {
+                    is_directory: text(&path["isDirectory"]) == "true",
+                    size: text(&path["contentLength"]).parse().unwrap_or(0),
+                    last_modified: http_date_micros(&text(&path["lastModified"])),
+                    etag: strip_etag_quotes(&text(&path["etag"])),
+                },
             })
             .collect(),
     )
@@ -103,33 +97,6 @@ impl FileSystemClient {
         })
     }
 
-    /// `ListPaths` of `directory`, every page.
-    fn list(&self, directory: &str, recursive: bool) -> std::result::Result<Vec<ListedPath>, RequestFailure> {
-        let mut paths = Vec::new();
-        let mut continuation = String::new();
-        loop {
-            let mut url = format!(
-                "{}?resource=filesystem&recursive={recursive}",
-                self.account.url_of(&self.name, "")
-            );
-            if !directory.is_empty() {
-                url += &format!("&directory={}", rest::encode_query(directory));
-            }
-            if !continuation.is_empty() {
-                url += &format!("&continuation={}", rest::encode_query(&continuation));
-            }
-            let response = self.send(Method::Get, &url, Bytes::new())?;
-            paths.extend(
-                parse_paths(&response.body)
-                    .ok_or_else(|| RequestFailure::Other("Azure sent a path listing that is not JSON".into()))?,
-            );
-            match response.header("x-ms-continuation").filter(|token| !token.is_empty()) {
-                Some(token) => continuation = token.to_string(),
-                None => return Ok(paths),
-            }
-        }
-    }
-
     /// `Create` of a file (emptied where it is there) or a directory.
     fn create(&self, path: &str, resource: &str) -> std::result::Result<Response, RequestFailure> {
         self.send(
@@ -140,48 +107,27 @@ impl FileSystemClient {
     }
 }
 
-/// `Walk`: the files under `directory` that match `pattern`, whose first `end_match` bytes the directories at this
-/// depth match.
-fn walk(
-    client: &FileSystemClient,
-    directory: &str,
-    pattern: &str,
-    end_match: usize,
-    result: &mut Vec<ListedPath>,
-) -> Result<()> {
-    let double_star = pattern
-        .get(..(end_match + 2).min(pattern.len()))
-        .and_then(|head| head.rfind("**"));
-    let recursive = double_star.is_some();
-    if recursive && pattern.len() > end_match {
-        return Err(Error::new(
-            ErrorKind::NotImplemented,
-            format!(
-                "abfss do not manage recursive lookup patterns, {pattern} is therefor illegal, only pattern ending \
-                 by ** are allowed."
-            ),
-        ));
-    }
-    let paths = client
-        .list(directory, recursive)
-        .map_err(|failure| operation_error(NAME, "Read to", pattern, failure))?;
-    for path in paths {
-        if path.is_directory {
-            // a recursive listing has every file already
-            if !recursive && glob_match(path.name.as_bytes(), &pattern.as_bytes()[..end_match]) {
-                if end_match >= pattern.len() {
-                    continue;
-                }
-                let next = pattern[end_match + 1..]
-                    .find('/')
-                    .map_or(pattern.len(), |at| at + end_match + 1);
-                walk(client, &path.name, pattern, next, result)?;
-            }
-        } else if glob_match(path.name.as_bytes(), pattern.as_bytes()) {
-            result.push(path);
+impl Lister for FileSystemClient {
+    /// `ListPaths`: a page of the directory `prefix`.
+    fn page(&self, prefix: &str, marker: &str, recursive: bool) -> std::result::Result<Page, RequestFailure> {
+        let mut url = format!(
+            "{}?resource=filesystem&recursive={recursive}",
+            self.account.url_of(&self.name, "")
+        );
+        let directory = prefix.strip_suffix('/').unwrap_or(prefix);
+        if !directory.is_empty() {
+            url += &format!("&directory={}", rest::encode_query(directory));
         }
+        if !marker.is_empty() {
+            url += &format!("&continuation={}", rest::encode_query(marker));
+        }
+        let response = self.send(Method::Get, &url, Bytes::new())?;
+        Ok(Page {
+            listed: parse_paths(&response.body)
+                .ok_or_else(|| RequestFailure::Other("Azure sent a path listing that is not JSON".into()))?,
+            next: response.header("x-ms-continuation").unwrap_or_default().to_string(),
+        })
     }
-    Ok(())
 }
 
 /// `AzureDfsStorageFileHandle` opened for writing: the bytes not yet appended, and where the next append goes.
@@ -327,6 +273,23 @@ fn resource_path(path: &str) -> &str {
 }
 
 impl AzureDfsFileSystem {
+    /// The glob of `pattern`; `None` for a path without `*`, `[` or `\`, which names one file.
+    fn open_glob(pattern: &str, opener: &dyn FileOpener) -> Result<Option<Glob>> {
+        let url = parse_url(pattern)?;
+        let Some(first_wildcard) = url.path.find(['*', '[', '\\']) else {
+            return Ok(None);
+        };
+        let client = Arc::new(FileSystemClient::connect(opener, pattern, &url)?);
+        Ok(Some(Glob::of_directories(
+            client,
+            opener,
+            NAME,
+            url.container_url(),
+            &url.path,
+            first_wildcard,
+        )))
+    }
+
     fn properties(
         path: &str,
         opener: &dyn FileOpener,
@@ -340,7 +303,7 @@ impl AzureDfsFileSystem {
         }
         match client.properties(&file, path) {
             Ok(properties) => {
-                remember_listed(opener, path, &properties);
+                remember_listed(opener.metadata_cache().as_deref(), path, &properties);
                 Ok(Some((client, file, properties)))
             }
             Err(RequestFailure::Storage(error)) if error.status == 404 && missing_is_none => Ok(None),
@@ -409,40 +372,19 @@ impl FileSystem for AzureDfsFileSystem {
     /// `Glob`: a path without `*`, `[` or `\` is itself if it is a file; otherwise the files the walk from the
     /// pattern's last directory before its first wildcard finds.
     fn glob(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Vec<String>> {
-        let url = parse_url(pattern)?;
-        let Some(first_wildcard) = url.path.find(['*', '[', '\\']) else {
-            return Ok(if self.file_exists(pattern, opener)? {
-                vec![pattern.to_string()]
-            } else {
-                Vec::new()
-            });
-        };
-        let client = FileSystemClient::connect(opener, pattern, &url)?;
-        let root_end = url.path[..first_wildcard].rfind('/').unwrap_or(0);
-        let shared = &url.path[..root_end];
-        let end_match = url.path[root_end + 1..]
-            .find('/')
-            .map_or(url.path.len(), |at| at + root_end + 1);
-        let mut found = Vec::new();
-        walk(&client, shared, &url.path, end_match, &mut found)?;
-        let prefix = url.container_url();
-        let mut result = Vec::new();
-        for file in found {
-            let path = format!("{prefix}/{}", file.name);
-            remember_listed(
-                opener,
-                &path,
-                &Properties {
-                    size: file.size,
-                    last_modified: file.last_modified,
-                    etag: strip_etag_quotes(&file.etag),
-                    is_directory: false,
-                },
-            );
-            result.push(path);
+        match Self::open_glob(pattern, opener)? {
+            Some(glob) => glob.expand(),
+            None if self.file_exists(pattern, opener)? => Ok(vec![pattern.to_string()]),
+            None => Ok(Vec::new()),
         }
-        result.sort();
-        Ok(result)
+    }
+
+    /// [`FileSystem::glob`], a directory or a page at a time.
+    fn glob_files(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Box<dyn GlobFiles>> {
+        Ok(match Self::open_glob(pattern, opener)? {
+            Some(glob) => Box::new(glob),
+            None => Box::new(FoundFiles(Some(self.glob(pattern, opener)?))),
+        })
     }
 
     /// `FileExists`: whether it is a file.
@@ -498,9 +440,9 @@ mod tests {
         let body = br#"{"paths":[{"name":"a/b.csv","contentLength":"12","lastModified":"Thu, 01 Jan 1970 00:00:01 GMT","etag":"0x1"},{"name":"a/c","isDirectory":"true","contentLength":"0"}]}"#;
         let paths = parse_paths(body).unwrap();
         assert_eq!(paths.len(), 2);
-        assert_eq!(paths[0].size, 12);
-        assert_eq!(paths[0].last_modified, Some(1_000_000));
-        assert!(!paths[0].is_directory && paths[1].is_directory);
+        assert_eq!(paths[0].properties.size, 12);
+        assert_eq!(paths[0].properties.last_modified, Some(1_000_000));
+        assert!(!paths[0].properties.is_directory && paths[1].properties.is_directory);
         assert_eq!(resource_path("a/"), "a");
         assert_eq!(resource_path("/"), "/");
     }

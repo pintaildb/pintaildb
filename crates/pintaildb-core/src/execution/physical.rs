@@ -414,7 +414,7 @@ struct FileScan {
 /// `PhysicalTableScan` over a table's in-memory rows.
 #[derive(Debug)]
 pub struct PhysicalTableScan {
-    pub table: Arc<TableCatalogEntry>,
+    pub table: super::snapshot::ScannedTable,
     pub column_ids: Vec<usize>,
     /// the positions in `column_ids` that it outputs, without one all of them
     pub projection: Option<Vec<usize>>,
@@ -950,11 +950,13 @@ impl PhysicalTableScan {
     }
 
     /// The chunks of row group `index` of a file, as its morsel gives them: read whole, then by vector, or for a
-    /// filter its rows that pass.
+    /// filter its rows that pass. Without a filter, of only the rows `part` of the group, if given, which are those of a
+    /// part of [`TableSource::part_starts`].
     fn scan_file_group(
         &self,
         state: &ParallelFileScan,
         index: usize,
+        part: Option<std::ops::Range<usize>>,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
         if !state.groups.get(index).is_none_or(|g| *g) {
@@ -997,10 +999,18 @@ impl PhysicalTableScan {
             .projection
             .as_ref()
             .filter(|_| self.filter.is_none() && fields.is_empty() && self.extracts.iter().all(Option::is_none));
+        // the vectors of the part
+        let wanted = match &part {
+            Some(part) => part.start / STANDARD_VECTOR_SIZE..part.end.div_ceil(STANDARD_VECTOR_SIZE),
+            None => 0..usize::MAX,
+        };
+        if let (Some(part), Some(vectors)) = (&part, &mut vectors) {
+            vectors.skip_to(part.start)?;
+        }
         let mut rows_read = 0;
-        let mut chunks = group.chunks();
+        let mut chunks = group.chunks().skip(wanted.start);
         let mut next_vector: Option<DataChunk>;
-        for local in 0.. {
+        for local in wanted {
             let chunk = match &mut vectors {
                 Some(vectors) => {
                     // the last chunk is let go first: while it holds the reader's buffers, the reader can't fill them
@@ -1054,6 +1064,17 @@ impl PhysicalTableScan {
             .fetch_add(rows_read as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    /// Where the parts of group `group` start, and its end, if each is read on its own
+    /// ([`TableSource::part_starts`]). Not with a filter: what its chunks keep of a group is less, and the filters'
+    /// windows would be cut short at each part, for 1-2% more work on TPC-H's queries of orders, part and customer.
+    fn part_starts(&self, state: &ParallelFileScan, group: usize) -> Result<Option<Vec<usize>>> {
+        if self.filter.is_some() || !state.fields.is_empty() {
+            return Ok(None);
+        }
+        state.source.part_starts(group, &state.read, state.parts)
+    }
+
     /// The chunks of group `group` of a file that its morsels share, read by the first of them to ask.
     fn shared_group(&self, state: &ParallelFileScan, group: usize) -> Result<Arc<Vec<DataChunk>>> {
         // a group another thread is reading: read a later group no one has read yet meanwhile, so that groups are read
@@ -1092,7 +1113,7 @@ impl PhysicalTableScan {
 
     fn read_shared_group(&self, state: &ParallelFileScan, group: usize) -> Result<Arc<Vec<DataChunk>>> {
         let mut chunks = Vec::new();
-        self.scan_file_group(state, group, &mut |chunk| {
+        self.scan_file_group(state, group, None, &mut |chunk| {
             chunks.push(chunk);
             Ok(())
         })?;
@@ -1888,7 +1909,7 @@ impl PhysicalOperator for PhysicalTableScan {
             return Ok(());
         };
         if state.parts == 1 {
-            return self.scan_file_group(state, index, emit);
+            return self.scan_file_group(state, index, None, emit);
         }
         // part `part` of the group's chunks, those of the parts before it coming first, so that the morsels keep the
         // order of the rows
@@ -1912,6 +1933,15 @@ impl PhysicalOperator for PhysicalTableScan {
                 return Ok(());
             }
             return self.scan_group_filtered(&*state.source, group, group_start, rows, from..to, &state.ids, emit);
+        }
+        // `RowGroup::Scan` of only the part's vectors, where the parts read hardly anything twice: no thread holds the
+        // group's chunks, decoded, for the others
+        if let Some(starts) = self.part_starts(state, group)? {
+            let part = starts[part]..starts[part + 1];
+            if part.is_empty() {
+                return Ok(());
+            }
+            return self.scan_file_group(state, group, Some(part), emit);
         }
         let result = self.shared_group(state, group).and_then(|chunks| {
             let (from, to) = (

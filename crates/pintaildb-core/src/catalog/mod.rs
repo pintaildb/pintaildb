@@ -206,6 +206,9 @@ pub trait GroupVectors: Send + Sync {
     fn next_chunk(&mut self) -> Result<Option<DataChunk>>;
     /// The rows of the group.
     fn rows(&self) -> usize;
+    /// Moves on to row `row`, one of those [`TableSource::part_starts`] gave, without decoding the rows before it
+    /// (`ColumnScanState::Skip`).
+    fn skip_to(&mut self, row: usize) -> Result<()>;
 }
 
 /// A column of a row group read a vector at a time (`ColumnData::Select` with a `ColumnScanState`): what a filtered
@@ -238,6 +241,12 @@ pub trait TableSource: std::fmt::Debug + Send + Sync {
     /// The rows of a group with `columns` of the table in that order, a vector at a time, where the source can read
     /// them so; `None` where it reads the group with [`Self::read_group`].
     fn group_vectors(&self, _group: usize, _columns: &[usize]) -> Result<Option<Box<dyn GroupVectors>>> {
+        Ok(None)
+    }
+    /// Where each of `parts` parts of a group starts, and the group's end, when threads can each read a part of it on
+    /// their own with [`Self::group_vectors`] or [`Self::column_vectors`] of `columns`, reading hardly anything
+    /// twice; `None` where they would, or where a column is only read whole. The starts are of whole vectors.
+    fn part_starts(&self, _group: usize, _columns: &[usize], _parts: usize) -> Result<Option<Vec<usize>>> {
         Ok(None)
     }
     /// A reader of `column` of a group a vector at a time, where the source can read it so; `None` where it reads

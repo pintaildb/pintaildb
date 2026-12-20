@@ -204,6 +204,17 @@ impl TableSource for LayeredTable {
         }
     }
 
+    fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
+        if self.alive_rows(group).is_some() {
+            return Ok(None);
+        }
+        let wanted: Option<Vec<usize>> = columns.iter().map(|column| self.in_base(*column, group)).collect();
+        match wanted {
+            Some(wanted) => self.base.part_starts(group, &wanted, parts),
+            None => Ok(None),
+        }
+    }
+
     fn column_vectors(&self, group: usize, column: usize) -> Result<Option<Box<dyn crate::catalog::ColumnVectors>>> {
         match (self.alive_rows(group), self.in_base(column, group)) {
             (None, Some(base)) => self.base.column_vectors(group, base),

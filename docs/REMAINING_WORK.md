@@ -1320,6 +1320,11 @@ the same ABI as a loaded one.
   - [x] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (phase 786; `azure.test` and `azure_etag.test` not run since)
   - [x] httpfs: `HTTPFS HTTP Stats`, the same box for HTTP and S3 requests (phase 787; the request counts of
     `metadata_cache.test` and `parquet_glob_s3.test` not compared since)
+  - [x] httpfs: partitioned globs list no further than their types need, and `union_by_name` reads schemas in parallel
+    while the glob is listed (phase 795)
+  - [x] httpfs: a filter on hive partitions leaves directories out of an S3 glob's listing (phase 806)
+  - [x] azure: globs are listed as files are asked for, and a filter on hive partitions leaves directories out of the
+    listing (phase 844)
   - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
 - [x] 51a. encodings (phase 378): `pintaildb-encodings`, compiled in behind the default `encodings` feature of
   `pintaildb-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with

@@ -322,7 +322,7 @@ fn string_loop<T: NativeType>(
     result: &mut Vector,
     count: usize,
     mode: CastMode,
-    parse: impl Fn(&[u8], &str) -> Result<T>,
+    parse: impl Fn(&[u8]) -> Result<T>,
 ) -> Result<()> {
     let mut failure = None;
     let mut nulls = Vec::new();
@@ -335,8 +335,7 @@ fn string_loop<T: NativeType>(
                 nulls.push(i);
                 continue;
             }
-            let bytes = u.str_at(i);
-            match parse(bytes, &String::from_utf8_lossy(bytes)) {
+            match parse(u.str_at(i)) {
                 Ok(v) => *slot = v,
                 Err(_) if mode == CastMode::Try => nulls.push(i),
                 Err(error) => {
@@ -424,8 +423,13 @@ pub(super) fn string_to_blob(input: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The text of a VARCHAR that a cast did not take, for its error.
+fn shown(input: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(input)
+}
+
 /// `TryCast` from VARCHAR to a timestamp with a `CastExceptionText` error.
-fn string_to_scaled_timestamp(input: &[u8], text: &str, ticks: i64) -> Result<i64> {
+fn string_to_scaled_timestamp(input: &[u8], ticks: i64) -> Result<i64> {
     let parsed = if ticks == NANOS {
         let mut nanos = 0;
         Timestamp::try_convert(input, Some(&mut nanos))
@@ -436,7 +440,7 @@ fn string_to_scaled_timestamp(input: &[u8], text: &str, ticks: i64) -> Result<i6
             .ok()
             .and_then(|t| rescale(t.0, MICROS, ticks))
     };
-    parsed.ok_or_else(|| conversion_error(format!("Could not convert string '{text}' to INT64")))
+    parsed.ok_or_else(|| conversion_error(format!("Could not convert string '{}' to INT64", shown(input))))
 }
 
 /// Whether [`string_cast`] handles VARCHAR to `target`.
@@ -449,50 +453,54 @@ fn string_cast(source: &Vector, result: &mut Vector, count: usize, mode: CastMod
     use LogicalTypeId as L;
     let target = result.logical_type().clone();
     match target.id() {
-        L::Date => string_loop::<i32>(source, result, count, mode, |input, text| {
-            string_to_date(input).map(|d| d.0).map_err(|e| date_error(text, e))
+        L::Date => string_loop::<i32>(source, result, count, mode, |input| {
+            string_to_date(input)
+                .map(|d| d.0)
+                .map_err(|e| date_error(&shown(input), e))
         }),
-        L::Time => string_loop::<i64>(source, result, count, mode, |input, text| {
+        L::Time => string_loop::<i64>(source, result, count, mode, |input| {
             Time::try_convert(input, false, None)
                 .map(|t| t.0)
-                .ok_or_else(|| time_error(text))
+                .ok_or_else(|| time_error(&shown(input)))
         }),
-        L::TimeNs => string_loop::<i64>(source, result, count, mode, |input, text| {
+        L::TimeNs => string_loop::<i64>(source, result, count, mode, |input| {
             let mut nanos = 0;
             Time::try_convert(input, false, Some(&mut nanos))
                 .and_then(|t| t.0.checked_mul(1000)?.checked_add(i64::from(nanos)))
                 // the nanoseconds can push e.g. 24:00:00 past the end of the day
                 .filter(|v| *v <= NANOS_PER_DAY)
-                .ok_or_else(|| time_error(text))
+                .ok_or_else(|| time_error(&shown(input)))
         }),
-        L::TimeTz => string_loop::<i64>(source, result, count, mode, |input, text| {
+        L::TimeTz => string_loop::<i64>(source, result, count, mode, |input| {
             TimeTz::try_convert(input, false)
                 .map(|t| t.0 as i64)
-                .ok_or_else(|| time_error(text))
+                .ok_or_else(|| time_error(&shown(input)))
         }),
-        L::Timestamp => string_loop::<i64>(source, result, count, mode, |input, text| {
+        L::Timestamp => string_loop::<i64>(source, result, count, mode, |input| {
             Timestamp::try_convert(input, None)
                 .map(|t| t.0)
-                .map_err(|e| timestamp_error(text, e))
+                .map_err(|e| timestamp_error(&shown(input), e))
         }),
-        L::TimestampTz => string_loop::<i64>(source, result, count, mode, |input, text| {
+        L::TimestampTz => string_loop::<i64>(source, result, count, mode, |input| {
             Timestamp::try_convert_with_offset(input, None)
                 .map(|t| t.0)
-                .map_err(|e| timestamp_error(text, e))
+                .map_err(|e| timestamp_error(&shown(input), e))
         }),
-        L::TimestampTzNs => string_loop::<i64>(source, result, count, mode, |input, text| {
+        L::TimestampTzNs => string_loop::<i64>(source, result, count, mode, |input| {
             let mut nanos = 0;
-            let micros =
-                Timestamp::try_convert_with_offset(input, Some(&mut nanos)).map_err(|e| timestamp_error(text, e))?;
-            timestamp_to_nanos(micros, nanos).ok_or_else(|| timestamp_error(text, TimestampCastError::IncorrectFormat))
+            let micros = Timestamp::try_convert_with_offset(input, Some(&mut nanos))
+                .map_err(|e| timestamp_error(&shown(input), e))?;
+            timestamp_to_nanos(micros, nanos)
+                .ok_or_else(|| timestamp_error(&shown(input), TimestampCastError::IncorrectFormat))
         }),
         L::TimestampNs | L::TimestampMs | L::TimestampSec => {
             let ticks = precision(target.id()).expect("a timestamp target");
-            string_loop::<i64>(source, result, count, mode, |input, text| {
-                string_to_scaled_timestamp(input, text, ticks)
+            string_loop::<i64>(source, result, count, mode, |input| {
+                string_to_scaled_timestamp(input, ticks)
             })
         }
-        L::Interval => string_loop::<Interval>(source, result, count, mode, |_, text| {
+        L::Interval => string_loop::<Interval>(source, result, count, mode, |input| {
+            let text = &shown(input);
             Interval::parse(text).map_err(|e| match e {
                 IntervalParseError::Invalid => {
                     conversion_error(format!("Could not convert string '{text}' to INTERVAL"))
@@ -500,7 +508,8 @@ fn string_cast(source: &Vector, result: &mut Vector, count: usize, mode: CastMod
                 IntervalParseError::Error(kind, message) => Error::new(kind, message),
             })
         }),
-        L::Uuid => string_loop::<i128>(source, result, count, mode, |_, text| {
+        L::Uuid => string_loop::<i128>(source, result, count, mode, |input| {
+            let text = &shown(input);
             uuid_from_str(text, false)
                 .ok_or_else(|| conversion_error(format!("Could not convert string '{text}' to {target}")))
         }),
@@ -535,7 +544,7 @@ fn uuid_cast(source: &Vector, result: &mut Vector, count: usize, mode: CastMode)
             }
             Ok(())
         }
-        (L::Blob, L::Uuid) => string_loop::<i128>(source, result, count, mode, |input, _| {
+        (L::Blob, L::Uuid) => string_loop::<i128>(source, result, count, mode, |input| {
             let bytes: [u8; 16] = input
                 .try_into()
                 .map_err(|_| conversion_error("BLOB must be exactly 16 bytes to convert to UUID".to_string()))?;

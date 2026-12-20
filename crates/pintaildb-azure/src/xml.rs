@@ -1,7 +1,7 @@
 // The XML of Blob Storage's "List Blobs" (`EnumerationResults`) and of its errors (`<Error>`), as the Azure SDK's
 // generated `rest_client.cpp` reads them @ rust-port-baseline
 //
-//! A blob listing's names, sizes, times and ETags, and its next marker; an error's code and message.
+//! A blob listing's names, sizes, times and ETags, the directories in it, and its next marker; an error's code and message.
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -20,6 +20,8 @@ pub struct ListedBlob {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
     pub blobs: Vec<ListedBlob>,
+    /// `BlobPrefix`: the names up to the delimiter, with it
+    pub prefixes: Vec<String>,
     /// `NextMarker`: empty on the last page
     pub next_marker: String,
 }
@@ -73,7 +75,7 @@ pub fn parse_listing(xml: &str) -> Option<Listing> {
             let names: Vec<&str> = path.iter().map(String::as_str).collect();
             match names.as_slice() {
                 ["EnumerationResults", "NextMarker"] => listing.next_marker += text,
-                ["EnumerationResults", "Blobs", "Blob", "Name"] => blob.name += text,
+                ["EnumerationResults", "Blobs", "Blob" | "BlobPrefix", "Name"] => blob.name += text,
                 ["EnumerationResults", "Blobs", "Blob", "Properties", "Content-Length"] => {
                     blob.size = text.trim().parse().unwrap_or(0);
                 }
@@ -86,6 +88,10 @@ pub fn parse_listing(xml: &str) -> Option<Listing> {
             if path.len() == 3 && path[2] == "Blob" {
                 let (listing, blob) = &mut *state.borrow_mut();
                 listing.blobs.push(std::mem::take(blob));
+            }
+            if path.len() == 3 && path[2] == "BlobPrefix" {
+                let (listing, blob) = &mut *state.borrow_mut();
+                listing.prefixes.push(std::mem::take(blob).name);
             }
         },
     )?;
@@ -128,10 +134,12 @@ mod tests {
     <Blob><Name>a/x &amp; y.csv</Name><Properties><Last-Modified>Tue, 08 Dec 2026 09:50:52 GMT</Last-Modified>
       <Etag>0x8DE1</Etag><Content-Length>42</Content-Length></Properties></Blob>
     <Blob><Name>a/z.parquet</Name><Properties><Content-Length>7</Content-Length><Etag>"0x8DE2"</Etag></Properties></Blob>
+    <BlobPrefix><Name>a/b &amp; c/</Name></BlobPrefix>
   </Blobs><NextMarker>m2</NextMarker></EnumerationResults>"#;
         let listing = parse_listing(xml).unwrap();
         assert_eq!(listing.next_marker, "m2");
         assert_eq!(listing.blobs.len(), 2);
+        assert_eq!(listing.prefixes, ["a/b & c/"]);
         assert_eq!(listing.blobs[0].name, "a/x & y.csv");
         assert_eq!(listing.blobs[0].size, 42);
         assert_eq!(listing.blobs[0].last_modified, "Tue, 08 Dec 2026 09:50:52 GMT");

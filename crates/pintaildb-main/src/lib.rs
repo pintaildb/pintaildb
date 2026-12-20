@@ -16,6 +16,7 @@ mod logging;
 mod remote_grants;
 mod secret;
 pub mod settings;
+mod statement_lock;
 mod statement_type;
 pub use statement_type::{StatementProperties, StatementReturnType, StatementType};
 mod settings_table;
@@ -99,8 +100,8 @@ pub struct DatabaseInstance {
     /// `ConnectionManager::GetConnectionCount`: the connections made to this database that are open
     connections: AtomicU64,
     /// held to read while a SELECT, SET or RESET runs (a SELECT whose result is streamed: until its reader has read it
-    /// all), and to write while anything else does
-    statements: RwLock<()>,
+    /// all, or somebody waits for it), and to write while anything else does
+    statements: statement_lock::StatementLock,
     /// Set when this database came from a file that takes no writes.
     file_access: Option<FileAccess>,
     /// The file of this database, if it has one that checkpoints go to.
@@ -741,7 +742,7 @@ impl DatabaseInstance {
             settings: Arc::new(RwLock::new(settings)),
             transactions: Mutex::new(OpenTransactions::default()),
             connections: AtomicU64::new(0),
-            statements: RwLock::new(()),
+            statements: statement_lock::StatementLock::default(),
             file_access,
             file: None,
             changed: AtomicBool::new(false),
@@ -2534,6 +2535,8 @@ pub struct ClientContext {
     result_request: Option<ResultRequest>,
     /// what is wanted of the result of the SELECT running now, until its result collector takes it
     result_target: Option<ResultRequest>,
+    /// what the streamed query that runs reads its tables by
+    snapshot: Option<Arc<pintaildb_core::execution::snapshot::QuerySnapshot>>,
     /// its temporary objects, which the `temp` catalog holds in C++
     temp: Arc<SchemaCatalogEntry>,
     /// the connection's logger (`ClientContext::logger`), which `write_log` finds by its id
@@ -2893,6 +2896,7 @@ impl ClientContext {
             nested: false,
             result_request: None,
             result_target: None,
+            snapshot: None,
             temp: SessionTemp::new_schema(),
             log_target,
             log_target_id,
@@ -5682,8 +5686,18 @@ impl ClientContext {
             // a setting or a session variable is no part of a database, and its value only reads one
             // (`PhysicalSet` and `PhysicalSetVariable` modify no database), so it doesn't wait on another
             // connection's open result, whose reader may be waiting for this one
-            let _reading = db.statements.read();
-            self.execute_statement(statement)
+            if let Some(ResultRequest::Stream(sender)) = &mut self.result_target {
+                // its reader may take its time, or wait for a statement of another connection
+                let reading = statement_lock::StreamedRead::start(&db, self.id, sender);
+                self.snapshot = Some(reading.snapshot());
+                let result = self.execute_statement(statement);
+                self.snapshot = None;
+                drop(reading);
+                result
+            } else {
+                let _reading = db.statements.read();
+                self.execute_statement(statement)
+            }
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
             // which takes the lock of the database that it is about
             self.execute_statement(statement)
@@ -8472,8 +8486,11 @@ impl ClientContext {
             plan
         };
         let creating = profiling.map(|_| std::time::Instant::now());
-        let plan = pintaildb_core::execution::exchange::workers::with_workers(workers, self.thread_count(), || {
-            create_plan(plan)
+        let snapshot = self.snapshot.clone();
+        let plan = pintaildb_core::execution::snapshot::planning_with(snapshot.clone(), || {
+            pintaildb_core::execution::exchange::workers::with_workers(workers, self.thread_count(), || {
+                create_plan(plan)
+            })
         });
         let physical = profiling.map(|_| std::time::Instant::now());
         // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved
@@ -8515,6 +8532,9 @@ impl ClientContext {
         }
         let memory = self.query_memory()?;
         memory.set_threads(threads);
+        if let Some(snapshot) = snapshot {
+            memory.set_snapshot(snapshot);
+        }
         // an auto-commit statement is a transaction of its own, which starts now
         memory.set_transaction_start(
             self.transaction
