@@ -423,6 +423,35 @@ fn in_lists_filter_each_split_of_a_scan() {
                 .to_string(),
             0,
         ),
+        // NOT IN as a filter; with a NULL in the list no row passes
+        (
+            "SELECT count(*), sum(id) FROM t WHERE size % 40 NOT IN (3, 1, 4, 15, 9, 26)".to_string(),
+            0,
+        ),
+        (
+            "SELECT count(*), sum(id) FROM t WHERE size % 40 NOT IN (3, 1, NULL, 15, 9, 26)".to_string(),
+            0,
+        ),
+        // a NULL and duplicates in the list: a row passes once
+        (
+            "SELECT count(*), sum(id) FROM t WHERE size % 40 IN (3, 3, NULL, 15, 15, 3, 26)".to_string(),
+            0,
+        ),
+        // the marker below an OR, a NOT and IS NULL, and two lists at once
+        (
+            format!("SELECT count(*), sum(id) FROM t WHERE {brands} OR size = 7 OR {list}"),
+            0,
+        ),
+        (
+            format!("SELECT count(*), sum(id) FROM t WHERE NOT ({brands}) OR ({brands}) IS NULL"),
+            0,
+        ),
+        (
+            format!("SELECT {brands} AS a, {list} AS b, count(*), min(id) FROM t GROUP BY a, b"),
+            0,
+        ),
+        // a split with no rows left
+        (format!("SELECT count(*), sum(id) FROM t WHERE id < 10 AND {list}"), 0),
         (format!("SELECT count(*) FROM t WHERE supplier * 2 IN ({many})"), 1),
         (
             format!("SELECT a.size, count(*) FROM t a JOIN t b ON a.supplier = b.id WHERE a.{list} GROUP BY a.size"),
