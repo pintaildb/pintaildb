@@ -737,6 +737,40 @@ impl SortKeys {
         Ok(())
     }
 
+    /// The keys of `parts`, one part after another. In a rayon pool, its threads copy them.
+    pub fn concat(mut parts: Vec<Self>) -> Self {
+        if parts.len() < 2 {
+            return parts.pop().unwrap_or_default();
+        }
+        let mut bytes = vec![0u8; parts.iter().map(|part| part.bytes.len()).sum()];
+        let mut ends = vec![0usize; parts.iter().map(Self::len).sum()];
+        let (mut bytes_left, mut ends_left) = (bytes.as_mut_slice(), ends.as_mut_slice());
+        let mut before = 0;
+        rayon::scope(|scope| {
+            for part in &parts {
+                let (part_bytes, part_ends);
+                (part_bytes, bytes_left) = std::mem::take(&mut bytes_left).split_at_mut(part.bytes.len());
+                (part_ends, ends_left) = std::mem::take(&mut ends_left).split_at_mut(part.len());
+                let start = before;
+                before += part.bytes.len();
+                scope.spawn(move |_| {
+                    part_bytes.copy_from_slice(&part.bytes);
+                    for (to, end) in part_ends.iter_mut().zip(&part.ends) {
+                        *to = start + end;
+                    }
+                });
+            }
+        });
+        Self { bytes, ends }
+    }
+
+    /// How many bytes each key has, if they all have as many.
+    pub fn fixed_length(&self) -> Option<usize> {
+        let first = self.ends.first().copied().unwrap_or(0);
+        let fixed = (self.ends.windows(2)).all(|ends| ends[1] - ends[0] == first);
+        fixed.then_some(first)
+    }
+
     /// Adds the keys of `other` after these.
     pub fn combine(&mut self, other: &Self) {
         let before = self.bytes.len();
