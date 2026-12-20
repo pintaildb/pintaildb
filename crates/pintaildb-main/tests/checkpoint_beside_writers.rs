@@ -336,47 +336,59 @@ fn a_commit_that_fails_in_the_log() {
     assert_eq!(texts(&db, "SELECT count(*), sum(i) FROM t"), ["10", "45"]);
 }
 
-/// A commit moves the rows it appended from memory to blocks: whoever reads meanwhile finds all of them or none.
+/// How many rows `t` has, which had `start` at first, after checking that they are those and those of whole INSERTs.
+fn whole_inserts(connection: &mut ClientContext, start: usize) -> usize {
+    let result = connection.query("SELECT count(i), sum(i) FROM t WHERE i >= 0").unwrap();
+    let number = |column| -> usize { result.value(column, 0).try_to_string().unwrap().parse().unwrap() };
+    let (count, sum) = (number(0), number(1));
+    assert!(count >= start && (count - start).is_multiple_of(ROWS), "{count} rows");
+    let inserted = (count - start) / ROWS * (ROWS * (ROWS - 1) / 2);
+    assert_eq!(sum, start * (start - 1) / 2 + inserted);
+    count
+}
+
+/// A commit moves the rows it appended from memory to blocks, and a query can move rows of the file to memory: whoever
+/// reads meanwhile finds all rows of an INSERT or none, in a transaction too.
 #[test]
 fn queries_beside_inserts_find_whole_inserts() {
-    let path = file("queries");
-    let db = DatabaseInstance::open_file(&path, false).unwrap();
-    let done = AtomicBool::new(false);
-    let queries = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let running: Vec<_> = (0..3)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut connection = ClientContext::new(db.clone());
-                    while !done.load(Ordering::SeqCst) {
-                        // none before the table is there
-                        let sql = "SELECT count(*), coalesce(sum(i), 0) FROM t WHERE i >= 0";
-                        let result = match connection.query(sql) {
-                            Err(error) if error.kind == ErrorKind::Catalog => continue,
-                            result => result.unwrap(),
-                        };
-                        let count: usize = result.value(0, 0).try_to_string().unwrap().parse().unwrap();
-                        let sum: usize = result.value(1, 0).try_to_string().unwrap().parse().unwrap();
-                        assert!(count > 0 && count.is_multiple_of(ROWS), "{count} rows");
-                        assert_eq!(sum, count / ROWS * (ROWS * (ROWS - 1) / 2));
-                        queries.fetch_add(1, Ordering::SeqCst);
-                    }
+    const START: usize = 1000;
+    for round in 0..3 {
+        let path = file("queries");
+        let db = DatabaseInstance::open_file(&path, false).unwrap();
+        let setup = format!("CREATE TABLE t AS SELECT range::INTEGER AS i FROM range({START}); CHECKPOINT");
+        run_all(&db, &[SETTINGS.to_string(), setup]);
+        let (done, queries) = (AtomicBool::new(false), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let running: Vec<_> = (0..5)
+                .map(|reader| {
+                    let (db, done, queries) = (&db, &done, &queries);
+                    scope.spawn(move || {
+                        let mut connection = ClientContext::new(db.clone());
+                        let mut last = START;
+                        while !done.load(Ordering::SeqCst) {
+                            let in_transaction = reader >= 3;
+                            if in_transaction {
+                                connection.query("BEGIN").unwrap();
+                            }
+                            let found = whole_inserts(&mut connection, START);
+                            if in_transaction {
+                                assert_eq!(whole_inserts(&mut connection, START), found);
+                                connection.query("COMMIT").unwrap();
+                            }
+                            queries.fetch_add(1, Ordering::SeqCst);
+                            assert!(found >= last, "{found} rows after {last}");
+                            last = found;
+                        }
+                    })
                 })
-            })
-            .collect();
-        let mut writer = ClientContext::new(db.clone());
-        for _ in 0..12 {
-            let create = format!("CREATE OR REPLACE TABLE t AS SELECT range::INTEGER AS i FROM range({ROWS})");
+                .collect();
             let insert = format!("INSERT INTO t SELECT range FROM range({ROWS})");
-            for sql in [&create, &insert, &insert] {
-                writer.query(sql).unwrap();
-            }
-        }
-        done.store(true, Ordering::SeqCst);
-        assert!(
-            running.into_iter().all(|reader| reader.join().is_ok()),
-            "a query failed"
-        );
-    });
-    assert!(queries.into_inner() > 0);
+            run_all(&db, &vec![insert; 12]);
+            done.store(true, Ordering::SeqCst);
+            let results: Vec<_> = running.into_iter().map(|reader| reader.join()).collect();
+            assert!(results.iter().all(Result::is_ok), "a query of round {round} failed");
+        });
+        assert!(queries.into_inner() > 0);
+        assert_eq!(texts(&db, "SELECT count(*) FROM t"), [(START + 12 * ROWS).to_string()]);
+    }
 }

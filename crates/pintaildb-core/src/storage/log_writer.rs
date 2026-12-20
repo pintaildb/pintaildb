@@ -1143,6 +1143,7 @@ impl WriteAheadLog {
         block_size: usize,
         ahead: Option<WriteAhead>,
         flush: bool,
+        before_write: &mut dyn FnMut(),
     ) -> Result<bool> {
         let current = Durable::of(catalog);
         let version = self.version;
@@ -1152,6 +1153,7 @@ impl WriteAheadLog {
         })?;
         self.durable = current;
         self.last_commit_updates = records.4;
+        before_write();
         if records.0.is_empty() {
             return Ok(false);
         }

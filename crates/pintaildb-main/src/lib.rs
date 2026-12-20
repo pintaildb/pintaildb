@@ -1336,12 +1336,13 @@ impl DatabaseInstance {
     /// `threshold` bytes and nobody is in the middle of a transaction. A checkpoint that fails is the error it
     /// returns, with whether the commit is durable anyway, being in the log (`DuckTransactionManager::CommitTransaction`).
     ///
-    /// `held` is the lock of this database, kept since what is committed was written. Until the log has that, no
-    /// checkpoint may come between, as the blocks an append left open have no place in the file yet, nor may anybody
-    /// read, as the rows it appended move from memory to blocks here.
+    /// `held` is the lock of this database, kept since what is committed was written. Nobody may read before the rows it
+    /// appended have moved from memory to blocks, which making the entries of the log does. Others may read while those
+    /// are written to the disk, but no checkpoint may come before the log has them, as the blocks an append left open
+    /// have no place in the file until then.
     fn log_commit(
         &self,
-        held: Option<parking_lot::RwLockWriteGuard<'_, ()>>,
+        mut held: Option<parking_lot::RwLockWriteGuard<'_, ()>>,
         threshold: u64,
         entry_limit: u64,
         abort: &str,
@@ -1354,7 +1355,7 @@ impl DatabaseInstance {
             std::thread::sleep(std::time::Duration::from_millis(pause));
         }
         // what a statement is in the middle of isn't committed, nor are its rows all there
-        let reading = held.is_none().then(|| self.statements.read());
+        let mut reading = held.is_none().then(|| self.statements.read());
         let blocks = file.buffer.block_manager();
         let mut log = file.log.lock();
         let identifier = blocks.main_header().db_identifier;
@@ -1394,6 +1395,11 @@ impl DatabaseInstance {
             blocks.block_size(),
             ahead,
             !crash,
+            &mut || {
+                if let Some(writing) = held.take() {
+                    reading = Some(parking_lot::RwLockWriteGuard::downgrade(writing));
+                }
+            },
         )? {
             return Ok(None);
         }

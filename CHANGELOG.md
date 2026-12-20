@@ -763,6 +763,10 @@
 
 ### Fixes
 
+- **Wrong results in 0.1.0 to 0.1.3:** a query of a table in a database file could count rows twice or miss rows, or fail
+  with "index out of bounds", while another connection of the same process added many rows to that table, as an `INSERT`
+  of 200,000 rows does. A transaction that began just then could see the same. Each query now sees all rows of such a
+  statement or none. The files are not affected, unless what such a query gave was written to them (phase 872).
 - **Wrong results:** in database files that were written with a storage version before 2.0, such as those of the C++
   baseline's 1.x releases, filters missed the rows with the smallest text of a column: `WHERE day = 'Friday'` found
   nothing where `Friday` is the first of the names. `<=`, `<>`, `>`, `IN`, joins and `CASE WHEN` with that text were
@@ -791,8 +795,6 @@
 - A `CHECKPOINT`, also an automatic one, could come between an `INSERT` or `CREATE TABLE AS` of another connection and its
   entry in the log. With many rows, the file could then not be read after it was opened again ("Corrupt database file:
   block ... is past the end of the file"). A commit now keeps checkpoints out until the log has it.
-- A query on one connection could miss rows, or fail with "index out of bounds", while an `INSERT`, `CREATE TABLE AS` or
-  `COPY ... FROM` of many rows on another connection was writing its entry in the log. Queries now wait for that entry.
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that

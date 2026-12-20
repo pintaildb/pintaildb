@@ -278,11 +278,12 @@ impl TableCatalogEntry {
                 other => other.clone(),
             })
             .collect();
+        let (source, rows) = self.copied_parts();
         let mut table = Self::new(
             self.schema.clone(),
             self.name.clone(),
             self.columns.clone(),
-            self.storage.read().clone(),
+            rows,
             constraints,
         );
         table.generated.clone_from(&self.generated);
@@ -293,7 +294,7 @@ impl TableCatalogEntry {
             self.from_query.load(std::sync::atomic::Ordering::Relaxed),
             std::sync::atomic::Ordering::Relaxed,
         );
-        *table.source.write() = self.source.read().clone();
+        *table.source.write() = source;
         table.set_checkpointed_columns(self.checkpointed(), self.checkpointed_columns());
         {
             // what is known of the rows stays known, other than how often they changed
