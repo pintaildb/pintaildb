@@ -755,13 +755,15 @@
   nothing where `Friday` is the first of the names. `<=`, `<>`, `>`, `IN`, joins and `CASE WHEN` with that text were wrong
   too. **`DELETE` and `UPDATE` with such filters left out rows**, so they may have to be run again. `min` and `max` of
   texts longer than 8 bytes gave a cut-off text. Releases 0.1.0 to 0.1.3 are affected, once a file is opened again or
-  after a `CHECKPOINT`; tables in memory, and those written with storage version 2.0 from the start, are not. Until
+  after a `CHECKPOINT`; tables in memory, and those written with storage version 2.0 from the start, are not affected. Until
   you update, `SET disabled_optimizers = 'statistics_propagation'` avoids the wrong results (phase 869).
-- **Wrong statistics in files:** where such a file was attached with `STORAGE_VERSION 'v2.0.0'` or newer and rows were
-  added, releases 0.1.0 to 0.1.3 could write a wrong smallest text into the statistics of the table, with which the C++
-  baseline misses the same rows. The rows themselves are intact. This release reads such files correctly, and the next
-  checkpoint that writes the file puts the statistics right (`FORCE CHECKPOINT` does so without another change). Without
-  it, write the table again: `CREATE TABLE new AS FROM old` (phase 869).
+- **Wrong statistics in files:** a file can be raised from such an older storage version to 2.0 or newer by attaching it
+  with `STORAGE_VERSION`, in PintailDB or the C++ baseline. When releases 0.1.0 to 0.1.3 then added rows to a table from
+  before that and wrote a checkpoint, they could write a wrong smallest text into its statistics, with which the C++
+  baseline misses the same rows. The rows themselves are intact, and files that were never raised are not affected. This
+  release reads such files correctly, and its next checkpoint that writes the file puts the statistics right
+  (`FORCE CHECKPOINT` does so without another change). Without it, write the table again:
+  `CREATE TABLE new AS FROM old` (phase 869).
 - **Wrong results:** `min` and `max` of a text column, without `GROUP BY`, gave a cut-off text when the table was in a
   database file and had texts longer than 12 bytes: `max` of `Clerk#000001000` gave `Clerk#000002`. This happened after a
   checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
