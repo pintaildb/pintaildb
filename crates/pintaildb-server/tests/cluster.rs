@@ -47,9 +47,14 @@ struct WorkerProcess(Child);
 
 impl WorkerProcess {
     fn start(coordinator: SocketAddr, security: &SecurityOptions, more: &[&str]) -> Self {
+        Self::start_on(2, coordinator, security, more)
+    }
+
+    fn start_on(threads: usize, coordinator: SocketAddr, security: &SecurityOptions, more: &[&str]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pintaildb-server"));
         command
-            .args(["worker", "--threads", "2", "--coordinator", &coordinator.to_string()])
+            .args(["worker", "--threads", &threads.to_string()])
+            .args(["--coordinator", &coordinator.to_string()])
             .args(more)
             .env("PINTAILDB_CLUSTER_SECRET", &security.secret)
             // a worker uses no credentials of its own; these would show if it did
@@ -160,6 +165,39 @@ fn run(connection: &mut Connection, sql: &str) -> pintaildb::Result<Vec<Vec<Stri
 
 fn distributed(connection: &mut Connection, sql: &str) -> pintaildb::Result<Vec<Vec<String>>> {
     with_forced_partitions(Some(3), || run(connection, sql))
+}
+
+/// Each copy of a split scan reads its own share of the row groups, on however many threads its worker runs: one that
+/// read all of them on one thread would count rows that others count too.
+#[test]
+fn workers_of_different_threads_read_each_row_once() {
+    let security = plain(&secret());
+    let cluster = Cluster::listen("127.0.0.1:0".parse().unwrap(), &security).unwrap();
+    let _processes: Vec<WorkerProcess> = [1, 4, 1]
+        .into_iter()
+        .map(|threads| WorkerProcess::start_on(threads, cluster.address(), &security, &[]))
+        .collect();
+    assert!(cluster.wait_for_workers(3, Duration::from_secs(60)));
+    let mut connection = connection(&cluster);
+    let file = std::env::temp_dir().join(format!("pintaildb-cluster-threads-{}.parquet", std::process::id()));
+    let at = file.display();
+    let fill = "SELECT i, i % 7 AS g FROM range(100000) r(i)";
+    connection
+        .query(&format!("COPY ({fill}) TO '{at}' (ROW_GROUP_SIZE 5000)"))
+        .unwrap();
+    let sql = format!("SELECT g, count(*), sum(i), min(i) FROM '{at}' GROUP BY g");
+    let expected = run(&mut connection, &sql).unwrap();
+    // with files read ahead and without, which hand out the row groups in different ways
+    for depth in [-1, 0] {
+        connection.query(&format!("SET read_ahead_depth = {depth}")).unwrap();
+        for copies in [2, 3, 5] {
+            let sent = cluster.fragments_sent();
+            let read = with_forced_partitions(Some(copies), || run(&mut connection, &sql)).unwrap();
+            assert_eq!(read, expected, "{copies} copies, read_ahead_depth {depth}");
+            assert!(cluster.fragments_sent() > sent);
+        }
+    }
+    std::fs::remove_file(&file).ok();
 }
 
 #[test]
@@ -691,13 +729,23 @@ fn the_rights_of_a_long_query_are_renewed() {
 
 /// A server of databases `one` and `two`, each with a user of its name, that is the coordinator of a cluster.
 async fn server(target_ms: u64) -> (Arc<pintaildb_server::Server>, SocketAddr, Folder) {
+    server_with(target_ms, true, &format!("server-{target_ms}"), "").await
+}
+
+/// [`server`] with the sections `more` in its configuration.
+async fn server_with(
+    target_ms: u64,
+    external_access: bool,
+    name: &str,
+    more: &str,
+) -> (Arc<pintaildb_server::Server>, SocketAddr, Folder) {
     use std::os::unix::fs::PermissionsExt;
-    let folder = Folder::new(&format!("server-{target_ms}"));
+    let folder = Folder::new(name);
     let secret_file = folder.0.join("secret");
     std::fs::write(&secret_file, secret()).unwrap();
     std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut text = format!(
-        "listen = \"127.0.0.1:0\"\nplaintext = true\nexternal_access = true\n\
+        "listen = \"127.0.0.1:0\"\nplaintext = true\nexternal_access = {external_access}\n\
          [cluster]\nlisten = \"127.0.0.1:0\"\nsecret_file = {secret_file:?}\ntarget_ms = {target_ms}\n"
     );
     for name in ["one", "two"] {
@@ -709,6 +757,7 @@ async fn server(target_ms: u64) -> (Arc<pintaildb_server::Server>, SocketAddr, F
             hex(&salted)
         );
     }
+    text += more;
     let file = folder.0.join("server.toml");
     std::fs::write(&file, text).unwrap();
     let config = pintaildb_server::Config::load(&file).unwrap();
@@ -751,19 +800,28 @@ async fn ask(client: &tokio_postgres::Client, sql: &str) -> Result<Vec<Vec<Strin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_each_user() {
+async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_its_users() {
     let files = Folder::new("server-files");
-    let store = object_store();
+    // a store everyone may read, and one that takes only signed requests: users have no credentials to give
+    let (store, private) = (TestServer::start(), object_store());
     for part in 0..3 {
         let name = format!("bucket/t/{part}.parquet");
         store.put(&name, files.parquet(part * 10_000, 10_000));
+        private.put(&name, files.parquet(part * 10_000, 10_000));
     }
     let (server, address, _folder) = server(100).await;
     let cluster = server.cluster().unwrap().clone();
     let [one, two] = [client(address, "one").await, client(address, "two").await];
-    ask(&one, &s3_secret("s", &store, "")).await.unwrap();
-    let wrong = s3_secret("s", &store, "").replace("the-secret-key", "another-key");
-    ask(&two, &wrong).await.unwrap();
+    for (client, store) in [(&one, &store), (&two, &private)] {
+        let error = ask(client, &s3_secret("s", store, "")).await.unwrap_err();
+        assert!(error.contains("takes no credentials"), "{error}");
+        let reach = format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'eu-west-1'",
+            store.port
+        );
+        ask(client, &reach).await.unwrap();
+    }
     let sql = "SELECT g, count(*), sum(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
     // without workers it runs here
     let expected = ask(&one, sql).await.unwrap();
@@ -777,27 +835,27 @@ async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_each_use
     // and so it does with them, as this server takes far less than the target for it
     assert_eq!(ask(&one, sql).await.unwrap(), expected);
     assert_eq!(cluster.fragments_sent(), 0);
-    // on a machine that is slow enough for the query to miss the target, the workers run it
+    // on a machine that is so slow and small that the query misses the target, the workers run it
+    ask(&one, "SET threads = 1").await.unwrap();
     cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
-        scan_bytes_per_second: 1e5,
+        scan_bytes_per_second: 1e4,
         target_seconds: 0.1,
         ..Default::default()
     }));
     ask(&one, "SET explain_output = 'optimized_only'").await.unwrap();
     let plan = ask(&one, &format!("EXPLAIN {sql}")).await.unwrap().concat().concat();
     assert_eq!(cluster.fragments_sent(), 0);
-    let read = granted(&store);
     assert_eq!(ask(&one, sql).await.unwrap(), expected, "{plan}");
     let sent = cluster.fragments_sent();
     assert!(sent > 0, "{plan}");
-    assert!(granted(&store) > read);
     let metrics = server.render_metrics();
     assert!(metrics.contains("pintaildb_cluster_workers 2\n"), "{metrics}");
     assert!(metrics.contains(&format!("pintaildb_cluster_fragments_total {sent}\n")));
-    // a user whose secret the store refuses reads nothing, though the workers have just read the files for another
+    // a store that wants a signature lets no user read, here or on the workers
     let error = ask(&two, sql).await.unwrap_err();
     assert!(error.contains("403"), "{error}");
     assert_eq!(cluster.fragments_sent(), sent);
+    assert_eq!(granted(&private), 0);
     // what reads a table runs here, without exchanges
     ask(
         &one,
@@ -819,4 +877,57 @@ async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_each_use
     }
     assert_eq!(ask(&one, sql).await.unwrap(), expected);
     assert_eq!(cluster.fragments_sent(), sent);
+}
+
+/// What `[[remote_files]]` lists, workers read, also where the server's statements read no other file, with URLs signed with the server's keys, for the database it is listed
+/// for alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workers_read_the_listed_folders_with_the_keys_of_the_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = Folder::new("listed-files");
+    let store = object_store();
+    for part in 0..3 {
+        store.put(
+            &format!("bucket/t/{part}.parquet"),
+            files.parquet(part * 10_000, 10_000),
+        );
+    }
+    let keys = files.0.join("keys.toml");
+    std::fs::write(
+        &keys,
+        "access_key_id = \"key\"\nsecret_access_key = \"the-secret-key\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let more = format!(
+        "[s3]\nregion = \"eu-west-1\"\nendpoint = \"127.0.0.1:{}\"\nurl_style = \"path\"\nuse_ssl = false\n\
+         credentials_file = {keys:?}\n[[remote_files]]\npaths = [\"s3://bucket/t\"]\ndatabases = [\"one\"]\n\
+         [limits]\nthreads = 1\n",
+        store.port
+    );
+    let (server, address, _folder) = server_with(100, false, "server-listed", &more).await;
+    let cluster = server.cluster().unwrap().clone();
+    let [one, two] = [client(address, "one").await, client(address, "two").await];
+    let sql = "SELECT g, count(*), sum(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
+    let expected = ask(&one, sql).await.unwrap();
+    assert_eq!(expected.len(), 7);
+    let _processes: Vec<WorkerProcess> = (0..2)
+        .map(|_| WorkerProcess::start(cluster.address(), &plain(&secret()), &[]))
+        .collect();
+    let waiting = cluster.clone();
+    let registered = tokio::task::spawn_blocking(move || waiting.wait_for_workers(2, Duration::from_secs(60)));
+    assert!(registered.await.unwrap());
+    // on a machine so slow and small (`limits.threads`) that the query misses the target
+    cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
+        scan_bytes_per_second: 1e4,
+        target_seconds: 0.1,
+        ..Default::default()
+    }));
+    assert_eq!(ask(&one, sql).await.unwrap(), expected);
+    let (sent, read) = (cluster.fragments_sent(), granted(&store));
+    assert!(sent > 0 && read > 0, "{sent} fragments, {read} signed reads");
+    // the user of the other database
+    let error = ask(&two, sql).await.unwrap_err();
+    assert!(error.contains("disabled by configuration"), "{error}");
+    assert_eq!((cluster.fragments_sent(), granted(&store)), (sent, read));
 }
