@@ -226,6 +226,64 @@ fn workers_run_the_envelopes_they_are_sent() {
     connection.query("COMMIT").unwrap();
 }
 
+/// Fragments that read rows the plan around them makes (a CTE's, a delim join's) go to the workers once those rows are
+/// there, with them, unless they are many: then they run in this process.
+#[test]
+fn workers_get_the_shared_rows_their_fragments_read() {
+    use pintaildb_core::execution::exchange::workers::Workers;
+    use std::sync::Arc;
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(
+            "CREATE TABLE t AS SELECT i AS id, i % 7 AS g, i % 13 AS v, \
+             CASE WHEN i % 5 = 0 THEN NULL ELSE 'a longer name ' || (i % 11) END AS s FROM range(30000) r(i)",
+        )
+        .unwrap();
+    let workers = Arc::new(database.local_workers(2, 2));
+    let queries = [
+        // the aggregate reads the rows of a CTE, which another part of the plan reads too
+        (
+            "WITH c AS MATERIALIZED (SELECT s, v, count(*) AS n FROM t GROUP BY s, v) \
+             SELECT c.s, sum(c.n), max(m.most) FROM c, (SELECT max(n) AS most FROM c) m GROUP BY c.s",
+            true,
+        ),
+        // the subquery reads the distinct values of the delim join above it
+        (
+            "SELECT g, count(*) FROM t WHERE id > (SELECT avg(u.id) FROM t u WHERE u.v = t.v AND u.g < 3) GROUP BY g",
+            true,
+        ),
+        // no rows
+        (
+            "WITH c AS MATERIALIZED (SELECT s, v FROM t WHERE id < 0) SELECT v, count(s) FROM c GROUP BY v",
+            true,
+        ),
+        // more values than go with a fragment
+        (
+            "WITH c AS MATERIALIZED (SELECT i, i % 7 AS g FROM range(600000) r(i)) SELECT g, count(*) FROM c GROUP BY g",
+            false,
+        ),
+    ];
+    for (sql, all) in queries {
+        let mut expected = rows(&mut connection, sql);
+        expected.sort();
+        let sent = workers.envelopes_sent();
+        take_counts();
+        connection.set_workers(Some(Arc::clone(&workers) as Arc<dyn Workers>));
+        // twice: the second run has exchanges of its own
+        for _ in 0..2 {
+            let mut run = with_forced_partitions(Some(3), || rows(&mut connection, sql));
+            run.sort();
+            assert_eq!(run, expected, "{sql}");
+        }
+        connection.set_workers(None);
+        if all {
+            assert!(workers.envelopes_sent() > sent, "{sql}: the workers ran its fragments");
+            assert_eq!(take_counts().1, 0, "{sql}: every cut can go to the workers");
+        }
+    }
+}
+
 /// A fragment runs on the threads its worker has, or on fewer where the session of its query lowered `threads`: the
 /// plan is cut before the query's memory, which knows its threads, is made.
 #[test]
@@ -303,10 +361,13 @@ fn workers_run_every_query_of_tpch() {
     assert_eq!(queries.len(), 22);
     let workers = Arc::new(database.local_workers(3, 2));
     let mut stayed = Vec::new();
+    // the queries of which this process ran a part itself
+    let mut parts = std::collections::BTreeSet::new();
     for strategy in [JoinStrategy::Broadcast, JoinStrategy::Partitioned] {
         for (number, sql) in (1..).zip(&queries) {
             let expected = rows(&mut connection, sql);
             let sent = workers.envelopes_sent();
+            take_counts();
             connection.set_workers(Some(Arc::clone(&workers) as Arc<dyn Workers>));
             let run = with_forced_join_strategy(strategy, || {
                 with_forced_partitions(Some(3), || rows(&mut connection, sql))
@@ -316,10 +377,15 @@ fn workers_run_every_query_of_tpch() {
             if workers.envelopes_sent() == sent {
                 stayed.push((number, strategy));
             }
+            if take_counts().1 > 0 {
+                parts.insert(number);
+            }
         }
     }
     std::fs::remove_dir_all(&dir).ok();
     assert!(stayed.is_empty(), "queries the workers did not run: {stayed:?}");
+    // those with a delim join below an exchange: its fragment makes the rows that the gathers in it read
+    assert_eq!(parts, [17, 20, 21].into(), "queries the workers ran in part");
 }
 
 #[test]

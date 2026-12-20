@@ -562,6 +562,37 @@ fn a_query_that_stops_reading_stops_the_fragments() {
     });
 }
 
+/// A gather in the middle of the plan is an exchange as well, whose reader may end before it has read every row: the
+/// fragments that write it must not wait for it, whose exchange holds far less than they give.
+#[test]
+fn a_fragment_that_ends_early_leaves_its_exchanges() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query(FILL).unwrap();
+    let hashes = "SELECT id, md5(id::VARCHAR) AS hash FROM t GROUP BY ALL";
+    let queries = [
+        // each partition gives 60,000 rows, of which the LIMIT at the gather takes 60,000 in all
+        format!("SELECT count(*), count(DISTINCT u.id) FROM t u JOIN ({hashes} LIMIT 60000) l ON u.id = l.id"),
+        // one row of a scalar subquery, below a join and an aggregate
+        format!("SELECT size, count(*) FROM t WHERE id > (SELECT avg(length(hash)) FROM ({hashes})) GROUP BY size"),
+        // a join that has nothing to probe
+        format!(
+            "SELECT count(*) FROM ({hashes}) a JOIN (SELECT size FROM t WHERE size > 99 GROUP BY size) b ON a.id = b.size"
+        ),
+    ];
+    for sql in &queries {
+        let expected = sorted(rows(&mut connection, sql));
+        for strategy in [JoinStrategy::Partitioned, JoinStrategy::Broadcast] {
+            for partitions in [1, 3, 4] {
+                let read = with_forced_join_strategy(strategy, || {
+                    with_forced_partitions(Some(partitions), || rows(&mut connection, sql))
+                });
+                assert_eq!(sorted(read), expected, "{sql}, {strategy:?}, {partitions} partitions");
+            }
+        }
+    }
+}
+
 #[test]
 fn forced_spilling_gives_the_same_rows() {
     let directory = std::env::temp_dir().join(format!("pintail-forced-spill-{}", std::process::id()));
