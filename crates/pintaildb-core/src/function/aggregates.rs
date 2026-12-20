@@ -13,7 +13,7 @@ use pintaildb_common::alloc::{grow_list, list_bytes};
 use pintaildb_common::comparison::DuckOrd;
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
-use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT, bignum};
+use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT, bignum};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -483,6 +483,9 @@ pub enum StateList {
     /// their values ([`ExtremeKey`]), `None` before a group's first value: C++'s `MinMaxState<T>`, compared as it
     /// is, rather than an [`AggregateState::Extreme`] behind a pointer with a sort key of bytes
     Extremes(Vec<Option<u128>>, ExtremeOf),
+    /// those of floating point numbers, booleans, intervals and texts, as the values themselves, as a key would not
+    /// say which of those that compare equal it is of
+    Values(ValueList, ExtremeOf),
     /// the rows of an `arg_min` or `arg_max` whose arguments are both of such types, as the order keys of their
     /// values ([`BestRow`]): C++'s `ArgMinMaxState<A, B>`, rather than an [`AggregateState::Best`] behind a pointer
     /// with a sort key of bytes
@@ -651,6 +654,399 @@ best_list_from! {
     Bytes: Box<[u8]>, u128;
     NumbersBySortKey: u128, Box<[u8]>;
     BytesBySortKey: Box<[u8]>, Box<[u8]>;
+}
+
+/// The states of a [`StateList::Values`], by the type of their values ([`ExtremeValue`]), `None` before a group's first.
+#[derive(Debug, Clone)]
+pub enum ValueList {
+    Floats(Vec<Option<f32>>),
+    Doubles(Vec<Option<f64>>),
+    Booleans(Vec<Option<bool>>),
+    Intervals(Vec<Option<Interval>>),
+    Texts(Vec<Option<ExtremeText>>),
+}
+
+/// The same expression on the vector of whichever kind of [`ValueList`] it is.
+macro_rules! each_value {
+    ($list:expr, $v:ident => $e:expr) => {
+        match $list {
+            ValueList::Floats($v) => $e,
+            ValueList::Doubles($v) => $e,
+            ValueList::Booleans($v) => $e,
+            ValueList::Intervals($v) => $e,
+            ValueList::Texts($v) => $e,
+        }
+    };
+}
+
+/// A [`ValueList`] of the same kind, of the vector the expression makes of the vector of this one.
+macro_rules! map_value {
+    ($list:expr, $v:ident => $e:expr) => {
+        match $list {
+            ValueList::Floats($v) => ValueList::Floats($e),
+            ValueList::Doubles($v) => ValueList::Doubles($e),
+            ValueList::Booleans($v) => ValueList::Booleans($e),
+            ValueList::Intervals($v) => ValueList::Intervals($e),
+            ValueList::Texts($v) => ValueList::Texts($e),
+        }
+    };
+}
+
+/// The expression on the vectors of two [`ValueList`]s of one aggregate, which are of the same kind.
+macro_rules! both_values {
+    ($a:expr, $b:expr, $x:ident, $y:ident => $e:expr) => {
+        match ($a, $b) {
+            (ValueList::Floats($x), ValueList::Floats($y)) => $e,
+            (ValueList::Doubles($x), ValueList::Doubles($y)) => $e,
+            (ValueList::Booleans($x), ValueList::Booleans($y)) => $e,
+            (ValueList::Intervals($x), ValueList::Intervals($y)) => $e,
+            (ValueList::Texts($x), ValueList::Texts($y)) => $e,
+            _ => unreachable!("the states of one aggregate"),
+        }
+    };
+}
+
+/// A value a [`ValueList`] keeps of a group.
+trait ExtremeValue: Clone {
+    /// Whether it takes the place of `have`: of equal ones the first stays.
+    fn beats(&self, have: &Self, least: bool) -> bool;
+
+    /// The values of `input` into the least (`least`) or greatest of the groups of their rows.
+    fn update<R: GroupedRows + ?Sized>(
+        input: &Vector,
+        count: usize,
+        rows: &R,
+        values: &mut [Option<Self>],
+        least: bool,
+    );
+
+    /// Writes `values` into rows `0..` of `column`.
+    fn write(column: &mut Vector, values: &[Option<Self>]);
+
+    /// The value of row 0 of `vector`, which is flat and not NULL there.
+    fn read(vector: &Vector) -> Self;
+}
+
+macro_rules! native_extreme_value {
+    ($($t:ty),*) => {$(
+        impl ExtremeValue for $t {
+            #[inline]
+            fn beats(&self, have: &Self, least: bool) -> bool {
+                // `DuckOrd` orders as the sort keys do: a NaN is the greatest, and -0.0 is 0.0
+                self.duck_cmp(have) == if least { Less } else { Greater }
+            }
+
+            fn update<R: GroupedRows + ?Sized>(
+                input: &Vector,
+                count: usize,
+                rows: &R,
+                values: &mut [Option<Self>],
+                least: bool,
+            ) {
+                let u = input.to_unified(count);
+                let data = u.data::<Self>();
+                for (row, group) in rows.pairs() {
+                    let index = u.sel.get(row);
+                    if !u.validity.is_valid(index) {
+                        continue;
+                    }
+                    let value = data[index];
+                    let slot = &mut values[group];
+                    if slot.is_none_or(|have| value.beats(&have, least)) {
+                        *slot = Some(value);
+                    }
+                }
+            }
+
+            fn write(column: &mut Vector, values: &[Option<Self>]) {
+                for (slot, value) in column.data_mut::<Self>().iter_mut().zip(values) {
+                    if let Some(value) = value {
+                        *slot = *value;
+                    }
+                }
+                let validity = column.validity_mut();
+                for (row, value) in values.iter().enumerate() {
+                    if value.is_none() {
+                        validity.set_invalid(row);
+                    }
+                }
+            }
+
+            fn read(vector: &Vector) -> Self {
+                vector.data::<Self>()[0]
+            }
+        }
+    )*};
+}
+
+native_extreme_value!(f32, f64, bool, Interval);
+
+/// The least or greatest text of a group, whose bytes order as its sort key does.
+#[derive(Debug, Clone)]
+pub struct ExtremeText {
+    /// its first 8 bytes, zeros past its end, as a number that orders as they do: what most texts differ in
+    head: u64,
+    rest: TextRest,
+}
+
+/// The bytes of an [`ExtremeText`] after its first 8. Those of most texts are in the state itself: with many groups,
+/// an allocation for each in every thread, freed by the thread that puts them together, takes longer than all else.
+#[derive(Debug, Clone)]
+enum TextRest {
+    /// of a text of at most [`ExtremeText::INLINE`] bytes, zeros past its end, and the length of the whole text
+    Inline(u8, [u8; ExtremeText::INLINE - 8]),
+    /// of a longer one that was its group's first: `length` bytes from `start` on of those of all such texts of its
+    /// chunk. A text that takes the place of another has its own ([`Self::Apart`]), so that at most the first text of
+    /// each group stays there unused.
+    Shared {
+        bytes: Arc<Vec<u8>>,
+        start: u32,
+        length: u32,
+    },
+    Apart(Bytes),
+    /// while [`ExtremeText::update`] goes through a chunk, the row of it whose text this is
+    Row(u32),
+}
+
+impl PartialEq for ExtremeText {
+    fn eq(&self, other: &Self) -> bool {
+        self.head == other.head && self.length_and_rest() == other.length_and_rest()
+    }
+}
+
+impl ExtremeText {
+    /// The longest text with no bytes apart, which fills the 32 bytes of a state.
+    const INLINE: usize = 30;
+
+    /// The longest text that shares an allocation: copying the bytes of a longer one takes longer than allocating them.
+    const SHARED: usize = 256;
+
+    fn new(bytes: &[u8]) -> Self {
+        let rest = &bytes[bytes.len().min(8)..];
+        Self {
+            head: Self::head_of(bytes),
+            rest: if bytes.len() <= Self::INLINE {
+                let mut inline = [0; Self::INLINE - 8];
+                inline[..rest.len()].copy_from_slice(rest);
+                TextRest::Inline(bytes.len() as u8, inline)
+            } else {
+                TextRest::Apart(Box::from(rest))
+            },
+        }
+    }
+
+    #[inline]
+    fn head_of(bytes: &[u8]) -> u64 {
+        match bytes.first_chunk::<8>() {
+            Some(head) => u64::from_be_bytes(*head),
+            None => {
+                let mut head = [0; 8];
+                head[..bytes.len()].copy_from_slice(bytes);
+                u64::from_be_bytes(head)
+            }
+        }
+    }
+
+    /// How many bytes it has, and those after the first 8.
+    #[inline]
+    fn length_and_rest(&self) -> (usize, &[u8]) {
+        match &self.rest {
+            TextRest::Inline(length, rest) => {
+                let length = usize::from(*length);
+                (length, &rest[..length.saturating_sub(8)])
+            }
+            TextRest::Shared { bytes, start, length } => {
+                let rest = &bytes[*start as usize..][..*length as usize];
+                (8 + rest.len(), rest)
+            }
+            TextRest::Apart(rest) => (8 + rest.len(), rest),
+            TextRest::Row(_) => unreachable!("a text of the chunk at hand"),
+        }
+    }
+
+    /// `bytes` in place of this text, in its allocation where that is as long.
+    fn replace(&mut self, bytes: &[u8]) {
+        if let TextRest::Apart(rest) = &mut self.rest
+            && bytes.len() == 8 + rest.len()
+        {
+            rest.copy_from_slice(&bytes[8..]);
+            self.head = Self::head_of(bytes);
+        } else {
+            *self = Self::new(bytes);
+        }
+    }
+
+    /// Gives the texts of `groups` that are still those of rows of a chunk ([`TextRest::Row`]) their bytes, `text` of
+    /// the row, all in one allocation.
+    fn settle<'a>(values: &mut [Option<Self>], groups: &[usize], text: impl Fn(usize) -> &'a [u8]) {
+        let row_of = |value: &Option<Self>| match value {
+            Some(Self {
+                rest: TextRest::Row(row),
+                ..
+            }) => Some(*row as usize),
+            _ => None,
+        };
+        let rows = groups.iter().filter_map(|&group| row_of(&values[group]));
+        let (count, length) = rows.fold((0, 0), |(count, length), row| (count + 1, length + text(row).len() - 8));
+        if count < 2 || u32::try_from(length).is_err() {
+            for &group in groups {
+                if let Some(row) = row_of(&values[group]) {
+                    values[group] = Some(Self::new(text(row)));
+                }
+            }
+            return;
+        }
+        let mut bytes = Vec::with_capacity(length);
+        let mut starts = Vec::with_capacity(count);
+        for &group in groups {
+            if let Some(row) = row_of(&values[group]) {
+                starts.push((group, bytes.len() as u32));
+                bytes.extend_from_slice(&text(row)[8..]);
+            }
+        }
+        let ends = starts.iter().skip(1).map(|&(_, start)| start);
+        let ends: Vec<u32> = ends.chain([bytes.len() as u32]).collect();
+        let bytes = Arc::new(bytes);
+        for ((group, start), end) in starts.into_iter().zip(ends) {
+            if let Some(value) = &mut values[group] {
+                value.rest = TextRest::Shared {
+                    bytes: bytes.clone(),
+                    start,
+                    length: end - start,
+                };
+            }
+        }
+    }
+
+    /// How a text of `bytes`, whose first 8 are those of this one, compares with it. Where they agree in all bytes one
+    /// of them has, the shorter is less: zeros stand in the first 8 for those a text has not. `text` is that of a row
+    /// of the chunk at hand, for a [`TextRest::Row`].
+    fn order_after_head<'a>(&'a self, bytes: &[u8], text: impl Fn(usize) -> &'a [u8]) -> std::cmp::Ordering {
+        let (length, rest) = match self.rest {
+            TextRest::Row(row) => (text(row as usize).len(), &text(row as usize)[8..]),
+            _ => self.length_and_rest(),
+        };
+        bytes[bytes.len().min(8)..]
+            .cmp(rest)
+            .then_with(|| bytes.len().cmp(&length))
+    }
+}
+
+impl ExtremeValue for ExtremeText {
+    fn beats(&self, have: &Self, least: bool) -> bool {
+        let order = self.head.cmp(&have.head).then_with(|| {
+            let ((length, rest), (have_length, have_rest)) = (self.length_and_rest(), have.length_and_rest());
+            rest.cmp(have_rest).then(length.cmp(&have_length))
+        });
+        order == if least { Less } else { Greater }
+    }
+
+    fn update<R: GroupedRows + ?Sized>(
+        input: &Vector,
+        count: usize,
+        rows: &R,
+        values: &mut [Option<Self>],
+        least: bool,
+    ) {
+        let wins = if least { Less } else { Greater };
+        let u = input.to_unified(count);
+        let strings = u.data::<StringT>();
+        // the groups whose first text is of this chunk and long: the row of it until all rows are through, as a later
+        // one may take its place
+        let mut first: Vec<usize> = Vec::new();
+        let is_long = |text: &[u8]| text.len() > Self::INLINE && text.len() <= Self::SHARED;
+        let of_row = |text: &[u8], row: usize| Self {
+            head: Self::head_of(text),
+            rest: TextRest::Row(row as u32),
+        };
+        for (row, group) in rows.pairs() {
+            let index = u.sel.get(row);
+            if !u.validity.is_valid(index) {
+                continue;
+            }
+            let slot = &mut values[group];
+            let Some(have) = slot else {
+                let text = u.str_at(row);
+                *slot = Some(if is_long(text) {
+                    first.push(group);
+                    of_row(text, row)
+                } else {
+                    Self::new(text)
+                });
+                continue;
+            };
+            // what the string itself holds of its first bytes, and only of those that agree there the others
+            let string = &strings[index];
+            let order = match string.inlined_words() {
+                Some((head, _)) => head.swap_bytes().cmp(&have.head),
+                None => u32::from_be_bytes(string.prefix())
+                    .cmp(&((have.head >> 32) as u32))
+                    .then_with(|| Self::head_of(u.str_at(row)).cmp(&have.head)),
+            };
+            let order = order.then_with(|| have.order_after_head(u.str_at(row), |row| u.str_at(row)));
+            if order == wins {
+                let text = u.str_at(row);
+                if matches!(have.rest, TextRest::Row(_)) && is_long(text) {
+                    *have = of_row(text, row);
+                } else {
+                    have.replace(text);
+                }
+            }
+        }
+        if !first.is_empty() {
+            Self::settle(values, &first, |row| u.str_at(row));
+        }
+    }
+
+    fn write(column: &mut Vector, values: &[Option<Self>]) {
+        column.write_strs(values.len(), |row, out| match &values[row] {
+            Some(text) => {
+                let (length, rest) = text.length_and_rest();
+                out.extend_from_slice(&text.head.to_be_bytes()[..length.min(8)]);
+                out.extend_from_slice(rest);
+                true
+            }
+            None => false,
+        });
+    }
+
+    fn read(vector: &Vector) -> Self {
+        Self::new(vector.to_unified(1).str_at(0))
+    }
+}
+
+impl ValueList {
+    /// For the states of `function`, as [`ExtremeOf::of_function`] for those of the types it has no keys for.
+    fn of_function(
+        function: &AggregateFunction,
+        argument: Option<&LogicalType>,
+        return_type: &LogicalType,
+        capacity: usize,
+    ) -> Option<(Self, ExtremeOf)> {
+        let ty = argument?;
+        let least = ExtremeOf::least(function)?;
+        if return_type != ty {
+            return None;
+        }
+        let list = match ty.id() {
+            LogicalTypeId::Float => Self::Floats(Vec::with_capacity(capacity)),
+            LogicalTypeId::Double => Self::Doubles(Vec::with_capacity(capacity)),
+            LogicalTypeId::Boolean => Self::Booleans(Vec::with_capacity(capacity)),
+            LogicalTypeId::Interval => Self::Intervals(Vec::with_capacity(capacity)),
+            LogicalTypeId::Varchar => Self::Texts(Vec::with_capacity(capacity)),
+            _ => return None,
+        };
+        Some((list, ExtremeOf { ty: ty.clone(), least }))
+    }
+}
+
+/// `combine_states` of two states of a [`ValueList`].
+fn combine_value<V: ExtremeValue>(least: bool, into: &mut Option<V>, other: Option<V>) {
+    if let Some(other) = other
+        && into.as_ref().is_none_or(|have| other.beats(have, least))
+    {
+        *into = Some(other);
+    }
 }
 
 /// What the states of a [`StateList::Extremes`] are of: the type of the values, and whether they are the least.
@@ -1009,7 +1405,7 @@ fn pack_row(fields: &[(PhysicalType, pintaildb_common::vector::UnifiedFormat)], 
         match physical {
             PhysicalType::Bool => out.push(u8::from(u.data::<bool>()[index])),
             PhysicalType::Interval => {
-                let interval = u.data::<pintaildb_common::types::Interval>()[index];
+                let interval = u.data::<Interval>()[index];
                 out.extend_from_slice(&interval.months.to_le_bytes());
                 out.extend_from_slice(&interval.days.to_le_bytes());
                 out.extend_from_slice(&interval.micros.to_le_bytes());
@@ -1083,7 +1479,7 @@ fn unpack_rows(column: &mut Vector, rows: &[Option<&[u8]>]) {
                 }
             }
             PhysicalType::Interval => {
-                let data = child.data_mut::<pintaildb_common::types::Interval>();
+                let data = child.data_mut::<Interval>();
                 for (slot, value) in data.iter_mut().zip(values) {
                     if let Some(bytes) = value {
                         slot.months = i32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes"));
@@ -1339,14 +1735,54 @@ impl ExtremeOf {
         return_type: &LogicalType,
     ) -> Option<Self> {
         let ty = argument?;
-        let least = match function.kind {
-            AggregateKind::Min => true,
-            AggregateKind::Max => false,
-            _ => return None,
-        };
+        let least = Self::least(function)?;
         // (each of those is stored as an integer of a type with keys)
-        (function.user.is_none() && function.arguments.len() == 1 && ordered_as_stored(ty) && return_type == ty)
-            .then(|| Self { ty: ty.clone(), least })
+        (ordered_as_stored(ty) && return_type == ty).then(|| Self { ty: ty.clone(), least })
+    }
+
+    /// Whether `function` is a `min` of one argument, or a `max`; `None` for the others.
+    fn least(function: &AggregateFunction) -> Option<bool> {
+        if function.user.is_some() || function.arguments.len() != 1 {
+            return None;
+        }
+        match function.kind {
+            AggregateKind::Min => Some(true),
+            AggregateKind::Max => Some(false),
+            _ => None,
+        }
+    }
+
+    /// `values` as [`AggregateState::Extreme`]s.
+    fn states_of_values<V: ExtremeValue>(&self, values: &[Option<V>]) -> Vec<AggregateState> {
+        let mut states = Vec::with_capacity(values.len());
+        for values in values.chunks(STANDARD_VECTOR_SIZE) {
+            let mut vector = Vector::new(self.ty.clone(), values.len());
+            V::write(&mut vector, values);
+            let sort_keys = value_keys(&vector, values.len()).expect("the sort keys of values that compare");
+            for (row, (value, sort_key)) in values.iter().zip(sort_keys).enumerate() {
+                states.push(AggregateState::Extreme(
+                    value.as_ref().map(|_| Box::new((sort_key, vector.get_value(row)))),
+                ));
+            }
+        }
+        states
+    }
+
+    /// The value of an [`AggregateState::Extreme`] of this type; `None` for another state.
+    fn value_of_state<V: ExtremeValue>(&self, state: &AggregateState) -> Option<Option<V>> {
+        let AggregateState::Extreme(extreme) = state else {
+            return None;
+        };
+        let Some(extreme) = extreme else {
+            return Some(None);
+        };
+        let value = &extreme.1;
+        if value.is_null() || *value.logical_type() != self.ty {
+            return None;
+        }
+        let mut one = Vector::new(self.ty.clone(), 1);
+        one.set_value(0, value).ok()?;
+        Some(Some(V::read(&one)))
     }
 
     /// The values of `keys`, `None` NULL, in a vector of their type.
@@ -1520,6 +1956,7 @@ macro_rules! each_list {
             StateList::NarrowSums($v) => $e,
             StateList::DoubleSums($v) => $e,
             StateList::Extremes($v, _) => $e,
+            StateList::Values(list, _) => each_value!(list, $v => $e),
             StateList::Bests(list, _) => each_best!(list, $v => $e),
             StateList::States($v) => $e,
         }
@@ -1535,6 +1972,7 @@ macro_rules! map_list {
             StateList::NarrowSums($v) => StateList::NarrowSums($e),
             StateList::DoubleSums($v) => StateList::DoubleSums($e),
             StateList::Extremes($v, of) => StateList::Extremes($e, of.clone()),
+            StateList::Values(list, of) => StateList::Values(map_value!(list, $v => $e), of.clone()),
             StateList::Bests(list, of) => StateList::Bests(map_best!(list, $v => $e), of.clone()),
             StateList::States($v) => StateList::States($e),
         }
@@ -1639,7 +2077,8 @@ impl StateList {
     /// An empty list for the states of `function`, of an argument of type `argument` and a result of type
     /// `return_type` (the bound ones: `min` and `max` are declared of any type), with room for `capacity` states: as
     /// [`Self::with_capacity`] of its kind, with the sums of the arguments [`narrow_sum`] names in 64 bits, and the
-    /// `min`s and `max`es of numbers, dates and times as keys ([`Self::Extremes`]); sums proven to fit are in 64 bits too.
+    /// `min`s and `max`es of numbers, dates and times as keys ([`Self::Extremes`]), and those of floating point numbers,
+    /// booleans, intervals and texts as values ([`Self::Values`]); sums proven to fit are in 64 bits too.
     pub fn for_function(
         function: &AggregateFunction,
         argument: Option<&LogicalType>,
@@ -1660,6 +2099,9 @@ impl StateList {
         }
         if let Some(of) = ExtremeOf::of_function(function, argument, return_type) {
             return Self::Extremes(Vec::with_capacity(capacity), of);
+        }
+        if let Some((list, of)) = ValueList::of_function(function, argument, return_type, capacity) {
+            return Self::Values(list, of);
         }
         if let Some((list, of)) = BestOf::of_function(function, argument, return_type, capacity) {
             return Self::Bests(list, of);
@@ -1692,6 +2134,9 @@ impl StateList {
             Self::NarrowSums(list) => Some(bytes(list)),
             Self::DoubleSums(list) => Some(bytes(list)),
             Self::Extremes(list, _) => Some(bytes(list)),
+            // (the bytes are apart)
+            Self::Values(ValueList::Texts(_), _) => None,
+            Self::Values(list, _) => Some(each_value!(list, list => bytes(list))),
             Self::Bests(BestList::Numbers(list), _) => Some(bytes(list)),
             // (the bytes are apart)
             Self::Bests(..) => None,
@@ -1742,6 +2187,7 @@ impl StateList {
             Self::NarrowSums(sums) => grow(sums, len, IntegerSum::default()),
             Self::DoubleSums(sums) => grow(sums, len, DoubleSum::default()),
             Self::Extremes(keys, _) => grow(keys, len, None),
+            Self::Values(list, _) => each_value!(list, values => grow(values, len, None)),
             Self::Bests(list, _) => each_best!(list, rows => grow(rows, len, BestRow::default())),
             Self::States(states) => grow(states, len, kind.initial_state()),
         }
@@ -1752,6 +2198,12 @@ impl StateList {
             && of.push(list, &state)
         {
             return;
+        }
+        if let Self::Values(list, of) = self {
+            let taken = each_value!(list, values => of.value_of_state(&state).map(|value| values.push(value)));
+            if taken.is_some() {
+                return;
+            }
         }
         match &mut *self {
             Self::Counts(counts) if let Some(n) = i64::of_state(&state) => counts.push(n),
@@ -1770,6 +2222,9 @@ impl StateList {
             Self::NarrowSums(sums) => sums.pop().map(ListedState::state),
             Self::DoubleSums(sums) => sums.pop().map(ListedState::state),
             Self::Extremes(keys, of) => keys.pop().map(|key| of.states(&[key]).remove(0)),
+            Self::Values(list, of) => {
+                each_value!(list, values => values.pop().map(|value| of.states_of_values(&[value]).remove(0)))
+            }
             Self::Bests(list, of) => each_best!(list, rows => rows.pop().map(|row| of.states(&[row]).remove(0))),
             Self::States(states) => states.pop(),
         }
@@ -1781,6 +2236,14 @@ impl StateList {
             && of.combine_at(list, index, &state)
         {
             return Ok(());
+        }
+        if let Self::Values(list, of) = self {
+            let taken = each_value!(list, values => of
+                .value_of_state(&state)
+                .map(|value| combine_value(of.least, &mut values[index], value)));
+            if taken.is_some() {
+                return Ok(());
+            }
         }
         match &mut *self {
             Self::Counts(counts) if let Some(n) = i64::of_state(&state) => return counts[index].combine(n),
@@ -1829,6 +2292,14 @@ impl StateList {
                 }
                 Ok(())
             }
+            (Self::Values(into, of), Self::Values(from, _)) => both_values!(into, from, into, from => {
+                for ((into, from), &which) in into.iter_mut().zip(from).zip(which) {
+                    if which {
+                        combine_value(of.least, into, from);
+                    }
+                }
+                Ok(())
+            }),
             (Self::Bests(into, of), Self::Bests(from, _)) => both_best!(into, from, into, from => {
                 for ((into, from), &which) in into.iter_mut().zip(from).zip(which) {
                     if which {
@@ -1865,7 +2336,7 @@ impl StateList {
             Self::IntegerSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
             Self::NarrowSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
             Self::DoubleSums(sums) => sums.iter_mut().zip(rows).for_each(|(sum, &rows)| sum.count += rows),
-            Self::Extremes(..) | Self::Bests(..) | Self::States(_) => {
+            Self::Extremes(..) | Self::Values(..) | Self::Bests(..) | Self::States(_) => {
                 return Err(Error::new(ErrorKind::Internal, "uncounted rows of a state"));
             }
         }
@@ -1885,7 +2356,7 @@ impl StateList {
         matches!(
             self,
             Self::Counts(_) | Self::IntegerSums(_) | Self::NarrowSums(_) | Self::DoubleSums(_) | Self::Extremes(..)
-        )
+        ) || matches!(self, Self::Values(list, _) if !matches!(list, ValueList::Texts(_)))
     }
 
     /// A list of the states of `range`.
@@ -1901,6 +2372,7 @@ impl StateList {
             Self::NarrowSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::DoubleSums(sums) => sums.into_iter().map(ListedState::state).collect(),
             Self::Extremes(keys, of) => of.states(&keys),
+            Self::Values(list, of) => each_value!(list, values => of.states_of_values(&values)),
             Self::Bests(list, of) => each_best!(list, rows => of.states(&rows)),
             Self::States(states) => states,
         }
@@ -1926,6 +2398,9 @@ impl StateList {
             Self::NarrowSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::DoubleSums(sums) => sums[range].iter().map(|&sum| sum.state()).collect(),
             Self::Extremes(keys, of) => std::borrow::Cow::Owned(of.states(&keys[range])),
+            Self::Values(list, of) => {
+                std::borrow::Cow::Owned(each_value!(list, values => of.states_of_values(&values[range])))
+            }
             Self::Bests(list, of) => std::borrow::Cow::Owned(each_best!(list, rows => of.states(&rows[range]))),
             Self::States(states) => std::borrow::Cow::Borrowed(&states[range]),
         }
@@ -1954,6 +2429,24 @@ impl StateList {
                 .into_iter()
                 .map(|keys| Self::Extremes(keys, of.clone()))
                 .collect(),
+            Self::Values(source, of) => {
+                fn lists<V>(
+                    source: Vec<Option<V>>,
+                    to: &impl Fn(usize) -> usize,
+                    counts: &[usize],
+                    list: impl Fn(Vec<Option<V>>) -> ValueList,
+                ) -> Vec<ValueList> {
+                    partition_vec(source, to, counts).into_iter().map(list).collect()
+                }
+                let lists = match source {
+                    ValueList::Floats(source) => lists(source, &to, counts, ValueList::Floats),
+                    ValueList::Doubles(source) => lists(source, &to, counts, ValueList::Doubles),
+                    ValueList::Booleans(source) => lists(source, &to, counts, ValueList::Booleans),
+                    ValueList::Intervals(source) => lists(source, &to, counts, ValueList::Intervals),
+                    ValueList::Texts(source) => lists(source, &to, counts, ValueList::Texts),
+                };
+                lists.into_iter().map(|list| Self::Values(list, of.clone())).collect()
+            }
             Self::Bests(source, of) => each_best!(source, rows => partition_vec(rows, &to, counts)
                 .into_iter()
                 .map(|rows| Self::Bests(rows.into(), of.clone()))
@@ -1998,6 +2491,13 @@ impl StateList {
                     combine_extreme(least, into, other);
                     Ok(())
                 });
+            }
+            (Self::Values(merged, of), Self::Values(sourced, _)) => {
+                let least = of.least;
+                return both_values!(merged, sourced, merged, sourced => absorb_listed(merged, sourced, chunks, targets, before, placed, |into, other| {
+                    combine_value(least, into, other);
+                    Ok(())
+                }));
             }
             (Self::Bests(merged, of), Self::Bests(sourced, _)) => {
                 let of = of.clone();
@@ -2074,6 +2574,13 @@ impl StateList {
                     combine_extreme(least, into, other);
                     Ok(())
                 });
+            }
+            (Self::Values(merged, of), Self::Values(sourced, _)) => {
+                let least = of.least;
+                return both_values!(merged, sourced, merged, sourced => absorb_listed_in_order(merged, sourced, chunks, targets, |into, other| {
+                    combine_value(least, into, other);
+                    Ok(())
+                }));
             }
             (Self::Bests(merged, of), Self::Bests(sourced, _)) => {
                 let of = of.clone();
@@ -5029,6 +5536,11 @@ impl AggregateFunction {
                     return Ok(false)
                 );
             }
+            (StateList::Values(list, of), Min | Max, Some(input))
+                if self.user.is_none() && *input.logical_type() == of.ty =>
+            {
+                each_value!(list, values => ExtremeValue::update(input, count, rows, values, of.least));
+            }
             (StateList::Bests(list, of), Holistic(_), Some(input))
                 if self.user.is_none() && *input.logical_type() == of.input =>
             {
@@ -5167,7 +5679,7 @@ impl AggregateFunction {
                     None => Ok(false),
                 };
             }
-            StateList::DoubleSums(_) | StateList::Extremes(..) | StateList::Bests(..) => {
+            StateList::DoubleSums(_) | StateList::Extremes(..) | StateList::Values(..) | StateList::Bests(..) => {
                 return Ok(false);
             }
             StateList::States(states) => return self.update_clustered(input, count, clustered, states),
@@ -5210,6 +5722,15 @@ impl AggregateFunction {
             && column.logical_type() == return_type
         {
             each_best!(list, rows => of.finalize(&rows[range], column));
+            return Ok(());
+        }
+        if let StateList::Values(list, of) = states
+            && self.export.is_none()
+            && self.user.is_none()
+            && *return_type == of.ty
+            && column.logical_type() == return_type
+        {
+            each_value!(list, values => ExtremeValue::write(column, &values[range]));
             return Ok(());
         }
         if let StateList::Extremes(keys, of) = states
@@ -5309,12 +5830,12 @@ impl AggregateFunction {
                 *n += count as i64;
                 Ok(true)
             }
-            // numbers, dates, times and booleans: the best row of the vector, then a key of it alone
+            // numbers, dates, times, intervals and booleans: the best row of the vector, then a key of it alone
             (Min | Max, Some(input), state @ AggregateState::Extreme(_))
                 if ordered_as_stored(input.logical_type())
                     || matches!(
                         input.logical_type().id(),
-                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean
+                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean | LogicalTypeId::Interval
                     ) =>
             {
                 let row = match input.logical_type().physical_type() {
@@ -5331,6 +5852,7 @@ impl AggregateFunction {
                     PhysicalType::Float => self.extreme_row::<f32>(input, count),
                     PhysicalType::Double => self.extreme_row::<f64>(input, count),
                     PhysicalType::Bool => self.extreme_row::<bool>(input, count),
+                    PhysicalType::Interval => self.extreme_interval(input, count),
                     _ => return Ok(false),
                 };
                 if let Some(row) = row {
@@ -5593,6 +6115,25 @@ impl AggregateFunction {
         best.map(|(row, _)| row)
     }
 
+    /// [`Self::extreme_row`] of intervals, whose parts are carried into one another once a row to be compared.
+    fn extreme_interval(&self, input: &Vector, count: usize) -> Option<usize> {
+        let least = self.kind == AggregateKind::Min;
+        let u = input.to_unified(count);
+        let data = u.data::<Interval>();
+        let mut best: Option<(usize, i128)> = None;
+        for row in 0..count {
+            let index = u.sel.get(row);
+            if !u.validity.is_valid(index) {
+                continue;
+            }
+            let value = data[index].total_micros();
+            if best.is_none_or(|(_, have)| if least { value < have } else { value > have }) {
+                best = Some((row, value));
+            }
+        }
+        best.map(|(row, _)| row)
+    }
+
     /// [`Self::update`] of every row of `input` into the state of its group, from the rows of the chunk in the
     /// order of their groups (`UpdateStatesClustered`): counts, and the sums of integers of 64 bits or fewer without
     /// NULLs. False, with `states` untouched, for the others and where a total would overflow, which then take their
@@ -5827,12 +6368,12 @@ impl AggregateFunction {
                     other => unreachable!("{other:?} is not ordered as stored"),
                 }
             }
-            // and floating point numbers and booleans, by the order of their keys
+            // and floating point numbers, booleans and intervals, by the order of their keys
             Min | Max
                 if keys.is_none()
                     && matches!(
                         input.logical_type().id(),
-                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean
+                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean | LogicalTypeId::Interval
                     )
                     && states.len() <= LOCAL_SUM_GROUPS
                     && rows.len() >= states.len() =>
@@ -5841,7 +6382,10 @@ impl AggregateFunction {
                     PhysicalType::Float => self.update_extreme_native::<f32>(input, count, rows, states)?,
                     PhysicalType::Double => self.update_extreme_native::<f64>(input, count, rows, states)?,
                     PhysicalType::Bool => self.update_extreme_native::<bool>(input, count, rows, states)?,
-                    other => unreachable!("{other:?} is not a float or a boolean"),
+                    PhysicalType::Interval => {
+                        self.update_extreme_native::<Interval>(input, count, rows, states)?;
+                    }
+                    other => unreachable!("{other:?} is not a float, a boolean or an interval"),
                 }
             }
             Min | Max => {
@@ -6258,6 +6802,101 @@ mod tests {
         assert!(matches!(full, StateList::States(_)));
     }
 
+    /// Texts kept of groups order as their bytes do and are written as they were, of every length around those whose
+    /// bytes are kept in another way, differing at each place, with zero bytes too; a state of one takes 32 bytes.
+    #[test]
+    fn kept_texts_order_as_their_bytes() {
+        assert_eq!(std::mem::size_of::<Option<ExtremeText>>(), 32);
+        let mut texts: Vec<String> = Vec::new();
+        for length in [0, 1, 4, 7, 8, 9, 12, 13, 29, 30, 31, 45] {
+            let text = "m".repeat(length);
+            for at in [0, 3, 7, 8, 12, 29, 30, 44] {
+                if at < length {
+                    texts.extend(["\0", "a", "z"].map(|other| format!("{}{other}{}", &text[..at], &text[at + 1..])));
+                }
+            }
+            texts.extend([format!("{text}\0"), text]);
+        }
+        let kept: Vec<_> = texts
+            .iter()
+            .map(|text| Some(ExtremeText::new(text.as_bytes())))
+            .collect();
+        let mut column = Vector::new(LogicalType::VARCHAR, texts.len());
+        ExtremeText::write(&mut column, &kept);
+        let written = column.to_unified(texts.len());
+        for (i, a) in texts.iter().enumerate() {
+            assert_eq!(written.str_at(i), a.as_bytes());
+            for (j, b) in texts.iter().enumerate() {
+                let (x, y) = (kept[i].as_ref().unwrap(), kept[j].as_ref().unwrap());
+                assert_eq!(x.beats(y, true), a < b, "{a:?} and {b:?}");
+                assert_eq!(x.beats(y, false), a > b, "{a:?} and {b:?}");
+                assert_eq!(x == y, a == b, "{a:?} and {b:?}");
+                if x.head == y.head {
+                    let order = y.order_after_head(a.as_bytes(), |_| unreachable!("no row"));
+                    assert_eq!(order, a.cmp(b), "{a:?} and {b:?}");
+                }
+            }
+        }
+    }
+
+    /// The least and greatest texts of groups, long ones too, whose first come in one chunk with others that take their
+    /// place in it or later, are those of the groups' texts; those that stay share an allocation.
+    #[test]
+    fn long_texts_of_groups_are_the_extremes() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below) as usize
+        };
+        let of = |text: &str| Some(ExtremeText::new(text.as_bytes()));
+        for (groups, count) in [(1, 300), (40, 300), (500, 300)] {
+            for least in [true, false] {
+                let mut values: Vec<Option<ExtremeText>> = vec![None; groups];
+                let mut expected: Vec<Option<String>> = vec![None; groups];
+                for _ in 0..4 {
+                    // of few beginnings, so that many differ late, and of lengths on both sides of each limit
+                    let texts: Vec<String> = (0..count)
+                        .map(|_| {
+                            let length = [3, 12, 29, 30, 31, 40, 40, 60, 256, 257, 400][random(11)];
+                            let end = random(1000).to_string();
+                            format!("{}{end}", ["m", "n"][random(2)].repeat(length - end.len().min(length)))
+                        })
+                        .collect();
+                    let mut input = Vector::new(LogicalType::VARCHAR, count);
+                    ExtremeText::write(&mut input, &texts.iter().map(|text| of(text)).collect::<Vec<_>>());
+                    let mut rows = Vec::new();
+                    for (row, text) in texts.iter().enumerate() {
+                        if random(20) == 0 {
+                            input.set_null(row, true);
+                        }
+                        let group = random(groups as u64);
+                        rows.push((row, group));
+                        let have = &mut expected[group];
+                        let wins = |have: &String| if least { text < have } else { text > have };
+                        if input.validity().is_valid(row) && have.as_ref().is_none_or(wins) {
+                            *have = Some(text.clone());
+                        }
+                    }
+                    ExtremeText::update(&input, count, rows.as_slice(), &mut values, least);
+                    let right: Vec<_> = expected.iter().map(|text| text.as_deref().and_then(of)).collect();
+                    assert!(values == right, "{groups} groups, least {least}");
+                }
+                let shared = values
+                    .iter()
+                    .flatten()
+                    .filter(|text| matches!(text.rest, TextRest::Shared { .. }));
+                let shared = shared.count();
+                assert!(if groups == 1 {
+                    shared == 0
+                } else {
+                    groups < 500 || shared > 0
+                });
+            }
+        }
+    }
+
     /// `min`s and `max`es kept as keys ([`StateList::Extremes`]) end as the states of the same rows do, of integers
     /// of each width, signed and not, dates and DECIMALs, with NULLs and few groups and many; they combine, are taken
     /// back from states, and are finalized as states are.
@@ -6281,7 +6920,43 @@ mod tests {
             LogicalType::DATE,
             LogicalType::decimal(9, 2),
             LogicalType::decimal(38, 2),
+            LogicalType::FLOAT,
+            LogicalType::DOUBLE,
+            LogicalType::BOOLEAN,
+            LogicalType::INTERVAL,
+            LogicalType::VARCHAR,
         ];
+        // those kept as values: equal ones that are not the same among them (-0.0 and 0.0, a month and 30 days), NaNs,
+        // and texts that differ early, late, in their length only, and in a zero byte
+        let value_of = |ty: &LogicalType, random: &mut dyn FnMut() -> u64| match ty.id() {
+            LogicalTypeId::Float => {
+                Value::float([0.0, -0.0, f32::NAN, 1.5, -7.25, f32::INFINITY][(random() % 6) as usize])
+            }
+            LogicalTypeId::Double => match random() % 5 {
+                0 => Value::double([0.0, -0.0, f64::NAN, f64::NEG_INFINITY][(random() % 4) as usize]),
+                _ => Value::double((random() % 2001) as f64 / 8.0 - 100.0),
+            },
+            LogicalTypeId::Boolean => Value::boolean(random() & 1 == 0),
+            LogicalTypeId::Interval => Value::interval(Interval::new(
+                (random() % 5) as i32 - 2,
+                (random() % 90) as i32 - 45,
+                (random() % 7) as i64 * 43_200_000_000 - 100_000_000_000,
+            )),
+            _ => {
+                let start = [
+                    "",
+                    "a",
+                    "abcd",
+                    "abcdefgh",
+                    "abcdefghijkl",
+                    "a text past what is inlined ",
+                    "a text that is longer than what a state keeps ",
+                ][(random() % 7) as usize];
+                let end = ["", "\0", "x", "\u{e9}", "zz"][(random() % 5) as usize];
+                Value::varchar(format!("{start}{end}{}", ["", "1", "22"][(random() % 3) as usize]))
+            }
+        };
+        let kept = |list: &StateList| matches!(list, StateList::Extremes(..) | StateList::Values(..));
         for ty in types {
             // numbers of the whole range, and of dates and DECIMALs a few days or cents either side of zero
             let small = matches!(ty.id(), LogicalTypeId::Date | LogicalTypeId::Decimal);
@@ -6302,7 +6977,7 @@ mod tests {
                         list
                     };
                     let (mut listed, mut other) = (fresh(), fresh());
-                    assert!(matches!(listed, StateList::Extremes(..)), "{ty} kept as states");
+                    assert!(kept(&listed), "{ty} kept as states");
                     let mut states = StateList::States(vec![kind.initial_state(); groups]);
                     let mut other_states = states.clone();
                     for chunk in 0..6 {
@@ -6318,7 +6993,9 @@ mod tests {
                                 };
                                 *value = T::of_key(key);
                             }
-                        }, unreachable!());
+                        }, for row in 0..count {
+                            input.set_value(row, &value_of(&ty, &mut random)).unwrap();
+                        });
                         for row in 0..count {
                             if random() % 9 == 0 {
                                 input.set_null(row, true);
@@ -6342,13 +7019,13 @@ mod tests {
                     for state in listed.clone().into_states() {
                         back.push(state);
                     }
-                    assert!(matches!(back, StateList::Extremes(..)), "{ty} taken back as states");
+                    assert!(kept(&back), "{ty} taken back as states");
                     assert_eq!(describe(&back), describe(&listed));
                     // combined, as states are
                     let which: Vec<bool> = (0..groups).map(|group| group % 3 != 1).collect();
                     listed.combine_each(other.clone(), kind, &which).unwrap();
                     states.combine_each(other_states, kind, &which).unwrap();
-                    assert!(matches!(listed, StateList::Extremes(..)));
+                    assert!(kept(&listed));
                     assert_eq!(describe(&listed), describe(&states), "{ty} {kind:?} combined");
                     for group in 0..groups.min(5) {
                         let state = other.states_of(group..group + 1)[0].clone();
@@ -6362,7 +7039,9 @@ mod tests {
                         function
                             .finalize_list_into(list, 0..groups, &ty, Some(&ty), &mut column)
                             .unwrap();
-                        (0..groups).map(|row| column.get_value(row)).collect::<Vec<_>>()
+                        (0..groups)
+                            .map(|row| format!("{:?}", column.get_value(row)))
+                            .collect::<Vec<_>>()
                     };
                     assert_eq!(finalized(&listed), finalized(&states), "{ty} {kind:?} finalized");
                 }
@@ -6470,13 +7149,9 @@ mod tests {
                                     }
                                 }
                                 PhysicalType::Interval => {
-                                    for value in out
-                                        .data_mut::<pintaildb_common::types::Interval>()
-                                        .iter_mut()
-                                        .take(count)
-                                    {
+                                    for value in out.data_mut::<Interval>().iter_mut().take(count) {
                                         let n = (random() % 41) as i32 - 20;
-                                        *value = pintaildb_common::types::Interval {
+                                        *value = Interval {
                                             months: n,
                                             days: -n,
                                             micros: i64::from(n) << 40,

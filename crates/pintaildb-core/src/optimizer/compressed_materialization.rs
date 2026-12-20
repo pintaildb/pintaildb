@@ -1013,7 +1013,7 @@ fn compress_mini_string(args: &DataChunk, result: &mut Vector) -> Result<()> {
 /// `StringDecompress`.
 fn decompress_string<C: Packed>(args: &DataChunk, result: &mut Vector) -> Result<()> {
     // at most 15 bytes, written where they go
-    executor::unary_to_short_str::<C>(args.column(0), result, args.len(), |packed, out| {
+    executor::unary_to_short_str::<C, 16>(args.column(0), result, args.len(), |packed, out| {
         let value = packed.to_u128();
         if C::SIZE == 1 {
             // `MiniStringDecompress`

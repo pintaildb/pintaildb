@@ -126,6 +126,22 @@
 - `date_trunc` of a DATE column works on the days of a whole vector, as it did on timestamps, where it made a general
   value of each row. Revenue and count of TPC-H SF10 `lineitem` by `date_trunc('month', l_shipdate)`, at 8 threads on an
   M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms (phase 847).
+- Casts to `VARCHAR` of numbers, `BOOLEAN`, dates, times, timestamps, `INTERVAL`, `UUID`, `ENUM`, `BLOB` and `BIT`, and
+  `||`, `concat` and `concat_ws`, work on whole columns instead of one value at a time (phase 817).
+- Adding intervals to dates, times and timestamps, or taking them away, arithmetic of intervals, `to_days` and the like,
+  and dates with days work on whole columns too, and `min` and `max` of `INTERVAL`s no longer make a key of each row
+  (phase 817).
+- `min` and `max` of `DOUBLE`, `FLOAT`, `BOOLEAN`, `INTERVAL` and `VARCHAR` with many groups keep the values themselves
+  rather than a key and a value apart for each group (phase 817).
+- An inner join on a text key that is unique on a build side of up to 65,536 keys looks each probe row up as it
+  is read, as one on an integer key does (phase 817).
+- Dates become years, months and days, and these dates, without a branch that depends on the date, so that adding
+  months to timestamps in no order is faster (phase 817).
+- Intervals are compared by their length in microseconds, without the divisions that normalize them: comparing,
+  `min` and `max` of intervals are faster (phase 817).
+- `min` and `max` of texts keep those of up to 30 bytes without an allocation for each group in each thread, and the
+  first longer one of each group in an allocation for many: with many groups on several threads, these took most of the
+  time (phase 817).
 - `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
   an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
   and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
