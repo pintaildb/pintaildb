@@ -303,10 +303,13 @@ fn workers_run_every_query_of_tpch() {
     assert_eq!(queries.len(), 22);
     let workers = Arc::new(database.local_workers(3, 2));
     let mut stayed = Vec::new();
+    // the queries of which this process ran a part itself
+    let mut parts = std::collections::BTreeSet::new();
     for strategy in [JoinStrategy::Broadcast, JoinStrategy::Partitioned] {
         for (number, sql) in (1..).zip(&queries) {
             let expected = rows(&mut connection, sql);
             let sent = workers.envelopes_sent();
+            take_counts();
             connection.set_workers(Some(Arc::clone(&workers) as Arc<dyn Workers>));
             let run = with_forced_join_strategy(strategy, || {
                 with_forced_partitions(Some(3), || rows(&mut connection, sql))
@@ -316,10 +319,15 @@ fn workers_run_every_query_of_tpch() {
             if workers.envelopes_sent() == sent {
                 stayed.push((number, strategy));
             }
+            if take_counts().1 > 0 {
+                parts.insert(number);
+            }
         }
     }
     std::fs::remove_dir_all(&dir).ok();
     assert!(stayed.is_empty(), "queries the workers did not run: {stayed:?}");
+    // those with a correlated subquery, whose delim join shares its rows with the plan below it, and one with a CTE
+    assert_eq!(parts, [2, 15, 17, 20, 21].into(), "queries the workers ran in part");
 }
 
 #[test]

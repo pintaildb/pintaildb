@@ -143,6 +143,9 @@
 
 ### Performance
 
+- Workers (experimental) run more of a query: where rows are gathered in one place in the middle of it, as for a
+  scalar subquery or an input of a join that can't be split, that part goes to the workers too, which the server
+  ran itself before (phase 852).
 - Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
   both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
   again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer

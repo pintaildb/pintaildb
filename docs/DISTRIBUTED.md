@@ -156,9 +156,13 @@ carry no serialization code, and workers resolve functions against their own reg
   and split scans read that copy's partition (so the split parameters are the copy and the number of copies; order
   in the contract waits for a gather that merges sorted runs). The physical planner of one process
   (`execution/exchange/plan.rs`) now runs the envelopes of the cut, binding their placeholders to its transport, the
-  path a worker will take. Not cut: a gather below a region (a Top-N's late materialization, a delim join's
-  right side), which starts its fragments when it runs, after what is above it has its rows, as fragments that start
-  at once would not; that needs the coordinator's stages (phase 4). With verification on, each cut's envelopes are
+  path a worker will take. A gather in the middle of a region (below a scalar subquery's one row, or an input of a
+  join that runs in one place) is cut too since phase 852: an exchange of one partition, read by the region's one copy.
+  Not where what one of them gathers reads rows or filters that operators share (a delim join's right side, a CTE):
+  it starts its fragments when it runs, after what is above it has its rows, as fragments that start at once would
+  not; that needs the coordinator's stages (phase 4). Where the workers cannot run such a cut, the plan is cut above
+  its gathers, so that they still run what those gather. A fragment that ends before it has read all of its
+  partition leaves the exchange: what comes for it is dropped, so that its producers end too. With verification on, each cut's envelopes are
   written and read back and the read ones run, all or none: none where one cannot be written, or where fragments
   share rows with each other or with the plan around the cut (a CTE buffer across an exchange, a delim join above
   the gather and its gets below), which separate workers could not.
@@ -1163,8 +1167,9 @@ parts, but a full pool did it without them too. Such a build now spills when the
    751 adds TLS with certificates on both sides, so workers may be on other machines. Phase 758 lets workers read
    object stores, at first with credentials of their own; since phase 763 they have none, and read with URLs signed for
    the query with the session's. Phase 765 makes the server a coordinator (`[cluster]` in its
-   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Next, in no order: the rates of S3 and of a real network in the cost model, and the 8 queries of TPC-H that run only in part on workers; staged starts
-   for gathers below a region; tables of a shared file; SAS URLs for Azure.
+   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Next, in no order: the rates of S3 and of a real network in the cost model, and the 5 queries of TPC-H that run only in part on workers (2, 17, 20 and 21 with
+   a delim join, 15 with a CTE; 11, 16 and 22 run whole since phase 852, which cuts gathers in the middle of a
+   region): the rows they share have to reach the workers; tables of a shared file; SAS URLs for Azure.
 
 **Learned on the way.**
 

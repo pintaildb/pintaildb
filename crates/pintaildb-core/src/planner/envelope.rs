@@ -10,9 +10,12 @@
 //! - the build that wrote it, which a worker checks against its own ([`Capabilities::check`]) before it reads the
 //!   plan: the layout of a fragment has no field ids, so only the same build reads it.
 //!
-//! An exchange that gathers below a region is not cut: the region runs it as a gather of its own, which starts its
-//! fragments when it runs, as `execution/exchange/plan.rs` does. So the fragment holds an exchange that is no
-//! placeholder and is not written; a worker of phase 4 gets it once the coordinator starts fragments in stages.
+//! An exchange that gathers in the middle of a region (below the one row of a scalar subquery, say) is cut as well: it
+//! is an exchange of one partition, which the one copy of the region reads. Not where what one of them gathers shares
+//! state with the rest of the plan ([`stands_alone`]), such as the rows of a delim join above it: then the regions run
+//! them as gathers of their own, which start their fragments when they run, as `execution/exchange/plan.rs` does. So
+//! the fragment around one holds an exchange that is no placeholder and is not written, and stays with the
+//! coordinator, while the workers may run those below it.
 
 use crate::execution::multi_file::FileList;
 use crate::planner::fragment::{self, RoundTrip, TableLookup};
@@ -166,9 +169,30 @@ pub struct CutPlan {
 
 /// Cuts `region`, the part of a plan below a gather (or below a split exchange with no gather above it), at its
 /// exchanges: each region between exchanges becomes a fragment, with a copy for each partition of the split
-/// exchanges and split scans at its frontier, and each exchange a placeholder in the fragments that read it.
+/// exchanges and split scans at its frontier, and each exchange a placeholder in the fragments that read it. The gathers
+/// in the middle of it are cut too where all of them can be.
 pub fn cut(region: LogicalOperator) -> Cut {
+    let gathers = cuts_gathers(&region);
+    cut_with(region, gathers)
+}
+
+/// Whether [`cut`] cuts gathers in the middle of `region`: it has some, and what each gathers stands alone.
+pub fn cuts_gathers(region: &LogicalOperator) -> bool {
+    let mut gathers = Vec::new();
+    middle_gathers(region, &mut gathers);
+    !gathers.is_empty() && gathers.into_iter().all(stands_alone)
+}
+
+/// [`cut`], which leaves the gathers in the middle of `region` to the fragments that hold them: for workers that can
+/// run what those gather, but not all of the region.
+pub fn cut_above_gathers(region: LogicalOperator) -> Cut {
+    cut_with(region, false)
+}
+
+/// [`cut`], the gathers in the middle too if `gathers`.
+fn cut_with(region: LogicalOperator, gathers: bool) -> Cut {
     let mut cutter = Cutter {
+        gathers,
         build: build_id(),
         session: SessionSettings::of_this_session(),
         exchanges: Vec::new(),
@@ -190,6 +214,8 @@ pub fn cut(region: LogicalOperator) -> Cut {
 }
 
 struct Cutter {
+    /// whether gathers are cut too
+    gathers: bool,
     build: String,
     session: SessionSettings,
     exchanges: Vec<ExchangeContract>,
@@ -240,7 +266,7 @@ impl Cutter {
     /// when there is none; what those exchanges split becomes fragments that write them.
     fn instantiate(&mut self, mut region: LogicalOperator) -> Vec<LogicalOperator> {
         let partitions = frontier_partitions(&region);
-        self.bind_frontier(&mut region);
+        self.bind_frontier(&mut region, partitions.is_none());
         match partitions {
             None => vec![region],
             Some(partitions) => (0..partitions)
@@ -253,11 +279,12 @@ impl Cutter {
         }
     }
 
-    /// Replaces each split exchange of the region below `op` with a placeholder of it, which reads partition 0, and
-    /// makes the fragments that write it. A gather below stays: it starts its fragments when it runs, after what is
-    /// above it in the region has done what they need (a delim join has its rows, a join its build), as fragments of
-    /// this cut, which all start at once, would not.
-    fn bind_frontier(&mut self, op: &mut LogicalOperator) {
+    /// Replaces each exchange of the region below `op` with a placeholder of it, which reads partition 0, and makes the
+    /// fragments that write it. A gather below stays where gathers are not cut: it starts its fragments when it runs,
+    /// after what is above it in the region has done what they need (a delim join has its rows), as fragments of this
+    /// cut, which all start at once, would not. So does one in a region of several copies (not `one_copy`), each of
+    /// which needs all of its rows.
+    fn bind_frontier(&mut self, op: &mut LogicalOperator, one_copy: bool) {
         if let LogicalOperatorKind::ScanSplit { .. } = op.kind {
             return;
         }
@@ -268,14 +295,15 @@ impl Cutter {
         } = &op.kind
         else {
             for child in &mut op.children {
-                self.bind_frontier(child);
+                self.bind_frontier(child, one_copy);
             }
             return;
         };
-        if matches!(partitioning, ExchangePartitioning::Gather) {
+        let gathers = matches!(partitioning, ExchangePartitioning::Gather);
+        if gathers && !(one_copy && self.gathers) {
             return;
         }
-        let (partitioning, partitions) = (partitioning.clone(), *partitions);
+        let (partitioning, partitions) = (partitioning.clone(), if gathers { 1 } else { *partitions });
         let child = op.children.pop().expect("an exchange has a child");
         let (types, bindings) = (child.types(), child.column_bindings());
         let producers = self.instantiate(child);
@@ -291,6 +319,50 @@ impl Cutter {
             });
         }
     }
+}
+
+/// What the topmost gathers in the plan `op` gather; those below them are part of it.
+fn middle_gathers<'a>(op: &'a LogicalOperator, gathered: &mut Vec<&'a LogicalOperator>) {
+    match &op.kind {
+        LogicalOperatorKind::Exchange {
+            partitioning: ExchangePartitioning::Gather,
+            source: None,
+            ..
+        } => gathered.push(&op.children[0]),
+        _ => op.children.iter().for_each(|child| middle_gathers(child, gathered)),
+    }
+}
+
+/// Whether the rows of `op` depend on nothing that the rest of its plan does while it runs, so that it may start at
+/// once, and elsewhere: it reads no rows that operators share (those of a delim join, of a materialized or a recursive
+/// CTE), no filter that a join or a Top-N above it sets, and has no subquery in an expression, whose plan may.
+fn stands_alone(op: &LogicalOperator) -> bool {
+    use crate::planner::expression::BoundExprKind;
+    let shares = matches!(
+        op.kind,
+        LogicalOperatorKind::CteRef { .. }
+            | LogicalOperatorKind::DelimGet { .. }
+            | LogicalOperatorKind::DelimJoin { .. }
+            | LogicalOperatorKind::MaterializedCte { .. }
+            | LogicalOperatorKind::RecursiveCte { .. }
+            | LogicalOperatorKind::WorkingTable { .. }
+            | LogicalOperatorKind::LateralJoin { .. }
+    );
+    let scan_filters: &[_] = match &op.kind {
+        LogicalOperatorKind::Get { filters, .. } => filters,
+        LogicalOperatorKind::ParquetScan { scan, .. } => &scan.filters,
+        _ => &[],
+    };
+    let mut tied = false;
+    for expression in op.expressions().into_iter().chain(scan_filters) {
+        expression.walk(&mut |e| {
+            tied |= matches!(
+                e.kind,
+                BoundExprKind::TopNFilter { .. } | BoundExprKind::JoinFilter { .. } | BoundExprKind::Subquery { .. }
+            );
+        });
+    }
+    !shares && !tied && op.children.iter().all(stands_alone)
 }
 
 /// How many copies the region below `op` runs as: the partitions of the split exchanges and split scans at its
