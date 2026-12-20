@@ -808,8 +808,10 @@
   checkpoints out until the log has it. This release can't repair such a file, and neither can another `CHECKPOINT`.
   While the database is still open, the table reads correctly: copy it to another file before closing. Afterwards, the
   other tables can still be read and copied one by one; of the damaged table, only the rows in undamaged parts, for
-  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table. Load that table
-  again from its source or a backup (phase 872).
+  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table. If the log beside
+  such a file (`.wal`) has an `UPDATE` of the damaged table, the database does not open at all, also not read-only: on a
+  copy of the database file without its log, the other tables can be read, as they were at the last checkpoint. Keep the
+  log, as it has the changes since then. Load that table again from its source or a backup (phase 872).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
