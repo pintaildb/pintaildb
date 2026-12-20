@@ -37,6 +37,9 @@ struct Partition {
     count_exact: bool,
     /// `MinMaxIsExact` and not `HasPendingWrites`
     min_max_exact: bool,
+    /// whether the bounds of strings may be cut: those of a table stored in a file are read cut, and a cut one is
+    /// not told by its own length (`StringStatsType::EXACT_STATS`)
+    strings_cut: bool,
     /// the zone of each column, by position of the scan
     zones: Vec<Option<ColumnZone>>,
 }
@@ -142,6 +145,7 @@ pub(super) fn try_execute(op: &LogicalOperator) -> Option<LogicalOperator> {
                     count,
                     count_exact: true,
                     min_max_exact: exact,
+                    strings_cut: false,
                     zones,
                 })
                 .collect()
@@ -439,9 +443,14 @@ fn extreme(partitions: &[&Partition], column: &Column, keep: Ordering) -> Option
         } else {
             zone.max.as_ref()
         }?;
-        // string statistics are exact when the string fits in what they keep
+        // string statistics are exact when the string fits in what they keep; where they may be cut, when the
+        // longest string of the row group does
         if let ValueData::Bytes(bytes) = bound.data()
-            && bytes.len() > zone_map::STRING_STATISTICS_BYTES
+            && (bytes.len() > zone_map::STRING_STATISTICS_BYTES
+                || partition.strings_cut
+                    && zone
+                        .lengths
+                        .is_none_or(|(_, longest)| longest > zone_map::STRING_STATISTICS_BYTES as u64))
         {
             return None;
         }
@@ -494,6 +503,7 @@ fn table_partitions(table: &TableCatalogEntry, column_ids: &[usize]) -> Option<V
                     count,
                     count_exact: !pending && !unloaded,
                     min_max_exact: !pending && !deletes && !unloaded,
+                    strings_cut: true,
                     zones: zones
                         .iter()
                         .map(|z| z.as_ref().and_then(|z| z.get(group)).filter(|z| !z.unknown).cloned())
