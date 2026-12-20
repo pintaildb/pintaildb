@@ -6297,7 +6297,8 @@ impl PhysicalAggregate {
     /// Whether a thread's table that just filled, and is not to grow, takes the rows that follow as groups without
     /// looking them up (`RadixHTAdaptivity::MaybeSkipLookups`): after [`LOOKUP_SAMPLE_ROWS`] rows, when it put
     /// together fewer than [`MINIMUM_SMALL_TABLE_REDUCTION`] of those of this fill. Looking them up then costs more
-    /// than what it saves the merge.
+    /// than what it saves the merge. Groups that came in order were not looked up either, and go to runs
+    /// ([`GroupTable::take_ordered`]), which a single group without its place among them would send through the merge.
     fn maybe_skip_lookups(state: &mut AggregateSinkState) {
         let threads = super::temporary::current().threads();
         if threads <= GROW_STRATEGY_THREAD_THRESHOLD
@@ -6309,7 +6310,7 @@ impl PhysicalAggregate {
         {
             return;
         }
-        let Some(table) = state.table.as_ref() else {
+        let Some(table) = state.table.as_ref().filter(|table| !table.has_ordered()) else {
             return;
         };
         let groups = table.len();
@@ -10909,6 +10910,31 @@ fn replace_subtree(expr: &mut BoundExpr, subtree: &BoundExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread whose rows are nearly all of groups of their own stops looking them up, but not where they come in the
+    /// order of their group, when they are not looked up anyway.
+    #[test]
+    fn lookups_are_not_skipped_for_groups_in_order() {
+        let memory = temporary::QueryMemory::new(crate::storage::buffer_pool::BufferPool::new(1 << 30), None, None);
+        memory.set_threads(8);
+        let skips = |key: fn(usize) -> i64| {
+            let mut state = AggregateSinkState::new(vec![LogicalType::BIGINT], &[]);
+            let mut table = GroupTable::new(vec![LogicalType::BIGINT]).unwrap();
+            for chunk in 0..4 {
+                let keys = |row| key(chunk * STANDARD_VECTOR_SIZE + row);
+                let keys = Vector::from_fn::<i64>(LogicalType::BIGINT, STANDARD_VECTOR_SIZE, keys);
+                let groups = DataChunk::from_columns(vec![keys], STANDARD_VECTOR_SIZE);
+                table.find_or_create_runs(&groups).unwrap();
+            }
+            state.cycle_rows = table.len();
+            state.sink_rows = LOOKUP_SAMPLE_ROWS;
+            state.table = Some(table);
+            temporary::with_memory(memory.clone(), || PhysicalAggregate::maybe_skip_lookups(&mut state));
+            state.lookups_skipped_at.is_some()
+        };
+        assert!(skips(|row| (row as i64 * 7919) % 1_000_003));
+        assert!(!skips(|row| row as i64));
+    }
 
     #[test]
     fn shared_hashes_are_those_of_more_than_one_group() {
