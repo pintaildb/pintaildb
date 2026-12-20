@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests on the build machine that tools/remote.sh does not change the files of a copy while a command runs in it, and
-# that commands which need no change still run side by side. It uses two small checkouts and a folder of copies of its
-# own there, next to the real one, so it takes no build slot from other commands. Its five parts run at the same time, each
-# with its own checkouts and copies. It takes about 30 seconds.
+# that commands which need no change still run side by side; also that a command arrives there as it was given. It uses
+# two small checkouts and a folder of copies of its own there, next to the real one, so it takes no build slot from other
+# commands. Its seven parts run at the same time, each with its own checkouts and copies. It takes about 30 seconds.
 #
 # Usage: tools/remote_lock_test.sh [REMOTE_SH]    REMOTE_SH: the script to test (default: the remote.sh next to this one)
 set -u
@@ -148,12 +148,37 @@ part5() {
     check "unused copies are deleted" [ "$status$left" = 0 ]
 }
 
-for part in 1 2 3 4 5; do
+# 6. A command that waits for a slot names who holds one, and nobody whose name was left in a slot that is free.
+part6() {
+    export PINTAILDB_REMOTE_SLOTS=1
+    run one a 8 & pids=$!
+    started a
+    there "echo 'gone since 00:00' >$base/.build-slot-3.who; : >$base/.build-slot-3"
+    run two b 0 & pids+=" $!"
+    wait $pids
+    local told="$(grep -o 'waiting for one of 1 commands there to end: .*' "$work/output" | head -1)"
+    finish
+    check "with one slot, the second command waits" after "$(at b start)" "$(at a end)"
+    check "it names who holds the slot, and nobody else" [ "${told% since *}" = "waiting for one of 1 commands there to end: one" ]
+}
+
+# 7. A command reaches its shell as it was given: nothing on the way replaces the variables in it. One of several lines is
+#    quoted in another way than one of a single line.
+part7() {
+    local got line='n=a-b; list=(x y); echo "${n//-/_} ${list[@]} $1 $2"'
+    got="$(cd "$work/one" && "$remote" bash -c "$line" _ '$HOME' '${HOME}' 2>>"$work/output")"
+    check "variables in a command are left to its shell" [ "$got" = 'a_b x y $HOME ${HOME}' ]
+    got="$(cd "$work/one" && "$remote" bash -c "true
+        $line" _ '$HOME' '${HOME}' 2>>"$work/output")"
+    check "and in a command of several lines" [ "$got" = 'a_b x y $HOME ${HOME}' ]
+}
+
+for part in 1 2 3 4 5 6 7; do
     (setup $part; part$part; exit $failed) >"$all_work/result$part" 2>&1 &
     parts[$part]=$!
     sleep 3 # so that they do not all connect at once
 done
-for part in 1 2 3 4 5; do
+for part in 1 2 3 4 5 6 7; do
     wait "${parts[$part]}" || failed=1
     cat "$all_work/result$part"
 done

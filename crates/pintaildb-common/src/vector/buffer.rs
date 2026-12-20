@@ -151,6 +151,72 @@ impl DataBuffer {
         })
     }
 
+    /// Makes room for `bytes` in all, for [`Self::append_with`].
+    pub(crate) fn reserve(&mut self, bytes: usize) {
+        self.unshare();
+        if let Words::Own(words) = &mut self.words {
+            words.reserve_exact(bytes.div_ceil(16).saturating_sub(words.len()));
+            self.start = words.as_mut_ptr();
+        }
+    }
+
+    /// Whether `bytes` in all fit without new memory.
+    pub(crate) fn has_room(&self, bytes: usize) -> bool {
+        matches!(&self.words, Words::Own(words) if words.capacity() >= bytes.div_ceil(16))
+    }
+
+    /// Adds `count` values of `T` after those there, value `i` of them being `value(i)`: written into the room past
+    /// them without zeroing it first. The bytes are part of the buffer only once all are written.
+    pub(crate) fn append_with<T: NativeType>(&mut self, count: usize, mut value: impl FnMut(usize) -> T) {
+        // SAFETY: each value `0..count` is written, in place and once.
+        unsafe {
+            self.append_raw::<T>(count, |out| {
+                for i in 0..count {
+                    out.add(i).write(value(i));
+                }
+            });
+        }
+    }
+
+    /// [`Self::append_with`] of the values of a slice.
+    pub(crate) fn append_slice<T: NativeType>(&mut self, values: &[T]) {
+        // SAFETY: all `values.len()` values are written; they are borrowed, so not in the memory this buffer, which is
+        // borrowed mutably, owns.
+        unsafe {
+            self.append_raw::<T>(values.len(), |out| {
+                std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
+            });
+        }
+    }
+
+    /// # Safety
+    /// `write` initializes the `count` values from the pointer it is given on, and writes nothing else.
+    unsafe fn append_raw<T: NativeType>(&mut self, count: usize, write: impl FnOnce(*mut T)) {
+        let bytes = self.bytes + count * size_of::<T>();
+        assert!(self.bytes.is_multiple_of(size_of::<T>()), "values of another size");
+        self.reserve(bytes);
+        let Words::Own(words) = &mut self.words else {
+            unreachable!("made its own by `reserve`");
+        };
+        let (had, len) = (self.bytes.div_ceil(16), bytes.div_ceil(16));
+        words.truncate(had);
+        // the bytes of the last word past the values are zero, as every other buffer's; a word that had values has
+        // them zero already
+        if len > had {
+            words.spare_capacity_mut()[len - had - 1].write(0);
+        }
+        // SAFETY: the capacity is at least `len` words (`reserve`), so `count` values from byte `self.bytes` on are in
+        // bounds, and aligned for `T`: the words are 16-byte aligned, and `self.bytes` is a multiple of its size,
+        // which its alignment divides. The words `0..len` are then initialized: those before `had` were, the values
+        // are by `write`, as the caller promises, and the rest of the last word is zero.
+        unsafe {
+            write(words.as_mut_ptr().cast::<T>().add(self.bytes / size_of::<T>()));
+            words.set_len(len);
+        }
+        self.start = words.as_mut_ptr();
+        self.bytes = bytes;
+    }
+
     /// Grows to `bytes`, zero-filling the new space.
     pub(crate) fn grow(&mut self, bytes: usize) {
         if bytes > self.bytes {

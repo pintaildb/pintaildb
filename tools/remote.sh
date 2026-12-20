@@ -31,8 +31,8 @@
 #   PINTAILDB_REMOTE_MIN_FREE_GB the free space kept on the disk of the copies there, in GB (default 30; 0: no check). With
 #                         less, a command is not started there (nor here: the laptop's disk is smaller), and
 #                         tools/disk_guard.sh, running there, stops commands that go on writing to that disk.
-#   PINTAILDB_REMOTE_MIN_FREE_MEM_GB the free memory a command waits for there before it starts, in GB (default 8; 0: no
-#                         wait). Commands that start together are let in one after another, see below.
+#   PINTAILDB_REMOTE_MIN_FREE_MEM_GB the free memory a command waits for there before it starts, in GB (default 0: no
+#                         wait). With a wait, commands that start together are let in one after another, see below.
 #   PINTAILDB_REMOTE_MEM_WAIT how many minutes it waits for that memory (default 30); after them the command is not run,
 #                         and the exit status is 75
 #   PINTAILDB_REMOTE_SLOTS how many commands run there at once (default 2; 0: no limit); others wait for one to end
@@ -330,7 +330,7 @@ if low_space; then
     exit 1
 fi
 
-min_mem="${PINTAILDB_REMOTE_MIN_FREE_MEM_GB:-8}"
+min_mem="${PINTAILDB_REMOTE_MIN_FREE_MEM_GB:-0}"
 mem_wait="${PINTAILDB_REMOTE_MEM_WAIT:-30}"
 slots="${PINTAILDB_REMOTE_SLOTS:-2}"
 slot_wait="${PINTAILDB_REMOTE_SLOT_WAIT:-120}"
@@ -392,8 +392,9 @@ prune='find target/*/deps target/*/examples -maxdepth 1 -type f -regextype posix
 prune+=" -regex '.*/[A-Za-z0-9_]+-[0-9a-f]{16}' -printf '%T@ %p\n' 2>/dev/null | sort -rn"
 prune+=" | awk '{ n = \$2; sub(/-[0-9a-f]+\$/, \"\", n); if (seen[n]++) print \$2 }' | xargs -r rm -f --"
 [ "${PINTAILDB_REMOTE_PRUNE:-1}" = 0 ] && prune=true
-# Several sessions building at once filled the box's memory, and it restarted twice (2026-12-19). So a command waits there
-# until enough memory is free. A build takes a while to reach its full size, so a command that gets in keeps the lock for
+# Several sessions building at once filled the box's memory, and it restarted twice (2026-12-19). So a command can wait
+# there until enough memory is free; off by default since phase 818, as the slots and the cap of builds.slice below limit
+# the memory too. A build takes a while to reach its full size, so a command that gets in keeps the lock for
 # 20 s more (or until it ends): the next one then sees the memory it uses. The wait ends when the ssh connection does.
 gate=
 # Waiting for free memory was not enough: builds that had started together went on growing, and the kernel ended the
@@ -401,6 +402,13 @@ gate=
 # its slot's file until it ends; what it starts does not inherit the lock, so a server left behind cannot keep it.
 [ "$slots" -gt 0 ] && gate='
 parent=$PPID; told=-60; slot=
+# who is in the slots whose lock is held: the name of the last command in a slot stays there when it ends, also in slots
+# past the number of them now
+holders() {
+    for who in '"$base"'/.build-slot-*.who; do
+        [ -f "$who" ] && ! flock -s -n "${who%.who}" true && cat "$who"
+    done
+}
 while :; do
     for i in $(seq '"$slots"'); do
         exec 8>>'"$base"'/.build-slot-$i || exit 1
@@ -413,7 +421,7 @@ while :; do
     fi
     if [ $((SECONDS - told)) -ge 60 ]; then
         told=$SECONDS
-        echo "remote.sh: waiting for one of '"$slots"' commands there to end: $(cat '"$base"'/.build-slot-*.who 2>/dev/null | paste -sd, -)" >&2
+        echo "remote.sh: waiting for one of '"$slots"' commands there to end: $(holders | paste -sd, -)" >&2
     fi
     sleep 3
 done
@@ -449,7 +457,9 @@ trap "kill $holder 2>/dev/null" EXIT
 run='
 run=(); events=/dev/null
 if command -v systemd-run >/dev/null && systemctl --user cat builds.slice >/dev/null 2>&1; then
-    run=(systemd-run --user --scope --quiet --collect --slice=builds.slice -p OOMPolicy=stop)
+    # without --expand-environment=no, systemd-run itself would replace the ${...} in the text of a command of several
+    # lines, mostly by nothing
+    run=(systemd-run --user --scope --quiet --collect --expand-environment=no --slice=builds.slice -p OOMPolicy=stop)
     events=/sys/fs/cgroup$(systemctl --user show -P ControlGroup builds.slice)/memory.events
 else
     echo "remote.sh: no builds.slice there (see tools/builds.slice): the memory of builds is not capped" >&2
