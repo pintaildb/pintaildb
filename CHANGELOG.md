@@ -695,6 +695,11 @@
 
 ### Fixes
 
+- Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
+  `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
+  every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
+  were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
+  C++ (phase 824).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
