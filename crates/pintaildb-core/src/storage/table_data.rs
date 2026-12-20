@@ -984,6 +984,12 @@ impl DiskTable {
         (self.table.table_pointer, &self.table.table_blocks)
     }
 
+    /// Whether the statistics of the table had a bound that was made safe on reading it ([`super::statistics`]).
+    pub(super) fn repaired_statistics(&self) -> bool {
+        let mut columns = self.table.column_statistics.iter().flatten();
+        columns.any(super::statistics::BaseStatistics::repaired)
+    }
+
     pub(super) fn group_at(&self, row_start: u64, rows: usize) -> Option<usize> {
         let group = self
             .table

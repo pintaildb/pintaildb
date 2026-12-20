@@ -236,3 +236,45 @@ fn cut_bounds_are_not_taken_as_texts_after_a_checkpoint() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+/// The row groups of a file that goes to a newer storage version keep their statistics, with 8 bytes of a bound, and
+/// those of the table come from them: they must not be written as if they were whole texts.
+#[test]
+fn bounds_of_an_older_file_stay_cut_in_a_newer_one() {
+    let path = std::env::temp_dir().join(format!("pintail-cut-text-bounds-raised-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    for (version, sql) in [
+        (
+            "v1.5.0",
+            "CREATE TABLE file.days AS SELECT ['Friday', 'Monday', 'Wednesday'][1 + i % 3] AS day FROM range(6144) r(i)",
+        ),
+        ("v2.0.0", "INSERT INTO file.days SELECT 'Monday' FROM range(10)"),
+        ("v2.0.0", "SELECT 1"),
+    ] {
+        let db = Database::open_in_memory().unwrap();
+        let mut connection = db.connect().unwrap();
+        for sql in [
+            format!(
+                "ATTACH '{}' AS file (ROW_GROUP_SIZE 2048, STORAGE_VERSION '{version}')",
+                path.display()
+            ),
+            sql.to_string(),
+            "CHECKPOINT file".to_string(),
+        ] {
+            connection.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for (sql, expected) in [
+            ("SELECT count(*) FROM file.days WHERE day = 'Friday'", "2048"),
+            ("SELECT count(*) FROM file.days WHERE day <= 'Friday'", "2048"),
+            ("SELECT max(day) FROM file.days", "Wednesday"),
+            // what other programs read the bounds from
+            (
+                "SELECT count(*) FROM file.days WHERE contains(stats(day)::VARCHAR, 'x00') OR contains(stats(day)::VARCHAR, 'xFF')",
+                "0",
+            ),
+        ] {
+            assert_eq!(rows(&mut connection, sql), [[expected]], "{version}: {sql}");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}

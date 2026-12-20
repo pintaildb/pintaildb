@@ -3606,7 +3606,8 @@ impl<'a> Writer<'a> {
         // `WriteUnchangedTable`: of a table whose row groups all stay as they were, the statistics and the list of
         // row groups stay too
         let existing = disk
-            .filter(|_| self.metadata_reuse)
+            // statistics with a bound that had to be repaired are written again, as other programs read it as it is
+            .filter(|disk| self.metadata_reuse && !disk.repaired_statistics())
             .map(|disk| {
                 let (pointer, blocks) = disk.table_data();
                 (pointer, blocks.to_vec(), crate::catalog::TableSource::group_count(disk))
