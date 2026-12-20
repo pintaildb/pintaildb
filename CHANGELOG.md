@@ -174,6 +174,9 @@
   those of its rows, where one thread decoded the group for the others. On TPC-H SF1 at 8 threads, reading the
   strings of `customer` peaks at 58 MiB instead of 70 and takes 4.7 ms instead of 13.0, and a filter of `partsupp` that
   keeps half its rows peaks at 75 MiB instead of 161 (phase 856).
+- Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
+  for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
+  takes less time (phase 857).
 - `date_trunc` of a DATE column works on the days of a whole vector, as it did on timestamps, where it made a general
   value of each row. Revenue and count of TPC-H SF10 `lineitem` by `date_trunc('month', l_shipdate)`, at 8 threads on an
   M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms (phase 847).
@@ -193,6 +196,9 @@
 - `min` and `max` of texts keep those of up to 30 bytes without an allocation for each group in each thread, and the
   first longer one of each group in an allocation for many: with many groups on several threads, these took most of the
   time (phase 817).
+- Joins that spill to disk copy the strings of the build rows they keep once instead of twice, and the rows a join gives
+  are listed without growing the lists for each vector. `strlen` and `octet_length` read the lengths of a whole column
+  from its strings' headers (phase 826).
 - A join on several threads takes less time to build from many rows: each thread keeps its rows in blocks, rather than
   in columns that are copied each time they grow.
 - A GROUP BY with many groups on several threads takes less time: the threads that put the groups together read what
@@ -205,6 +211,10 @@
   240 (the C++ baseline: 132), as fast or faster (phase 784).
 - `epoch_ms`, `epoch_us` and `epoch_ns` of dates and timestamps work on whole vectors instead of one value at a time, and
   text of the form `YYYY-MM-DD HH:MM:SS` casts to a timestamp without going through the parser of all forms (phase 851).
+- Workers (experimental) run more of a query: where rows are gathered in one place in the middle of it, as for a
+  scalar subquery or an input of a join that can't be split, that part goes to the workers too, which the server
+  ran itself before. Parts that read the rows of a materialized CTE or of a correlated subquery's outer side go to
+  workers with those rows, up to 32 MiB of them (phase 852).
 - Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
   both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
   again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
@@ -246,11 +256,31 @@
   it takes about 0.4 of the time it took (phase 800).
 - `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
   the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
-  than have a table of all groups each and then put those together (phases 801 and 804). For text,
+  than have a table of all groups each and then put those together (phases 801 and 804), from some 8,000 groups a
+  thread on where it is clear by then how many there are (phases 835 and 837). For text,
   from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
-  those to a table of its own (phase 812).
+  those to a table of its own (phase 812), and tells them by their entry in a stored dictionary or by their number,
+  without reading or looking up each (phase 827), also where it has nearly all rows (phases 828, 832 and 840). With some ten
+  million groups, the places of the next rows are asked for ahead of time, and threads don't wait for each other's
+  tables (phases 813 and 815); long texts are compared in place and go into the result without another copy (phase
+  814).
+- `GROUP BY` where nearly every row is a group of its own, in no order: the rows wait, by partition and as they are, until
+  the last has come, and each partition's groups are then put together and given out at once, which takes less memory
+  than a group with its states for every row on each thread (phase 823).
+  The groups are then kept one after another, with a small index to find them, and go into the result a chunk at a
+  time, which matters most with several aggregates (phase 833). Sums and averages are written from where the groups
+  have them, not from a copy of each state (phase 838).
+- `GROUP BY` with several aggregates of the same column and many groups: the column's value is kept once for each row on
+  its way to its group, not once for each aggregate, and `sum` and `avg` of it share their sum (phase 839). `min` and
+  `max` of numbers no longer look at the type for each group they give (phase 841).
+- `GROUP BY` of a table in the order of the key takes less memory where there are many groups: what the groups of a
+  thread have for their aggregates waits for the end in a fraction of the room, 8 bytes rather than 32 for a sum of one
+  row (phase 825).
+- Casts of integers to `DOUBLE` convert a vector at a time, and those of a `HUGEINT`, as a `sum` is, without a call for
+  each value that fits 64 bits (phase 843).
 - `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
-  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
+  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808). With
+  one such column, the rows add up by entry first, and then the entries by group (phase 829).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
   each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on

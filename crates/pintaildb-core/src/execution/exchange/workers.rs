@@ -273,9 +273,14 @@ impl Workers for LocalWorkers {
                 let transport = &self.transport;
                 let files = files.clone();
                 Box::new(move || {
-                    with_file_system(files, || {
+                    let ran = with_file_system(files, || {
                         worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
-                    })
+                    });
+                    for &(exchange, partition) in &fragment.reads {
+                        let query = work.query;
+                        transport.leave(ExchangeId { query, exchange }, partition);
+                    }
+                    ran
                 }) as Fragment<'_>
             })
             .collect();
