@@ -6455,7 +6455,7 @@ mod tests {
         // a group of no rows among them, which is NULL
         let count = |group: usize| (group % 5) as u64;
         let sum = |group: usize| {
-            if group % 5 == 0 {
+            if group.is_multiple_of(5) {
                 0
             } else {
                 group as i64 * 7919 - 9_000_000
