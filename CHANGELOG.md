@@ -733,6 +733,9 @@
 
 ### Fixes
 
+- A damaged database file, in which the lengths of a compressed text column add up to more than its stored text, is now
+  always reported as corrupt. Before, a filter that keeps few rows, or a read of single rows by row id, gave a result
+  without an error when the rows it read came before the damage (phase 856).
 - Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
   `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
