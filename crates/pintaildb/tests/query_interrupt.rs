@@ -159,8 +159,8 @@ fn interrupt_stops_joins_inside_their_loops() {
 }
 
 /// A window operator does its work after its input is in, in one step no pipeline check reaches: a sort, then each
-/// row's frame. It checks the query's interrupt as it goes, so the deadline (or Stop) ends it there. A frame that
-/// slides is summed again at every row: on 200,000 rows, far longer than the deadline.
+/// row's frame. It checks the query's interrupt as it goes, so the deadline (or Stop) ends it there. Each of these goes
+/// through 100,000 rows or so for each of 200,000, which no index spares it: far longer than the deadline.
 #[test]
 fn a_window_stops_while_it_works_out_its_frames() {
     let database = Database::open_in_memory().unwrap();
@@ -168,18 +168,38 @@ fn a_window_stops_while_it_works_out_its_frames() {
     connection
         .query("CREATE TABLE t AS SELECT range AS i FROM range(200000)")
         .unwrap();
-    connection.query("SET max_execution_time = 1000").unwrap();
-    let started = std::time::Instant::now();
-    let error = connection
-        .query(
-            "SELECT max(s) FROM (SELECT sum(i) OVER (ORDER BY i ROWS BETWEEN 100000 PRECEDING AND 100000 FOLLOWING) s \
-             FROM t)",
-        )
-        .expect_err("the deadline stops the window");
-    assert_eq!(error.kind, ErrorKind::Interrupt, "{error}");
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "stopped after {:?}",
-        started.elapsed()
-    );
+    const WIDE: &str = "ORDER BY i ROWS BETWEEN 100000 PRECEDING AND 100000 FOLLOWING";
+    // a wide frame after each of one row
+    const JUMPS: &str = "ORDER BY i ROWS BETWEEN CASE WHEN i % 2 = 0 THEN 100000 ELSE 0 END PRECEDING AND CURRENT ROW";
+    let windows = [
+        // row by row
+        format!("skewness(i) OVER ({WIDE})"),
+        format!("sum(DISTINCT i::DOUBLE) OVER ({WIDE} EXCLUDE CURRENT ROW)"),
+        // rows that enter and leave
+        format!("mode(i % 10) OVER ({JUMPS})"),
+        format!("count(DISTINCT i % 10) OVER ({JUMPS} EXCLUDE CURRENT ROW)"),
+        // rows that FILTER leaves out are gone through too
+        format!("len(list(i) FILTER (i < 0) OVER ({WIDE}))"),
+        format!("len(string_agg(i::VARCHAR, ',') FILTER (i < 0) OVER ({WIDE}))"),
+        format!("skewness(i) FILTER (i < 0) OVER ({WIDE})"),
+        // a row that is far, or not there
+        "lag(CASE WHEN i < 0 THEN i END IGNORE NULLS) OVER (ORDER BY i)".to_string(),
+        "lag(i, 100000) OVER (ORDER BY i)".to_string(),
+        "fill(CASE WHEN i < 0 THEN i END) OVER (ORDER BY i)".to_string(),
+    ];
+    for threads in [1, 8] {
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        connection.query("SET max_execution_time = 300").unwrap();
+        for window in &windows {
+            let started = std::time::Instant::now();
+            let error = connection
+                .query(&format!("SELECT max(x) FROM (SELECT {window} AS x FROM t)"))
+                .expect_err(window);
+            let elapsed = started.elapsed();
+            eprintln!("{window} on {threads} threads: stopped after {elapsed:?}");
+            assert_eq!(error.kind, ErrorKind::Interrupt, "{window}: {error}");
+            assert!(elapsed < Duration::from_secs(5), "{window} stopped after {elapsed:?}");
+        }
+        connection.query("RESET max_execution_time").unwrap();
+    }
 }
