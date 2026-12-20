@@ -760,7 +760,7 @@ atomic maximum, and an M1 has none of 64 bits. So what is kept has 32 (`Largest`
 - **For `max`, how far a value is from the column's smallest, plus 1; for `min`, how far it is from the largest, plus 1**,
   by the table's statistics. The kernel then knows one thing only, the largest value, and 0 says that there was none: so
   NULLs need no count beside them, and a group of nothing but NULLs gives NULL.
-- A column whose values are 2^32 - 1 or more apart stays on the CPU. Dates, prices and most ids are within that.
+- A column whose values are 2^32 - 1 or more apart stays on the CPU (until §12.19). Dates, prices and most ids are within that.
 - **A value the statistics do not know of** must not be lost or wrap around. The kernel puts such a row in no group, as it
   does a row whose key is outside its range; the counts then differ, and the CPU's plan runs.
 - It takes columns of integers, decimals and dates. Expressions, strings and floating-point numbers are the CPU's.
@@ -1012,7 +1012,7 @@ GPU tests pass on all three devices; nothing was timed there.
 - `DOUBLE` in comparisons, `count`, `min` and `max`; its sums stay on the CPU (§11). Columns are stored as ALP, which the kernel
   does not decode.
 - `HUGEINT`, `UBIGINT` and decimals of more than 18 digits, whose values do not fit a signed 64-bit integer.
-- `min` and `max` of timestamps more than 71 minutes apart, which need more than 32 bits.
+- ~~`min` and `max` of timestamps more than 71 minutes apart, which need more than 32 bits.~~ Done in §12.19.
 - ~~`year(d)`, `date_trunc('month', d)` and other expressions of a date.~~ Done in phase 846 (§12.16).
 
 ### 12.15 FILTER and CASE (2026-12-19, phase 842)
@@ -1207,3 +1207,7 @@ shares a value:
 **The limit is 2^62, not 2^63.** The distance from the column's smallest value is a subtraction modulo 2^64. A row that the statistics do not know of,
 `-infinity`, less a timestamp after 1970 comes out just below 2^63 and would pass for a large value. Below 2^62 it cannot, for columns whose
 bounds are within 2^62 of 0; others are the CPU's.
+
+**Checks so far.** On the laptop clippy and the Metal tests pass: 17 queries of the SQL test run on the GPU and give the CPU's results, also after
+changes, with `infinity`, columns of NULLs only and no rows. The kernel tests fail if a raised high word keeps the old low one, and with a limit of
+2^63. Still to do: timings, the corpus, and the Vulkan tests on the box.

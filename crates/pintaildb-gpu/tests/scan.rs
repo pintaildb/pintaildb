@@ -341,11 +341,13 @@ fn largest_values_match_the_cpus() {
             ("small", 1000, true),
             ("wide", 1 << 39, true),
             ("outside", 1 << 39, true),
+            ("too far", 1 << 39, true),
         ] {
-            let below = if wide && what == "outside" {
-                highest / 2
-            } else {
-                highest
+            let below = match (what, wide) {
+                ("outside", true) => highest / 2,
+                // half of them from 2^62 on: so is a value far below the smallest, less that
+                ("too far", _) => (1 << 62) + highest / 2,
+                _ => highest,
             };
             let query = ScanQuery {
                 columns: 3,
@@ -391,7 +393,11 @@ fn largest_values_match_the_cpus() {
                 "{groups} groups, {what}, wide: {wide}"
             );
             let counted: i128 = got[..got.len() - 1].iter().step_by(query.per_group()).sum();
-            assert_eq!(counted < got[got.len() - 1], what == "outside", "rows outside are told");
+            assert_eq!(
+                counted < got[got.len() - 1],
+                ["outside", "too far"].contains(&what),
+                "rows outside are told"
+            );
         }
     }
 }
@@ -705,7 +711,7 @@ fn batches_add_into_a_hash_table() {
                     group[1] += x * 0x7000_0001;
                     group[2] += x - 300;
                     group[3] = group[3].max(x + 1);
-                    group[4] = group[4].max((x / 4096 << 32) + 70_000 - x);
+                    group[4] = group[4].max(((x / 4096) << 32) + 70_000 - x);
                 }
             }
             let running = scanner.submit_into(&query, &mut shape, batch, Some(&table)).unwrap();
