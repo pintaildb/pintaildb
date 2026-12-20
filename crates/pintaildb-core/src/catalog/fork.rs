@@ -738,6 +738,13 @@ impl Fork {
         }
     }
 
+    /// The tables it started with: those of the database, and its copies of them.
+    pub fn copies(&self) -> impl Iterator<Item = (&Arc<TableCatalogEntry>, &Arc<TableCatalogEntry>)> {
+        self.tables
+            .iter()
+            .filter_map(|copy| copy.origin.as_ref().map(|origin| (&origin.table, copy)))
+    }
+
     pub fn is_of(&self, database: &Arc<Catalog>) -> bool {
         Arc::ptr_eq(&self.database, database)
     }
