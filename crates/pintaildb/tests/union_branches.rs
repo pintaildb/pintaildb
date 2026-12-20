@@ -353,3 +353,55 @@ fn casts_that_fail_for_rows_a_filter_drops() {
     // some of them do run
     assert!(passed >= 2, "{passed}");
 }
+
+/// Branches that have no rows: a file without any, one whose files a filter leaves out, and a filter that is never
+/// true; and one file in several branches.
+#[test]
+fn empty_branches_and_one_file_twice() {
+    let folder = Folder::new("empty-branches");
+    let (mut conn, union) = connect(&folder);
+    let (a, none) = (folder.file("a.parquet"), folder.file("none.parquet"));
+    conn.query(&format!("COPY (SELECT * FROM '{a}' WHERE false) TO '{none}'"))
+        .unwrap();
+    let columns = "ts::TIMESTAMP AS t, other, k, d, 'a' AS f";
+    let empty = [
+        format!("SELECT {columns} FROM '{none}'"),
+        format!("SELECT {columns} FROM read_parquet('{a}', filename = true) WHERE filename = 'another'"),
+        format!("SELECT {columns} FROM '{a}' WHERE k > 100"),
+    ];
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads = {threads}")).unwrap();
+        for query in [
+            "SELECT count(*), sum(d), min(t), max(t) FROM {t} WHERE t >= '2009-01-01' AND t < '2027-01-01'",
+            "SELECT k, count(*) FROM {t} GROUP BY k ORDER BY k",
+        ] {
+            let expected = rows(&mut conn, &query.replace("{t}", "stored"));
+            let all = format!(
+                "({} UNION ALL SELECT * FROM {union} UNION ALL {})",
+                empty[0],
+                empty[1..].join(" UNION ALL ")
+            );
+            assert_eq!(
+                rows(&mut conn, &query.replace("{t}", &all)),
+                expected,
+                "{threads} threads: {query}"
+            );
+            let got = rows(
+                &mut conn,
+                &query.replace("{t}", &format!("({})", empty.join(" UNION ALL "))),
+            );
+            let expected = rows(&mut conn, &query.replace("{t}", "(SELECT * FROM stored WHERE false)"));
+            assert_eq!(got, expected, "{threads} threads, no rows: {query}");
+            let twice = format!("(SELECT {columns} FROM '{a}' UNION ALL SELECT {columns} FROM '{a}')");
+            let expected = rows(
+                &mut conn,
+                &query.replace("{t}", "(SELECT x.* FROM stored x, range(2) WHERE f = 'a')"),
+            );
+            assert_eq!(
+                rows(&mut conn, &query.replace("{t}", &twice)),
+                expected,
+                "{threads} threads, twice: {query}"
+            );
+        }
+    }
+}
