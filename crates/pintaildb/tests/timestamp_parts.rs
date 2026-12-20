@@ -351,7 +351,6 @@ fn texts_cast_to_the_timestamps_they_were_written_from() {
     );
     let error = conn
         .query("SELECT CAST(s AS TIMESTAMP) FROM (VALUES ('2009-02-29 00:00:00')) v(s)")
-        .err()
-        .expect("no such day");
+        .expect_err("no such day");
     assert!(error.to_string().contains("\"2009-02-29 00:00:00\""), "{error}");
 }
