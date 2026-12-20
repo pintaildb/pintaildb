@@ -116,6 +116,20 @@ fn branches_larger_than_the_memory_limit() {
     );
     let expected = format!("SELECT g, 3 * count(*), 3 * sum(a + b) FROM ({branch}) GROUP BY g ORDER BY g");
     assert_eq!(rows(&mut conn, &sql), rows(&mut conn, &expected));
+    // rows of more than the 2 GiB that an operator keeps at most
+    let wide = |text: &str| {
+        let columns: Vec<String> = (0..20).map(|c| format!("'{text}{c}' AS c{c}")).collect();
+        format!("SELECT {} FROM range(3600000)", columns.join(", "))
+    };
+    let read: Vec<String> = (0..20).map(|c| format!("min(c{c}) || max(c{c})")).collect();
+    let sql = format!(
+        "SELECT count(*), concat({}) FROM ({} UNION ALL {})",
+        read.join(", "),
+        wide("x"),
+        wide("y")
+    );
+    let texts: String = (0..20).map(|c| format!("x{c}y{c}")).collect();
+    assert_eq!(rows(&mut conn, &sql), [format!("7200000|{texts}")]);
     // as many groups as rows, which spill
     let sql = format!(
         "SELECT count(*), sum(n), sum(a) FROM (SELECT i, count(*) AS n, max(a) AS a FROM ({branch} UNION ALL {branch}) GROUP BY i)"
