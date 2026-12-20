@@ -3494,12 +3494,19 @@ fn parse_dict_fsst_as(segment: &[u8], count: usize, unpack_indices: bool) -> Res
     } else {
         None
     };
-    // where each entry ends; one past the dictionary fails when it is read, as it does in C++
+    // where each entry ends
     let mut ends = Vec::with_capacity(lengths.len());
     let mut offset = 0usize;
     for &length in &lengths {
         offset = offset.saturating_add(length as usize);
         ends.push(offset);
+    }
+    // checked for all of them here (`LoadStringLengths`), as a reader of some of the rows may not come to the entry
+    // that is past the dictionary, and those before it are then not to be trusted either
+    if offset > dictionary.len() {
+        return Err(corrupted(
+            "Corrupted DICT_FSST segment: string lengths exceed the dictionary size",
+        ));
     }
     Ok(DictFsst {
         dictionary,
@@ -4513,6 +4520,39 @@ mod tests {
                 first += count;
             }
             assert_eq!(first, strings.len());
+        }
+    }
+
+    /// A segment whose lengths add up to more than its dictionary holds is refused by every reader, also one of rows
+    /// whose own strings are within it.
+    #[test]
+    fn dict_fsst_lengths_must_fit_the_dictionary() {
+        let strings: Vec<Vec<u8>> = (0..3000).map(|i| format!("comment {i}").into_bytes()).collect();
+        let rows: Vec<&[u8]> = strings.iter().map(|s| &s[..]).collect();
+        let valid = vec![true; rows.len()];
+        for fsst_limit in [1 << 20, 1] {
+            let (mut segment, count) =
+                crate::storage::dict_fsst_compress::compress(&rows, &valid, 262_144, fsst_limit).swap_remove(0);
+            assert!(DictFsstSegment::open(std::sync::Arc::new(segment.clone()), 0, count).is_ok());
+            // a dictionary one byte shorter, with what follows it where it was
+            let size = u32::from_le_bytes(segment[..4].try_into().unwrap());
+            assert_eq!(align(size as usize - 1, 8), align(size as usize, 8), "the layout moves");
+            segment[..4].copy_from_slice(&(size - 1).to_le_bytes());
+            let message = "string lengths exceed the dictionary size";
+            let refused = |result: Result<()>| assert!(result.unwrap_err().to_string().contains(message));
+            refused(decode_dict_fsst(&segment, count).map(|_| ()));
+            let mut entries = StringRows::default();
+            entries.push_empty(1);
+            refused(decode_dict_fsst_onto(&segment, count, &mut entries).map(|_| ()));
+            // only the first row
+            refused(decode_dict_fsst_rows_onto(
+                &segment,
+                count,
+                &[0],
+                &mut entries,
+                &mut Vec::new(),
+            ));
+            refused(DictFsstSegment::open(std::sync::Arc::new(segment), 0, count).map(|_| ()));
         }
     }
 
