@@ -4,9 +4,29 @@
 
 ### Server
 
+- **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more;
+  those come only from the server's configuration. `CREATE SECRET`, `DROP SECRET`, the settings with keys, tokens,
+  headers or proxy passwords (`s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `extra_http_headers`,
+  `http_proxy_username`, `http_proxy_password`, `azure_storage_connection_string`, `azure_credential_chain`,
+  `azure_proxy_user_name`, `azure_proxy_password`) and URLs with a password or a signature are refused over Postgres,
+  Flight SQL and the notebook (SQLSTATE 42501). Statements read remote files anonymously: private files in S3, Google
+  Cloud Storage, R2, Azure and on web servers can't be read with SQL on a server, but for the folders that
+  `[[remote_files]]` lists (next point). Remote `[[databases]]` open as before.
+  The shell, Python, the C API and embedded databases are unchanged; an application can have the same with
+  `Database::refuse_client_credentials`.
+- `[[remote_files]]` in the server's configuration lists folders on object storage (`paths`) that the statements of some
+  databases (`databases`) may read with the server's own keys, those of `[s3]`, `[r2]`, `[gcs]` or `[azure]`. There are
+  none by default. The files can be read and not written, users never see the keys, and their settings, such as
+  `s3_endpoint`, don't count there. It works with `external_access = false` too: statements then read those folders and no
+  other file. Applications have it as `Database::grant_remote_files`.
+- Security: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in a server's environment, which `[s3]` takes its keys
+  from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
+  use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
+  users who should not have its keys, replace the keys.
 - Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
   than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
-  need no keys: they read S3 with URLs that the server signs for each object with the secret of the user's session.
+  need no keys: they read S3 with URLs that the server makes for each object. On a
+  server these are the folders of `[[remote_files]]`, and objects that everyone may read.
   `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
@@ -15,11 +35,20 @@
 
 ### Notebook
 
+- **Restart the session…** in the notebook's **⋯** menu gives the cells a new connection without stopping the server:
+  settings, temporary tables and an open transaction are gone, the database stays. **Restart and run all** then runs
+  every cell from the top.
 - The Inputs panel: the panel on the right has an **Inputs** tab beside **Tables**, with every input of the notebook
   as a card to set, and **+ New input** to make one with a label, a help line and, for a number, a range. An input
   made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
   back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
   outside the input's range.
+- **History…** in the notebook's **⋯** menu shows earlier versions of a notebook, what changed since each, and restores
+  one. Versions are kept as you edit: every 5 minutes or so, before a cell is dropped, and before you save over a change
+  someone else made.
+- Deleting a notebook moves it to the **Trash**, under the list of notebooks, from where it can be restored for 30 days;
+  the message after a delete has an **Undo**. Versions and trash are in `.pintaildb-notebook`, a hidden folder of the
+  notebook folder.
 - **Stop the notebook server…** in the notebook's **⋯** menu and in Commands stops `pintaildb notebook` from the page,
   with no Ctrl+C in the terminal. It asks first and saves the open notebook. `--no-stop` turns it off for a server that
   others use too (in Python, `pintaildb.notebook(no_stop=True)` and `con.notebook(no_stop=True)`), and the notebook of
@@ -56,6 +85,10 @@
   list and again for `EXPLAIN ANALYZE`, where it took two for each value looked up. A filter that uses a file's page
   index sends no request for the header of each page it reads: on a file of 11 MB that was about 400. `strlen` of a
   column, `parquet_metadata`, `parquet_schema` and `parquet_file_metadata` no longer ask for the footer again.
+- The bloom filters of a column that are next to each other in a remote Parquet file are read together, as C++ reads
+  them, divided among the threads of the query: with one thread, a lookup in a file of 10 row groups sends 2 requests,
+  not 11. `parquet_page_index` reads the page index with one request. With `enable_external_file_cache = false`, a long
+  footer is read once, and `EXPLAIN ANALYZE` of a query plans it, and opens its files, once.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
@@ -123,6 +156,9 @@
 
 ### Performance
 
+- `date_trunc` of a DATE column works on the days of a whole vector, as it did on timestamps, where it made a general
+  value of each row. Revenue and count of TPC-H SF10 `lineitem` by `date_trunc('month', l_shipdate)`, at 8 threads on an
+  M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms (phase 847).
 - Casts to `VARCHAR` of numbers, `BOOLEAN`, dates, times, timestamps, `INTERVAL`, `UUID`, `ENUM`, `BLOB` and `BIT`, and
   `||`, `concat` and `concat_ws`, work on whole columns instead of one value at a time (phase 817).
 - Adding intervals to dates, times and timestamps, or taking them away, arithmetic of intervals, `to_days` and the like,
@@ -142,6 +178,15 @@
 - Joins that spill to disk copy the strings of the build rows they keep once instead of twice, and the rows a join gives
   are listed without growing the lists for each vector. `strlen` and `octet_length` read the lengths of a whole column
   from its strings' headers (phase 826).
+- A join on several threads takes less time to build from many rows: each thread keeps its rows in blocks, rather than
+  in columns that are copied each time they grow.
+- A GROUP BY with many groups on several threads takes less time: the threads that put the groups together read what
+  each thread summed where it is, rather than copies of it by partition. With the change above, TPC-DS Q78 at SF1 takes
+  about 5% less time on 8 threads.
+- Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
+  both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
+  again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
+  on 8, and about 6% less time on one thread, on x86-64 Linux (phase 783).
 - `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
   an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
   and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
@@ -168,6 +213,8 @@
 - `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
 - So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
   use; before, it read and joined every column of both tables (phase 767).
+- A `DELETE` no longer passes on columns that only its filters read: `DELETE FROM t WHERE k = 5` read `k` again for the
+  rows it deletes, and `DELETE ... USING` joined such columns (phase 819).
 - `GROUP BY` of one integer column whose values fill most of a range of up to about 4 million (ids, codes) is about
   twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
   instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
@@ -189,6 +236,10 @@
   time (phases 728, 730).
 - `ORDER BY` fetches the values of the sorted rows ahead of reading them. On x86-64 Linux, sorts of TPC-H `lineitem` at
   SF1 take 23 to 38% less time on one thread and 6 to 9% less on 8; at SF10 on 8 threads, 2 to 5% less (phase 745).
+- `ORDER BY` of many rows takes less time to put the sorted rows together: it looks up where the values of each chunk are
+  once, not again for each part of the result, and no longer copies the NULL flags of columns without NULLs, which text
+  columns stored with a dictionary were given. On an M1 Pro at 8 threads, sorts of TPC-H SF10 `lineitem` and `orders`
+  take 9 to 33% less time, and at SF1 3 to 8% less (phase 831).
 - Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
   variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
   `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
@@ -241,6 +292,8 @@
 - A FULL join builds its hash table on the side with the narrower rows, as LEFT and RIGHT joins do.
 - A join on integer keys that are close together, such as a primary key, finds its rows through an array for builds
   of more than 8 million rows too, and VARCHAR keys of 8 to 31 bytes are compared as four words.
+- `length` of a VARCHAR column whose statistics say it is all ASCII takes the lengths from the strings' headers, as
+  `strlen` does, without reading the strings to count characters.
 - Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
   found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
 - A join under an aggregate or a projection no longer copies the VARCHAR columns of its build side that nothing above
@@ -250,7 +303,8 @@
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
   more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged
-  (phase 734).
+  (phase 734). Rows that come in the order of their group are left alone: they were never looked up, and stay in runs
+  that are put together without a hash (phase 834).
 - A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
   table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
   the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a

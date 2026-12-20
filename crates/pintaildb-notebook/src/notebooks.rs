@@ -10,10 +10,13 @@
 //! keys come in one order every time, and a cell keeps its id across saves, so a change to a cell is a few lines of
 //! one cell. `pintaildb notebook diff` ([`crate::diff`]) shows the changes between two notebooks cell by cell.
 
+use crate::versions::{self, Trashed, Versions};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 /// The `format` of the notebooks this version writes and reads: a cell's source is a list of its lines.
 pub const FORMAT: &str = "pintaildb-notebook/2";
@@ -139,8 +142,11 @@ pub enum Refusal {
 /// The notebook folder.
 pub struct Folder {
     root: PathBuf,
-    /// held while a file is checked and changed, so two saves from the same version can't both win
-    changing: Mutex<()>,
+    /// held while a file is checked and changed, so two saves from the same version can't both win; by path, the
+    /// version of each notebook last written here, which tells a file someone else wrote
+    changing: Mutex<HashMap<String, String>>,
+    /// the earlier versions, and the trash
+    versions: Versions,
 }
 
 /// Numbers the temporary files of saves, so two at once never share one.
@@ -148,13 +154,15 @@ static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 impl Folder {
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let root = std::fs::canonicalize(root.into())?;
         Ok(Folder {
-            root: std::fs::canonicalize(root.into())?,
-            changing: Mutex::new(()),
+            versions: Versions::new(root.clone()),
+            root,
+            changing: Mutex::new(HashMap::new()),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.changing.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -184,28 +192,114 @@ impl Folder {
     }
 
     /// Writes `notebook` to `path` if the file is still at `base` (`None`: if there is no file yet); returns the new
-    /// version. The file is written beside its place and moved there, so a reader never sees half of it.
+    /// version. The file is written beside its place and moved there, so a reader never sees half of it. What it
+    /// replaces is kept as a version when it is worth it ([`crate::versions`]).
     pub fn write(&self, path: &str, notebook: &Notebook, base: Option<&str>) -> Result<String, Refusal> {
-        let _changing = self.lock();
+        self.save(path, notebook, base, false)
+    }
+
+    /// [`Folder::write`]; with `keep`, what is replaced is always kept as a version, and not written over unless it is.
+    fn save(&self, path: &str, notebook: &Notebook, base: Option<&str>, keep: bool) -> Result<String, Refusal> {
+        let mut written = self.lock();
         self.make_folders(path)?;
         let file = self.resolve(path)?;
-        let current = match std::fs::read(&file) {
-            Ok(bytes) => Some(version(&bytes)),
+        let old = match std::fs::read(&file) {
+            Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Refusal::Io(e)),
         };
+        let current = old.as_deref().map(version);
         if current.as_deref() != base {
             return Err(Refusal::Changed { version: current });
         }
         let text = to_file(notebook).map_err(Refusal::Invalid)?;
+        let new = version(text.as_bytes());
+        if let Some(old) = old
+            && current.as_ref() != Some(&new)
+        {
+            let lost = keep || written.get(path) != current.as_ref() || drops_a_cell(&old, notebook);
+            let saved = std::fs::metadata(&file)
+                .and_then(|m| m.modified())
+                .map_err(Refusal::Io)?;
+            let now = versions::ms(SystemTime::now());
+            if let Err(e) = self.versions.keep(path, &old, versions::ms(saved), now, lost) {
+                if keep {
+                    return Err(Refusal::Io(e));
+                }
+                // the edit matters more than the version before it
+                eprintln!("No earlier version of {path} was kept: {e}");
+            }
+        }
         replace(&file, text.as_bytes())?;
-        Ok(version(text.as_bytes()))
+        written.insert(path.into(), new.clone());
+        Ok(new)
+    }
+
+    /// When each earlier version of notebook `path` was saved, in ms since 1970, the newest first.
+    pub fn versions(&self, path: &str) -> Result<Vec<u64>, Refusal> {
+        check_name(path)?;
+        let mut ids = self.versions.list(path);
+        ids.reverse();
+        Ok(ids)
+    }
+
+    /// Notebook `path` as it was saved at `id`, without the results it kept.
+    pub fn version_at(&self, path: &str, id: u64) -> Result<Notebook, Refusal> {
+        check_name(path)?;
+        self.versions.read(path, id)
+    }
+
+    /// Makes notebook `path` what it was at `id`, if the file is still at version `base`; what it is now is kept as a
+    /// version first. Returns the new version.
+    pub fn restore_version(&self, path: &str, id: u64, base: &str) -> Result<String, Refusal> {
+        let notebook = self.version_at(path, id)?;
+        self.save(path, &notebook, Some(base), true)
+    }
+
+    /// The notebooks deleted, the latest first; those deleted too long ago are removed for good.
+    pub fn trash(&self) -> Vec<Trashed> {
+        let _changing = self.lock();
+        self.versions.sweep(versions::ms(SystemTime::now()));
+        self.versions.trash()
+    }
+
+    /// Puts what was deleted as `id` back where it was, or beside it under a free name; returns its path.
+    pub fn restore_deleted(&self, id: u64) -> Result<String, Refusal> {
+        let _changing = self.lock();
+        let was = self.deleted(id)?.path;
+        self.make_folders(&was)?;
+        let stem = was.strip_suffix(".pnb").unwrap_or(&was);
+        let mut path = was.clone();
+        let mut n = 1;
+        let file = loop {
+            let file = self.resolve(&path)?;
+            // a link that leads nowhere is something there too
+            if std::fs::symlink_metadata(&file).is_err() {
+                break file;
+            }
+            n += 1;
+            path = format!("{stem}-{n}.pnb");
+        };
+        self.versions.restore(id, &path, &file).map_err(Refusal::Io)?;
+        Ok(path)
+    }
+
+    /// Removes what was deleted as `id` for good.
+    pub fn remove_deleted(&self, id: u64) -> Result<(), Refusal> {
+        let _changing = self.lock();
+        self.deleted(id)?;
+        self.versions.remove(id).map_err(Refusal::Io)
+    }
+
+    fn deleted(&self, id: u64) -> Result<Trashed, Refusal> {
+        let found = self.versions.trash().into_iter().find(|t| t.id == id);
+        found.ok_or(Refusal::Missing)
     }
 
     /// Moves notebook `from` to `to` (with `copy`, copies it), if `from` is still at version `base` and there is no
     /// notebook at `to`; returns the version of `to`.
     pub fn rename(&self, from: &str, to: &str, base: &str, copy: bool) -> Result<String, Refusal> {
-        let _changing = self.lock();
+        let mut written = self.lock();
         let source = self.resolve(from)?;
         let bytes = match std::fs::read(&source) {
             Ok(bytes) => bytes,
@@ -226,13 +320,19 @@ impl Folder {
             replace(&target, &bytes)?;
         } else {
             std::fs::rename(&source, &target).map_err(Refusal::Io)?;
+            if let Some(last) = written.remove(from) {
+                written.insert(to.into(), last);
+            }
+            if let Err(e) = self.versions.renamed(from, to) {
+                eprintln!("The earlier versions of {from} didn't move to {to}: {e}");
+            }
         }
         Ok(version(&bytes))
     }
 
-    /// Deletes notebook `path`, if it is still at version `base`.
-    pub fn delete(&self, path: &str, base: &str) -> Result<(), Refusal> {
-        let _changing = self.lock();
+    /// Moves notebook `path` to the trash, if it is still at version `base`; returns what it is called there.
+    pub fn delete(&self, path: &str, base: &str) -> Result<u64, Refusal> {
+        let mut written = self.lock();
         let file = self.resolve(path)?;
         let bytes = match std::fs::read(&file) {
             Ok(bytes) => bytes,
@@ -244,7 +344,10 @@ impl Folder {
                 version: Some(version(&bytes)),
             });
         }
-        std::fs::remove_file(&file).map_err(Refusal::Io)
+        let now = versions::ms(SystemTime::now());
+        let id = self.versions.delete(path, &file, now).map_err(Refusal::Io)?;
+        written.remove(path);
+        Ok(id)
     }
 
     /// Makes the folders notebook `path` is in, inside the root, where they aren't there yet. Each folder that is
@@ -352,6 +455,16 @@ pub fn parse(bytes: &[u8]) -> Result<Notebook, Refusal> {
         }
     }
     Ok(notebook)
+}
+
+/// Whether `old`, a notebook's file, has a cell with text in it that `new` has no more.
+fn drops_a_cell(old: &[u8], new: &Notebook) -> bool {
+    let ids: HashSet<&str> = new.cells.iter().map(|c| c.id.as_str()).collect();
+    parse(old).is_ok_and(|old| {
+        old.cells
+            .iter()
+            .any(|c| !c.source.trim().is_empty() && !ids.contains(c.id.as_str()))
+    })
 }
 
 /// Whether this version reads notebooks of `format`: its own, the one before, and that under the old name.
@@ -473,7 +586,7 @@ fn check_name(path: &str) -> Result<(), Refusal> {
 }
 
 /// Writes `bytes` to `file` beside it and moves them there, so a reader never sees half of them.
-fn replace(file: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+pub(crate) fn replace(file: &Path, bytes: &[u8]) -> Result<(), Refusal> {
     let name = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -635,9 +748,146 @@ mod tests {
         let listed: Vec<String> = folder.list().into_iter().map(|l| l.path).collect();
         assert_eq!(listed.len(), 2);
         assert!(listed.contains(&"a.pnb".to_string()) && listed.contains(&"sub/b.pnb".to_string()));
-        // no temporary files are left behind
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // no temporary files are left behind: there are the notebook, `sub` and the earlier versions
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn earlier_versions_are_kept_and_restored() {
+        let (folder, dir) = folder();
+        let v1 = folder.write("a.pnb", &notebook("SELECT 1"), None).unwrap();
+        assert_eq!(folder.versions("a.pnb").unwrap().len(), 0);
+        let v2 = folder.write("a.pnb", &notebook("SELECT 2"), Some(&v1)).unwrap();
+        // an edit a moment later makes no version of its own
+        let v3 = folder.write("a.pnb", &notebook("SELECT 3"), Some(&v2)).unwrap();
+        let kept = folder.versions("a.pnb").unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(folder.version_at("a.pnb", kept[0]).unwrap(), notebook("SELECT 1"));
+        // a save that drops a cell keeps it; so does one over a file someone else wrote
+        let mut other = notebook("SELECT 4");
+        other.cells[0].id = "b".into();
+        let v4 = folder.write("a.pnb", &other, Some(&v3)).unwrap();
+        assert_eq!(folder.versions("a.pnb").unwrap().len(), 2);
+        std::fs::write(dir.join("a.pnb"), to_file(&notebook("SELECT 5")).unwrap()).unwrap();
+        assert!(matches!(
+            folder.write("a.pnb", &other, Some(&v4)),
+            Err(Refusal::Changed { .. })
+        ));
+        let theirs = folder.read("a.pnb").unwrap().1;
+        let v6 = folder.write("a.pnb", &notebook("SELECT 6"), Some(&theirs)).unwrap();
+        let now = folder.versions("a.pnb").unwrap();
+        assert_eq!(folder.version_at("a.pnb", now[0]).unwrap(), notebook("SELECT 5"));
+
+        // a restore needs the file's version, and keeps what it replaces, so it can be undone
+        assert!(matches!(
+            folder.restore_version("a.pnb", kept[0], &v1),
+            Err(Refusal::Changed { .. })
+        ));
+        folder.restore_version("a.pnb", kept[0], &v6).unwrap();
+        assert_eq!(folder.read("a.pnb").unwrap().0, notebook("SELECT 1"));
+        let now = folder.versions("a.pnb").unwrap();
+        assert_eq!(folder.version_at("a.pnb", now[0]).unwrap(), notebook("SELECT 6"));
+
+        // they go along with a rename, and aren't listed as notebooks or asked for by another path
+        let (_, at) = folder.read("a.pnb").unwrap();
+        folder.rename("a.pnb", "sub/c.pnb", &at, false).unwrap();
+        assert_eq!(folder.versions("a.pnb").unwrap().len(), 0);
+        assert_eq!(folder.versions("sub/c.pnb").unwrap(), now);
+        assert_eq!(folder.list().len(), 1);
+        assert!(matches!(folder.versions("../a.pnb"), Err(Refusal::BadPath(_))));
+        assert!(matches!(folder.version_at("sub/c.pnb", 7), Err(Refusal::Missing)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_version_leaves_out_the_results() {
+        let (folder, dir) = folder();
+        let mut with = notebook("SELECT 1");
+        with.results = true;
+        with.cells[0].output = Some(serde_json::Map::from_iter([("arrow".into(), "QUJD".into())]));
+        let v1 = folder.write("a.pnb", &with, None).unwrap();
+        folder.write("a.pnb", &notebook("SELECT 2"), Some(&v1)).unwrap();
+        let id = folder.versions("a.pnb").unwrap()[0];
+        let kept = folder.version_at("a.pnb", id).unwrap();
+        assert!(kept.results && kept.cells[0].output.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_deleted_notebook_comes_back_from_the_trash() {
+        let (folder, dir) = folder();
+        let v1 = folder.write("sub/a.pnb", &notebook("SELECT 1"), None).unwrap();
+        let v2 = folder.write("sub/a.pnb", &notebook("SELECT 2"), Some(&v1)).unwrap();
+        let id = folder.delete("sub/a.pnb", &v2).unwrap();
+        assert!(folder.list().is_empty());
+        assert_eq!(
+            folder.trash(),
+            [Trashed {
+                id,
+                path: "sub/a.pnb".into()
+            }]
+        );
+        // a new notebook of that name has no versions of the old one, and keeps its place
+        folder.write("sub/a.pnb", &notebook("SELECT 3"), None).unwrap();
+        assert_eq!(folder.versions("sub/a.pnb").unwrap().len(), 0);
+        assert_eq!(folder.restore_deleted(id).unwrap(), "sub/a-2.pnb");
+        assert_eq!(folder.read("sub/a-2.pnb").unwrap().1, v2);
+        assert_eq!(folder.versions("sub/a-2.pnb").unwrap().len(), 1);
+        assert!(folder.trash().is_empty());
+        // its folder is made again when it is gone
+        let id = folder.delete("sub/a-2.pnb", &v2).unwrap();
+        std::fs::remove_dir_all(dir.join("sub")).unwrap();
+        assert_eq!(folder.restore_deleted(id).unwrap(), "sub/a-2.pnb");
+        // removed for good
+        let id = folder.delete("sub/a-2.pnb", &v2).unwrap();
+        folder.remove_deleted(id).unwrap();
+        assert!(matches!(folder.restore_deleted(id), Err(Refusal::Missing)));
+        assert!(matches!(folder.remove_deleted(id), Err(Refusal::Missing)));
+        // what was deleted long ago goes by itself
+        let trash = dir.join(".pintaildb-notebook/trash");
+        std::fs::create_dir(trash.join("1000")).unwrap();
+        assert!(folder.trash().is_empty() && !trash.join("1000").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".pintaildb-notebook/.gitignore")).unwrap(),
+            "*\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_delete_and_a_restore_succeed_without_the_versions() {
+        let (folder, dir) = folder();
+        let v1 = folder.write("a.pnb", &notebook("SELECT 1"), None).unwrap();
+        let v2 = folder.write("a.pnb", &notebook("SELECT 2"), Some(&v1)).unwrap();
+        let id = folder.delete("a.pnb", &v2).unwrap();
+        // a file where the versions would go back to
+        let place = dir.join(".pintaildb-notebook/versions/a.pnb");
+        let _ = std::fs::remove_dir_all(&place);
+        std::fs::write(&place, "in the way").unwrap();
+        assert_eq!(folder.restore_deleted(id).unwrap(), "a.pnb");
+        assert_eq!(folder.read("a.pnb").unwrap().1, v2);
+        assert!(folder.trash().is_empty());
+        folder.delete("a.pnb", &v2).unwrap();
+        assert!(folder.list().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn versions_and_trash_stay_inside_the_folder() {
+        let (folder, dir) = folder();
+        let elsewhere = dir.with_extension("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(".pintaildb-notebook")).unwrap();
+        let v1 = folder.write("a.pnb", &notebook("SELECT 1"), None).unwrap();
+        // the save goes through without a version; a delete that can't be undone doesn't
+        let v2 = folder.write("a.pnb", &notebook("SELECT 2"), Some(&v1)).unwrap();
+        assert!(matches!(folder.delete("a.pnb", &v2), Err(Refusal::Io(_))));
+        assert!(folder.read("a.pnb").is_ok());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(elsewhere);
     }
 
     #[test]

@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 /// What a fragment starts with, and the version of its layout: a reader refuses any other.
 const MAGIC: &[u8; 4] = b"PTLF";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// The start of the message of an error for what a fragment cannot hold.
 pub const UNSUPPORTED: &str = "fragment serialization does not support";
@@ -428,7 +428,8 @@ struct ScalarRef {
     error_on_zero: bool,
     cannot_error: bool,
     volatile: bool,
-    /// it runs without its overflow check ([`ScalarFunction::with_unchecked`])
+    /// it runs without its overflow check ([`ScalarFunction::with_unchecked`]), or is `length` of strings that are all
+    /// ASCII ([`length_of_ascii`](crate::function::generic::length_of_ascii))
     unchecked: bool,
 }
 
@@ -439,6 +440,8 @@ enum Source {
     Overload(u32),
     /// a [`FunctionResolver`]
     Resolver,
+    /// DECIMAL arithmetic of the types it was resolved to, checked for overflow or not
+    Decimal { checked: bool },
     /// its binder, run again with its children as they were read ([`rebind`])
     Rebind,
 }
@@ -496,7 +499,11 @@ fn rebound_function(bound: &BoundExpr, function: &ScalarFunction) -> Option<Arc<
     let own_bound = function.bound.is_some() && function.unchecked.is_none();
     // the arguments may differ: a binder can add children after it made the function (the options of `list_sort`),
     // so the reader keeps those it wrote
-    (std::ptr::fn_addr_eq(found.function, function.function)
+    let same_callback = std::ptr::fn_addr_eq(found.function, function.function)
+        // which the reader makes again of the `length` it binds
+        || (crate::function::generic::is_length_of_ascii(function)
+            && crate::function::generic::length_of_ascii(found).is_some());
+    (same_callback
         && found.name == function.name
         && found.return_type == function.return_type
         && found.bound.is_some() == own_bound
@@ -602,6 +609,11 @@ impl<'de> Deserialize<'de> for BoundExpr {
                     ))
                 })?;
             let mut found = (*found).clone();
+            if placeholder.unchecked.is_some() {
+                found = crate::function::generic::length_of_ascii(&found).ok_or_else(|| {
+                    failed_read::<D::Error>(format!("no {} of ASCII strings for its types", placeholder.name))
+                })?;
+            }
             found.arguments = placeholder.arguments.clone();
             found.null_on_zero = placeholder.null_on_zero;
             found.error_on_zero = placeholder.error_on_zero;
@@ -665,6 +677,8 @@ fn overload(name: &str, index: usize, arguments: &[LogicalType]) -> Option<Scala
     }
 }
 
+use crate::function::operators::resolved_decimal_arithmetic as decimal;
+
 /// Where the reader finds `function`, without binding it again: its overload in the registry, or a resolver.
 fn source_of(function: &ScalarFunction) -> Option<Source> {
     let count = BuiltinFunctions::get()
@@ -674,6 +688,13 @@ fn source_of(function: &ScalarFunction) -> Option<Source> {
         overload(&function.name, index, &function.arguments).is_some_and(|found| same_function(&found, function))
     }) {
         return Some(Source::Overload(index as u32));
+    }
+    // the arithmetic of DECIMALs resolves to other types when its resolved ones are resolved again
+    if let Some(checked) = [false, true].into_iter().find(|&checked| {
+        decimal(&function.name, &function.arguments, &function.return_type, checked)
+            .is_some_and(|found| same_function(&found, function))
+    }) {
+        return Some(Source::Decimal { checked });
     }
     resolved(&function.name, &function.arguments, &function.return_type)
         .is_some_and(|found| same_function(&found, function) && function.resolve_types.is_none())
@@ -736,7 +757,7 @@ pub mod scalar {
             error_on_zero: function.error_on_zero,
             cannot_error: function.cannot_error,
             volatile: function.volatile,
-            unchecked,
+            unchecked: unchecked || crate::function::generic::is_length_of_ascii(function),
         }
         .serialize(s)
     }
@@ -746,6 +767,7 @@ pub mod scalar {
         let found = match r.source {
             Source::Overload(index) => overload(&r.name, index as usize, &r.arguments),
             Source::Resolver => resolved(&r.name, &r.arguments, &r.return_type),
+            Source::Decimal { checked } => decimal(&r.name, &r.arguments, &r.return_type, checked),
             // bound again with its children by the expression that holds it
             Source::Rebind => Some(ScalarFunction::new(
                 r.name.as_str(),
@@ -766,7 +788,10 @@ pub mod scalar {
         function.error_on_zero = r.error_on_zero;
         function.cannot_error = r.cannot_error;
         function.volatile = r.volatile;
-        if r.unchecked {
+        if r.unchecked && matches!(r.source, Source::Rebind) {
+            // for the expression that holds it, which binds it again
+            function.unchecked = Some(not_rebound);
+        } else if r.unchecked {
             let callback = crate::function::operators::unchecked_arithmetic(
                 &function.name,
                 &function.return_type,

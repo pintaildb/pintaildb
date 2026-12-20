@@ -652,6 +652,136 @@ pub struct PrefetchFile {
     index: Arc<Mutex<IndexBuffers>>,
     /// by where they are in the file, the data pages to check against the OffsetIndex when they are read
     expected: Arc<Mutex<std::collections::HashMap<u64, ExpectedPage>>>,
+    /// where the external file cache doesn't keep it, a footer longer than the end of the file read ahead, until
+    /// what opens the file is done with it: the crate parses it, and then PintailDB checks it
+    footer: Arc<Mutex<Option<(u64, Bytes)>>>,
+    /// by column chunk, the reads of its bloom filters; `None` where each is read on its own
+    blooms: Arc<Mutex<std::collections::HashMap<usize, Option<BloomPlan>>>>,
+}
+
+/// The bloom filter ranges `ranges` (offset and length, in the order of the file) merged into reads, as
+/// `ParquetReader::PlanBloomFilterReads` does: those within `gap` of each other, each read of at most the filters'
+/// bytes divided among `threads`, so that the threads of the scan have reads of their own. None where the filters or
+/// what is read with them would take more than `budget`.
+fn merge_bloom_reads(ranges: &[(u64, u64)], threads: usize, gap: u64, budget: u64) -> Vec<(u64, u64)> {
+    let total = ranges
+        .iter()
+        .try_fold(0u64, |total, (_, len)| total.checked_add(*len))
+        .unwrap_or(u64::MAX);
+    if ranges.is_empty() || total > GAP_MAX {
+        return Vec::new();
+    }
+    let largest = ranges.iter().map(|(_, len)| *len).max().unwrap_or(0);
+    let concurrency = threads.clamp(1, ranges.len()) as u64;
+    let most = largest.max(total.div_ceil(concurrency));
+    let mut reads: Vec<(u64, u64)> = Vec::new();
+    for &(start, len) in ranges {
+        let end = start + len;
+        match reads.last_mut() {
+            Some(last) if start <= last.1.saturating_add(gap) && last.1.max(end) - last.0 <= most => {
+                last.1 = last.1.max(end);
+            }
+            _ => reads.push((start, end)),
+        }
+    }
+    // what a read holds is whole 4 KiB sectors, with the header of a block (`GetAllocSize`)
+    let held: u64 = reads
+        .iter()
+        .map(|(start, end)| (end - start + 8).next_multiple_of(4096))
+        .sum();
+    if held > budget { Vec::new() } else { reads }
+}
+
+/// The reads of the bloom filters of a column (`BloomFilterReadPlan`): each filter is taken once, by the thread that
+/// checks its row group, and the first one taken of a read fetches it.
+#[derive(Debug)]
+struct BloomPlan {
+    heads: Arc<BloomHeads>,
+    /// by offset and length, the read that holds each filter not taken yet
+    filters: std::collections::HashMap<(u64, u64), usize>,
+    /// fetches the reads at once on the async threads, where there are several
+    executor: Option<crate::execution::scan_read_ahead::TaskExecutor>,
+}
+
+impl Drop for BloomPlan {
+    fn drop(&mut self) {
+        if let Some(executor) = &self.executor {
+            executor.cancel_and_drain();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BloomHeads {
+    heads: Vec<BloomHead>,
+    file: Arc<ScanHandle>,
+    logger: Option<Arc<crate::logging::LogTarget>>,
+    estimator: Arc<Mutex<ThroughputEstimator>>,
+    cache: Option<(Arc<ExternalFileCache>, Arc<CachedFile>)>,
+    /// what the fetched reads hold of the memory limit, where the cache doesn't count it
+    held: Mutex<crate::execution::temporary::Held>,
+}
+
+#[derive(Debug)]
+struct BloomHead {
+    start: u64,
+    end: u64,
+    data: Mutex<Option<Bytes>>,
+    /// the filters of it not taken yet
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl BloomHeads {
+    /// Read `at`, fetched by whoever comes first; `None` once its filters are all taken.
+    fn fetch(&self, at: usize) -> Result<Option<Bytes>> {
+        let head = &self.heads[at];
+        let mut data = head.data.lock();
+        if data.is_some() || head.left.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Ok(data.clone());
+        }
+        let len = head.end - head.start;
+        let mut io = |pos: u64, len: u64| timed_read(&self.file, self.logger.as_ref(), &self.estimator, pos, len);
+        let read = match &self.cache {
+            Some((cache, cached)) => {
+                let read = cache.read(cached, head.start, len, &[], &mut io)?;
+                crate::execution::file_system::reconcile_after_read(cache, cached, self.file.file.get());
+                read
+            }
+            None => {
+                {
+                    let mut held = self.held.lock();
+                    let bytes = held.bytes() + len as usize;
+                    held.set(bytes, || crate::execution::temporary::block_error(len as usize))?;
+                }
+                io(head.start, len).inspect_err(|_| self.release(len))?
+            }
+        };
+        *data = Some(read.clone());
+        Ok(Some(read))
+    }
+
+    fn release(&self, len: u64) {
+        let mut held = self.held.lock();
+        let bytes = held.bytes().saturating_sub(len as usize);
+        let _ = held.set(bytes, String::new);
+    }
+
+    /// The filter `[pos, pos + len)` of read `at`, which is let go once its last filter is taken.
+    fn take(&self, at: usize, pos: u64, len: u64) -> Option<Bytes> {
+        let head = &self.heads[at];
+        let read = self.fetch(at);
+        let taken = read.ok().flatten().map(|read| {
+            let from = (pos - head.start) as usize;
+            read.slice(from..from + len as usize)
+        });
+        if head.left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
+            && head.data.lock().take().is_some()
+            && self.cache.is_none()
+        {
+            self.release(head.end - head.start);
+        }
+        taken
+    }
 }
 
 /// The page index of a file as the reader reads it: the whole of it where it fits one read
@@ -711,6 +841,8 @@ impl PrefetchFile {
             len,
             index: Arc::default(),
             expected: Arc::default(),
+            footer: Arc::default(),
+            blooms: Arc::default(),
         })
     }
 
@@ -727,6 +859,9 @@ impl PrefetchFile {
     pub fn bytes_apart(&self, pos: u64, len: u64) -> Option<Bytes> {
         if pos.checked_add(len)? > self.len {
             return None;
+        }
+        if let Some(bytes) = self.planned_bloom(pos, len) {
+            return Some(bytes);
         }
         let mut heads = self.heads.lock();
         match heads.fetched_bytes(pos, len) {
@@ -808,7 +943,99 @@ impl PrefetchFile {
             len: self.len,
             index: Arc::clone(&self.index),
             expected: Arc::clone(&self.expected),
+            footer: Arc::default(),
+            blooms: Arc::clone(&self.blooms),
         }
+    }
+
+    /// The footer is no longer kept: the file is open.
+    pub fn drop_footer(&self) {
+        *self.footer.lock() = None;
+    }
+
+    /// `TryAttachBloomFilterReadHead`: the bloom filters of the column chunks of leaf `leaf` are read together, those
+    /// that `wanted` gives (offset and length), the first time one of them is asked for.
+    pub fn plan_blooms(
+        &self,
+        leaf: usize,
+        gap: u64,
+        config: &crate::execution::scan_read_ahead::ReadAheadConfig,
+        wanted: impl FnOnce() -> Vec<(u64, u64)>,
+    ) {
+        let mut blooms = self.blooms.lock();
+        blooms
+            .entry(leaf)
+            .or_insert_with(|| self.bloom_plan(gap, config, wanted()));
+    }
+
+    fn bloom_plan(
+        &self,
+        gap: u64,
+        config: &crate::execution::scan_read_ahead::ReadAheadConfig,
+        mut ranges: Vec<(u64, u64)>,
+    ) -> Option<BloomPlan> {
+        ranges.retain(|&(pos, len)| pos > 0 && len > 0 && pos.checked_add(len).is_some_and(|end| end <= self.len));
+        ranges.sort_unstable();
+        ranges.dedup();
+        let memory = crate::execution::temporary::current();
+        let free = memory.pool().max_memory().saturating_sub(memory.pool().used_memory());
+        let budget = GAP_MAX.min(free as u64 / 8);
+        let reads = merge_bloom_reads(&ranges, config.threads, gap, budget);
+        if reads.is_empty() {
+            return None;
+        }
+        let mut counts = vec![0usize; reads.len()];
+        let mut filters = std::collections::HashMap::with_capacity(ranges.len());
+        let mut at = 0;
+        for (pos, len) in ranges {
+            while pos + len > reads[at].1 {
+                at += 1;
+            }
+            counts[at] += 1;
+            filters.insert((pos, len), at);
+        }
+        let source = self.heads.lock();
+        let heads = Arc::new(BloomHeads {
+            heads: reads
+                .iter()
+                .zip(counts)
+                .map(|(&(start, end), count)| BloomHead {
+                    start,
+                    end,
+                    data: Mutex::new(None),
+                    left: count.into(),
+                })
+                .collect(),
+            file: Arc::clone(&self.file),
+            logger: source.logger.clone(),
+            estimator: Arc::clone(&source.estimator),
+            cache: source.cache.clone(),
+            held: Mutex::new(memory.held(pintaildb_common::memory_tag::MemoryTag::ExternalFileCache)),
+        });
+        drop(source);
+        // `FetchBloomFilterGroups`; a read that fails there is tried again by the thread that needs it
+        let executor = (reads.len() > 1 && config.async_threads > 0).then(|| {
+            let executor = crate::execution::scan_read_ahead::TaskExecutor::new(config.async_threads);
+            for at in 0..reads.len() {
+                let heads = Arc::clone(&heads);
+                executor.schedule(Box::new(move || drop(heads.fetch(at))), None);
+            }
+            executor
+        });
+        Some(BloomPlan {
+            heads,
+            filters,
+            executor,
+        })
+    }
+
+    /// The bloom filter `[pos, pos + len)` from the read it was planned in, if it was and was not taken yet.
+    fn planned_bloom(&self, pos: u64, len: u64) -> Option<Bytes> {
+        let (heads, at) = self.blooms.lock().values_mut().flatten().find_map(|plan| {
+            let at = plan.filters.remove(&(pos, len))?;
+            Some((Arc::clone(&plan.heads), at))
+        })?;
+        heads.take(at, pos, len)
     }
 
     /// Has the data pages at these places of the file checked when they are read.
@@ -834,9 +1061,21 @@ impl PrefetchFile {
             return Ok(bytes);
         }
         let len = len.min(self.len.saturating_sub(pos));
-        heads
+        // the footer ends 8 bytes before the end of the file
+        let is_footer = heads.cache.is_none() && pos + len + 8 == self.len;
+        if is_footer
+            && let Some((start, footer)) = &*self.footer.lock()
+            && *start == pos
+        {
+            return Ok(footer.clone());
+        }
+        let bytes = heads
             .read_direct(pos, len)
-            .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))
+            .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+        if is_footer {
+            *self.footer.lock() = Some((pos, bytes.clone()));
+        }
+        Ok(bytes)
     }
 }
 
@@ -953,6 +1192,22 @@ mod tests {
         heads.finalize();
         heads.add(60, 10, true).unwrap();
         assert_eq!(heads.head_count(), 3);
+    }
+
+    #[test]
+    fn bloom_filters_next_to_each_other_are_read_together() {
+        let adjacent: Vec<(u64, u64)> = (0..10).map(|i| (4 + i * 100, 100)).collect();
+        assert_eq!(merge_bloom_reads(&adjacent, 1, 0, GAP_MAX), [(4, 1004)]);
+        // a read for each thread
+        assert_eq!(merge_bloom_reads(&adjacent, 2, 0, GAP_MAX), [(4, 504), (504, 1004)]);
+        assert_eq!(merge_bloom_reads(&adjacent, 16, 0, GAP_MAX).len(), 10);
+        // a gap is read along only within the bytes of the filters, and the accepted gap
+        assert_eq!(merge_bloom_reads(&[(4, 100), (1000, 100)], 1, 4096, GAP_MAX).len(), 2);
+        assert_eq!(merge_bloom_reads(&[(4, 100), (110, 100)], 1, 0, GAP_MAX).len(), 2);
+        // none where they would not fit
+        assert!(merge_bloom_reads(&adjacent, 1, 0, 4095).is_empty());
+        assert!(merge_bloom_reads(&[(4, GAP_MAX), (4 + GAP_MAX, 1)], 1, 0, u64::MAX).is_empty());
+        assert!(merge_bloom_reads(&[], 1, 0, GAP_MAX).is_empty());
     }
 
     #[test]

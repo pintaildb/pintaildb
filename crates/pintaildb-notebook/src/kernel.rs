@@ -65,10 +65,14 @@ enum Item {
     End(Result<(), Error>),
 }
 
-struct Job {
-    sql: String,
-    /// where the items of the run go
-    items: SyncSender<Item>,
+enum Job {
+    Run {
+        sql: String,
+        /// where the items of the run go
+        items: SyncSender<Item>,
+    },
+    /// go on with this connection in place of the one there is; says when that one is closed
+    Connect(Box<Connection>, SyncSender<()>),
 }
 
 /// A result whose rows have not all been read, its query still on the connection.
@@ -218,6 +222,10 @@ struct Turns {
     busy: bool,
     /// the server is stopping: no run gets a turn any more
     closing: bool,
+    /// the session is being restarted: no run gets a turn until it has
+    restarting: bool,
+    /// how often it was: a run that has waited since before the last one doesn't get its turn
+    restarts: u64,
     /// the run on the connection now, by the page's name for it
     current: Option<String>,
     /// the run on the connection is keeping the result before it, and hasn't sent its query yet
@@ -231,7 +239,8 @@ struct Turns {
 
 pub struct Kernel {
     jobs: Mutex<std::sync::mpsc::Sender<Job>>,
-    interrupt: InterruptHandle,
+    /// of the connection the kernel thread has now
+    interrupt: Mutex<InterruptHandle>,
     turns: Mutex<Turns>,
     /// rings when a turn ends or a waiting run is stopped
     turn_ended: Condvar,
@@ -267,7 +276,7 @@ impl Kernel {
         let spill_dir = std::env::temp_dir().join(format!("pintaildb-notebook-{}-{number}", std::process::id()));
         Ok(Kernel {
             jobs: Mutex::new(jobs),
-            interrupt,
+            interrupt: Mutex::new(interrupt),
             turns: Mutex::new(Turns::default()),
             turn_ended: Condvar::new(),
             results: Mutex::new(Results::default()),
@@ -300,7 +309,7 @@ impl Kernel {
         };
         if stopped {
             // the stop interrupted the kept query, or comes too late to: this run's query is not to see it
-            self.interrupt.clear();
+            lock(&self.interrupt).clear();
             return Err(Failure::Sql(Error::new(ErrorKind::Interrupt, "Interrupted!")));
         }
         let id = {
@@ -310,7 +319,7 @@ impl Kernel {
         };
         let (sender, items) = sync_channel(AHEAD);
         lock(&self.jobs)
-            .send(Job {
+            .send(Job::Run {
                 sql: sql.to_string(),
                 items: sender,
             })
@@ -413,7 +422,7 @@ impl Kernel {
 
     /// Stops the query that is running, with an `INTERRUPT` error.
     pub fn cancel(&self) {
-        self.interrupt.interrupt();
+        lock(&self.interrupt).interrupt();
     }
 
     /// Stops the run the page calls `run`: the query, if it is that run's (running, or still giving rows); its
@@ -426,7 +435,7 @@ impl Kernel {
                 // its query isn't sent yet: the stop also cuts the result being kept, which it waits for
                 turns.stopped.insert(run.to_string());
             }
-            self.interrupt.interrupt();
+            lock(&self.interrupt).interrupt();
         } else if turns.waiting.contains(run) {
             turns.stopped.insert(run.to_string());
             self.turn_ended.notify_all();
@@ -436,7 +445,7 @@ impl Kernel {
             .is_some_and(|c| c.run.as_deref() == Some(run))
         {
             // its first page was read, and it is still making rows: closing the result ends the query
-            self.interrupt.interrupt();
+            lock(&self.interrupt).interrupt();
         } else {
             // not here yet, or between two of its statements: its next turn is refused. A stop that comes after
             // its run has ended is never read; the few such are let go now and then.
@@ -473,6 +482,69 @@ impl Kernel {
         lock(&self.turns).closing = true;
         self.turn_ended.notify_all();
         self.cancel();
+        self.close_all();
+    }
+
+    /// Starts the session again on a new connection to `database`, with `setup` run on it first: what the runs so far
+    /// set up is gone (settings, temporary tables and views, an open transaction, which is rolled back). The query
+    /// that is running stops, every result closes, and the runs waiting for a turn fail as if stopped. When the new
+    /// connection can't be made, everything stays as it was.
+    pub fn restart(&self, database: &Database, setup: Option<&str>) -> Result<(), Failure> {
+        // how often to stop the query again: a stop that comes before its query starts may be lost
+        const AGAIN: Duration = Duration::from_millis(50);
+        let mut connection = database.connect().map_err(Failure::Sql)?;
+        if let Some(setup) = setup {
+            connection.query(setup).map_err(Failure::Sql)?;
+        }
+        let interrupt = connection.interrupt_handle();
+        let mut turns = lock(&self.turns);
+        while turns.restarting && !turns.closing {
+            turns = self.turn_ended.wait(turns).unwrap_or_else(|p| p.into_inner());
+        }
+        if turns.closing {
+            return Err(Failure::Stopped);
+        }
+        turns.restarting = true;
+        turns.restarts += 1;
+        // a run of several statements doesn't go on in the new session with those left
+        if let Some(run) = turns.current.clone() {
+            turns.stopped.insert(run);
+        }
+        self.turn_ended.notify_all();
+        while turns.busy {
+            self.cancel();
+            turns = self
+                .turn_ended
+                .wait_timeout(turns, AGAIN)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        turns.busy = true;
+        drop(turns);
+        // from here to its end the turn is the restart's
+        let _turn = Turn { kernel: self };
+        self.close_all();
+        let (closed, done) = sync_channel(1);
+        // fails only when the kernel thread is gone, which drops `closed` too: the wait below then ends
+        let _ = lock(&self.jobs).send(Job::Connect(Box::new(connection), closed));
+        let ended = loop {
+            // a page being read may still hold the old query
+            self.cancel();
+            match done.recv_timeout(AGAIN) {
+                Ok(()) => {
+                    *lock(&self.interrupt) = interrupt;
+                    break Ok(());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err(Failure::Stopped),
+            }
+        };
+        lock(&self.turns).restarting = false;
+        ended
+    }
+
+    /// Closes every result, the open one and those kept.
+    fn close_all(&self) {
         self.close_open();
         let kept: Vec<Kept> = {
             let mut results = lock(&self.results);
@@ -499,7 +571,17 @@ impl Kernel {
         if let Some(run) = run {
             turns.waiting.insert(run.to_string());
         }
+        let restarts = turns.restarts;
         loop {
+            if turns.restarts != restarts {
+                if let Some(run) = run {
+                    turns.waiting.remove(run);
+                }
+                return Err(Failure::Sql(Error::new(
+                    ErrorKind::Interrupt,
+                    "The session was restarted",
+                )));
+            }
             if turns.closing {
                 if let Some(run) = run {
                     turns.waiting.remove(run);
@@ -512,7 +594,7 @@ impl Kernel {
                 turns.waiting.remove(run);
                 return Err(Failure::Sql(Error::new(ErrorKind::Interrupt, "Interrupted!")));
             }
-            if !turns.busy {
+            if !turns.busy && !turns.restarting {
                 break;
             }
             turns = self.turn_ended.wait(turns).unwrap_or_else(|p| p.into_inner());
@@ -897,14 +979,23 @@ impl Drop for Turn<'_> {
 /// The kernel thread: runs each job's SQL and sends its items, until the server drops the job sender.
 fn serve_jobs(mut connection: Connection, jobs: Receiver<Job>) {
     for job in jobs {
+        let (sql, items) = match job {
+            Job::Run { sql, items } => (sql, items),
+            Job::Connect(new, closed) => {
+                // the old one closes here, and what it hadn't committed is rolled back
+                connection = *new;
+                let _ = closed.send(());
+                continue;
+            }
+        };
         // the schema the rows are made in, and the one the page gets
         let mut columns: Option<(SchemaRef, SchemaRef, Vec<pintaildb::LogicalType>)> = None;
-        let result = connection.query_stream(&job.sql, |item| {
+        let result = connection.query_stream(&sql, |item| {
             match item {
                 StreamItem::Columns { names, types } => {
                     let made = Arc::new(pintaildb::arrow_schema_of(&names, &types));
                     let schema = Arc::new(typed_schema(&made, &types));
-                    send(&job.items, Item::Columns(schema.clone()))?;
+                    send(&items, Item::Columns(schema.clone()))?;
                     columns = Some((made, schema, types));
                 }
                 StreamItem::Chunk(mut chunk) => {
@@ -917,13 +1008,13 @@ fn serve_jobs(mut connection: Connection, jobs: Receiver<Job>) {
                     } else {
                         pintaildb::chunk_batch(&mut chunk, schema, types)?
                     };
-                    send(&job.items, Item::Batch(batch))?;
+                    send(&items, Item::Batch(batch))?;
                 }
             }
             Ok(())
         });
         // the reader may be gone (the result was closed), and then nobody waits for the end
-        let _ = job.items.send(Item::End(result));
+        let _ = items.send(Item::End(result));
     }
 }
 
@@ -1049,6 +1140,62 @@ mod tests {
         assert_eq!(read_to_end(&kernel, first.id, read).ok(), Some(100000));
         assert_eq!(kernel.kept_bytes(), (0, 0));
         assert!(matches!(kernel.page(first.id, 10), Err(Failure::Gone)));
+    }
+
+    #[test]
+    fn a_restart_forgets_the_session_and_keeps_the_database() {
+        let (db, kernel) = kernel(Limits::default());
+        ok(kernel.run("CREATE TABLE kept AS SELECT 1::BIGINT AS a", 10));
+        ok(kernel.run("CREATE TEMP TABLE gone AS SELECT 1::BIGINT AS a", 10));
+        ok(kernel.run("BEGIN", 10));
+        ok(kernel.run("INSERT INTO kept VALUES (2)", 10));
+        let kept = ok(kernel.run("SELECT range FROM range(100000)", 10));
+        let open = ok(kernel.run("SELECT range FROM range(100000)", 10));
+        assert!(kernel.restart(&db, Some("SET VARIABLE v = 7::BIGINT")).is_ok());
+        assert_eq!(kernel.kept_bytes(), (0, 0));
+        for id in [kept.id, open.id] {
+            assert!(matches!(kernel.page(id, 10), Err(Failure::Gone)));
+        }
+        assert!(matches!(kernel.run("FROM gone", 10), Err(Failure::Sql(_))));
+        // the INSERT wasn't committed; the setup ran; results go on being numbered
+        let now = ok(kernel.run("SELECT count(*) + getvariable('v') FROM kept", 10));
+        assert_eq!(values(&now), [8]);
+        assert!(now.id > open.id);
+        // a session that can't be made leaves the one there is
+        ok(kernel.run("SET VARIABLE v = 1::BIGINT", 10));
+        assert!(kernel.restart(&db, Some("no SQL")).is_err());
+        assert_eq!(values(&ok(kernel.run("SELECT getvariable('v')", 10))), [1]);
+    }
+
+    #[test]
+    fn a_restart_stops_what_runs_and_what_waits() {
+        const LONG: &str = "SELECT count(*) FROM range(100000000000) a, range(1000) b";
+        let (db, kernel) = kernel(Limits::default());
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| kernel.run_as(LONG, 10, Some("a")));
+            while lock(&kernel.turns).current.is_none() {
+                std::thread::yield_now();
+            }
+            let waiting = scope.spawn(|| kernel.run_as("SELECT 1::BIGINT", 10, Some("b")));
+            while !lock(&kernel.turns).waiting.contains("b") {
+                std::thread::yield_now();
+            }
+            // two at once: one after the other
+            let other = scope.spawn(|| kernel.restart(&db, None));
+            assert!(kernel.restart(&db, None).is_ok());
+            assert!(other.join().unwrap().is_ok());
+            for stopped in [running, waiting] {
+                assert!(matches!(
+                    stopped.join().unwrap(),
+                    Err(Failure::Sql(e)) if e.kind == ErrorKind::Interrupt
+                ));
+            }
+        });
+        // the rest of a run of several statements doesn't go on, any other run does
+        assert!(matches!(kernel.run_as("SELECT 1", 10, Some("a")), Err(Failure::Sql(_))));
+        assert_eq!(values(&ok(kernel.run_as("SELECT 5::BIGINT", 10, Some("c")))), [5]);
+        kernel.stop();
+        assert!(matches!(kernel.restart(&db, None), Err(Failure::Stopped)));
     }
 
     #[test]
