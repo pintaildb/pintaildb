@@ -153,8 +153,16 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
   machine are neither used nor shown. So statements read remote files anonymously, where `enable_external_access` lets them
   read any. `Server::database` calls `Database::refuse_client_credentials` (`pintaildb-main/src/client_credentials.rs`)
   on each database it opens; the engine knows nothing of the server. The file systems learn of it from
-  `FileOpener::takes_credentials`. Whether the configuration should also give statements credentials, and for which
-  buckets and users, is open (§7, question 6).
+  `FileOpener::takes_credentials`.
+- Credentials of the configuration, for statements (decided 2026-12-20, done in phase 850): for the folders that
+  `[[remote_files]]` lists (`paths`, `databases`), none by default. The right is a database's, not a user's: whoever may
+  open the database could read there what another user of it loaded, and its caches are shared. `Server::database` gives
+  each folder to `Database::grant_remote_files` (`pintaildb-main/src/remote_grants.rs`). `VirtualFileSystem` asks the
+  statement's opener about every path (`FileOpener::granted`); a path under a granted folder is read with an opener
+  that has the server's settings and keys, and of the client's settings only those that say how often and how much is
+  asked. A client could otherwise send a bearer or session token to a server of its own (`s3_endpoint`, `http_proxy`,
+  `ca_cert_file`) or show it in its log. Writes are refused there, and so are paths with `.` or `..`. With
+  `enable_external_access` off, the folders are the database's `allowed_directories`.
 - Remote reads in SQL: allowed, as `enable_external_access` decides; a
   `[limits] allow_remote_paths` (default true) turns remote reads off for a server that should only serve its
   own databases.
@@ -1238,5 +1246,5 @@ needed first: the trait sits in `pintaildb-common`, below every module that uses
    `remote_block_cache_directory` names a folder, for database blocks only, at most `remote_block_cache_max_size`
    (10 GB by default).
 6. Should credentials of the server's configuration also serve statements (`SELECT ... FROM 's3://bucket/...'`), and for
-   which buckets, databases and users? Whoever may run such a statement reads what the server's keys read. Since phase 848
-   none do, so statements, and the workers of a cluster, read public files only.
+   which buckets, databases and users? Settled on 2026-12-20: yes, for chosen folders. `[[remote_files]]` lists them and the
+   databases whose statements may read them (phase 850, §4.4).
