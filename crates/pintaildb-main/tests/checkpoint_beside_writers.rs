@@ -18,8 +18,11 @@ const SETTINGS: &str = "SET checkpoint_threshold='1TB'; PRAGMA disable_checkpoin
 /// How long each commit waits before its entry in the log, so that a checkpoint that can come between does.
 const PAUSE: u64 = 30;
 
-/// Enough rows for an append to write a row group ahead of its commit, with a block left open.
+/// More than a row group.
 const ROWS: usize = 150_000;
+
+/// More than five row groups, which an append writes to blocks before its commit, with a block left open.
+const MANY_ROWS: usize = 700_000;
 
 fn file(name: &str) -> PathBuf {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("checkpoint_beside_{name}.db"));
@@ -505,5 +508,60 @@ fn interrupted_after_a_change() {
             assert_eq!(texts(&db, &sql), ["20000"], "{name}, round {round}");
         }
         assert!(interrupted > 0, "{name}: no query was interrupted");
+    }
+}
+
+/// One CHECKPOINT that waits while a commit still has to write its log, and the file opened again with no other
+/// checkpoint after it, which would put right what the first got wrong: the rows of an append left a block open, whose
+/// place in the file is not known before the log is written.
+#[test]
+fn one_checkpoint_between_a_change_and_its_log() {
+    let insert = "INSERT INTO t SELECT * FROM range({rows}, 2 * {rows})";
+    let changes = [
+        ("insert", insert.to_string()),
+        (
+            "transaction",
+            format!("BEGIN; {insert}; DELETE FROM t WHERE i % 5 = 0; COMMIT"),
+        ),
+        (
+            "new_table",
+            "CREATE TABLE u AS SELECT * FROM range({rows}) r(i)".to_string(),
+        ),
+        (
+            "merge",
+            "MERGE INTO t USING (FROM range({rows}, 2 * {rows}) r(i)) r USING (i) WHEN NOT MATCHED THEN INSERT"
+                .to_string(),
+        ),
+    ];
+    for (name, change) in changes {
+        for round in 0..2 {
+            let path = file(&format!("one_{name}_{round}"));
+            let db = DatabaseInstance::open_file(&path, false).unwrap();
+            let setup = "CREATE TABLE t(i BIGINT); INSERT INTO t SELECT * FROM range({rows}); CHECKPOINT";
+            let rows = MANY_ROWS.to_string();
+            run_all(&db, &[SETTINGS.to_string(), setup.replace("{rows}", &rows)]);
+            db.pause_before_log(400);
+            std::thread::scope(|scope| {
+                let change = scope.spawn(|| run_all(&db, &[change.replace("{rows}", &rows)]));
+                // the change holds the lock by now, or is in the pause before its log
+                std::thread::sleep(Duration::from_millis(30));
+                let mut connection = ClientContext::new(db.clone());
+                while let Err(error) = connection.query("CHECKPOINT") {
+                    assert_eq!(error.kind, ErrorKind::Transaction, "{name}: {error}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                change.join().unwrap();
+            });
+            let mut checks = vec![SUMS];
+            if name == "new_table" {
+                checks.push("SELECT count(*), sum(i), min(i), max(i) FROM u");
+            }
+            let expected: Vec<_> = checks.iter().map(|sql| texts(&db, sql)).collect();
+            drop(db);
+            let db = DatabaseInstance::open_file(&path, false).unwrap();
+            for (sql, expected) in checks.iter().zip(&expected) {
+                assert_eq!(&texts(&db, sql), expected, "{name}, round {round}, opened again: {sql}");
+            }
+        }
     }
 }
