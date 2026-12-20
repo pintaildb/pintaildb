@@ -8,6 +8,7 @@ use pintaildb_notebook::server::Server;
 use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// A notebook being served on this machine. It goes on until `stop()`, the page's own Stop or the end of the
 /// program, also when nothing refers to this object any more.
@@ -53,7 +54,7 @@ impl PyNotebook {
     /// Whether the notebook is still being served.
     #[getter]
     fn running(&self) -> bool {
-        !self.server.wait(std::time::Duration::ZERO)
+        !self.server.wait(Duration::ZERO)
     }
 
     /// Stops the notebook and the queries it runs. Stopping twice does nothing.
