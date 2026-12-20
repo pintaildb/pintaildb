@@ -174,10 +174,10 @@
   also where the columns are stored as differences (ids that rise, for example) or as runs of equal values (sorted
   ones), or have NULLs. It
   starts with the second run or so of a query, once its GPU code is compiled in the background. TPC-H at scale 10 with
-  8 threads: Q1 125 ms to 26, Q6 about twice as fast. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
-  'off'` turns it off. Groups can be of many values: sums by 2 million parts are 6 to 8 times as fast, by a date and
+  8 threads: Q1 105 ms to 24, Q6 16 ms to 12. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
+  'off'` turns it off. Groups can be of many values: sums by 2 million parts are about 3 times as fast, by a date and
   a line number 4 times. Keys of wide ranges, such as sparse `BIGINT` ids or two ids together, go into a hash table on the
-  GPU: sums by part and supplier (8 million groups) are about 4 times as fast. Filters can be on strings of few different
+  GPU: sums by part and supplier (8 million groups) are twice as fast. Filters can be on strings of few different
   values (`=`, `IN`, `LIKE` and others), booleans, enums and times. Groups can be by a part of the calendar or the clock:
   `date_trunc` from the year to the second, and `year`, `quarter`, `month`, weekday, `hour` and `minute`.
   Aggregates can have a `FILTER`, or a `CASE` in what they add up.

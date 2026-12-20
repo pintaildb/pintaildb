@@ -1098,3 +1098,56 @@ phase, and in files that read from the internet, which did not answer in time.
 On the box clippy is clean and the GPU tests pass on all three devices; nothing was timed there.
 
 **Left:** `day`, `dayofyear`, `week` and `decade`, and conditions on parts that the optimizer does not turn into ranges.
+
+### 12.17 With main's faster CPU code (2026-12-20, phase 849)
+
+Main at 7a7e465d is merged in: 13 phases, among them 783, 800 to 812 and 834 (GROUP BY), 824 (streams) and 847 (`date_trunc` of dates).
+
+**Snapshots.** Since phase 824 others can change a table while a SELECT streams its result, and the query reads on from a copy of the catalog.
+The GPU scan held the database's table. That gave wrong sums in one case: a correlated subquery that stays an expression plans and runs again
+while rows are read, and added up rows changed since. The scan now has a `ScannedTable`, as the CPU's has.
+`gpu_reads_what_its_query_does_beside_others` has 32 such subqueries run on the GPU, and fails without this.
+
+Milliseconds with 8 threads, medians of 6 runs, `lineitem` at SF10 (60M rows) or a table of 30M timestamps (load 4 to 6). "CPU before" is from
+the sections above, on other days. All results are the same in all modes; the sum of 2,000,000 averages differs in its last digits with the order
+of adding, while a hash of the averages themselves is the same.
+
+| Query | CPU before | CPU now | GPU | CPU now / GPU | `auto` |
+|---|---|---|---|---|---|
+| 2,526 dates, 1 sum | 16 | 15 | 44 | 0.3 | CPU, 17 |
+| 2,526 dates, 4 sums and a count | 56 | 54 | 96 | 0.6 | CPU, 54 |
+| date, flag and status, 4 sums and a count | 266 | 240 | 105 | 2.3 | GPU, 109 |
+| date and line number, 1 sum | 164 | 148 | 42 | 3.5 | GPU, 44 |
+| 100,000 suppliers, 1 sum | 35 | 31 | 46 | 0.7 | GPU, 52 |
+| 100,000 suppliers, 4 sums and a count | 271 | 100 | 116 | 0.9 | GPU, 125 |
+| 2,000,000 parts, 1 sum | 399 | 153 | 53 | 2.9 | GPU, 57 |
+| 2,000,000 parts, 4 sums and a count | 850 | 373 | 131 | 2.8 | GPU, 134 |
+| 2,000,000 parts, `avg`, `min` and `max` | 894 | 344 | 100 | 3.4 | GPU, 101 |
+| 15,000,000 orders, 1 sum | 120 | 94 | 109 | 0.9 | CPU, 94 |
+| part and supplier (8M), 1 sum | 880 | 427 | 218 | 2.0 | GPU, 218 |
+| part and supplier, 4 sums and a count | 3,603 | 780 | 932 | 0.8 | GPU, 959 |
+| part and supplier, of a year | 142 | 148 | 172 | 0.9 | GPU, 172 |
+| Q1 |  | 105 | 24 | 4.4 | GPU, 25 |
+| Q6 |  | 16 | 12 | 1.3 | GPU, 16 |
+| revenue by month | 1,362 | 148 | 14 | 11.0 | GPU, 14 |
+| by year | 130 | 60 | 12 | 5.0 | GPU, 12 |
+| by week | 1,134 | 129 | 15 | 8.6 | GPU, 16 |
+| by year, month and ship mode | 354 | 231 | 23 | 10.0 | GPU, 24 |
+| 100,000 suppliers, 3 sums with `FILTER` |  | 104 | 70 | 1.5 | GPU, 75 |
+| share of two ship modes (`CASE`) |  | 91 | 12 | 7.9 | GPU, 11 |
+| timestamps by month | 310 | 134 | 9 | 14.9 | GPU, 10 |
+| timestamps by hour |  | 71 | 22 | 3.2 | GPU, 24 |
+| timestamps by minute (1M) |  | 136 | 27 | 5.0 | GPU, 30 |
+| timestamps by hour of the day | 32 | 30 | 11 | 2.7 | GPU, 11 |
+| timestamps by weekday and hour | 124 | 96 | 12 | 8.0 | GPU, 13 |
+
+The GPU's times are what they were. The CPU's GROUP BY of many groups is 2 to 5 times as fast as before, and `date_trunc` of dates about 9 times,
+so the GPU gains less there: 2 to 3.4 times for millions of groups, and nothing for part and supplier with 4 sums. Its best cases are now groups
+by the calendar and few groups.
+
+**`auto` now takes the slower one in four rows:** 100,000 suppliers with 1 sum (52 ms for 31) and with 4 (125 for 100), part and supplier with
+4 sums (959 for 780) and of a year (172 for 148). Its limits are from before the CPU's new GROUP BY. They stay for now, as phase 841, which is not
+in main yet, changes that code again: the rows with many groups are to be timed again after it, and the limits set by that.
+
+**Checks.** On the laptop clippy and the Metal tests pass, and the corpus, with the GPU forced and off, has no file that fails and did not before this merge.
+On the box clippy is clean and the Vulkan tests pass on all three devices, with a first form of the new test that did not reach the GPU late; its final form ran on the laptop only.
