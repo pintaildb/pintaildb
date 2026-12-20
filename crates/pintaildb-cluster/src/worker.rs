@@ -17,7 +17,9 @@ use pintaildb_common::interrupt::{InterruptHandle, InterruptState};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_core::execution::exchange::forced::forced_encoding;
 use pintaildb_core::execution::exchange::workers::Worker;
-use pintaildb_core::execution::exchange::{ExchangeId, ExchangeSpec, ExchangeTransport, InMemoryTransport, is_echo};
+use pintaildb_core::execution::exchange::{
+    ExchangeId, ExchangeSpec, ExchangeTransport, FRAME_TARGET_BYTES, FrameEncoding, InMemoryTransport, is_echo,
+};
 use pintaildb_core::execution::file_system::{StatementFiles, with_file_system};
 use pintaildb_httpfs::GrantedFiles;
 use pintaildb_main::{ClientContext, DatabaseInstance};
@@ -349,7 +351,10 @@ impl Answers for WorkerAnswers {
 impl Shared {
     /// Opens the exchanges that `run` writes.
     fn open(&self, run: &Run) -> Result<Running> {
-        let written: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::encoded(forced_encoding()));
+        let written: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::encoded(FrameEncoding {
+            target_bytes: FRAME_TARGET_BYTES,
+            ..forced_encoding()
+        }));
         let outputs: Vec<(ExchangeId, ExchangeSpec)> = run
             .outputs
             .iter()

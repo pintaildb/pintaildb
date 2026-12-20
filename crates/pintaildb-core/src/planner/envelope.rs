@@ -114,7 +114,7 @@ pub struct SessionSettings {
     pub time_zone: Option<String>,
     pub calendar: String,
     pub disable_timestamptz_casts: bool,
-    /// the most threads a copy of a fragment runs on (`threads` of the session); 0 for no limit
+    /// the most threads a copy of a fragment runs on, where the session lowered `threads`; 0 for all the worker has
     pub threads: usize,
 }
 

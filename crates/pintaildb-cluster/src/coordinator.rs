@@ -125,6 +125,7 @@ struct Member {
     /// whether it surely runs on this machine: it is called at a loopback address
     here: bool,
     directory: PathBuf,
+    threads: usize,
     heard: Instant,
 }
 
@@ -205,7 +206,7 @@ impl Cluster {
     }
 
     /// Lets the cost model send queries to the workers, with `profile` for what each is like and how long a query
-    /// should take; its `nodes` are the workers there are when a query is planned. Without a profile, as at first,
+    /// should take; its `nodes` and `threads` are those of the workers there are when a query is planned. Without a profile, as at first,
     /// only the test modes of the distributed planner send them any.
     pub fn set_profile(&self, profile: Option<ClusterProfile>) {
         *self.profile.lock() = profile;
@@ -623,8 +624,12 @@ impl Workers for Cluster {
     fn profile(&self) -> Option<ClusterProfile> {
         let profile = (*self.profile.lock())?;
         // one worker would only do what this process can
-        let nodes = self.worker_count();
-        (nodes > 1).then_some(ClusterProfile { nodes, ..profile })
+        let members = self.members.alive();
+        (members.len() > 1).then(|| ClusterProfile {
+            nodes: members.len(),
+            threads: members.values().map(|member| member.threads).min().unwrap_or(1),
+            ..profile
+        })
     }
 
     fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
@@ -737,6 +742,7 @@ impl CoordinatorAnswers {
             peer,
             here: address.ip().is_loopback(),
             directory: register.directory.into(),
+            threads: register.threads.max(1) as usize,
             heard: Instant::now(),
         };
         tracing::info!("a worker registered: {address}, {} threads", register.threads);

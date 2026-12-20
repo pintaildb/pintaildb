@@ -132,6 +132,13 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn morsel_unit(&self, _state: &SharedSourceState) -> Option<usize> {
         None
     }
+    /// [`Self::parallel_source`] of share `share` of `shares`, for a source that can be split but hands its morsels out
+    /// in turn, so that [`Self::morsel_unit`] cannot say which are whose. `None` where it cannot be split; every share
+    /// has to decide that the same way, in whatever process and on however many threads it runs, so what could turn
+    /// out otherwise elsewhere (a file that cannot be read) is an error.
+    fn share_source(&self, _share: usize, _shares: usize) -> Result<Option<(SharedSourceState, usize)>> {
+        Ok(None)
+    }
     /// Morsel `index` of [`Self::parallel_source`]; `None` if it has no rows left.
     fn parallel_chunk(&self, _state: &SharedSourceState, _index: usize) -> Result<Option<DataChunk>> {
         unreachable!("{} is not a parallel source", self.name())

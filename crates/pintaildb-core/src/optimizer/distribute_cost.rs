@@ -6,17 +6,19 @@
 //!
 //! `time(N) = scan ÷ scan rate + rows ÷ CPU rate + exchanged bytes ÷ (N × network rate) + overhead`
 //!
-//! where what runs split (below a split scan or a hash, round-robin or broadcast exchange) takes `1 ÷ N` of its scan
-//! and `1 ÷ (N × 0.95)` of its rows, and what runs in one place all of it. A hash, round-robin or gather exchange sends
+//! with the rates of a thread times the threads of a node. What runs split (below a split scan or a hash, round-robin
+//! or broadcast exchange) takes `0.2 + 0.8 ÷ N` of its scan and rows, and what runs in one place all of it. A hash, round-robin or gather exchange sends
 //! `(N − 1) ÷ N` of its bytes over the network, a broadcast `N − 1` copies. `cost(N) = N × price × time(N)`.
 //!
 //! A query stays on one node when that meets the latency target and its largest hash table or sort fits in a node's
 //! memory. Otherwise it takes the smallest N that meets both; failing that, from the smallest N where the memory fits
 //! it adds nodes, one or several at once, while they still speed it up by at least `alpha` each.
 //!
-//! The default rates are guesses, not measurements: no cluster runs yet (phase 4). Until then it is on only where a
-//! test or `PINTAILDB_COST_MODEL` asks for it, where "nodes" are the copies of each fragment in one process, and where
-//! a connection's workers come with a profile (`Workers::profile`), as those of a server's cluster do.
+//! The default rates were fitted to TPC-H at scale factors 0.3 and 1 on up to 5 worker processes of 2 threads, on one
+//! machine (phase 779, `tools/cluster_rates.py`); the network's is an assumption, as is that a scan from an object
+//! store is as fast. The model is on where a connection's workers come with a profile (`Workers::profile`), as those of
+//! a server's cluster do, and where a test or `PINTAILDB_COST_MODEL` asks for it: there "nodes" are the copies of each
+//! fragment in one process.
 
 use super::distribute::{BROADCAST_CAP_BYTES, JoinStrategy, distribute_with, estimated_bytes};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind as K};
@@ -27,17 +29,23 @@ use std::sync::OnceLock;
 /// separated by commas ([`ClusterProfile::parse`]); an empty value takes the defaults.
 pub const COST_MODEL_VARIABLE: &str = "PINTAILDB_COST_MODEL";
 
-/// The share of a node's CPU rate a split part of the plan gets on each node (Amdahl's losses, §1.1).
-const PARALLEL_EFFICIENCY: f64 = 0.95;
+/// The share of what runs split that more nodes don't make faster (Amdahl's losses, §1.1): split plans go without the
+/// filters that joins give their probe sides, their rows are encoded and decoded, and shares are uneven.
+const SERIAL_SHARE: f64 = 0.2;
 
-/// What the nodes a query may run on are like. The defaults are guesses until a cluster runs (phase 4).
+/// What the nodes a query may run on are like.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClusterProfile {
     /// the most nodes a query may take (`nodes`)
     pub nodes: usize,
-    /// the bytes a node scans in a second, on all its cores (`scan_mbps`, in MB/s)
+    /// the threads of each node (`threads`); with several nodes, of the one with the fewest, as a run ends with its
+    /// slowest part
+    pub threads: usize,
+    /// the threads of this process, which a query on one node runs on (`threads_here`)
+    pub threads_here: usize,
+    /// the bytes a thread scans in a second (`scan_mbps`, in MB/s)
     pub scan_bytes_per_second: f64,
-    /// the rows a node's operators take in, in a second (`cpu_mrows`, in millions)
+    /// the rows a thread's operators take in, in a second (`cpu_mrows`, in millions)
     pub rows_per_second: f64,
     /// the bytes a node sends or receives in a second (`net_mbps`, in MB/s)
     pub network_bytes_per_second: f64,
@@ -57,12 +65,14 @@ impl Default for ClusterProfile {
     fn default() -> Self {
         Self {
             nodes: 8,
-            scan_bytes_per_second: 4e9,
-            rows_per_second: 200e6,
+            threads: 8,
+            threads_here: 8,
+            scan_bytes_per_second: 1e9,
+            rows_per_second: 40e6,
             // 10 Gbit/s
             network_bytes_per_second: 1.25e9,
             memory_bytes: 16e9,
-            overhead_seconds: 0.01,
+            overhead_seconds: 0.002,
             target_seconds: 1.0,
             alpha: 0.1,
             price_per_hour: 1.0,
@@ -80,6 +90,8 @@ impl ClusterProfile {
             let value: f64 = value.trim().parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0)?;
             match key.trim() {
                 "nodes" if value >= 1.0 => profile.nodes = value as usize,
+                "threads" if value >= 1.0 => profile.threads = value as usize,
+                "threads_here" if value >= 1.0 => profile.threads_here = value as usize,
                 "scan_mbps" if value > 0.0 => profile.scan_bytes_per_second = value * 1e6,
                 "cpu_mrows" if value > 0.0 => profile.rows_per_second = value * 1e6,
                 "net_mbps" if value > 0.0 => profile.network_bytes_per_second = value * 1e6,
@@ -159,6 +171,8 @@ pub struct Estimate {
     pub memory_bytes: f64,
     /// the bytes the exchanges send over the network
     pub exchanged_bytes: f64,
+    /// what the time is made of, which the `cluster_rates` example fits the rates to
+    pub work: Work,
 }
 
 /// The cost model's choice for a plan.
@@ -244,10 +258,18 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
     let mut work = Work::default();
     walk(plan, nodes as f64, false, &mut work);
     let n = nodes as f64;
-    let mut seconds = work.serial_scan / profile.scan_bytes_per_second
-        + work.split_scan / (n * profile.scan_bytes_per_second)
-        + work.serial_rows / profile.rows_per_second
-        + work.split_rows / (n * profile.rows_per_second * if nodes > 1 { PARALLEL_EFFICIENCY } else { 1.0 });
+    let threads = if nodes > 1 {
+        profile.threads
+    } else {
+        profile.threads_here
+    } as f64;
+    let (scan, cpu) = (
+        profile.scan_bytes_per_second * threads,
+        profile.rows_per_second * threads,
+    );
+    let split = SERIAL_SHARE + (1.0 - SERIAL_SHARE) / n;
+    let mut seconds =
+        (work.serial_scan + split * work.split_scan) / scan + (work.serial_rows + split * work.split_rows) / cpu;
     if nodes > 1 {
         seconds += work.exchanged / (n * profile.network_bytes_per_second) + profile.overhead_seconds;
     }
@@ -257,17 +279,20 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
         cost: n * profile.price_per_hour * seconds / 3600.0,
         memory_bytes: work.memory,
         exchanged_bytes: work.exchanged,
+        work,
     }
 }
 
-#[derive(Debug, Default)]
-struct Work {
-    serial_scan: f64,
-    split_scan: f64,
-    serial_rows: f64,
-    split_rows: f64,
-    exchanged: f64,
-    memory: f64,
+/// What a plan has to do: the bytes its scans read and the rows its operators take, in one place (`serial`) and split
+/// over the nodes, the bytes sent, and the most memory a node holds at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Work {
+    pub serial_scan: f64,
+    pub split_scan: f64,
+    pub serial_rows: f64,
+    pub split_rows: f64,
+    pub exchanged: f64,
+    pub memory: f64,
 }
 
 fn rows(op: &LogicalOperator) -> f64 {
@@ -287,7 +312,11 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> 
         K::Exchange { partitioning, .. } => {
             let bytes = op.children.first().map_or(0, estimated_bytes) as f64;
             let (sent, split) = match partitioning {
-                ExchangePartitioning::Broadcast => (bytes * (nodes - 1.0), true),
+                ExchangePartitioning::Broadcast => {
+                    // every node takes in all of its rows, not its share
+                    work.split_rows += op.children.first().map_or(0.0, rows) * nodes;
+                    (bytes * (nodes - 1.0), true)
+                }
                 ExchangePartitioning::Gather => (bytes * (nodes - 1.0) / nodes, false),
                 ExchangePartitioning::Hash(_) | ExchangePartitioning::RoundRobin => {
                     (bytes * (nodes - 1.0) / nodes, true)
@@ -353,6 +382,7 @@ mod tests {
             cost: 0.0,
             memory_bytes,
             exchanged_bytes: 0.0,
+            work: Work::default(),
         }
     }
 
