@@ -47,6 +47,14 @@ fn divided(x: u64, by: u64, inverse: u64) -> u64 {
     let q = less + select(0lu, 1lu, n - less * by >= by);
     return select(q, ~q, below);
 }
+fn month_of(days: u64) -> u64 {
+    let z = u32(days & 0xfffffffflu) + 719468u;
+    let era = z / 146097u;
+    let day = z - era * 146097u;
+    let year = (day - day / 1460u + day / 36524u - day / 146096u) / 365u;
+    let of_year = day - (365u * year + year / 4u - year / 100u);
+    return u64((era * 400u + year) * 12u + (5u * of_year + 2u) / 153u + 2u);
+}
 fn narrow(t: Tile, i: u32) -> u64 {
     let at = t.first + i * t.bits; let shift = at & 31u; let p = (t.at >> 2u) + (at >> 5u);
     var x = u64(buffers[t.buffer].w[p]);
@@ -97,6 +105,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                 *constants += 2;
                 format!("divided({}, k[{}], k[{}])", pop()?, *constants - 2, *constants - 1)
             }
+            Op::Month => format!("month_of({})", pop()?),
             Op::Select => {
                 let (chosen, then, otherwise) = (pop()?, pop()?, pop()?);
                 format!("select({otherwise}, {then}, {chosen} != 0lu)")
@@ -116,7 +125,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Ne => truth(format!("{a} != {b}")),
                     Op::And => truth(format!("({a} != 0lu) & ({b} != 0lu)")),
                     Op::Or => truth(format!("({a} != 0lu) | ({b} != 0lu)")),
-                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) | Op::Select => {
+                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) | Op::Month | Op::Select => {
                         unreachable!("handled above")
                     }
                 }

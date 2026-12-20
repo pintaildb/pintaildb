@@ -108,6 +108,17 @@ pub struct Column {
     pub source: Source,
 }
 
+/// The month of the day `days` after 1970-01-01, counted from January of the year 0, as the kernels compute it: in 32 bits,
+/// which wrap for days far outside the years 1 to 9999. Years start in March here, so that the leap day is their last.
+pub fn month_of(days: i64) -> i64 {
+    let z = (days as u32).wrapping_add(719_468);
+    let era = z / 146_097;
+    let day = z - era * 146_097;
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    i64::from((era * 400 + year) * 12 + (5 * of_year + 2) / 153 + 2)
+}
+
 /// A step of a program: it pops its operands and pushes its result. Comparisons push 0 or 1; `And`, `Or` and `Not`
 /// take any value other than 0 as true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -131,6 +142,9 @@ pub enum Op {
     DivBy(i64),
     /// of three operands, the second where the last is not 0, else the first (only in a [`crate::scan::ScanQuery`])
     Select,
+    /// of a day, counted from 1970-01-01, its month, counted from January of the year 0 ([`month_of`]); only in a
+    /// [`crate::scan::ScanQuery`], and only right for the days the calendar's years 1 to 9999 have
+    Month,
 }
 
 impl Op {
@@ -153,6 +167,7 @@ impl Op {
             Op::Not => 15,
             Op::DivBy(_) => 16,
             Op::Select => 17,
+            Op::Month => 18,
         }
     }
 
@@ -160,7 +175,7 @@ impl Op {
     fn pops(self) -> usize {
         match self {
             Op::Column(_) | Op::Constant(_) => 0,
-            Op::Neg | Op::Not | Op::DivBy(_) => 1,
+            Op::Neg | Op::Not | Op::DivBy(_) | Op::Month => 1,
             Op::Select => 3,
             _ => 2,
         }
@@ -210,6 +225,7 @@ impl Program {
                 Op::Neg => stack.pop().unwrap_or(0).wrapping_neg(),
                 Op::Not => i64::from(stack.pop().unwrap_or(0) == 0),
                 Op::DivBy(by) => stack.pop().unwrap_or(0).checked_div_euclid(by).unwrap_or(0),
+                Op::Month => month_of(stack.pop().unwrap_or(0)),
                 Op::Select => {
                     let mut pop = || stack.pop().unwrap_or(0);
                     let (chosen, then, otherwise) = (pop(), pop(), pop());

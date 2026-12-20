@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::types::{
-    DatePart, LogicalType, LogicalTypeId, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SEC,
+    Date, DatePart, LogicalType, LogicalTypeId, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SEC,
     PhysicalType,
 };
 use pintaildb_common::value::Value;
@@ -142,13 +142,12 @@ struct Input {
 /// A group column.
 #[derive(Debug, Clone)]
 enum Key {
-    /// integers from `min`, of this many, and after them NULL if there can be one; they are the group's values divided by
-    /// `step`
+    /// integers from `min`, of this many, and after them NULL if there can be one
     Range {
         min: i128,
         count: u64,
         nullable: bool,
-        step: i64,
+        shown: Shown,
     },
     /// the values of the lookup at this place of [`PhysicalGpuScan::inputs`]
     Entries(usize),
@@ -835,66 +834,201 @@ fn key_range(expr: &BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Optio
     Some((i128::from(least) - from, count))
 }
 
-/// Timestamps grouped by the day, hour, minute or second they are in.
-struct Truncated<'a> {
+/// What the number of a group stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// the number times `by`, and `from` more
+    Steps { by: i64, from: i64 },
+    /// the first day of a month: the number times `months` is how many months that is after January of the year 0, and
+    /// `unit` what a day is: 1 in a `DATE`, its microseconds in a `TIMESTAMP`
+    Months { months: i64, unit: i64 },
+}
+
+impl Shown {
+    const NUMBER: Shown = Shown::Steps { by: 1, from: 0 };
+
+    fn value(self, number: i128) -> Option<i128> {
+        match self {
+            Shown::Steps { by, from } => Some(number * i128::from(by) + i128::from(from)),
+            Shown::Months { months, unit } => {
+                let month = i32::try_from(number * i128::from(months)).ok()?;
+                let first = Date::from_ymd(month.div_euclid(12), month.rem_euclid(12) + 1, 1)?;
+                Some(i128::from(first.0) * i128::from(unit))
+            }
+        }
+    }
+}
+
+/// Dates or timestamps grouped by a part of the calendar or the clock that they are in.
+struct OfTime<'a> {
     /// the column
     of: &'a BoundExpr,
-    /// microseconds of a group
-    every: i64,
-    /// what the group's number is multiplied by to give its value: 1 if that is a `DATE`
-    step: i64,
+    /// what makes a group's number of its value, on the stack
+    ops: Vec<Op>,
     /// the first group's number, and how many there are
     first: i64,
     count: u64,
+    shown: Shown,
 }
 
-/// `expr` as [`Truncated`], if it is that of a column whose bounds `statistics` know.
-fn truncated<'a>(expr: &'a BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Option<Truncated<'a>> {
-    let (of, every) = match &expr.kind {
-        BoundExprKind::Cast {
-            child, try_cast: false, ..
-        } => (&**child, MICROS_PER_DAY),
-        BoundExprKind::Function { function, children, .. }
-            if matches!(function.name.as_str(), "date_trunc" | "datetrunc") =>
-        {
-            let [part, of] = children.as_slice() else { return None };
-            let BoundExprKind::Constant(part) = &part.kind else {
-                return None;
-            };
-            let every = match DatePart::parse(&part.try_to_string().ok()?)? {
-                DatePart::Day => MICROS_PER_DAY,
-                DatePart::Hour => MICROS_PER_HOUR,
-                DatePart::Minute => MICROS_PER_MINUTE,
-                DatePart::Second => MICROS_PER_SEC,
-                _ => return None,
-            };
-            (of, every)
+/// The days of the years 1 to 9999, which [`Op::Month`] takes.
+const CALENDAR_DAYS: std::ops::RangeInclusive<i64> = -719_162..=2_932_896;
+
+/// `expr` as [`OfTime`], if it is a part of a `DATE` or `TIMESTAMP` column whose bounds `statistics` know: `date_trunc`
+/// down to the second, a cast to `DATE` of that or of the column, or a function such as `year` or `hour`.
+fn of_time<'a>(expr: &'a BoundExpr, statistics: Option<&[ColumnStatistics]>) -> Option<OfTime<'a>> {
+    let returned = expr.return_type.id();
+    let mut inner = expr;
+    if let BoundExprKind::Cast {
+        child, try_cast: false, ..
+    } = &expr.kind
+    {
+        if returned != LogicalTypeId::Date || child.return_type.id() != LogicalTypeId::Timestamp {
+            return None;
         }
-        _ => return None,
-    };
-    let step = match expr.return_type.id() {
-        LogicalTypeId::Date if every == MICROS_PER_DAY => 1,
-        LogicalTypeId::Timestamp => every,
+        inner = child;
+    }
+    let is_cast = !std::ptr::eq(inner, expr);
+    // the part, and whether the value is truncated to it
+    let (part, truncates, of) = match &inner.kind {
+        BoundExprKind::Reference(_) if is_cast => (DatePart::Day, true, inner),
+        BoundExprKind::Function { function, children, .. } => match (function.name.as_str(), children.as_slice()) {
+            ("date_trunc" | "datetrunc", [part, of]) => {
+                let BoundExprKind::Constant(part) = &part.kind else {
+                    return None;
+                };
+                (DatePart::parse(&part.try_to_string().ok()?)?, true, of)
+            }
+            (name, [of]) if !is_cast => {
+                let part = match name {
+                    "year" => DatePart::Year,
+                    "quarter" => DatePart::Quarter,
+                    "month" => DatePart::Month,
+                    "dayofweek" | "weekday" => DatePart::Dow,
+                    "isodow" => DatePart::IsoDow,
+                    "hour" => DatePart::Hour,
+                    "minute" => DatePart::Minute,
+                    _ => return None,
+                };
+                (part, false, of)
+            }
+            _ => return None,
+        },
         _ => return None,
     };
     let BoundExprKind::Reference(column) = of.kind else {
         return None;
     };
-    if of.return_type.id() != LogicalTypeId::Timestamp {
-        return None;
-    }
+    let is_date = match of.return_type.id() {
+        LogicalTypeId::Date => true,
+        LogicalTypeId::Timestamp => false,
+        _ => return None,
+    };
     let (least, most) = bounds(statistics, column)?;
-    // infinity is in no day
-    if least <= -i64::MAX || most == i64::MAX {
+    // infinity is in no part of the calendar
+    if is_date && (least <= -i64::from(i32::MAX) || most >= i64::from(i32::MAX)) {
         return None;
     }
-    let first = least.div_euclid(every);
-    Some(Truncated {
+    if !is_date && (least <= -i64::MAX || most == i64::MAX) {
+        return None;
+    }
+    let by = |unit: i64| if unit == 1 { Vec::new() } else { vec![Op::DivBy(unit)] };
+    // programs of the column, which stands as `Op::Column(0)`
+    let column = [Op::Column(0)];
+    let days = [&column[..], &by(if is_date { 1 } else { MICROS_PER_DAY })].concat();
+    let months = [&days[..], &[Op::Month]].concat();
+    let plus = |ops: &[Op], more: i64| [ops, &[Op::Constant(more), Op::Add]].concat();
+    // the rest of a division, and `from` more
+    let within = |ops: Vec<Op>, size: i64, from: i64| {
+        let rest = [&ops[..], &ops, &[Op::DivBy(size), Op::Constant(size), Op::Mul, Op::Sub]].concat();
+        if from == 0 { rest } else { plus(&rest, from) }
+    };
+    // a day as the expression gives it
+    let unit = match returned {
+        LogicalTypeId::Date => 1,
+        LogicalTypeId::Timestamp => MICROS_PER_DAY,
+        LogicalTypeId::BigInt if !truncates => 0,
+        _ => return None,
+    };
+    let clock = |size: i64| {
+        (!is_date && unit != 1).then(|| {
+            let ops = [&column[..], &by(size)].concat();
+            (ops, Shown::Steps { by: size, from: 0 }, None)
+        })
+    };
+    // the program, what its numbers stand for, and how many there are if they start over again
+    let (ops, shown, starts_over) = if truncates {
+        let calendar = |size: i64| {
+            let ops = [&months[..], &by(size)].concat();
+            (ops, Shown::Months { months: size, unit }, None)
+        };
+        match part {
+            DatePart::Year => calendar(12),
+            DatePart::Quarter => calendar(3),
+            DatePart::Month => calendar(1),
+            // weeks start on Mondays, and 1970-01-01 was a Thursday
+            DatePart::Week => {
+                let ops = [&plus(&days, 3)[..], &by(7)].concat();
+                let shown = Shown::Steps {
+                    by: 7 * unit,
+                    from: -3 * unit,
+                };
+                (ops, shown, None)
+            }
+            DatePart::Day => (days, Shown::Steps { by: unit, from: 0 }, None),
+            DatePart::Hour => clock(MICROS_PER_HOUR)?,
+            DatePart::Minute => clock(MICROS_PER_MINUTE)?,
+            DatePart::Second => clock(MICROS_PER_SEC)?,
+            _ => return None,
+        }
+    } else {
+        let of_clock = |every: i64| (!is_date).then(|| [&column[..], &by(every)].concat());
+        let (ops, starts_over) = match part {
+            DatePart::Year => ([&months[..], &by(12)].concat(), None),
+            DatePart::Quarter => (within([&months[..], &by(3)].concat(), 4, 1), Some((1, 4))),
+            DatePart::Month => (within(months, 12, 1), Some((1, 12))),
+            DatePart::Dow => (within(plus(&days, 4), 7, 0), Some((0, 7))),
+            DatePart::IsoDow => (within(plus(&days, 3), 7, 1), Some((1, 7))),
+            DatePart::Hour => (within(of_clock(MICROS_PER_HOUR)?, 24, 0), Some((0, 24))),
+            DatePart::Minute => (within(of_clock(MICROS_PER_MINUTE)?, 60, 0), Some((0, 60))),
+            _ => return None,
+        };
+        (ops, Shown::NUMBER, starts_over)
+    };
+    if ops.contains(&Op::Month) || part == DatePart::Week {
+        let day = |value: i64| {
+            if is_date {
+                value
+            } else {
+                value.div_euclid(MICROS_PER_DAY)
+            }
+        };
+        if !CALENDAR_DAYS.contains(&day(least)) || !CALENDAR_DAYS.contains(&day(most)) {
+            return None;
+        }
+    }
+    let (first, count) = match starts_over {
+        Some(all) => all,
+        None => {
+            // numbers rise with the column's values
+            let program = Program(ops);
+            let first = program.eval(&[least]);
+            let count = u64::try_from(program.eval(&[most]) - first + 1).ok()?;
+            return Some(OfTime {
+                of,
+                ops: program.0,
+                first,
+                count,
+                shown,
+            });
+        }
+    };
+    Some(OfTime {
         of,
-        every,
-        step,
+        ops,
         first,
-        count: u64::try_from(most.div_euclid(every) - first + 1).ok()?,
+        count,
+        shown,
     })
 }
 
@@ -1085,11 +1219,16 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
             Some(range) if range.bits <= 10 => Some(range.min + (1i128 << range.bits) - 1),
             _ => key_range(&expr, statistics.as_deref()).map(|(min, count)| min + i128::from(count) - 1),
         };
-        let of_time = truncated(&expr, statistics.as_deref());
+        let of_time = of_time(&expr, statistics.as_deref());
         let integers = match &of_time {
             Some(of_time) => {
-                operand(of_time.of, &mut inputs, &mut ops)?;
-                ops.push(Op::DivBy(of_time.every));
+                let mut column = Vec::new();
+                operand(of_time.of, &mut inputs, &mut column)?;
+                let [column] = column[..] else { return None };
+                ops.extend(of_time.ops.iter().map(|op| match op {
+                    Op::Column(_) => column,
+                    op => *op,
+                }));
                 true
             }
             None => integer_key(&expr, most, &mut inputs, &mut ops).is_some(),
@@ -1120,7 +1259,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
                 min,
                 count,
                 nullable,
-                step: of_time.map_or(1, |of_time| of_time.step),
+                shown: of_time.map_or(Shown::NUMBER, |of_time| of_time.shown),
             };
             keys[at] = Some((key, Program(ops)));
         } else {
@@ -1273,7 +1412,7 @@ impl Scan {
     /// with one integer column of few values, and about as well where the table has few rows a group.
     fn shared_is_faster(&self, groups: usize) -> bool {
         // which it has to compute where it is of a time
-        let computed = |key: &Program| key.0.iter().any(|op| matches!(op, Op::DivBy(_)));
+        let computed = |key: &Program| key.0.iter().any(|op| matches!(op, Op::DivBy(_) | Op::Month));
         (self.keys.len() > 1 || groups >= AUTO_MIN_GROUPS || self.query.keys.iter().any(computed))
             && groups <= self.table.row_count() / 2
     }
@@ -1616,11 +1755,14 @@ impl Scan {
                 Key::Range {
                     min,
                     count: values,
-                    step,
+                    shown,
                     ..
                 } => vector_of(ty, count, |row| {
                     let number = number(row, at);
-                    (number < *values).then(|| (min + i128::from(number)) * i128::from(*step))
+                    if number >= *values {
+                        return None;
+                    }
+                    shown.value(min + i128::from(number))
                 })?,
                 Key::Entries(input) => {
                     let values = &entries[*input].values;
@@ -2220,4 +2362,24 @@ struct Reading {
     /// the next chunk, or morsel of groups
     next: usize,
     ready: VecDeque<DataChunk>,
+}
+
+#[cfg(test)]
+mod tests {
+    use pintaildb_gpu::query::month_of;
+
+    use super::*;
+
+    #[test]
+    fn months_are_those_of_the_calendar() {
+        for days in CALENDAR_DAYS {
+            let (year, month, day) = Date(days as i32).to_ymd();
+            let number = month_of(days);
+            assert_eq!(number, i64::from(year) * 12 + i64::from(month) - 1, "day {days}");
+            if day == 1 {
+                let shown = Shown::Months { months: 1, unit: 1 };
+                assert_eq!(shown.value(number.into()), Some(days.into()), "day {days}");
+            }
+        }
+    }
 }

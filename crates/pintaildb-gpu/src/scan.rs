@@ -396,6 +396,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                 let of = stack.pop().ok_or("an op without operands")?;
                 format!("divided({of}, k[{}], k[{}])", *constants - 2, *constants - 1)
             }
+            Op::Month => format!("month_of({})", stack.pop().ok_or("an op without operands")?),
             Op::Select => {
                 let mut pop = || stack.pop().ok_or("an op without operands");
                 let (chosen, then, otherwise) = (pop()?, pop()?, pop()?);
@@ -417,7 +418,7 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Ne => format!("ulong({a} != {b})"),
                     Op::And => format!("ulong(({a} != 0) & ({b} != 0))"),
                     Op::Or => format!("ulong(({a} != 0) | ({b} != 0))"),
-                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) | Op::Select => {
+                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) | Op::Month | Op::Select => {
                         unreachable!("handled above")
                     }
                 }
@@ -439,6 +440,13 @@ struct Tile { device const uint *data; ulong base; ulong delta; uint bits; uint 
 static inline ulong divided(ulong x, ulong by, ulong inverse) {
     ulong sign = as_type<ulong>(as_type<long>(x) >> 63), n = x ^ sign, q = mulhi(n, inverse);
     return (q + ulong(n - q * by >= by)) ^ sign;
+}
+// as `query::month_of`
+static inline ulong month_of(ulong days) {
+    uint z = uint(days) + 719468, era = z / 146097, day = z - era * 146097;
+    uint year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    uint of_year = day - (365 * year + year / 4 - year / 100);
+    return ulong((era * 400 + year) * 12 + (5 * of_year + 2) / 153 + 2);
 }
 static inline ulong narrow(Tile t, uint i) {
     uint at = t.first + i * t.bits, shift = at & 31;

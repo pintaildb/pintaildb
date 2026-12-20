@@ -790,7 +790,6 @@ fn gpu_reads_more_types() {
         "SELECT s::INTEGER AS k, sum(v) FROM t WHERE s IN ('1', '2', '33') GROUP BY k",
         "SELECT sum(v) FROM t WHERE s <> 'x' AND s <> '' AND s::INTEGER > 1",
         "SELECT endless::DATE AS day, sum(v) FROM t GROUP BY day",
-        "SELECT date_trunc('month', mixed) AS d, sum(v) FROM t GROUP BY d",
         "SELECT min(m), max(m), min(b), max(nb), min(mode), max(up), min(tm), max(ts_s) FROM t WHERE v > 5",
         "SELECT sum(b::INTEGER), sum(nb::INTEGER * v) FROM t WHERE v <> 7",
         "SELECT ts_s::DATE AS day, sum(v) FROM t GROUP BY day",
@@ -930,6 +929,126 @@ fn gpu_adds_up_by_conditions() {
             .query("SELECT sum(CASE WHEN b THEN large * large ELSE 0 END) FROM t")
             .is_err()
     );
+    assert!(not_on_gpu.is_empty(), "{}", not_on_gpu.join("\n"));
+    drop(context);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Groups by parts of the calendar and the clock.
+#[test]
+fn gpu_groups_by_the_calendar() {
+    let path = std::env::temp_dir().join(format!("pintaildb-gpu-calendar-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+        for sql in [
+            "CREATE TABLE t AS SELECT i, (hash(i) % 2001)::INTEGER - 1000 AS v, hash(i, 1) % 3 = 0 AS b, \
+                 DATE '1992-01-01' + (hash(i, 2) % 2600)::INTEGER AS d, \
+                 CASE WHEN hash(i, 3) % 5 > 0 THEN DATE '1959-06-15' + (hash(i, 4) % 9000)::INTEGER END AS nd, \
+                 DATE '0001-01-01' + (hash(i, 5) % 3652059)::INTEGER AS every, \
+                 TIMESTAMP '1968-11-03 04:05:06.789' + to_microseconds((hash(i, 6) % 100000000000000)::BIGINT) AS ts, \
+                 CASE WHEN hash(i, 7) % 5 > 0 THEN TIMESTAMP '2020-02-28' + to_seconds((hash(i, 8) % 90000000)::BIGINT) END AS nts, \
+                 CASE WHEN i = 5 THEN DATE 'infinity' ELSE DATE '2020-01-01' END AS endless, \
+                 CASE WHEN i = 7 THEN DATE '0044-03-15 (BC)' ELSE DATE '2020-01-01' END AS old, \
+                 TIMESTAMPTZ '2020-01-01 00:00:00+00' + to_hours((i % 9000)::BIGINT) AS tz, \
+                 TIME '00:00:00' + to_seconds((i % 86400)::BIGINT) AS tm \
+             FROM range(300123) r(i)",
+            "CHECKPOINT",
+        ] {
+            context.query(sql).unwrap();
+        }
+    }
+    let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
+    let mut queries: Vec<String> = Vec::new();
+    for column in ["d", "nd", "ts", "nts"] {
+        for part in ["year", "quarter", "month", "week", "day"] {
+            queries.push(format!(
+                "SELECT date_trunc('{part}', {column}) AS k, sum(v), count(*) FROM t GROUP BY k"
+            ));
+        }
+        for part in ["year", "quarter", "month", "dayofweek", "isodow"] {
+            queries.push(format!(
+                "SELECT {part}({column}) AS k, sum(v), count(*) FROM t GROUP BY k"
+            ));
+        }
+        queries.push(format!(
+            "SELECT date_trunc('month', {column})::DATE AS k, sum(v) FROM t GROUP BY k"
+        ));
+        queries.push(format!(
+            "SELECT date_trunc('week', {column})::DATE AS k, sum(v) FROM t GROUP BY k"
+        ));
+    }
+    for column in ["ts", "nts"] {
+        queries.push(format!(
+            "SELECT hour({column}) AS k, sum(v), count(*) FROM t GROUP BY k"
+        ));
+        queries.push(format!(
+            "SELECT minute({column}) AS k, sum(v), count(*) FROM t GROUP BY k"
+        ));
+        queries.push(format!(
+            "SELECT date_trunc('hour', {column}) AS k, sum(v) FROM t GROUP BY k"
+        ));
+    }
+    queries.extend(
+        [
+            "SELECT date_trunc('month', every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT year(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT month(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT year(d) AS y, month(d) AS m, sum(v), avg(v) FROM t GROUP BY y, m",
+            "SELECT extract(year FROM d) AS y, date_part('quarter', ts) AS q, b, min(v), max(v) FROM t WHERE v > -900 GROUP BY ALL",
+            "SELECT weekday(ts) AS w, hour(ts) AS h, sum(v) FILTER (WHERE b) FROM t GROUP BY w, h",
+            "SELECT date_trunc('month', nd) AS a, year(nts) AS y, count(*) FROM t GROUP BY a, y",
+            "SELECT year(d) AS y, sum(CASE WHEN b THEN v ELSE 0 END) FROM t WHERE d >= DATE '1995-01-01' AND d < DATE '1997-01-01' GROUP BY y",
+            "SELECT i, year(d) AS y, sum(v) FROM t WHERE v > 990 GROUP BY i, y",
+        ]
+        .map(String::from),
+    );
+    let on_gpu = queries.len();
+    // the CPU's
+    queries.extend(
+        [
+            "SELECT year(endless) AS y, sum(v) FROM t GROUP BY y",
+            "SELECT date_trunc('month', endless) AS y, sum(v) FROM t GROUP BY y",
+            "SELECT year(old) AS y, sum(v) FROM t GROUP BY y",
+            "SELECT date_trunc('week', old) AS y, sum(v) FROM t GROUP BY y",
+            "SELECT year(tz) AS y, sum(v) FROM t GROUP BY y",
+            "SELECT date_trunc('month', tz) AS y, sum(v) FROM t GROUP BY y",
+            "SELECT hour(tm) AS h, sum(v) FROM t GROUP BY h",
+            "SELECT hour(d) AS h, date_trunc('hour', d) AS t, sum(v) FROM t GROUP BY h, t",
+            "SELECT day(d) AS h, dayofyear(d) AS y, sum(v) FROM t GROUP BY h, y",
+            "SELECT decade(d) AS h, week(d) AS w, date_trunc('decade', d) AS c, sum(v) FROM t GROUP BY ALL",
+            "SELECT date_trunc('hour', ts)::DATE AS h, sum(v) FROM t GROUP BY h",
+            "SELECT year(d) + 1 AS y, sum(v) FROM t GROUP BY y",
+        ]
+        .map(String::from),
+    );
+    let has_gpu = gpu_name().is_ok();
+    let mut not_on_gpu = Vec::new();
+    for changed in [false, true] {
+        if changed {
+            for sql in [
+                "UPDATE t SET d = DATE '1989-12-31', nts = NULL WHERE i % 5000 = 7",
+                "DELETE FROM t WHERE i BETWEEN 200000 AND 210000",
+                "INSERT INTO t SELECT * FROM t WHERE i < 3000",
+            ] {
+                context.query(sql).unwrap();
+            }
+        }
+        for (at, sql) in queries.iter().enumerate() {
+            gpu(&mut context, "off");
+            let cpu = rows(&mut context, sql);
+            gpu(&mut context, "force");
+            assert!(rows(&mut context, sql) == cpu, "changed: {changed}: {sql}");
+            if has_gpu && !changed {
+                let analyzed = explain(&mut context, &format!("ANALYZE {sql}"));
+                if at >= on_gpu {
+                    eprintln!("GPU scan: {}: {sql}", analyzed.contains("GPU Time"));
+                } else if !analyzed.contains("GPU Time") {
+                    not_on_gpu.push(sql.clone());
+                }
+            }
+        }
+    }
     assert!(not_on_gpu.is_empty(), "{}", not_on_gpu.join("\n"));
     drop(context);
     let _ = std::fs::remove_file(&path);

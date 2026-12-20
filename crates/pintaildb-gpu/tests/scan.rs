@@ -742,6 +742,46 @@ fn select_takes_one_of_two() {
     }
 }
 
+/// The month of a day, over the whole calendar and beyond, as the CPU computes it.
+#[test]
+fn months_of_days() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let mut random = Random(0xCA1E_DA12);
+    use Op::{Column, Constant, DivBy, Month, Mul};
+    for (base, bits) in [(-719_162i64, 22), (0, 15), (-40_000, 17), (i64::from(i32::MIN), 32)] {
+        let mut batch = Batch::new(1);
+        let mask = (1u64 << bits) - 1;
+        let mut rows = Vec::new();
+        for count in [VECTOR_ROWS, VECTOR_ROWS, 901] {
+            let mut values: Vec<u64> = (0..count).map(|_| random.next() & mask).collect();
+            values[..2].copy_from_slice(&[0, mask]);
+            let block = Arc::new([pack(&values, bits), vec![0; 8]].concat());
+            let place = scanner.block(&mut batch, &block).unwrap();
+            batch.vector(count).unwrap();
+            batch.tile(Some(place), 0, bits, base, 0, false, 0).unwrap();
+            rows.extend(values.iter().map(|&v| vec![base + v as i64]));
+        }
+        let query = ScanQuery {
+            columns: 1,
+            lookup: vec![false],
+            filter: None,
+            keys: Vec::new(),
+            sums: vec![
+                Program(vec![Column(0), Month]),
+                // a sum that differs if two rows have each other's months
+                Program(vec![Column(0), Month, Column(0), Mul]),
+                Program(vec![Column(0), Month, DivBy(12), Column(0), Mul, Constant(1), Mul]),
+            ],
+            largest: Vec::new(),
+        };
+        let mut shape = Shape::new(1);
+        let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
+        let low = |sums: &[i128]| sums.iter().map(|&s| s as i64).collect::<Vec<_>>();
+        assert_eq!(low(&got), low(&reference(&query, &[], &rows)), "from {base}");
+    }
+}
+
 /// Division rounds down, below 0 too, as a group key and in a sum.
 #[test]
 fn division_rounds_down() {
