@@ -45,7 +45,7 @@ use pintaildb_common::sort_key::{
     create_row_keys, create_sort_keys, sort_collection,
 };
 use pintaildb_common::sync::SleepingMutex;
-use pintaildb_common::types::LogicalType;
+use pintaildb_common::types::{ListEntry, LogicalType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::VectorCache;
 use pintaildb_common::vector::{DataChunk, SelectionVector, SharedStrs, StringCopy, Vector};
@@ -2606,6 +2606,99 @@ pub struct PhysicalUnnest {
     pub children: Vec<Box<dyn PhysicalOperator>>,
 }
 
+/// The lists of an input chunk that [`PhysicalUnnest`] reads an output chunk at a time (`UnnestOperatorState`).
+struct UnnestState {
+    lists: Vec<UnnestList>,
+    /// per row of the input, the rows it gives: the length of its longest list
+    lengths: Vec<usize>,
+    row: usize,
+    /// how many of the rows of `row` are out
+    position: usize,
+}
+
+/// A column of lists: the elements of all of them, and where those of each row are.
+struct UnnestList {
+    entries: Vec<ListEntry>,
+    /// `None` without elements
+    elements: Option<Vector>,
+}
+
+impl UnnestList {
+    fn new(mut lists: Vector, count: usize) -> Self {
+        lists.flatten(count);
+        let (entries, elements) = match lists.physical_type() {
+            PhysicalType::List => {
+                let entries = &lists.data::<ListEntry>()[..count];
+                // what a NULL row holds may be anything
+                let entry = |row| {
+                    if lists.is_valid(row) {
+                        entries[row]
+                    } else {
+                        ListEntry::default()
+                    }
+                };
+                ((0..count).map(entry).collect(), lists.list_child())
+            }
+            PhysicalType::Array => {
+                let size = lists.logical_type().array_size().expect("ARRAY has a size") as u64;
+                let entry = |row| ListEntry::new(row as u64 * size, if lists.is_valid(row) { size } else { 0 });
+                ((0..count).map(entry).collect(), lists.array_child())
+            }
+            // UNNEST(NULL)
+            _ => (vec![ListEntry::default(); count], &lists),
+        };
+        // elements that are all an untyped NULL have no values
+        let any = entries.iter().any(|e: &ListEntry| e.length > 0) && *elements.logical_type() != LogicalType::SQLNULL;
+        Self {
+            elements: any.then(|| elements.clone()),
+            entries,
+        }
+    }
+
+    /// The elements that `runs` of (input row, first position, count) read, `count` in all: NULL after the end of
+    /// a list.
+    fn read(&self, ty: &LogicalType, runs: &[(usize, usize, usize)], count: usize) -> Vector {
+        let Some(elements) = &self.elements else {
+            return Vector::constant_null(ty.clone());
+        };
+        let mut sel = Vec::with_capacity(count);
+        let mut nulls = Vec::new();
+        for &(row, first, rows) in runs {
+            let entry = self.entries[row];
+            let there = (entry.length as usize).saturating_sub(first).min(rows);
+            let start = (entry.offset as usize + first) as u32;
+            sel.extend((0..there as u32).map(|i| start + i));
+            // any element will do for a row made NULL below
+            nulls.extend(sel.len()..sel.len() + rows - there);
+            sel.resize(sel.len() + rows - there, 0);
+        }
+        let mut result = elements.clone();
+        result.slice(&SelectionVector::from_vec(sel), count);
+        // values of its own, so that a chunk that is kept doesn't keep the elements of all lists
+        result.flatten(count);
+        nulls.into_iter().for_each(|row| result.set_null(row, true));
+        result
+    }
+}
+
+impl PhysicalUnnest {
+    fn start(&self, input: &DataChunk) -> Result<UnnestState> {
+        let count = input.len();
+        let lists = self
+            .expressions
+            .iter()
+            .map(|e| Ok(UnnestList::new(execute(e, input)?, count)))
+            .collect::<Result<Vec<_>>>()?;
+        let length = |row: usize| lists.iter().map(|l| l.entries[row].length as usize).max().unwrap_or(0);
+        Ok(UnnestState {
+            lengths: (0..count).map(length).collect(),
+            lists,
+            row: 0,
+            position: 0,
+        })
+    }
+}
+
 impl PhysicalOperator for PhysicalUnnest {
     fn name(&self) -> &'static str {
         "UNNEST"
@@ -2616,41 +2709,50 @@ impl PhysicalOperator for PhysicalUnnest {
     fn children(&self) -> &[Box<dyn PhysicalOperator>] {
         &self.children
     }
-    fn execute(&self, input: DataChunk) -> Result<DataChunk> {
-        let lists = self
-            .expressions
-            .iter()
-            .map(|e| execute(e, &input))
-            .collect::<Result<Vec<_>>>()?;
-        let mut rows: Vec<u32> = Vec::new();
-        let mut elements: Vec<Vec<Value>> = vec![Vec::new(); lists.len()];
-        let items = |list: &Vector, row: usize| match list.get_value(row).data() {
-            ValueData::List(items) => items.clone(),
-            _ => Vec::new(),
+    fn operator_state(&self) -> OperatorState {
+        Box::new(None::<UnnestState>)
+    }
+    fn execute_stateful(&self, input: &DataChunk, state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
+        let state = state.downcast_mut::<Option<UnnestState>>().expect("unnest state");
+        let current = match state {
+            Some(current) => current,
+            None => state.insert(self.start(input)?),
         };
-        for row in 0..input.len() {
-            let values: Vec<Vec<Value>> = lists.iter().map(|l| items(l, row)).collect();
-            let length = values.iter().map(Vec::len).max().unwrap_or(0);
-            rows.extend(std::iter::repeat_n(row as u32, length));
-            for (column, mut value) in elements.iter_mut().zip(values) {
-                let missing = length - value.len();
-                value.extend((0..missing).map(|_| Value::sql_null()));
-                column.extend(value);
+        let mut runs = Vec::new();
+        let mut rows = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+        while rows.len() < STANDARD_VECTOR_SIZE && current.row < current.lengths.len() {
+            let left = current.lengths[current.row] - current.position;
+            let taken = left.min(STANDARD_VECTOR_SIZE - rows.len());
+            if taken > 0 {
+                runs.push((current.row, current.position, taken));
+                rows.resize(rows.len() + taken, current.row as u32);
+                current.position += taken;
+            }
+            if taken == left {
+                current.row += 1;
+                current.position = 0;
             }
         }
-        let mut output = input;
         let count = rows.len();
+        let mut output = input.clone();
         output.slice(&SelectionVector::from_vec(rows), count);
-        let mut columns: Vec<Vector> = output.columns().to_vec();
-        let offset = columns.len();
-        for (i, column) in elements.into_iter().enumerate() {
-            let mut vector = Vector::new(self.types[offset + i].clone(), count.max(1));
-            for (row, value) in column.iter().enumerate() {
-                vector.set_value(row, value)?;
-            }
-            columns.push(vector);
-        }
-        Ok(DataChunk::from_columns(columns, count))
+        let mut columns = output.columns().to_vec();
+        let types = &self.types[columns.len()..];
+        columns.extend(
+            current
+                .lists
+                .iter()
+                .zip(types)
+                .map(|(list, ty)| list.read(ty, &runs, count)),
+        );
+        let more = current.lengths[current.row..].iter().any(|&length| length > 0);
+        let result = if more {
+            OperatorResult::HaveMoreOutput
+        } else {
+            *state = None;
+            OperatorResult::NeedMoreInput
+        };
+        Ok((DataChunk::from_columns(columns, count), result))
     }
 }
 
@@ -4906,7 +5008,7 @@ struct AggregateSinkState {
     /// per aggregate, the states of the groups
     states: Vec<StateList>,
     /// per aggregate, per group, the values a DISTINCT aggregate has seen
-    distinct_seen: Vec<std::collections::HashSet<(usize, Vec<u8>)>>,
+    distinct_seen: Vec<HashSet<(usize, Vec<u8>)>>,
     /// per aggregate with ORDER BY, its rows, which it sees once they can be put in order
     ordered: Vec<Vec<OrderedRow>>,
     /// roughly what the groups and states hold, and what of that the memory limit gave them
@@ -5144,7 +5246,7 @@ impl AggregateSinkState {
                     _ => StateList::States(vec![a.function.kind.initial_state(); group_count]),
                 })
                 .collect(),
-            distinct_seen: vec![std::collections::HashSet::new(); aggregates.len()],
+            distinct_seen: vec![HashSet::new(); aggregates.len()],
             ordered: aggregates.iter().map(|_| Vec::new()).collect(),
             bytes: 0,
             reserved: 0,
@@ -5363,10 +5465,57 @@ struct AggregateInput {
     /// the rows its FILTER lets through
     filtered: Option<Vec<usize>>,
     input: Option<Vector>,
-    /// with DISTINCT, the key of each row's value; `None` for NULLs, which are not values
-    distinct_keys: Option<Vec<Option<Vec<u8>>>>,
+    /// with DISTINCT, what tells the values of rows apart
+    distinct: Option<DistinctInput>,
     /// with ORDER BY, the sort key of each row
     order_keys: Option<Vec<Vec<u8>>>,
+}
+
+/// How many rows of strings or nested values [`DistinctInput::keep_new`] makes the keys of at once: a key is a copy of
+/// the value, so those of a whole chunk of long strings take many times what the strings do, which rows can share.
+const DISTINCT_KEY_ROWS: usize = 128;
+
+/// The values of a DISTINCT aggregate in a chunk.
+struct DistinctInput {
+    /// the value, and the ORDER BY keys that are not arguments, which tell rows apart too
+    columns: Vec<Vector>,
+}
+
+impl DistinctInput {
+    /// Leaves in `rows`, of (row of the chunk, group), those whose value is the first of its kind in its group, and
+    /// adds them to `seen`. NULL is one of the values: the aggregate decides whether it counts.
+    fn keep_new(&self, rows: &mut Vec<(usize, usize)>, seen: &mut HashSet<(usize, Vec<u8>)>) -> Result<()> {
+        let fixed = self.columns.iter().all(|c| {
+            !matches!(
+                c.physical_type(),
+                PhysicalType::Varchar | PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
+            )
+        });
+        let at_once = if fixed { STANDARD_VECTOR_SIZE } else { DISTINCT_KEY_ROWS };
+        let mut kept = Vec::new();
+        for part in rows.chunks(at_once) {
+            let sel = SelectionVector::from_vec(part.iter().map(|&(row, _)| row as u32).collect());
+            let keys_of = |column: &Vector| {
+                let mut values = column.clone();
+                values.slice(&sel, part.len());
+                value_keys(&values, part.len())
+            };
+            let mut keys = keys_of(&self.columns[0])?;
+            for column in &self.columns[1..] {
+                for (key, extra) in keys.iter_mut().zip(keys_of(column)?) {
+                    key.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+                    key.extend(extra);
+                }
+            }
+            for (&(row, group), key) in part.iter().zip(keys) {
+                if seen.insert((group, key)) {
+                    kept.push((row, group));
+                }
+            }
+        }
+        *rows = kept;
+        Ok(())
+    }
 }
 
 impl PhysicalAggregate {
@@ -5867,7 +6016,7 @@ impl PhysicalAggregate {
         };
         let plain = inputs
             .iter()
-            .all(|input| input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none());
+            .all(|input| input.filtered.is_none() && input.distinct.is_none() && input.order_keys.is_none());
         let column = &vectors[*group];
         if let Some(SlotState {
             ids, side: Some(side), ..
@@ -6827,7 +6976,7 @@ impl PhysicalAggregate {
             return Ok(AggregateInput {
                 filtered: Some(rows_of(when, rows)?),
                 input: Some(execute(column, chunk)?),
-                distinct_keys: None,
+                distinct: None,
                 order_keys: None,
             });
         }
@@ -6857,18 +7006,12 @@ impl PhysicalAggregate {
             .iter()
             .map(|(expr, _)| execute(expr, chunk))
             .collect::<Result<Vec<_>>>()?;
-        let distinct_keys = match (aggregate.distinct, distinct_input.as_ref().or(input.as_ref())) {
-            (true, Some(input)) => {
-                // NULL is one of the distinct values: the aggregate decides whether it counts
-                let mut keys = value_keys(input, chunk.len())?;
-                // the ORDER BY keys that are not arguments tell rows apart too
-                for &at in &aggregate.distinct_order {
-                    for (key, extra) in keys.iter_mut().zip(value_keys(&order_vectors[at], chunk.len())?) {
-                        key.extend_from_slice(&(extra.len() as u64).to_le_bytes());
-                        key.extend(extra);
-                    }
-                }
-                Some(keys.into_iter().map(Some).collect())
+        let distinct = match distinct_input.as_ref().or(input.as_ref()) {
+            Some(values) if aggregate.distinct => {
+                let others = aggregate.distinct_order.iter().map(|&at| &order_vectors[at]);
+                Some(DistinctInput {
+                    columns: std::iter::once(values).chain(others).cloned().collect(),
+                })
             }
             _ => None,
         };
@@ -6885,7 +7028,7 @@ impl PhysicalAggregate {
         Ok(AggregateInput {
             filtered,
             input,
-            distinct_keys,
+            distinct,
             order_keys,
         })
     }
@@ -7655,9 +7798,8 @@ impl PhysicalAggregate {
         state: &mut AggregateSinkState,
     ) -> Result<bool> {
         // (an argument that is a CASE of a column is the column, of the rows its condition holds for: `case_of_column`)
-        let plain = |input: &AggregateInput| {
-            input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none()
-        };
+        let plain =
+            |input: &AggregateInput| input.filtered.is_none() && input.distinct.is_none() && input.order_keys.is_none();
         if !inputs.iter().all(plain) {
             return Ok(false);
         }
@@ -9173,7 +9315,7 @@ impl PhysicalAggregate {
             let mut clustered: Option<Option<ClusteredRows>> = None;
             let ungrouped = set.groups.is_empty();
             for (i, (aggregate, input)) in self.aggregates.iter().zip(inputs).enumerate() {
-                let plain = input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none();
+                let plain = input.filtered.is_none() && input.distinct.is_none() && input.order_keys.is_none();
                 if let Some(slots) = &mut state.slots {
                     // the rows of each slot are counted already: a sum of valid values needs only the values
                     let ids = found.ids();
@@ -9260,12 +9402,9 @@ impl PhysicalAggregate {
                     Some(filtered) => filtered.iter().map(|&row| (row, ids[row])).collect(),
                     None => ids.iter().copied().enumerate().collect(),
                 };
-                if let Some(keys) = &input.distinct_keys {
+                if let Some(distinct) = &input.distinct {
                     // each value counts once per group
-                    let seen = &mut state.distinct_seen[i];
-                    rows.retain(|&(row, group)| {
-                        keys[row].as_ref().is_some_and(|key| seen.insert((group, key.clone())))
-                    });
+                    distinct.keep_new(&mut rows, &mut state.distinct_seen[i])?;
                 }
                 if let Some(keys) = &input.order_keys {
                     let ordered = &mut state.ordered[i];
@@ -10453,13 +10592,13 @@ impl PhysicalOperator for PhysicalCreateTableAs {
                 *table.append_blocks.lock() = std::mem::take(&mut *scratch.append_blocks.lock());
             }
             let parts = std::mem::take(&mut self.ordered.lock().parts);
-            let data = self.data.lock();
+            let mut data = self.data.lock();
             if parts.is_empty() {
-                let mut storage = table.append_storage()?;
-                for chunk in data.chunks() {
-                    storage.append(chunk);
-                }
-                drop(storage);
+                // the rows move into the table, whose memory would otherwise be needed twice; `get_data` counts them
+                let rows = std::mem::replace(&mut *data, ColumnDataCollection::new(table.types()));
+                self.parallel_rows
+                    .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+                table.append_storage()?.combine(rows);
                 crate::optimizer::statistics::note_appended_rows(&table, 0);
                 super::zone_map::gather_appended_statistics(&table, temporary::current().threads(), &[]);
                 return Ok(());
