@@ -4344,6 +4344,20 @@ pub fn write_row_group_data(s: &mut BinarySerializer, types: &[LogicalType], gro
     });
 }
 
+/// Whether a table of the file has statistics that a checkpoint should write again, as they were wrong and only made
+/// safe on reading them.
+pub fn has_repaired_statistics(catalog: &Catalog) -> bool {
+    catalog.schemas().iter().any(|schema| {
+        schema.tables_and_views().iter().any(|entry| match entry {
+            TableOrView::Table(table) => table.checkpointed().is_some_and(|source| {
+                let disk = source.as_any().downcast_ref::<super::table_data::DiskTable>();
+                disk.is_some_and(super::table_data::DiskTable::repaired_statistics)
+            }),
+            TableOrView::View(_) => false,
+        })
+    })
+}
+
 pub fn write_checkpoint(
     path: &Path,
     buffer: &Arc<BufferManager>,

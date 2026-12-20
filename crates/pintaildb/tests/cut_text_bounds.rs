@@ -278,3 +278,42 @@ fn bounds_of_an_older_file_stay_cut_in_a_newer_one() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// `damaged_text_bounds.db` was written by release 0.1.3, which raised a file of v1.5.0 to v2.0.0 and added rows to it:
+/// the statistics of its table say that 'Friday\0' is the smallest text. It is read right, a checkpoint writes the
+/// statistics again, once, and reading alone leaves the file as it is.
+#[test]
+fn wrong_bounds_of_older_releases_are_repaired_by_a_checkpoint() {
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/damaged_text_bounds.db");
+    let path = std::env::temp_dir().join(format!("pintail-damaged-text-bounds-{}.db", std::process::id()));
+    std::fs::copy(fixture, &path).unwrap();
+    for (checkpoint, writes) in [(false, false), (true, true), (true, false)] {
+        let before = std::fs::read(&path).unwrap();
+        {
+            let db = Database::open_in_memory().unwrap();
+            let mut connection = db.connect().unwrap();
+            connection
+                .query(&format!("ATTACH '{}' AS file", path.display()))
+                .unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    rows(
+                        &mut connection,
+                        "SELECT count(*), (SELECT max(day) FROM file.days), (SELECT min(day) FROM file.days)
+                         FROM file.days WHERE day = 'Friday'"
+                    ),
+                    [["2048", "Wednesday", "Friday"]]
+                );
+                if checkpoint {
+                    connection.query("CHECKPOINT file").unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap() != before,
+            writes,
+            "checkpoint {checkpoint}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}

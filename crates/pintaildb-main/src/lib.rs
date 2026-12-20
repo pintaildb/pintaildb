@@ -7452,6 +7452,13 @@ impl ClientContext {
             std::thread::sleep(std::time::Duration::from_millis(1));
             writing = database.statements.write();
         }
+        // one that was asked for also puts wrong statistics in the file right, which is no change of its own
+        if database.file.is_some()
+            && database.file_access.is_none()
+            && storage::writer::has_repaired_statistics(&database.catalog)
+        {
+            database.changed.store(true, AtomicOrdering::SeqCst);
+        }
         let result = database.write_checkpoint_with(&abort);
         drop(writing);
         // whatever went wrong, what is on disk can't be vouched for now; only the database that a
