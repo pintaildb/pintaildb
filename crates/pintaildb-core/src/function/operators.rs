@@ -635,6 +635,48 @@ fn decimal_multiply_result_type(input_types: &[LogicalType]) -> Result<(LogicalT
     ))
 }
 
+/// The DECIMAL function `+`, `-`, `*` or `%` of the types it was resolved to, `checked` for an overflow or not. Resolving
+/// them again would not give it: `DECIMAL(16,2) - DECIMAL(16,2)`, what `1 - x` may resolve to, resolves to a
+/// DECIMAL(17,2). `None` for types it is never resolved to.
+pub(crate) fn resolved_decimal_arithmetic(
+    name: &str,
+    arguments: &[LogicalType],
+    result: &LogicalType,
+    checked: bool,
+) -> Option<ScalarFunction> {
+    if result.id() != LogicalTypeId::Decimal || arguments.len() != 2 {
+        return None;
+    }
+    let physical = result.physical_type();
+    let (_, result_scale) = decimal_properties(result)?;
+    let mut scales = 0;
+    for argument in arguments {
+        let (_, scale) = decimal_properties(argument)?;
+        if argument.id() != LogicalTypeId::Decimal
+            || argument.physical_type() != physical
+            || (name != "*" && scale != result_scale)
+        {
+            return None;
+        }
+        scales += u32::from(scale);
+    }
+    if name == "*" && scales != u32::from(result_scale) {
+        return None;
+    }
+    let callback: super::ScalarCallback = match (name, checked, physical) {
+        ("+", true, PhysicalType::Int128) => decimal_add_overflow_check,
+        ("-", true, PhysicalType::Int128) => decimal_subtract_overflow_check,
+        ("*", true, PhysicalType::Int64) => decimal_multiply_overflow_check_18,
+        ("*", true, PhysicalType::Int128) => decimal_multiply_overflow_check_38,
+        ("+", false, _) => dispatch!(result, binary::<Add>),
+        ("-", false, _) => dispatch!(result, binary::<Subtract>),
+        ("*", false, _) => dispatch!(result, binary::<Multiply>),
+        ("%", false, _) => dispatch!(result, modulo),
+        _ => return None,
+    };
+    Some(ScalarFunction::new(name, arguments.to_vec(), result.clone(), callback))
+}
+
 /// `DecimalMultiplyResolveTypes`.
 fn resolve_decimal_multiply(function: &ScalarFunction, arguments: &[LogicalType]) -> Result<ScalarFunction> {
     let (result_type, check_overflow) = decimal_multiply_result_type(arguments)?;
@@ -698,21 +740,7 @@ fn resolve_decimal_abs(function: &ScalarFunction, arguments: &[LogicalType]) -> 
 
 /// `ConcatOperator`: `||`, NULL if either side is.
 fn concat(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let (mut left, mut right) = (args.column(0).clone(), args.column(1).clone());
-    left.flatten(args.len());
-    right.flatten(args.len());
-    let mut buffer = Vec::new();
-    for row in 0..args.len() {
-        match (left.str_at(row), right.str_at(row)) {
-            (Some(left), Some(right)) => {
-                buffer.clear();
-                buffer.extend_from_slice(left);
-                buffer.extend_from_slice(right);
-                result.set_str(row, &buffer);
-            }
-            _ => result.set_null(row, true),
-        }
-    }
+    executor::concat_str(args.column(0), args.column(1), result, args.len());
     Ok(())
 }
 

@@ -151,6 +151,12 @@ impl DataBuffer {
         })
     }
 
+    /// All of `this` as [`Self::range`] gives a part of it: where the bytes are is in the buffer returned, not behind
+    /// a pointer.
+    pub(crate) fn view(this: &Arc<Self>) -> Self {
+        Self::range(this, 0, this.bytes).expect("a buffer is within itself")
+    }
+
     /// Makes room for `bytes` in all, for [`Self::append_with`].
     pub(crate) fn reserve(&mut self, bytes: usize) {
         self.unshare();

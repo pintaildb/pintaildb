@@ -129,3 +129,176 @@ fn lengths_of_strings_count_characters_and_bytes() {
     assert_eq!(rows(&mut connection, &read), rows(&mut connection, expected));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `sum(length(s))`, through each name of the function, and the lengths one by one.
+fn lengths(connection: &mut Connection) -> Vec<String> {
+    let sql = "SELECT sum(length(s)), sum(len(s)), sum(char_length(s)), sum(character_length(s)), \
+               count(*) FILTER (WHERE length(s) IS NULL), max(length(s)) FROM t";
+    one(connection, sql)
+}
+
+fn expected(strings: &[Option<&str>]) -> Vec<String> {
+    let characters = || strings.iter().flatten().map(|s| s.chars().count());
+    let sum = characters().sum::<usize>().to_string();
+    let nulls = strings.iter().filter(|s| s.is_none()).count().to_string();
+    let longest = characters().max().unwrap().to_string();
+    vec![sum.clone(), sum.clone(), sum.clone(), sum, nulls, longest]
+}
+
+const ASCII: [Option<&str>; 4] = [
+    Some(""),
+    Some("short"),
+    None,
+    Some("an ASCII string that is not inlined"),
+];
+const UNICODE: &str = "日本語のテキスト, not inlined";
+
+/// `length` of a column whose statistics say it is ASCII gives the bytes in the strings' headers. Characters beyond
+/// ASCII that come after the statistics were gathered, in any way, are still counted as characters.
+#[test]
+fn lengths_of_an_ascii_column_that_gets_unicode() {
+    let mut with_unicode = ASCII.to_vec();
+    with_unicode.push(Some(UNICODE));
+    let file = std::env::temp_dir().join(format!("pintaildb-ascii-lengths-{}.db", std::process::id()));
+    for path in [None, Some(&file)] {
+        let database = match path {
+            None => Database::open_in_memory().unwrap(),
+            Some(path) => {
+                std::fs::remove_file(path).ok();
+                Database::open(path, false).unwrap()
+            }
+        };
+        let mut connection = database.connect().unwrap();
+        let mut other = database.connect().unwrap();
+        let fill = format!(
+            "CREATE OR REPLACE TABLE t AS SELECT i, s FROM (VALUES (1, ''), (2, 'short'), (3, NULL), (4, '{}')) v(i, s)",
+            ASCII[3].unwrap()
+        );
+        let insert = format!("INSERT INTO t VALUES (5, '{UNICODE}')");
+        // what adds the unicode, and whether a checkpoint comes before it
+        for checkpoint in [false, true] {
+            connection.query(&fill).unwrap();
+            if checkpoint {
+                connection.query("CHECKPOINT").unwrap();
+            }
+            let prepared = connection
+                .prepare("SELECT sum(length(s)) FROM t WHERE length(s) > 0")
+                .unwrap();
+            let run = |connection: &mut Connection| {
+                let result = connection.execute(&prepared, &[]).unwrap();
+                result.value(0, 0).try_to_string().unwrap()
+            };
+            assert_eq!(lengths(&mut connection), expected(&ASCII));
+            assert_eq!(run(&mut connection), expected(&ASCII)[0]);
+
+            // rolled back: only the transaction that wrote it sees it
+            connection.query("BEGIN").unwrap();
+            connection.query(&insert).unwrap();
+            assert_eq!(lengths(&mut connection), expected(&with_unicode));
+            assert_eq!(run(&mut connection), expected(&with_unicode)[0]);
+            assert_eq!(lengths(&mut other), expected(&ASCII));
+            connection.query("ROLLBACK").unwrap();
+            assert_eq!(lengths(&mut connection), expected(&ASCII));
+
+            // committed, beside a transaction that began before
+            other.query("BEGIN").unwrap();
+            assert_eq!(lengths(&mut other), expected(&ASCII));
+            connection.query(&insert).unwrap();
+            assert_eq!(lengths(&mut connection), expected(&with_unicode));
+            assert_eq!(run(&mut connection), expected(&with_unicode)[0]);
+            assert_eq!(lengths(&mut other), expected(&ASCII));
+            other.query("COMMIT").unwrap();
+            assert_eq!(lengths(&mut other), expected(&with_unicode));
+
+            // gone again, for all but a transaction that began before
+            other.query("BEGIN").unwrap();
+            assert_eq!(lengths(&mut other), expected(&with_unicode));
+            connection.query("DELETE FROM t WHERE i = 5").unwrap();
+            if checkpoint {
+                // (a file can't be checkpointed while the other transaction reads)
+                connection.query("CHECKPOINT").ok();
+            }
+            assert_eq!(lengths(&mut connection), expected(&ASCII));
+            assert_eq!(lengths(&mut other), expected(&with_unicode));
+            other.query("COMMIT").unwrap();
+            assert_eq!(lengths(&mut other), expected(&ASCII));
+
+            // an update, whose RETURNING reads the new values
+            connection.query(&fill).unwrap();
+            assert_eq!(lengths(&mut connection), expected(&ASCII));
+            let update = format!("UPDATE t SET s = '{UNICODE}' WHERE i = 2 RETURNING length(s)");
+            assert_eq!(one(&mut connection, &update), vec![UNICODE.chars().count().to_string()]);
+            let mut updated = ASCII;
+            updated[1] = Some(UNICODE);
+            assert_eq!(lengths(&mut connection), expected(&updated));
+            let insert = format!("INSERT INTO t VALUES (6, '{UNICODE}') RETURNING length(s)");
+            assert_eq!(one(&mut connection, &insert), vec![UNICODE.chars().count().to_string()]);
+        }
+        drop(connection);
+        drop(other);
+        drop(database);
+        // the statistics the file keeps
+        if let Some(path) = path {
+            let database = Database::open(path, false).unwrap();
+            let mut connection = database.connect().unwrap();
+            let strings = [Some(""), Some(UNICODE), None, ASCII[3], Some(UNICODE)];
+            assert_eq!(lengths(&mut connection), expected(&strings));
+            connection
+                .query("UPDATE t SET s = 'ASCII' WHERE s IS NOT NULL")
+                .unwrap();
+            assert_eq!(one(&mut connection, "SELECT sum(length(s)) FROM t"), vec!["20"]);
+        }
+    }
+    std::fs::remove_file(&file).ok();
+}
+
+/// Strings of nested values, of joins and unions, and of expressions that make other strings of an ASCII column.
+#[test]
+fn lengths_of_what_is_made_of_an_ascii_column() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("CREATE TABLE a AS SELECT i, 'value ' || i AS s, {'f': 'field ' || i} AS n FROM range(3000) r(i)")
+        .unwrap();
+    connection
+        .query("CREATE TABLE u AS SELECT i, 'wörter ' || i AS s FROM range(3000) r(i)")
+        .unwrap();
+    for (sql, length) in [
+        ("SELECT DISTINCT length(s) FROM a WHERE i = 7", "7"),
+        ("SELECT DISTINCT length(n.f) FROM a WHERE i = 7", "7"),
+        ("SELECT length(replace(s, 'value', 'é')) FROM a WHERE i = 7", "3"),
+        ("SELECT length(s || 'é') FROM a WHERE i = 7", "8"),
+        (
+            "SELECT length(CASE WHEN i = 7 THEN 'ééé' ELSE s END) FROM a WHERE i = 7",
+            "3",
+        ),
+        (
+            "SELECT length(coalesce(nullif(s, 'value 7'), 'ééé')) FROM a WHERE i = 7",
+            "3",
+        ),
+        (
+            "SELECT max(length(s)) FROM (SELECT s FROM a UNION ALL SELECT s FROM u)",
+            "11",
+        ),
+        (
+            "SELECT length(a.s) + length(u.s) FROM a JOIN u USING (i) WHERE i = 7",
+            "15",
+        ),
+        (
+            "SELECT length(substring(u.s, 1, 3)) FROM a JOIN u USING (i) WHERE i = 7",
+            "3",
+        ),
+        (
+            "WITH RECURSIVE r(s, n) AS (SELECT s, 0 FROM a WHERE i = 7 UNION ALL SELECT s || 'é', n + 1 FROM r \
+             WHERE n < 3) SELECT max(length(s)) FROM r",
+            "10",
+        ),
+    ] {
+        assert_eq!(one(&mut connection, sql), vec![length], "{sql}");
+    }
+    // a plan shows the same call, however it runs
+    for table in ["a", "u"] {
+        let plan = one(&mut connection, &format!("EXPLAIN SELECT length(s) FROM {table}")).join("\n");
+        assert!(plan.contains("length(s)"), "{plan}");
+    }
+}

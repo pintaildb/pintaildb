@@ -469,3 +469,14 @@ async fn connections_are_persistent_secrets_listed_redacted() {
     assert!(!file.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_restart_forgets_what_the_cells_set_up() {
+    let address = start().await;
+    assert_eq!(run(address, "CREATE TABLE kept AS SELECT 1 AS a", 10).await.status, 200);
+    let temporary = "CREATE TEMP TABLE gone AS SELECT 1 AS a";
+    assert_eq!(run(address, temporary, 10).await.status, 200);
+    assert_eq!(request(address, "POST", "/api/restart", None).await.status, 204);
+    assert_eq!(run(address, "FROM gone", 10).await.status, 400);
+    assert_eq!(run(address, "FROM kept", 10).await.status, 200);
+}

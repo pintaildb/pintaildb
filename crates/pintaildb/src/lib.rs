@@ -239,6 +239,22 @@ impl Database {
         self.instance.local_workers(count, threads)
     }
 
+    /// From now on, no connection to this database can give credentials for remote files (`CREATE SECRET`, the settings
+    /// and URL parameters with keys), nor use or see those of this machine (stored secrets, the environment): remote
+    /// files are read anonymously. For a server, whose users' statements get no rights but those its operator
+    /// configures. It cannot be undone; call it before the first connection.
+    pub fn refuse_client_credentials(&self) {
+        self.instance.refuse_client_credentials();
+    }
+
+    /// Lets every connection of this database read the remote files at `scope` and under it (`s3://bucket`,
+    /// `s3://bucket/folder`) with `access`: not write them, and no other file. A connection never sees the keys, and its
+    /// own settings and secrets don't count for those files. For a server, whose operator lists what its users'
+    /// statements may read with the server's keys ([`Database::refuse_client_credentials`]).
+    pub fn grant_remote_files(&self, scope: &str, access: RemoteAccess) -> Result<()> {
+        self.instance.grant_remote_files(scope, access)
+    }
+
     /// Gives every connection made from now on `workers`, as [`Connection::set_workers`] gives them to one.
     pub fn set_workers(
         &self,

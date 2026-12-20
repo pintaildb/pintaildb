@@ -515,13 +515,13 @@ pub fn unary_to_str<A: NativeType>(
     });
 }
 
-/// [`unary_to_str`] of strings of at most 16 bytes, which `f` writes at the start of the array it is given, giving
+/// [`unary_to_str`] of strings of at most `N` bytes, which `f` writes at the start of the array it is given, giving
 /// their length (e.g. decompressing a string packed in an integer).
-pub fn unary_to_short_str<A: NativeType>(
+pub fn unary_to_short_str<A: NativeType, const N: usize>(
     input: &Vector,
     result: &mut Vector,
     count: usize,
-    mut f: impl FnMut(A, &mut [u8; 16]) -> usize,
+    mut f: impl FnMut(A, &mut [u8; N]) -> usize,
 ) {
     let u = input.to_unified(count);
     let a = u.data::<A>();
@@ -529,6 +529,19 @@ pub fn unary_to_short_str<A: NativeType>(
     let rows = if constant { 1 } else { count };
     result.prepare_flat(rows);
     result.write_short_strs(rows, |i, bytes| u.is_valid(i).then(|| f(a[u.sel.get(i)], bytes)));
+    if constant {
+        result.set_constant();
+    }
+}
+
+/// The strings of `left` with those of `right` after them (`||`), NULL where either is.
+pub fn concat_str(left: &Vector, right: &Vector, result: &mut Vector, count: usize) {
+    let constant = |input: &Vector| input.vector_type() == VectorType::Constant;
+    let constant = constant(left) && constant(right);
+    let rows = if constant { 1 } else { count };
+    let (left, right) = (left.to_unified(rows), right.to_unified(rows));
+    result.prepare_flat(rows);
+    result.write_concat(rows, &left, &right);
     if constant {
         result.set_constant();
     }

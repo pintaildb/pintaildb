@@ -133,6 +133,9 @@ pub struct OptimizerOptions {
     pub threads: usize,
     /// the statement runs side-effecting CTEs before this plan (`HasSideEffects` of the whole of it)
     pub side_effects: bool,
+    /// The source of a DELETE keeps the columns its filters and joins read, as in C++: for the SQL of a plan, which
+    /// names the row id by its place among them. A DELETE that runs needs the row id alone.
+    pub delete_keeps_columns: bool,
     /// `TOP_N_WINDOW_ELIMINATION`
     pub topn_window_elimination: bool,
     /// `late_materialization_max_rows` and `preserve_insertion_order`
@@ -202,6 +205,7 @@ impl Default for OptimizerOptions {
             partitioned_execution: true,
             threads: 1,
             side_effects: false,
+            delete_keeps_columns: false,
             topn_window_elimination: true,
             late_materialization_options: late_materialization::LateMaterializationOptions {
                 max_rows: 50,
@@ -267,6 +271,7 @@ impl OptimizerOptions {
             partitioned_execution: false,
             threads: 1,
             side_effects: false,
+            delete_keeps_columns: false,
             topn_window_elimination: false,
             late_materialization_options: late_materialization::LateMaterializationOptions {
                 max_rows: 50,
@@ -331,6 +336,7 @@ impl OptimizerOptions {
             partitioned_execution: !off("partitioned_execution"),
             threads: 1,
             side_effects: false,
+            delete_keeps_columns: false,
             topn_window_elimination: !off("top_n_window_elimination"),
             late_materialization_options: late_materialization::LateMaterializationOptions {
                 max_rows: 50,
@@ -547,7 +553,7 @@ pub fn optimize_timed(
     }
     if options.unused_columns {
         plan = run("unused_columns", plan, &mut |mut plan| {
-            let renumbering = unused_columns::remove_unused_columns(&mut plan);
+            let renumbering = unused_columns::remove_unused_columns(&mut plan, options.delete_keeps_columns);
             if let Some(statistics_map) = statistics_map.as_mut() {
                 statistics_map.renumber(&renumbering);
             }
@@ -558,7 +564,8 @@ pub fn optimize_timed(
             let late = options.late_materialization_options;
             plan = run("late_materialization", plan, &mut |mut plan| {
                 if late_materialization::optimize(&mut plan, late) {
-                    let renumbering = unused_columns::remove_unused_columns_with(&mut plan, false);
+                    let renumbering =
+                        unused_columns::remove_unused_columns_with(&mut plan, false, options.delete_keeps_columns);
                     if let Some(statistics_map) = statistics_map.as_mut() {
                         statistics_map.renumber(&renumbering);
                     }
@@ -605,7 +612,8 @@ pub fn optimize_timed(
         let unused = options.unused_columns;
         plan = run("topn_window_elimination", plan, &mut |mut plan| {
             if topn_window_elimination::optimize(&mut plan) && unused {
-                let renumbering = unused_columns::remove_unused_columns_with(&mut plan, false);
+                let renumbering =
+                    unused_columns::remove_unused_columns_with(&mut plan, false, options.delete_keeps_columns);
                 if let Some(statistics_map) = statistics_map.as_mut() {
                     statistics_map.renumber(&renumbering);
                 }

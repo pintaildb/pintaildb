@@ -24,6 +24,8 @@ thread_local! {
     /// part is resolved to positions already, or with projections of the same table index in two places (late
     /// materialization's copies), which a renumbering of the bindings of one would move in the other.
     static KEEP_PROJECTION_COLUMNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the source of a DELETE keeps the columns its own expressions read (`delete_keeps_columns`).
+    static DELETE_KEEPS_COLUMNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The next table index of the plan, for the projections a pruned recursive CTE gets.
     static NEXT_TABLE_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The new places of the columns of the readers of pruned materialized CTEs. The plan was renumbered below each
@@ -31,9 +33,12 @@ thread_local! {
     static CTE_READER_RENUMBERING: RefCell<HashMap<ColumnBinding, ColumnBinding>> = RefCell::new(HashMap::new());
 }
 
-/// Returns where the columns that moved went.
-pub fn remove_unused_columns(plan: &mut LogicalOperator) -> HashMap<ColumnBinding, ColumnBinding> {
-    remove_unused_columns_with(plan, true)
+/// Returns where the columns that moved went. `delete_keeps_columns` is that of the optimizer's options.
+pub fn remove_unused_columns(
+    plan: &mut LogicalOperator,
+    delete_keeps_columns: bool,
+) -> HashMap<ColumnBinding, ColumnBinding> {
+    remove_unused_columns_with(plan, true, delete_keeps_columns)
 }
 
 /// [`remove_unused_columns`]; without `trim_projections`, the unread columns of projections become NULLs in place,
@@ -41,6 +46,7 @@ pub fn remove_unused_columns(plan: &mut LogicalOperator) -> HashMap<ColumnBindin
 pub fn remove_unused_columns_with(
     plan: &mut LogicalOperator,
     trim_projections: bool,
+    delete_keeps_columns: bool,
 ) -> HashMap<ColumnBinding, ColumnBinding> {
     let nested = has_nested_plan(plan);
     WINDOW_RENUMBERING.with(|r| *r.borrow_mut() = (!nested).then(HashMap::new));
@@ -48,6 +54,7 @@ pub fn remove_unused_columns_with(
     CTE_READER_RENUMBERING.with(|r| r.borrow_mut().clear());
     KEEP_PROJECTION_COLUMNS
         .with(|k| k.set(!trim_projections || has_recursive_cte(plan) || has_repeated_projection(plan)));
+    DELETE_KEEPS_COLUMNS.with(|keep| keep.set(delete_keeps_columns));
     NEXT_TABLE_INDEX.with(|next| next.set(super::common_subplan::max_table_index(plan) + 1));
     // the columns of the result are all read, by position
     visit(plan, true, &mut HashSet::new());
@@ -150,8 +157,7 @@ fn children_by_position(kind: &K, by_position: bool) -> bool {
         | K::Unnest { .. }
         | K::SecureView { .. }
         | K::ColumnSelect { .. } => by_position,
-        // `RemoveUnusedColumns` of LOGICAL_DELETE keeps everything its source binds, which are the columns its
-        // expressions read: here the source's columns all get bound, so those it reads are what stay
+        // a DELETE reads the row id, through an expression, and no other column of its source
         K::Delete { .. } => false,
         // the actions, the row id and the marker are expressions on the join (C++ has them in a projection above it)
         K::MergeInto { .. } => false,
@@ -583,7 +589,9 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
     }
     // `RemoveUnusedColumns` visits the source of a DELETE with everything referenced: every column the source binds
     // stays in its output, a scan's filter columns too, which here are the columns its expressions read
-    if let K::Delete { .. } = &op.kind {
+    if let K::Delete { .. } = &op.kind
+        && DELETE_KEEPS_COLUMNS.with(std::cell::Cell::get)
+    {
         for child in &mut op.children {
             collect_subtree_columns(child, used);
         }

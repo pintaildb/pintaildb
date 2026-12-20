@@ -45,6 +45,122 @@ pub fn compress(plan: &mut LogicalOperator, statistics: &mut StatisticsMap, perf
         perfect_ht_threshold,
     };
     pass.visit(plan);
+    drop_round_trips(plan, statistics, &mut next);
+}
+
+/// Where a projection that compresses sits on the one that restored the same column of the same compressed values (an
+/// aggregate above an aggregate, or a sort above one), passes the compressed column through both instead. C++ restores
+/// the column and compresses it again (TPC-H Q16: `p_brand` of every distinct group, for the aggregate above).
+fn drop_round_trips(plan: &mut LogicalOperator, statistics: &mut StatisticsMap, next: &mut usize) {
+    for child in &mut plan.children {
+        drop_round_trips(child, statistics, next);
+    }
+    let K::Projection { expressions: above, .. } = &mut plan.kind else {
+        return;
+    };
+    let [below] = plan.children.as_mut_slice() else {
+        return;
+    };
+    let K::Projection {
+        table_index,
+        expressions: restored,
+    } = &mut below.kind
+    else {
+        return;
+    };
+    let before = *table_index;
+    // the columns of `below` that the projection above reads, how often
+    let mut reads = vec![0usize; restored.len()];
+    for expr in above.iter_mut() {
+        expr.walk_mut(&mut |e| {
+            if let BoundExprKind::ColumnRef { binding, depth: 0 } = &e.kind
+                && binding.table_index == before
+            {
+                reads[binding.column_index] += 1;
+            }
+        });
+    }
+    let mut passed = vec![false; restored.len()];
+    for expr in above.iter_mut() {
+        let Some(BoundExprKind::ColumnRef { binding, depth: 0 }) = compression_input(expr).map(|input| &input.kind)
+        else {
+            continue;
+        };
+        let binding = *binding;
+        // a column read elsewhere too is needed as it was
+        if binding.table_index != before || reads[binding.column_index] != 1 {
+            continue;
+        }
+        let Some(compressed) = round_trip(expr, &restored[binding.column_index]) else {
+            continue;
+        };
+        *expr = BoundExpr::column_ref(binding, compressed.return_type.clone(), "");
+        restored[binding.column_index] = compressed;
+        passed[binding.column_index] = true;
+    }
+    if !passed.contains(&true) {
+        return;
+    }
+    // a new table index: the statistics of columns above can still be those of a column restored here, by its binding,
+    // which are not those of the compressed values it has now
+    *table_index = *next;
+    *next += 1;
+    let after = *table_index;
+    for (column, _) in passed.iter().enumerate().filter(|&(_, passed)| !passed) {
+        statistics.copy(ColumnBinding::new(before, column), ColumnBinding::new(after, column));
+    }
+    for expr in above.iter_mut() {
+        expr.walk_mut(&mut |e| {
+            if let BoundExprKind::ColumnRef { binding, depth: 0 } = &mut e.kind
+                && binding.table_index == before
+            {
+                binding.table_index = after;
+            }
+        });
+    }
+}
+
+/// What `expr` compresses, when it is an expression [`integral_compress`] or [`string_compress`] makes.
+fn compression_input(expr: &BoundExpr) -> Option<&BoundExpr> {
+    match &expr.kind {
+        BoundExprKind::Cast { child, .. } if expr.is_compressed_cast() => Some(child),
+        BoundExprKind::Function { function, children, .. }
+            if function.name.starts_with("__internal_compress_string_")
+                || function.name.starts_with("__internal_compress_integral_") =>
+        {
+            children.first()
+        }
+        _ => None,
+    }
+}
+
+/// The compressed values `restored` restores, when `compress` compresses its column to just those again.
+fn round_trip(compress: &BoundExpr, restored: &BoundExpr) -> Option<BoundExpr> {
+    let same_offset = |a: &BoundExpr, b: &BoundExpr| match (&a.kind, &b.kind) {
+        (BoundExprKind::Constant(a), BoundExprKind::Constant(b)) => !a.is_null() && a == b,
+        _ => false,
+    };
+    let compressed = match (&compress.kind, &restored.kind) {
+        (BoundExprKind::Cast { .. }, BoundExprKind::Cast { child, .. }) if restored.is_compressed_cast() => child,
+        (
+            BoundExprKind::Function { children: to, .. },
+            BoundExprKind::Function {
+                function,
+                children: from,
+                ..
+            },
+        ) => match (to.as_slice(), from.as_slice()) {
+            ([_], [compressed]) if function.name == "__internal_decompress_string" => compressed,
+            ([_, to], [compressed, from])
+                if function.name.starts_with("__internal_decompress_integral_") && same_offset(to, from) =>
+            {
+                compressed
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (compressed.return_type == compress.return_type).then(|| compressed.clone())
 }
 
 struct Pass<'a> {
@@ -1013,7 +1129,7 @@ fn compress_mini_string(args: &DataChunk, result: &mut Vector) -> Result<()> {
 /// `StringDecompress`.
 fn decompress_string<C: Packed>(args: &DataChunk, result: &mut Vector) -> Result<()> {
     // at most 15 bytes, written where they go
-    executor::unary_to_short_str::<C>(args.column(0), result, args.len(), |packed, out| {
+    executor::unary_to_short_str::<C, 16>(args.column(0), result, args.len(), |packed, out| {
         let value = packed.to_u128();
         if C::SIZE == 1 {
             // `MiniStringDecompress`

@@ -264,10 +264,18 @@ pub fn prepare_plan(mut op: LogicalOperator) -> LogicalOperator {
     // with forced exchanges each copy of a join would set the filter from its own partition: they go without
     use crate::optimizer::distribute_cost::{cluster_profile, plan_nodes};
     let workers = exchange::workers::current();
+    let of_this_query = |mut profile: crate::optimizer::distribute_cost::ClusterProfile| {
+        profile.threads_here = exchange::workers::query_threads();
+        profile.threads = match exchange::workers::thread_limit() {
+            0 => profile.threads,
+            limit => profile.threads.min(limit),
+        };
+        profile
+    };
     match exchange::forced::forced_partitions() {
         // the test mode of forced exchanges: the distributed planner's pass splits all it can
         Some(partitions) => op = crate::optimizer::distribute::distribute(op, partitions),
-        None => match cluster_profile().or_else(|| workers.as_ref()?.profile()) {
+        None => match cluster_profile().or_else(|| workers.as_ref()?.profile().map(of_this_query)) {
             // the cost model says on how many nodes: workers, or without them copies of each fragment in this process
             Some(profile) if op.estimate.is_some() => {
                 let (plan, choice) = plan_nodes(op, &profile, |plan| match &workers {

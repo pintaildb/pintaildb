@@ -384,7 +384,7 @@ fn short_strings_are_written_inlined_or_into_the_buffer() {
     let rows = lengths.len() + 1;
     let mut v = Vector::new(LogicalType::VARCHAR, rows);
     v.prepare_flat(rows);
-    v.write_short_strs(rows, |row, bytes| {
+    v.write_short_strs(rows, |row, bytes: &mut [u8; 16]| {
         let length = *lengths.get(row)?;
         for (i, byte) in bytes[..length].iter_mut().enumerate() {
             *byte = b'a' + (row + i) as u8;
