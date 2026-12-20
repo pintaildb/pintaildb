@@ -410,3 +410,47 @@ fn fill_binary_copies_agree() {
         check(&i32s, i32::wrapping_add);
     }
 }
+
+/// `concat_str` of flat, constant and dictionary vectors: the bytes of both sides of each row, NULL where either is.
+#[test]
+fn strings_put_together_by_row() {
+    let texts: Vec<Option<&str>> = vec![
+        Some(""),
+        Some("ab"),
+        None,
+        Some("twelve bytes"),
+        Some("more than twelve bytes"),
+        Some("x"),
+    ];
+    let value = |text: &Option<&str>| text.map_or(Value::null(LogicalType::VARCHAR), Value::varchar);
+    let count = texts.len();
+    let mut flat = Vector::new(LogicalType::VARCHAR, count);
+    for (row, text) in texts.iter().enumerate() {
+        flat.set_value(row, &value(text)).unwrap();
+    }
+    let mut reversed = flat.clone();
+    reversed.slice(&SelectionVector::from_vec((0..count as u32).rev().collect()), count);
+    let both = |a: &Option<&str>, b: &Option<&str>| match (a, b) {
+        (Some(a), Some(b)) => Value::varchar(format!("{a}{b}")),
+        _ => Value::null(LogicalType::VARCHAR),
+    };
+    let mut result = Vector::new(LogicalType::VARCHAR, 1);
+    concat_str(&flat, &reversed, &mut result, count);
+    for row in 0..count {
+        assert_eq!(result.get_value(row), both(&texts[row], &texts[count - 1 - row]));
+    }
+    for text in &texts {
+        let constant = Vector::constant(&value(text));
+        concat_str(&constant, &flat, &mut result, count);
+        for (row, other) in texts.iter().enumerate() {
+            assert_eq!(result.get_value(row), both(text, other));
+        }
+        concat_str(&flat, &constant, &mut result, count);
+        for (row, other) in texts.iter().enumerate() {
+            assert_eq!(result.get_value(row), both(other, text));
+        }
+        concat_str(&constant, &constant, &mut result, count);
+        assert_eq!(result.vector_type(), VectorType::Constant);
+        assert_eq!(result.get_value(0), both(text, text));
+    }
+}

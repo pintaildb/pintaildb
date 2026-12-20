@@ -30,6 +30,12 @@ export function setCellView(name: string | null, columns: SchemaColumn[], forget
   catalog.schema = withCellViews(served);
 }
 
+/** The session started again: no named cell has its view any more. */
+export function forgetCellViews() {
+  cellViews.clear();
+  catalog.schema = withCellViews(served);
+}
+
 let pending: Promise<void> | null = null;
 let again = false;
 

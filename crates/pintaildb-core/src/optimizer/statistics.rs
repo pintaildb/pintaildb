@@ -2232,6 +2232,13 @@ impl StatisticsPropagator {
                 ..inner.clone()
             };
         }
+        // `LengthPropagateStats`: the characters of ASCII strings are their bytes, which are not read to count them
+        if let [child] = stats.as_slice()
+            && child.strings.as_ref().is_some_and(|strings| !strings.has_unicode)
+            && let Some(ascii) = crate::function::generic::length_of_ascii(function)
+        {
+            *function = Arc::new(ascii);
+        }
         // `StringStats` of `length`: the longest string bounds it, and so does the shortest without unicode
         if matches!(
             function.name.as_str(),
@@ -5079,4 +5086,41 @@ fn between_ops(lower_inclusive: bool, upper_inclusive: bool) -> (ComparisonOp, C
             ComparisonOp::LessThan
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether statistics make `length` of `string` count the bytes in the strings' headers, and what it then gives.
+    fn length_of(string: &str) -> (bool, Value) {
+        let mut length = crate::function::generic::bind_generic_function(
+            "length",
+            vec![BoundExpr::constant(Value::varchar(string))],
+        )
+        .unwrap();
+        StatisticsPropagator::default().expression(&mut length, false);
+        let BoundExprKind::Function { function, .. } = &length.kind else {
+            panic!("a call of length");
+        };
+        assert_eq!(function.name, "length");
+        assert_eq!(function.to_string(), "length(VARCHAR) -> BIGINT");
+        let ascii = crate::function::generic::is_length_of_ascii(function);
+        let value = crate::execution::expression_executor::try_evaluate_scalar(&length).unwrap();
+        (ascii, value)
+    }
+
+    #[test]
+    fn length_of_strings_without_unicode_takes_their_bytes() {
+        assert_eq!(length_of("a longer string of ASCII"), (true, Value::bigint(24)));
+        assert_eq!(length_of("é and 日本語"), (false, Value::bigint(9)));
+        // of a column nothing is known of
+        let column = BoundExpr::column_ref(ColumnBinding::new(0, 0), LogicalType::VARCHAR, "s");
+        let mut length = crate::function::generic::bind_generic_function("length", vec![column]).unwrap();
+        StatisticsPropagator::default().expression(&mut length, false);
+        let BoundExprKind::Function { function, .. } = &length.kind else {
+            panic!("a call of length");
+        };
+        assert!(!crate::function::generic::is_length_of_ascii(function));
+    }
 }

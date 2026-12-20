@@ -428,7 +428,8 @@ struct ScalarRef {
     error_on_zero: bool,
     cannot_error: bool,
     volatile: bool,
-    /// it runs without its overflow check ([`ScalarFunction::with_unchecked`])
+    /// it runs without its overflow check ([`ScalarFunction::with_unchecked`]), or is `length` of strings that are all
+    /// ASCII ([`length_of_ascii`](crate::function::generic::length_of_ascii))
     unchecked: bool,
 }
 
@@ -498,7 +499,11 @@ fn rebound_function(bound: &BoundExpr, function: &ScalarFunction) -> Option<Arc<
     let own_bound = function.bound.is_some() && function.unchecked.is_none();
     // the arguments may differ: a binder can add children after it made the function (the options of `list_sort`),
     // so the reader keeps those it wrote
-    (std::ptr::fn_addr_eq(found.function, function.function)
+    let same_callback = std::ptr::fn_addr_eq(found.function, function.function)
+        // which the reader makes again of the `length` it binds
+        || (crate::function::generic::is_length_of_ascii(function)
+            && crate::function::generic::length_of_ascii(found).is_some());
+    (same_callback
         && found.name == function.name
         && found.return_type == function.return_type
         && found.bound.is_some() == own_bound
@@ -604,6 +609,11 @@ impl<'de> Deserialize<'de> for BoundExpr {
                     ))
                 })?;
             let mut found = (*found).clone();
+            if placeholder.unchecked.is_some() {
+                found = crate::function::generic::length_of_ascii(&found).ok_or_else(|| {
+                    failed_read::<D::Error>(format!("no {} of ASCII strings for its types", placeholder.name))
+                })?;
+            }
             found.arguments = placeholder.arguments.clone();
             found.null_on_zero = placeholder.null_on_zero;
             found.error_on_zero = placeholder.error_on_zero;
@@ -747,7 +757,7 @@ pub mod scalar {
             error_on_zero: function.error_on_zero,
             cannot_error: function.cannot_error,
             volatile: function.volatile,
-            unchecked,
+            unchecked: unchecked || crate::function::generic::is_length_of_ascii(function),
         }
         .serialize(s)
     }
@@ -778,7 +788,10 @@ pub mod scalar {
         function.error_on_zero = r.error_on_zero;
         function.cannot_error = r.cannot_error;
         function.volatile = r.volatile;
-        if r.unchecked {
+        if r.unchecked && matches!(r.source, Source::Rebind) {
+            // for the expression that holds it, which binds it again
+            function.unchecked = Some(not_rebound);
+        } else if r.unchecked {
             let callback = crate::function::operators::unchecked_arithmetic(
                 &function.name,
                 &function.return_type,

@@ -9,6 +9,7 @@ pub mod codec;
 mod copy;
 mod gather;
 mod selection;
+mod shared_strs;
 mod validity;
 
 pub use bit_lookup::{bitmap_mask, bitmap_masks};
@@ -18,6 +19,7 @@ pub use chunk::DataChunk;
 pub use copy::StringCopy;
 pub use gather::ChunkRows;
 pub use selection::{SelectionVector, max_index};
+pub use shared_strs::{SharedStr, SharedStrs};
 pub use validity::ValidityMask;
 
 use crate::types::{Interval, ListEntry, LogicalType, NativeType, PhysicalType, StringT};
@@ -454,6 +456,11 @@ impl Vector {
         self.flat_ref().data.as_slice()
     }
 
+    /// The buffer of [`Self::data`], for a reader that keeps those of many vectors at hand.
+    pub(crate) fn data_view(&self) -> DataBuffer {
+        DataBuffer::view(&self.flat_ref().data)
+    }
+
     /// Mutable values of a flat or constant vector; copies the buffer first if it is shared.
     ///
     /// Not available for strings: a string written here could point at bytes this vector does
@@ -834,6 +841,7 @@ impl Vector {
         let buffer = self.string_buffer();
         let mut nulls = Vec::new();
         {
+            let mut buffer = buffer.writer();
             // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
             let strings = unsafe { self.string_data_mut() };
             let mut bytes = Vec::new();
@@ -851,22 +859,53 @@ impl Vector {
         }
     }
 
-    /// [`Self::write_strs`] of strings of at most 16 bytes, which `produce` writes at the start of the array it is
+    /// [`Self::write_strs`] of strings of at most `N` bytes, which `produce` writes at the start of the array it is
     /// given, giving their length (or `None` for a NULL): no bytes in a buffer between, and the string buffer only for
     /// those longer than an inlined string.
-    pub fn write_short_strs(&mut self, rows: usize, mut produce: impl FnMut(usize, &mut [u8; 16]) -> Option<usize>) {
+    pub fn write_short_strs<const N: usize>(
+        &mut self,
+        rows: usize,
+        mut produce: impl FnMut(usize, &mut [u8; N]) -> Option<usize>,
+    ) {
         let buffer = self.string_buffer();
         let mut nulls = Vec::new();
         {
+            let mut buffer = buffer.writer();
             // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
             let strings = unsafe { self.string_data_mut() };
-            let mut bytes = [0u8; 16];
+            let mut bytes = [0u8; N];
             for (row, slot) in strings[..rows].iter_mut().enumerate() {
                 match produce(row, &mut bytes) {
-                    Some(length) if length <= StringT::INLINE_LENGTH => *slot = StringT::inlined(&bytes[..length]),
+                    Some(length) if length <= StringT::INLINE_LENGTH => *slot = StringT::inlined_start(&bytes, length),
                     Some(length) => *slot = buffer.add(&bytes[..length]),
                     None => nulls.push(row),
                 }
+            }
+        }
+        for row in nulls {
+            self.set_null(row, true);
+        }
+    }
+
+    /// [`Self::write_strs`] of the string of each row of `left` with that of `right` after it, NULL where either is.
+    pub fn write_concat(&mut self, rows: usize, left: &UnifiedFormat, right: &UnifiedFormat) {
+        let buffer = self.string_buffer();
+        let mut nulls = Vec::new();
+        {
+            let mut buffer = buffer.writer();
+            let (lefts, rights) = (left.data::<StringT>(), right.data::<StringT>());
+            // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
+            let strings = unsafe { self.string_data_mut() };
+            for (row, slot) in strings[..rows].iter_mut().enumerate() {
+                if !left.is_valid(row) || !right.is_valid(row) {
+                    nulls.push(row);
+                    continue;
+                }
+                let (first, second) = (&lefts[left.sel.get(row)], &rights[right.sel.get(row)]);
+                *slot = match first.inlined_concat(second) {
+                    Some(both) => both,
+                    None => buffer.add_both(left.str_at(row), right.str_at(row)),
+                };
             }
         }
         for row in nulls {
@@ -1187,12 +1226,9 @@ fn gather(source: &Vector, sel: &SelectionVector, count: usize) -> Flat {
     flat.capacity = count;
     flat.validity = ValidityMask::new(count);
     if !src.validity.all_valid() && count > 0 {
+        // (no mask where none of the rows is NULL, which the readers of vectors look at first)
         flat.validity
             .set_range(0, count, |i| src.validity.is_valid(row_sel.get(i)));
-        // no mask where none of the rows is NULL, which the readers of vectors look at first
-        if flat.validity.count_valid(count) == count {
-            flat.validity.set_all_valid();
-        }
     }
     let physical = ty.physical_type();
     let data: DataBuffer;

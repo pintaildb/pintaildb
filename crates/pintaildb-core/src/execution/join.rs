@@ -49,7 +49,7 @@ use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{KeyHasher, RowKey, create_row_keys};
 use pintaildb_common::sync::SleepingMutex;
-use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
+use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType, StringT};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, StringCopy, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -420,6 +420,9 @@ const BYTES_PER_KEY: usize = 64;
 /// A thread of the build side adds its rows once it has this many chunks, so that what threads
 /// hold apart stays small next to the memory limit.
 const LOCAL_BUILD_CHUNKS: usize = 64;
+
+/// The most rows of a block of the rows a thread sinks into the build side ([`BuildBlock`]).
+const BUILD_BLOCK_ROWS: usize = 32 * STANDARD_VECTOR_SIZE;
 
 /// How many partitions the keys of the build side go into.
 const PARTITIONS: usize = 64;
@@ -1036,10 +1039,19 @@ fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -
         PhysicalType::UInt64 => find!(u64),
         other => unreachable!("{other} keys are not words"),
     }
+    matched_rows(right)
+}
+
+/// The probe rows with a build row, `None` for all of them in order, and the build row of each.
+type MatchedRows = (Option<Vec<u32>>, Vec<u32>);
+
+/// The rows that have a build row in `right`, which holds `u32::MAX` for one without, and those build rows: `None` for
+/// the rows where every row has one.
+fn matched_rows(mut right: Vec<u32>) -> MatchedRows {
     if !right.contains(&u32::MAX) {
         return (None, right);
     }
-    let left: Vec<u32> = (0..count as u32)
+    let left: Vec<u32> = (0..right.len() as u32)
         .filter(|&row| right[row as usize] != u32::MAX)
         .collect();
     right.retain(|&build_row| build_row != u32::MAX);
@@ -1419,14 +1431,14 @@ impl JoinBuild {
         );
     }
 
-    /// The build rows listed in `rows`, as a chunk of their own.
-    fn rows_of(&self, rows: &[u32]) -> DataChunk {
+    /// The build rows listed in `rows`, as a chunk of their own with room for `room` rows.
+    fn rows_of(&self, rows: &[u32], room: usize) -> DataChunk {
         let sel = SelectionVector::from_vec(rows.to_vec());
         let columns = self
             .columns
             .iter()
             .map(|source| {
-                let mut column = Vector::new(source.logical_type().clone(), rows.len().max(1));
+                let mut column = Vector::new(source.logical_type().clone(), room.max(rows.len()).max(1));
                 column.copy_from(source, &sel, rows.len(), 0, StringCopy::Deep);
                 column
             })
@@ -1715,6 +1727,7 @@ impl Partition {
     }
 
     /// The group of `key`, whose hash is `hash`.
+    #[inline]
     fn group(&self, hash: u64, key: &JoinKey) -> Option<usize> {
         self.table.find(hash, |group| self.keys.is_at(group, key)).ok()
     }
@@ -1991,6 +2004,37 @@ impl FinishedBuild {
             .map(|group| (partition, group))
     }
 
+    /// The build row of each string of `vector`, `u32::MAX` for one without, of a build whose keys have one row each:
+    /// each string is looked up as it is read, with no key, hash or group of it kept.
+    fn unique_string_rows(&self, vector: &Vector, count: usize) -> Vec<u32> {
+        let format = vector.to_unified(count);
+        let strings = format.data::<StringT>();
+        let find = |row: usize| {
+            let index = format.sel.get(row);
+            if !format.validity.is_valid(index) {
+                return None;
+            }
+            let string = &strings[index];
+            let key = match string.inlined_words() {
+                // [`pack_short_string`], from the words the string is
+                Some((head, _)) if string.len() <= 7 => JoinKey::Word((head << 8) | string.len() as u64),
+                _ => {
+                    let bytes = format.str_at(row);
+                    pack_string(bytes).map_or_else(|| JoinKey::Row(RowKey::from_bytes(bytes)), JoinKey::Quad)
+                }
+            };
+            // short strings whose words are close together are in an array, and then in no table
+            if let (Some(dense), JoinKey::Word(word)) = (&self.dense, &key) {
+                let (partition, group) = dense.find(*word)?;
+                return Some(self.partitions[partition].rows[group]);
+            }
+            let hash = key_hash(&key);
+            let partition = &self.partitions[if self.partitioned { partition_of_hash(hash) } else { 0 }];
+            partition.group(hash, &key).map(|group| partition.rows[group])
+        };
+        (0..count).map(|row| find(row).unwrap_or(u32::MAX)).collect()
+    }
+
     /// [`Self::find`] of each key, a window of them at a time: the slots of a window's keys, then the keys of
     /// its candidate groups, are fetched for all of its rows first, so that their reads from memory overlap rather than wait one by one.
     fn find_all(&self, keys: &[Option<JoinKey>]) -> Vec<Option<(usize, usize)>> {
@@ -2091,8 +2135,10 @@ impl KeySegment {
 #[derive(Debug)]
 struct LocalBuild {
     /// the rows, copied in as they come, as C++ appends them to the blocks of its rows: not the chunks, which would
-    /// keep what they slice, and be freed together at the end, leaving room the allocator does not give back
-    columns: Vec<Vector>,
+    /// keep what they slice, and be freed together at the end, leaving room the allocator does not give back. They are
+    /// in blocks, as they are copied once more anyway, to the columns of the build: a column that grew would be copied
+    /// each time it does
+    blocks: Vec<BuildBlock>,
     /// how many chunks came
     chunks: usize,
     rows: usize,
@@ -2110,10 +2156,21 @@ struct LocalBuild {
     spilled_rows: usize,
 }
 
+/// Some of the rows of a [`LocalBuild`], one after another.
+#[derive(Debug)]
+struct BuildBlock {
+    columns: Vec<Vector>,
+    /// the first of them among the rows of the build
+    first: usize,
+    rows: usize,
+    /// how many rows it has room for
+    room: usize,
+}
+
 impl LocalBuild {
     fn new() -> Self {
         Self {
-            columns: Vec::new(),
+            blocks: Vec::new(),
             chunks: 0,
             rows: 0,
             bytes: 0,
@@ -2140,23 +2197,45 @@ impl LocalBuild {
     fn push_rows(&mut self, chunk: &DataChunk) -> usize {
         self.bytes += estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
         let first = self.rows;
-        if self.columns.is_empty() {
-            self.columns = chunk
-                .columns()
-                .iter()
-                .map(|column| Vector::with_room(column.logical_type().clone(), chunk.len().max(STANDARD_VECTOR_SIZE)))
-                .collect();
+        let full = |block: &BuildBlock| block.room - block.rows < chunk.len();
+        if self.blocks.last().is_none_or(full) {
+            // as many rows as there are, so that few rows take little room and many come in few blocks
+            let room = first.clamp(STANDARD_VECTOR_SIZE, BUILD_BLOCK_ROWS).max(chunk.len());
+            let with_room = |column: &Vector| Vector::with_room(column.logical_type().clone(), room);
+            self.blocks.push(BuildBlock {
+                columns: chunk.columns().iter().map(with_room).collect(),
+                first,
+                rows: 0,
+                room,
+            });
         }
-        let rows = self.rows + chunk.len();
-        for (target, source) in self.columns.iter_mut().zip(chunk.columns()) {
-            if target.capacity() < rows {
-                target.reserve(rows.next_power_of_two());
-            }
-            target.copy_range_from(source, 0, chunk.len(), self.rows, StringCopy::Reference);
+        let block = self.blocks.last_mut().expect("just pushed");
+        for (target, source) in block.columns.iter_mut().zip(chunk.columns()) {
+            target.copy_range_from(source, 0, chunk.len(), block.rows, StringCopy::Reference);
         }
-        self.rows = rows;
+        block.rows += chunk.len();
+        self.rows += chunk.len();
         self.chunks += 1;
         first
+    }
+
+    /// Takes the rows, as one chunk.
+    fn take_rows(&mut self) -> DataChunk {
+        let mut blocks = std::mem::take(&mut self.blocks);
+        if blocks.len() == 1 {
+            return DataChunk::from_columns(blocks.remove(0).columns, self.rows);
+        }
+        let types = blocks.first().map_or(&[][..], |block| &block.columns);
+        let mut columns: Vec<Vector> = types
+            .iter()
+            .map(|column| Vector::with_room(column.logical_type().clone(), self.rows))
+            .collect();
+        for block in &blocks {
+            for (target, source) in columns.iter_mut().zip(&block.columns) {
+                target.copy_range_from(source, 0, block.rows, block.first, StringCopy::Reference);
+            }
+        }
+        DataChunk::from_columns(columns, self.rows)
     }
 }
 
@@ -2650,12 +2729,12 @@ impl PhysicalJoin {
     fn hand_over(build: &mut JoinBuild, local: LocalBuild) -> usize {
         let first = build.count as u32;
         build.reserved += local.charged;
-        if local.rows > 0 {
-            for (pending, source) in build.pending.iter_mut().zip(local.columns) {
-                pending.push((source, build.count, local.rows));
+        for block in local.blocks.into_iter().filter(|block| block.rows > 0) {
+            for (pending, source) in build.pending.iter_mut().zip(block.columns) {
+                pending.push((source, build.count + block.first, block.rows));
             }
-            build.count += local.rows;
         }
+        build.count += local.rows;
         // the keys wait to be put after the others until the build is done, on its threads
         for (segments, keys) in build.segments.iter_mut().zip(local.keys) {
             if !keys.is_empty() {
@@ -2719,7 +2798,7 @@ impl PhysicalJoin {
         if (0..PARTITIONS).all(|p| new >> p & 1 == 0 || lot.keys[p].is_empty()) {
             return Ok(lot);
         }
-        let rows = DataChunk::from_columns(std::mem::take(&mut lot.columns), lot.rows);
+        let rows = lot.take_rows();
         let mut gone = vec![false; lot.rows];
         for partition in (0..PARTITIONS).filter(|p| new >> p & 1 == 1) {
             let keys = std::mem::take(&mut lot.keys[partition]);
@@ -2744,7 +2823,7 @@ impl PhysicalJoin {
         let count = live.len();
         let bytes = (lot.bytes as u128 * count as u128 / lot.rows as u128) as usize;
         let sel = SelectionVector::from_vec(live);
-        lot.columns = rows
+        let columns = rows
             .columns()
             .iter()
             .map(|source| {
@@ -2753,6 +2832,12 @@ impl PhysicalJoin {
                 column
             })
             .collect();
+        lot.blocks = vec![BuildBlock {
+            columns,
+            first: 0,
+            rows: count,
+            room: count,
+        }];
         lot.rows = count;
         lot.bytes = bytes;
         let charged = lot.charged.min(bytes);
@@ -2858,7 +2943,7 @@ impl PhysicalJoin {
             let keys = std::mem::take(&mut build.keys[partition]);
             let rows = keys.rows;
             for part in rows.chunks(STANDARD_VECTOR_SIZE) {
-                spill.build.write(partition, &build.rows_of(part))?;
+                spill.build.write(partition, &build.rows_of(part, part.len()))?;
             }
             for &row in &rows {
                 dead[row as usize] = true;
@@ -2877,15 +2962,11 @@ impl PhysicalJoin {
             new_row[old as usize] = new as u32;
         }
         let old_count = build.count;
-        let mut columns = build.rows_of(&live).columns().to_vec();
-        for column in &mut columns {
-            // more rows come in after these
-            let mut grown = Vector::new(column.logical_type().clone(), live.len().max(STANDARD_VECTOR_SIZE));
-            let sel = SelectionVector::from_vec((0..live.len() as u32).collect());
-            grown.copy_from(column, &sel, live.len(), 0, StringCopy::Deep);
-            *column = grown;
-        }
-        build.columns = columns;
+        // more rows come in after these
+        build.columns = build
+            .rows_of(&live, live.len().max(STANDARD_VECTOR_SIZE))
+            .columns()
+            .to_vec();
         build.count = live.len();
         for keys in &mut build.keys {
             for row in keys.rows.iter_mut() {
@@ -3246,6 +3327,28 @@ impl PhysicalJoin {
             .collect())
     }
 
+    /// The rows of `input` with a build row and that of each, as [`unique_matches`] gives them, where the keys are of a
+    /// kind that is looked up one by one and each has one build row; `None` for the others.
+    fn unique_pairs(&self, build: &FinishedBuild, kind: KeyKind, input: &DataChunk) -> Result<Option<MatchedRows>> {
+        match (kind, &build.dense) {
+            (KeyKind::Word, Some(dense)) => {
+                let Some(build_rows) = &dense.rows else {
+                    return Ok(None);
+                };
+                let keys = execute(&self.conditions[0].left, input)?;
+                Ok(Some(unique_matches(&keys, input.len(), dense.min, build_rows)))
+            }
+            // (larger tables are read a window of keys at a time, [`FinishedBuild::find_all`])
+            (KeyKind::String, _)
+                if build.cached && build.partitions.iter().all(|partition| partition.offsets.is_empty()) =>
+            {
+                let keys = execute(&self.conditions[0].left, input)?;
+                Ok(Some(matched_rows(build.unique_string_rows(&keys, input.len()))))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Probes `build` with `input`: `PhysicalJoin::ExecuteInternal`. With `defer`, the rows whose
     /// keys are in spilled partitions go to the files of their partitions instead.
     fn probe_with(
@@ -3324,20 +3427,16 @@ impl PhysicalJoin {
             };
             return Ok((result, OperatorResult::NeedMoreInput));
         }
-        // an INNER join on one integer key that each has one build row: a row gives at most one, so the pairs of the
-        // chunk are found at once, and where every row has one, the chunk's columns stay as they are
+        // an INNER join on one integer or string key that each has one build row: a row gives at most one, so the pairs
+        // of the chunk are found at once, and where every row has one, the chunk's columns stay as they are
         if slot.is_none()
             && kept.is_none()
             && self.join_type == JoinType::Inner
             && self.predicate.is_none()
             && build.range.is_none()
-            && kind == KeyKind::Word
-            && let Some(dense) = &build.dense
-            && let Some(build_rows) = &dense.rows
             && !(defer && build.spilled.iter().any(|&spilled| spilled))
+            && let Some((left, right)) = self.unique_pairs(build, kind, input)?
         {
-            let keys = execute(&self.conditions[0].left, input)?;
-            let (left, right) = unique_matches(&keys, input.len(), dense.min, build_rows);
             let count = right.len();
             if count == 0 {
                 return Ok((empty_chunk(), OperatorResult::NeedMoreInput));
@@ -3535,32 +3634,41 @@ impl PhysicalJoin {
         &self,
         build: &FinishedBuild,
         input: &DataChunk,
-        keys: Vec<Option<JoinKey>>,
+        mut keys: Vec<Option<JoinKey>>,
         kept: &mut Option<DataChunk>,
         nulls: &mut Vec<bool>,
     ) -> Result<Vec<Option<JoinKey>>> {
         let spill = self.spill.as_ref().expect("spilled partitions come from spilling");
-        let mut deferred: Vec<Vec<u32>> = vec![Vec::new(); PARTITIONS];
-        let mut stay = Vec::new();
-        let mut stay_keys = Vec::new();
-        for (row, key) in keys.into_iter().enumerate() {
-            match key {
-                Some(key) if build.spilled[partition_of(&key)] => deferred[partition_of(&key)].push(row as u32),
-                key => {
-                    stay.push(row as u32);
-                    stay_keys.push(key);
+        // the spilled partition of each row, `PARTITIONS` for a row that stays, and how many rows each has
+        let mut counts = [0; PARTITIONS + 1];
+        let places: Vec<usize> = keys
+            .iter()
+            .map(|key| {
+                let place = match key {
+                    Some(key) => Some(partition_of(key)).filter(|&partition| build.spilled[partition]),
+                    None => None,
                 }
-            }
+                .unwrap_or(PARTITIONS);
+                counts[place] += 1;
+                place
+            })
+            .collect();
+        if counts[PARTITIONS] == input.len() {
+            return Ok(keys);
         }
-        if stay.len() == input.len() {
-            return Ok(stay_keys);
+        let mut lists: Vec<Vec<u32>> = counts.iter().map(|&count| Vec::with_capacity(count)).collect();
+        for (row, &place) in places.iter().enumerate() {
+            lists[place].push(row as u32);
         }
-        for (partition, rows) in deferred.into_iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
+        let stay = lists.pop().expect("the rows that stay");
+        for (partition, rows) in lists.into_iter().enumerate().filter(|(_, rows)| !rows.is_empty()) {
             spill.probe.write(partition, &Self::rows_of(input, rows))?;
         }
+        let mut place = places.iter();
+        keys.retain(|_| place.next() == Some(&PARTITIONS));
         nulls.truncate(stay.len());
         *kept = Some(Self::rows_of(input, stay));
-        Ok(stay_keys)
+        Ok(keys)
     }
 
     /// Whether a left row is done at its first match.
@@ -3648,8 +3756,8 @@ impl PhysicalJoin {
         if matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti) {
             return Self::next_unmatched_pairs(build, probe);
         }
-        let mut left = Vec::new();
-        let mut right = Vec::new();
+        let mut left = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+        let mut right = Vec::with_capacity(STANDARD_VECTOR_SIZE);
         while left.len() < STANDARD_VECTOR_SIZE && probe.row < probe.found.len() {
             let row = probe.row;
             build.prefetch_chains(&probe.groups, row);
@@ -3680,8 +3788,8 @@ impl PhysicalJoin {
     /// that matched already is done, so it pairs with no more probe rows. A flag only ever turns true, so one that
     /// another thread sets meanwhile only costs a pair.
     fn next_unmatched_pairs(build: &FinishedBuild, probe: &mut Probe) -> (Vec<u32>, Vec<u32>) {
-        let mut left = Vec::new();
-        let mut right = Vec::new();
+        let mut left = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+        let mut right = Vec::with_capacity(STANDARD_VECTOR_SIZE);
         while left.len() < STANDARD_VECTOR_SIZE && probe.row < probe.found.len() {
             let row = probe.row;
             build.prefetch_chains(&probe.groups, row);
@@ -4307,6 +4415,30 @@ mod tests {
     }
 
     #[test]
+    fn local_build_keeps_its_rows_in_blocks() {
+        const LEN: usize = 1500;
+        let mut local = LocalBuild::new();
+        for chunk in 0..8 {
+            let numbers: Vec<i64> = (chunk * LEN..(chunk + 1) * LEN).map(|row| row as i64).collect();
+            let strings: Vec<String> = numbers.iter().map(|row| format!("the string of row {row}")).collect();
+            let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+            assert_eq!(local.push_rows(&chunk_of(&numbers, &strings)), chunk * LEN);
+        }
+        let blocks: Vec<_> = local.blocks.iter().map(|b| (b.first, b.rows)).collect();
+        assert_eq!(
+            blocks,
+            vec![(0, LEN), (LEN, LEN), (2 * LEN, 2 * LEN), (4 * LEN, 4 * LEN)]
+        );
+        let rows = local.take_rows();
+        assert_eq!((rows.len(), local.blocks.len()), (8 * LEN, 0));
+        for row in 0..rows.len() {
+            assert_eq!(rows.columns()[0].get_value(row), Value::bigint(row as i64));
+            let string = format!("the string of row {row}");
+            assert_eq!(rows.columns()[1].get_value(row), Value::varchar(string.as_str()));
+        }
+    }
+
+    #[test]
     fn local_build_copies_its_rows_in() {
         let mut local = LocalBuild::new();
         local.push(
@@ -4319,7 +4451,11 @@ mod tests {
         local.push(&sliced, vec![Some((5, key_hash(&JoinKey::Word(9)), JoinKey::Word(9)))]);
         assert_eq!((local.rows, local.chunks), (3, 2));
         assert!(local.has_null_key);
-        let column = |c: usize| (0..3).map(|row| local.columns[c].get_value(row)).collect::<Vec<_>>();
+        let column = |c: usize| {
+            (0..3)
+                .map(|row| local.blocks[0].columns[c].get_value(row))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(column(0), vec![Value::bigint(1), Value::bigint(2), Value::bigint(9)]);
         assert_eq!(
             column(1),

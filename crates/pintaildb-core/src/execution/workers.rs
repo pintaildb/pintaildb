@@ -184,21 +184,32 @@ pub(crate) fn parts<T: Send>(threads: usize, parts: usize, task: impl Fn(usize) 
     if threads < 2 || parts < 2 {
         return (0..parts).map(task).collect();
     }
+    until(threads.min(parts), |part| {
+        (part < parts).then(|| task(part)).transpose()
+    })
+}
+
+/// [`parts`] where how many there are shows as they are taken: `task` gives nothing for the first index past the last
+/// part, and for those after it. The error is that of the first part that failed, and the parts before it all ran.
+pub(crate) fn until<T: Send>(threads: usize, task: impl Fn(usize) -> Result<Option<T>> + Sync) -> Result<Vec<T>> {
+    if threads < 2 {
+        return (0..).map_while(|part| task(part).transpose()).collect();
+    }
     let interrupt = super::interrupt::state();
     let memory = super::temporary::current();
     let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let done = scoped(threads.min(parts), |_| {
+    let stopped = AtomicBool::new(false);
+    let done = scoped(threads, |_| {
         let work = || {
             let mut done = Vec::new();
-            while !failed.load(Ordering::Relaxed) {
+            while !stopped.load(Ordering::Relaxed) {
                 let part = next.fetch_add(1, Ordering::Relaxed);
-                if part >= parts {
+                let Some(result) = task(part).transpose() else {
+                    stopped.store(true, Ordering::Relaxed);
                     break;
-                }
-                let result = task(part);
+                };
                 if result.is_err() {
-                    failed.store(true, Ordering::Relaxed);
+                    stopped.store(true, Ordering::Relaxed);
                 }
                 done.push((part, result));
             }
