@@ -2,8 +2,10 @@
 //! below an aggregate, and a text that a filter and the query cast is converted once. The results are those of the same
 //! rows in a table, and of the reader that does none of it.
 
-use pintaildb::{Connection, Database};
+use pintaildb::{Connection, Database, ErrorKind};
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn rows(conn: &mut Connection, sql: &str) -> Vec<String> {
     let result = conn.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -187,6 +189,23 @@ fn columns_nothing_reads_are_not_read() {
             "SELECT count(k) FROM (SELECT k, f FROM stored UNION SELECT k, f || 'x' FROM stored)",
             "SELECT 6 * count(DISTINCT k) FROM stored",
         ),
+        (
+            "SELECT count(k) FROM (SELECT k, d FROM stored EXCEPT SELECT k, d + 0.5 FROM stored WHERE d < 0)",
+            "SELECT count(*) FROM (SELECT DISTINCT k, d FROM stored)",
+        ),
+        (
+            "SELECT count(k) FROM (SELECT k, d FROM stored INTERSECT SELECT k, d FROM stored WHERE d < 9)",
+            "SELECT count(*) FROM (SELECT DISTINCT k, d FROM stored WHERE d < 9)",
+        ),
+        // a column that one branch's filter alone reads, and branches of other types
+        (
+            "SELECT sum(k) FROM (SELECT k, d, other FROM stored WHERE d < 100 UNION ALL SELECT k, d, other FROM stored WHERE other = 'no time 7')",
+            "SELECT sum(k) FILTER (d < 100) + sum(k) FILTER (other = 'no time 7') FROM stored",
+        ),
+        (
+            "SELECT sum(x) FROM (SELECT k::TINYINT AS x, f FROM stored UNION ALL SELECT k::VARCHAR::BIGINT, f FROM stored UNION ALL SELECT 0.5, 'z')",
+            "SELECT 2 * sum(k) + 0.5 FROM stored",
+        ),
         // a subquery that reads the columns of the rows around it
         (
             "SELECT count(*) FROM {t} u WHERE EXISTS (SELECT 1 FROM range(5) r(i) WHERE i = u.k)",
@@ -205,4 +224,132 @@ fn columns_nothing_reads_are_not_read() {
         let (got, expected) = (rows(&mut conn, &query), rows(&mut conn, expected));
         assert_eq!(got, expected, "{query}");
     }
+}
+
+/// Aggregates that see the rows in order get them in the order of the branches, and a LIMIT those of the first.
+#[test]
+fn rows_keep_the_order_of_the_branches() {
+    let folder = Folder::new("branch-order");
+    let (mut conn, union) = connect(&folder);
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads = {threads}")).unwrap();
+        for query in [
+            "SELECT first(d), last(d), first(f), last(f) FROM {t}",
+            "SELECT f, first(d), last(d) FROM {t} GROUP BY f ORDER BY f",
+            "SELECT md5(string_agg(d::VARCHAR, ',')), md5(list(k)::VARCHAR) FROM {t} WHERE d % 100 = 0",
+            "SELECT count(*), sum(d), min(f), max(f) FROM (SELECT d, f FROM {t} LIMIT 210000)",
+            "SELECT d, f FROM {t} LIMIT 5 OFFSET 199998",
+        ] {
+            let expected = rows(&mut conn, &query.replace("{t}", "stored"));
+            assert_eq!(
+                rows(&mut conn, &query.replace("{t}", &union)),
+                expected,
+                "{threads} threads: {query}"
+            );
+        }
+    }
+}
+
+/// More groups than the memory limit has room for, from branches that run at once.
+#[test]
+fn branches_within_a_memory_limit() {
+    let folder = Folder::new("branch-memory");
+    let (mut conn, union) = connect(&folder);
+    conn.query("SET threads = 4").unwrap();
+    let query =
+        "SELECT count(*), sum(n), sum(s) FROM (SELECT other, f, count(*) AS n, sum(k) AS s FROM {t} GROUP BY other, f)";
+    let expected = rows(&mut conn, &query.replace("{t}", "stored"));
+    assert!(expected[0].starts_with("370000|370000|"), "{expected:?}");
+    conn.query("DROP TABLE stored").unwrap();
+    conn.query("SET memory_limit = '100MB'").unwrap();
+    assert_eq!(rows(&mut conn, &query.replace("{t}", &union)), expected);
+}
+
+/// An error in one branch, whichever, ends the query while the others run, and so does an interrupt.
+#[test]
+fn errors_and_interrupts_while_other_branches_run() {
+    let folder = Folder::new("branch-errors");
+    let (mut conn, _) = connect(&folder);
+    conn.query("SET threads = 4").unwrap();
+    let (a, b) = (folder.file("a.parquet"), folder.file("b.parquet"));
+    let good = |file: &str| format!("SELECT k, d FROM '{file}'");
+    let bad = format!("SELECT CASE WHEN d = 25000 THEN error('branch failed') ELSE k END, d FROM '{b}'");
+    for branches in [
+        [bad.clone(), good(&a), good(&b)],
+        [good(&a), bad.clone(), good(&b)],
+        [good(&a), good(&b), bad],
+    ] {
+        let sql = format!("SELECT k, sum(d) FROM ({}) GROUP BY k", branches.join(" UNION ALL "));
+        for _ in 0..5 {
+            let error = conn.query(&sql).map(|_| ()).expect_err(&sql);
+            assert!(error.to_string().contains("branch failed"), "{error}");
+        }
+        assert_eq!(rows(&mut conn, "SELECT count(*) FROM stored"), ["370000"]);
+    }
+    // each branch long enough to be interrupted while the others run
+    conn.query("SET max_execution_time = 30000").unwrap();
+    let long = |file: &str| format!("SELECT x.k, x.d FROM '{file}' x, range(20000) r(i) WHERE hash(x.d, i) = 1");
+    let sql = format!("SELECT k, sum(d) FROM ({} UNION ALL {}) GROUP BY k", long(&a), long(&b));
+    let handle = conn.interrupt_handle();
+    let (send, done) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        send.send(conn.query(&sql).map(|_| ())).unwrap();
+        conn
+    });
+    let result = loop {
+        match done.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => break result,
+            Err(mpsc::RecvTimeoutError::Timeout) => handle.interrupt(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the query thread panicked"),
+        }
+    };
+    assert_eq!(
+        result.expect_err("the query was interrupted").kind,
+        ErrorKind::Interrupt
+    );
+    let mut conn = worker.join().unwrap();
+    assert_eq!(rows(&mut conn, "SELECT 42"), ["42"]);
+}
+
+/// Texts that cast but for the rows another filter leaves out: the same result, or an error, as without the reader that
+/// casts each text once.
+#[test]
+fn casts_that_fail_for_rows_a_filter_drops() {
+    let folder = Folder::new("dropped-casts");
+    let (mut conn, _) = connect(&folder);
+    let file = folder.file("mixed.parquet");
+    conn.query(&format!(
+        "COPY (SELECT i % 4 AS k, CASE WHEN i % 4 = 0 THEN 'bad ' || i ELSE strftime(TIMESTAMP '2009-01-01' + INTERVAL (i) MINUTE, \
+         '%Y-%m-%d %H:%M:%S') END AS txt, i AS v FROM range(150000) r(i)) TO '{file}'"
+    ))
+    .unwrap();
+    let range = "txt::TIMESTAMP >= '2009-01-20' AND txt::TIMESTAMP < '2009-03-01'";
+    let run = |conn: &mut Connection, sql: &str| match conn.query(sql) {
+        Ok(_) => Ok(rows(conn, sql)),
+        Err(error) => Err(error.kind),
+    };
+    let mut passed = 0;
+    for filter in [
+        format!("k > 0 AND {range}"),
+        format!("{range} AND k > 0"),
+        format!("txt LIKE '2009%' AND {range}"),
+        format!("{range} AND v % 4 <> 0"),
+        format!("{range} AND v > 140000"),
+        range.to_string(),
+        range.replace("txt::TIMESTAMP", "TRY_CAST(txt AS TIMESTAMP)"),
+    ] {
+        let cast = if filter.contains("TRY_CAST") {
+            "TRY_CAST(txt AS TIMESTAMP)"
+        } else {
+            "txt::TIMESTAMP"
+        };
+        let sql = format!("SELECT count(*), min({cast}), max({cast}), sum(v) FROM '{file}' WHERE {filter}");
+        conn.query("SET parquet_native_decoder = false").unwrap();
+        let expected = run(&mut conn, &sql);
+        conn.query("SET parquet_native_decoder = true").unwrap();
+        assert_eq!(run(&mut conn, &sql), expected, "{sql}");
+        passed += usize::from(expected.is_ok());
+    }
+    // some of them do run
+    assert!(passed >= 2, "{passed}");
 }
