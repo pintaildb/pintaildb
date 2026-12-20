@@ -137,6 +137,10 @@
 
 ### Performance
 
+- Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
+  both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
+  again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
+  on 8, and about 6% less time on one thread, on x86-64 Linux (phase 783).
 - `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
   an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
   and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
