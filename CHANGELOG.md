@@ -10,17 +10,23 @@
   `http_proxy_username`, `http_proxy_password`, `azure_storage_connection_string`, `azure_credential_chain`,
   `azure_proxy_user_name`, `azure_proxy_password`) and URLs with a password or a signature are refused over Postgres,
   Flight SQL and the notebook (SQLSTATE 42501). Statements read remote files anonymously: private files in S3, Google
-  Cloud Storage, R2, Azure and on web servers can't be read with SQL on a server. Remote `[[databases]]` open as before.
+  Cloud Storage, R2, Azure and on web servers can't be read with SQL on a server, but for the folders that
+  `[[remote_files]]` lists (next point). Remote `[[databases]]` open as before.
   The shell, Python, the C API and embedded databases are unchanged; an application can have the same with
   `Database::refuse_client_credentials`.
+- `[[remote_files]]` in the server's configuration lists folders on object storage (`paths`) that the statements of some
+  databases (`databases`) may read with the server's own keys, those of `[s3]`, `[r2]`, `[gcs]` or `[azure]`. There are
+  none by default. The files can be read and not written, users never see the keys, and their settings, such as
+  `s3_endpoint`, don't count there. It works with `external_access = false` too: statements then read those folders and no
+  other file. Applications have it as `Database::grant_remote_files`.
 - Security: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in a server's environment, which `[s3]` takes its keys
   from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
   use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
   users who should not have its keys, replace the keys.
 - Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
   than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
-  need no keys: they read S3 with URLs that the server makes for each object. As users have no credentials on a
-  server, these are objects that everyone may read.
+  need no keys: they read S3 with URLs that the server makes for each object. On a
+  server these are the folders of `[[remote_files]]`, and objects that everyone may read.
   `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook

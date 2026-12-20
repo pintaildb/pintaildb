@@ -91,6 +91,13 @@ pub trait FileOpener {
         true
     }
 
+    /// The opener that `path` is read with in place of this one, where the client's database has rights of its own to
+    /// it, which are not the client's; an error where the path may not name what it seems to. The file system of the
+    /// database asks, for each path, and lets such files only be read.
+    fn granted(&self, _path: &str) -> crate::Result<Option<std::sync::Arc<dyn FileOpener + Send + Sync>>> {
+        Ok(None)
+    }
+
     /// What refreshes the client's secrets (httpfs's `TryRefreshS3SecretForPath`), for as long as the requests of a
     /// file need it, which can be after the statement that opened it; `None` if its secrets cannot be refreshed.
     fn secret_refresher(&self) -> Option<SecretRefresher> {

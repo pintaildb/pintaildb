@@ -112,6 +112,7 @@ Every source file, by module.
 |---|---|
 | `src/lib.rs` | `DatabaseInstance` (open in memory, from a file or remote, `AttachOptions`), `ClientContext` (`query`, `prepare`, `execute_prepared`, `query_stream`), `MaterializedQueryResult`, `PreparedStatementData` and `TableDescription`. |
 | `src/client_credentials.rs` | `refuse_client_credentials`: a database, such as a server's, whose connections can neither give credentials for remote files nor use or see those of the machine. |
+| `src/remote_grants.rs` | `grant_remote_files`: the folders of remote files a database's connections may read with keys that are not theirs, such as a server's. |
 | `src/dml_cte.rs` | INSERT, UPDATE, DELETE, MERGE and COPY as CTE bodies of a top-level query: each runs first, in the query's transaction, and its rows are read as a table of that name. |
 | `src/explain.rs` | EXPLAIN output: plans become `ExplainNode` trees rendered as text boxes, JSON or the HTML page. |
 | `src/export.rs` | `EXPORT DATABASE` (a COPY of each table plus `schema.sql` and `load.sql`) and `IMPORT DATABASE`. |
