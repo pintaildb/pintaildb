@@ -169,6 +169,9 @@
 
 ### Performance
 
+- Every part of a DATE column (`week`, `dayofweek`, `epoch`, `date_part('isoyear', d)`, ...), `last_day`, `monthname` and
+  `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
+  they made a general value of each row. TIMING (phase 858).
 - `date_trunc` of a DATE column works on the days of a whole vector, as it did on timestamps, where it made a general
   value of each row. Revenue and count of TPC-H SF10 `lineitem` by `date_trunc('month', l_shipdate)`, at 8 threads on an
   M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms (phase 847).
@@ -698,6 +701,9 @@
 
 ### Fixes
 
+- `epoch`, `date_sub` and `date_diff` of dates beyond the range of timestamps (about the years 290309 BC to 294247)
+  gave wrong numbers. `epoch` and `date_diff` in hours, minutes and seconds are now exact, and the rest is an error, as in
+  C++ (phase 858).
 - Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
   `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there

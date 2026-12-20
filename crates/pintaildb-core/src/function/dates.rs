@@ -17,7 +17,7 @@ use pintaildb_common::types::{
     MICROS_PER_SEC, NativeType, Time, TimeTz, Timestamp,
 };
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, executor};
 
 fn out_of_range(message: impl Into<String>) -> Error {
@@ -159,8 +159,14 @@ pub(super) fn date_part_of(part: DatePart, days: i32, time: i64) -> Result<Part>
         DatePart::Microseconds => seconds * MICROS_PER_SEC + fraction,
         DatePart::Timezone | DatePart::TimezoneHour | DatePart::TimezoneMinute => 0,
         DatePart::Epoch => {
-            let micros = i64::from(days) * MICROS_PER_DAY + time;
-            return Ok(Part::Double(micros as f64 / MICROS_PER_SEC as f64));
+            let micros = i64::from(days)
+                .checked_mul(MICROS_PER_DAY)
+                .and_then(|m| m.checked_add(time));
+            return Ok(Part::Double(match micros {
+                Some(micros) => micros as f64 / MICROS_PER_SEC as f64,
+                // `Date::Epoch`: a DATE can be further away than microseconds reach
+                None => f64::from(days) * (MICROS_PER_DAY / MICROS_PER_SEC) as f64,
+            }));
         }
         DatePart::JulianDay => {
             let julian = f64::from(days) + 2_440_588.0 + time as f64 / MICROS_PER_DAY as f64;
@@ -465,7 +471,8 @@ fn date_part_call(args: &DataChunk, result: &mut Vector) -> Result<()> {
         );
     }
     if let Some(part) = constant_part(&args.columns()[0])?
-        && parts_of_timestamps(&args.columns()[1], args.len(), part, result)?
+        && (parts_of_dates(&args.columns()[1], args.len(), part, result)?
+            || parts_of_timestamps(&args.columns()[1], args.len(), part, result)?)
     {
         return Ok(());
     }
@@ -479,58 +486,68 @@ fn date_part_call(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-/// `DatePart::YearOperator` and the like on a whole vector of finite dates into BIGINT: the parts
-/// from the days, without a value per row. `false` (nothing written) for anything else.
-fn date_parts_of_dates(args: &DataChunk, result: &mut Vector, part: DatePart) -> Result<bool> {
-    use pintaildb_common::types::Date;
-    if !matches!(
-        part,
-        DatePart::Year | DatePart::Month | DatePart::Day | DatePart::Quarter
-    ) || args.columns()[0].logical_type().id() != LogicalTypeId::Date
-        || result.logical_type().id() != LogicalTypeId::BigInt
+/// [`part_value`] of a whole vector of dates into BIGINT or DOUBLE, typed: `date_part_of` of each row's days, NULL for
+/// NULL and infinite rows. `false` (nothing written) for other types and the time zone parts, which a DATE refuses.
+fn parts_of_dates(input: &Vector, count: usize, part: DatePart, result: &mut Vector) -> Result<bool> {
+    if input.logical_type().id() != LogicalTypeId::Date
+        || matches!(
+            part,
+            DatePart::Timezone | DatePart::TimezoneHour | DatePart::TimezoneMinute
+        )
     {
         return Ok(false);
     }
-    let input = &args.columns()[0];
-    let constant = input.vector_type() == pintaildb_common::vector::VectorType::Constant;
-    let rows = if constant { 1 } else { args.len() };
-    let data = input.to_unified(rows);
-    let days = data.data::<i32>();
-    let mut values = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let index = data.sel.get(row);
-        if !data.validity.is_valid(index) {
-            values.push(None);
-            continue;
-        }
-        let date = Date(days[index]);
-        if !date.is_finite() {
-            return Ok(false);
-        }
-        let (year, month, day) = date.to_ymd();
-        values.push(Some(i64::from(match part {
-            DatePart::Year => year,
-            DatePart::Month => month,
-            DatePart::Day => day,
-            _ => (month - 1) / 3 + 1,
-        })));
-    }
-    result.prepare_flat(rows.max(1));
-    let out = result.data_mut::<i64>();
-    for (row, value) in values.iter().enumerate() {
-        if let Some(value) = value {
-            out[row] = *value;
-        }
-    }
-    for (row, value) in values.iter().enumerate() {
-        if value.is_none() {
-            result.set_null(row, true);
-        }
-    }
-    if constant {
-        result.set_constant();
+    match result.logical_type().id() {
+        LogicalTypeId::BigInt => write_parts_of_dates(input, count, part, result, |part| match part {
+            Part::Integer(v) => v,
+            Part::Double(v) => v as i64,
+        })?,
+        LogicalTypeId::Double => write_parts_of_dates(input, count, part, result, |part| match part {
+            Part::Integer(v) => v as f64,
+            Part::Double(v) => v,
+        })?,
+        _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// The rows of [`parts_of_dates`], as `to` makes them of a part: a loop of its own for the parts used most.
+fn write_parts_of_dates<R: NativeType>(
+    input: &Vector,
+    count: usize,
+    part: DatePart,
+    result: &mut Vector,
+    to: impl Fn(Part) -> R,
+) -> Result<()> {
+    match part {
+        DatePart::Year => integers_of_dates(input, count, result, to, |days| Date(days).to_ymd().0),
+        DatePart::Month => integers_of_dates(input, count, result, to, |days| Date(days).to_ymd().1),
+        DatePart::Day => integers_of_dates(input, count, result, to, |days| Date(days).to_ymd().2),
+        DatePart::Quarter => integers_of_dates(input, count, result, to, |days| (Date(days).to_ymd().1 - 1) / 3 + 1),
+        DatePart::Dow => integers_of_dates(input, count, result, to, weekday_from_sunday),
+        DatePart::IsoDow => integers_of_dates(input, count, result, to, |days| weekday_from_monday(days) + 1),
+        _ => {
+            return executor::unary_fallible::<i32, R>(input, result, count, |days| {
+                if !Date(days).is_finite() {
+                    return Ok(None);
+                }
+                date_part_of(part, days, 0).map(|part| Some(to(part)))
+            });
+        }
+    }
+    Ok(())
+}
+
+fn integers_of_dates<R: NativeType>(
+    input: &Vector,
+    count: usize,
+    result: &mut Vector,
+    to: impl Fn(Part) -> R,
+    part: impl Fn(i32) -> i32,
+) {
+    executor::unary_nullable::<i32, R>(input, result, count, |days| {
+        Date(days).is_finite().then(|| to(Part::Integer(i64::from(part(days)))))
+    });
 }
 
 /// Whether `ty` is a timestamp in microseconds that [`moment`] takes as it is: TIMESTAMP, and TIMESTAMPTZ when ICU
@@ -834,7 +851,7 @@ macro_rules! part_function {
                     args.len(),
                 );
             }
-            if date_parts_of_dates(args, result, DatePart::$part)?
+            if parts_of_dates(&args.columns()[0], args.len(), DatePart::$part, result)?
                 || parts_of_timestamps(&args.columns()[0], args.len(), DatePart::$part, result)?
             {
                 return Ok(());
@@ -1058,23 +1075,42 @@ fn last_day(args: &DataChunk, result: &mut Vector) -> Result<()> {
         }
         return last_day(&super::icu::functions::as_naive(args, true)?, result);
     }
+    let (input, count) = (args.column(0), args.len());
+    if result.logical_type().id() == LogicalTypeId::Date {
+        if input.logical_type().id() == LogicalTypeId::Date {
+            return executor::unary_fallible::<i32, i32>(input, result, count, |days| {
+                if !Date(days).is_finite() {
+                    return Ok(None);
+                }
+                last_day_of(days).map(|last| Some(last.0))
+            });
+        }
+        if plain_timestamp(input.logical_type()) {
+            return executor::unary_fallible::<i64, i32>(input, result, count, |micros| {
+                if !Timestamp(micros).is_finite() {
+                    return Ok(None);
+                }
+                last_day_of(micros.div_euclid(MICROS_PER_DAY) as i32).map(|last| Some(last.0))
+            });
+        }
+    }
     strict_rows(args, result, |row| {
         let Some((days, _)) = moment(&row[0]).and_then(split) else {
             return Ok(Value::null(LogicalType::DATE));
         };
-        let (year, month, _) = Date(days).to_ymd();
-        // `LastDayOperator`: the day before the first of the next month, which must be a date itself
-        let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
-        if Date::from_ymd(next_year, next_month, 1).is_none() {
-            return Err(Error::new(
-                ErrorKind::OutOfRange,
-                format!("Date out of range: {next_year}-{next_month}-1"),
-            ));
-        }
-        let last = Date::from_ymd(year, month, Date::month_days(year, month))
-            .ok_or_else(|| Error::new(ErrorKind::OutOfRange, format!("Date out of range: {year}-{month}")))?;
-        Ok(Value::date(last))
+        last_day_of(days).map(Value::date)
     })
+}
+
+/// `LastDayOperator` of a finite date: the day before the first of the next month, which must be a date itself.
+fn last_day_of(days: i32) -> Result<Date> {
+    let (year, month, day) = Date(days).to_ymd();
+    let next = i64::from(days) + i64::from(Date::month_days(year, month) - day) + 1;
+    if next >= i64::from(Date::INFINITY.0) {
+        let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+        return Err(out_of_range(format!("Date out of range: {next_year}-{next_month}-1")));
+    }
+    Ok(Date((next - 1) as i32))
 }
 
 pub(crate) const MONTH_NAMES: [&str; 12] = [
@@ -1101,12 +1137,72 @@ pub(crate) const DAY_NAMES: [&str; 7] = [
     "Saturday",
 ];
 
+/// The name in `names` that `index` gives for each row's days, NULL for NULL and infinite rows, as a dictionary vector
+/// of the names: no row writes a string. `false` (nothing written) for anything but dates and timestamps.
+fn names_of_days(
+    input: &Vector,
+    count: usize,
+    result: &mut Vector,
+    names: &[&str],
+    index: impl Fn(i32) -> usize,
+) -> bool {
+    let constant = input.vector_type() == pintaildb_common::vector::VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    let data = input.to_unified(rows);
+    // the entry after the names is NULL
+    let entry = |days: Option<i32>| days.map_or(names.len(), &index) as u32;
+    let entries: Vec<u32> = if input.logical_type().id() == LogicalTypeId::Date {
+        let days = data.data::<i32>();
+        (0..rows)
+            .map(|row| {
+                let at = data.sel.get(row);
+                let valid = data.validity.is_valid(at) && Date(days[at]).is_finite();
+                entry(valid.then(|| days[at]))
+            })
+            .collect()
+    } else if plain_timestamp(input.logical_type()) {
+        let micros = data.data::<i64>();
+        (0..rows)
+            .map(|row| {
+                let at = data.sel.get(row);
+                let valid = data.validity.is_valid(at) && Timestamp(micros[at]).is_finite();
+                entry(valid.then(|| micros[at].div_euclid(MICROS_PER_DAY) as i32))
+            })
+            .collect()
+    } else {
+        return false;
+    };
+    let name = |entry: usize, out: &mut Vec<u8>| match names.get(entry) {
+        Some(name) => {
+            out.extend_from_slice(name.as_bytes());
+            true
+        }
+        None => false,
+    };
+    if constant {
+        result.prepare_flat(1);
+        result.write_strs(1, |_, out| name(entries[0] as usize, out));
+        result.set_constant();
+        return true;
+    }
+    let mut values = Vector::new(result.logical_type().clone(), names.len() + 1);
+    values.write_strs(names.len() + 1, name);
+    values.slice(&SelectionVector::from_vec(entries), count);
+    *result = values;
+    true
+}
+
 fn monthname(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if let Some(zone) = icu_zone(args.columns()[0].logical_type()) {
         if let Some(done) = super::icu::functions::calendar_unary(&zone, "monthname", args, result) {
             return done;
         }
         return monthname(&super::icu::functions::as_naive(args, true)?, result);
+    }
+    if names_of_days(args.column(0), args.len(), result, &MONTH_NAMES, |days| {
+        Date(days).to_ymd().1 as usize - 1
+    }) {
+        return Ok(());
     }
     strict_rows(args, result, |row| {
         Ok(match moment(&row[0]).and_then(split) {
@@ -1122,6 +1218,11 @@ fn dayname(args: &DataChunk, result: &mut Vector) -> Result<()> {
             return done;
         }
         return dayname(&super::icu::functions::as_naive(args, true)?, result);
+    }
+    if names_of_days(args.column(0), args.len(), result, &DAY_NAMES, |days| {
+        weekday_from_sunday(days) as usize
+    }) {
+        return Ok(());
     }
     strict_rows(args, result, |row| {
         Ok(match moment(&row[0]).and_then(split) {
@@ -1251,6 +1352,27 @@ fn truncate_interval(part: DatePart, interval: Interval) -> Result<Interval> {
     })
 }
 
+/// Whether the second and third argument are of type `id`, and the result is a BIGINT.
+fn both_are(args: &DataChunk, id: LogicalTypeId, result: &Vector) -> bool {
+    args.column(1).logical_type().id() == id
+        && args.column(2).logical_type().id() == id
+        && result.logical_type().id() == LogicalTypeId::BigInt
+}
+
+/// `difference` of the days of the second and third argument, two DATEs; NULL where one is NULL or infinite.
+fn between_finite_dates(
+    args: &DataChunk,
+    result: &mut Vector,
+    difference: impl Fn(i32, i32) -> Result<i64>,
+) -> Result<()> {
+    executor::binary_fallible::<i32, i32, i64>(args.column(1), args.column(2), result, args.len(), |start, end| {
+        if !Date(start).is_finite() || !Date(end).is_finite() {
+            return Ok(None);
+        }
+        difference(start, end).map(Some)
+    })
+}
+
 /// `DateDiff`: how many boundaries of `part` lie between two moments.
 fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if let Some(zone) = icu_zone(args.columns()[1].logical_type()) {
@@ -1275,6 +1397,14 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
         }
         let elapsed = constant.is_some_and(super::icu::functions::is_elapsed);
         return date_diff(&super::icu::functions::as_naive(args, !elapsed)?, result);
+    }
+    // a constant part between two DATE columns: typed, the part parsed once
+    if both_are(args, LogicalTypeId::Date, result)
+        && let Some(part) = constant_part(args.column(0))?
+    {
+        return between_finite_dates(args, result, |start, end| {
+            difference_of(part, Moment::Date(start), Moment::Date(end))
+        });
     }
     // a constant part between two timestamp columns: typed, the part parsed once
     let columns = args.columns();
@@ -1310,6 +1440,26 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
 fn difference_of(part: DatePart, start: Moment, end: Moment) -> Result<i64> {
     if let (Moment::Time(start), Moment::Time(end)) = (start, end) {
         return diff_micros(part, start, end, "time");
+    }
+    if let (Moment::Date(start), Moment::Date(end)) = (start, end) {
+        // the parts of the time between two DATEs: whole days of them, however far apart the dates are
+        let days = i64::from(end) - i64::from(start);
+        let micros = |days: i32| {
+            i64::from(days)
+                .checked_mul(MICROS_PER_DAY)
+                .ok_or_else(|| conversion(format!("Could not convert DATE ({}) to microseconds", Date(days))))
+        };
+        match part {
+            DatePart::Hour => return Ok(days * (MICROS_PER_DAY / MICROS_PER_HOUR)),
+            DatePart::Minute => return Ok(days * (MICROS_PER_DAY / MICROS_PER_MINUTE)),
+            DatePart::Second | DatePart::Epoch => return Ok(days * (MICROS_PER_DAY / MICROS_PER_SEC)),
+            DatePart::Milliseconds => return Ok(micros(end)? / 1000 - micros(start)? / 1000),
+            DatePart::Microseconds => {
+                micros(start)?;
+                micros(end)?;
+            }
+            _ => {}
+        }
     }
     let ((first, first_time), (last, last_time)) = (
         split(start).expect("a date or a timestamp"),
@@ -1403,44 +1553,72 @@ fn date_sub(args: &DataChunk, result: &mut Vector) -> Result<()> {
         let elapsed = constant.is_some_and(super::icu::functions::is_elapsed);
         return date_sub(&super::icu::functions::as_naive(args, !elapsed)?, result);
     }
+    // a constant part between two DATE or two TIMESTAMP columns: typed, the part parsed once
+    let dates = both_are(args, LogicalTypeId::Date, result);
+    if (dates || both_are(args, LogicalTypeId::Timestamp, result))
+        && let Some(part) = constant_part(args.column(0))?
+    {
+        if dates {
+            return between_finite_dates(args, result, |start, end| {
+                whole_units(part, micros_for_difference(start)?, micros_for_difference(end)?)
+            });
+        }
+        let (start, end) = (args.column(1), args.column(2));
+        return executor::binary_fallible::<i64, i64, i64>(start, end, result, args.len(), |start, end| {
+            if !Timestamp(start).is_finite() || !Timestamp(end).is_finite() {
+                return Ok(None);
+            }
+            whole_units(part, start, end).map(Some)
+        });
+    }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
         let part = parse_part(&row[0].try_to_string()?)?;
         let (Some(start), Some(end)) = (moment(&row[1]), moment(&row[2])) else {
             return Ok(Value::null(ty.clone()));
         };
-        let (start, end) = match (start, end) {
-            (Moment::Time(start), Moment::Time(end)) => (start, end),
-            (start, end) => (
-                micros_of(start).expect("a date or a timestamp"),
-                micros_of(end).expect("a date or a timestamp"),
-            ),
+        let micros = |moment: Moment| match moment {
+            Moment::Time(time) => Ok(time),
+            Moment::Date(days) => micros_for_difference(days),
+            other => Ok(micros_of(other).expect("a timestamp")),
         };
-        // `Interval::GetDifferenceInUnits`: in HUGEINT where the microseconds do not fit
-        let difference = i128::from(end) - i128::from(start);
-        let units = |per_unit: i64| {
-            i64::try_from(difference / i128::from(per_unit))
-                .map_err(|_| out_of_range("Overflow in the difference of two timestamps"))
-        };
-        let months = || whole_months(start, end);
-        Ok(Value::bigint(match part {
-            DatePart::Millennium => months() / 12000,
-            DatePart::Century => months() / 1200,
-            DatePart::Decade => months() / 120,
-            DatePart::Year | DatePart::IsoYear => months() / 12,
-            DatePart::Quarter => months() / 3,
-            DatePart::Month => months(),
-            DatePart::Week | DatePart::YearWeek => units(7 * MICROS_PER_DAY)?,
-            DatePart::Day | DatePart::Dow | DatePart::IsoDow | DatePart::Doy | DatePart::JulianDay => {
-                units(MICROS_PER_DAY)?
-            }
-            DatePart::Hour => units(MICROS_PER_HOUR)?,
-            DatePart::Minute => units(MICROS_PER_MINUTE)?,
-            DatePart::Second | DatePart::Epoch => units(MICROS_PER_SEC)?,
-            DatePart::Milliseconds => units(1000)?,
-            DatePart::Microseconds => units(1)?,
-            other => return Err(unsupported_part("timestamp", other)),
-        }))
+        whole_units(part, micros(start)?, micros(end)?).map(Value::bigint)
+    })
+}
+
+/// The microseconds of a DATE that `date_sub` takes as a timestamp (`Timestamp::FromDatetime`).
+fn micros_for_difference(days: i32) -> Result<i64> {
+    i64::from(days)
+        .checked_mul(MICROS_PER_DAY)
+        .ok_or_else(|| conversion("Date and time not in timestamp range"))
+}
+
+/// `DateSub` of `part`: how many whole ones lie between two times in microseconds.
+fn whole_units(part: DatePart, start: i64, end: i64) -> Result<i64> {
+    // `Interval::GetDifferenceInUnits`: in HUGEINT where the microseconds do not fit
+    let difference = i128::from(end) - i128::from(start);
+    let units = |per_unit: i64| {
+        i64::try_from(difference / i128::from(per_unit))
+            .map_err(|_| out_of_range("Overflow in the difference of two timestamps"))
+    };
+    let months = || whole_months(start, end);
+    Ok(match part {
+        DatePart::Millennium => months() / 12000,
+        DatePart::Century => months() / 1200,
+        DatePart::Decade => months() / 120,
+        DatePart::Year | DatePart::IsoYear => months() / 12,
+        DatePart::Quarter => months() / 3,
+        DatePart::Month => months(),
+        DatePart::Week | DatePart::YearWeek => units(7 * MICROS_PER_DAY)?,
+        DatePart::Day | DatePart::Dow | DatePart::IsoDow | DatePart::Doy | DatePart::JulianDay => {
+            units(MICROS_PER_DAY)?
+        }
+        DatePart::Hour => units(MICROS_PER_HOUR)?,
+        DatePart::Minute => units(MICROS_PER_MINUTE)?,
+        DatePart::Second | DatePart::Epoch => units(MICROS_PER_SEC)?,
+        DatePart::Milliseconds => units(1000)?,
+        DatePart::Microseconds => units(1)?,
+        other => return Err(unsupported_part("timestamp", other)),
     })
 }
 
