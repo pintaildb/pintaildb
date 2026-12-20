@@ -54,9 +54,7 @@ use super::physical::{PhysicalOperator, PhysicalResultCollector, SharedSourceSta
 use super::snapshot::ScannedTable;
 use super::temporary::{GpuMode, Held};
 use super::{execute_plan_with, profiler, temporary, workers, zone_map};
-use crate::catalog::{
-    ColumnPlace, ColumnStatistics, PackedColumn, PackedVector, TableCatalogEntry, TableCursor, TableSource,
-};
+use crate::catalog::{ColumnPlace, ColumnStatistics, PackedColumn, PackedVector, TableCursor, TableSource};
 use crate::function::aggregates::AggregateKind;
 use crate::function::cast::int_to_double;
 use crate::optimizer::rewriter::expressions_equal;
@@ -2086,7 +2084,7 @@ impl GpuScanPlan {
             return Err(Stop::Unfit(MANY_GROUPS));
         }
         let mut held = temporary::current().held(MemoryTag::HashTable);
-        if held.grow(bytes).is_err() {
+        if !held.try_grow(bytes) {
             // the CPU's plan can spill
             return Err(Stop::Unfit(NO_MEMORY));
         }
