@@ -78,6 +78,12 @@ site from reaching the API through DNS rebinding, and every answer carries a con
 page load nothing from elsewhere. A download link can't send a header, so an export gets a ticket instead, good once
 and for two minutes.
 
+**What a save replaces can be had back.** `Folder` (`notebooks.rs`) passes the bytes a save replaces to `versions.rs`,
+which keeps them when they are worth it (5 minutes apart, after a pause, before a cell is dropped, over a file someone
+else wrote) and thins them out; a delete is a move to the trash there. Both are plain `.pnb` files under
+`.pintaildb-notebook/` in the notebook folder. A version that can't be kept doesn't stop a save, but it does stop a
+restore, and a notebook that can't go to the trash isn't deleted.
+
 **The page can stop its own server, never a shared one.** `POST /api/stop` rings what `serve_until` waits for, as a
 signal does: the kernel's queries are interrupted and the requests begun get 5 seconds to end. The route is in
 `router` only. `user_routes`, which a shared server uses, doesn't have it, as there it would end everyone's work, and
@@ -129,6 +135,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/expect.rs` | What a SQL cell expects of its result (`Expect`: its rows or its first value, compared), checked by `/api/run` (`x-expect`, `x-expect-text`; a result longer than its page is counted with `Kernel::keep_rest`) and by `--run`. |
 | `src/explore.rs` | What the page needs around a result: the catalog for the schema tree and completion (`schema`), a table's first rows (`peek`), a column's profile (`column_profile`), a cell's plan, its result written to a file to download, and the query that works a chart out of every row of a result (`chart_sql`). |
 | `src/notebooks.rs` | Notebook files: `Notebook` and `Cell` (the `.pnb` JSON format), and `Folder`, which lists, reads, writes, renames and deletes them, refusing paths outside the folder and saves based on an older version. |
+| `src/versions.rs` | `Versions`: the earlier versions of each notebook (which saves make one, which are thinned out) and the trash, in the folder's hidden `.pintaildb-notebook`. |
 | `src/chain.rs` | Run cells: `run` runs another notebook's SQL cells on the same connection with the inputs given (`inputs_given`), at most `MAX_DEPTH` deep, refusing cycles. |
 | `src/named.rs` | Named cells: `Script` runs the cell with its last query also kept as a temporary view of that name (`check_name` checks the name), and maps an error's place back to the cell. |
 | `src/params.rs` | Inputs: `setup` sets each input as a connection variable from a checked `literal`, and `rewrite` / `inline` turn `$name` in a cell into `getvariable('name')`. |
@@ -183,6 +190,8 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/Sidebar.svelte` | The notebooks of the folder, the outline of the open one, and its connections. |
 | `web/src/Connections.svelte` | The Connections section: the database's connections (redacted), which the open notebook uses, the form that adds one, and the URL check. |
 | `web/src/CommandPalette.svelte` | The command palette: finds an action by its words and runs it. |
+| `web/src/History.svelte` | The History dialog: the open notebook's earlier versions, what changed since one, and restoring it. |
+| `web/src/Trash.svelte` | The Trash dialog: deleted notebooks to restore or remove for good. |
 | `web/src/FindBar.svelte` | Find and replace in the text of every cell. |
 | `web/src/api.svelte.ts` | The client of the server's API: keeps the token, sends it on each request, and wraps the routes (`info`, runs, pages, notebooks, ...). |
 | `web/src/catalog.svelte.ts` | `catalog`: the schema the page knows, refreshed after a cell runs (`refreshCatalog`), with named cells' views (`setCellView`). |
@@ -211,4 +220,5 @@ The Rust and web sources, their tests, and the build files.
 | `web/e2e/helpers.ts` | Helpers the browser tests share, such as forgetting the Untitled notebook so a test starts as a first visit. |
 | `web/e2e/notebook.spec.ts` | The notebook from the browser: run, scroll, stop, save, explore, chart, export. |
 | `web/e2e/stop.spec.ts` | Stopping the server from the page: asked first, the latest edit saved, not offered with `--no-stop`. |
+| `web/e2e/versions.spec.ts` | Earlier versions compared and restored, and the trash. |
 | `web/e2e/a11y.spec.ts` | Accessibility: axe finds no WCAG 2.1 A/AA problems on the notebook's views, in light and in dark. |

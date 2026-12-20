@@ -45,6 +45,7 @@ pub mod server;
 pub mod shared;
 pub mod state;
 mod upload;
+pub mod versions;
 pub mod webhook;
 
 mod assets {
@@ -588,6 +589,12 @@ fn api_routes() -> Router<Arc<App>> {
             get(read_notebook).put(write_notebook).delete(delete_notebook),
         )
         .route("/rename", post(rename_notebook))
+        .route("/versions", get(list_versions))
+        .route("/versions/changes", get(version_changes))
+        .route("/versions/restore", post(restore_version))
+        .route("/trash", get(list_trash))
+        .route("/trash/{id}", delete(remove_trashed))
+        .route("/trash/{id}/restore", post(restore_trashed))
         .route("/schema", get(schema))
         .route("/peek", get(peek))
         .route("/values", post(values))
@@ -791,7 +798,8 @@ struct DeleteQuery {
     version: String,
 }
 
-/// `DELETE /api/notebooks/{path}?version=v`: deletes the notebook, if the file is still at that version.
+/// `DELETE /api/notebooks/{path}?version=v`: moves the notebook to the trash, if the file is still at that version;
+/// answers `{"id"}`, what it is called there.
 async fn delete_notebook(
     State(app): State<Arc<App>>,
     Path(path): Path<String>,
@@ -799,10 +807,95 @@ async fn delete_notebook(
 ) -> Response {
     let deleted = tokio::task::spawn_blocking(move || app.folder.delete(&path, &query.version)).await;
     match deleted {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
         Ok(Err(refusal)) => refused(refusal),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "deleting the notebook failed"),
     }
+}
+
+/// Runs `work` on the notebook folder, off the threads that answer requests, and answers with what it gives.
+async fn with_folder(
+    app: Arc<App>,
+    work: impl FnOnce(&notebooks::Folder) -> Result<serde_json::Value, notebooks::Refusal> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(move || work(&app.folder)).await {
+        Ok(Ok(answer)) => Json(answer).into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "reading the notebook folder failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct VersionsQuery {
+    path: String,
+}
+
+/// `GET /api/versions?path=p`: when each earlier version of the notebook was saved (`{"versions": [ms, ...]}`), the
+/// newest first; the time names the version ([`versions`]).
+async fn list_versions(State(app): State<Arc<App>>, Query(query): Query<VersionsQuery>) -> Response {
+    with_folder(app, move |folder| {
+        Ok(serde_json::json!({ "versions": folder.versions(&query.path)? }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct VersionQuery {
+    path: String,
+    id: u64,
+}
+
+/// `GET /api/versions/changes?path=p&id=ms`: what changed from that version to the notebook's file as it is, as
+/// `pintaildb notebook diff` shows it, without the results: `{"changes": [{"kind", "text"}, ...]}`.
+async fn version_changes(State(app): State<Arc<App>>, Query(query): Query<VersionQuery>) -> Response {
+    with_folder(app, move |folder| {
+        let then = folder.version_at(&query.path, query.id)?;
+        let now = versions::without_results(folder.read(&query.path)?.0);
+        Ok(serde_json::json!({ "changes": diff::changed(&then, &now) }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct RestoreRequest {
+    path: String,
+    id: u64,
+    base_version: String,
+}
+
+/// `POST /api/versions/restore` with `{"path", "id", "base_version"}`: makes the notebook what it was then, if its
+/// file is still at that version; what it is now becomes a version. Answers with the file's new version.
+async fn restore_version(State(app): State<Arc<App>>, Json(request): Json<RestoreRequest>) -> Response {
+    with_folder(app, move |folder| {
+        let version = folder.restore_version(&request.path, request.id, &request.base_version)?;
+        Ok(serde_json::json!({ "version": version }))
+    })
+    .await
+}
+
+/// `GET /api/trash`: the notebooks deleted, the latest first, and how many days each is kept.
+async fn list_trash(State(app): State<Arc<App>>) -> Response {
+    with_folder(app, |folder| {
+        Ok(serde_json::json!({ "trash": folder.trash(), "days": versions::TRASH_DAYS }))
+    })
+    .await
+}
+
+/// `POST /api/trash/{id}/restore`: puts the notebook back; answers `{"path"}`, another than it had when that is taken.
+async fn restore_trashed(State(app): State<Arc<App>>, Path(id): Path<u64>) -> Response {
+    with_folder(app, move |folder| {
+        Ok(serde_json::json!({ "path": folder.restore_deleted(id)? }))
+    })
+    .await
+}
+
+/// `DELETE /api/trash/{id}`: removes the notebook for good.
+async fn remove_trashed(State(app): State<Arc<App>>, Path(id): Path<u64>) -> Response {
+    with_folder(app, move |folder| {
+        folder.remove_deleted(id)?;
+        Ok(serde_json::json!({}))
+    })
+    .await
 }
 
 /// The open database as notebook `path` records it: from the notebook's folder when it is under it, else absolute.
