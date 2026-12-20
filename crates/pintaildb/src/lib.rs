@@ -247,6 +247,14 @@ impl Database {
         self.instance.refuse_client_credentials();
     }
 
+    /// Lets every connection of this database read the remote files at `scope` and under it (`s3://bucket`,
+    /// `s3://bucket/folder`) with `access`: not write them, and no other file. A connection never sees the keys, and its
+    /// own settings and secrets don't count for those files. For a server, whose operator lists what its users'
+    /// statements may read with the server's keys ([`Database::refuse_client_credentials`]).
+    pub fn grant_remote_files(&self, scope: &str, access: RemoteAccess) -> Result<()> {
+        self.instance.grant_remote_files(scope, access)
+    }
+
     /// Gives every connection made from now on `workers`, as [`Connection::set_workers`] gives them to one.
     pub fn set_workers(
         &self,

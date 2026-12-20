@@ -46,7 +46,8 @@ the first time any session needs it: a `[[databases]]` entry (a local file or a 
 global settings (`max_execution_time`, `memory_limit`, `threads`) and, unless `external_access = true`, turns
 external access off, allows only the settings clients may change, and locks the configuration. Always, it calls
 `Database::refuse_client_credentials`: no statement over any protocol can give credentials for remote files, nor use
-those of the server's machine. A new statement on a
+those of the server's machine. The folders of `[[remote_files]]` are the exception, which `Database::grant_remote_files`
+lets its statements read with the server's keys. A new statement on a
 session closes the result still streaming on it, as one connection can hold only one.
 
 **Every query waits for a permit.** `limits.max_running_queries` is a semaphore over the whole server; a database

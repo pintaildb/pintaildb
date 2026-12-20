@@ -729,13 +729,23 @@ fn the_rights_of_a_long_query_are_renewed() {
 
 /// A server of databases `one` and `two`, each with a user of its name, that is the coordinator of a cluster.
 async fn server(target_ms: u64) -> (Arc<pintaildb_server::Server>, SocketAddr, Folder) {
+    server_with(target_ms, true, &format!("server-{target_ms}"), "").await
+}
+
+/// [`server`] with the sections `more` in its configuration.
+async fn server_with(
+    target_ms: u64,
+    external_access: bool,
+    name: &str,
+    more: &str,
+) -> (Arc<pintaildb_server::Server>, SocketAddr, Folder) {
     use std::os::unix::fs::PermissionsExt;
-    let folder = Folder::new(&format!("server-{target_ms}"));
+    let folder = Folder::new(name);
     let secret_file = folder.0.join("secret");
     std::fs::write(&secret_file, secret()).unwrap();
     std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut text = format!(
-        "listen = \"127.0.0.1:0\"\nplaintext = true\nexternal_access = true\n\
+        "listen = \"127.0.0.1:0\"\nplaintext = true\nexternal_access = {external_access}\n\
          [cluster]\nlisten = \"127.0.0.1:0\"\nsecret_file = {secret_file:?}\ntarget_ms = {target_ms}\n"
     );
     for name in ["one", "two"] {
@@ -747,6 +757,7 @@ async fn server(target_ms: u64) -> (Arc<pintaildb_server::Server>, SocketAddr, F
             hex(&salted)
         );
     }
+    text += more;
     let file = folder.0.join("server.toml");
     std::fs::write(&file, text).unwrap();
     let config = pintaildb_server::Config::load(&file).unwrap();
@@ -866,4 +877,55 @@ async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_its_user
     }
     assert_eq!(ask(&one, sql).await.unwrap(), expected);
     assert_eq!(cluster.fragments_sent(), sent);
+}
+
+/// What `[[remote_files]]` lists, workers read, also where the server's statements read no other file, with URLs signed with the server's keys, for the database it is listed
+/// for alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workers_read_the_listed_folders_with_the_keys_of_the_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = Folder::new("listed-files");
+    let store = object_store();
+    for part in 0..3 {
+        store.put(
+            &format!("bucket/t/{part}.parquet"),
+            files.parquet(part * 10_000, 10_000),
+        );
+    }
+    let keys = files.0.join("keys.toml");
+    std::fs::write(
+        &keys,
+        "access_key_id = \"key\"\nsecret_access_key = \"the-secret-key\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let more = format!(
+        "[s3]\nregion = \"eu-west-1\"\nendpoint = \"127.0.0.1:{}\"\nurl_style = \"path\"\nuse_ssl = false\n\
+         credentials_file = {keys:?}\n[[remote_files]]\npaths = [\"s3://bucket/t\"]\ndatabases = [\"one\"]\n",
+        store.port
+    );
+    let (server, address, _folder) = server_with(100, false, "server-listed", &more).await;
+    let cluster = server.cluster().unwrap().clone();
+    let [one, two] = [client(address, "one").await, client(address, "two").await];
+    let sql = "SELECT g, count(*), sum(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
+    let expected = ask(&one, sql).await.unwrap();
+    assert_eq!(expected.len(), 7);
+    let _processes: Vec<WorkerProcess> = (0..2)
+        .map(|_| WorkerProcess::start(cluster.address(), &plain(&secret()), &[]))
+        .collect();
+    let waiting = cluster.clone();
+    let registered = tokio::task::spawn_blocking(move || waiting.wait_for_workers(2, Duration::from_secs(60)));
+    assert!(registered.await.unwrap());
+    cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
+        scan_bytes_per_second: 1e5,
+        target_seconds: 0.1,
+        ..Default::default()
+    }));
+    assert_eq!(ask(&one, sql).await.unwrap(), expected);
+    let (sent, read) = (cluster.fragments_sent(), granted(&store));
+    assert!(sent > 0 && read > 0, "{sent} fragments, {read} signed reads");
+    // the user of the other database
+    let error = ask(&two, sql).await.unwrap_err();
+    assert!(error.contains("disabled by configuration"), "{error}");
+    assert_eq!((cluster.fragments_sent(), granted(&store)), (sent, read));
 }

@@ -449,17 +449,20 @@ impl Server {
         if let Some(database) = databases.get(name) {
             return Ok(database.clone());
         }
+        let remote_access = |path: &str| {
+            self.config.remote_access(path, name).map_err(|error| {
+                // the reason names a file of the server, which is not the client's to know
+                tracing::error!(target: "pintaildb_server::object_store", database = %name, %error, "no credentials");
+                pintaildb::Error::new(
+                    pintaildb::ErrorKind::Io,
+                    format!("database \"{name}\": the server cannot read its credentials; its log says why"),
+                )
+            })
+        };
         let database = match (self.config.database_entry(name), &self.config.data_dir) {
             // its file is read with the server's `[s3]`, `[r2]`, `[gcs]` or `[azure]`, which no statement sees
             (Some(entry), _) if entry.is_remote() => {
-                let mut access = self.config.remote_access(entry).map_err(|error| {
-                    // the reason names a file of the server, which is not the client's to know
-                    tracing::error!(target: "pintaildb_server::object_store", database = %name, %error, "no credentials");
-                    pintaildb::Error::new(
-                        pintaildb::ErrorKind::Io,
-                        format!("database \"{name}\": the server cannot read its credentials; its log says why"),
-                    )
-                })?;
+                let mut access = remote_access(&entry.path)?;
                 // its blocks are cached on disk from the start, the catalog's included
                 access
                     .settings
@@ -470,9 +473,12 @@ impl Server {
             (None, Some(dir)) => Database::open(dir.join(format!("{name}.db")), false)?,
             (None, None) => Database::open_in_memory()?,
         };
-        // its users' statements have no credentials but those the configuration gives, so far none: not their own, nor
-        // the ones of this machine
+        // its users' statements have no credentials of their own, nor those of this machine; what `[[remote_files]]`
+        // lists for the database is read with the server's
         database.refuse_client_credentials();
+        for path in self.config.remote_files_of(name) {
+            database.grant_remote_files(path, remote_access(path)?)?;
+        }
         // Set by SQL, which gives the settings their types: `Database::set_startup_setting` stores text, which
         // `enable_external_access` doesn't read as false.
         let mut settings = Vec::new();
@@ -520,7 +526,15 @@ impl Server {
             }
         }
         if !self.config.external_access {
-            // no file or URL of the server's, and no SET that would allow one or lift a limit
+            // no file or URL but those of `[[remote_files]]`, and no SET that would allow one or lift a limit
+            let allowed: Vec<String> = (self.config.remote_files_of(name))
+                .map(|path| format!("'{}'", path.trim_end_matches('/').replace('\'', "''")))
+                .collect();
+            if !allowed.is_empty() {
+                for setting in ["allowed_paths", "allowed_directories"] {
+                    settings.push(format!("SET GLOBAL {setting} = [{}]", allowed.join(", ")));
+                }
+            }
             settings.push("SET GLOBAL enable_external_access = false".into());
             settings.push(format!(
                 "SET GLOBAL allowed_configs = [{}]",

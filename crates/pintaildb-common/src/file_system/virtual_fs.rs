@@ -96,6 +96,34 @@ impl VirtualFileSystem {
         }
         Ok(found)
     }
+
+    /// Runs `f` with the file system of `path` and the opener to read it with: the client's, or what its database has
+    /// rights to the path with ([`FileOpener::granted`]).
+    fn reading<T>(
+        &self,
+        path: &str,
+        opener: &dyn FileOpener,
+        f: impl FnOnce(Arc<dyn FileSystem>, &dyn FileOpener) -> Result<T>,
+    ) -> Result<T> {
+        let system = self.find(path)?;
+        match opener.granted(path)? {
+            Some(granted) => f(system, &*granted),
+            None => f(system, opener),
+        }
+    }
+
+    /// The file system of `path`, to write there with the client's opener: refused where the database has rights of its
+    /// own, which are to read.
+    fn writing(&self, path: &str, opener: &dyn FileOpener) -> Result<Arc<dyn FileSystem>> {
+        let system = self.find(path)?;
+        if opener.granted(path)?.is_some() {
+            return Err(Error::new(
+                ErrorKind::Permission,
+                format!("\"{path}\" cannot be written: this database may only read the files there"),
+            ));
+        }
+        Ok(system)
+    }
 }
 
 impl FileSystem for VirtualFileSystem {
@@ -114,42 +142,45 @@ impl FileSystem for VirtualFileSystem {
     }
 
     fn open(&self, path: &str, flags: OpenFlags, opener: &dyn FileOpener) -> Result<Box<dyn FileHandle>> {
-        self.find(path)?.open(path, flags, opener)
+        if flags.write || flags.append || flags.create || flags.create_new {
+            return self.writing(path, opener)?.open(path, flags, opener);
+        }
+        self.reading(path, opener, |system, opener| system.open(path, flags, opener))
     }
 
     fn glob(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Vec<String>> {
-        self.find(pattern)?.glob(pattern, opener)
+        self.reading(pattern, opener, |system, opener| system.glob(pattern, opener))
     }
 
     fn glob_files(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Box<dyn super::GlobFiles>> {
-        self.find(pattern)?.glob_files(pattern, opener)
+        self.reading(pattern, opener, |system, opener| system.glob_files(pattern, opener))
     }
 
     fn file_exists(&self, path: &str, opener: &dyn FileOpener) -> Result<bool> {
-        self.find(path)?.file_exists(path, opener)
+        self.reading(path, opener, |system, opener| system.file_exists(path, opener))
     }
 
     fn directory_exists(&self, path: &str, opener: &dyn FileOpener) -> Result<bool> {
-        self.find(path)?.directory_exists(path, opener)
+        self.reading(path, opener, |system, opener| system.directory_exists(path, opener))
     }
 
     fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
-        self.find(path)?.stats(path, opener)
+        self.reading(path, opener, |system, opener| system.stats(path, opener))
     }
 
     fn is_pipe(&self, path: &str, opener: &dyn FileOpener) -> Result<bool> {
-        self.find(path)?.is_pipe(path, opener)
+        self.reading(path, opener, |system, opener| system.is_pipe(path, opener))
     }
 
     fn remove_file(&self, path: &str, opener: &dyn FileOpener) -> Result<()> {
-        self.find(path)?.remove_file(path, opener)
+        self.writing(path, opener)?.remove_file(path, opener)
     }
 
     /// `VirtualFileSystem::RemoveFiles`: each file system given its own files, in one call.
     fn remove_files(&self, paths: &[String], opener: &dyn FileOpener) -> Result<()> {
         let mut by_system: Vec<(Arc<dyn FileSystem>, Vec<String>)> = Vec::new();
         for path in paths {
-            let system = self.find(path)?;
+            let system = self.writing(path, opener)?;
             match by_system.iter_mut().find(|(found, _)| Arc::ptr_eq(found, &system)) {
                 Some((_, files)) => files.push(path.clone()),
                 None => by_system.push((system, vec![path.clone()])),
@@ -161,7 +192,7 @@ impl FileSystem for VirtualFileSystem {
         Ok(())
     }
 
-    /// Each file system asked for its own files, in one call.
+    /// Each file system asked for its own files, in one call for each opener they are read with.
     fn read_grants(
         &self,
         paths: &[String],
@@ -169,17 +200,34 @@ impl FileSystem for VirtualFileSystem {
         look: bool,
         opener: &dyn FileOpener,
     ) -> Result<Option<Vec<super::ReadGrant>>> {
-        let mut by_system: Vec<(Arc<dyn FileSystem>, Vec<usize>)> = Vec::new();
+        type Group = (
+            Arc<dyn FileSystem>,
+            Option<Arc<dyn FileOpener + Send + Sync>>,
+            Vec<usize>,
+        );
+        let mut groups: Vec<Group> = Vec::new();
         for (at, path) in paths.iter().enumerate() {
-            let system = self.find(path)?;
-            match by_system.iter_mut().find(|(found, _)| Arc::ptr_eq(found, &system)) {
-                Some((_, files)) => files.push(at),
-                None => by_system.push((system, vec![at])),
+            let (system, granted) = (self.find(path)?, opener.granted(path)?);
+            let same = |found: &&mut Group| {
+                Arc::ptr_eq(&found.0, &system)
+                    && match (&found.1, &granted) {
+                        (Some(found), Some(granted)) => Arc::ptr_eq(found, granted),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            };
+            match groups.iter_mut().find(same) {
+                Some((_, _, files)) => files.push(at),
+                None => groups.push((system, granted, vec![at])),
             }
         }
         let mut grants = vec![None; paths.len()];
-        for (system, files) in by_system {
+        for (system, granted, files) in groups {
             let own: Vec<String> = files.iter().map(|&at| paths[at].clone()).collect();
+            let opener = match &granted {
+                Some(granted) => &**granted as &dyn FileOpener,
+                None => opener,
+            };
             let Some(granted) = system.read_grants(&own, lifetime, look, opener)? else {
                 return Ok(None);
             };
@@ -191,7 +239,7 @@ impl FileSystem for VirtualFileSystem {
     }
 
     fn create_directory(&self, path: &str, opener: &dyn FileOpener) -> Result<()> {
-        self.find(path)?.create_directory(path, opener)
+        self.writing(path, opener)?.create_directory(path, opener)
     }
 }
 

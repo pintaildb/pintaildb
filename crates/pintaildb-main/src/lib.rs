@@ -13,6 +13,7 @@ mod triggers;
 mod export;
 mod external_resources;
 mod logging;
+mod remote_grants;
 mod secret;
 pub mod settings;
 mod statement_type;
@@ -130,6 +131,9 @@ pub struct DatabaseInstance {
     log_manager: pintaildb_core::logging::SharedLogManager,
     /// `DBConfig::secret_manager`: the secrets and their storages
     secrets: secret::SecretManager,
+    /// What its connections may read with rights that are not theirs ([`DatabaseInstance::grant_remote_files`]), the
+    /// longest scope first.
+    remote_grants: RwLock<Vec<Arc<remote_grants::Grant>>>,
     /// `DatabaseInstance::GetFileSystem`: the file systems its statements read and write through
     file_system: Arc<pintaildb_common::file_system::VirtualFileSystem>,
     /// `HTTPFileSystem::global_metadata_cache`: what the remote file systems learned of files, kept across queries
@@ -379,6 +383,8 @@ struct SettingsOpener {
     http_states: HttpStates,
     /// not where the database refuses its clients' credentials; its secrets are none then
     takes_credentials: bool,
+    /// what the database lets it read with rights of its own; none before it has been asked for them
+    granted: std::sync::OnceLock<remote_grants::Granted>,
 }
 
 /// The connection's counters of the requests its statements send.
@@ -418,6 +424,18 @@ impl pintaildb_common::file_system::FileOpener for SettingsOpener {
 
     fn takes_credentials(&self) -> bool {
         self.takes_credentials
+    }
+
+    fn granted(&self, path: &str) -> Result<Option<Arc<dyn pintaildb_common::file_system::FileOpener + Send + Sync>>> {
+        if !path.contains("://") {
+            return Ok(None);
+        }
+        let Some(db) = self.db.upgrade() else {
+            return Ok(None);
+        };
+        self.granted
+            .get_or_init(|| remote_grants::Granted::new(&db.remote_grants.read(), self, db.file_system.remote_stats()))
+            .of(path)
     }
 
     fn secret_refresher(&self) -> Option<pintaildb_common::file_system::SecretRefresher> {
@@ -738,6 +756,7 @@ impl DatabaseInstance {
             detached: AtomicBool::new(false),
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
+            remote_grants: RwLock::default(),
             file_system: new_file_system(),
             http_metadata_cache: Arc::new(pintaildb_common::file_system::MetadataCache::new(
                 pintaildb_common::file_system::MetadataCacheMode::Global,
@@ -2965,6 +2984,7 @@ impl ClientContext {
         let takes_credentials = !self.home.refuses_client_credentials();
         SettingsOpener {
             takes_credentials,
+            granted: std::sync::OnceLock::new(),
             settings: names
                 .filter_map(|name| {
                     let mut value = self.setting(name);
