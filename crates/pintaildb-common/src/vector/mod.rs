@@ -9,6 +9,7 @@ pub mod codec;
 mod copy;
 mod gather;
 mod selection;
+mod shared_strs;
 mod validity;
 
 pub use bit_lookup::{bitmap_mask, bitmap_masks};
@@ -18,6 +19,7 @@ pub use chunk::DataChunk;
 pub use copy::StringCopy;
 pub use gather::ChunkRows;
 pub use selection::{SelectionVector, max_index};
+pub use shared_strs::{SharedStr, SharedStrs};
 pub use validity::ValidityMask;
 
 use crate::types::{Interval, ListEntry, LogicalType, NativeType, PhysicalType, StringT};
@@ -452,6 +454,11 @@ impl Vector {
     pub fn data<T: NativeType>(&self) -> &[T] {
         self.check_native::<T>();
         self.flat_ref().data.as_slice()
+    }
+
+    /// The buffer of [`Self::data`], for a reader that keeps those of many vectors at hand.
+    pub(crate) fn data_view(&self) -> DataBuffer {
+        DataBuffer::view(&self.flat_ref().data)
     }
 
     /// Mutable values of a flat or constant vector; copies the buffer first if it is shared.
@@ -1219,12 +1226,9 @@ fn gather(source: &Vector, sel: &SelectionVector, count: usize) -> Flat {
     flat.capacity = count;
     flat.validity = ValidityMask::new(count);
     if !src.validity.all_valid() && count > 0 {
+        // (no mask where none of the rows is NULL, which the readers of vectors look at first)
         flat.validity
             .set_range(0, count, |i| src.validity.is_valid(row_sel.get(i)));
-        // no mask where none of the rows is NULL, which the readers of vectors look at first
-        if flat.validity.count_valid(count) == count {
-            flat.validity.set_all_valid();
-        }
     }
     let physical = ty.physical_type();
     let data: DataBuffer;

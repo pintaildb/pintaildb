@@ -60,7 +60,8 @@ fn same(c: &mut Connection, keys: &[&str], aggregates: &str, from: &str) -> Stri
     shared[0].clone()
 }
 
-const MANY: &str = "a: count(*), b: count(v), c: sum(v), d: avg(v), e: min(v), f: max(big), g: sum(d), h: min(m)";
+const MANY: &str = "a: count(*), b: count(v), c: sum(v), d: avg(v), e: min(v), f: max(big), g: sum(d), h: min(m), \
+                    i: max(v), j: avg(d), k: max(m), l: sum(m), n: count(d)";
 
 #[test]
 fn groups_of_shared_tables_are_those_looked_up() {
@@ -197,6 +198,37 @@ fn groups_with_many_rows_are_those_looked_up() {
     );
 }
 
+/// Where no two of the first rows are of the same group, the rows wait for the end: also where others are later.
+#[test]
+fn groups_of_a_row_each_are_those_looked_up() {
+    let mut c = database();
+    // 2000003 is a prime, so that no two rows have the same number, in an order that is none
+    let number = "big * 7919 % 2000003 * 1000";
+    for (keys, groups) in [
+        (vec![number], Some("2000000")),
+        (vec![number, "s"], Some("2000000")),
+        (
+            vec!["'a text of some length ' || big * 7919 % 2000003"],
+            Some("2000000"),
+        ),
+        (vec!["(big * 7919 % 2000003)::VARCHAR"], Some("2000000")),
+        (
+            vec!["CASE WHEN big > 1500000 AND big % 2 = 0 THEN NULL ELSE big * 7919 % 2000003 * 1000 END"],
+            None,
+        ),
+        (
+            vec!["CASE WHEN big < 900000 THEN big * 7919 % 2000003 ELSE h END * 1000"],
+            None,
+        ),
+    ] {
+        let found = same(&mut c, &keys, MANY, "t");
+        if let Some(groups) = groups {
+            assert_eq!(found, groups, "{keys:?}");
+        }
+    }
+    same(&mut c, &[number], "a: count(*)", "t");
+}
+
 /// Rows without a match of a FULL or RIGHT JOIN come from one thread once the others are done.
 #[test]
 fn groups_of_unmatched_rows_join_the_shared_ones() {
@@ -219,7 +251,12 @@ fn shared_groups_within_a_memory_limit() {
     std::fs::create_dir_all(&directory).unwrap();
     let mut c = database();
     run(&mut c, &format!("SET temp_directory = '{}'", directory.display()));
-    let keys = ["h * 1000", "'a text of some length ' || h"];
+    // (the last is another for each row, so that the rows wait for the end)
+    let keys = [
+        "h * 1000",
+        "'a text of some length ' || h",
+        "big * 7919 % 2000003 * 1000",
+    ];
     let expected = keys.map(|key| digest(&mut c, &[key], true, MANY, "t"));
     // from room for no shared tables, by way of some that can't grow, to enough for them
     for limit in ["60MB", "120MB", "200MB", "300MB", "400MB", "600MB", "900MB", "1500MB"] {

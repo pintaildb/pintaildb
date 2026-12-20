@@ -44,15 +44,47 @@ fn groups_in_the_order_of_their_key_are_those_of_one_thread() {
             &mut c,
             &format!("CREATE OR REPLACE TABLE t AS SELECT {key} AS k, i AS v FROM range({ROWS}) r(i)"),
         );
-        let query = "SELECT count(*), sum(c), sum(total), sum(hash(k, c, total, low, high)) FROM (SELECT k, \
-                     count(*) AS c, sum(v) AS total, min(v) AS low, max(v) AS high FROM t GROUP BY k)";
+        let query = "SELECT count(*), sum(c), sum(total), sum(hash(k, c, total, low, high, mean, sevenths, text)) FROM \
+                     (SELECT k, count(*) AS c, sum(v) AS total, min(v) AS low, max(v) AS high, \
+                     avg(v::DOUBLE) AS mean, sum(CASE WHEN v % 7 > 0 THEN v END) AS sevenths, max(v::VARCHAR) AS text \
+                     FROM t GROUP BY k)";
+        // those whose states all wait packed, which the text's don't
+        let packed = "SELECT count(*), sum(c), sum(total), sum(hash(k, c, total, low, high, mean)) FROM (SELECT k, \
+                      count(*) AS c, sum(v) AS total, min(v) AS low, max(v) AS high, avg(v::DOUBLE) AS mean \
+                      FROM t GROUP BY k)";
         run(&mut c, "SET threads = 1");
         let serial = one(&mut c, query);
+        let serial_packed = one(&mut c, packed);
         assert_eq!(serial[0], groups.to_string(), "{key}");
         assert_eq!(serial[1], ROWS.to_string(), "{key}");
         for threads in [2, 8] {
             run(&mut c, &format!("SET threads = {threads}"));
             assert_eq!(one(&mut c, query), serial, "{key} on {threads} threads");
+            assert_eq!(one(&mut c, packed), serial_packed, "{key} on {threads} threads");
         }
+    }
+}
+
+/// More than a million rows a thread, each of a group of its own, after which a thread no longer looks its rows up: in
+/// order, where it never did, and in no order.
+#[test]
+fn groups_of_a_row_each_past_a_million_a_thread() {
+    const ROWS: i128 = 5_000_000;
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    run(
+        &mut c,
+        &format!("CREATE TABLE t AS SELECT i, (i * 7919) % {ROWS} AS k, i % 1000 AS v FROM range({ROWS}) r(i)"),
+    );
+    run(&mut c, "SET threads = 4");
+    for key in ["i", "k"] {
+        let query = format!(
+            "SELECT count(*), count(DISTINCT g), sum(g), sum(c), sum(total), sum(low), max(high) FROM \
+             (SELECT {key} AS g, count(*) AS c, sum(v) AS total, min(v) AS low, max(v) AS high FROM t GROUP BY g)"
+        );
+        let keys = ROWS * (ROWS - 1) / 2;
+        let values = ROWS / 1000 * (999 * 1000 / 2);
+        let expected = [ROWS, ROWS, keys, ROWS, values, values, 999].map(|value| value.to_string());
+        assert_eq!(one(&mut c, &query), expected, "{key}");
     }
 }

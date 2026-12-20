@@ -226,6 +226,94 @@ impl SegmentAt {
     }
 }
 
+/// How a [`ColumnReader`] reads a column.
+enum Reading {
+    /// numbers of this width, from the file's bytes
+    Fixed(usize),
+    Dictionary,
+    /// floats of this width
+    Alp(usize),
+    Whole,
+}
+
+impl Reading {
+    fn of(column: &PersistentColumn, ty: &LogicalType) -> Self {
+        let physical = ty.physical_type();
+        if column.spatial || ty.id() == LogicalTypeId::Variant {
+            return Self::Whole;
+        }
+        let compressed_as = |wanted: fn(u8) -> bool| column.pointers.iter().all(|p| wanted(p.compression));
+        match fixed_width(physical) {
+            Some(width)
+                if numbers_as_in_file(physical)
+                    && compressed_as(|compression| {
+                        matches!(
+                            compression,
+                            COMPRESSION_BITPACKING | COMPRESSION_UNCOMPRESSED | COMPRESSION_CONSTANT | COMPRESSION_RLE
+                        )
+                    }) =>
+            {
+                Self::Fixed(width)
+            }
+            Some(width)
+                if matches!(physical, PhysicalType::Float | PhysicalType::Double)
+                    && !column.pointers.is_empty()
+                    && compressed_as(|compression| compression == COMPRESSION_ALP) =>
+            {
+                Self::Alp(width)
+            }
+            None if physical == PhysicalType::Varchar && dictionary_column(column) => Self::Dictionary,
+            _ => Self::Whole,
+        }
+    }
+}
+
+/// [`crate::catalog::TableSource::part_starts`] of a group of `rows` rows with these columns. A part that starts within
+/// a segment of strings decodes the segment's dictionary, as the part before does; so the parts start at the vectors
+/// where segments of the column of strings with the most segments do. With fewer segments than parts the parts would
+/// decode most dictionaries several times, and one thread reads the group for all. Numbers are decoded from any vector
+/// on.
+pub(super) fn part_starts(
+    columns: &[(Arc<PersistentColumn>, &LogicalType)],
+    rows: usize,
+    parts: usize,
+) -> Option<Vec<usize>> {
+    let mut strings: Option<&PersistentColumn> = None;
+    for (column, ty) in columns {
+        match Reading::of(column, ty) {
+            Reading::Whole => return None,
+            Reading::Dictionary if strings.is_none_or(|most| most.pointers.len() < column.pointers.len()) => {
+                strings = Some(column);
+            }
+            _ => {}
+        }
+    }
+    let vectors = rows.div_ceil(STANDARD_VECTOR_SIZE);
+    let mut starts: Vec<usize> = (0..parts).map(|part| part * vectors / parts).collect();
+    if let Some(column) = strings {
+        if column.pointers.len() < parts {
+            return None;
+        }
+        // the vector each segment starts in
+        let mut row = 0;
+        let segments: Vec<usize> = column
+            .pointers
+            .iter()
+            .map(|pointer| {
+                let vector = row / STANDARD_VECTOR_SIZE;
+                row += pointer.tuple_count;
+                vector
+            })
+            .collect();
+        for start in &mut starts {
+            *start = *segments.iter().min_by_key(|segment| segment.abs_diff(*start))?;
+        }
+    }
+    let mut starts: Vec<usize> = starts.into_iter().map(|vector| vector * STANDARD_VECTOR_SIZE).collect();
+    starts.push(rows);
+    Some(starts)
+}
+
 impl ColumnReader {
     pub(super) fn new(
         buffer: Arc<BufferManager>,
@@ -233,37 +321,37 @@ impl ColumnReader {
         ty: &LogicalType,
         rows: usize,
     ) -> Result<Self> {
-        let physical = ty.physical_type();
-        let simple = !column.spatial && ty.id() != LogicalTypeId::Variant;
-        let fixed = fixed_width(physical).filter(|_| {
-            simple
-                && numbers_as_in_file(physical)
-                && column.pointers.iter().all(|p| {
-                    matches!(
-                        p.compression,
-                        COMPRESSION_BITPACKING | COMPRESSION_UNCOMPRESSED | COMPRESSION_CONSTANT | COMPRESSION_RLE
-                    )
-                })
-        });
-        let dictionary = simple && physical == PhysicalType::Varchar && dictionary_column(&column);
-        let alp = fixed_width(physical).filter(|_| {
-            simple
-                && matches!(physical, PhysicalType::Float | PhysicalType::Double)
-                && !column.pointers.is_empty()
-                && column.pointers.iter().all(|p| p.compression == COMPRESSION_ALP)
-        });
-        if fixed.is_none() && !dictionary && alp.is_none() {
-            return Ok(Self {
-                buffer,
-                column,
-                ty: ty.clone(),
-                rows,
-                next: 0,
-                validity: None,
-                data: Data::Whole(None),
-                cache: VectorCache::default(),
-            });
-        }
+        let data = match Reading::of(&column, ty) {
+            Reading::Whole => {
+                return Ok(Self {
+                    buffer,
+                    column,
+                    ty: ty.clone(),
+                    rows,
+                    next: 0,
+                    validity: None,
+                    data: Data::Whole(None),
+                    cache: VectorCache::default(),
+                });
+            }
+            Reading::Fixed(width) => Data::Fixed {
+                width,
+                at: SegmentAt::default(),
+                current: None,
+                scratch: Vec::new(),
+                decoded: 0..0,
+            },
+            Reading::Alp(width) => Data::Alp {
+                width,
+                at: SegmentAt::default(),
+                current: None,
+            },
+            Reading::Dictionary => Data::Dictionary {
+                at: SegmentAt::default(),
+                current: None,
+                entries: None,
+            },
+        };
         check_rows(&column, rows)?;
         let validity_column = column
             .validity
@@ -275,25 +363,6 @@ impl ColumnReader {
             None
         } else {
             Some(scan_validity_column(&buffer, validity_column, rows)?)
-        };
-        let data = match (fixed, alp) {
-            (Some(width), _) => Data::Fixed {
-                width,
-                at: SegmentAt::default(),
-                current: None,
-                scratch: Vec::new(),
-                decoded: 0..0,
-            },
-            (None, Some(width)) => Data::Alp {
-                width,
-                at: SegmentAt::default(),
-                current: None,
-            },
-            (None, None) => Data::Dictionary {
-                at: SegmentAt::default(),
-                current: None,
-                entries: None,
-            },
         };
         Ok(Self {
             buffer,
@@ -690,5 +759,16 @@ impl GroupVectors for GroupReader {
 
     fn rows(&self) -> usize {
         self.rows
+    }
+
+    fn skip_to(&mut self, row: usize) -> Result<()> {
+        if row < self.next || row > self.rows {
+            return Err(corrupt("a row group read backwards, or past its rows"));
+        }
+        for reader in &mut self.readers {
+            reader.next = row;
+        }
+        self.next = row;
+        Ok(())
     }
 }

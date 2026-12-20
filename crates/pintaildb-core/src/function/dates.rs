@@ -731,6 +731,97 @@ fn truncate_timestamps(part: DatePart, input: &Vector, count: usize, result: &mu
     Ok(true)
 }
 
+/// `date_trunc` of a whole vector of dates by a part parsed once, typed: the start of the part in microseconds, an
+/// infinite date as the infinite timestamp. `false` (nothing written) for other types.
+fn truncate_dates(part: DatePart, input: &Vector, count: usize, result: &mut Vector) -> Result<bool> {
+    if input.logical_type().id() != LogicalTypeId::Date || result.logical_type().id() != LogicalTypeId::Timestamp {
+        return Ok(false);
+    }
+    let constant = input.vector_type() == pintaildb_common::vector::VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    let data = input.to_unified(rows);
+    let days = data.data::<i32>();
+    // the last result, and the days it holds for; only days whose microseconds fit are ever in there
+    let mut last = (1, 0, 0i64);
+    result.prepare_flat(rows.max(1));
+    let mut nulls = Vec::new();
+    let out = result.data_mut::<i64>();
+    for (row, out) in out.iter_mut().enumerate().take(rows) {
+        let index = data.sel.get(row);
+        if !data.validity.is_valid(index) {
+            nulls.push(row);
+            continue;
+        }
+        let date = Date(days[index]);
+        if last.0 <= date.0 && date.0 < last.1 {
+            *out = last.2;
+            continue;
+        }
+        *out = if date.is_finite() {
+            last = truncated_date(part, date.0)?;
+            last.2
+        } else if date == Date::INFINITY {
+            Timestamp::INFINITY.0
+        } else {
+            Timestamp::NINFINITY.0
+        };
+    }
+    for row in nulls {
+        result.set_null(row, true);
+    }
+    if constant {
+        result.set_constant();
+    }
+    Ok(true)
+}
+
+/// The microseconds of the start of the day `days`, as `date_trunc` by `part` takes a date.
+fn micros_of_date(part: DatePart, days: i32) -> Result<i64> {
+    i64::from(days).checked_mul(MICROS_PER_DAY).ok_or_else(|| {
+        conversion(match part {
+            DatePart::Hour
+            | DatePart::Minute
+            | DatePart::Second
+            | DatePart::Epoch
+            | DatePart::Milliseconds
+            | DatePart::Microseconds => format!("Date {days} not in timestamp range"),
+            _ => "Date out of range".to_string(),
+        })
+    })
+}
+
+/// [`truncate`] of a finite date, and days `start..end` around it that give the same: not always all of them, but
+/// none whose microseconds are out of range, which fail.
+fn truncated_date(part: DatePart, days: i32) -> Result<(i32, i32, i64)> {
+    let micros = micros_of_date(part, days)?;
+    // the first day of the part, and how many days it has at least: working out the next part's first day as well would
+    // cost a column of shuffled dates more than the longer range saves
+    let (start, length) = match part {
+        DatePart::Month => {
+            let (_, _, day) = Date(days).to_ymd();
+            (days - (day - 1), 28)
+        }
+        DatePart::Week | DatePart::YearWeek => (days - weekday_from_monday(days), 7),
+        DatePart::Millennium | DatePart::Century | DatePart::Decade | DatePart::Year => {
+            let value = truncate(part, micros)?;
+            return Ok(match days_of_same(DatePart::Year, days) {
+                Some((start, end)) => (start.max(FIRST_DAY), end.min(LAST_DAY + 1), value),
+                None => (days, days + 1, value),
+            });
+        }
+        _ => return Ok((days, days + 1, truncate(part, micros)?)),
+    };
+    // at the ends of the range, where the start or the days after may be out of it, as any other day
+    if start <= FIRST_DAY || start + length > LAST_DAY {
+        return Ok((days, days + 1, truncate(part, micros)?));
+    }
+    Ok((start, (start + length).max(days + 1), i64::from(start) * MICROS_PER_DAY))
+}
+
+/// The first and the last day whose microseconds since the epoch fit in 64 bits.
+const FIRST_DAY: i32 = (i64::MIN / MICROS_PER_DAY) as i32;
+const LAST_DAY: i32 = (i64::MAX / MICROS_PER_DAY) as i32;
+
 macro_rules! part_function {
     ($name:ident, $part:ident) => {
         fn $name(args: &DataChunk, result: &mut Vector) -> Result<()> {
@@ -783,52 +874,74 @@ fn micros_of(moment: Moment) -> Option<i64> {
     split(moment).map(|(days, time)| i64::from(days) * MICROS_PER_DAY + time)
 }
 
-fn epoch_scaled(args: &DataChunk, result: &mut Vector, scale: i128) -> Result<()> {
-    let ty = result.logical_type().clone();
-    strict_rows(args, result, |row| {
-        let id = row[0].logical_type().id();
-        // a TIMESTAMP_NS keeps its nanoseconds
-        if scale == 1_000_000
-            && matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs)
-            && let Some(raw) = row[0].as_i128().map(|raw| raw as i64)
-        {
-            if raw == i64::MAX || raw == -i64::MAX {
-                return Ok(Value::null(ty.clone()));
-            }
-            return Ok(Value::bigint(raw));
-        }
-        let Some(m) = moment(&row[0]) else {
-            return Ok(Value::null(ty.clone()));
-        };
+/// `epoch_ms`, `epoch_us` and `epoch_ns` of a DATE or a timestamp: `scale` is 1, 1000 or 1,000,000 units a millisecond.
+/// NULL for an infinite DATE or timestamp in microseconds; the other precisions scale theirs like any value.
+fn epoch_scaled(args: &DataChunk, result: &mut Vector, scale: i64) -> Result<()> {
+    let (input, count) = (args.column(0), args.len());
+    let id = input.logical_type().id();
+    if id == LogicalTypeId::Date {
         // `Date::EpochMilliseconds`, and the `TryMultiplyOperator` of the finer units
-        if let Moment::Date(days) = m {
-            let (per_day, unit) = match scale {
-                1 => (MICROS_PER_DAY / 1000, "milliseconds"),
-                1000 => (MICROS_PER_DAY, "microseconds"),
-                _ => (MICROS_PER_DAY * 1000, "nanoseconds"),
-            };
-            return i64::from(days)
-                .checked_mul(per_day)
-                .map(Value::bigint)
-                .ok_or_else(|| conversion(format!("Could not convert DATE ({}) to {unit}", Date(days))));
-        }
-        let Some(micros) = micros_of(m) else {
-            return Ok(Value::null(ty.clone()));
+        let (per_day, unit) = match scale {
+            1 => (MICROS_PER_DAY / 1000, "milliseconds"),
+            1000 => (MICROS_PER_DAY, "microseconds"),
+            _ => (MICROS_PER_DAY * 1000, "nanoseconds"),
         };
-        Ok(Value::bigint(match scale {
-            // `CastTimestampPrecisionOperation` to milliseconds rounds away from the epoch
-            1 if !matches!(m, Moment::Date(_)) => {
-                let half = micros / 500;
-                (if half < 0 { half - 1 } else { half + 1 }) / 2
+        return executor::unary_fallible::<i32, i64>(input, result, count, |days| {
+            if !Date(days).is_finite() {
+                return Ok(None);
             }
-            1 => micros / 1000,
-            1000 => micros,
-            _ => micros.checked_mul(1000).ok_or_else(|| match m {
-                Moment::Date(days) => conversion(format!("Could not convert DATE ({}) to nanoseconds", Date(days))),
-                _ => conversion("Could not convert Timestamp(US) to Timestamp(NS)".to_string()),
-            })?,
-        }))
-    })
+            match i64::from(days).checked_mul(per_day) {
+                Some(value) => Ok(Some(value)),
+                None => Err(conversion(format!("Could not convert DATE ({}) to {unit}", Date(days)))),
+            }
+        });
+    }
+    let nanos = matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs);
+    // a TIMESTAMP_NS keeps its nanoseconds
+    if nanos && scale == 1_000_000 {
+        executor::unary_nullable::<i64, i64>(input, result, count, |raw| Timestamp(raw).is_finite().then_some(raw));
+        return Ok(());
+    }
+    match id {
+        LogicalTypeId::TimestampSec => micros_scaled(input, result, count, scale, |raw| {
+            Some(raw.saturating_mul(MICROS_PER_SEC))
+        }),
+        LogicalTypeId::TimestampMs => micros_scaled(input, result, count, scale, |raw| Some(raw.saturating_mul(1000))),
+        _ if nanos => micros_scaled(input, result, count, scale, |raw| Some(raw.div_euclid(1000))),
+        _ => micros_scaled(input, result, count, scale, |raw| {
+            Timestamp(raw).is_finite().then_some(raw)
+        }),
+    }
+}
+
+/// The microseconds `micros` makes of each row, in the unit of `scale` (see [`epoch_scaled`]).
+fn micros_scaled(
+    input: &Vector,
+    result: &mut Vector,
+    count: usize,
+    scale: i64,
+    micros: impl Fn(i64) -> Option<i64>,
+) -> Result<()> {
+    match scale {
+        // `CastTimestampPrecisionOperation` to milliseconds rounds away from the epoch
+        1 => executor::unary_nullable::<i64, i64>(input, result, count, |raw| {
+            let half = micros(raw)? / 500;
+            Some((if half < 0 { half - 1 } else { half + 1 }) / 2)
+        }),
+        1000 => executor::unary_nullable::<i64, i64>(input, result, count, micros),
+        _ => {
+            return executor::unary_fallible::<i64, i64>(input, result, count, |raw| match micros(raw) {
+                None => Ok(None),
+                Some(micros) => match micros.checked_mul(1000) {
+                    Some(nanos) => Ok(Some(nanos)),
+                    None => Err(conversion(
+                        "Could not convert Timestamp(US) to Timestamp(NS)".to_string(),
+                    )),
+                },
+            });
+        }
+    }
+    Ok(())
 }
 
 fn epoch_ms(args: &DataChunk, result: &mut Vector) -> Result<()> {
@@ -1072,7 +1185,8 @@ fn date_trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
         return super::icu::functions::date_trunc(&zone, &args.columns()[0], &args.columns()[1], result, args.len());
     }
     if let Some(part) = constant_part(&args.columns()[0])?
-        && truncate_timestamps(part, &args.columns()[1], args.len(), result)?
+        && (truncate_timestamps(part, &args.columns()[1], args.len(), result)?
+            || truncate_dates(part, &args.columns()[1], args.len(), result)?)
     {
         return Ok(());
     }
@@ -1083,17 +1197,7 @@ fn date_trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
             Some(Moment::Interval(interval)) => {
                 return Ok(Value::interval(truncate_interval(part, interval)?));
             }
-            Some(Moment::Date(days)) => i64::from(days).checked_mul(MICROS_PER_DAY).ok_or_else(|| {
-                conversion(match part {
-                    DatePart::Hour
-                    | DatePart::Minute
-                    | DatePart::Second
-                    | DatePart::Epoch
-                    | DatePart::Milliseconds
-                    | DatePart::Microseconds => format!("Date {} not in timestamp range", Date(days).0),
-                    _ => "Date out of range".to_string(),
-                })
-            })?,
+            Some(Moment::Date(days)) => micros_of_date(part, days)?,
             Some(m) => micros_of(m).expect("a date or a timestamp"),
             None => {
                 let raw = row[1].as_i128().unwrap_or(0);
@@ -1179,18 +1283,25 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
         && plain_timestamp(columns[2].logical_type())
         && result.logical_type().id() == LogicalTypeId::BigInt
     {
-        return executor::binary_fallible::<i64, i64, i64>(
-            &columns[1],
-            &columns[2],
-            result,
-            args.len(),
-            |start, end| {
-                if !Timestamp(start).is_finite() || !Timestamp(end).is_finite() {
-                    return Ok(None);
-                }
-                difference_of(part, Moment::Timestamp(start), Moment::Timestamp(end)).map(Some)
-            },
-        );
+        // a part of fixed length: its length is a constant of the loop
+        let (start, end, count) = (&columns[1], &columns[2], args.len());
+        let fixed = match part {
+            DatePart::Hour => Some(units_between::<MICROS_PER_HOUR> as fn(&Vector, &Vector, &mut Vector, usize)),
+            DatePart::Minute => Some(units_between::<MICROS_PER_MINUTE> as _),
+            DatePart::Second | DatePart::Epoch => Some(units_between::<MICROS_PER_SEC> as _),
+            DatePart::Milliseconds => Some(units_between::<1000> as _),
+            _ => None,
+        };
+        if let Some(between) = fixed {
+            between(start, end, result, count);
+            return Ok(());
+        }
+        return executor::binary_fallible::<i64, i64, i64>(start, end, result, count, |start, end| {
+            if !Timestamp(start).is_finite() || !Timestamp(end).is_finite() {
+                return Ok(None);
+            }
+            difference_of(part, Moment::Timestamp(start), Moment::Timestamp(end)).map(Some)
+        });
     }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
@@ -1200,6 +1311,15 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
         };
         Ok(Value::bigint(difference_of(part, start, end)?))
     })
+}
+
+/// `DateDiff` of a part of `UNIT` microseconds: how many of its boundaries lie between two timestamps, NULL for an
+/// infinite one.
+fn units_between<const UNIT: i64>(start: &Vector, end: &Vector, result: &mut Vector, count: usize) {
+    executor::binary_nullable::<i64, i64, i64>(start, end, result, count, |start, end| {
+        (Timestamp(start).is_finite() && Timestamp(end).is_finite())
+            .then(|| end.div_euclid(UNIT) - start.div_euclid(UNIT))
+    });
 }
 
 /// `DateDiff` of `part` between two finite moments.

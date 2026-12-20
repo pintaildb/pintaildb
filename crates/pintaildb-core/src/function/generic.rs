@@ -235,6 +235,43 @@ fn string_lengths(args: &DataChunk, result: &mut Vector, length: impl Fn(&[u8]) 
     true
 }
 
+/// The bytes of each string of the one argument, as [`string_lengths`] gives `length` of them: they are in the strings'
+/// headers, so the strings themselves are not read.
+fn string_bytes(args: &DataChunk, result: &mut Vector) -> bool {
+    use pintaildb_common::types::{PhysicalType, StringT};
+    if args.column_count() != 1
+        || args.column(0).physical_type() != PhysicalType::Varchar
+        || result.physical_type() != PhysicalType::Int64
+    {
+        return false;
+    }
+    let count = args.len();
+    let format = args.column(0).to_unified(count);
+    let strings = format.data::<StringT>();
+    result.prepare_flat(count.max(1));
+    let lengths = &mut result.data_mut::<i64>()[..count];
+    // (a NULL's header is read too: it is of no use, but is there)
+    if format.sel.is_identity() {
+        for (length, string) in lengths.iter_mut().zip(&strings[..count]) {
+            *length = string.len() as i64;
+        }
+    } else if let Some(indices) = format.sel.indices() {
+        for (length, &index) in lengths.iter_mut().zip(&indices[..count]) {
+            *length = strings[index as usize].len() as i64;
+        }
+    } else {
+        for (row, length) in lengths.iter_mut().enumerate() {
+            *length = strings[format.sel.get(row)].len() as i64;
+        }
+    }
+    if !format.validity.all_valid() {
+        for row in (0..count).filter(|&row| !format.is_valid(row)) {
+            result.set_null(row, true);
+        }
+    }
+    true
+}
+
 fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if string_lengths(args, result, characters) {
         return Ok(());
@@ -264,6 +301,27 @@ fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
             _ => 0,
         }))
     })
+}
+
+/// `LengthPropagateStats`: `function`, if it is `length` of a VARCHAR, for strings that are all ASCII: it gives their
+/// bytes ([`strlen`]), which their headers hold, in place of counting characters. Its name and types stay, and so does
+/// what EXPLAIN shows. `None` of any other function.
+pub(crate) fn length_of_ascii(function: &ScalarFunction) -> Option<ScalarFunction> {
+    let of_varchar = matches!(function.arguments.as_slice(), [argument] if argument.id() == LogicalTypeId::Varchar);
+    (of_varchar && function.bound.is_none() && std::ptr::fn_addr_eq(function.function, value_length as ScalarCallback))
+        .then(|| {
+            let mut ascii = function.clone();
+            ascii.function = strlen;
+            ascii
+        })
+}
+
+/// Whether `function` is what [`length_of_ascii`] gives.
+pub(crate) fn is_length_of_ascii(function: &ScalarFunction) -> bool {
+    matches!(
+        function.name.as_str(),
+        "length" | "len" | "array_length" | "char_length" | "character_length"
+    ) && std::ptr::fn_addr_eq(function.function, strlen as ScalarCallback)
 }
 
 /// The rows of `columns` that a function reading them by row has to work out: one where they are all constants, whose
@@ -1693,7 +1751,7 @@ fn lower(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// The bytes of a string, where `length` counts its characters.
 fn strlen(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if string_lengths(args, result, |bytes| bytes.len()) {
+    if string_bytes(args, result) {
         return Ok(());
     }
     strict_rows(args, result, |row| match row[0].data() {
@@ -1714,7 +1772,7 @@ fn repeat(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 fn octet_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    if string_lengths(args, result, |bytes| bytes.len()) {
+    if string_bytes(args, result) {
         return Ok(());
     }
     strict_rows(args, result, |row| match row[0].data() {

@@ -10,18 +10,20 @@
 //! do not exist in Blob Storage: a "directory" exists when a blob's name starts with it.
 
 use crate::account::{self, Account};
+use crate::glob::{Glob, Listed, Lister, Page};
 use crate::rest::{self, RequestFailure};
 use crate::url::{BLOB_PREFIXES, ParsedUrl, parse_url};
 use crate::{
     Options, Properties, ReadFile, cached_properties, check_flags, http_date_micros, open_error, operation_error,
-    remember_listed, segments_match, strip_etag_quotes,
+    remember_listed, strip_etag_quotes,
 };
 use base64::Engine;
 use bytes::Bytes;
 use parking_lot::Mutex;
-use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
+use pintaildb_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, FoundFiles, GlobFiles, OpenFlags};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_httpfs::client::{Method, Response};
+use std::sync::Arc;
 
 const NAME: &str = "AzureBlobStorageFileSystem";
 
@@ -100,13 +102,21 @@ impl Container {
         )
     }
 
-    /// `List Blobs` from `prefix`: one page, from `marker`.
-    fn list(&self, prefix: &str, marker: &str) -> std::result::Result<crate::xml::Listing, RequestFailure> {
+    /// `List Blobs` from `prefix`: one page, from `marker`, of every name or (`recursive` false) up to the next `/`.
+    fn list(
+        &self,
+        prefix: &str,
+        marker: &str,
+        recursive: bool,
+    ) -> std::result::Result<crate::xml::Listing, RequestFailure> {
         let mut url = format!(
             "{}?restype=container&comp=list&prefix={}",
             self.account.url_of(&self.name, ""),
             rest::encode_query(prefix)
         );
+        if !recursive {
+            url += "&delimiter=%2F";
+        }
         if !marker.is_empty() {
             url += &format!("&marker={}", rest::encode_query(marker));
         }
@@ -114,19 +124,31 @@ impl Container {
         crate::xml::parse_listing(&String::from_utf8_lossy(&response.body))
             .ok_or_else(|| RequestFailure::Other("Azure sent a blob listing that is not XML".to_string()))
     }
+}
 
-    /// Every blob from `prefix`, page after page.
-    fn list_all(&self, prefix: &str) -> std::result::Result<Vec<crate::xml::ListedBlob>, RequestFailure> {
-        let mut blobs = Vec::new();
-        let mut marker = String::new();
-        loop {
-            let page = self.list(prefix, &marker)?;
-            blobs.extend(page.blobs);
-            if page.next_marker.is_empty() {
-                return Ok(blobs);
-            }
-            marker = page.next_marker;
-        }
+impl Lister for Container {
+    fn page(&self, prefix: &str, marker: &str, recursive: bool) -> std::result::Result<Page, RequestFailure> {
+        let page = self.list(prefix, marker, recursive)?;
+        let directories = page.prefixes.into_iter().map(|prefix| Listed {
+            name: prefix.strip_suffix('/').unwrap_or(&prefix).to_string(),
+            properties: Properties {
+                is_directory: true,
+                ..Properties::default()
+            },
+        });
+        let blobs = page.blobs.into_iter().map(|blob| Listed {
+            properties: Properties {
+                size: blob.size,
+                last_modified: http_date_micros(&blob.last_modified),
+                etag: strip_etag_quotes(&blob.etag),
+                is_directory: false,
+            },
+            name: blob.name,
+        });
+        Ok(Page {
+            listed: blobs.chain(directories).collect(),
+            next: page.next_marker,
+        })
     }
 }
 
@@ -255,6 +277,24 @@ impl FileHandle for WriteFile {
 }
 
 impl AzureBlobFileSystem {
+    /// The glob of `pattern`; `None` for a path without `*`, `[` or `\`, which names one blob.
+    fn open_glob(pattern: &str, opener: &dyn FileOpener) -> Result<Option<Glob>> {
+        let url = parse_url(pattern)?;
+        let Some(first_wildcard) = url.path.find(['*', '[', '\\']) else {
+            return Ok(None);
+        };
+        let container = Arc::new(Container::connect(opener, pattern, &url)?);
+        Ok(Some(Glob::of_names(
+            container,
+            opener,
+            NAME,
+            pattern,
+            url.container_url(),
+            &url.path,
+            first_wildcard,
+        )))
+    }
+
     /// `CreateHandle` and `LoadRemoteFileInfo` for reading: the blob's properties, or `None` for a blob that is not
     /// there where `missing_is_none`.
     fn properties(
@@ -269,7 +309,7 @@ impl AzureBlobFileSystem {
         }
         match container.properties(&url.path, path) {
             Ok(properties) => {
-                remember_listed(opener, path, &properties);
+                remember_listed(opener.metadata_cache().as_deref(), path, &properties);
                 Ok(Some((container, url.path, properties)))
             }
             Err(RequestFailure::Storage(error)) if error.status == 404 && missing_is_none => Ok(None),
@@ -338,40 +378,19 @@ impl FileSystem for AzureBlobFileSystem {
     /// `Glob`: a path without `*`, `[` or `\` is itself if it exists; otherwise the container's blobs from the
     /// pattern's prefix that match it.
     fn glob(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Vec<String>> {
-        let url = parse_url(pattern)?;
-        let Some(first_wildcard) = url.path.find(['*', '[', '\\']) else {
-            return Ok(if self.file_exists(pattern, opener)? {
-                vec![pattern.to_string()]
-            } else {
-                Vec::new()
-            });
-        };
-        let container = Container::connect(opener, pattern, &url)?;
-        let blobs = container
-            .list_all(&url.path[..first_wildcard])
-            .map_err(|failure| operation_error(NAME, "Read to", pattern, failure))?;
-        let pattern_segments: Vec<&str> = url.path.split('/').collect();
-        let prefix = url.container_url();
-        let mut result = Vec::new();
-        for blob in blobs {
-            let key: Vec<&str> = blob.name.split('/').collect();
-            if segments_match(&key, &pattern_segments) {
-                let path = format!("{prefix}/{}", blob.name);
-                remember_listed(
-                    opener,
-                    &path,
-                    &Properties {
-                        size: blob.size,
-                        last_modified: http_date_micros(&blob.last_modified),
-                        etag: strip_etag_quotes(&blob.etag),
-                        is_directory: false,
-                    },
-                );
-                result.push(path);
-            }
+        match Self::open_glob(pattern, opener)? {
+            Some(glob) => glob.expand(),
+            None if self.file_exists(pattern, opener)? => Ok(vec![pattern.to_string()]),
+            None => Ok(Vec::new()),
         }
-        result.sort();
-        Ok(result)
+    }
+
+    /// [`FileSystem::glob`], a page at a time.
+    fn glob_files(&self, pattern: &str, opener: &dyn FileOpener) -> Result<Box<dyn GlobFiles>> {
+        Ok(match Self::open_glob(pattern, opener)? {
+            Some(glob) => Box::new(glob),
+            None => Box::new(FoundFiles(Some(self.glob(pattern, opener)?))),
+        })
     }
 
     /// `FileExists`: whether it opens (a "directory" marker too, as in C++).
@@ -389,7 +408,7 @@ impl FileSystem for AzureBlobFileSystem {
         let url = parse_url(&slashed)?;
         let container = Container::connect(opener, path, &url)?;
         let page = container
-            .list(&url.path, "")
+            .list(&url.path, "", true)
             .map_err(|failure| operation_error(NAME, "Read to", &slashed, failure))?;
         Ok(!page.blobs.is_empty())
     }

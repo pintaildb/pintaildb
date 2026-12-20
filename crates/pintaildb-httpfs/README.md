@@ -84,6 +84,7 @@ Every source file, with what it holds.
 | `src/client.rs` | the HTTP client: `HttpParams`, `Proxy`, `Method`, `Response`, `RequestError`, `request` / `request_with_body` over hyper and `tokio-rustls`, with connection reuse, redirects, retries and the proxy |
 | `src/log.rs` | `Attempt`, `message`, `log_url`: the `HTTP` log entry of each request attempt, with headers and query strings redacted |
 | `src/status.rs` | `status_message`: the name of each HTTP status code, for error messages |
+| `src/url_credentials.rs` | Finds credentials in the URL of a web file (a user name, a pre-signed URL's signature), for a client that may not give any |
 | `src/s3/glob.rs` | `S3GlobResult`: a glob's listings, flat or by directory several at once, and C++'s `Match` |
 | `src/s3/mod.rs` | `S3FileSystem`: signed opens and range reads, globs over `ListObjectsV2`, region redirects, uploads, `remove_file` and bulk `remove_files`, credential refresh on 401/403 |
 | `src/s3/auth.rs` | `Provider`, `SCHEMES`, `SECRET_TYPES`, `UrlStyle`, `AuthParams::resolve`: credentials and endpoint from secret, settings or environment; `create_headers` signs with SigV4 or a GCS bearer token |

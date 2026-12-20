@@ -105,9 +105,10 @@ fn refusal_text(refusal: notebooks::Refusal) -> String {
     }
 }
 
-/// How a line of the output is coloured.
-#[derive(Clone, Copy)]
-enum Paint {
+/// How a line of the output is coloured; what it is, to the page.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Paint {
     Plain,
     Head,
     Added,
@@ -115,14 +116,32 @@ enum Paint {
     Hunk,
 }
 
+/// A line of what changed.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct Line {
+    pub kind: Paint,
+    pub text: String,
+}
+
+#[derive(Default)]
 struct Out {
-    text: String,
-    color: bool,
+    lines: Vec<Line>,
 }
 
 impl Out {
-    fn line(&mut self, paint: Paint, line: &str) {
-        let code = match paint {
+    fn line(&mut self, kind: Paint, text: &str) {
+        self.lines.push(Line {
+            kind,
+            text: text.into(),
+        });
+    }
+}
+
+/// `lines` as the command prints them.
+fn print(lines: &[Line], color: bool) -> String {
+    let mut text = String::new();
+    for Line { kind, text: line } in lines {
+        let code = match kind {
             Paint::Plain => None,
             Paint::Head => Some("1"),
             Paint::Added => Some("32"),
@@ -130,26 +149,33 @@ impl Out {
             Paint::Hunk => Some("36"),
         };
         match code {
-            Some(code) if self.color => {
-                let _ = writeln!(self.text, "\x1b[{code}m{line}\x1b[0m");
+            Some(code) if color => {
+                let _ = writeln!(text, "\x1b[{code}m{line}\x1b[0m");
             }
             _ => {
-                let _ = writeln!(self.text, "{line}");
+                let _ = writeln!(text, "{line}");
             }
         }
     }
+    text
 }
 
 /// What changed from `old` to `new`, as the command prints it; empty when nothing did. `names` are the two files'.
 pub fn diff(old: &Notebook, new: &Notebook, names: &(String, String), color: bool) -> String {
-    let mut out = Out {
-        text: String::new(),
-        color,
-    };
-    let mut body = Out {
-        text: String::new(),
-        color,
-    };
+    let body = changed(old, new);
+    if body.is_empty() {
+        return String::new();
+    }
+    let mut out = Out::default();
+    out.line(Paint::Head, &format!("--- {}", names.0));
+    out.line(Paint::Head, &format!("+++ {}", names.1));
+    out.lines.extend(body);
+    print(&out.lines, color)
+}
+
+/// What changed from `old` to `new`, line by line; nothing when they are the same.
+pub fn changed(old: &Notebook, new: &Notebook) -> Vec<Line> {
+    let mut body = Out::default();
     if old.database != new.database {
         body.line(
             Paint::Head,
@@ -247,13 +273,7 @@ pub fn diff(old: &Notebook, new: &Notebook, names: &(String, String), color: boo
             );
         }
     }
-    if body.text.is_empty() {
-        return String::new();
-    }
-    out.line(Paint::Head, &format!("--- {}", names.0));
-    out.line(Paint::Head, &format!("+++ {}", names.1));
-    out.text.push_str(&body.text);
-    out.text
+    body.lines
 }
 
 fn shown(database: &Option<String>) -> String {

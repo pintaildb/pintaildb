@@ -69,6 +69,37 @@ const WITH_SUBQUERIES: &[&str] = &[
      DELETE",
 ];
 
+/// Deletes with columns that only filters read, and what their scans give to the operators above: not those columns.
+const FILTERED_DELETES: &[(&str, &[&str])] = &[
+    ("DELETE FROM t WHERE z % 3 = 0", &[]),
+    // this filter stays above the scan, which gives it its columns
+    ("DELETE FROM t WHERE s.p = 15 OR z < 5000", &["z, s.p"]),
+    (
+        "DELETE FROM t WHERE v.a::BIGINT > 9000 AND s.q.r LIKE '%7' RETURNING i, s, rowid",
+        &[],
+    ),
+    ("DELETE FROM t USING u WHERE t.i = u.i AND u.s.p > 9000", &["i", "i"]),
+    (
+        "DELETE FROM t USING u WHERE t.i = u.i AND t.z < 7000 AND u.z > 100",
+        &["i", "i"],
+    ),
+];
+
+/// Deletes whose filters are read in other places: in joins, in subqueries, in a CTE, through an index.
+const OTHER_DELETES: &[&str] = &[
+    "DELETE FROM t USING u WHERE t.i = u.i AND t.z + u.z > 9000",
+    "DELETE FROM t USING u WHERE t.i < u.i AND u.z < 60 AND t.s.p > 30",
+    "DELETE FROM t WHERE i IN (SELECT i FROM u WHERE s.p > 9000) AND z < 9000",
+    "DELETE FROM t WHERE NOT EXISTS (FROM u WHERE u.i = t.i AND u.s.p > t.z) RETURNING *",
+    "DELETE FROM t WHERE z > (SELECT avg(z) FROM u WHERE u.s.p > 300)",
+    "WITH c AS MATERIALIZED (SELECT * FROM u WHERE s.p > 300) DELETE FROM t USING c WHERE t.i = c.i AND c.z < 5000",
+    "DELETE FROM t USING u, k WHERE t.i = u.i AND u.i = k.id AND k.v.a::BIGINT > 500 AND u.z < 5000",
+    "DELETE FROM t WHERE rowid IN (SELECT rowid FROM t WHERE s.p > 300 ORDER BY z DESC LIMIT 50)",
+    "DELETE FROM t",
+    "DELETE FROM k WHERE id = 4242",
+    "DELETE FROM k WHERE id > 4242 AND v.a::BIGINT % 4 = 0 RETURNING *",
+];
+
 #[test]
 fn deletes_and_merges_read_the_columns_they_need_on_one_thread() {
     check(1);
@@ -77,6 +108,22 @@ fn deletes_and_merges_read_the_columns_they_need_on_one_thread() {
 #[test]
 fn deletes_and_merges_read_the_columns_they_need_on_threads() {
     check(8);
+}
+
+/// The SQL of a DELETE's plan names the row id by its place among the columns the filters read, as C++ does, though the
+/// plan that runs does not have those.
+#[test]
+fn the_sql_of_a_delete_keeps_the_columns_of_its_filters() {
+    let db = Database::open_in_memory().unwrap();
+    let mut connection = db.connect().unwrap();
+    run(
+        &mut connection,
+        "CREATE TABLE t AS SELECT i, i AS k FROM range(10) r(i)",
+    );
+    let sql = rows(&mut connection, "EXPLAIN (SQL) DELETE FROM t WHERE k = 3").concat();
+    assert!(sql.contains("r0.rowid AS c1"), "{sql}");
+    let plan = rows(&mut connection, "EXPLAIN DELETE FROM t WHERE k = 3").concat();
+    assert!(!plan.contains("Projections"), "{plan}");
 }
 
 fn check(threads: usize) {
@@ -120,8 +167,16 @@ fn check(threads: usize) {
         run(&mut connection, "CHECKPOINT");
     }
     let subqueries = WITH_SUBQUERIES.iter().map(|statement| (*statement, &[][..]));
-    for (statement, fields) in STATEMENTS.iter().copied().chain(subqueries) {
-        let table = if statement.starts_with("MERGE INTO k") {
+    let others = OTHER_DELETES.iter().map(|statement| (*statement, &[][..]));
+    let filtered = FILTERED_DELETES.iter().map(|(statement, _)| (*statement, &[][..]));
+    let statements = STATEMENTS
+        .iter()
+        .copied()
+        .chain(subqueries)
+        .chain(others)
+        .chain(filtered);
+    for (statement, fields) in statements {
+        let table = if statement.starts_with("MERGE INTO k") || statement.starts_with("DELETE FROM k") {
             "k"
         } else {
             "t"
@@ -141,6 +196,15 @@ fn check(threads: usize) {
                         !plan.contains("_extract("),
                         "{statement} extracts above the scan:\n{plan}"
                     );
+                }
+                if let Some((_, expected)) = FILTERED_DELETES.iter().find(|(filtered, _)| *filtered == statement) {
+                    let delete = plan.find("Delete").expect("the plan has the delete");
+                    let given: Vec<&str> = plan[delete..]
+                        .split("Projections: ")
+                        .skip(1)
+                        .map(|rest| rest.split('│').next().unwrap().trim())
+                        .collect();
+                    assert_eq!(given, *expected, "{statement}:\n{plan}");
                 }
                 if !statement.contains("RETURNING") {
                     assert!(

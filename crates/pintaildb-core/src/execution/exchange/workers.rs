@@ -8,9 +8,10 @@
 //! coordinator planned them; any other cut runs in the coordinator's process as before. [`LocalWorkers`] are workers
 //! in this process, on threads of their own, which get nothing of the coordinator's but the bytes.
 
+use super::forced::FORCED_BYTE_CAP;
 use super::{
-    ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, Partitioning, PhysicalExchangeSink,
-    run_fragments_in,
+    DEFAULT_BROADCAST_BYTE_CAP, DEFAULT_BYTE_CAP, ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport,
+    Fragment, Partitioning, PhysicalExchangeSink, run_fragments_in,
 };
 use crate::execution::file_system::{current_file_system, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
@@ -34,6 +35,15 @@ pub trait Workers: Send + Sync + std::fmt::Debug {
     /// planned it (not one changed in the coordinator's open transaction, say), and each file. A cut goes to them only
     /// where they can run every fragment of it.
     fn can_run(&self, plan: &LogicalOperator) -> bool;
+
+    /// What a process holds of an exchange with `partitioning` before its producers pause. A broadcast holds a copy of
+    /// each row for every reader, and waits for the slowest of them, so it may hold more.
+    fn byte_cap(&self, partitioning: &ExchangePartitioning) -> usize {
+        match partitioning {
+            ExchangePartitioning::Broadcast => DEFAULT_BROADCAST_BYTE_CAP,
+            _ => DEFAULT_BYTE_CAP,
+        }
+    }
 
     /// What the workers are like, for the cost model to say which queries go to them, and to how many. With none, only
     /// the test modes (forced exchanges, `PINTAILDB_COST_MODEL`) send them any.
@@ -86,13 +96,14 @@ pub struct WorkFragment {
 }
 
 thread_local! {
-    static WORKERS: RefCell<Option<Arc<dyn Workers>>> = const { RefCell::new(None) };
+    static WORKERS: RefCell<(Option<Arc<dyn Workers>>, usize)> = const { RefCell::new((None, 1)) };
 }
 
-/// Runs `f` with `workers` as the workers that the plans it creates send their fragments to.
-pub fn with_workers<T>(workers: Option<Arc<dyn Workers>>, f: impl FnOnce() -> T) -> T {
-    let before = WORKERS.with(|w| std::mem::replace(&mut *w.borrow_mut(), workers));
-    struct Restore(Option<Option<Arc<dyn Workers>>>);
+/// Runs `f` with `workers` as the workers that the plans it creates send their fragments to, for a query that runs on
+/// `threads` threads in this process (the query's memory does not know them yet, as it is made after its plan).
+pub fn with_workers<T>(workers: Option<Arc<dyn Workers>>, threads: usize, f: impl FnOnce() -> T) -> T {
+    let before = WORKERS.with(|w| std::mem::replace(&mut *w.borrow_mut(), (workers, threads)));
+    struct Restore(Option<(Option<Arc<dyn Workers>>, usize)>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let before = self.0.take().expect("restored once");
@@ -105,7 +116,20 @@ pub fn with_workers<T>(workers: Option<Arc<dyn Workers>>, f: impl FnOnce() -> T)
 
 /// The workers the plans this thread creates send their fragments to.
 pub(crate) fn current() -> Option<Arc<dyn Workers>> {
-    WORKERS.with(|w| w.borrow().clone())
+    WORKERS.with(|w| w.borrow().0.clone())
+}
+
+/// The threads the query that this thread plans runs on in this process.
+pub(crate) fn query_threads() -> usize {
+    WORKERS.with(|w| w.borrow().1)
+}
+
+/// The most threads the query that this thread plans may use on a worker, 0 for all that the worker has: a session
+/// limits them when it set `threads` to less than its own machine has, which is the default.
+pub(crate) fn thread_limit() -> usize {
+    let threads = query_threads();
+    let all = std::thread::available_parallelism().map_or(1, usize::from);
+    if threads < all { threads } else { 0 }
 }
 
 /// A number for the exchanges of one cut, which tells them from those of every other on a shared transport.
@@ -223,6 +247,11 @@ impl Workers for LocalWorkers {
         Arc::clone(&self.transport)
     }
 
+    /// That of forced exchanges, so that tests exercise backpressure.
+    fn byte_cap(&self, _partitioning: &ExchangePartitioning) -> usize {
+        FORCED_BYTE_CAP
+    }
+
     fn can_run(&self, plan: &LogicalOperator) -> bool {
         crate::planner::fragment::tables(plan).iter().all(|table| {
             (self.workers[0].tables)(&table.catalog, &table.schema, &table.name)
@@ -244,9 +273,14 @@ impl Workers for LocalWorkers {
                 let transport = &self.transport;
                 let files = files.clone();
                 Box::new(move || {
-                    with_file_system(files, || {
+                    let ran = with_file_system(files, || {
                         worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
-                    })
+                    });
+                    for &(exchange, partition) in &fragment.reads {
+                        let query = work.query;
+                        transport.leave(ExchangeId { query, exchange }, partition);
+                    }
+                    ran
                 }) as Fragment<'_>
             })
             .collect();

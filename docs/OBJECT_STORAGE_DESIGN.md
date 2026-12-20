@@ -1,6 +1,6 @@
 # Object storage: design (pintaildb-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780, and its requests in EXPLAIN ANALYZE in phase 786, those over HTTP and to S3 in phase 787. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444; a glob's region and warnings in phase 665; the query's download of a server that ignores ranges in phase 668; the lazy glob of `glob(...)` in phase 670, of `read_parquet` in phase 676, of `read_csv` and `read_json` in phase 679, and of a Parquet scan on several threads in phase 685, of CSV and JSON scans on several threads in phase 689, and of partitioned globs and `union_by_name` in phase 795; listing only the directories a partition filter allows in phase 806; the check of a query's whole downloads in phase 707; remote files in the external file cache in phase 710; no open of a file the cache holds and does not validate in phase 713; a server's freshness (`cache_valid_until`) in the external file cache in phase 716; a local disk cache of remote database blocks in phase 725, and of their logs in phase 749; its listing in phase 750, one limit for all processes in phase 760; the server's rotated keys in phase 770; its R2, GCS and Azure sections in phase 774; Azure proxies and request logs in phase 780, and its requests in EXPLAIN ANALYZE in phase 786, those over HTTP and to S3 in phase 787. `PINTAILDB_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -148,7 +148,22 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
   the keys taken from the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) or a
   file of its own (0600, like the TLS key), never from the TOML itself. The server makes them a persistent
   secret of each instance at start, scoped to the bucket of each remote database.
-- Users' own `CREATE SECRET` and remote reads in SQL: allowed, as `enable_external_access` decides today; a
+- Credentials of users: none (decided 2026-12-20, done in phase 848). `CREATE SECRET`, `DROP SECRET`, the settings and
+  URL parameters with credentials are refused on every path to the server, and the secrets and keys of the server's
+  machine are neither used nor shown. So statements read remote files anonymously, where `enable_external_access` lets them
+  read any. `Server::database` calls `Database::refuse_client_credentials` (`pintaildb-main/src/client_credentials.rs`)
+  on each database it opens; the engine knows nothing of the server. The file systems learn of it from
+  `FileOpener::takes_credentials`.
+- Credentials of the configuration, for statements (decided 2026-12-20, done in phase 850): for the folders that
+  `[[remote_files]]` lists (`paths`, `databases`), none by default. The right is a database's, not a user's: whoever may
+  open the database could read there what another user of it loaded, and its caches are shared. `Server::database` gives
+  each folder to `Database::grant_remote_files` (`pintaildb-main/src/remote_grants.rs`). `VirtualFileSystem` asks the
+  statement's opener about every path (`FileOpener::granted`); a path under a granted folder is read with an opener
+  that has the server's settings and keys, and of the client's settings only those that say how often and how much is
+  asked. A client could otherwise send a bearer or session token to a server of its own (`s3_endpoint`, `http_proxy`,
+  `ca_cert_file`) or show it in its log. Writes are refused there, and so are paths with `.` or `..`. With
+  `enable_external_access` off, the folders are the database's `allowed_directories`.
+- Remote reads in SQL: allowed, as `enable_external_access` decides; a
   `[limits] allow_remote_paths` (default true) turns remote reads off for a server that should only serve its
   own databases.
 - Metrics: remote bytes read and written, requests and retries, per database
@@ -1050,6 +1065,68 @@ scan of several files runs on threads, as C++'s `CSVGlobalState` hands threads t
 - Left: the CSV and JSON scans on several threads still need every file (CSV splits only one file among threads;
   JSON reads its files whole first; done in phase 689).
 
+**Done, phase 844:** Azure's globs are found as they are asked for, and a filter on hive partitions leaves directories out
+of them, as phases 676 and 806 did for S3. **Not in C++**, which lists everything when the glob is opened.
+- One glob for both services, `crates/pintaildb-azure/src/glob.rs`, over a trait for their two listings (`Lister`).
+- `abfss://` walks the directories, one after another, and doesn't go into one that is ruled out.
+- `az://`, and what is under a final `**` of `abfss://`, lists every name in pages. Azure has no `start-after` that
+  every account and Azurite take, and its markers are its own. So when a page ends in a directory that is ruled out, the
+  directories beside it and beside those it is in are listed by themselves (`delimiter=/`), and each one wanted is then
+  listed alone (`Glob::beside`). When the last page had names of `n` directories, the `d` left take about `d / n` pages;
+  the wanted ones take at least one request each. Where that is more, the glob goes on page by page, for good. Once
+  directories of a level were listed to the end, their mean size tells what leaving one out saves; where that is less
+  than it costs, that level is listed whole from then on. It can still take a few requests more than the whole listing
+  (33 for 30 in the test, for one month of every year), and more where directories are of very different sizes.
+- An account with a hierarchical namespace may sort `a/x` before `a-b`, others the other way round. Where the directories'
+  names leave open which were listed, or a directory's names don't come after it, the glob goes on page by page.
+- A glob opened for a scan now gives the files in the order Azure lists them in, page by page. C++ sorts them all;
+  `glob()` still does.
+- Tests: `a_partition_filter_lists_only_the_directories_it_allows` in `crates/pintaildb/tests/azure.rs`, and those in
+  `glob.rs`, which compare every page size and both orders with the whole listing.
+- Left: listings are one at a time; types detected from the values take every file, as for S3.
+
+**Done, phase 806:** a filter on hive partitions leaves directories out of an S3 glob's listing. **Not in C++**, which
+lists every file and then leaves some out (`HivePartitioning::ApplyFiltersToFileList`).
+- It works where the glob is still being listed when the optimizer has the filters: where phase 795 settled the
+  partitions' types early (`hive_types`, `hive_types_autocast = false`, or asked-for partitions found to be VARCHAR).
+  Types detected from the values still need every file at bind.
+- `prune_files` (`optimizer/scan_filters.rs`) gives the `FileList` the filters that read only hive partitions
+  (`DirectoryFilters`). They are worked out for a directory's path as for a file's: a filter that reads a partition not
+  yet in the path, or that can't be worked out (a value that can't be cast), says nothing. The files found are then
+  filtered as before, so the files read are the same.
+- `FileList::pruned` is a list of its own that goes on from where the bind stopped, as other scans of the query may share
+  the bind's list. `GlobFiles::pruned` gives it a copy of the S3 glob, with the directories already listed or still
+  to list, less those ruled out.
+- By directory, the glob doesn't go into a directory that is ruled out. Flat, when a page ends in one, the next page
+  starts after it (`start-after`), so it takes never more pages than the whole listing. A server that begins again
+  instead doesn't know `start-after`: that page is dropped, and the glob goes on page by page.
+- Not known of directories left out: their number of files (`EXPLAIN`'s `Scanning Files` shows only those read), files
+  with other partitions than the first's, and whether a later pattern finds any file (no error then).
+- A filter that reads no hive partition and no file name no longer lists every file.
+- Test: `a_partition_filter_lists_only_the_directories_it_allows` in `crates/pintaildb/tests/s3.rs`.
+- Left: Azure's globs, which list everything when they are opened (done in phase 844); types detected from the values; a filter on the file
+  name; skipping several flat directories in a row with one request (each takes a page).
+
+**Done, phase 795:** partitioned globs stop listing where the files after can't change what the bind finds, and
+`union_by_name` reads the files' schemas in parallel while the glob is listed.
+- `hive_partition_columns` (`planner/binder/copy.rs`) takes the `FileList` and goes through it file by file:
+  - Detected (no `hive_partitioning` or `hive_types`): every file is listed, as one later file could mean that there are
+    no partitions, or make a type VARCHAR. It stops at the first file that differs, as C++ does
+    (`AutoDetectHivePartitioningInternal`); it listed the rest before.
+  - Asked for (`hive_partitioning = true` or `hive_types`): it stops once every partition's type is settled, which is
+    when it is given, `hive_types_autocast` is false, or a value made it VARCHAR.
+- The files found after that are checked as they are found (`FileList::expect_partitions`). **Differs from C++**, which
+  lists every file at bind: a file with other partitions is the error of the scan that comes to it, and a `LIMIT` that is
+  done before that gives its rows. Only a remote glob still being listed is treated so; local files fail the bind.
+- `union_by_name` of Parquet and CSV (`FileList::read_after_first`): the query's threads read the schemas, as
+  `UnionByName::ReadUnionData` does with a task for each file; PintailDB read them one after another. One thread lists the
+  next page when the files found run out, while the others go on reading, where C++ lists everything first. The schema,
+  the order of its columns and the error (the listing's, else that of the first file that failed) don't depend on the
+  threads.
+- Tests, in `crates/pintaildb/tests/s3.rs`: `a_partitioned_glob_lists_no_further_than_its_types_need` and
+  `union_by_name_reads_the_schemas_while_the_glob_is_listed`.
+- Left: a filter on a partition still lists every file to leave some out, as in C++ (done in phase 806).
+
 **Done, phase 679:** `read_csv` and `read_json` find their files as they are asked for, as `read_parquet` does
 since phase 676.
 - `CsvScanData.files` is a `CsvFiles` (`execution/csv.rs`): the `FileList`, with the first file's layout (dialect,
@@ -1201,10 +1278,14 @@ needed first: the trait sits in `pintaildb-common`, below every module that uses
 3. Settled in phase 329: MinIO's images are gone from Docker Hub and quay.io (its releases are source only), so it is
    built from the tag `RELEASE.2025-10-15T17-29-55Z` with Go into `~/.local/share/pintail-acceptance/bin/minio`,
    which the script runs. MinIO for the acceptance script: is its image already local, or may it be pulled?
-4. Should the server allow `CREATE SECRET` by its users at all, or take credentials only from its own configuration?
+4. Settled on 2026-12-20: only from its own configuration (phase 848, §4.4). Should the server allow `CREATE SECRET` by
+   its users at all, or take credentials only from its own configuration?
 5. A remote database's blocks: through the external file cache only (C++), or also a local disk cache, for a
    server that restarts often? (Phase 710 put remote files read by Parquet, CSV, JSON and blob readers in the
    external file cache, as C++ does; database blocks are not in it, as in C++.) (Phase 334 ported C++'s prefetch of adjacent blocks.)
    Settled in phase 725: also a local disk cache, PintailDB's own (C++ has none), off until
    `remote_block_cache_directory` names a folder, for database blocks only, at most `remote_block_cache_max_size`
    (10 GB by default).
+6. Should credentials of the server's configuration also serve statements (`SELECT ... FROM 's3://bucket/...'`), and for
+   which buckets, databases and users? Settled on 2026-12-20: yes, for chosen folders. `[[remote_files]]` lists them and the
+   databases whose statements may read them (phase 850, §4.4).

@@ -119,14 +119,14 @@ fn logical_name(op: &LogicalOperator) -> &'static str {
     }
 }
 
-/// The `File Filters` and `Scanning Files` of a multi-file scan whose filters left out files.
+/// The `File Filters` and `Scanning Files` of a multi-file scan whose filters left out files: of how many, unless
+/// directories they rule out were not listed.
 fn file_filter_info(file_filters: &str, files: usize, total: Option<usize>) -> Vec<(String, String)> {
     let mut info = Vec::new();
     if !file_filters.is_empty() {
         info.push(("File Filters".to_string(), file_filters.to_string()));
-        if let Some(total) = total {
-            info.push(("Scanning Files".to_string(), format!("{files}/{total}")));
-        }
+        let files = total.map_or_else(|| files.to_string(), |total| format!("{files}/{total}"));
+        info.push(("Scanning Files".to_string(), files));
     }
     info
 }
@@ -557,7 +557,7 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
             info.extend(file_filter_info(
                 &scan.file_filters,
                 scan.files.known().len(),
-                scan.total_files,
+                scan.total_files.filter(|_| !scan.files.list().left_out()),
             ));
             info
         }
@@ -571,7 +571,7 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
             info.extend(file_filter_info(
                 &scan.file_filters,
                 scan.files.known().len(),
-                scan.total_files,
+                scan.total_files.filter(|_| !scan.files.left_out()),
             ));
             info
         }
@@ -729,12 +729,11 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
                     .collect();
                 info.extend(entry("Filters", scan_filter_lines_marked(&marked)));
             }
-            if !scan.file_filters.is_empty() {
-                info.extend(entry("File Filters", scan.file_filters.clone()));
-                if let Some(total) = scan.total_files {
-                    info.extend(entry("Scanning Files", format!("{}/{total}", scan.files.known().len())));
-                }
-            }
+            info.extend(file_filter_info(
+                &scan.file_filters,
+                scan.files.known().len(),
+                scan.total_files.filter(|_| !scan.files.left_out()),
+            ));
             info
         }
         K::Filter { expressions } => {

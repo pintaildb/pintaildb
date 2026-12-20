@@ -85,6 +85,19 @@ pub trait FileOpener {
         Ok(None)
     }
 
+    /// Whether a URL may have credentials in it: not where the client's database refuses them. Its settings and its
+    /// secrets have none then.
+    fn takes_credentials(&self) -> bool {
+        true
+    }
+
+    /// The opener that `path` is read with in place of this one, where the client's database has rights of its own to
+    /// it, which are not the client's; an error where the path may not name what it seems to. The file system of the
+    /// database asks, for each path, and lets such files only be read.
+    fn granted(&self, _path: &str) -> crate::Result<Option<std::sync::Arc<dyn FileOpener + Send + Sync>>> {
+        Ok(None)
+    }
+
     /// What refreshes the client's secrets (httpfs's `TryRefreshS3SecretForPath`), for as long as the requests of a
     /// file need it, which can be after the statement that opened it; `None` if its secrets cannot be refreshed.
     fn secret_refresher(&self) -> Option<SecretRefresher> {
@@ -220,7 +233,22 @@ pub type SecretRefresher = std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result
 pub trait GlobFiles: Send {
     /// The next files found, in order; `None` once there are no more. A batch may be empty while more may come.
     fn next_files(&mut self) -> Result<Option<Vec<String>>>;
+
+    /// A glob that goes on from where this one is, without listing the directories that `wanted` is false for, where
+    /// it can; this one stays as it is. It may still give files of such directories. `None` where every file is listed
+    /// whatever is wanted.
+    fn pruned(&self, _wanted: &DirectoryFilter) -> Option<Box<dyn GlobFiles>> {
+        None
+    }
+
+    /// Whether [`GlobFiles::pruned`] has left out directories that were not listed, so that nobody knows their files.
+    fn left_out(&self) -> bool {
+        false
+    }
 }
+
+/// Whether files below a directory may be wanted, by its path as the glob gives the files', ending in `/`.
+pub type DirectoryFilter = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// [`GlobFiles`] of files found all at once.
 #[derive(Debug, Default)]
@@ -230,6 +258,15 @@ impl GlobFiles for FoundFiles {
     fn next_files(&mut self) -> Result<Option<Vec<String>>> {
         Ok(self.0.take())
     }
+}
+
+/// The error for `what`, which a client gave where its database takes no credentials from its clients
+/// ([`FileOpener::takes_credentials`]).
+pub fn credentials_refused(what: &str) -> crate::Error {
+    crate::Error::new(
+        crate::ErrorKind::Permission,
+        format!("{what} is not allowed: this database takes no credentials for remote files from its clients"),
+    )
 }
 
 /// An opener with no client: every setting at its default.

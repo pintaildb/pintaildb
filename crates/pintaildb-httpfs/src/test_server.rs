@@ -83,6 +83,8 @@ pub struct Behaviour {
     pub wrong_region_answers: AtomicUsize,
     /// a listing has at most this many keys a page; 0 for all
     pub list_page_size: AtomicUsize,
+    /// listings take no notice of `start-after`
+    pub ignore_start_after: AtomicBool,
     /// the listings asked for
     pub lists: AtomicUsize,
     /// the next this many listings of this prefix get 503 `SlowDown`
@@ -441,13 +443,14 @@ impl TestServer {
             self.behaviour.presigned.fetch_add(1, Ordering::SeqCst);
             return None;
         }
-        if header("x-amz-content-sha256") != hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
-            return Some(Self::s3_error("400 Bad Request", "XAmzContentSHA256Mismatch", "", ""));
-        }
+        // as S3, which denies who did not sign before it looks at the rest
         let authorization = header("authorization");
         let Some(rest) = authorization.strip_prefix("AWS4-HMAC-SHA256 Credential=") else {
             return Some(Self::s3_error("403 Forbidden", "AccessDenied", "", ""));
         };
+        if header("x-amz-content-sha256") != hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
+            return Some(Self::s3_error("400 Bad Request", "XAmzContentSHA256Mismatch", "", ""));
+        }
         let mut parts = rest.split(", ");
         let credential = parts.next()?;
         let signed = parts.next()?.strip_prefix("SignedHeaders=")?;
@@ -558,6 +561,12 @@ impl TestServer {
             keys.into_iter().map(|(key, size)| (key, Some(size))).collect()
         };
         keys.sort();
+        let after = parameter("start-after");
+        let start = if after.is_empty() || self.behaviour.ignore_start_after.load(Ordering::SeqCst) {
+            start
+        } else {
+            keys.partition_point(|(key, _)| *key <= after)
+        };
         let page = match self.behaviour.list_page_size.load(Ordering::SeqCst) {
             0 => keys.len(),
             size => size,

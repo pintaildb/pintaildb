@@ -2,7 +2,8 @@
 
 PintailDB reads files over HTTP(S), and reads and writes files in Amazon S3, S3-compatible stores, Google Cloud
 Storage and Azure Blob Storage. This page shows the URL forms each store takes and its settings, and then secrets:
-the named credentials that PintailDB picks for a URL.
+the named credentials that PintailDB picks for a URL. On a [server](../interfaces/server.md#remote-files-in-statements)
+clients can't create secrets or give credentials in another way.
 
 Support for all of these is built in: there is nothing to install or load.
 
@@ -160,6 +161,24 @@ SELECT * FROM glob('s3://my-bucket/sales/*.parquet');
 
 PintailDB lists the keys from the part of the pattern before the first wildcard, so a pattern that starts with a
 long fixed prefix lists less.
+
+The bucket is listed a page of up to 1000 keys at a time, as the query needs files, so a query with a `LIMIT` may
+list only the first page. A glob over folders named `key=value` is listed to its end first, because every value has a
+say in the type of its column. To avoid that in a large bucket, give the types:
+
+```sql,no-run
+SELECT *
+FROM read_parquet(
+    's3://my-bucket/sales/*/*.parquet', hive_types = {'year': 'INTEGER'}
+)
+LIMIT 10;
+```
+
+A filter on those columns then also saves listing: with `WHERE year = 2025`, the files of other years are skipped, not
+listed and left out afterwards. Both work the same way for Azure (`az://` and `abfss://`).
+
+With the types given, a file whose folders have other keys is an error only when the query comes to it. `union_by_name = true` always
+lists every file and reads the columns of each.
 
 ### Writing
 
@@ -386,7 +405,7 @@ the proxy too, apart from a managed identity's, which stay on the machine. `http
 
 To see the requests a query sends, log them:
 
-```sql
+```sql,no-run
 CALL enable_logging('HTTP');
 SELECT count(*) FROM 'az://my-container/data.parquet';
 SELECT request.type, request.url, response.status FROM pintaildb_logs_parsed('HTTP');

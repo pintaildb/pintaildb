@@ -10,9 +10,12 @@
 //! - the build that wrote it, which a worker checks against its own ([`Capabilities::check`]) before it reads the
 //!   plan: the layout of a fragment has no field ids, so only the same build reads it.
 //!
-//! An exchange that gathers below a region is not cut: the region runs it as a gather of its own, which starts its
-//! fragments when it runs, as `execution/exchange/plan.rs` does. So the fragment holds an exchange that is no
-//! placeholder and is not written; a worker of phase 4 gets it once the coordinator starts fragments in stages.
+//! An exchange that gathers in the middle of a region (below the one row of a scalar subquery, say) is cut as well: it
+//! is an exchange of one partition, which the one copy of the region reads. Not where what one of them gathers shares
+//! state with the rest of the region ([`stands_alone`]), such as the rows of a delim join above it: then the regions run
+//! them as gathers of their own, which start their fragments when they run, as `execution/exchange/plan.rs` does. So
+//! the fragment around one holds an exchange that is no placeholder and is not written, and stays with the
+//! coordinator, while the workers may run those below it.
 
 use crate::execution::multi_file::FileList;
 use crate::planner::fragment::{self, RoundTrip, TableLookup};
@@ -114,7 +117,7 @@ pub struct SessionSettings {
     pub time_zone: Option<String>,
     pub calendar: String,
     pub disable_timestamptz_casts: bool,
-    /// the most threads a copy of a fragment runs on (`threads` of the session); 0 for no limit
+    /// the most threads a copy of a fragment runs on, where the session lowered `threads`; 0 for all the worker has
     pub threads: usize,
 }
 
@@ -166,9 +169,32 @@ pub struct CutPlan {
 
 /// Cuts `region`, the part of a plan below a gather (or below a split exchange with no gather above it), at its
 /// exchanges: each region between exchanges becomes a fragment, with a copy for each partition of the split
-/// exchanges and split scans at its frontier, and each exchange a placeholder in the fragments that read it.
+/// exchanges and split scans at its frontier, and each exchange a placeholder in the fragments that read it. The gathers
+/// in the middle of it are cut too where all of them can be.
 pub fn cut(region: LogicalOperator) -> Cut {
+    let gathers = cuts_gathers(&region);
+    cut_with(region, gathers)
+}
+
+/// Whether [`cut`] cuts gathers in the middle of `region`: it has some, what each gathers stands alone, and the region
+/// makes no rows that its operators share. Those it only reads (of a CTE around it) are there before it starts. A caller
+/// may then hold a copy of the region: that is one more holder of such rows, which others outside of it hold anyway.
+pub fn cuts_gathers(region: &LogicalOperator) -> bool {
+    let mut gathers = Vec::new();
+    middle_gathers(region, &mut gathers);
+    !gathers.is_empty() && gathers.into_iter().all(stands_alone) && only_reads_rows(region)
+}
+
+/// [`cut`], which leaves the gathers in the middle of `region` to the fragments that hold them: for workers that can
+/// run what those gather, but not all of the region.
+pub fn cut_above_gathers(region: LogicalOperator) -> Cut {
+    cut_with(region, false)
+}
+
+/// [`cut`], the gathers in the middle too if `gathers`.
+fn cut_with(region: LogicalOperator, gathers: bool) -> Cut {
     let mut cutter = Cutter {
+        gathers,
         build: build_id(),
         session: SessionSettings::of_this_session(),
         exchanges: Vec::new(),
@@ -190,6 +216,8 @@ pub fn cut(region: LogicalOperator) -> Cut {
 }
 
 struct Cutter {
+    /// whether gathers are cut too
+    gathers: bool,
     build: String,
     session: SessionSettings,
     exchanges: Vec<ExchangeContract>,
@@ -240,7 +268,7 @@ impl Cutter {
     /// when there is none; what those exchanges split becomes fragments that write them.
     fn instantiate(&mut self, mut region: LogicalOperator) -> Vec<LogicalOperator> {
         let partitions = frontier_partitions(&region);
-        self.bind_frontier(&mut region);
+        self.bind_frontier(&mut region, partitions.is_none());
         match partitions {
             None => vec![region],
             Some(partitions) => (0..partitions)
@@ -253,11 +281,12 @@ impl Cutter {
         }
     }
 
-    /// Replaces each split exchange of the region below `op` with a placeholder of it, which reads partition 0, and
-    /// makes the fragments that write it. A gather below stays: it starts its fragments when it runs, after what is
-    /// above it in the region has done what they need (a delim join has its rows, a join its build), as fragments of
-    /// this cut, which all start at once, would not.
-    fn bind_frontier(&mut self, op: &mut LogicalOperator) {
+    /// Replaces each exchange of the region below `op` with a placeholder of it, which reads partition 0, and makes the
+    /// fragments that write it. A gather below stays where gathers are not cut: it starts its fragments when it runs,
+    /// after what is above it in the region has done what they need (a delim join has its rows), as fragments of this
+    /// cut, which all start at once, would not. So does one in a region of several copies (not `one_copy`), each of
+    /// which needs all of its rows.
+    fn bind_frontier(&mut self, op: &mut LogicalOperator, one_copy: bool) {
         if let LogicalOperatorKind::ScanSplit { .. } = op.kind {
             return;
         }
@@ -268,14 +297,15 @@ impl Cutter {
         } = &op.kind
         else {
             for child in &mut op.children {
-                self.bind_frontier(child);
+                self.bind_frontier(child, one_copy);
             }
             return;
         };
-        if matches!(partitioning, ExchangePartitioning::Gather) {
+        let gathers = matches!(partitioning, ExchangePartitioning::Gather);
+        if gathers && !(one_copy && self.gathers) {
             return;
         }
-        let (partitioning, partitions) = (partitioning.clone(), *partitions);
+        let (partitioning, partitions) = (partitioning.clone(), if gathers { 1 } else { *partitions });
         let child = op.children.pop().expect("an exchange has a child");
         let (types, bindings) = (child.types(), child.column_bindings());
         let producers = self.instantiate(child);
@@ -291,6 +321,40 @@ impl Cutter {
             });
         }
     }
+}
+
+/// What the topmost gathers in the plan `op` gather; those below them are part of it.
+fn middle_gathers<'a>(op: &'a LogicalOperator, gathered: &mut Vec<&'a LogicalOperator>) {
+    match &op.kind {
+        LogicalOperatorKind::Exchange {
+            partitioning: ExchangePartitioning::Gather,
+            source: None,
+            ..
+        } => gathered.push(&op.children[0]),
+        _ => op.children.iter().for_each(|child| middle_gathers(child, gathered)),
+    }
+}
+
+/// Whether the rows of `op`, which makes no shared ones ([`only_reads_rows`]), depend on nothing that the rest of its plan does
+/// while it runs, so that it may start at once, and elsewhere: no scan has a filter that a join or a Top-N above it
+/// sets, and no expression has a subquery, whose plan may.
+fn stands_alone(op: &LogicalOperator) -> bool {
+    use crate::planner::expression::BoundExprKind;
+    let scan_filters: &[_] = match &op.kind {
+        LogicalOperatorKind::Get { filters, .. } => filters,
+        LogicalOperatorKind::ParquetScan { scan, .. } => &scan.filters,
+        _ => &[],
+    };
+    let mut tied = false;
+    for expression in op.expressions().into_iter().chain(scan_filters) {
+        expression.walk(&mut |e| {
+            tied |= matches!(
+                e.kind,
+                BoundExprKind::TopNFilter { .. } | BoundExprKind::JoinFilter { .. } | BoundExprKind::Subquery { .. }
+            );
+        });
+    }
+    !tied && op.children.iter().all(stands_alone)
 }
 
 /// How many copies the region below `op` runs as: the partitions of the split exchanges and split scans at its
@@ -488,6 +552,110 @@ pub fn verify_cut(envelopes: Vec<FragmentEnvelope>) -> Result<Vec<FragmentEnvelo
 /// them, or where they share rows with each other or with the plan around the cut, as [`verify_cut`] says, each
 /// counted as not written.
 pub fn write_cut(envelopes: &[FragmentEnvelope]) -> Result<Option<Vec<Vec<u8>>>> {
+    Ok(match write_each(envelopes)? {
+        Ok(written) => Some(written),
+        Err(why) => {
+            count_not_written(envelopes, &why);
+            None
+        }
+    })
+}
+
+/// Why a cut was not written.
+enum NotWritten {
+    /// the format cannot hold one of its envelopes
+    Unsupported(String),
+    /// its fragments share rows with each other or with the plan around it
+    SharesRows,
+}
+
+/// Counts the envelopes of a cut that was not written ([`fragment::take_counts`]).
+fn count_not_written(envelopes: &[FragmentEnvelope], why: &NotWritten) {
+    let why = match why {
+        NotWritten::Unsupported(why) => why.clone(),
+        NotWritten::SharesRows => format!("{} rows shared between fragments", fragment::UNSUPPORTED),
+    };
+    for _ in envelopes {
+        fragment::not_written(&why);
+    }
+}
+
+/// The envelopes of a cut, for workers.
+pub enum ForWorkers {
+    Written(Vec<Vec<u8>>),
+    /// They read rows that the plan around the cut makes before it runs (those of a materialized CTE, or of a delim
+    /// join): they can be written once the rows are there ([`write_with_rows`]).
+    OnceRowsAreThere,
+    /// The cut can't go to other processes.
+    Not,
+}
+
+/// Writes the envelopes of a cut for workers, or says when they can be.
+pub fn write_for_workers(envelopes: &[FragmentEnvelope]) -> Result<ForWorkers> {
+    Ok(match write_each(envelopes)? {
+        Ok(written) => ForWorkers::Written(written),
+        Err(NotWritten::SharesRows) if envelopes.iter().all(|envelope| only_reads_rows(&envelope.plan)) => {
+            ForWorkers::OnceRowsAreThere
+        }
+        Err(why) => {
+            count_not_written(envelopes, &why);
+            ForWorkers::Not
+        }
+    })
+}
+
+/// The most values of shared rows, and the most bytes, that the envelopes of a cut take to the workers.
+const MOST_SHARED_VALUES: usize = 1 << 20;
+const MOST_BYTES_WITH_ROWS: usize = 32 << 20;
+
+/// Writes the envelopes of a cut that [`ForWorkers::OnceRowsAreThere`] was said of, each with the shared rows it reads;
+/// none where they are many, which then stay in this process with what reads them.
+pub fn write_with_rows(envelopes: &[FragmentEnvelope]) -> Result<Option<Vec<Vec<u8>>>> {
+    fn values(op: &LogicalOperator) -> usize {
+        let own = match &op.kind {
+            LogicalOperatorKind::CteRef { data: rows, .. } | LogicalOperatorKind::DelimGet { delim: rows, .. } => {
+                let rows = rows.lock();
+                rows.len() * rows.column_count()
+            }
+            _ => 0,
+        };
+        own + op.children.iter().map(values).sum::<usize>()
+    }
+    if envelopes.iter().map(|envelope| values(&envelope.plan)).sum::<usize>() > MOST_SHARED_VALUES {
+        return Ok(None);
+    }
+    let mut written = Vec::with_capacity(envelopes.len());
+    let mut bytes = 0;
+    for envelope in envelopes {
+        match write_envelope(envelope) {
+            Ok(one) => {
+                bytes += one.len();
+                written.push(one);
+            }
+            Err(error) if fragment::is_unsupported(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        if bytes > MOST_BYTES_WITH_ROWS {
+            return Ok(None);
+        }
+    }
+    Ok(Some(written))
+}
+
+/// Whether the plan `op` only reads rows that operators share, and makes none itself.
+fn only_reads_rows(op: &LogicalOperator) -> bool {
+    !matches!(
+        op.kind,
+        LogicalOperatorKind::DelimJoin { .. }
+            | LogicalOperatorKind::MaterializedCte { .. }
+            | LogicalOperatorKind::RecursiveCte { .. }
+            | LogicalOperatorKind::WorkingTable { .. }
+            | LogicalOperatorKind::LateralJoin { .. }
+    ) && op.children.iter().all(only_reads_rows)
+}
+
+/// Writes each envelope of a cut, or says why they cannot all be.
+fn write_each(envelopes: &[FragmentEnvelope]) -> Result<std::result::Result<Vec<Vec<u8>>, NotWritten>> {
     let mut written = Vec::with_capacity(envelopes.len());
     // of each collection of shared rows: the envelope that wrote it, how often the cut holds it, and how many hold it
     let mut seen: std::collections::HashMap<usize, (usize, usize, usize)> = std::collections::HashMap::new();
@@ -507,22 +675,16 @@ pub fn write_cut(envelopes: &[FragmentEnvelope]) -> Result<Option<Vec<Vec<u8>>>>
         }
     }
     apart &= seen.values().all(|&(_, held, holders)| held == holders);
-    let why = match written.iter().find_map(|w| w.as_ref().err()) {
-        Some(why) => Some(why.clone()),
-        None => (!apart).then(|| format!("{} rows shared between fragments", fragment::UNSUPPORTED)),
-    };
-    if let Some(why) = why {
-        for _ in envelopes {
-            fragment::not_written(&why);
-        }
-        return Ok(None);
+    if let Some(why) = written.iter().find_map(|w| w.as_ref().err()) {
+        return Ok(Err(NotWritten::Unsupported(why.clone())));
     }
-    Ok(Some(
-        written
-            .into_iter()
-            .map(|w| w.expect("every envelope was written"))
-            .collect(),
-    ))
+    if !apart {
+        return Ok(Err(NotWritten::SharesRows));
+    }
+    Ok(Ok(written
+        .into_iter()
+        .map(|w| w.expect("every envelope was written"))
+        .collect()))
 }
 
 impl fragment::HoldsPlan for FragmentEnvelope {

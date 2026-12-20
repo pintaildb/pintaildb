@@ -204,6 +204,10 @@ pub trait ExchangeTransport: Send + Sync + std::fmt::Debug {
     fn fetch(&self, id: ExchangeId, partition: usize, sequence: u64) -> Result<Fetch>;
     /// The consumer of `partition` has every frame up to and including `sequence`; they can go.
     fn acknowledge(&self, id: ExchangeId, partition: usize, sequence: u64) -> Result<()>;
+    /// The consumer of `partition` ended and reads no more, perhaps before it had every frame (a LIMIT had its rows, a
+    /// join found no rows to probe): what is held for it goes, and what producers still push to it is dropped, so that
+    /// they don't wait for room. Between processes the reader's stream ends instead, which does the same.
+    fn leave(&self, _id: ExchangeId, _partition: usize) {}
     /// Waits until frame `sequence` of `partition` is there, the partition is finished, the exchange failed, or
     /// `timeout` passed. Returns whether it should be fetched again.
     fn wait_readable(&self, id: ExchangeId, partition: usize, sequence: u64, timeout: Duration) -> bool;
