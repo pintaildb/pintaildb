@@ -241,11 +241,31 @@
   it takes about 0.4 of the time it took (phase 800).
 - `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
   the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
-  than have a table of all groups each and then put those together (phases 801 and 804). For text,
+  than have a table of all groups each and then put those together (phases 801 and 804), from some 8,000 groups a
+  thread on where it is clear by then how many there are (phases 835 and 837). For text,
   from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
-  those to a table of its own (phase 812).
+  those to a table of its own (phase 812), and tells them by their entry in a stored dictionary or by their number,
+  without reading or looking up each (phase 827), also where it has nearly all rows (phases 828, 832 and 840). With some ten
+  million groups, the places of the next rows are asked for ahead of time, and threads don't wait for each other's
+  tables (phases 813 and 815); long texts are compared in place and go into the result without another copy (phase
+  814).
+- `GROUP BY` where nearly every row is a group of its own, in no order: the rows wait, by partition and as they are, until
+  the last has come, and each partition's groups are then put together and given out at once, which takes less memory
+  than a group with its states for every row on each thread (phase 823).
+  The groups are then kept one after another, with a small index to find them, and go into the result a chunk at a
+  time, which matters most with several aggregates (phase 833). Sums and averages are written from where the groups
+  have them, not from a copy of each state (phase 838).
+- `GROUP BY` with several aggregates of the same column and many groups: the column's value is kept once for each row on
+  its way to its group, not once for each aggregate, and `sum` and `avg` of it share their sum (phase 839). `min` and
+  `max` of numbers no longer look at the type for each group they give (phase 841).
+- `GROUP BY` of a table in the order of the key takes less memory where there are many groups: what the groups of a
+  thread have for their aggregates waits for the end in a fraction of the room, 8 bytes rather than 32 for a sum of one
+  row (phase 825).
+- Casts of integers to `DOUBLE` convert a vector at a time, and those of a `HUGEINT`, as a `sum` is, without a call for
+  each value that fits 64 bits (phase 843).
 - `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
-  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
+  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808). With
+  one such column, the rows add up by entry first, and then the entries by group (phase 829).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
   each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on

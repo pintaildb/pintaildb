@@ -9,7 +9,7 @@
 
 use super::aggregates::{AggregateFunction, AggregateKind, DoubleSum, ExtremeOf, IntegerSum, StateList};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{SelectionVector, Vector};
+use pintaildb_common::vector::{SelectionVector, SharedStr, SharedStrs, Vector};
 
 /// How many rows go into all their states before the next ones: few enough that what the first aggregate brought into
 /// the cache is still there for the last.
@@ -26,7 +26,55 @@ struct Cell {
     at: usize,
     /// the word that counts the rows without a value for it
     nulls: Option<usize>,
+    /// an aggregate before it with the same state, as an `avg` of the column of a `sum` has: its words are those of
+    /// that one, which alone gets values
+    same: Option<usize>,
+    /// the first aggregate with a value from the same column: its words are the values of this one too, but for `flip`
+    root: Option<usize>,
+    /// the bits in which a value for it is another than the word its `root` has; a NULL is zero in both
+    flip: u64,
+    /// which of the values of a row of a [`RowBlock`] is for it
+    column: usize,
 }
+
+impl Cell {
+    /// The states of aggregates of the kinds and inputs `kinds` from word `stride` on, and the words of a slot then.
+    /// Those of an equal input are given the same values; `None` is an input of its own.
+    fn side_by_side<I: PartialEq>(kinds: Vec<(CellKind, Option<I>)>, mut stride: usize) -> (Vec<Cell>, usize) {
+        let mut cells: Vec<Cell> = Vec::with_capacity(kinds.len());
+        let mut columns = 0;
+        for (i, (kind, input)) in kinds.iter().enumerate() {
+            let mut of_input = (0..i).filter(|&before| {
+                let (other, of_other) = &kinds[before];
+                *kind != CellKind::Count && *other != CellKind::Count && input.is_some() && input == of_other
+            });
+            let root = of_input.clone().next();
+            let same = of_input.find(|&before| kinds[before].0 == *kind);
+            let cell = Cell {
+                kind: kind.clone(),
+                at: same.map_or(stride, |same| cells[same].at),
+                nulls: None,
+                same,
+                root,
+                flip: root.map_or(0, |root| kind.flip() ^ kinds[root].0.flip()),
+                column: root.map_or(columns, |root| cells[root].column),
+            };
+            stride += if same.is_none() { kind.words() } else { 0 };
+            columns += usize::from(cell.has_column());
+            cells.push(cell);
+        }
+        (cells, stride)
+    }
+
+    /// Whether the rows of a [`RowBlock`] have a value for it that no aggregate before it has.
+    fn has_column(&self) -> bool {
+        self.kind != CellKind::Count && self.root.is_none()
+    }
+}
+
+/// What an aggregate of [`SlotRows`] is, the type of its argument, and the column of the input that this is, if it is
+/// one as it comes: aggregates of the same column are given the same values.
+pub(crate) type SlotAggregate<'a> = (&'a AggregateFunction, Option<&'a LogicalType>, Option<usize>);
 
 #[derive(Debug, Clone, PartialEq)]
 enum CellKind {
@@ -47,6 +95,18 @@ impl CellKind {
             Self::Count => 0,
             Self::Narrow | Self::Double | Self::Extreme(_) => 1,
             Self::Wide => 2,
+        }
+    }
+
+    /// The bits in which the word of a value is another than that of the value as it is.
+    fn flip(&self) -> u64 {
+        match self {
+            Self::Extreme(of) => {
+                let sign = if is_signed(&of.ty) == Some(true) { SIGN } else { 0 };
+                // a least value is the greatest complement
+                if of.least { !sign } else { sign }
+            }
+            _ => 0,
         }
     }
 
@@ -84,7 +144,7 @@ impl CellKind {
 }
 
 /// Whether the integers values of `ty` are stored as have a sign; `None` for those of more than 64 bits, and others.
-fn is_signed(ty: &LogicalType) -> Option<bool> {
+pub(super) fn is_signed(ty: &LogicalType) -> Option<bool> {
     use PhysicalType::*;
     match ty.physical_type() {
         Int8 | Int16 | Int32 | Int64 => Some(true),
@@ -93,20 +153,24 @@ fn is_signed(ty: &LogicalType) -> Option<bool> {
     }
 }
 
-/// The word of a least or greatest value from its key in a [`StateList::Extremes`], and back.
-fn word_of_key(of: &ExtremeOf, key: u128) -> u64 {
-    let word = match is_signed(&of.ty) {
-        Some(true) => (key ^ (1 << 127)) as u64 ^ SIGN,
-        _ => key as u64,
-    };
-    if of.least { !word } else { word }
+/// The word of a least or greatest value from its key in a [`StateList::Extremes`], for many of them: what their type
+/// is, is asked once.
+pub(super) fn words_of_keys(of: &ExtremeOf) -> impl Fn(u128) -> u64 + Copy + use<> {
+    let signed = is_signed(&of.ty) == Some(true);
+    let flip = if of.least { u64::MAX } else { 0 };
+    move |key| match signed {
+        true => (key ^ (1 << 127)) as u64 ^ SIGN ^ flip,
+        false => key as u64 ^ flip,
+    }
 }
 
-fn key_of_word(of: &ExtremeOf, word: u64) -> u128 {
-    let word = if of.least { !word } else { word };
-    match is_signed(&of.ty) {
-        Some(true) => ((word ^ SIGN) as i64 as i128 as u128) ^ (1 << 127),
-        _ => u128::from(word),
+/// The key of such a word, back.
+pub(super) fn keys_of_words(of: &ExtremeOf) -> impl Fn(u64) -> u128 + Copy + use<> {
+    let signed = is_signed(&of.ty) == Some(true);
+    let flip = if of.least { u64::MAX } else { 0 };
+    move |word| match signed {
+        true => ((word ^ flip ^ SIGN) as i64 as i128 as u128) ^ (1 << 127),
+        false => u128::from(word ^ flip),
     }
 }
 
@@ -204,7 +268,7 @@ impl SlotRows {
     /// States for `slots` slots of the aggregates `functions`, of arguments of the types given, whose lists are of the
     /// kinds of `states`; `None` if one of them can't be kept here.
     pub fn new<'a>(
-        functions: impl Iterator<Item = (&'a AggregateFunction, Option<&'a LogicalType>)>,
+        functions: impl Iterator<Item = SlotAggregate<'a>>,
         states: &[StateList],
         slots: usize,
     ) -> Option<Self> {
@@ -213,19 +277,16 @@ impl SlotRows {
 
     /// [`Self::new`] with room for a key of `keys` words in each slot.
     fn with_keys<'a>(
-        functions: impl Iterator<Item = (&'a AggregateFunction, Option<&'a LogicalType>)>,
+        functions: impl Iterator<Item = SlotAggregate<'a>>,
         states: &[StateList],
         slots: usize,
         keys: usize,
     ) -> Option<Self> {
-        let mut stride = 1 + keys;
-        let mut cells = Vec::with_capacity(states.len());
-        for ((function, argument), states) in functions.zip(states) {
-            let kind = CellKind::of(function, argument, states)?;
-            let at = stride;
-            stride += kind.words();
-            cells.push(Cell { kind, at, nulls: None });
+        let mut kinds = Vec::with_capacity(states.len());
+        for ((function, argument, input), states) in functions.zip(states) {
+            kinds.push((CellKind::of(function, argument, states)?, input.zip(argument)));
         }
+        let (cells, stride) = Cell::side_by_side(kinds, 1 + keys);
         Some(Self {
             words: vec![0; slots * stride],
             stride,
@@ -251,9 +312,12 @@ impl SlotRows {
     /// Gives the aggregates of `nullable` that have no word for their NULLs one.
     pub fn make_nullable(&mut self, nullable: &[bool]) {
         let before = self.stride;
-        for (cell, &nullable) in self.cells.iter_mut().zip(nullable) {
-            if nullable && cell.nulls.is_none() {
-                cell.nulls = Some(self.stride);
+        debug_assert_eq!(nullable.len(), self.cells.len());
+        for (i, &nullable) in nullable.iter().enumerate() {
+            if let Some(same) = self.cells[i].same {
+                self.cells[i].nulls = self.cells[same].nulls;
+            } else if nullable && self.cells[i].nulls.is_none() {
+                self.cells[i].nulls = Some(self.stride);
                 self.stride += 1;
             }
         }
@@ -274,7 +338,7 @@ impl SlotRows {
             .iter_mut()
             .zip(&self.cells)
             .zip(inputs)
-            .all(|((values, cell), input)| values.read(&cell.kind, input, ids.len()));
+            .all(|((values, cell), input)| cell.same.is_some() || values.read(&cell.kind, input, ids.len()));
         if read {
             if all.iter().any(|values| !values.nulls.is_empty()) {
                 let nullable: Vec<bool> = all.iter().map(|values| !values.nulls.is_empty()).collect();
@@ -296,6 +360,9 @@ impl SlotRows {
             words[id as usize * stride] += 1;
         }
         for (cell, values) in self.cells.iter().zip(values) {
+            if cell.same.is_some() {
+                continue;
+            }
             if let Some(at) = cell.nulls
                 && !values.nulls.is_empty()
             {
@@ -367,6 +434,9 @@ impl SlotRows {
             let row = &mut self.words[id as usize * stride..][..stride];
             row[0] += rows;
             for (cell, list) in self.cells.iter().zip(lists) {
+                if cell.same.is_some() {
+                    continue;
+                }
                 let at = cell.at;
                 match (&cell.kind, list) {
                     (CellKind::Narrow, StateList::NarrowSums(sums)) => {
@@ -380,7 +450,7 @@ impl SlotRows {
                     }
                     (CellKind::Extreme(of), StateList::Extremes(keys, _)) => {
                         if let Some(key) = keys[i] {
-                            row[at] = row[at].max(word_of_key(of, key));
+                            row[at] = row[at].max(words_of_keys(of)(key));
                         }
                     }
                     _ => {}
@@ -431,6 +501,7 @@ impl SlotRows {
                 .cells
                 .iter()
                 .zip(&part.cells)
+                .filter(|(cell, _)| cell.same.is_none())
                 .filter_map(|(to, from)| to.nulls.zip(from.nulls))
                 .collect();
             let words = &part.words[range.start * stride..range.end * stride];
@@ -480,11 +551,11 @@ impl SlotRows {
                         })
                         .collect(),
                     ),
-                    CellKind::Extreme(of) => StateList::Extremes(
-                        rows.map(|row| (count(row) > 0).then(|| key_of_word(of, row[at])))
-                            .collect(),
-                        of.clone(),
-                    ),
+                    CellKind::Extreme(of) => {
+                        let key = keys_of_words(of);
+                        let keys = rows.map(|row| (count(row) > 0).then(|| key(row[at])));
+                        StateList::Extremes(keys.collect(), of.clone())
+                    }
                 }
             })
             .collect()
@@ -493,7 +564,7 @@ impl SlotRows {
 
 /// Adds the states of the slot `from` to those of `to`, but for the rows and the NULLs of each.
 fn add_states(to: &mut [u64], from: &[u64], cells: &[Cell]) {
-    for cell in cells {
+    for cell in cells.iter().filter(|cell| cell.same.is_none()) {
         let at = cell.at;
         match cell.kind {
             CellKind::Count => {}
@@ -551,6 +622,10 @@ fn add_wide(words: &mut [u64], value: u128) {
 /// The word a NULL has in a key. A value that has it too can't be in one, which the reader of the keys finds
 /// ([`read_key`]): an arbitrary one that no data is likely to have.
 const NULL_KEY: u64 = 0x93c4_67e3_7db0_c7a4;
+
+/// How many rows before its own a row's slot is asked for: a table of tens of thousands of groups is mostly not in the
+/// caches, and the processor then waits for several slots at once.
+const AHEAD: usize = 16;
 
 /// The length of a NULL among texts, which no text has.
 const NULL_TEXT: u64 = u32::MAX as u64;
@@ -647,7 +722,7 @@ impl KeyShape {
                             (Some(place), Some(other)) => {
                                 place.len() == other.len()
                                     && a[at + 1] as u32 == b[at + 1] as u32
-                                    && a_bytes[place] == b_bytes[other]
+                                    && same_text(&a_bytes[place], &b_bytes[other])
                             }
                             _ => a[at + 1] == b[at + 1],
                         },
@@ -691,6 +766,17 @@ impl KeyShape {
             }
         }
     }
+}
+
+/// Whether two long texts of the same length, filled up to whole words, are the same, whose first words are known to
+/// be. A few words are compared here, as a call to compare them costs more than that.
+#[inline(always)]
+fn same_text(a: &[u8], b: &[u8]) -> bool {
+    if a.len() > 64 {
+        return a == b;
+    }
+    let (a, b) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0);
+    a.iter().zip(b).skip(1).all(|(a, b)| a == b)
 }
 
 /// Where the bytes of a text are whose second word is `word`, up to the next multiple of 8 with zeros; `None` for one
@@ -771,9 +857,39 @@ impl Keys {
         self.words[0].len()
     }
 
+    /// Leaves only the rows `rows`, which go up.
+    pub fn keep(&mut self, rows: &[u32]) {
+        self.words.iter_mut().for_each(|words| keep_rows(words, rows));
+    }
+
+    /// The word of each row, where a key is one number.
+    pub fn numbers(&self) -> Option<&[u64]> {
+        (!self.shape.texts && self.shape.words == 1).then(|| self.words[0].as_slice())
+    }
+
+    /// The key of row `row`, whose long texts are in `texts`, with the bytes of its own.
+    pub fn key(&self, row: usize, texts: &[&[u8]]) -> (Vec<u64>, Vec<u8>) {
+        let mut key: Vec<u64> = self.words.iter().map(|words| words[row]).collect();
+        let mut bytes = Vec::new();
+        self.shape.take_texts(&mut key, texts, &mut bytes);
+        (key, bytes)
+    }
+
     #[inline(always)]
     pub fn hash(&self, row: usize) -> u64 {
         self.shape.hash(|word| self.words[word][row])
+    }
+
+    /// Asks for the bytes of the long texts in the key of row `row`, which are among `texts`.
+    #[inline(always)]
+    fn prefetch_texts(&self, row: usize, texts: &[&[u8]]) {
+        let columns = self.shape.kinds.iter().zip(&self.shape.starts);
+        for (_, &at) in columns.filter(|(kind, _)| **kind == KeyKind::Text) {
+            let word = self.words[at + 1][row];
+            if text_place(word).is_some() {
+                pintaildb_common::prefetch(texts[(word >> 32) as usize]);
+            }
+        }
     }
 
     /// By word, that of each row.
@@ -784,6 +900,14 @@ impl Keys {
     pub fn shape(&self) -> &KeyShape {
         &self.shape
     }
+}
+
+/// Leaves only the values of `rows`, which go up, in `words`.
+fn keep_rows(words: &mut Vec<u64>, rows: &[u32]) {
+    for (to, &from) in rows.iter().enumerate() {
+        words[to] = words[from as usize];
+    }
+    words.truncate(rows.len());
 }
 
 /// The words of the texts of `column`, a row for each of `hashes`, which then take them in, into `first` and `second`,
@@ -912,7 +1036,8 @@ fn hash_key(words: impl Iterator<Item = u64>) -> u64 {
 /// The values of a chunk as the rows of a [`RowBlock`]: the states' values by aggregate, and whether any is NULL.
 #[derive(Debug)]
 pub(crate) struct RowValues {
-    kinds: Vec<CellKind>,
+    cells: Vec<Cell>,
+    /// by aggregate; those with the values of another ([`Cell::root`]) have none here
     values: Vec<Values>,
 }
 
@@ -921,34 +1046,67 @@ impl RowValues {
     pub fn read<'a>(&mut self, inputs: impl Iterator<Item = Option<&'a Vector>>, count: usize) -> bool {
         self.values
             .iter_mut()
-            .zip(&self.kinds)
+            .zip(&self.cells)
             .zip(inputs)
-            .all(|((values, kind), input)| values.read(kind, input, count))
+            .all(|((values, cell), input)| cell.root.is_some() || values.read(&cell.kind, input, count))
+    }
+
+    /// Leaves only the rows `rows`, which go up.
+    pub fn keep(&mut self, rows: &[u32]) {
+        for values in &mut self.values {
+            // (a count has no words, and most have no NULLs)
+            for words in [&mut values.words, &mut values.nulls] {
+                if !words.is_empty() {
+                    keep_rows(words, rows);
+                }
+            }
+        }
     }
 
     pub fn has_nulls(&self) -> bool {
         self.values.iter().any(|values| !values.nulls.is_empty())
     }
 
-    /// The words of each aggregate that has some.
+    /// The values aggregate `i` is given, which those of another may be ([`Cell::root`]).
+    fn of(&self, i: usize) -> &Values {
+        &self.values[self.cells[i].root.unwrap_or(i)]
+    }
+
+    /// The word of a row's value for aggregate `i`.
+    fn word_of(&self, i: usize) -> impl Fn(u32) -> u64 + '_ {
+        let flip = self.cells[i].flip;
+        let Values { words, nulls } = self.of(i);
+        let masked = flip != 0 && !nulls.is_empty();
+        move |row| {
+            let row = row as usize;
+            match masked && nulls[row] == 1 {
+                true => 0,
+                false => words[row] ^ flip,
+            }
+        }
+    }
+
+    /// By aggregate, whether it has no value in some row.
+    fn nullable(&self) -> Vec<bool> {
+        (0..self.cells.len()).map(|i| !self.of(i).nulls.is_empty()).collect()
+    }
+
+    /// The words of each column that some aggregates have values from.
     pub fn columns(&self) -> impl Iterator<Item = &[u64]> {
-        let with_words = self.kinds.iter().zip(&self.values);
-        with_words
-            .filter(|(kind, _)| **kind != CellKind::Count)
+        let cells = self.cells.iter().zip(&self.values);
+        cells
+            .filter(|(cell, _)| cell.has_column())
             .map(|(_, values)| values.words.as_slice())
     }
 
     /// How many columns a row has.
     pub fn width(&self) -> usize {
-        self.kinds.iter().filter(|kind| **kind != CellKind::Count).count()
+        self.cells.iter().filter(|cell| cell.has_column()).count()
     }
 
     /// The aggregates that have no value in `row`, a bit each.
     pub fn null_bits(&self, row: usize) -> u64 {
-        let bits = self.values.iter().enumerate();
-        bits.fold(0, |bits, (i, values)| {
-            bits | values.nulls.get(row).copied().unwrap_or(0) << i
-        })
+        (0..self.cells.len()).fold(0, |bits, i| bits | self.of(i).nulls.get(row).copied().unwrap_or(0) << i)
     }
 }
 
@@ -962,6 +1120,13 @@ pub(crate) struct RowBlock {
     pub bytes: Vec<u8>,
 }
 
+impl RowBlock {
+    /// What it takes of memory.
+    pub fn held_bytes(&self) -> usize {
+        self.words.capacity() * std::mem::size_of::<u64>() + self.bytes.capacity()
+    }
+}
+
 /// Groups by their key in a table, each with the states of its aggregates side by side in the slot it has there, so
 /// that a row finds both in one place.
 #[derive(Debug)]
@@ -973,6 +1138,44 @@ pub(crate) struct KeyTable {
     bytes: Vec<u8>,
     /// the slots of the rows being added, kept from block to block
     ids: Vec<u32>,
+    /// memory for the words when they grow ([`Self::take_spare`])
+    spare: Vec<u64>,
+    /// where the group of a hash is, once the groups are kept one after another ([`Self::pack`])
+    index: Option<GroupIndex>,
+}
+
+/// Where the groups of a [`KeyTable`] are whose rows are packed: for each hash, from its slot on, the number of a group
+/// and half of its hash. With states of several aggregates the table has many words a group, and half of its slots are
+/// free, where this has one word, so that it is in the caches when the table is not.
+#[derive(Debug, Default)]
+struct GroupIndex {
+    /// the number of the group plus one in the low half, the high half of its hash in the other; zero for a free slot
+    slots: Vec<u64>,
+}
+
+impl GroupIndex {
+    const GROUP: u64 = u32::MAX as u64;
+
+    /// Makes it one of `slots` free slots, a power of two.
+    fn clear(&mut self, slots: usize) {
+        self.slots.clear();
+        self.slots.resize(slots, 0);
+    }
+
+    /// The first slot of `hash`.
+    #[inline(always)]
+    fn slot(&self, hash: u64) -> usize {
+        hash as usize >> 8 & (self.slots.len() - 1)
+    }
+
+    /// Adds group `group`, which it doesn't have.
+    fn insert(&mut self, hash: u64, group: usize) {
+        let mut slot = self.slot(hash);
+        while self.slots[slot] != 0 {
+            slot = (slot + 1) & (self.slots.len() - 1);
+        }
+        self.slots[slot] = hash & !Self::GROUP | (group as u64 + 1);
+    }
 }
 
 impl KeyTable {
@@ -981,7 +1184,7 @@ impl KeyTable {
 
     /// A table for keys of `shape` and aggregates as [`SlotRows::new`] takes them, with room for `groups`.
     pub fn new<'a>(
-        functions: impl Iterator<Item = (&'a AggregateFunction, Option<&'a LogicalType>)>,
+        functions: impl Iterator<Item = SlotAggregate<'a>>,
         states: &[StateList],
         shape: KeyShape,
         groups: usize,
@@ -996,6 +1199,8 @@ impl KeyTable {
             groups: 0,
             bytes: Vec::new(),
             ids: Vec::new(),
+            spare: Vec::new(),
+            index: None,
         })
     }
 
@@ -1012,13 +1217,15 @@ impl KeyTable {
             groups: 0,
             bytes: Vec::new(),
             ids: Vec::new(),
+            spare: Vec::new(),
+            index: None,
         }
     }
 
     /// For a thread that reads rows for tables like this one.
     pub fn row_values(&self) -> RowValues {
         RowValues {
-            kinds: self.rows.cells.iter().map(|cell| cell.kind.clone()).collect(),
+            cells: self.rows.cells.clone(),
             values: self.rows.cells.iter().map(|_| Values::default()).collect(),
         }
     }
@@ -1035,10 +1242,184 @@ impl KeyTable {
         self.rows.takes(lists)
     }
 
+    /// Adds the rows of `blocks`.
+    pub fn add_all(&mut self, blocks: &[RowBlock]) {
+        for (at, block) in blocks.iter().enumerate() {
+            // the first rows of a block have none before them in it that could ask for their slots
+            if let Some(next) = blocks.get(at + 1) {
+                let width = self.row_width(next);
+                for row in next.words.chunks_exact(width).take(AHEAD) {
+                    self.prefetch(self.shape.hash(|word| row[word]));
+                }
+            }
+            self.add(block);
+        }
+    }
+
+    /// How many blocks are a great many ([`Self::add_many`]).
+    pub const MANY_BLOCKS: usize = 160;
+
+    /// [`Self::add_all`] of blocks that may be a great many: the first of them tell how many groups the others bring, for
+    /// which the table then grows once.
+    pub fn add_many(&mut self, blocks: &[RowBlock]) {
+        const FIRST: usize = 4;
+        if blocks.len() < Self::MANY_BLOCKS {
+            return self.add_all(blocks);
+        }
+        let (first, others) = blocks.split_at(FIRST);
+        if !self.shape.texts {
+            self.pack();
+        }
+        let before = self.groups;
+        self.add_all(first);
+        let count = |blocks: &[RowBlock]| -> usize {
+            let rows = blocks.iter().map(|block| block.words.len() / self.row_width(block));
+            rows.sum()
+        };
+        let (rows, more) = (count(first), count(others));
+        if rows > 0 {
+            self.reserve(((self.groups - before) as f64 / rows as f64 * more as f64) as usize);
+            if self.shape.texts && self.groups > before {
+                self.bytes.reserve(others.iter().map(|block| block.bytes.len()).sum());
+            }
+        }
+        self.add_all(others);
+    }
+
+    /// Puts the groups one after another, with an index to find them, so that new ones go to the end: nothing else is
+    /// written for a group of one row, and what reads the groups out has no free slots between them. Of keys of numbers,
+    /// and for a table that only gets more rows ([`Self::add_all`]) before it is read.
+    fn pack(&mut self) {
+        if self.index.is_some() {
+            return;
+        }
+        let stride = self.rows.stride;
+        let mut words = std::mem::take(&mut self.spare);
+        words.clear();
+        words.reserve(self.groups * stride);
+        for row in self.rows.words.chunks_exact(stride).filter(|row| row[0] > 0) {
+            words.extend_from_slice(row);
+        }
+        debug_assert_eq!(words.len(), self.groups * stride);
+        self.rows.words = words;
+        self.index = Some(GroupIndex::default());
+        self.reserve(BLOCK);
+    }
+
+    /// [`Self::reserve`] of packed groups.
+    fn reserve_packed(&mut self, more: usize) {
+        let stride = self.rows.stride;
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        let words = (self.groups + more) * stride;
+        if words > self.rows.words.capacity() {
+            self.rows.words.reserve(words - self.rows.words.len());
+        }
+        if (self.groups + more) * 2 <= index.slots.len() {
+            return;
+        }
+        let slots = ((self.groups + more) * 2).next_power_of_two();
+        index.clear(slots);
+        for (group, row) in self.rows.words.chunks_exact(stride).enumerate() {
+            index.insert(self.shape.hash(|word| row[1 + word]), group);
+        }
+    }
+
+    /// [`Self::find_numbers`] of packed groups, whose numbers are their slots.
+    fn find_packed<const K: usize>(&mut self, rows: &[u64], width: usize) {
+        let stride = self.rows.stride;
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        // room for all the rows to be new groups, whose states are zeros before their values
+        let words = &mut self.rows.words;
+        words.resize((self.groups + rows.len() / width) * stride, 0);
+        let last = index.slots.len() - 1;
+        for (at, row) in rows.chunks_exact(width).enumerate() {
+            let ahead = rows.get((at + AHEAD) * width..);
+            if let Some((key, _)) = ahead.and_then(|ahead| ahead.split_first_chunk::<K>()) {
+                pintaildb_common::prefetch(&index.slots[index.slot(hash_key(key.iter().copied()))]);
+            }
+            let (key, _) = row.split_first_chunk::<K>().expect("a key and values");
+            let hash = hash_key(key.iter().copied());
+            let mut slot = index.slot(hash);
+            let group = loop {
+                let found = index.slots[slot];
+                if found == 0 {
+                    let group = self.groups;
+                    index.slots[slot] = hash & !GroupIndex::GROUP | (group as u64 + 1);
+                    words[group * stride + 1..][..K].copy_from_slice(key);
+                    self.groups += 1;
+                    break group;
+                }
+                if (found ^ hash) & !GroupIndex::GROUP == 0 {
+                    let group = (found & GroupIndex::GROUP) as usize - 1;
+                    if words[group * stride + 1..][..K] == key[..] {
+                        break group;
+                    }
+                }
+                slot = (slot + 1) & last;
+            };
+            words[group * stride] += 1;
+            self.ids.push(group as u32);
+        }
+        words.truncate(self.groups * stride);
+    }
+
+    /// How many rows `blocks` have about, and how many groups, whether or not they are in the table: counted among those
+    /// with one of so many hashes.
+    pub fn groups_among(&self, blocks: &[RowBlock]) -> (usize, usize) {
+        // (the bits next to those that tell the partitions, which the slots of no table are by)
+        const ONE_OF: u64 = 64;
+        let mut hashes = Vec::new();
+        for block in blocks {
+            let keys = block.words.chunks_exact(self.row_width(block));
+            let hashes_of = keys.map(|row| self.shape.hash(|word| row[word]));
+            hashes.extend(hashes_of.filter(|hash| (hash >> 48).is_multiple_of(ONE_OF)));
+        }
+        let rows = hashes.len();
+        hashes.sort_unstable();
+        hashes.dedup();
+        (rows, hashes.len())
+    }
+
+    /// Memory the table may use when it grows, whatever is in it.
+    pub fn take_spare(&mut self, words: Vec<u64>) {
+        self.spare = words;
+    }
+
+    /// Whether it has `groups` groups one after another.
+    #[cfg(test)]
+    pub fn is_packed(&self) -> bool {
+        self.index.is_some() && self.rows.slots() == self.groups
+    }
+
+    /// The memory of its words.
+    pub fn into_words(self) -> Vec<u64> {
+        self.rows.words
+    }
+
+    /// Asks for the slot of a key with the hash `hash`.
+    #[inline(always)]
+    fn prefetch(&self, hash: u64) {
+        if let Some(index) = &self.index {
+            return pintaildb_common::prefetch(&index.slots[index.slot(hash)]);
+        }
+        let stride = self.rows.stride;
+        let last = self.rows.words.len() / stride - 1;
+        pintaildb_common::prefetch(&self.rows.words[(hash as usize >> 8 & last) * stride]);
+    }
+
+    /// How many words a row of `block` has.
+    fn row_width(&self, block: &RowBlock) -> usize {
+        let values = self.rows.cells.iter().filter(|cell| cell.has_column());
+        self.shape.words + values.count() + usize::from(block.nulls)
+    }
+
     /// Adds the rows of `block`.
     pub fn add(&mut self, block: &RowBlock) {
-        let values = self.rows.cells.iter().filter(|cell| cell.kind != CellKind::Count);
-        let width = self.shape.words + values.count() + usize::from(block.nulls);
+        let width = self.row_width(block);
         for rows in block.words.chunks(BLOCK * width) {
             self.reserve(rows.len() / width);
             if block.nulls {
@@ -1054,8 +1435,13 @@ impl KeyTable {
             }
             self.ids.clear();
             match (self.shape.texts, self.shape.words) {
+                (false, 1) if self.index.is_some() => self.find_packed::<1>(rows, width),
+                (false, 2) if self.index.is_some() => self.find_packed::<2>(rows, width),
+                (false, 3) if self.index.is_some() => self.find_packed::<3>(rows, width),
+                (false, _) if self.index.is_some() => self.find_packed::<4>(rows, width),
                 (true, _) => {
-                    for row in rows.chunks_exact(width) {
+                    for (at, row) in rows.chunks_exact(width).enumerate() {
+                        self.prefetch_texts(rows, at, width);
                         let slot = self.find_texts(&row[..self.shape.words], &block.bytes);
                         self.ids.push(slot);
                     }
@@ -1066,12 +1452,25 @@ impl KeyTable {
                 (false, _) => self.find_numbers::<4>(rows, width),
             }
             let stride = self.rows.stride;
-            let mut from = self.shape.words;
             for (i, cell) in self.rows.cells.iter().enumerate() {
+                if cell.same.is_some() {
+                    continue;
+                }
                 if cell.kind != CellKind::Count {
-                    let column = rows[from..].iter().step_by(width).copied();
-                    add_values(&mut self.rows.words, stride, cell, self.ids.iter().copied().zip(column));
-                    from += 1;
+                    let column = rows[self.shape.words + cell.column..].iter().step_by(width);
+                    let values = self.ids.iter().copied().zip(column);
+                    let (words, flip) = (&mut self.rows.words, cell.flip);
+                    if flip == 0 {
+                        add_values(words, stride, cell, values.map(|(id, &word)| (id, word)));
+                    } else if !block.nulls {
+                        add_values(words, stride, cell, values.map(|(id, &word)| (id, word ^ flip)));
+                    } else {
+                        // (a NULL stays zero)
+                        let values = values.zip(rows[width - 1..].iter().step_by(width));
+                        let values =
+                            values.map(|((id, &word), bits)| (id, (word ^ flip) & (bits >> i & 1).wrapping_sub(1)));
+                        add_values(words, stride, cell, values);
+                    }
                 }
                 if let (Some(at), true) = (cell.nulls, block.nulls) {
                     for (&id, bits) in self.ids.iter().zip(rows[width - 1..].iter().step_by(width)) {
@@ -1084,11 +1483,40 @@ impl KeyTable {
 
     /// Finds the slot of each of `rows`, of `width` words that start with a key of `K` numbers, and counts the row.
     fn find_numbers<const K: usize>(&mut self, rows: &[u64], width: usize) {
-        for row in rows.chunks_exact(width) {
+        let stride = self.rows.stride;
+        let last = self.rows.words.len() / stride - 1;
+        for (at, row) in rows.chunks_exact(width).enumerate() {
+            let ahead = rows.get((at + AHEAD) * width..);
+            if let Some((key, _)) = ahead.and_then(|ahead| ahead.split_first_chunk::<K>()) {
+                let slot = hash_key(key.iter().copied()) as usize >> 8 & last;
+                pintaildb_common::prefetch(&self.rows.words[slot * stride]);
+            }
             let (key, _) = row.split_first_chunk::<K>().expect("a key and values");
             let slot = self.rows.find::<K>(key, &mut self.groups);
             self.rows.words[slot * self.rows.stride] += 1;
             self.ids.push(slot as u32);
+        }
+    }
+
+    /// Has the slots of rows after row `at` of `rows`, of `width` words each, brought into the cache, and then the long
+    /// text that is there ([`AHEAD`]).
+    #[inline(always)]
+    fn prefetch_texts(&self, rows: &[u64], at: usize, width: usize) {
+        let stride = self.rows.stride;
+        let last = self.rows.words.len() / stride - 1;
+        if let Some(hash) = rows.get((at + AHEAD) * width) {
+            pintaildb_common::prefetch(&self.rows.words[(*hash as usize >> 8 & last) * stride]);
+        }
+        if let Some(hash) = rows.get((at + AHEAD / 2) * width) {
+            let key = &self.rows.words[(*hash as usize >> 8 & last) * stride + 1..];
+            // (of the first text, which is mostly the only one)
+            let text = self.shape.kinds.iter().position(|kind| *kind == KeyKind::Text);
+            if key[0] == *hash
+                && let Some(text) = text
+                && let Some(place) = text_place(key[self.shape.starts[text] + 1])
+            {
+                pintaildb_common::prefetch(&self.bytes[place.start]);
+            }
         }
     }
 
@@ -1116,7 +1544,7 @@ impl KeyTable {
         }
     }
 
-    /// Puts groups in that were looked up elsewhere: those at the places `groups` of `keys` and of `lists`, their
+    /// Puts groups in, before the table is packed, that were looked up elsewhere: those at the places `groups` of `keys` and of `lists`, their
     /// states by aggregate, which have to be of the kinds it [`takes`](Self::takes). `texts` are those of `keys`.
     pub fn absorb(&mut self, keys: &Keys, texts: &[&[u8]], lists: &[StateList], groups: &[u32]) {
         self.reserve(groups.len());
@@ -1125,7 +1553,11 @@ impl KeyTable {
         let mut bytes = Vec::new();
         let mut targets = Vec::with_capacity(groups.len());
         self.ids.clear();
-        for &group in groups {
+        for (at, &group) in groups.iter().enumerate() {
+            if let Some(&next) = groups.get(at + AHEAD) {
+                self.prefetch(keys.hash(next as usize));
+                keys.prefetch_texts(next as usize, texts);
+            }
             for (word, column) in key.iter_mut().zip(&keys.words) {
                 *word = column[group as usize];
             }
@@ -1156,8 +1588,7 @@ impl KeyTable {
     pub fn add_rows(&mut self, keys: &Keys, texts: &[&[u8]], values: &RowValues, rows: &[u32]) {
         self.reserve(rows.len());
         if values.has_nulls() {
-            let nullable: Vec<bool> = values.values.iter().map(|values| !values.nulls.is_empty()).collect();
-            self.rows.make_nullable(&nullable);
+            self.rows.make_nullable(&values.nullable());
         }
         let width = self.shape.words;
         let stride = self.rows.stride;
@@ -1190,18 +1621,77 @@ impl KeyTable {
                 (false, _) => self.find_numbers::<4>(&key, width),
             }
         }
-        for (cell, values) in self.rows.cells.iter().zip(&values.values) {
+        for (i, cell) in self.rows.cells.iter().enumerate() {
+            if cell.same.is_some() {
+                continue;
+            }
             let ids = self.ids.iter().copied().zip(rows);
+            let nulls = &values.of(i).nulls;
             if let Some(at) = cell.nulls
-                && !values.nulls.is_empty()
+                && !nulls.is_empty()
             {
                 for (id, &row) in ids.clone() {
-                    self.rows.words[id as usize * stride + at] += values.nulls[row as usize];
+                    self.rows.words[id as usize * stride + at] += nulls[row as usize];
                 }
             }
             if cell.kind != CellKind::Count {
-                let rows = ids.map(|(id, &row)| (id, values.words[row as usize]));
+                let word = values.word_of(i);
+                let rows = ids.map(|(id, &row)| (id, word(row)));
                 add_values(&mut self.rows.words, stride, cell, rows);
+            }
+        }
+    }
+
+    /// Adds the rows `rows` of those with the values `values`, which all have the key `key` with the bytes `bytes`
+    /// ([`Keys::key`]): its state is found once, and gets what they come to.
+    pub fn add_to_group(&mut self, key: &[u64], bytes: &[u8], values: &RowValues, rows: &[u32]) {
+        if rows.is_empty() {
+            return;
+        }
+        self.reserve(1);
+        if values.has_nulls() {
+            self.rows.make_nullable(&values.nullable());
+        }
+        // (which counts a row of it)
+        self.ids.clear();
+        match (self.shape.texts, self.shape.words) {
+            (true, _) => {
+                let slot = self.find_texts(key, bytes);
+                self.ids.push(slot);
+            }
+            (false, 1) => self.find_numbers::<1>(key, 1),
+            (false, 2) => self.find_numbers::<2>(key, 2),
+            (false, 3) => self.find_numbers::<3>(key, 3),
+            (false, _) => self.find_numbers::<4>(key, 4),
+        }
+        let stride = self.rows.stride;
+        let state = &mut self.rows.words[self.ids[0] as usize * stride..][..stride];
+        state[0] += rows.len() as u64 - 1;
+        for (i, cell) in self.rows.cells.iter().enumerate() {
+            if cell.same.is_some() {
+                continue;
+            }
+            let nulls = &values.of(i).nulls;
+            if let Some(at) = cell.nulls
+                && !nulls.is_empty()
+            {
+                state[at] += rows.iter().map(|&row| nulls[row as usize]).sum::<u64>();
+            }
+            let at = cell.at;
+            let word = values.word_of(i);
+            let words = rows.iter().map(|&row| word(row));
+            match cell.kind {
+                CellKind::Count => {}
+                CellKind::Narrow => state[at] = words.fold(state[at], u64::wrapping_add),
+                CellKind::Wide => {
+                    let sum: i128 = words.map(|word| i128::from(word as i64)).sum();
+                    add_wide(&mut state[at..at + 2], sum as u128);
+                }
+                CellKind::Double => {
+                    let sum = words.fold(f64::from_bits(state[at]), |sum, word| sum + f64::from_bits(word));
+                    state[at] = sum.to_bits();
+                }
+                CellKind::Extreme(_) => state[at] = words.fold(state[at], u64::max),
             }
         }
     }
@@ -1213,6 +1703,7 @@ impl KeyTable {
         self.rows.make_nullable(&nullable);
         // the words of the NULLs may have come in another order
         let cells = self.rows.cells.iter().zip(&other.rows.cells);
+        let cells = cells.filter(|(cell, _)| cell.same.is_none());
         let nulls: Vec<(usize, usize)> = cells.filter_map(|(to, from)| to.nulls.zip(from.nulls)).collect();
         let width = self.shape.words;
         for from in other
@@ -1246,13 +1737,24 @@ impl KeyTable {
 
     /// Room for `more` groups: at most half of the slots are taken, so that most rows find theirs at once.
     fn reserve(&mut self, more: usize) {
+        if self.index.is_some() {
+            return self.reserve_packed(more);
+        }
         let slots = self.rows.slots();
         if (self.groups + more) * 2 <= slots {
             return;
         }
         let stride = self.rows.stride;
         let slots = ((self.groups + more) * 2).next_power_of_two().max(slots * 2);
-        let before = std::mem::replace(&mut self.rows.words, vec![0; slots * stride]);
+        let mut words = std::mem::take(&mut self.spare);
+        if words.capacity() < slots * stride {
+            // (zeros from the system need not be written)
+            words = vec![0; slots * stride];
+        } else {
+            words.clear();
+            words.resize(slots * stride, 0);
+        }
+        let before = std::mem::replace(&mut self.rows.words, words);
         for row in before.chunks_exact(stride).filter(|row| row[0] > 0) {
             let mut slot = self.shape.hash(|word| row[1 + word]) as usize >> 8 & (slots - 1);
             while self.rows.words[slot * stride] > 0 {
@@ -1274,27 +1776,38 @@ impl KeyTable {
         self.rows.lists(slots)
     }
 
-    /// The values of column `column` of the keys in `slots`, which is of type `ty`.
-    pub fn key_column(&self, column: usize, ty: &LogicalType, slots: &[u32]) -> Vector {
+    /// The long texts of its keys, for [`Self::key_column`], once no more rows are added.
+    pub fn share_texts(&mut self) -> SharedStrs {
+        SharedStrs::new(std::mem::take(&mut self.bytes))
+    }
+
+    /// The values of column `column` of the keys in `slots`, which is of type `ty`. Its long texts are those of `texts`,
+    /// not copies.
+    pub fn key_column(&self, column: usize, ty: &LogicalType, slots: &[u32], texts: &SharedStrs) -> Vector {
         let mut vector = Vector::new(ty.clone(), slots.len().max(1));
         let at = 1 + self.shape.starts[column];
         let words = |slot: u32| &self.rows.words[slot as usize * self.rows.stride + at..];
         if self.shape.kinds[column] == KeyKind::Text {
-            vector.write_strs(slots.len(), |row, text| {
+            vector.write_shared_strs(texts, slots.len(), |row| {
                 let &[first, second, ..] = words(slots[row]) else {
-                    return false;
+                    return SharedStr::Null;
                 };
                 let len = second & NULL_TEXT;
+                let start = first.to_le_bytes();
                 match text_place(second) {
-                    Some(place) => text.extend_from_slice(&self.bytes[place]),
-                    None if len == NULL_TEXT => return false,
+                    Some(place) => SharedStr::At {
+                        start: place.start,
+                        len: len as usize,
+                        prefix: [start[0], start[1], start[2], start[3]],
+                    },
+                    None if len == NULL_TEXT => SharedStr::Null,
                     None => {
-                        text.extend_from_slice(&first.to_le_bytes());
-                        text.extend_from_slice(&(second >> 32).to_le_bytes());
+                        let mut bytes = [0; 12];
+                        bytes[..8].copy_from_slice(&start);
+                        bytes[8..].copy_from_slice(&((second >> 32) as u32).to_le_bytes());
+                        SharedStr::Short(bytes, len as usize)
                     }
                 }
-                text.truncate(len as usize);
-                true
             });
             return vector;
         }
@@ -1328,6 +1841,146 @@ impl KeyTable {
 mod tests {
     use super::*;
 
+    /// States of aggregates that each have an input of their own, from word `at` on.
+    fn cells(kinds: Vec<CellKind>, at: usize) -> Vec<Cell> {
+        let kinds = kinds.into_iter().map(|kind| (kind, None::<usize>)).collect();
+        Cell::side_by_side(kinds, at).0
+    }
+
+    /// Aggregates of the same column, which are given its values once and share states where those are the same, have
+    /// what they have when each is given its own: whatever way the rows come, with NULLs and without.
+    #[test]
+    fn aggregates_of_a_column_share_its_values() {
+        const ROWS: usize = 3000;
+        for ty in [LogicalType::INTEGER, LogicalType::UBIGINT, LogicalType::DOUBLE] {
+            let extreme = |least| CellKind::Extreme(ExtremeOf { ty: ty.clone(), least });
+            // with the column that each is of: the first of a column is a sum, a `min` or a `max`
+            let kinds = match ty.id() {
+                LogicalTypeId::Integer => vec![
+                    (CellKind::Count, None),
+                    (CellKind::Wide, Some(0)),
+                    (extreme(true), Some(1)),
+                    (CellKind::Wide, Some(0)),
+                    (extreme(true), Some(0)),
+                    (CellKind::Count, Some(1)),
+                    (extreme(false), Some(0)),
+                    (CellKind::Narrow, Some(1)),
+                    (extreme(false), Some(1)),
+                    (extreme(true), Some(1)),
+                ],
+                LogicalTypeId::UBigInt => vec![(extreme(false), Some(0)), (extreme(true), Some(0))],
+                _ => vec![(CellKind::Double, Some(0)), (CellKind::Double, Some(0))],
+            };
+            let shape = KeyShape::new(&[LogicalType::BIGINT]).unwrap();
+            let table = |shared: bool| {
+                let kinds = kinds.iter().cloned();
+                let kinds = kinds.map(|(kind, input)| (kind, input.filter(|_| shared))).collect();
+                let (cells, stride) = Cell::side_by_side(kinds, 1 + shape.words);
+                KeyTable {
+                    rows: SlotRows {
+                        words: vec![0; 2 * BLOCK * stride],
+                        stride,
+                        values: cells.iter().map(|_| Values::default()).collect(),
+                        cells,
+                    },
+                    shape: shape.clone(),
+                    groups: 0,
+                    bytes: Vec::new(),
+                    ids: Vec::new(),
+                    spare: Vec::new(),
+                    index: None,
+                }
+            };
+            for with_nulls in [false, true] {
+                let column = |of: usize| {
+                    let number = |i: usize| (i * (of + 7919)) as i64 % 10_007 - if of == 0 { 5000 } else { 0 };
+                    let mut column = match ty.id() {
+                        LogicalTypeId::Integer => Vector::from_fn::<i32>(ty.clone(), ROWS, |i| number(i) as i32),
+                        LogicalTypeId::UBigInt => Vector::from_fn::<u64>(ty.clone(), ROWS, |i| number(i) as u64),
+                        _ => Vector::from_fn::<f64>(ty.clone(), ROWS, |i| number(i) as f64 / 8.0),
+                    };
+                    // some groups have no value at all
+                    for i in (0..ROWS).filter(|i| with_nulls && (i % 500 < 20 || i % (of + 3) == 0)) {
+                        column.validity_mut().set_invalid(i);
+                    }
+                    column
+                };
+                let columns = [column(0), column(1)];
+                let inputs = || kinds.iter().map(|(_, input)| input.map(|input| &columns[input]));
+                let key = Vector::from_fn::<i64>(LogicalType::BIGINT, ROWS, |i| (i % 500) as i64);
+                let filled = |shared: bool| {
+                    let mut keys = Keys::new(&shape);
+                    assert!(keys.read([&key].into_iter(), ROWS, &mut Vec::new()));
+                    let (mut all, mut other) = (table(shared), table(shared));
+                    let mut values = all.row_values();
+                    assert!(values.read(inputs(), ROWS));
+                    assert_eq!(values.has_nulls(), with_nulls);
+                    if shared {
+                        let of_rows = kinds
+                            .iter()
+                            .filter_map(|(kind, input)| input.filter(|_| *kind != CellKind::Count));
+                        assert_eq!(values.width(), of_rows.max().unwrap() + 1);
+                    }
+                    let mut block = RowBlock {
+                        nulls: with_nulls,
+                        ..RowBlock::default()
+                    };
+                    for row in 0..ROWS {
+                        block.words.extend(keys.columns().map(|column| column[row]));
+                        block.words.extend(values.columns().map(|column| column[row]));
+                        if with_nulls {
+                            block.words.push(values.null_bits(row));
+                        }
+                    }
+                    all.add(&block);
+                    let rows: Vec<u32> = (0..ROWS as u32).filter(|row| row % 3 != 0).collect();
+                    other.add_rows(&keys, &[], &values, &rows);
+                    let of_group: Vec<u32> = (0..ROWS as u32).filter(|row| row % 500 == 33).collect();
+                    other.add_to_group(&[keys.columns().next().unwrap()[33]], &[], &values, &of_group);
+                    all.merge(&other);
+                    // and as groups looked up elsewhere, whose rows are those that some aggregate had a value of
+                    let slots = other.found();
+                    let groups = column_of(&other, 0, &LogicalType::BIGINT, &slots);
+                    assert!(keys.read([&groups].into_iter(), slots.len(), &mut Vec::new()));
+                    let places: Vec<u32> = (0..slots.len() as u32).collect();
+                    all.absorb(&keys, &[], &other.lists(&slots), &places);
+                    // by slots that are known
+                    let ids: Vec<u32> = (0..ROWS as u32).map(|row| row % 64).collect();
+                    let mut by_slot = table(shared).rows;
+                    assert!(by_slot.add(&ids, inputs()));
+                    let halves = [by_slot, {
+                        let mut half = table(shared).rows;
+                        assert!(half.add(&ids, inputs()));
+                        half
+                    }];
+                    let both = SlotRows::merged(&halves, 0..64);
+                    let slots = all.found();
+                    assert_eq!(slots.len(), 500);
+                    let of_slots: Vec<u32> = (0..64).collect();
+                    (all.rows.stride, slots.clone(), all.lists(&slots), both.lists(&of_slots))
+                };
+                let (shared, apart) = (filled(true), filled(false));
+                assert!(shared.0 < apart.0 || ty.id() == LogicalTypeId::UBigInt);
+                assert_eq!(shared.1, apart.1);
+                assert_eq!(
+                    format!("{:?}", shared.2),
+                    format!("{:?}", apart.2),
+                    "{ty}, NULLs: {with_nulls}"
+                );
+                assert_eq!(
+                    format!("{:?}", shared.3),
+                    format!("{:?}", apart.3),
+                    "{ty}, NULLs: {with_nulls}"
+                );
+            }
+        }
+    }
+
+    /// A key column of a table that may get more rows.
+    fn column_of(table: &KeyTable, column: usize, ty: &LogicalType, slots: &[u32]) -> Vector {
+        table.key_column(column, ty, slots, &SharedStrs::new(table.bytes.clone()))
+    }
+
     #[test]
     fn keys_come_back_from_their_words_in_order() {
         for least in [true, false] {
@@ -1339,12 +1992,91 @@ mod tests {
                 .collect();
             let unsigned = of(LogicalType::UBIGINT);
             for (of, keys) in [(signed, keys), (unsigned, vec![0, 1, u128::from(u64::MAX)])] {
-                let words: Vec<u64> = keys.iter().map(|&key| word_of_key(&of, key)).collect();
+                let words: Vec<u64> = keys.iter().copied().map(words_of_keys(&of)).collect();
                 assert!(words.is_sorted_by(|a, b| if least { a > b } else { a < b }));
-                let back: Vec<u128> = words.iter().map(|&word| key_of_word(&of, word)).collect();
+                let back: Vec<u128> = words.iter().copied().map(keys_of_words(&of)).collect();
                 assert_eq!(back, keys);
             }
         }
+    }
+
+    /// Groups kept one after another are those of a table of slots, with the same states: groups that were there before,
+    /// of one row and of several, more than were expected, and NULLs that come late.
+    #[test]
+    fn packed_groups_are_those_of_a_table() {
+        let least = ExtremeOf {
+            ty: LogicalType::BIGINT,
+            least: true,
+        };
+        let table = || KeyTable {
+            rows: SlotRows {
+                words: vec![0; 2 * BLOCK * 5],
+                stride: 5,
+                cells: cells(
+                    vec![CellKind::Count, CellKind::Wide, CellKind::Extreme(least.clone())],
+                    2,
+                ),
+                values: Vec::new(),
+            },
+            shape: KeyShape::new(&[LogicalType::BIGINT]).unwrap(),
+            groups: 0,
+            bytes: Vec::new(),
+            ids: Vec::new(),
+            spare: Vec::new(),
+            index: None,
+        };
+        // blocks of 256 rows: first of few keys, then of one each, some of which come again, the last with NULLs
+        let block = |at: u64| {
+            let nulls = at >= 190;
+            let row = |row: u64| {
+                let i = at * 256 + row;
+                let key = if at < 6 { i % 100 } else { i - i % 3 % 2 };
+                let null = u64::from(nulls && row.is_multiple_of(5));
+                let value = if null == 1 {
+                    0
+                } else {
+                    i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                };
+                let mut words = vec![key, value, value ^ !SIGN & (null.wrapping_sub(1))];
+                if nulls {
+                    words.push(null * 0b110);
+                }
+                words
+            };
+            RowBlock {
+                words: (0..256).flat_map(row).collect(),
+                nulls,
+                bytes: Vec::new(),
+            }
+        };
+        let blocks: Vec<RowBlock> = (0..200).map(block).collect();
+        let (mut slots, mut packed) = (table(), table());
+        slots.add_all(&blocks);
+        packed.add_all(&blocks[..2]);
+        packed.take_spare(vec![7; 1000]);
+        packed.add_many(&blocks[2..]);
+        assert!(packed.is_packed() && slots.index.is_none());
+        let groups = |table: &KeyTable| {
+            let found = table.found();
+            let keys = column_of(table, 0, &LogicalType::BIGINT, &found);
+            let lists = table.lists(&found);
+            let [
+                StateList::Counts(counts),
+                StateList::IntegerSums(sums),
+                StateList::Extremes(least, _),
+            ] = &lists[..]
+            else {
+                panic!("{lists:?}");
+            };
+            let keys = keys.data::<i64>();
+            let mut rows: Vec<_> = (0..found.len())
+                .map(|i| (keys[i], counts[i], sums[i].sum, sums[i].count, least[i]))
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        assert!(packed.groups > 30_000);
+        assert_eq!(groups(&packed), groups(&slots));
     }
 
     /// Rows with sums that leave 64 bits and the values zero stands for, added by two threads of which one had looked
@@ -1355,15 +2087,13 @@ mod tests {
             ty: LogicalType::BIGINT,
             least: true,
         };
-        let cell = |kind, at| Cell { kind, at, nulls: None };
         let rows = || SlotRows {
             words: vec![0; 4 * 4],
             stride: 4,
-            cells: vec![
-                cell(CellKind::Count, 1),
-                cell(CellKind::Wide, 1),
-                cell(CellKind::Extreme(least.clone()), 3),
-            ],
+            cells: cells(
+                vec![CellKind::Count, CellKind::Wide, CellKind::Extreme(least.clone())],
+                1,
+            ),
             values: (0..3).map(|_| Values::default()).collect(),
         };
         let values = [i64::MAX, i64::MAX, -5, i64::MIN];
@@ -1411,19 +2141,20 @@ mod tests {
             ty: LogicalType::INTEGER,
             least: false,
         };
-        let cell = |kind, at| Cell { kind, at, nulls: None };
         let shape = KeyShape::new(&[LogicalType::BIGINT, LogicalType::UTINYINT]).unwrap();
         let table = || KeyTable {
             rows: SlotRows {
                 words: vec![0; 2 * BLOCK * 5],
                 stride: 5,
-                cells: vec![cell(CellKind::Narrow, 3), cell(CellKind::Extreme(of.clone()), 4)],
+                cells: cells(vec![CellKind::Narrow, CellKind::Extreme(of.clone())], 3),
                 values: Vec::new(),
             },
             shape: shape.clone(),
             groups: 0,
             bytes: Vec::new(),
             ids: Vec::new(),
+            spare: Vec::new(),
+            index: None,
         };
         const ROWS: usize = 20_000;
         let key = |i: usize| ((i * 7919 % 5000) as i64 - 2500, (i % 3) as u8);
@@ -1470,7 +2201,7 @@ mod tests {
         let mut keys = Keys::new(&shape);
         let vectors: Vec<Vector> = columns
             .iter()
-            .map(|(column, ty)| other.key_column(*column, ty, &slots))
+            .map(|(column, ty)| column_of(&other, *column, ty, &slots))
             .collect();
         assert!(keys.read(vectors.iter(), slots.len(), &mut Vec::new()));
         let places: Vec<u32> = (0..slots.len() as u32).collect();
@@ -1481,7 +2212,7 @@ mod tests {
         let (StateList::NarrowSums(sums), StateList::Extremes(most, _)) = (&lists[0], &lists[1]) else {
             panic!("other lists");
         };
-        let [first, second] = columns.map(|(column, ty)| table_of_rows.key_column(column, &ty, &slots));
+        let [first, second] = columns.map(|(column, ty)| column_of(&table_of_rows, column, &ty, &slots));
         for i in 0..slots.len() {
             let a = first.validity().is_valid(i).then(|| first.data::<i64>()[i]);
             let (sum, count, value) = expected[&(a, second.data::<u8>()[i])];
@@ -1539,7 +2270,7 @@ mod tests {
         table.absorb(&keys, &long, &[], &(0..rows as u32).collect::<Vec<_>>());
         let slots = table.found();
         assert_eq!((slots.len(), table.groups), (rows, rows));
-        let [column, number] = [0, 1].map(|i| table.key_column(i, &types[i], &slots));
+        let [column, number] = [0, 1].map(|i| column_of(&table, i, &types[i], &slots));
         let mut found: Vec<(i32, Option<Vec<u8>>)> = (0..rows)
             .map(|row| (number.data::<i32>()[row], column.str_at(row).map(<[u8]>::to_vec)))
             .collect();
@@ -1556,25 +2287,19 @@ mod tests {
     fn merged_key_tables_have_the_groups_of_both() {
         let types = [LogicalType::VARCHAR, LogicalType::INTEGER];
         let shape = KeyShape::new(&types).unwrap();
-        let cells = || {
-            let cell = |kind, at| Cell { kind, at, nulls: None };
-            vec![
-                cell(CellKind::Count, 5),
-                cell(CellKind::Narrow, 5),
-                cell(CellKind::Wide, 6),
-            ]
-        };
         let table = || KeyTable {
             rows: SlotRows {
                 words: vec![0; 2 * BLOCK * 8],
                 stride: 8,
-                cells: cells(),
+                cells: cells(vec![CellKind::Count, CellKind::Narrow, CellKind::Wide], 5),
                 values: Vec::new(),
             },
             shape: shape.clone(),
             groups: 0,
             bytes: Vec::new(),
             ids: Vec::new(),
+            spare: Vec::new(),
+            index: None,
         };
         // the key's words are its hash, the text's two and the number
         assert_eq!(shape.words(), 4);
@@ -1619,7 +2344,7 @@ mod tests {
         other.add(&second);
         let groups = |table: &KeyTable| {
             let slots = table.found();
-            let [texts, numbers] = [0, 1].map(|i| table.key_column(i, &types[i], &slots));
+            let [texts, numbers] = [0, 1].map(|i| column_of(table, i, &types[i], &slots));
             let lists = table.lists(&slots);
             let mut groups: Vec<String> = (0..slots.len())
                 .map(|row| {
