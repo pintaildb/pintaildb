@@ -1,9 +1,9 @@
 //! PintailDB Notebook: a local web app in which SQL is written in cells and each cell's result is shown under it.
 //!
 //! `pintaildb notebook [FILE]` opens the database, serves the web app (built into the binary, see `build.rs`) on
-//! 127.0.0.1, and opens the browser at a URL that carries a random token. The page keeps the token and sends it as
+//! 127.0.0.1 (or the address given with `--listen`), and opens the browser at a URL that carries a random token. The page keeps the token and sends it as
 //! `Authorization: Bearer` on every `/api` request; a request without it is refused, and so is one whose `Host` is
-//! not this machine's loopback address, which stops other sites from reaching the API through DNS rebinding.
+//! a name other than this machine's ([`remote::answers`]), which stops other sites from reaching the API through DNS rebinding.
 //!
 //! The engine is blocking and the server async: a request runs its SQL on a blocking thread
 //! ([`tokio::task::spawn_blocking`]), as `pintaildb-server` does.
@@ -20,7 +20,7 @@ use kernel::{Failure, Kernel, Page};
 use pintaildb::Database;
 use serde::Deserialize;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +58,9 @@ mod assets {
 /// The port tried first; when it is taken, the system picks a free one.
 pub const DEFAULT_PORT: u16 = 8765;
 
+/// The address listened on unless told otherwise: only this computer reaches it.
+pub const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
 /// The command line of `pintaildb notebook`.
 #[derive(Parser, Debug)]
 #[command(
@@ -75,9 +78,13 @@ pub struct Options {
     /// file's, else the current one.
     #[arg(long)]
     pub dir: Option<PathBuf>,
-    /// The port to listen on, on 127.0.0.1.
+    /// The port to listen on.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     pub port: u16,
+    /// The address of this computer to listen on; 0.0.0.0 is all of them. With one other than 127.0.0.1, whoever can
+    /// reach it and has the link can read and change the database, and the files you can. Nothing is encrypted.
+    #[arg(long, value_name = "ADDRESS", default_value_t = LOCAL)]
+    pub listen: IpAddr,
     /// Print the URL but don't open a browser.
     #[arg(long)]
     pub no_browser: bool,
@@ -304,9 +311,12 @@ impl App {
         })
     }
 
-    /// The address to open in a browser when the app is served at `address`: it carries the token.
-    fn url(&self, address: SocketAddr) -> String {
-        format!("http://{address}/?token={}", self.token)
+    /// The links to open in a browser when the app is served at `address`, at least one: each carries the token.
+    fn urls(&self, address: SocketAddr) -> Vec<String> {
+        remote::addresses(address.ip())
+            .into_iter()
+            .map(|ip| format!("http://{}/?token={}", SocketAddr::new(ip, address.port()), self.token))
+            .collect()
     }
 
     /// Keeps the Untitled notebook in `dir` (see [`state`]); without it the page keeps it.
@@ -363,12 +373,14 @@ fn shown_name(database: &Database) -> String {
     }
 }
 
-/// Listens on `port` of 127.0.0.1, or on a free one when it is taken.
-async fn listen(port: u16) -> std::io::Result<TcpListener> {
-    match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
-        }
+/// Listens on `port` of `ip`, or on a free one when it is taken.
+async fn listen(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    match TcpListener::bind((ip, port)).await {
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => TcpListener::bind((ip, 0)).await,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => Err(std::io::Error::new(
+            error.kind(),
+            format!("cannot listen on {ip}: it isn't an address of this computer"),
+        )),
         bound => bound,
     }
 }
@@ -500,26 +512,34 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
 
 /// Serves `app` until a signal, or the page by ringing `stop`, ends it.
 async fn run(app: Arc<App>, options: &Options, stop: Arc<Notify>) -> std::io::Result<()> {
-    let listener = listen(options.port).await?;
+    let listener = listen(options.listen, options.port).await?;
     let address = listener.local_addr()?;
     if options.port != 0 && address.port() != options.port {
         eprintln!("Port {} is in use; using a free one.", options.port);
     }
-    let url = app.url(address);
+    let urls = app.urls(address);
+    let links = urls.iter().map(|url| format!("    {url}\n")).collect::<String>();
     if !assets::BUILT {
         eprintln!("The web app isn't built into this binary; see crates/pintaildb-notebook/README.md.");
     }
-    println!(
-        "PintailDB Notebook on {}\n\n    {url}\n\nPress Ctrl+C to stop.",
-        app.name
-    );
-    if let Some(command) = remote::tunnel(address.port()) {
+    println!("PintailDB Notebook on {}\n\n{links}\nPress Ctrl+C to stop.", app.name);
+    if !address.ip().is_loopback() {
+        eprintln!(
+            "\nWarning: whoever can reach {} and has the link can read and change the database, and the files you can. \
+             The link,\nthe queries and their results cross the network unencrypted: use this on a network you trust.",
+            if address.ip().is_unspecified() {
+                "this computer".to_string()
+            } else {
+                address.ip().to_string()
+            }
+        );
+    } else if let Some(command) = remote::tunnel(address.port()) {
         println!(
             "\nYou are connected over ssh. To open the notebook on your own computer, run this there, leave it running, \
              and open\nthe link above in its browser:\n\n    {command}"
         );
     }
-    if !options.no_browser && open_browser(&url).is_err() {
+    if !options.no_browser && open_browser(&urls[0]).is_err() {
         eprintln!("Couldn't open a browser; open the URL above.");
     }
     let exports = app.exports.dir().to_path_buf();
@@ -589,10 +609,7 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         // once, is the secret instead
         .route("/download/{ticket}", get(download))
         .fallback(asset)
-        .layer(middleware::from_fn_with_state(
-            Arc::new(allowed_hosts(address)),
-            check_host,
-        ))
+        .layer(middleware::from_fn_with_state(address, check_host))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
         .with_state(app)
 }
@@ -968,29 +985,25 @@ fn refused(refusal: notebooks::Refusal) -> Response {
     }
 }
 
-/// The `Host` values a browser on this machine sends for `address`.
-fn allowed_hosts(address: SocketAddr) -> Vec<String> {
-    let port = address.port();
-    vec![
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-    ]
-}
-
-async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, next: Next) -> Response {
+/// Refuses a request for a host that isn't this server ([`remote::answers`]), and gives every answer its headers.
+async fn check_host(State(address): State<SocketAddr>, request: Request, next: Next) -> Response {
     let host = request
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    if !allowed.iter().any(|a| a.eq_ignore_ascii_case(host)) {
+    if !remote::answers(address, host) {
+        let port = address.port();
         return error(
             StatusCode::FORBIDDEN,
-            &format!(
-                "this server answers only on {}; over an ssh tunnel, use the same port on both sides",
-                allowed[..2].join(" and ")
-            ),
+            &if address.ip().is_loopback() {
+                format!(
+                    "this server answers only on 127.0.0.1:{port} and localhost:{port}; over an ssh tunnel, use the \
+                     same port on both sides"
+                )
+            } else {
+                "this server answers only to its address: open the link it printed".to_string()
+            },
         );
     }
     let mut response = next.run(request).await;

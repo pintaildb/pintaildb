@@ -779,12 +779,14 @@ impl PyConnection {
     /// Serves the notebook web app on this connection's database, in the background, and opens it in the browser
     /// unless `open_browser` is false. `notebook` is the notebook file (`.pnb`) to show first, and `dir` the folder of
     /// notebooks. When `port` is taken, a free one is used. With `no_stop` the page can't stop the
-    /// notebook; with `stop_after`, as "2h", it stops when nobody has used it for that long. The notebook has
+    /// notebook; with `stop_after`, as "2h", it stops when nobody has used it for that long. `listen` is an address of
+    /// this computer for others to reach it by, unencrypted. The notebook has
     /// connections of its own: it sees the database's tables, not this connection's temporary ones or the objects
     /// given to `register`.
     // 8765: DEFAULT_PORT, as a literal so the signature Python sees shows it
     #[pyo3(signature = (
-        notebook = None, *, dir = None, port = 8765, open_browser = true, no_stop = false, stop_after = None
+        notebook = None, *, dir = None, port = 8765, open_browser = true, no_stop = false, stop_after = None,
+        listen = None
     ))]
     #[allow(clippy::too_many_arguments)] // the arguments of the Python method
     fn notebook(
@@ -796,10 +798,13 @@ impl PyConnection {
         open_browser: bool,
         no_stop: bool,
         stop_after: Option<String>,
+        listen: Option<String>,
     ) -> PyResult<Py<notebook::PyNotebook>> {
         let database = self.database(py)?;
-        let server = notebook::stop_after(stop_after.as_deref())
-            .and_then(|after| py.detach(|| Server::on(database, notebook, dir.as_deref(), port, no_stop, after)));
+        let server = notebook::stop_after(stop_after.as_deref()).and_then(|after| {
+            let ip = notebook::listen(listen.as_deref())?;
+            py.detach(|| Server::on(database, notebook, dir.as_deref(), ip, port, no_stop, after))
+        });
         notebook::started(py, server, open_browser)
     }
 

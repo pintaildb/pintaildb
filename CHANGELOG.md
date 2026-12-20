@@ -49,6 +49,10 @@
 
 ### Notebook
 
+- `pintaildb notebook --listen ADDRESS` lets other computers open the notebook, with no ssh tunnel: an address of this
+  computer, or `0.0.0.0` for all of them. The link's token is still needed, but nothing is encrypted, so it is for
+  networks you trust. In Python, `pintaildb.notebook(listen="10.0.0.2")` and `con.notebook(listen="10.0.0.2")`. Without
+  it, only this computer reaches the notebook, as before.
 - Started over ssh, `pintaildb notebook` prints the `ssh` command that opens it in the browser of the computer you
   connected from. The manual explains it under **Open a notebook that runs on another computer**.
 - The notebook's header says **Transaction open** while a transaction a cell began hasn't ended, with **Commit** and

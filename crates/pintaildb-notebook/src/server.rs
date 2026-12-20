@@ -4,6 +4,7 @@
 use crate::{App, Startup, idle, listen, new_token, open_browser, open_database, serve, shown_name, state};
 use pintaildb::{Database, Error, ErrorKind};
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -42,37 +43,41 @@ pub struct Server {
 
 impl Server {
     /// Opens what `files` name, as `pintaildb notebook FILES` does, and serves it. With `no_stop` the page can't stop
-    /// it; with `stop_after` it stops when nobody has used it for that long.
+    /// it; with `stop_after` it stops when nobody has used it for that long. `listen` is the address to listen on:
+    /// [`crate::LOCAL`], or one that other computers reach.
     pub fn open(
         files: &[PathBuf],
         dir: Option<&Path>,
         read_only: bool,
+        listen: IpAddr,
         port: u16,
         no_stop: bool,
         stop_after: Option<Duration>,
     ) -> pintaildb::Result<Server> {
         let startup = Startup::of(files, dir, None).map_err(invalid)?;
         let database = open_database(startup.database.as_deref(), read_only)?;
-        Self::start(Arc::new(database), &startup, port, no_stop, stop_after)
+        Self::start(Arc::new(database), &startup, listen, port, no_stop, stop_after)
     }
 
     /// Serves `database`, which the program has open, with `notebook` shown first. The notebook runs on connections
-    /// of its own, and keeps the database open until it stops. `no_stop` and `stop_after` are as for [`Server::open`].
+    /// of its own, and keeps the database open until it stops. The rest is as for [`Server::open`].
     pub fn on(
         database: Arc<Database>,
         notebook: Option<PathBuf>,
         dir: Option<&Path>,
+        listen: IpAddr,
         port: u16,
         no_stop: bool,
         stop_after: Option<Duration>,
     ) -> pintaildb::Result<Server> {
         let startup = Startup::of(notebook.as_slice(), dir, Some(&database)).map_err(invalid)?;
-        Self::start(database, &startup, port, no_stop, stop_after)
+        Self::start(database, &startup, listen, port, no_stop, stop_after)
     }
 
     fn start(
         database: Arc<Database>,
         startup: &Startup,
+        ip: IpAddr,
         port: u16,
         no_stop: bool,
         stop_after: Option<Duration>,
@@ -92,8 +97,8 @@ impl Server {
             .enable_all()
             .build()
             .map_err(io)?;
-        let listener = runtime.block_on(listen(port)).map_err(io)?;
-        let url = app.url(listener.local_addr().map_err(io)?);
+        let listener = runtime.block_on(listen(ip, port)).map_err(io)?;
+        let url = app.urls(listener.local_addr().map_err(io)?).swap_remove(0);
         let unused = idle::unused(app.clone());
         let ended = Arc::new(Ended::default());
         let (stopped, ends) = (stop.clone(), EndsWith(ended.clone()));

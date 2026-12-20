@@ -2,7 +2,7 @@
 
 PintailDB Notebook: a local web app in which SQL is written in cells and each cell's result is shown under it, as a
 scrolling grid, a chart or a column profile. `pintaildb notebook [FILE]` opens the database, serves the page (built
-into the binary) on 127.0.0.1 behind a random token, and opens the browser; notebooks are saved as `.pnb` JSON files
+into the binary) on 127.0.0.1 (or `--listen`'s address) behind a random token, and opens the browser; notebooks are saved as `.pnb` JSON files
 in one folder. The same code runs a notebook with no browser (`--run`) for scheduled reports and CI checks. The
 server uses `pintaildb` for the database, `pintaildb-parser`'s tokenizer for formatting SQL and reading `$name` inputs,
 and `pintaildb-common` for display widths; the page is Svelte 5 with CodeMirror 6, Apache Arrow and the FacetViz chart
@@ -71,10 +71,10 @@ browser. The file is written to diff well (`notebooks::to_file`): each source a 
 notebooks' changes cell by cell, and serves as git's diff driver for `.pnb` files.
 
 **The server is reachable only by the page that was given the token.** It listens on 127.0.0.1 (port 8765, or a free
-one), prints a URL with a 48-hex-digit token, and opens the browser there. The page takes the token out of the
+one; another address only with `--listen`), prints a URL with a 48-hex-digit token, and opens the browser there. The page takes the token out of the
 address bar and sends it as a bearer token on every `/api` request; the comparison takes the same time whatever the
 guess. Requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` on that port are refused, which stops another
-site from reaching the API through DNS rebinding, and every answer carries a content security policy that lets the
+site from reaching the API through DNS rebinding (with `--listen`, any IP address passes, as rebinding needs a name), and every answer carries a content security policy that lets the
 page load nothing from elsewhere. A download link can't send a header, so an export gets a ticket instead, good once
 and for two minutes.
 
@@ -157,7 +157,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/chart.rs` | Charts for a report made without a browser: the spec a cell saved or the page would suggest (`spec_of`), plotted from the rows `chart_sql` works out (`plot`, the page's rules), drawn as one SVG in the page's light colours (`svg`). |
 | `src/idle.rs` | `--stop-after`: when the notebook was last used (`Activity`), the wait for a server nobody uses (`unused`), and the time as written and in words. |
 | `src/history.rs` | The history of runs (`--history`): each run's folder with `run.json`, its report and a CSV snapshot of each result, compared with the run before; the oldest runs dropped past `--keep`. |
-| `src/remote.rs` | The `ssh` command printed to whoever starts the notebook over ssh, to open it on their own computer. |
+| `src/remote.rs` | Opening the notebook from another computer: the `ssh` command printed to whoever starts it over ssh, the addresses to print for `--listen`, and which `Host`s are answered. |
 | `src/schedule.rs` | `pintaildb notebook schedule DIR`: cron lines (`Cron`) read from the notebooks' `schedule`, the notebooks due run each minute as `--run --history` runs them. |
 | `src/webhook.rs` | The POST a failed (or recovered) run sends to `--webhook URL`, over http or https (rustls, the Mozilla roots), in 10 seconds. |
 | `src/headless.rs` | `pintaildb notebook FILE --run`: `main` runs the cells in order without a browser, exits 1 on the first failure, and writes a report with `report_html` or `report_markdown`; takes inputs from a JSON file (`--set-file`), writes the named cells' results with `COPY` to a folder (`--output`), and prints a JSON summary (`--json`, cells as `history::cell_entry` gives them). |
@@ -218,7 +218,7 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/profile.ts` | `profile`: a column's profile worked out from the rows the page holds. |
 | `web/src/report.ts` | `reportHtml` and `reportMarkdown`: the notebook as one offline HTML file or Markdown, from what the cells show. |
 | `web/src/markdown.ts` | `renderMarkdown`: Markdown to HTML with raw HTML and script links refused. |
-| `web/src/copy.ts` | `tsv` and `markdownTable`: a result's values as text to paste. |
+| `web/src/copy.ts` | `tsv` and `markdownTable`: a result's values as text to paste; `toClipboard`, also where the browser offers no clipboard. |
 | `web/src/theme.svelte.ts` | `theme` and `chooseTheme`: light, dark or the system's. |
 | `web/src/turns.ts` | `inTurn` and `busy`: runs, plans and downloads go to the connection one at a time, in order. |
 | `web/src/untitled.ts` | `loadUntitled` and `keepUntitled`: the cells of the Untitled notebook, kept by the server or the browser. |

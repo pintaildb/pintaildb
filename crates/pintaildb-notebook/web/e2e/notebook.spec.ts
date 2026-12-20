@@ -1972,3 +1972,20 @@ test('the Inputs panel makes an input, sets it within its range, and moves it be
   await expect(page.locator('aside.data')).toContainText('No inputs yet');
   await runIn(cell(page, 0), 'SELECT 1');
 });
+
+// at an address other than this computer's own, over HTTP, a browser has no navigator.clipboard (--listen)
+test('cells and tables copy where the browser offers no clipboard', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'clipboard', { get: () => undefined }));
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "SELECT 'one' AS a, 'two' AS b");
+  expect(await page.evaluate(() => navigator.clipboard === undefined)).toBe(true);
+  await first.getByRole('table').locator('.row').first().locator('.td').nth(1).click();
+  await page.keyboard.press('ControlOrMeta+c');
+  const editor = first.locator('.cm-content');
+  await expect(page.locator('textarea[aria-hidden]')).toHaveCount(0);
+  await editor.click();
+  await editor.press('ControlOrMeta+a');
+  await editor.press('ControlOrMeta+v');
+  await expect(editor).toHaveText('two');
+});

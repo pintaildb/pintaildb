@@ -1,7 +1,66 @@
-//! A notebook started over ssh: it answers only on the machine it runs on, so the command line says how to open it on
-//! the computer the user sits at.
+//! A notebook opened from another computer: over ssh, as it answers only on the machine it runs on unless told
+//! otherwise, or at an address given with `--listen`.
 
-use std::net::IpAddr;
+use axum::http::uri::Authority;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+
+/// Whether a server on `address` answers a request for `host`, its `Host` header. A page of another site that got the
+/// browser to send its own name here (DNS rebinding) is refused: a name it controls is neither this machine's loopback
+/// name nor an address.
+pub(crate) fn answers(address: SocketAddr, host: &str) -> bool {
+    if address.ip().is_loopback() {
+        let port = address.port();
+        return [
+            address.to_string(),
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+        ]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(host));
+    }
+    // on a network, the addresses and ports that lead here are the network's to say
+    let Ok(authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    let name = authority.host();
+    let bare = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name);
+    !host.contains('@') && (name.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok())
+}
+
+/// The addresses to reach a server by that listens on `ip`: that one, or for all of them (0.0.0.0) the one this ssh
+/// session came to and the one this machine reaches others from.
+pub(crate) fn addresses(ip: IpAddr) -> Vec<IpAddr> {
+    if !ip.is_unspecified() {
+        return vec![ip];
+    }
+    let ssh = std::env::var("SSH_CONNECTION").ok().and_then(|c| came_to(&c));
+    let mut found = Vec::new();
+    for address in [ssh, outgoing()].into_iter().flatten() {
+        let heard = address.is_ipv4() || ip.is_ipv6();
+        if heard && !address.is_loopback() && !found.contains(&address) {
+            found.push(address);
+        }
+    }
+    if found.is_empty() {
+        found.push(Ipv4Addr::LOCALHOST.into());
+    }
+    found
+}
+
+/// This machine's address in an ssh session, of what `SSH_CONNECTION` says.
+fn came_to(connection: &str) -> Option<IpAddr> {
+    let address = connection.split_whitespace().nth(2)?.parse::<IpAddr>().ok()?;
+    Some(address.to_canonical())
+}
+
+/// The address this machine uses towards other networks.
+fn outgoing() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // only picks the route: connecting a UDP socket sends nothing (192.0.2.1 is for documentation, nobody's)
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    Some(socket.local_addr().ok()?.ip()).filter(|ip| !ip.is_unspecified())
+}
 
 /// The `ssh` command that brings `port` to the computer the user connected from, when this runs in an ssh session.
 pub(crate) fn tunnel(port: u16) -> Option<String> {
@@ -38,6 +97,53 @@ fn command(connection: &str, user: Option<&str>, port: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_answers_to_its_own_names_only() {
+        let local = "127.0.0.1:8765".parse().unwrap();
+        for host in ["127.0.0.1:8765", "LocalHost:8765", "[::1]:8765"] {
+            assert!(answers(local, host), "{host}");
+        }
+        for host in ["", "localhost", "127.0.0.1:8766", "10.0.0.2:8765", "evil.example:8765"] {
+            assert!(!answers(local, host), "{host}");
+        }
+        for listens in ["10.0.0.2:8765", "0.0.0.0:8765", "[::]:8765"] {
+            let address = listens.parse().unwrap();
+            // the port can differ: a container's is mapped to another
+            for host in [
+                "10.0.0.2:8765",
+                "10.0.0.2:80",
+                "10.0.0.2",
+                "localhost:8765",
+                "[2001:db8::10]:8765",
+            ] {
+                assert!(answers(address, host), "{listens}: {host}");
+            }
+            for host in [
+                "",
+                "evil.example:8765",
+                "10.0.0.2.evil.example",
+                "x@10.0.0.2:8765",
+                "10.0.0.2:8765/x",
+                "[::1",
+            ] {
+                assert!(!answers(address, host), "{listens}: {host}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_addresses_to_open_are_ones_that_lead_here() {
+        let one: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(addresses(one), [one]);
+        let all = addresses(Ipv4Addr::UNSPECIFIED.into());
+        assert!(
+            !all.is_empty() && all.iter().all(|a| a.is_ipv4() && !a.is_unspecified()),
+            "{all:?}"
+        );
+        assert_eq!(came_to("192.0.2.7 51034 ::ffff:10.0.0.2 22"), Some(one));
+        assert_eq!(came_to("192.0.2.7 51034"), None);
+    }
 
     #[test]
     fn the_command_takes_the_address_the_user_connected_to() {

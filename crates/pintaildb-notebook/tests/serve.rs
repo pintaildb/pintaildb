@@ -2,7 +2,7 @@
 
 use pintaildb::Database;
 use pintaildb_notebook::server::Server;
-use pintaildb_notebook::{App, serve};
+use pintaildb_notebook::{App, LOCAL, serve};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -91,14 +91,14 @@ async fn other_hosts_are_refused() {
 fn a_background_server_lets_go_of_its_database() {
     let database = Arc::new(Database::open_in_memory().unwrap());
     let dir = std::env::temp_dir();
-    let server = Server::on(database.clone(), None, Some(&dir), 0, false, None).unwrap();
+    let server = Server::on(database.clone(), None, Some(&dir), LOCAL, 0, false, None).unwrap();
     assert!(server.url().starts_with("http://127.0.0.1:"));
     assert!(Arc::strong_count(&database) > 1);
     assert!(!server.wait(std::time::Duration::ZERO));
     server.stop();
     assert!(server.wait(std::time::Duration::from_secs(20)));
     assert_eq!(Arc::strong_count(&database), 1);
-    let refused = Server::on(database, Some("sales.db".into()), Some(&dir), 0, false, None);
+    let refused = Server::on(database, Some("sales.db".into()), Some(&dir), LOCAL, 0, false, None);
     assert!(refused.is_err_and(|e| e.to_string().contains("not a notebook")));
 }
 
@@ -109,6 +109,7 @@ fn the_page_stops_a_server_that_lets_it() {
         Arc::new(Database::open_in_memory().unwrap()),
         None,
         Some(&std::env::temp_dir()),
+        LOCAL,
         0,
         false,
         None,
@@ -158,7 +159,7 @@ fn a_server_nobody_uses_stops() {
     let start = || {
         let database = Arc::new(Database::open_in_memory().unwrap());
         // the page may not stop it, and it still ends by itself
-        Server::on(database, None, Some(&std::env::temp_dir()), 0, true, Some(after)).unwrap()
+        Server::on(database, None, Some(&std::env::temp_dir()), LOCAL, 0, true, Some(after)).unwrap()
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     for (attended, header) in [(true, ""), (false, "X-PintailDB-Unattended: 1\r\n")] {
@@ -227,4 +228,43 @@ fn over_ssh_it_prints_the_tunnel() {
         printed.last().unwrap().trim(),
         format!("ssh -N -L {port}:127.0.0.1:{port} ana@192.0.2.10")
     );
+}
+
+/// Told to listen on every address, it gives a link with one, answers there and to no other name, and still wants the
+/// token.
+#[test]
+fn a_server_on_the_network_answers_to_its_addresses() {
+    let start = |ip: &str| {
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        Server::on(
+            database,
+            None,
+            Some(&std::env::temp_dir()),
+            ip.parse().unwrap(),
+            0,
+            false,
+            None,
+        )
+    };
+    let server = start("0.0.0.0").unwrap();
+    let (host, token) = server
+        .url()
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once("/?token=")
+        .unwrap();
+    let address: SocketAddr = host.parse().unwrap();
+    assert!(!address.ip().is_unspecified());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // over the loopback address, as a firewall may keep this machine from its others
+    let to: SocketAddr = (LOCAL, address.port()).into();
+    let ask = |host: &str, token| runtime.block_on(get(to, "/api/info", host, token)).0;
+    assert_eq!(ask(host, Some(token)), 200);
+    assert_eq!(ask(host, None), 401);
+    assert_eq!(ask(&format!("evil.example:{}", address.port()), Some(token)), 403);
+    server.stop();
+    assert!(server.wait(std::time::Duration::from_secs(20)));
+    // an address of documentation, so no computer's
+    let refused = start("192.0.2.1");
+    assert!(refused.is_err_and(|e| e.to_string().contains("isn't an address of this computer")));
 }

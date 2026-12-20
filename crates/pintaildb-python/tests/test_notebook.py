@@ -100,6 +100,17 @@ def test_stop_after_is_read_and_passed_on(con):
             con.notebook(stop_after=wrong, **options)
 
 
+def test_listen_takes_an_address_of_this_computer(con):
+    options = {"port": 0, "open_browser": False}
+    with con.notebook(listen="0.0.0.0", **options) as notebook:
+        assert "0.0.0.0" not in notebook.url
+        assert info(notebook)["database"] == ":memory:"
+    with pytest.raises(pintaildb.InvalidInputException, match="not an IP address"):
+        con.notebook(listen="server.example", **options)
+    with pytest.raises(pintaildb.Error, match="isn't an address of this computer"):
+        pintaildb.notebook("a.db", listen="192.0.2.1", **options)
+
+
 def test_the_page_is_served_and_the_api_needs_the_token(con):
     with con.notebook(port=0, open_browser=False) as notebook:
         with urllib.request.urlopen(notebook.url, timeout=30) as page:

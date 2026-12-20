@@ -86,6 +86,7 @@ def notebook(
     read_only: bool = False,
     no_stop: bool = False,
     stop_after: Optional[str] = None,
+    listen: Optional[str] = None,
     connection: Optional[Connection] = None,
 ) -> Notebook:
     """Serves the notebook web app in the background, and opens it in the browser unless `open_browser` is false.
@@ -94,20 +95,25 @@ def notebook(
     opens the database it was saved with. With `connection`, the notebook runs on that connection's database, and
     `files` may only name a notebook. With neither, it runs on the default connection's database.
 
-    `dir` is the folder of notebooks, and `port` the port on 127.0.0.1 (a free one when it is taken). The notebook goes
+    `dir` is the folder of notebooks, and `port` the port (a free one when it is taken). The notebook goes
     on until `stop()`, the Stop in its page or the end of the program: end a script with `wait()` to keep it open until
     then, or until Ctrl+C. With `no_stop` its page can't stop it, for a notebook that others use too. With
     `stop_after`, as "45m", "2h" or "1d", it stops when nobody has used it for that long; a query that runs, and changes
     not yet committed, keep it going.
+
+    Only this computer reaches the notebook, unless `listen` is an address of it that others do, or "0.0.0.0" for all
+    of its addresses. Whoever has the link can then read and change the database and your files, and nothing is
+    encrypted: use it on a network you trust.
     """
     if files and connection is None:
-        return _open_notebook(files, dir, port, open_browser, read_only, no_stop, stop_after)
+        return _open_notebook(files, dir, port, open_browser, read_only, no_stop, stop_after, listen)
     if read_only:
         raise InvalidInputException("read_only is for a database file that notebook() opens, not for a connection")
     if len(files) > 1:
         raise InvalidInputException("With a connection, give at most one file: the notebook (.pnb)")
     return _connection(connection).notebook(
-        *files, dir=dir, port=port, open_browser=open_browser, no_stop=no_stop, stop_after=stop_after
+        *files, dir=dir, port=port, open_browser=open_browser, no_stop=no_stop, stop_after=stop_after,
+        listen=listen,
     )
 
 

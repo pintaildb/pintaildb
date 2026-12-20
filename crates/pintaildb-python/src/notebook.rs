@@ -7,6 +7,7 @@ use pintaildb_notebook::idle;
 use pintaildb_notebook::server::Server;
 use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -97,9 +98,19 @@ pub(crate) fn stop_after(text: Option<&str>) -> pintaildb::Result<Option<Duratio
         .map_err(|why| Error::new(ErrorKind::InvalidInput, format!("stop_after: {why}")))
 }
 
+/// Reads `listen`, the address to listen on; without one, only this computer reaches the notebook.
+pub(crate) fn listen(text: Option<&str>) -> pintaildb::Result<IpAddr> {
+    text.map_or(Ok(pintaildb_notebook::LOCAL), |text| {
+        text.parse().map_err(|_| {
+            let why = format!("listen: '{text}' is not an IP address, as 10.0.0.2 or 0.0.0.0");
+            Error::new(ErrorKind::InvalidInput, why)
+        })
+    })
+}
+
 /// Opens `files` (a database, a notebook, or both) as `pintaildb notebook FILES` does, and serves them.
 #[pyfunction]
-#[pyo3(signature = (files, dir, port, open_browser, read_only, no_stop, stop_after))]
+#[pyo3(signature = (files, dir, port, open_browser, read_only, no_stop, stop_after, listen))]
 #[allow(clippy::too_many_arguments)] // as `pintaildb.notebook` passes them
 pub fn open_notebook(
     py: Python<'_>,
@@ -110,9 +121,12 @@ pub fn open_notebook(
     read_only: bool,
     no_stop: bool,
     stop_after: Option<String>,
+    listen: Option<String>,
 ) -> PyResult<Py<PyNotebook>> {
-    let server = self::stop_after(stop_after.as_deref())
-        .and_then(|after| py.detach(|| Server::open(&files, dir.as_deref(), read_only, port, no_stop, after)));
+    let server = self::stop_after(stop_after.as_deref()).and_then(|after| {
+        let ip = self::listen(listen.as_deref())?;
+        py.detach(|| Server::open(&files, dir.as_deref(), read_only, ip, port, no_stop, after))
+    });
     started(py, server, open_browser)
 }
 
