@@ -598,8 +598,9 @@ which nobody else reads.
     read. While a query runs, the coordinator signs new ones every 5 minutes, with the credentials the session has
     then, and the files already open go on with them. A worker opens no remote file it has no URL for, and no error or
     log shows one. Users of `pintaildb-server` have no secrets since phase 848 (the user's decision of 2026-12-20,
-    `docs/OBJECT_STORAGE_DESIGN.md` §4.4), so what a server grants its workers is public files, by URLs without a
-    signature; an application that embeds the engine and has secrets signs them as above.
+    `docs/OBJECT_STORAGE_DESIGN.md` §4.4), so what a server grants its workers is the folders its
+    `[[remote_files]]` lists for the session's database (phase 850), by URLs signed with the server's keys, and public
+    files, by URLs without a signature; an application that embeds the engine and has secrets signs them as above.
   - **What is not granted** runs in the coordinator's process: Azure and Hugging Face, GCS with a bearer token, a customer's
     encryption key (`SSE_C_KEY`), and whatever needs the session's own headers, proxy, CA or web secret. A web file
     that needs none of these is read by its own URL. Azure can follow with SAS URLs.

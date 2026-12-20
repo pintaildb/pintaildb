@@ -246,9 +246,26 @@ its folder. While `external_access` is off, it lists only the database the clien
 
 #### Remote files in statements
 
-With `external_access = true`, statements can read remote files (`SELECT ... FROM 's3://...'`), but only those that
-everyone may read: they are read without credentials. Clients can't give any, and the sections above open the files of
-`[[databases]]` and nothing else. Over every protocol, the server refuses with `Permission Error: ... this database takes
+Statements can read private files on object storage (`SELECT ... FROM 's3://...'`) in the folders that you list, for the
+databases that you list. The server reads them with its own keys, those of the sections above:
+
+```toml
+[[remote_files]]
+paths = ["s3://reports/2026", "az://exports"]   # a bucket or a folder of one: all that is under it
+databases = ["sales"]                           # whose statements may read them
+```
+
+- There are none by default. Everyone who may open a listed database can read everything in its folders, so list the
+  narrowest folders, and give the server keys that can read no more than it needs.
+- The files can only be read: `COPY ... TO` there is refused (SQLSTATE 42501), even where the keys could write.
+- Users never see the keys, and what they set (`s3_endpoint`, `s3_region`, `http_proxy`, `redact_http_logs`) does not
+  count for these files. A path must start as it is listed: `s3a://reports/2026/x.csv` is not under `s3://reports/2026`.
+- It works with `external_access = false`, which is the safer choice: statements then read these folders and no other
+  file. It needs `allow_remote_paths = true`, the default.
+- A change needs a restart. Keys in a `credentials_file` can be replaced while the server runs, as above.
+
+With `external_access = true`, statements can read other remote files too, but only those that everyone may read: they
+are read without credentials. Clients can't give any. Over every protocol, the server refuses with `Permission Error: ... this database takes
 no credentials for remote files from its clients` (SQLSTATE 42501):
 
 - `CREATE SECRET` and `DROP SECRET`, temporary and persistent;
@@ -262,8 +279,8 @@ no credentials for remote files from its clients` (SQLSTATE 42501):
 Credentials of the server's machine are not used for statements, nor shown to them: secrets stored by
 `CREATE PERSISTENT SECRET`, the AWS and Azure credential chains, and `AWS_ACCESS_KEY_ID` and the like in the environment.
 A proxy in `HTTP_PROXY` is used, without its password being shown. Settings that say where files are, such as
-`s3_endpoint` and `s3_region`, still work. To serve private data, make it a remote database in `[[databases]]`, or load it
-into a local one.
+`s3_endpoint` and `s3_region`, still work. To serve private data, list its folder in `[[remote_files]]`, make it a remote
+database in `[[databases]]`, or load it into a local one.
 
 ### Users
 
@@ -389,7 +406,7 @@ From any other address the header is ignored, so a client can't name itself.
 This is experimental. A server can send its large queries to worker processes, on its own machine or on others:
 
 ```toml
-external_access = true          # queries may read files
+external_access = true          # queries may read files; not needed for those of [[remote_files]]
 
 [cluster]
 listen = "10.0.0.1:31338"       # where the workers register; default 127.0.0.1:31338
@@ -414,8 +431,9 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
 - **What they run.** Queries of Parquet, CSV and JSON files on S3 and web servers, and of local files when every worker
   is on the server's machine. A query that reads a table runs on the server. `EXPLAIN` shows which it is, and why.
 - **What they may read.** Workers have no credentials. The server gives them a URL for each file a query reads, with
-  the rights of the user's session and no more. As [users have no credentials](#remote-files-in-statements) on a server,
-  the remote files are those that everyone may read. Files on Azure, and those read through a proxy, are read by the
+  the rights of the user's session and no more. On a server these are the folders of
+  [`[[remote_files]]`](#remote-files-in-statements), by URLs signed with the server's keys that are good for one file and
+  15 minutes, and files that everyone may read. Files on Azure, and those read through a proxy, are read by the
   server.
 - **TLS.** `[cluster.tls]` is apart from the `[tls]` of the clients. Every process has a certificate, for TLS servers and
   clients, of a CA that signs for this cluster only: whoever has one, and the secret, is a member. Certificates are for
