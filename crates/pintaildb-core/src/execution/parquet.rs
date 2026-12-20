@@ -217,6 +217,14 @@ impl ParquetScanData {
         }
     }
 
+    /// The hive partition that gives the output column at `at`, and its type, also where the files have the column too.
+    pub fn hive_partition(&self, at: usize) -> Option<(&str, &LogicalType)> {
+        match self.known_column(at)? {
+            KnownColumn::Hive(key, ty) => Some((key, ty)),
+            KnownColumn::Filename => None,
+        }
+    }
+
     /// The virtual column that is the output column at `at`, if it is one.
     pub fn virtual_column_at(&self, at: usize) -> Option<crate::execution::multi_file::VirtualColumn> {
         let first = self.output_types().len() - self.extracts.len() - self.virtual_columns.len();

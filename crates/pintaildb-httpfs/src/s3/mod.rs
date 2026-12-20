@@ -164,6 +164,14 @@ fn region_redirect(response: &Response, params: &AuthParams) -> Option<String> {
     (!region.is_empty() && region != params.region).then_some(region)
 }
 
+/// Where a page of a listing starts: where the page that gave the token ended (the start for an empty one), or after a
+/// key.
+#[derive(Debug, Clone, Copy)]
+enum ListFrom<'a> {
+    Token(&'a str),
+    After(&'a str),
+}
+
 /// A client's requests of one S3 path: its parameters, which a region S3 names corrects for the requests after, and
 /// a refresh of its secret corrects after S3 refuses the credentials.
 #[derive(Debug)]
@@ -539,7 +547,7 @@ impl Requester {
         &self,
         url: &str,
         prefix: Option<&str>,
-        continuation_token: &str,
+        from: ListFrom<'_>,
         hierarchical: bool,
     ) -> std::result::Result<(xml::Listing, u32), (Error, Option<u16>)> {
         let key;
@@ -553,8 +561,10 @@ impl Requester {
             }
         };
         let mut query = vec![("encoding-type", "url"), ("list-type", "2"), ("prefix", prefix)];
-        if !continuation_token.is_empty() {
-            query.push(("continuation-token", continuation_token));
+        match from {
+            ListFrom::Token("") => {}
+            ListFrom::Token(token) => query.push(("continuation-token", token)),
+            ListFrom::After(key) => query.push(("start-after", key)),
         }
         if hierarchical {
             query.push(("delimiter", "/"));

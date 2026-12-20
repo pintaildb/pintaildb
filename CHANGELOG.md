@@ -64,6 +64,19 @@
 
 ### Object storage
 
+- Azure globs (`az://`, `azure://`, `abfss://`) are listed as the query needs files, as S3's are: a query with a `LIMIT`
+  may list only the first page. A filter on their partitions (`WHERE year = 2025`) leaves the other directories out of
+  the listing under the same conditions as for S3 (see the next entry). They were listed whole before the query started.
+- A filter on the partitions of an S3 glob (`WHERE year = 2025`) lists only the directories it allows, or skips over the
+  others' files, when the types of the partitions are known before every file is listed (see the entry on `LIMIT`
+  below), for example with `hive_types = {'year': 'INTEGER'}`. It listed the whole glob. `EXPLAIN` then shows how many
+  files are read, without how many there are in all. Files in the directories left out are not checked for other
+  partitions than the first file's.
+- `union_by_name = true` reads the columns of the files on all of the query's threads, and starts while an S3 glob is
+  still being listed. It read them one file after another.
+- A query with a `LIMIT` over a partitioned S3 glob lists only the pages it needs when the types of the partitions are
+  known: `hive_types` gives them, `hive_types_autocast = false`, or, with `hive_partitioning = true`, their values are
+  found to be text. A file whose partitions differ from the first one's is then an error only if the query comes to it.
 - `EXPLAIN ANALYZE` shows the requests a query sent over HTTP and to S3, R2 and Google Cloud Storage: how many of each
   method, retries included, and the bytes received and sent. The box appears from a connection's first such request on.
 - `SET azure_http_stats = true` makes `EXPLAIN ANALYZE` show how many requests the query sent to Azure, by method, and
@@ -180,6 +193,13 @@
 - A GROUP BY with many groups on several threads takes less time: the threads that put the groups together read what
   each thread summed where it is, rather than copies of it by partition. With the change above, TPC-DS Q78 at SF1 takes
   about 5% less time on 8 threads.
+- A scan without a filter of a table with fewer row groups than twice the threads takes less memory: each thread reads
+  its own part of a row group, where one decoded the whole group and kept it for the others. The parts start where the
+  segments of the longest strings do, so that their dictionaries are not decoded twice. Reading `ps_comment` of TPC-H
+  SF1 at 8 threads peaks at 67 MiB instead of 201, and `DISTINCT ON (ps_partkey) *` of `partsupp` at 137 MiB instead of
+  240 (the C++ baseline: 132), as fast or faster (phase 784).
+- `epoch_ms`, `epoch_us` and `epoch_ns` of dates and timestamps work on whole vectors instead of one value at a time, and
+  text of the form `YYYY-MM-DD HH:MM:SS` casts to a timestamp without going through the parser of all forms (phase 851).
 - Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
   both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
   again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
@@ -678,6 +698,11 @@
 
 ### Fixes
 
+- Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
+  `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
+  every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
+  were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
+  C++ (phase 824).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that

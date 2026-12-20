@@ -233,7 +233,22 @@ pub type SecretRefresher = std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result
 pub trait GlobFiles: Send {
     /// The next files found, in order; `None` once there are no more. A batch may be empty while more may come.
     fn next_files(&mut self) -> Result<Option<Vec<String>>>;
+
+    /// A glob that goes on from where this one is, without listing the directories that `wanted` is false for, where
+    /// it can; this one stays as it is. It may still give files of such directories. `None` where every file is listed
+    /// whatever is wanted.
+    fn pruned(&self, _wanted: &DirectoryFilter) -> Option<Box<dyn GlobFiles>> {
+        None
+    }
+
+    /// Whether [`GlobFiles::pruned`] has left out directories that were not listed, so that nobody knows their files.
+    fn left_out(&self) -> bool {
+        false
+    }
 }
+
+/// Whether files below a directory may be wanted, by its path as the glob gives the files', ending in `/`.
+pub type DirectoryFilter = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// [`GlobFiles`] of files found all at once.
 #[derive(Debug, Default)]

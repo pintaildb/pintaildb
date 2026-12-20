@@ -353,8 +353,10 @@ impl Binder<'_> {
             None => file_schema_of(&footers, &first, binary_as_string, int96_as, geoparquet)?,
         };
         if union_by_name && !empty {
-            for path in &files.all()?[1..] {
-                let (file_names, file_types) = file_schema_of(&footers, path, binary_as_string, int96_as, geoparquet)?;
+            let schemas = files.read_after_first(self.threads(), |path| {
+                file_schema_of(&footers, path, binary_as_string, int96_as, geoparquet)
+            })?;
+            for (file_names, file_types) in schemas {
                 for (column, ty) in file_names.iter().zip(&file_types) {
                     match names.iter().position(|n| n.eq_ignore_ascii_case(column)) {
                         Some(i) => types[i] = force_max_logical_type(&types[i], ty),
@@ -420,10 +422,8 @@ impl Binder<'_> {
         }
         let partitions = if empty {
             Vec::new()
-        } else if super::copy::hive_needs_all_files(&first, &hive_options) {
-            super::copy::hive_partition_columns(&files.all()?, &hive_options)?
         } else {
-            super::copy::hive_partition_columns(std::slice::from_ref(&first), &hive_options)?
+            super::copy::hive_partition_columns(&files, &hive_options)?
         };
         if bound_schema.is_some() && partitions.len() != hive_options.types.len() {
             return Err(binder_error(
@@ -1540,15 +1540,19 @@ impl Binder<'_> {
             .and_then(|n| u64::try_from(n).ok())
     }
 
+    /// `threads`, or 1 without a session.
+    pub(super) fn threads(&self) -> usize {
+        self.i64_setting("threads")
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(1)
+            .max(1)
+    }
+
     /// `ScanReadAhead::Create`'s settings: `read_ahead_depth`, `async_threads` (`GetSystemMaxAsyncThreads` where it
     /// isn't set), `threads` and `debug_file_descriptor_limit`.
     fn read_ahead_config(&self) -> crate::execution::scan_read_ahead::ReadAheadConfig {
         use crate::execution::scan_read_ahead::{ReadAheadConfig, default_async_threads};
-        let threads = self
-            .i64_setting("threads")
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(1)
-            .max(1);
+        let threads = self.threads();
         let async_threads = self
             .i64_setting("async_threads")
             .and_then(|n| usize::try_from(n).ok())
