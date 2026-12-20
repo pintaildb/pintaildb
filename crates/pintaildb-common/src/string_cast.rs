@@ -3,7 +3,10 @@
 
 use crate::fmt_float::format_finite;
 pub use crate::fmt_float::{FloatFormat, FloatSpec, format_hex_float, format_with_spec};
-use crate::types::{Date, Timestamp};
+use crate::types::{
+    Date, MICROS_PER_HOUR, NANOS_PER_DAY, NANOS_PER_MICRO, Time, TimeTz, Timestamp, time_ns_to_string,
+    timestamp_ns_to_string, timestamp_to_string,
+};
 
 /// Formats a DOUBLE like `pintaildb_fmt::format("{}", value)`: fixed notation when the decimal exponent
 /// is in `-4..16` (with `.0` for integral values), otherwise scientific notation with a signed,
@@ -103,6 +106,38 @@ pub fn append_integer(out: &mut Vec<u8>, value: i64) {
     append_padded(out, value.unsigned_abs(), 1);
 }
 
+/// Writes an unsigned integer, as its `Display` gives it, at the start of `out`, and gives its length.
+#[inline]
+pub fn write_unsigned(out: &mut [u8; 20], value: u64) -> usize {
+    write_digits(out, 0, value)
+}
+
+/// Writes an integer, as its `Display` gives it, at the start of `out`, and gives its length.
+#[inline]
+pub fn write_integer(out: &mut [u8; 20], value: i64) -> usize {
+    // the next number overwrites the sign of one that has none
+    out[0] = b'-';
+    write_digits(out, usize::from(value < 0), value.unsigned_abs())
+}
+
+/// Writes the digits of `value` from `start` on, and gives where they end.
+#[inline]
+fn write_digits(out: &mut [u8], start: usize, mut value: u64) -> usize {
+    let end = start + value.checked_ilog10().unwrap_or(0) as usize + 1;
+    let mut at = end;
+    while value >= 100 {
+        at -= 2;
+        out[at..at + 2].copy_from_slice(&DIGIT_PAIRS[(value % 100) as usize]);
+        value /= 100;
+    }
+    if value >= 10 {
+        out[at - 2..at].copy_from_slice(&DIGIT_PAIRS[value as usize]);
+    } else {
+        out[at - 1] = b'0' + value as u8;
+    }
+    end
+}
+
 /// Appends what [`format_double`] gives.
 pub fn append_double(out: &mut Vec<u8>, value: f64) {
     if !append_short_double(out, value) {
@@ -142,55 +177,271 @@ fn append_fraction(out: &mut Vec<u8>, mut digits: u64, mut width: usize) {
 
 /// Appends what [`format_decimal`] gives.
 pub fn append_decimal(out: &mut Vec<u8>, value: i128, width: u8, scale: u8) {
-    let Ok(magnitude) = u64::try_from(value.unsigned_abs()) else {
-        return out.extend_from_slice(format_decimal(value, width, scale).as_bytes());
-    };
-    let Some(power) = 10u64.checked_pow(u32::from(scale)) else {
-        return out.extend_from_slice(format_decimal(value, width, scale).as_bytes());
-    };
-    if value < 0 {
-        out.push(b'-');
+    match i64::try_from(value) {
+        Ok(value) if scale <= 18 => {
+            let mut text = [0; 24];
+            let length = write_decimal(&mut text, value, width, scale);
+            out.extend_from_slice(&text[..length]);
+        }
+        _ => out.extend_from_slice(format_decimal(value, width, scale).as_bytes()),
     }
+}
+
+/// Writes what [`format_decimal`] gives, for a scale of at most 18, at the start of `out`, and gives its length.
+#[inline]
+pub fn write_decimal(out: &mut [u8; 24], value: i64, width: u8, scale: u8) -> usize {
+    out[0] = b'-';
+    let start = usize::from(value < 0);
+    let magnitude = value.unsigned_abs();
     if scale == 0 {
-        return append_padded(out, magnitude, 1);
+        return write_digits(out, start, magnitude);
     }
-    if width > scale {
-        append_padded(out, magnitude / power, 1);
+    let power = POWERS[usize::from(scale)];
+    let (whole, mut decimals) = (magnitude / power, magnitude % power);
+    let point = if width > scale {
+        write_digits(out, start, whole)
+    } else {
+        start
+    };
+    out[point] = b'.';
+    let end = point + 1 + usize::from(scale);
+    let mut at = end;
+    while at >= point + 3 {
+        at -= 2;
+        put_pair(out, at, (decimals % 100) as u32);
+        decimals /= 100;
     }
-    out.push(b'.');
-    append_padded(out, magnitude % power, usize::from(scale));
+    if at > point + 1 {
+        out[at - 1] = b'0' + decimals as u8;
+    }
+    end
+}
+
+/// The powers of ten of the scales of a DECIMAL of at most 18 digits.
+const POWERS: [u64; 19] = {
+    let mut powers = [1; 19];
+    let mut i = 1;
+    while i < powers.len() {
+        powers[i] = powers[i - 1] * 10;
+        i += 1;
+    }
+    powers
+};
+
+/// Writes the two digits of `value`, below 100, at `at`.
+#[inline(always)]
+fn put_pair(out: &mut [u8], at: usize, value: u32) {
+    out[at..at + 2].copy_from_slice(&DIGIT_PAIRS[value as usize]);
+}
+
+/// Room for the text of any date, time or timestamp, with an offset.
+pub type TimeText = [u8; 48];
+
+/// Writes `text`, which another function made, from `at` on, and gives where it ends.
+#[cold]
+fn write_text(out: &mut TimeText, at: usize, text: &str) -> usize {
+    let end = at + text.len();
+    out[at..end].copy_from_slice(text.as_bytes());
+    end
+}
+
+/// Writes a DATE, as its `Display` gives it, at the start of `out`, and gives its length.
+#[inline]
+pub fn write_date(out: &mut TimeText, date: Date) -> usize {
+    // 0001-01-01 to 9999-12-31; the others, and the infinities, are not four digits of a year, or have a suffix
+    if !(-719_162..=2_932_896).contains(&date.0) {
+        return write_text(out, 0, &date.to_string());
+    }
+    // [`Date::to_ymd`] of a day after the year 0, in 32 bits
+    let day = (date.0 + 719_468) as u32;
+    let era = day / 146_097;
+    let day = day % 146_097;
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year + era * 400 + u32::from(month <= 2);
+    put_pair(out, 0, year / 100);
+    put_pair(out, 2, year % 100);
+    out[4] = b'-';
+    put_pair(out, 5, month);
+    out[7] = b'-';
+    put_pair(out, 8, day);
+    10
+}
+
+/// Writes a time of day from `at` on, with `extra_nanos` (below 1000) after its microseconds, and gives where it ends.
+#[inline]
+pub fn write_time(out: &mut TimeText, at: usize, time: Time, extra_nanos: i64) -> usize {
+    // no time of day: what a file or an extension may hold, whose hours are not two digits
+    if !(0..100 * MICROS_PER_HOUR).contains(&time.0) || extra_nanos < 0 {
+        let text = match extra_nanos {
+            0 => time.to_string(),
+            extra => time_ns_to_string(time.0 * NANOS_PER_MICRO + extra),
+        };
+        return write_text(out, at, &text);
+    }
+    let (seconds, micros) = ((time.0 / 1_000_000) as u32, (time.0 % 1_000_000) as u32);
+    put_pair(out, at, seconds / 3600);
+    out[at + 2] = b':';
+    put_pair(out, at + 3, seconds / 60 % 60);
+    out[at + 5] = b':';
+    put_pair(out, at + 6, seconds % 60);
+    let mut end = at + 8;
+    if micros == 0 && extra_nanos == 0 {
+        return end;
+    }
+    out[end] = b'.';
+    put_pair(out, end + 1, micros / 10_000);
+    put_pair(out, end + 3, micros / 100 % 100);
+    put_pair(out, end + 5, micros % 100);
+    end += 7;
+    if extra_nanos != 0 {
+        out[end] = b'0' + (extra_nanos / 100) as u8;
+        put_pair(out, end + 1, (extra_nanos % 100) as u32);
+        end += 3;
+    }
+    // some digit is not a zero
+    while out[end - 1] == b'0' {
+        end -= 1;
+    }
+    end
+}
+
+/// Writes a TIMESTAMP, as its `Display` gives it, at the start of `out`, and gives its length.
+#[inline]
+pub fn write_timestamp(out: &mut TimeText, timestamp: Timestamp) -> usize {
+    if timestamp.0.unsigned_abs() == i64::MAX as u64 {
+        return write_text(out, 0, &timestamp.to_string());
+    }
+    let length = write_date(out, timestamp.date());
+    out[length] = b' ';
+    write_time(out, length + 1, timestamp.time(), 0)
+}
+
+/// Writes what [`timestamp_ns_to_string`] gives of a TIMESTAMP_NS at the start of `out`, and gives its length.
+#[inline]
+pub fn write_timestamp_ns(out: &mut TimeText, nanos: i64) -> usize {
+    if nanos.unsigned_abs() == i64::MAX as u64 {
+        return write_text(out, 0, &timestamp_ns_to_string(nanos, false));
+    }
+    let length = write_date(out, Date(nanos.div_euclid(NANOS_PER_DAY) as i32));
+    out[length] = b' ';
+    let nanos = nanos.rem_euclid(NANOS_PER_DAY);
+    write_time(out, length + 1, Time(nanos / NANOS_PER_MICRO), nanos % NANOS_PER_MICRO)
+}
+
+/// Writes a TIME WITH TIME ZONE, as its `Display` gives it, at the start of `out`, and gives its length.
+#[inline]
+pub fn write_time_tz(out: &mut TimeText, time: TimeTz) -> usize {
+    if time.offset().unsigned_abs() >= 360_000 {
+        return write_text(out, 0, &time.to_string());
+    }
+    let end = write_time(out, 0, time.time(), 0);
+    write_utc_offset(out, end, time.offset())
+}
+
+/// Writes an offset in seconds as `±HH[:MM[:SS]]` from `at` on, and gives where it ends.
+#[inline]
+fn write_utc_offset(out: &mut TimeText, at: usize, offset: i32) -> usize {
+    out[at] = if offset < 0 { b'-' } else { b'+' };
+    let seconds = offset.unsigned_abs();
+    put_pair(out, at + 1, seconds / 3600);
+    let (minutes, seconds) = (seconds / 60 % 60, seconds % 60);
+    if minutes == 0 && seconds == 0 {
+        return at + 3;
+    }
+    out[at + 3] = b':';
+    put_pair(out, at + 4, minutes);
+    if seconds == 0 {
+        return at + 6;
+    }
+    out[at + 6] = b':';
+    put_pair(out, at + 7, seconds);
+    at + 9
+}
+
+/// Writes what [`timestamp_to_string`] gives of a TIMESTAMP WITH TIME ZONE in `zone`, which is the current one
+/// ([`crate::timezone::current`]), at the start of `out`, and gives its length.
+pub fn write_timestamp_tz(out: &mut TimeText, micros: i64, zone: Option<&crate::timezone::Zone>) -> usize {
+    let infinite = |micros: i64| micros.unsigned_abs() == i64::MAX as u64;
+    // the infinities, and another calendar than the Gregorian one
+    if infinite(micros) || zone.is_some_and(|zone| crate::timezone::calendar_fields(zone, micros).is_some()) {
+        return write_text(out, 0, &timestamp_to_string(micros, true));
+    }
+    let offset = zone.map_or(0, |zone| zone.offset_at(micros));
+    match micros.checked_add(i64::from(offset) * crate::types::MICROS_PER_SEC) {
+        Some(local) if !infinite(local) => {
+            let end = write_timestamp(out, Timestamp(local));
+            write_utc_offset(out, end, offset)
+        }
+        // a local time past those there are
+        _ => write_text(out, 0, &timestamp_to_string(micros, true)),
+    }
 }
 
 /// Appends a DATE, as its `Display` gives it.
 pub fn append_date(out: &mut Vec<u8>, date: Date) {
-    let (year, month, day) = date.to_ymd();
-    if !(1..=9999).contains(&year) {
-        // (also the infinities, which are far out)
-        return out.extend_from_slice(date.to_string().as_bytes());
-    }
-    append_padded(out, year as u64, 4);
-    out.push(b'-');
-    append_padded(out, month as u64, 2);
-    out.push(b'-');
-    append_padded(out, day as u64, 2);
+    let mut text: TimeText = [0; 48];
+    let length = write_date(&mut text, date);
+    out.extend_from_slice(&text[..length]);
 }
 
 /// Appends a TIMESTAMP, as its `Display` gives it.
 pub fn append_timestamp(out: &mut Vec<u8>, timestamp: Timestamp) {
-    if timestamp.0.unsigned_abs() == i64::MAX as u64 {
-        return out.extend_from_slice(timestamp.to_string().as_bytes());
+    let mut text: TimeText = [0; 48];
+    let length = write_timestamp(&mut text, timestamp);
+    out.extend_from_slice(&text[..length]);
+}
+
+/// Appends what [`format_float`] gives.
+pub fn append_float(out: &mut Vec<u8>, value: f32) {
+    // A number of at most 4 decimals and 6 digits in all: no other decimal of so few digits reads as the same FLOAT, so
+    // its digits are the shortest there are.
+    const SCALE: f64 = 10_000.0;
+    let magnitude = f64::from(value.abs());
+    let scaled = (magnitude * SCALE).round();
+    if scaled < 1e6 && (scaled / SCALE) as f32 == value.abs() {
+        append_short_double(out, (scaled / SCALE).copysign(f64::from(value)));
+    } else {
+        out.extend_from_slice(format_float(value).as_bytes());
     }
-    append_date(out, timestamp.date());
-    out.push(b' ');
-    let (hours, minutes, seconds, micros) = timestamp.time().to_hms();
-    append_padded(out, hours as u64, 2);
-    out.push(b':');
-    append_padded(out, minutes as u64, 2);
-    out.push(b':');
-    append_padded(out, seconds as u64, 2);
-    if micros != 0 {
-        out.push(b'.');
-        append_fraction(out, micros as u64, 6);
+}
+
+/// Appends a HUGEINT, as its `Display` gives it.
+pub fn append_hugeint(out: &mut Vec<u8>, value: i128) {
+    if value < 0 {
+        out.push(b'-');
+    }
+    append_uhugeint(out, value.unsigned_abs());
+}
+
+/// Appends a UHUGEINT, as its `Display` gives it.
+pub fn append_uhugeint(out: &mut Vec<u8>, value: u128) {
+    const PART: u128 = 10u128.pow(19);
+    match u64::try_from(value) {
+        Ok(value) => append_padded(out, value, 1),
+        Err(_) => {
+            append_uhugeint(out, value / PART);
+            append_padded(out, (value % PART) as u64, 19);
+        }
+    }
+}
+
+/// Writes what [`crate::types::uuid_to_string`] gives.
+pub fn write_uuid(out: &mut [u8; 36], stored: i128) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = ((stored as u128) ^ (1 << 127)).to_be_bytes();
+    let mut at = 0;
+    for (i, byte) in bytes.into_iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out[at] = b'-';
+            at += 1;
+        }
+        out[at] = HEX[usize::from(byte >> 4)];
+        out[at + 1] = HEX[usize::from(byte & 15)];
+        at += 2;
     }
 }
 
@@ -228,16 +479,22 @@ pub fn escape_nested_string(text: &str, struct_key: bool) -> String {
 /// Renders a BLOB (`Blob::ToString`): printable ASCII as-is, everything else (including `\`,
 /// `'` and `"`) as `\xHH`.
 pub fn format_blob(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len());
+    append_blob(&mut out, bytes);
+    String::from_utf8(out).expect("the text of a BLOB is ASCII")
+}
+
+/// Appends what [`format_blob`] gives.
+pub fn append_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &b in bytes {
         let regular = (32..=126).contains(&b) && b != b'\\' && b != b'\'' && b != b'"';
         if regular {
-            out.push(b as char);
+            out.push(b);
         } else {
-            out.push_str(&format!("\\x{b:02X}"));
+            out.extend_from_slice(&[b'\\', b'x', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -380,6 +637,133 @@ mod tests {
             assert_eq!(format_double(value), *expected, "{bits:#x}");
             assert_eq!(format_double(-value), format!("-{expected}"), "{bits:#x}");
         }
+    }
+
+    /// Integers around every power of ten, and the ends of their types, are written as their `Display` gives them.
+    #[test]
+    fn written_integers_are_those_displayed() {
+        let powers = (0..20).map(|power| 10u64.pow(power));
+        let around = powers.flat_map(|power| [power - 1, power, power + 1, power + power / 8]);
+        // one array for all, as a vector's are written
+        let mut out = [0u8; 20];
+        for value in around.chain([u64::MAX, u64::MAX - 1, i64::MAX as u64, i64::MIN as u64]) {
+            let length = write_unsigned(&mut out, value);
+            assert_eq!(out[..length], *value.to_string().as_bytes());
+            for value in [value as i64, (value as i64).wrapping_neg()] {
+                let length = write_integer(&mut out, value);
+                assert_eq!(out[..length], *value.to_string().as_bytes());
+            }
+        }
+    }
+
+    /// Every FLOAT of up to 4 decimals and 6 digits, and others at random, with either sign.
+    #[test]
+    fn appended_floats_are_those_formatted() {
+        let float = |value: f32| {
+            for value in [value, -value] {
+                assert_eq!(
+                    appended(|out| append_float(out, value)),
+                    format_float(value),
+                    "{value:e}"
+                );
+            }
+        };
+        for scaled in (0..1_000_100u32).step_by(if cfg!(miri) { 30_011 } else { 1 }) {
+            float((f64::from(scaled) / 10_000.0) as f32);
+        }
+        let mut seed = 11u32;
+        for _ in 0..if cfg!(miri) { 50 } else { 200_000 } {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            float(f32::from_bits(seed));
+            float((seed >> (seed % 32)) as f32 / 10f32.powi((seed % 7) as i32));
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::MAX, f32::MIN_POSITIVE, 1e16, 1e-4, 1e-5] {
+            float(value);
+        }
+    }
+
+    #[test]
+    fn appended_wide_integers_and_uuids_are_those_formatted() {
+        for power in 0..=38 {
+            let power = 10u128.pow(power);
+            for value in [power - 1, power, power + 1, power.wrapping_mul(7), u128::MAX - power] {
+                assert_eq!(appended(|out| append_uhugeint(out, value)), value.to_string());
+                let signed = value as i128;
+                for value in [signed, signed.wrapping_neg()] {
+                    assert_eq!(appended(|out| append_hugeint(out, value)), value.to_string());
+                    let mut uuid = [0; 36];
+                    write_uuid(&mut uuid, value);
+                    assert_eq!(uuid, crate::types::uuid_to_string(value).as_bytes());
+                }
+            }
+        }
+        for value in [i128::MIN, i128::MAX] {
+            assert_eq!(appended(|out| append_hugeint(out, value)), value.to_string());
+        }
+    }
+
+    #[test]
+    fn appended_times_of_every_kind_are_those_formatted() {
+        // no times of day, which a file may hold
+        for time in [-1, i64::MIN, i64::MAX, 100 * MICROS_PER_HOUR, 100 * MICROS_PER_HOUR - 1].map(Time) {
+            assert_eq!(written(|out| write_time(out, 0, time, 0)), time.to_string());
+        }
+        for nanos in [-1i64, i64::MIN, i64::MAX] {
+            let (time, extra) = (Time(nanos / NANOS_PER_MICRO), nanos % NANOS_PER_MICRO);
+            assert_eq!(written(|out| write_time(out, 0, time, extra)), time_ns_to_string(nanos));
+        }
+        for time in [0, u64::MAX].map(TimeTz) {
+            assert_eq!(written(|out| write_time_tz(out, time)), time.to_string());
+        }
+        for seconds in [0, 1, 59, 60, 3_599, 3_600, 86_399] {
+            for micros in [0, 1, 10, 500_000, 999_999] {
+                let time = Time(seconds * 1_000_000 + micros);
+                assert_eq!(written(|out| write_time(out, 0, time, 0)), time.to_string());
+                for extra in [0, 1, 10, 120, 999] {
+                    let text = time_ns_to_string(time.0 * 1000 + extra);
+                    assert_eq!(written(|out| write_time(out, 0, time, extra)), text);
+                    for day in [0, -1, 20_000, -90_000, 100_000] {
+                        let nanos = day * NANOS_PER_DAY + time.0 * 1000 + extra;
+                        let text = timestamp_ns_to_string(nanos, false);
+                        assert_eq!(written(|out| write_timestamp_ns(out, nanos)), text);
+                    }
+                }
+                for offset in [0, 1, -1, 60, -5_400, 19_800, TimeTz::MAX_OFFSET, -TimeTz::MAX_OFFSET] {
+                    let time = TimeTz::new(time, offset);
+                    assert_eq!(written(|out| write_time_tz(out, time)), time.to_string());
+                }
+            }
+        }
+        for nanos in [i64::MAX, -i64::MAX, i64::MAX - 1, i64::MIN + 2] {
+            let text = timestamp_ns_to_string(nanos, false);
+            assert_eq!(written(|out| write_timestamp_ns(out, nanos)), text);
+        }
+        // a zone's rules are unpacked by zstd, which Miri cannot run
+        let names: &[&str] = if cfg!(miri) {
+            &[]
+        } else {
+            &["UTC", "Asia/Kolkata", "America/New_York"]
+        };
+        let zones = names.iter().map(|name| Some(crate::timezone::find_zone(name).unwrap()));
+        for zone in zones.chain([None]) {
+            crate::timezone::with_zone(zone.clone(), || {
+                let days = (-800_000..3_000_000).step_by(if cfg!(miri) { 900_007 } else { 977 });
+                let instants = days.map(|day: i64| day * 86_400_000_000 + day * 977_123 % 86_400_000_000);
+                for micros in instants.chain([0, -1, i64::MAX, -i64::MAX, i64::MAX - 1, i64::MIN + 2]) {
+                    let text = timestamp_to_string(micros, true);
+                    assert_eq!(written(|out| write_timestamp_tz(out, micros, zone.as_deref())), text);
+                }
+            });
+        }
+    }
+
+    fn written(write: impl FnOnce(&mut TimeText) -> usize) -> String {
+        // what an earlier row left is not part of the text
+        let mut out = [b'x'; 48];
+        let length = write(&mut out);
+        String::from_utf8(out[..length].to_vec()).unwrap()
     }
 
     fn appended(append: impl FnOnce(&mut Vec<u8>)) -> String {

@@ -7034,7 +7034,11 @@ impl ClientContext {
         };
         let bound = binder.bind(bind_target)?;
         let modifies = !matches!(statement, Statement::Select(_));
-        let plan = optimize(bound.plan, self.optimizer_options());
+        let options = OptimizerOptions {
+            delete_keeps_columns: true,
+            ..self.optimizer_options()
+        };
+        let plan = optimize(bound.plan, options);
         pintaildb_core::optimizer::join_order::take_error()?;
         let databases: Vec<(String, Arc<pintaildb_core::catalog::Catalog>)> = std::iter::once(self.db.clone())
             .chain(std::iter::once(self.home.clone()))
@@ -7263,9 +7267,11 @@ impl ClientContext {
             .replace(['\'', ' '], "")
             .contains("operator_casing=upper");
         let analyze = explain_type == ExplainType::Analyze;
-        let ([logical, logical_optimized, physical], _, _) = self.explain_trees(statement, analyze)?;
-        let logical = explain::render(&logical, format, upper);
-        let logical_optimized = explain::render(&logical_optimized, format, upper);
+        // a query that runs keeps the plan it ran, so that it is planned, and its files are opened, once
+        let mut planned = match statement {
+            Statement::Select(_) if analyze && dml_cte::split(statement).is_none() => None,
+            _ => Some(self.explain_trees(statement, analyze)?.0),
+        };
         let physical = if explain_type == ExplainType::Analyze {
             // what the joins gave the scans is known once the statement ran
             pintaildb_core::execution::join_filter::start_recording();
@@ -7276,7 +7282,14 @@ impl ClientContext {
             let recorded = pintaildb_core::execution::join_filter::take_recorded();
             ran?;
             // the plan that ran, where the statement planned one; else the one planned to show
-            let mut physical = self.analyzed.take().unwrap_or(physical);
+            let mut physical = match (self.analyzed.take(), planned.take()) {
+                (Some(analyzed), _) => analyzed,
+                (None, Some([_, _, physical])) => physical,
+                (None, None) => {
+                    let [_, _, physical] = self.explain_trees(statement, analyze)?.0;
+                    physical
+                }
+            };
             explain::add_dynamic_filters(&mut physical, &mut recorded.into_iter());
             // without a FORMAT of its own, EXPLAIN ANALYZE prints the profile as `enable_profiling` would
             let profiling = self.setting_text("enable_profiling").to_ascii_lowercase();
@@ -7311,14 +7324,17 @@ impl ClientContext {
                 None => explain::render(&physical, format, upper),
             }
         } else {
-            explain::render(&physical, format, upper)
+            String::new()
         };
-        let rows: Vec<(&str, String)> = if explain_type == ExplainType::Analyze {
+        let rows: Vec<(&str, String)> = if analyze {
             vec![("analyzed_plan", physical)]
         } else {
+            let [logical, logical_optimized, physical] = planned
+                .expect("only what is analyzed is planned later")
+                .map(|tree| explain::render(&tree, format, upper));
             match self.setting_text("explain_output").to_uppercase().as_str() {
                 "ALL" => vec![
-                    ("logical_plan", logical.clone()),
+                    ("logical_plan", logical),
                     ("logical_opt", logical_optimized),
                     ("physical_plan", physical),
                 ],

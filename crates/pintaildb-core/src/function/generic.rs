@@ -9,6 +9,7 @@
 //! They run row by row over values.
 
 use super::bit_functions::{bit_length, strict_rows};
+use super::cast::{CastMode, cast_vector};
 use super::combine_types::normalize_type;
 use super::dates::{bind_date_function, is_date_function};
 use super::lists::{bind_list_function, is_list_function};
@@ -22,8 +23,8 @@ use pintaildb_common::hash::{combine_hash, hash_vector};
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector};
-use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector, VectorType};
+use pintaildb_common::{Error, ErrorKind, Result, executor};
 
 fn binder_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Binder, message)
@@ -265,24 +266,60 @@ fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
+/// `LengthPropagateStats`: `function`, if it is `length` of a VARCHAR, for strings that are all ASCII: it gives their
+/// bytes ([`strlen`]), which their headers hold, in place of counting characters. Its name and types stay, and so does
+/// what EXPLAIN shows. `None` of any other function.
+pub(crate) fn length_of_ascii(function: &ScalarFunction) -> Option<ScalarFunction> {
+    let of_varchar = matches!(function.arguments.as_slice(), [argument] if argument.id() == LogicalTypeId::Varchar);
+    (of_varchar && function.bound.is_none() && std::ptr::fn_addr_eq(function.function, value_length as ScalarCallback))
+        .then(|| {
+            let mut ascii = function.clone();
+            ascii.function = strlen;
+            ascii
+        })
+}
+
+/// Whether `function` is what [`length_of_ascii`] gives.
+pub(crate) fn is_length_of_ascii(function: &ScalarFunction) -> bool {
+    matches!(
+        function.name.as_str(),
+        "length" | "len" | "array_length" | "char_length" | "character_length"
+    ) && std::ptr::fn_addr_eq(function.function, strlen as ScalarCallback)
+}
+
+/// The rows of `columns` that a function reading them by row has to work out: one where they are all constants, whose
+/// result is one too.
+fn rows_of(args: &DataChunk) -> (usize, bool) {
+    let constant = args.columns().iter().all(|c| c.vector_type() == VectorType::Constant);
+    (if constant { 1 } else { args.len() }, constant)
+}
+
+/// `ConcatFunction`: the texts of the arguments one after another, a NULL as none.
 fn concat(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let is_blob = result.logical_type().id() == LogicalTypeId::Blob;
-    row_wise(args, result, |row| {
-        let mut out = Vec::new();
-        for value in row.iter().filter(|v| !v.is_null()) {
-            match value.data() {
-                ValueData::Bytes(bytes) if is_blob || value.logical_type().id() == LogicalTypeId::Varchar => {
-                    out.extend_from_slice(bytes)
-                }
-                _ => out.extend_from_slice(value.try_to_string()?.as_bytes()),
+    let (rows, constant) = rows_of(args);
+    let mut texts = Vec::with_capacity(args.column_count());
+    for column in args.columns() {
+        if column.logical_type().id() == LogicalTypeId::Varchar {
+            texts.push(column.to_unified(rows));
+        } else {
+            let mut text = Vector::new(LogicalType::VARCHAR, rows.max(1));
+            cast_vector(column, &mut text, rows, CastMode::Strict)?;
+            texts.push(text.to_unified(rows));
+        }
+    }
+    result.prepare_flat(rows.max(1));
+    result.write_strs(rows, |row, out| {
+        for text in &texts {
+            if text.is_valid(row) {
+                out.extend_from_slice(text.str_at(row));
             }
         }
-        Ok(if is_blob {
-            Value::blob(out)
-        } else {
-            Value::varchar(String::from_utf8_lossy(&out).into_owned())
-        })
-    })
+        true
+    });
+    if constant {
+        result.set_constant();
+    }
+    Ok(())
 }
 
 /// `error`: fails with the given message.
@@ -292,22 +329,61 @@ fn error_function(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
+/// `ConcatWSFunction`: the texts of the arguments after the first, and those in its lists, with the first between them;
+/// NULLs are left out, and only a NULL separator makes a NULL.
 fn concat_ws(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    row_wise(args, result, |row| {
-        if row[0].is_null() {
-            return Ok(Value::null(LogicalType::VARCHAR));
+    enum Part {
+        Text(UnifiedFormat),
+        /// the lists of VARCHAR and their elements
+        Lists(UnifiedFormat, UnifiedFormat),
+    }
+    let (rows, constant) = rows_of(args);
+    let separators = args.column(0).to_unified(rows);
+    let parts: Vec<Part> = args.columns()[1..]
+        .iter()
+        .map(|column| {
+            if column.logical_type().id() != LogicalTypeId::List {
+                return Part::Text(column.to_unified(rows));
+            }
+            let mut lists = column.clone();
+            lists.flatten(rows);
+            let elements = lists.list_child().to_unified(lists.list_size());
+            Part::Lists(lists.to_unified(rows), elements)
+        })
+        .collect();
+    result.prepare_flat(rows.max(1));
+    result.write_strs(rows, |row, out| {
+        if !separators.is_valid(row) {
+            return false;
         }
-        let parts = row[1..]
-            .iter()
-            .flat_map(|v| match v.data() {
-                ValueData::List(items) => items.as_slice(),
-                _ => std::slice::from_ref(v),
-            })
-            .filter(|v| !v.is_null())
-            .map(Value::try_to_string)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Value::varchar(parts.join(&text_of(&row[0]))))
-    })
+        let separator = separators.str_at(row);
+        let mut first = true;
+        let mut add = |text: &[u8]| {
+            if !std::mem::take(&mut first) {
+                out.extend_from_slice(separator);
+            }
+            out.extend_from_slice(text);
+        };
+        for part in &parts {
+            match part {
+                Part::Text(texts) if texts.is_valid(row) => add(texts.str_at(row)),
+                Part::Lists(lists, elements) if lists.is_valid(row) => {
+                    let list = lists.data::<ListEntry>()[lists.sel.get(row)];
+                    for element in list.offset as usize..(list.offset + list.length) as usize {
+                        if elements.is_valid(element) {
+                            add(elements.str_at(element));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    });
+    if constant {
+        result.set_constant();
+    }
+    Ok(())
 }
 
 /// `ListConcatFunction`: `list_concat` skips NULLs.
@@ -1670,18 +1746,14 @@ fn octet_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// `-interval`.
 fn interval_negate(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    strict_rows(args, result, |row| {
-        let ValueData::Interval(v) = row[0].data() else {
-            unreachable!("an INTERVAL");
-        };
-        let negated = (v.months.checked_neg(), v.days.checked_neg(), v.micros.checked_neg());
-        let (Some(months), Some(days), Some(micros)) = negated else {
-            return Err(Error::new(
+    executor::unary_fallible(args.column(0), result, args.len(), |v: Interval| {
+        match (v.months.checked_neg(), v.days.checked_neg(), v.micros.checked_neg()) {
+            (Some(months), Some(days), Some(micros)) => Ok(Some(Interval::new(months, days, micros))),
+            _ => Err(Error::new(
                 ErrorKind::OutOfRange,
                 format!("Overflow in negation of interval - interval value {v} is out of range"),
-            ));
-        };
-        Ok(Value::interval(Interval::new(months, days, micros)))
+            )),
+        }
     })
 }
 
@@ -1699,7 +1771,7 @@ fn doubles(args: &DataChunk, result: &Vector) -> bool {
 
 fn trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if doubles(args, result) {
-        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::trunc);
+        executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::trunc);
         return Ok(());
     }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).trunc())))
@@ -1707,7 +1779,7 @@ fn trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn floor(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if doubles(args, result) {
-        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::floor);
+        executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::floor);
         return Ok(());
     }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).floor())))
@@ -1715,7 +1787,7 @@ fn floor(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn ceil(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if doubles(args, result) {
-        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::ceil);
+        executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::ceil);
         return Ok(());
     }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).ceil())))
@@ -1723,7 +1795,7 @@ fn ceil(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 fn round(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if doubles(args, result) {
-        pintaildb_common::executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::round);
+        executor::unary::<f64, f64>(args.column(0), result, args.len(), f64::round);
         return Ok(());
     }
     strict_rows(args, result, |row| Ok(Value::double(double_of(&row[0]).round())))
@@ -1977,37 +2049,46 @@ fn sign(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// `to_years` and the like, for a unit of `months`, `days` or `micros`.
 fn to_interval(args: &DataChunk, result: &mut Vector, months: i64, days: i64, micros: i64, unit: &str) -> Result<()> {
-    strict_rows(args, result, |row| {
-        // `To*Operator`: "Interval value <n> <unit> out of range"
-        let interval_out_of_range = || {
-            Error::new(
-                ErrorKind::OutOfRange,
-                format!(
-                    "Interval value {} {unit} out of range",
-                    row[0].try_to_string().unwrap_or_default()
-                ),
-            )
-        };
-        let number = |factor: i64| -> Result<i64> {
-            match row[0].data() {
-                ValueData::Double(v) => {
-                    let scaled = (v * factor as f64).round();
-                    if scaled.is_finite() && scaled.abs() < i64::MAX as f64 {
-                        Ok(scaled as i64)
-                    } else {
-                        Err(interval_out_of_range())
-                    }
-                }
-                _ => {
-                    let value = row[0].as_i128().expect("an integer argument") * factor as i128;
-                    i64::try_from(value).map_err(|_| interval_out_of_range())
-                }
-            }
-        };
-        let (m, d, us) = (number(months)?, number(days)?, number(micros)?);
-        let narrow = |v: i64| i32::try_from(v).map_err(|_| interval_out_of_range());
-        Ok(Value::interval(Interval::new(narrow(m)?, narrow(d)?, us)))
-    })
+    // `To*Operator`: "Interval value <n> <unit> out of range"
+    let failed = |number: Value| {
+        let number = number.try_to_string().unwrap_or_default();
+        Error::new(
+            ErrorKind::OutOfRange,
+            format!("Interval value {number} {unit} out of range"),
+        )
+    };
+    let of_whole = |number: i64| {
+        Some(Interval {
+            months: i32::try_from(number.checked_mul(months)?).ok()?,
+            days: i32::try_from(number.checked_mul(days)?).ok()?,
+            micros: number.checked_mul(micros)?,
+        })
+    };
+    let input = args.column(0);
+    match input.logical_type().id() {
+        LogicalTypeId::Double => executor::unary_fallible(input, result, args.len(), |number: f64| {
+            let scaled = |factor: i64| {
+                let scaled = (number * factor as f64).round();
+                (scaled.is_finite() && scaled.abs() < i64::MAX as f64).then_some(scaled as i64)
+            };
+            let interval = || {
+                Some(Interval {
+                    months: i32::try_from(scaled(months)?).ok()?,
+                    days: i32::try_from(scaled(days)?).ok()?,
+                    micros: scaled(micros)?,
+                })
+            };
+            interval().map(Some).ok_or_else(|| failed(Value::double(number)))
+        }),
+        LogicalTypeId::Integer => executor::unary_fallible(input, result, args.len(), |number: i32| {
+            of_whole(i64::from(number))
+                .map(Some)
+                .ok_or_else(|| failed(Value::integer(number)))
+        }),
+        _ => executor::unary_fallible(input, result, args.len(), |number: i64| {
+            of_whole(number).map(Some).ok_or_else(|| failed(Value::bigint(number)))
+        }),
+    }
 }
 
 macro_rules! interval_function {

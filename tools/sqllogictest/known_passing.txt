@@ -2015,6 +2015,7 @@ test/sql/copy/parquet/attach_parquet.test
 test/sql/copy/parquet/auto_glob_directory.test
 test/sql/copy/parquet/aws2.test
 test/sql/copy/parquet/aws_kinesis.test
+test/sql/copy/parquet/bloom_filter_coalesced_reads.test
 test/sql/copy/parquet/bloom_filter_decimal.test
 test/sql/copy/parquet/bloom_filter_fallback.test
 test/sql/copy/parquet/bloom_filter_fallback_options.test
