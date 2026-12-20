@@ -28,10 +28,10 @@
   whether a file that only another database's secrets may read exists, and the names and types of its columns; of a CSV
   file without a header that can be its first line. Running the statement used the user's own access, and gave no rows.
   Affected are servers with `external_access = true` (not the default) whose connections have secrets or keys of their
-  own, and applications that prepare statements of several databases, or with different credentials, on one thread. Until
-  the upgrade, set `external_access = false` on such a server; an application can run any statement, such as `SELECT 1`,
-  on the connection just before it prepares there, on the same thread. A prepared statement now uses its own connection's
-  settings and credentials. Preparing `SELECT * FROM 's3://...'` also no longer fails now and then on a busy server.
+  own, and applications that prepare statements of several databases, or with different credentials, on one thread:
+  upgrade them. Until then, set `external_access = false` on such a server. A prepared statement now uses its own
+  connection's settings and credentials. Preparing `SELECT * FROM 's3://...'` also no longer fails now and then on a
+  busy server.
 - A statement that can't be prepared and returns rows, sent over Postgres' extended protocol as most drivers do, now
   fails with the reason. Before, the client got rows without their columns ("DataRow field count does not match the
   number of columns"). Such an error, also of a statement with parameters, now aborts an open transaction as Postgres
