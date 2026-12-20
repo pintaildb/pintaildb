@@ -404,7 +404,7 @@ fn queries_at_once_after_a_change() {
         run_all(&db, &[warm.to_string()]);
         for round in 0..rounds {
             let (value, row) = (1000 + round, round % 1000);
-            let change = match round % 4 {
+            let change = match round % 6 {
                 0 => format!("INSERT INTO t SELECT -1, {value}, 'z{value}' FROM range(30)"),
                 1 => {
                     format!("BEGIN; UPDATE t SET v = {value}, s = 'z{value}' WHERE i >= 0 AND i % 1000 = {row}; COMMIT")
@@ -413,7 +413,16 @@ fn queries_at_once_after_a_change() {
                     "DELETE FROM t WHERE i = {row} + 2000; UPDATE t SET v = {value}, s = 'z{value}' WHERE i >= 0 AND \
                      i % 1000 = {row} + 1"
                 ),
-                _ => format!("UPDATE t SET v = {value}, s = 'z{value}' WHERE i >= 0 AND i % 1000 = {row}"),
+                3 => format!("UPDATE t SET v = {value}, s = 'z{value}' WHERE i >= 0 AND i % 1000 = {row}"),
+                4 => format!(
+                    "UPDATE t SET v = {value}, s = 'z{value}' WHERE i >= 0 AND i % 1000 = {row}; \
+                     ALTER TABLE t ALTER v TYPE {}",
+                    if round % 12 == 4 { "BIGINT" } else { "INTEGER" }
+                ),
+                _ => format!(
+                    "ALTER TABLE t ADD COLUMN extra INTEGER DEFAULT 3; UPDATE t SET v = {value}, s = 'z{value}' \
+                     WHERE i >= 0 AND i % 1000 = {row}; ALTER TABLE t DROP COLUMN extra"
+                ),
             };
             run_all(&db, &[change]);
             let ask = |connection: &mut ClientContext| {
@@ -450,5 +459,51 @@ fn queries_at_once_after_a_change() {
                 assert_eq!(found, &expected, "{name}, round {round}");
             }
         }
+    }
+}
+
+/// A query that is interrupted while it works out what is known of the rows an UPDATE changed leaves nothing behind
+/// that hides them from the next.
+#[test]
+fn interrupted_after_a_change() {
+    let in_file = DatabaseInstance::open_file(&file("interrupted"), false).unwrap();
+    for (name, db) in [("in memory", DatabaseInstance::new()), ("in a file", in_file)] {
+        let setup = "CREATE TABLE t AS SELECT range::INTEGER AS i, (range % 1000)::INTEGER AS v FROM range(60000)";
+        run_all(
+            &db,
+            &[SETTINGS.to_string(), setup.to_string(), "CHECKPOINT".to_string()],
+        );
+        run_all(&db, &["SELECT count(*) FROM t WHERE v = 1".to_string()]);
+        let mut interrupted = 0;
+        for round in 0..80_u64 {
+            let value = 1000 + round;
+            run_all(&db, &[format!("UPDATE t SET v = {value} WHERE i % 3 = {}", round % 3)]);
+            let sql = format!("SELECT count(*) FROM t WHERE v = {value}");
+            let mut connection = ClientContext::new(db.clone());
+            let handle = connection.interrupt_handle();
+            let done = AtomicBool::new(false);
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // at another moment of the query each time, and again in case that was before it started
+                    std::thread::sleep(Duration::from_micros(round * 100));
+                    while !done.load(Ordering::SeqCst) {
+                        handle.interrupt();
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                });
+                let result = connection.query(&sql);
+                done.store(true, Ordering::SeqCst);
+                result
+            });
+            match result {
+                Ok(result) => assert_eq!(result.value(0, 0).try_to_string().unwrap(), "20000"),
+                Err(error) => {
+                    assert_eq!(error.kind, ErrorKind::Interrupt, "{error}");
+                    interrupted += 1;
+                }
+            }
+            assert_eq!(texts(&db, &sql), ["20000"], "{name}, round {round}");
+        }
+        assert!(interrupted > 0, "{name}: no query was interrupted");
     }
 }
