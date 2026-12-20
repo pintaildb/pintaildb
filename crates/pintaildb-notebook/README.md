@@ -84,6 +84,11 @@ else wrote) and thins them out; a delete is a move to the trash there. Both are 
 `.pintaildb-notebook/` in the notebook folder. A version that can't be kept doesn't stop a save, but it does stop a
 restore, and a notebook that can't go to the trash isn't deleted.
 
+**A session starts again without its kernel.** `Kernel::restart` makes the new connection first, so a failure changes
+nothing, then stops the running query, refuses the runs that waited, closes every result and hands the connection to
+the kernel thread, where the old one closes. `App::setup` (the file search path) runs on the new one too. Results go on
+being numbered, so a page never reads another's rows by an old id.
+
 **The page can stop its own server, never a shared one.** `POST /api/stop` rings what `serve_until` waits for, as a
 signal does: the kernel's queries are interrupted and the requests begun get 5 seconds to end. The route is in
 `router` only. `user_routes`, which a shared server uses, doesn't have it, as there it would end everyone's work, and
@@ -219,6 +224,7 @@ The Rust and web sources, their tests, and the build files.
 | `web/e2e/server.ts` | Starts `pintaildb-notebook` on an in-memory database with a fresh folder and hands its URL with the token to the tests. |
 | `web/e2e/helpers.ts` | Helpers the browser tests share, such as forgetting the Untitled notebook so a test starts as a first visit. |
 | `web/e2e/notebook.spec.ts` | The notebook from the browser: run, scroll, stop, save, explore, chart, export. |
+| `web/e2e/restart.spec.ts` | Restarting the session from the page, and running all in the new one. |
 | `web/e2e/stop.spec.ts` | Stopping the server from the page: asked first, the latest edit saved, not offered with `--no-stop`. |
 | `web/e2e/versions.spec.ts` | Earlier versions compared and restored, and the trash. |
 | `web/e2e/a11y.spec.ts` | Accessibility: axe finds no WCAG 2.1 A/AA problems on the notebook's views, in light and in dark. |

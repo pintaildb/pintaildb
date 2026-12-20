@@ -241,6 +241,8 @@ impl Startup {
 pub struct App {
     database: Arc<Database>,
     kernel: Kernel,
+    /// what every session of the kernel starts with, also after a restart
+    setup: Option<String>,
     /// the name the page shows: the file name, or `:memory:`
     name: String,
     /// the database file, made absolute; `None` in memory
@@ -276,6 +278,7 @@ impl App {
         Ok(App {
             database,
             kernel,
+            setup: None,
             name: name.into(),
             database_file,
             token: token.into(),
@@ -314,7 +317,9 @@ impl App {
         let root = self.folder.root().display().to_string().replace('\'', "''");
         let set = format!("SET file_search_path = '{root}'");
         // a shared server's databases may keep their configuration locked: nothing to tell its log then
-        if explore::run_to_end(&self.kernel, &set).is_err() && self.shared.is_none() {
+        if explore::run_to_end(&self.kernel, &set).is_ok() {
+            self.setup = Some(set);
+        } else if self.shared.is_none() {
             eprintln!("Relative file names will be looked for in the current folder only.");
         }
         Ok(self)
@@ -583,6 +588,7 @@ fn api_routes() -> Router<Arc<App>> {
         .route("/results/{id}", get(next_page))
         .route("/results/{id}", delete(close_result))
         .route("/cancel", post(cancel))
+        .route("/restart", post(restart))
         .route("/notebooks", get(list_notebooks))
         .route(
             "/notebooks/{*path}",
@@ -1750,7 +1756,14 @@ async fn cancel(State(app): State<Arc<App>>, body: axum::body::Bytes) -> StatusC
     StatusCode::NO_CONTENT
 }
 
-/// The answer to a kernel job that failed (or, never used, one that didn't). `sql` is the cell's SQL the error is
+/// `POST /api/restart`: the notebook's session starts again ([`Kernel::restart`]): settings, temporary tables, the named
+/// cells' views and an open transaction are gone, the database stays. What runs or waits ends with an `INTERRUPT` error.
+async fn restart(State(app): State<Arc<App>>) -> Response {
+    let done = tokio::task::spawn_blocking(move || app.kernel.restart(&app.database, app.setup.as_deref())).await;
+    failure_response(done, None)
+}
+
+/// The answer to a kernel job that failed (or one that didn't). `sql` is the cell's SQL the error is
 /// to be placed in; `None` when the job ran other SQL (a page, or the cell's statement wrapped in EXPLAIN or COPY).
 fn failure_response(done: Result<Result<(), Failure>, tokio::task::JoinError>, sql: Option<&str>) -> Response {
     match done {

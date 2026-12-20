@@ -149,6 +149,12 @@ export async function info(): Promise<Info> {
   return response.json();
 }
 
+/** Starts the notebook's session again: what the cells set up is gone, the database stays. */
+export async function restartSession(): Promise<void> {
+  const response = await send('/restart', { method: 'POST' });
+  if (!response.ok) throw await failure(response);
+}
+
 /** Stops the notebook server, for every page open on it. */
 export async function stopServer(): Promise<void> {
   const response = await send('/stop', { method: 'POST' });
