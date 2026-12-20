@@ -415,8 +415,19 @@ fn in_lists_filter_each_split_of_a_scan() {
     for (sql, broadcasts) in [
         (format!("SELECT count(*), sum(id) FROM t WHERE {list}"), 0),
         (format!("SELECT count(*), sum(id) FROM t WHERE {brands} AND {list}"), 0),
-        // the marker is NULL where the brand is, and everywhere but at a match where the list has a NULL
+        // NULL where the brand is, and everywhere but at a match where the list has a NULL
         (format!("SELECT {brands} AS m, count(*) FROM t GROUP BY m"), 0),
+        // a list whose result is a value, NULL too
+        (
+            "SELECT nullif(a.size + b.size, 4) IN (3, 1, 15, 9, 26, 7) AS m, count(*) \
+             FROM t a JOIN t b ON a.supplier = b.id GROUP BY m"
+                .to_string(),
+            1,
+        ),
+        (
+            "SELECT nullif(size % 40, 4) IN (3, 1, 15, 9, 26, 7) AS m, count(*) FROM t GROUP BY m".to_string(),
+            0,
+        ),
         (
             "SELECT brand NOT IN ('Brand#3', 'Brand#1', NULL, 'Brand#15', 'Brand#9', 'x') AS m, count(*) \
              FROM t GROUP BY m"
@@ -478,7 +489,9 @@ fn in_lists_filter_each_split_of_a_scan() {
             with_forced_partitions(Some(3), || rows(&mut connection, &format!("EXPLAIN ANALYZE {sql}")))
         });
         let plan = plan.concat().join("\n");
-        assert!(plan.contains("MARK") && plan.contains("Splits: 3"), "{sql}:\n{plan}");
+        assert!(plan.contains("Splits: 3"), "{sql}:\n{plan}");
+        // a list in a SELECT list stays an expression
+        assert!(plan.contains("MARK") || !sql.contains("WHERE"), "{sql}:\n{plan}");
         assert_eq!(plan.matches("Broadcast").count(), broadcasts, "{sql}:\n{plan}");
     }
     // where the rows are needed in one place the scan is read whole, in its order, as under any other filter
