@@ -56,6 +56,10 @@
   list and again for `EXPLAIN ANALYZE`, where it took two for each value looked up. A filter that uses a file's page
   index sends no request for the header of each page it reads: on a file of 11 MB that was about 400. `strlen` of a
   column, `parquet_metadata`, `parquet_schema` and `parquet_file_metadata` no longer ask for the footer again.
+- The bloom filters of a column that are next to each other in a remote Parquet file are read together, as C++ reads
+  them, divided among the threads of the query: with one thread, a lookup in a file of 10 row groups sends 2 requests,
+  not 11. `parquet_page_index` reads the page index with one request. With `enable_external_file_cache = false`, a long
+  footer is read once, and `EXPLAIN ANALYZE` of a query plans it, and opens its files, once.
 - With `validate_external_file_cache = 'NO_VALIDATION'`, a remote file whose blocks are in the external file cache
   is not opened at all, as in C++: reading it again sends no HEAD and no GET. Its size and modification time are
   those it was cached at, and a change on the server is not seen until the blocks leave the cache.
@@ -258,7 +262,8 @@
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
   more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged
-  (phase 734).
+  (phase 734). Rows that come in the order of their group are left alone: they were never looked up, and stay in runs
+  that are put together without a hash (phase 834).
 - A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
   table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
   the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a

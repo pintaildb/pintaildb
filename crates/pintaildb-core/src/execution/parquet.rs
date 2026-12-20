@@ -479,7 +479,7 @@ fn open_builder_on(input: &PrefetchFile, path: &str) -> Result<ParquetRecordBatc
     // a footer the crate can't parse, but C++ can: see `lenient_metadata`
     let builder = builder.or_else(|error| {
         use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-        let Some(metadata) = lenient_metadata(path, None) else {
+        let Some(metadata) = lenient_metadata(input, None) else {
             return Err(error);
         };
         let metadata =
@@ -1852,6 +1852,7 @@ fn row_groups_to_scan(
     input: &PrefetchFile,
     path: &str,
     only: Option<usize>,
+    gap: u64,
 ) -> Option<Vec<usize>> {
     // the join filters whose build side is done (`DynamicFilter` of a join), which `prune` leaves out as they have no
     // keys when the scan is planned: checked apart, by the bounds of the row group alone
@@ -1884,126 +1885,127 @@ fn row_groups_to_scan(
     let element_leaves: Vec<Option<(usize, LogicalType)>> = (0..scan.names.len())
         .map(|column| element_leaf(scan, metadata, column, path))
         .collect();
-    let normalized = normalized_interval_blooms(metadata);
+    // whether the statistics of the row group leave rows of it that may pass
+    let statistics_keep = |index: &usize, group: &parquet::file::metadata::RowGroupMetaData| -> bool {
+        // `ColumnReader::Stats` of a VARIANT column in the row group, which the paths of it filtered on have
+        // bounds by; each worked out once
+        let variant_stats = std::cell::RefCell::new(HashMap::new());
+        let variant = |column: usize| -> Option<crate::catalog::ColumnStatistics> {
+            let is_variant = scan
+                .types
+                .get(column)
+                .is_some_and(|ty| ty.id() == LogicalTypeId::Variant)
+                && column < scan.names.len()
+                && scan.schema.is_none()
+                && !scan
+                    .hive_overrides
+                    .iter()
+                    .any(|(_, key)| key.eq_ignore_ascii_case(&scan.names[column]));
+            if !is_variant {
+                return None;
+            }
+            variant_stats
+                .borrow_mut()
+                .entry(column)
+                .or_insert_with(|| variant_stats::variant_statistics(metadata, &scan.names[column], Some(*index)))
+                .clone()
+        };
+        let zone = |at: usize| -> Option<crate::catalog::ColumnZone> {
+            if scan.is_file_row_number(at) {
+                let rows = group.num_rows().max(0) as u64;
+                if rows == 0 {
+                    return None;
+                }
+                let first = starts[*index];
+                return Some(crate::catalog::ColumnZone {
+                    min: Some(Value::bigint(first as i64)),
+                    max: Some(Value::bigint((first + rows - 1) as i64)),
+                    ..Default::default()
+                });
+            }
+            if let Some((leaf, element)) = element_leaves.get(at).and_then(Option::as_ref) {
+                // `TransformColumnStatistics` of a LIST or MAP: unknown validity, the elements' statistics
+                let elements = group_zone(metadata, group, *leaf, element, scan.page_pruning.can_have_nan)?;
+                return (!elements.unknown).then(|| crate::catalog::ColumnZone {
+                    has_null: true,
+                    elements: Some(Box::new(elements)),
+                    ..Default::default()
+                });
+            }
+            if let Some(leaf) = leaves.get(at) {
+                let zone = group_zone(
+                    metadata,
+                    group,
+                    (*leaf)?,
+                    &scan.types[at],
+                    scan.page_pruning.can_have_nan,
+                )?;
+                return (!zone.unknown).then_some(zone);
+            }
+            // `RowGroupColumnReader`: the statistics of `file_row_group_number` are the row group's number
+            let value = match scan.virtual_column_at(at) {
+                Some(crate::execution::multi_file::VirtualColumn::FileRowGroupNumber) => Value::ubigint(*index as u64),
+                _ => scan.known_value(at, path)?,
+            };
+            Some(crate::catalog::ColumnZone {
+                has_null: value.is_null(),
+                min: (!value.is_null()).then(|| value.clone()),
+                max: (!value.is_null()).then_some(value),
+                unknown: false,
+                ..Default::default()
+            })
+        };
+        if joins
+            .iter()
+            .any(|join| crate::execution::zone_map::never_true(&zone, join))
+        {
+            return false;
+        }
+        let Some(filter) = filter else {
+            return true;
+        };
+        // a filter on one floating point column that may hold NaN: its bounds and NaN are ruled out apart
+        let floats_ruled_out = page_index::column_filters(filter).into_iter().any(|(column, exprs)| {
+            let Some(Some(leaf)) = leaves.get(column) else {
+                return false;
+            };
+            let Some((bounds, nans)) = float_domains(
+                metadata,
+                group,
+                *leaf,
+                &scan.types[column],
+                scan.page_pruning.can_have_nan,
+            ) else {
+                return false;
+            };
+            let ruled_out = |zone: &crate::catalog::ColumnZone| {
+                let zone_of = |at: usize| (at == column).then(|| zone.clone());
+                exprs
+                    .iter()
+                    .any(|expr| crate::execution::zone_map::never_true(&zone_of, expr))
+            };
+            ruled_out(&bounds) && ruled_out(&nans)
+        });
+        !floats_ruled_out && !crate::execution::zone_map::never_true_with_variants(&zone, &variant, filter)
+    };
+    let blooms = BloomChecks {
+        scan,
+        metadata,
+        leaves: &leaves,
+        elements: &element_leaves,
+        file: input,
+        normalized: normalized_interval_blooms(metadata),
+        verdicts: scan.footers.blooms(path),
+        gap,
+        statistics_keep: &|index| statistics_keep(&index, metadata.row_group(index)),
+    };
     let selected = metadata
         .row_groups()
         .iter()
         .enumerate()
         .filter(|(index, _)| only.is_none_or(|only| *index == only))
         .filter(|(index, group)| {
-            // `ColumnReader::Stats` of a VARIANT column in the row group, which the paths of it filtered on have
-            // bounds by; each worked out once
-            let variant_stats = std::cell::RefCell::new(HashMap::new());
-            let variant = |column: usize| -> Option<crate::catalog::ColumnStatistics> {
-                let is_variant = scan
-                    .types
-                    .get(column)
-                    .is_some_and(|ty| ty.id() == LogicalTypeId::Variant)
-                    && column < scan.names.len()
-                    && scan.schema.is_none()
-                    && !scan
-                        .hive_overrides
-                        .iter()
-                        .any(|(_, key)| key.eq_ignore_ascii_case(&scan.names[column]));
-                if !is_variant {
-                    return None;
-                }
-                variant_stats
-                    .borrow_mut()
-                    .entry(column)
-                    .or_insert_with(|| variant_stats::variant_statistics(metadata, &scan.names[column], Some(*index)))
-                    .clone()
-            };
-            let zone = |at: usize| -> Option<crate::catalog::ColumnZone> {
-                if scan.is_file_row_number(at) {
-                    let rows = group.num_rows().max(0) as u64;
-                    if rows == 0 {
-                        return None;
-                    }
-                    let first = starts[*index];
-                    return Some(crate::catalog::ColumnZone {
-                        min: Some(Value::bigint(first as i64)),
-                        max: Some(Value::bigint((first + rows - 1) as i64)),
-                        ..Default::default()
-                    });
-                }
-                if let Some((leaf, element)) = element_leaves.get(at).and_then(Option::as_ref) {
-                    // `TransformColumnStatistics` of a LIST or MAP: unknown validity, the elements' statistics
-                    let elements = group_zone(metadata, group, *leaf, element, scan.page_pruning.can_have_nan)?;
-                    return (!elements.unknown).then(|| crate::catalog::ColumnZone {
-                        has_null: true,
-                        elements: Some(Box::new(elements)),
-                        ..Default::default()
-                    });
-                }
-                if let Some(leaf) = leaves.get(at) {
-                    let zone = group_zone(
-                        metadata,
-                        group,
-                        (*leaf)?,
-                        &scan.types[at],
-                        scan.page_pruning.can_have_nan,
-                    )?;
-                    return (!zone.unknown).then_some(zone);
-                }
-                // `RowGroupColumnReader`: the statistics of `file_row_group_number` are the row group's number
-                let value = match scan.virtual_column_at(at) {
-                    Some(crate::execution::multi_file::VirtualColumn::FileRowGroupNumber) => {
-                        Value::ubigint(*index as u64)
-                    }
-                    _ => scan.known_value(at, path)?,
-                };
-                Some(crate::catalog::ColumnZone {
-                    has_null: value.is_null(),
-                    min: (!value.is_null()).then(|| value.clone()),
-                    max: (!value.is_null()).then_some(value),
-                    unknown: false,
-                    ..Default::default()
-                })
-            };
-            if joins
-                .iter()
-                .any(|join| crate::execution::zone_map::never_true(&zone, join))
-            {
-                return false;
-            }
-            let Some(filter) = filter else {
-                return true;
-            };
-            // a filter on one floating point column that may hold NaN: its bounds and NaN are ruled out apart
-            let floats_ruled_out = page_index::column_filters(filter).into_iter().any(|(column, exprs)| {
-                let Some(Some(leaf)) = leaves.get(column) else {
-                    return false;
-                };
-                let Some((bounds, nans)) = float_domains(
-                    metadata,
-                    group,
-                    *leaf,
-                    &scan.types[column],
-                    scan.page_pruning.can_have_nan,
-                ) else {
-                    return false;
-                };
-                let ruled_out = |zone: &crate::catalog::ColumnZone| {
-                    let zone_of = |at: usize| (at == column).then(|| zone.clone());
-                    exprs
-                        .iter()
-                        .any(|expr| crate::execution::zone_map::never_true(&zone_of, expr))
-                };
-                ruled_out(&bounds) && ruled_out(&nans)
-            });
-            !floats_ruled_out
-                && !crate::execution::zone_map::never_true_with_variants(&zone, &variant, filter)
-                && !bloom_rules_out(
-                    scan,
-                    metadata,
-                    &leaves,
-                    &element_leaves,
-                    group,
-                    filter,
-                    input,
-                    normalized,
-                )
+            statistics_keep(index, group) && !filter.is_some_and(|filter| bloom_rules_out(&blooms, group, filter))
         })
         .map(|(at, _)| at)
         .collect();
@@ -2031,7 +2033,7 @@ fn plan_file(
     // the accepted column gap the page index is read with: as pinned, or as the reader has it now
     let gap = scan.prefetch.column_gap.unwrap_or_else(|| input.heads.lock().gap());
     let count = metadata.num_row_groups();
-    let selected = row_groups_to_scan(scan, filter, metadata, input, path, only);
+    let selected = row_groups_to_scan(scan, filter, metadata, input, path, only, gap);
     let mut plan = FilePlan {
         groups: Vec::new(),
         events: Vec::new(),
@@ -2073,19 +2075,89 @@ fn plan_file(
     Ok(plan)
 }
 
+/// What the bloom filters of a file are checked with.
+struct BloomChecks<'a> {
+    scan: &'a ParquetScanData,
+    metadata: &'a ParquetMetaData,
+    /// by scan column, the leaf of its statistics, and the leaf and type of its elements
+    leaves: &'a [Option<usize>],
+    elements: &'a [Option<(usize, LogicalType)>],
+    file: &'a PrefetchFile,
+    normalized: bool,
+    /// what the bloom filters read for the query said
+    verdicts: BloomVerdicts,
+    /// the accepted column gap
+    gap: u64,
+    /// whether the statistics of a row group leave it to be read
+    statistics_keep: &'a dyn Fn(usize) -> bool,
+}
+
+impl BloomChecks<'_> {
+    /// Whether the bloom filter of `chunk`, of leaf `leaf`, rules out every one of `values`. The first check of a
+    /// column plans the reads of its filters: of the row groups the statistics leave, but those where `always` says
+    /// that every row passes.
+    fn exclude(
+        &self,
+        chunk: &parquet::file::metadata::ColumnChunkMetaData,
+        leaf: usize,
+        ty: &LogicalType,
+        values: &[Value],
+        always: &dyn Fn(&parquet::file::metadata::RowGroupMetaData) -> bool,
+    ) -> bool {
+        let (hashes, offset) = match bloom_probe(chunk, ty, values, self.normalized) {
+            Ok(Some(probe)) => probe,
+            Ok(None) | Err(_) => return false,
+        };
+        if hashes.is_empty() {
+            return true;
+        }
+        let key = (offset, hashes);
+        if let Some(verdict) = self.verdicts.lock().get(&key) {
+            return *verdict;
+        }
+        if !self.scan.prefetch.disabled {
+            self.file
+                .plan_blooms(leaf, self.gap, &self.scan.prefetch.read_ahead, || {
+                    let groups = self.metadata.row_groups().iter().enumerate();
+                    groups
+                        .filter_map(|(index, group)| {
+                            let chunk = group.columns().get(leaf)?;
+                            let offset = u64::try_from(chunk.bloom_filter_offset()?).ok()?;
+                            let len = u64::try_from(chunk.bloom_filter_length()?).ok()?;
+                            ((self.statistics_keep)(index) && !always(group)).then_some((offset, len))
+                        })
+                        .collect()
+                });
+        }
+        let length = chunk.bloom_filter_length().map(i64::from);
+        let Some(filter) = read_bloom_filter(self.file, offset, length) else {
+            return false;
+        };
+        let verdict = key.1.iter().all(|hash| !filter.contains(*hash));
+        let mut verdicts = self.verdicts.lock();
+        // a bound on what is kept, past which the profiler reads the filters again
+        if verdicts.len() < 1 << 16 {
+            verdicts.insert(key, verdict);
+        }
+        verdict
+    }
+}
+
 /// Whether the bloom filters of the row group rule out every row `expr` is true for: an equality of a column and
 /// a constant, or conjunctions of those (`ParquetReader::CheckBloomFilters`).
-#[allow(clippy::too_many_arguments)]
 fn bloom_rules_out(
-    scan: &ParquetScanData,
-    metadata: &ParquetMetaData,
-    leaves: &[Option<usize>],
-    elements: &[Option<(usize, LogicalType)>],
+    blooms: &BloomChecks<'_>,
     group: &parquet::file::metadata::RowGroupMetaData,
     expr: &crate::planner::expression::BoundExpr,
-    file: &PrefetchFile,
-    normalized: bool,
 ) -> bool {
+    let BloomChecks {
+        scan,
+        metadata,
+        leaves,
+        elements,
+        normalized,
+        ..
+    } = *blooms;
     use crate::planner::expression::BoundExprKind as E;
     match &expr.kind {
         E::Conjunction { and: true, children } => {
@@ -2104,10 +2176,7 @@ fn bloom_rules_out(
             }
             let mut ordered: Vec<&crate::planner::expression::BoundExpr> = children.iter().collect();
             ordered.sort_by_key(|child| first_column(child));
-            if ordered
-                .iter()
-                .any(|child| bloom_rules_out(scan, metadata, leaves, elements, group, child, file, normalized))
-            {
+            if ordered.iter().any(|child| bloom_rules_out(blooms, group, child)) {
                 return true;
             }
             // `x >= c AND x <= c` is `x = c` (what `FilterCombiner` makes of it)
@@ -2138,12 +2207,10 @@ fn bloom_rules_out(
                         },
                         LogicalType::BOOLEAN,
                     );
-                    matched && bloom_rules_out(scan, metadata, leaves, elements, group, &equal, file, normalized)
+                    matched && bloom_rules_out(blooms, group, &equal)
                 })
         }
-        E::Conjunction { and: false, children } => children
-            .iter()
-            .all(|child| bloom_rules_out(scan, metadata, leaves, elements, group, child, file, normalized)),
+        E::Conjunction { and: false, children } => children.iter().all(|child| bloom_rules_out(blooms, group, child)),
         // `x BETWEEN c AND c` is `x = c` (or never true, with an exclusive bound)
         E::Between {
             input, lower, upper, ..
@@ -2157,7 +2224,7 @@ fn bloom_rules_out(
                     },
                     LogicalType::BOOLEAN,
                 );
-                bloom_rules_out(scan, metadata, leaves, elements, group, &equal, file, normalized)
+                bloom_rules_out(blooms, group, &equal)
             }
             _ => false,
         },
@@ -2187,12 +2254,11 @@ fn bloom_rules_out(
                 return false;
             };
             // the statistics say the filter is always true: there is nothing for the bloom filter to rule out
-            if let E::Reference(column) = target.kind
-                && always_equal(scan, metadata, group, leaf, column, std::slice::from_ref(&value))
-            {
-                return false;
-            }
-            bloom_excludes(file, group.column(leaf), ty, std::slice::from_ref(&value), normalized).unwrap_or(false)
+            let always = |group: &parquet::file::metadata::RowGroupMetaData| match target.kind {
+                E::Reference(column) => always_equal(scan, metadata, group, leaf, column, std::slice::from_ref(&value)),
+                _ => false,
+            };
+            !always(group) && blooms.exclude(group.column(leaf), leaf, ty, std::slice::from_ref(&value), &always)
         }
         // an IN list is ruled out where every value of it that isn't NULL is
         E::Operator {
@@ -2223,12 +2289,11 @@ fn bloom_rules_out(
                 };
                 values.push(value);
             }
-            if let E::Reference(column) = children[0].kind
-                && always_equal(scan, metadata, group, leaf, column, &values)
-            {
-                return false;
-            }
-            bloom_excludes(file, group.column(leaf), ty, &values, normalized).unwrap_or(false)
+            let always = |group: &parquet::file::metadata::RowGroupMetaData| match children[0].kind {
+                E::Reference(column) => always_equal(scan, metadata, group, leaf, column, &values),
+                _ => false,
+            };
+            !always(group) && blooms.exclude(group.column(leaf), leaf, ty, &values, &always)
         }
         _ => false,
     }
@@ -2492,6 +2557,7 @@ fn open_reader(
         .with_schema(Arc::clone(builder.schema()))
         .with_skip_arrow_metadata(true);
     let reader = parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(Arc::clone(builder.metadata()), options);
+    input.drop_footer();
     let opened = OpenedFile {
         file,
         input,
@@ -5997,7 +6063,12 @@ struct Footer {
     len: u64,
     metadata: Arc<ParquetMetaData>,
     reader: Option<parquet::arrow::arrow_reader::ArrowReaderMetadata>,
+    blooms: BloomVerdicts,
 }
+
+/// By where a bloom filter is in its file and the hashes it was asked for, whether it has none of them: what the scan
+/// read is not read again for the profiler's count of the row groups.
+type BloomVerdicts = Arc<Mutex<HashMap<(u64, Vec<u64>), bool>>>;
 
 impl std::fmt::Debug for Footers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -6018,8 +6089,18 @@ impl Footers {
             len,
             metadata: Arc::clone(&metadata),
             reader: None,
+            blooms: BloomVerdicts::default(),
         });
         Ok((metadata, len))
+    }
+
+    /// What the bloom filters of the file at `path` said so far.
+    fn blooms(&self, path: &str) -> BloomVerdicts {
+        let footers = self.0.lock();
+        footers
+            .get(path)
+            .map(|footer| Arc::clone(&footer.blooms))
+            .unwrap_or_default()
     }
 
     /// [`open_builder_on`] of the file at `path` through `input`: the first one parses and checks the footer, and
@@ -6043,6 +6124,7 @@ impl Footers {
             len,
             metadata: Arc::clone(builder.metadata()),
             reader,
+            blooms: self.blooms(path),
         };
         self.0.lock().insert(path.to_string(), footer);
         Ok(builder)
@@ -6051,16 +6133,20 @@ impl Footers {
 
 /// The footer of the file at `path`, parsed, and the file's length.
 fn parse_metadata(path: &str) -> Result<(ParquetMetaData, u64)> {
-    let file = PrefetchFile::open(path)?;
-    let size = parquet::file::reader::Length::len(&file);
+    parse_metadata_on(&PrefetchFile::open(path)?, path)
+}
+
+/// [`parse_metadata`] through `file`.
+fn parse_metadata_on(file: &PrefetchFile, path: &str) -> Result<(ParquetMetaData, u64)> {
+    let size = parquet::file::reader::Length::len(file);
     let options = parquet::file::metadata::ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
     let metadata = guarded(path, || {
         ParquetMetaDataReader::new()
             .with_metadata_options(Some(options.clone()))
-            .parse_and_finish(&file)
+            .parse_and_finish(file)
             .map_err(|e| read_error(path, "Invalid Parquet file", e))
     })
-    .or_else(|error| lenient_metadata(path, Some(&options)).ok_or(error))?;
+    .or_else(|error| lenient_metadata(file, Some(&options)).ok_or(error))?;
     Ok((metadata, size))
 }
 
@@ -7841,9 +7927,9 @@ impl ThriftReader<'_> {
     }
 }
 
-/// A Thrift struct of a file, at `offset` and `length` bytes long.
+/// A Thrift struct of the page index of a file, at `offset` and `length` bytes long.
 fn read_thrift_struct(input: &PrefetchFile, offset: i64, length: i32) -> Option<ThriftValue> {
-    let bytes = input.bytes(u64::try_from(offset).ok()?, u64::try_from(length).ok()?)?;
+    let bytes = input.page_index_bytes(u64::try_from(offset).ok()?, u64::try_from(length).ok()?)?;
     ThriftReader { bytes: &bytes, at: 0 }.structure()
 }
 
@@ -7851,10 +7937,10 @@ fn read_thrift_struct(input: &PrefetchFile, offset: i64, length: i32) -> Option<
 /// (a writer's own field 15 of `ColumnMetaData`, a `column_orders` written as a string): the code Thrift generates
 /// for C++ skips such a field (`iprot->skip(ftype)`), and the crate is given the footer without it.
 fn lenient_metadata(
-    path: &str,
+    input: &PrefetchFile,
     options: Option<&parquet::file::metadata::ParquetMetaDataOptions>,
 ) -> Option<ParquetMetaData> {
-    let footer = footer_bytes(&PrefetchFile::open_unlogged(path).ok()?)?;
+    let footer = footer_bytes(input)?;
     let mut copier = ThriftCopier {
         reader: ThriftReader { bytes: &footer, at: 0 },
         out: Vec::with_capacity(footer.len()),
@@ -7988,10 +8074,44 @@ fn push_varint(out: &mut Vec<u8>, mut value: u64) {
 /// `parquet_page_index`: a row of SQL for each page of the column chunks with a page index
 /// (`ParquetPageIndexProcessor`).
 pub fn page_index_rows(path: &str) -> Result<Vec<String>> {
-    let (metadata, _) = read_metadata(path)?;
-    let input = PrefetchFile::open_unlogged(path)?;
+    let input = PrefetchFile::open(path)?;
+    let metadata = match cached_metadata(path) {
+        Some(metadata) => metadata,
+        None => Arc::new(parse_metadata_on(&input, path)?.0),
+    };
+    // the indexes of a row group are stored next to each other, and are read in one go; those of all row groups, where
+    // they are no longer than a coalesced read
+    let span = |row_group: &parquet::file::metadata::RowGroupMetaData| {
+        row_group
+            .columns()
+            .iter()
+            .flat_map(|chunk| {
+                [
+                    (chunk.offset_index_offset(), chunk.offset_index_length()),
+                    (chunk.column_index_offset(), chunk.column_index_length()),
+                ]
+            })
+            .filter_map(|(offset, length)| {
+                let (begin, len) = (u64::try_from(offset?).ok()?, u64::try_from(length?).ok()?);
+                (len > 0).then_some((begin, begin.checked_add(len)?))
+            })
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    };
+    let whole = metadata
+        .row_groups()
+        .iter()
+        .filter_map(span)
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+    if let Some((begin, end)) = whole.filter(|(begin, end)| end - begin <= prefetch::DEFAULT_ACCEPTED_COLUMN_GAP) {
+        input.attach_page_index(begin, end - begin);
+    }
     let mut rows = Vec::new();
     for (group, row_group) in metadata.row_groups().iter().enumerate() {
+        if !input.page_index_attached()
+            && let Some((begin, end)) = span(row_group)
+        {
+            input.prefetch_page_index(begin, end - begin);
+        }
         for (column, chunk) in row_group.columns().iter().enumerate() {
             let offset_index = match (chunk.offset_index_offset(), chunk.offset_index_length()) {
                 (Some(offset), Some(length)) => read_thrift_struct(&input, offset, length),
@@ -8108,22 +8228,38 @@ fn bloom_excludes(
     values: &[Value],
     normalized: bool,
 ) -> Result<bool> {
-    if values.is_empty() {
-        return Ok(true);
-    }
-    let Some(offset) = chunk.bloom_filter_offset().filter(|offset| *offset > 0) else {
+    let Some((hashes, offset)) = bloom_probe(chunk, ty, values, normalized)? else {
         return Ok(false);
+    };
+    let length = chunk.bloom_filter_length().map(i64::from);
+    Ok(hashes.is_empty()
+        || read_bloom_filter(input, offset, length)
+            .is_some_and(|filter| hashes.iter().all(|hash| !filter.contains(*hash))))
+}
+
+/// The hashes that the bloom filter of the column chunk is asked for, for `values`, and where the filter is; `None`
+/// where there is none, or it says nothing of one of them.
+fn bloom_probe(
+    chunk: &parquet::file::metadata::ColumnChunkMetaData,
+    ty: &LogicalType,
+    values: &[Value],
+    normalized: bool,
+) -> Result<Option<(Vec<u64>, u64)>> {
+    let offset = chunk.bloom_filter_offset().filter(|offset| *offset > 0);
+    if values.is_empty() {
+        return Ok(Some((Vec::new(), 0)));
+    }
+    let Some(offset) = offset else {
+        return Ok(None);
     };
     let mut hashes = Vec::with_capacity(values.len());
     for value in values {
         let Some(of_value) = bloom_hashes(chunk, ty, value, normalized)? else {
-            return Ok(false);
+            return Ok(None);
         };
         hashes.extend(of_value);
     }
-    let length = chunk.bloom_filter_length().map(i64::from);
-    Ok(read_bloom_filter(input, offset as u64, length)
-        .is_some_and(|filter| hashes.iter().all(|hash| !filter.contains(*hash))))
+    Ok(Some((hashes, offset as u64)))
 }
 
 /// The hashes a bloom filter of the column chunk has of `value`, or of what equals it; `None` where the filter says
