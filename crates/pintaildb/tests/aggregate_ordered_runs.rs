@@ -44,15 +44,23 @@ fn groups_in_the_order_of_their_key_are_those_of_one_thread() {
             &mut c,
             &format!("CREATE OR REPLACE TABLE t AS SELECT {key} AS k, i AS v FROM range({ROWS}) r(i)"),
         );
-        let query = "SELECT count(*), sum(c), sum(total), sum(hash(k, c, total, low, high)) FROM (SELECT k, \
-                     count(*) AS c, sum(v) AS total, min(v) AS low, max(v) AS high FROM t GROUP BY k)";
+        let query = "SELECT count(*), sum(c), sum(total), sum(hash(k, c, total, low, high, mean, sevenths, text)) FROM \
+                     (SELECT k, count(*) AS c, sum(v) AS total, min(v) AS low, max(v) AS high, \
+                     avg(v::DOUBLE) AS mean, sum(CASE WHEN v % 7 > 0 THEN v END) AS sevenths, max(v::VARCHAR) AS text \
+                     FROM t GROUP BY k)";
+        // those whose states all wait packed, which the text's don't
+        let packed = "SELECT count(*), sum(c), sum(total), sum(hash(k, c, total, low, high, mean)) FROM (SELECT k, \
+                      count(*) AS c, sum(v) AS total, min(v) AS low, max(v) AS high, avg(v::DOUBLE) AS mean \
+                      FROM t GROUP BY k)";
         run(&mut c, "SET threads = 1");
         let serial = one(&mut c, query);
+        let serial_packed = one(&mut c, packed);
         assert_eq!(serial[0], groups.to_string(), "{key}");
         assert_eq!(serial[1], ROWS.to_string(), "{key}");
         for threads in [2, 8] {
             run(&mut c, &format!("SET threads = {threads}"));
             assert_eq!(one(&mut c, query), serial, "{key} on {threads} threads");
+            assert_eq!(one(&mut c, packed), serial_packed, "{key} on {threads} threads");
         }
     }
 }

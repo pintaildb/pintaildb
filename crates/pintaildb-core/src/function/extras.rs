@@ -1194,12 +1194,10 @@ fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// `TimeTZSortKeyFun`: the sort key of a TIME WITH TIME ZONE.
 fn timetz_byte_comparable(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    row_wise(args, result, |row| {
-        Ok(match row[0].data() {
-            ValueData::Int64(bits) => Value::ubigint(pintaildb_common::types::TimeTz(*bits as u64).sort_key()),
-            _ => Value::null(LogicalType::UBIGINT),
-        })
-    })
+    executor::unary::<i64, u64>(args.column(0), result, args.len(), |bits| {
+        pintaildb_common::types::TimeTz(bits as u64).sort_key()
+    });
+    Ok(())
 }
 
 /// `interval_t::Normalize`: carry left with non-negative remainders, then borrow right where the
@@ -1242,12 +1240,16 @@ pub(crate) fn normalize_interval(value: Interval) -> Interval {
 }
 
 fn normalized_interval(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    row_wise(args, result, |row| {
-        let ValueData::Interval(value) = row[0].data() else {
-            return Ok(Value::null(LogicalType::INTERVAL));
-        };
-        Ok(Value::interval(normalize_interval(*value)))
-    })
+    executor::unary::<Interval, Interval>(args.column(0), result, args.len(), |value| {
+        // most are normalized already, such as the difference of two timestamps less than a month apart, which
+        // saves the divisions
+        let days = (0..Interval::DAYS_PER_MONTH).contains(&i64::from(value.days));
+        if days && (0..MICROS_PER_DAY).contains(&value.micros) {
+            return value;
+        }
+        normalize_interval(value)
+    });
+    Ok(())
 }
 
 fn uuid_bytes(value: &Value) -> Option<[u8; 16]> {
