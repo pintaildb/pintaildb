@@ -4,6 +4,7 @@
 //! Databases and client contexts (the C++ baseline's `src/main`): running SQL text statement by statement through the
 //! parser, binder, planner and executor.
 
+mod client_credentials;
 mod dml_cte;
 pub(crate) mod explain;
 mod text_tree_renderer;
@@ -12,6 +13,7 @@ mod triggers;
 mod export;
 mod external_resources;
 mod logging;
+mod remote_grants;
 mod secret;
 pub mod settings;
 mod statement_type;
@@ -129,6 +131,9 @@ pub struct DatabaseInstance {
     log_manager: pintaildb_core::logging::SharedLogManager,
     /// `DBConfig::secret_manager`: the secrets and their storages
     secrets: secret::SecretManager,
+    /// What its connections may read with rights that are not theirs ([`DatabaseInstance::grant_remote_files`]), the
+    /// longest scope first.
+    remote_grants: RwLock<Vec<Arc<remote_grants::Grant>>>,
     /// `DatabaseInstance::GetFileSystem`: the file systems its statements read and write through
     file_system: Arc<pintaildb_common::file_system::VirtualFileSystem>,
     /// `HTTPFileSystem::global_metadata_cache`: what the remote file systems learned of files, kept across queries
@@ -376,6 +381,10 @@ struct SettingsOpener {
     /// `HTTPParams::logger`: the connection's, for the requests its statement sends
     http_log: Arc<pintaildb_core::logging::HttpLog>,
     http_states: HttpStates,
+    /// not where the database refuses its clients' credentials; its secrets are none then
+    takes_credentials: bool,
+    /// what the database lets it read with rights of its own; none before it has been asked for them
+    granted: std::sync::OnceLock<remote_grants::Granted>,
 }
 
 /// The connection's counters of the requests its statements send.
@@ -413,7 +422,26 @@ impl pintaildb_common::file_system::FileOpener for SettingsOpener {
         secret_values(&db, path, types, &self.secret_settings, &self.connection_secrets)
     }
 
+    fn takes_credentials(&self) -> bool {
+        self.takes_credentials
+    }
+
+    fn granted(&self, path: &str) -> Result<Option<Arc<dyn pintaildb_common::file_system::FileOpener + Send + Sync>>> {
+        if !path.contains("://") {
+            return Ok(None);
+        }
+        let Some(db) = self.db.upgrade() else {
+            return Ok(None);
+        };
+        self.granted
+            .get_or_init(|| remote_grants::Granted::new(&db.remote_grants.read(), self, db.file_system.remote_stats()))
+            .of(path)
+    }
+
     fn secret_refresher(&self) -> Option<pintaildb_common::file_system::SecretRefresher> {
+        if !self.takes_credentials {
+            return None;
+        }
         let (db, settings, connection) = (
             self.db.clone(),
             self.secret_settings.clone(),
@@ -728,6 +756,7 @@ impl DatabaseInstance {
             detached: AtomicBool::new(false),
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
+            remote_grants: RwLock::default(),
             file_system: new_file_system(),
             http_metadata_cache: Arc::new(pintaildb_common::file_system::MetadataCache::new(
                 pintaildb_common::file_system::MetadataCacheMode::Global,
@@ -2952,9 +2981,18 @@ impl ClientContext {
                 .filter_map(|name| Some((name.to_string(), settings::user_setting(name, &global, &self.settings)?)))
                 .collect()
         };
+        let takes_credentials = !self.home.refuses_client_credentials();
         SettingsOpener {
+            takes_credentials,
+            granted: std::sync::OnceLock::new(),
             settings: names
-                .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
+                .filter_map(|name| {
+                    let mut value = self.setting(name);
+                    if !takes_credentials {
+                        value = client_credentials::setting_without_credentials(name, value);
+                    }
+                    Some((name.to_string(), value?))
+                })
                 .collect(),
             user_settings,
             db: Arc::downgrade(&self.home),
@@ -2985,7 +3023,10 @@ impl ClientContext {
         }
         for setting in pintaildb_httpfs::SETTINGS {
             // `AWSEnvironmentCredentialsProvider::SetAll`: what the environment says is where the setting starts
-            let environment = pintaildb_httpfs::s3::auth::environment_value(setting.name);
+            // (but for keys the connections may not use, as they could read them here)
+            let environment = pintaildb_httpfs::s3::auth::environment_value(setting.name).filter(|_| {
+                !(client_credentials::is_credential(setting.name) && self.home.refuses_client_credentials())
+            });
             let default = environment.as_deref().or(setting.default);
             let ty = match setting.ty {
                 "UBIGINT" => LogicalType::UBIGINT,
@@ -3157,7 +3198,9 @@ impl ClientContext {
                 "UBIGINT" => LogicalType::UBIGINT,
                 _ => LogicalType::VARCHAR,
             };
-            let default_value = match pintaildb_azure::setting_default(setting) {
+            // `HTTP_PROXY` may have a password in it
+            let hidden = client_credentials::is_proxy(setting.name) && self.home.refuses_client_credentials();
+            let default_value = match pintaildb_azure::setting_default(setting).filter(|_| !hidden) {
                 None => Value::null(ty.clone()),
                 Some(text) => match setting.ty {
                     "BOOLEAN" => Value::boolean(text == "true"),
@@ -6991,7 +7034,11 @@ impl ClientContext {
         };
         let bound = binder.bind(bind_target)?;
         let modifies = !matches!(statement, Statement::Select(_));
-        let plan = optimize(bound.plan, self.optimizer_options());
+        let options = OptimizerOptions {
+            delete_keeps_columns: true,
+            ..self.optimizer_options()
+        };
+        let plan = optimize(bound.plan, options);
         pintaildb_core::optimizer::join_order::take_error()?;
         let databases: Vec<(String, Arc<pintaildb_core::catalog::Catalog>)> = std::iter::once(self.db.clone())
             .chain(std::iter::once(self.home.clone()))
@@ -7175,7 +7222,11 @@ impl ClientContext {
         let asof_plans = self.asof_plans(&plan);
         use pintaildb_core::execution::exchange::workers::with_workers;
         let workers = self.workers.clone();
-        let distributed = with_workers(workers.clone(), pintaildb_core::execution::distributed_planning);
+        let distributed = with_workers(
+            workers.clone(),
+            self.thread_count(),
+            pintaildb_core::execution::distributed_planning,
+        );
         if distributed {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
         }
@@ -7184,7 +7235,9 @@ impl ClientContext {
         pintaildb_core::execution::check_plan(&plan)?;
         // a choice of an earlier plan is not this one's
         pintaildb_core::optimizer::distribute_cost::take_last_choice();
-        let plan = with_workers(workers, || pintaildb_core::execution::prepare_plan(plan));
+        let plan = with_workers(workers, self.thread_count(), || {
+            pintaildb_core::execution::prepare_plan(plan)
+        });
         // with forced exchanges or the cost model the optimized plan shows the exchanges and split scans the
         // distributed planner placed, and the cost model's choice above them
         if distributed {
@@ -7214,9 +7267,11 @@ impl ClientContext {
             .replace(['\'', ' '], "")
             .contains("operator_casing=upper");
         let analyze = explain_type == ExplainType::Analyze;
-        let ([logical, logical_optimized, physical], _, _) = self.explain_trees(statement, analyze)?;
-        let logical = explain::render(&logical, format, upper);
-        let logical_optimized = explain::render(&logical_optimized, format, upper);
+        // a query that runs keeps the plan it ran, so that it is planned, and its files are opened, once
+        let mut planned = match statement {
+            Statement::Select(_) if analyze && dml_cte::split(statement).is_none() => None,
+            _ => Some(self.explain_trees(statement, analyze)?.0),
+        };
         let physical = if explain_type == ExplainType::Analyze {
             // what the joins gave the scans is known once the statement ran
             pintaildb_core::execution::join_filter::start_recording();
@@ -7227,7 +7282,14 @@ impl ClientContext {
             let recorded = pintaildb_core::execution::join_filter::take_recorded();
             ran?;
             // the plan that ran, where the statement planned one; else the one planned to show
-            let mut physical = self.analyzed.take().unwrap_or(physical);
+            let mut physical = match (self.analyzed.take(), planned.take()) {
+                (Some(analyzed), _) => analyzed,
+                (None, Some([_, _, physical])) => physical,
+                (None, None) => {
+                    let [_, _, physical] = self.explain_trees(statement, analyze)?.0;
+                    physical
+                }
+            };
             explain::add_dynamic_filters(&mut physical, &mut recorded.into_iter());
             // without a FORMAT of its own, EXPLAIN ANALYZE prints the profile as `enable_profiling` would
             let profiling = self.setting_text("enable_profiling").to_ascii_lowercase();
@@ -7262,14 +7324,17 @@ impl ClientContext {
                 None => explain::render(&physical, format, upper),
             }
         } else {
-            explain::render(&physical, format, upper)
+            String::new()
         };
-        let rows: Vec<(&str, String)> = if explain_type == ExplainType::Analyze {
+        let rows: Vec<(&str, String)> = if analyze {
             vec![("analyzed_plan", physical)]
         } else {
+            let [logical, logical_optimized, physical] = planned
+                .expect("only what is analyzed is planned later")
+                .map(|tree| explain::render(&tree, format, upper));
             match self.setting_text("explain_output").to_uppercase().as_str() {
                 "ALL" => vec![
-                    ("logical_plan", logical.clone()),
+                    ("logical_plan", logical),
                     ("logical_opt", logical_optimized),
                     ("physical_plan", physical),
                 ],
@@ -7566,6 +7631,7 @@ impl ClientContext {
                 scope,
                 pragma,
             } => {
+                self.check_credential_setting(name)?;
                 // `TransformPragma`: a setting set with PRAGMA warns that it is deprecated
                 if *pragma {
                     self.log(
@@ -7597,6 +7663,7 @@ impl ClientContext {
                     }
                 })?;
                 let value = evaluate_scalar(&bound)?;
+                self.check_proxy_setting(name, &value)?;
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy")
                     && let Some(transaction) = &mut self.transaction
                 {
@@ -8376,6 +8443,7 @@ impl ClientContext {
         let workers = self.workers.clone();
         if pintaildb_core::execution::exchange::workers::with_workers(
             workers.clone(),
+            self.thread_count(),
             pintaildb_core::execution::distributed_planning,
         ) {
             pintaildb_core::optimizer::join_order::stamp_estimates(&mut plan);
@@ -8404,7 +8472,9 @@ impl ClientContext {
             plan
         };
         let creating = profiling.map(|_| std::time::Instant::now());
-        let plan = pintaildb_core::execution::exchange::workers::with_workers(workers, || create_plan(plan));
+        let plan = pintaildb_core::execution::exchange::workers::with_workers(workers, self.thread_count(), || {
+            create_plan(plan)
+        });
         let physical = profiling.map(|_| std::time::Instant::now());
         // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved
         let physical_steps = match (binding_start, bound_columns, creating, physical) {

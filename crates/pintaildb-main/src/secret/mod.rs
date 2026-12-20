@@ -227,6 +227,8 @@ pub struct SecretManager {
 #[derive(Debug, Default)]
 struct ManagerState {
     initialized: bool,
+    /// The database has no secrets, whatever is stored ([`SecretManager::refuse`]).
+    refused: bool,
     /// `TemporarySecretStorage`
     memory: BTreeMap<String, SecretEntry>,
     /// `LocalFileSecretStorage`, when persistent secrets are allowed
@@ -256,6 +258,17 @@ fn select_best_match(entry: &SecretEntry, path: &str, offset: i64, best: &mut Op
 }
 
 impl SecretManager {
+    /// From now on there are no secrets: what is stored is not read, and what SQL would store is refused by the
+    /// statements (`client_credentials.rs`).
+    pub fn refuse(&self) {
+        self.state.lock().refused = true;
+    }
+
+    /// Whether [`SecretManager::refuse`] was called.
+    pub fn refused(&self) -> bool {
+        self.state.lock().refused
+    }
+
     /// `SecretManager::ThrowOnSettingChangeIfInitialized`: for `allow_persistent_secrets` and
     /// `secret_directory`.
     pub fn check_setting_change(&self) -> Result<()> {
@@ -781,6 +794,9 @@ impl SecretManager {
     /// `SecretManager::AllSecrets`.
     pub fn all_secrets(&self, settings: &SecretSettings, connection: &ConnectionSecrets) -> Result<Vec<SecretEntry>> {
         let mut state = self.state.lock();
+        if state.refused {
+            return Ok(Vec::new());
+        }
         self.initialize(&mut state, settings)?;
         let mut result = Vec::new();
         for backend in Self::storages(&state) {
@@ -808,6 +824,9 @@ impl SecretManager {
         connection: &ConnectionSecrets,
     ) -> Result<Option<SecretEntry>> {
         let mut state = self.state.lock();
+        if state.refused {
+            return Ok(None);
+        }
         self.initialize(&mut state, settings)?;
         let mut best: Option<(SecretEntry, i64)> = None;
         for backend in Self::storages(&state) {

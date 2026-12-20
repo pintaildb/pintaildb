@@ -52,6 +52,8 @@ fn the_cost_model_chooses_the_nodes() {
 
     // a target no single node meets: the fewest nodes that do
     let slow = ClusterProfile {
+        threads: 1,
+        threads_here: 1,
         rows_per_second: 1e6,
         target_seconds: 0.5,
         ..ClusterProfile::default()

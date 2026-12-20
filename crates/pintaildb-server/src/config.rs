@@ -71,6 +71,9 @@ pub struct Config {
     /// `[[databases]]`.
     #[serde(default)]
     pub databases: Vec<DatabaseEntry>,
+    /// Folders on object storage that statements may read with the server's credentials: `[[remote_files]]`.
+    #[serde(default)]
+    pub remote_files: Vec<RemoteFiles>,
     /// How the server reaches S3 for its remote databases; none without the section.
     #[serde(default)]
     pub s3: Option<S3>,
@@ -108,8 +111,20 @@ impl DatabaseEntry {
     }
 }
 
-/// How the server reaches S3 (`[s3]`) for its remote databases: their files alone are read with these, never the
-/// statements of its users. The keys are not in the TOML: they come from `credentials_file`, or the environment
+/// Folders on object storage that the statements of some databases may read, and only read, with the credentials of
+/// their store's section (`[s3]`, `[r2]`, `[gcs]`, `[azure]`). Whoever may open one of the databases reads all that is in
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteFiles {
+    /// `s3://bucket`, `s3://bucket/folder`, `az://container/folder`, ...: what is there and under it.
+    pub paths: Vec<String>,
+    /// The databases whose statements may read them.
+    pub databases: Vec<String>,
+}
+
+/// How the server reaches S3 (`[s3]`) for its remote databases and the folders of [`RemoteFiles`]: nothing else that a
+/// statement of its users reads is read with these. The keys are not in the TOML: they come from `credentials_file`, or the environment
 /// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -428,39 +443,38 @@ impl Azure {
 }
 
 impl Config {
-    /// What the file of the remote database `entry` is read with: the section of its store, or `[s3]` where that has
-    /// none (an R2 or Google Cloud Storage reached as an S3 with an endpoint of its own).
-    pub fn remote_access(&self, entry: &DatabaseEntry) -> Result<pintaildb::RemoteAccess, String> {
-        let scheme = entry.path.split("://").next().unwrap_or_default().to_ascii_lowercase();
+    /// What the file of a remote database at `path`, or those of a folder, are read with for the database `name`: the
+    /// section of its store, or `[s3]` where that has none (an R2 or Google Cloud Storage reached as an S3 with an
+    /// endpoint of its own).
+    pub fn remote_access(&self, path: &str, name: &str) -> Result<pintaildb::RemoteAccess, String> {
+        let scheme = path.split("://").next().unwrap_or_default().to_ascii_lowercase();
         let mut access = pintaildb::RemoteAccess::default();
         match scheme.as_str() {
             "r2" if self.r2.is_some() => {
                 if let Some(r2) = self.r2.clone() {
                     access.secret = Some(r2.secret()?);
-                    access.refresh =
-                        (r2.credentials_file.is_some()).then(|| refresh("r2", &entry.name, move || r2.secret()));
+                    access.refresh = (r2.credentials_file.is_some()).then(|| refresh("r2", name, move || r2.secret()));
                 }
             }
             "gs" | "gcs" if self.gcs.is_some() => {
                 if let Some(gcs) = self.gcs.clone() {
                     access.secret = Some(gcs.secret()?);
                     access.refresh =
-                        (gcs.credentials_file.is_some()).then(|| refresh("gcs", &entry.name, move || gcs.secret()));
+                        (gcs.credentials_file.is_some()).then(|| refresh("gcs", name, move || gcs.secret()));
                 }
             }
             "az" | "azure" | "abfs" | "abfss" => {
                 if let Some(azure) = self.azure.clone() {
                     access.secret = Some(azure.secret()?);
-                    access.refresh = (azure.credentials_file.is_some())
-                        .then(|| refresh("azure", &entry.name, move || azure.secret()));
+                    access.refresh =
+                        (azure.credentials_file.is_some()).then(|| refresh("azure", name, move || azure.secret()));
                 }
             }
             _ => {
                 if let Some(s3) = self.s3.clone() {
                     access.settings = s3.settings()?;
                     // the environment does not change while the server runs
-                    access.refresh =
-                        (s3.credentials_file.is_some()).then(|| refresh("s3", &entry.name, move || s3.secret()));
+                    access.refresh = (s3.credentials_file.is_some()).then(|| refresh("s3", name, move || s3.secret()));
                 }
             }
         }
@@ -1143,6 +1157,7 @@ impl Config {
         if let Some(azure) = &self.azure {
             azure.check()?;
         }
+        self.check_remote_files()?;
         for (index, user) in self.users.iter().enumerate() {
             if self.users[..index].iter().any(|other| other.name == user.name) {
                 return Err(format!("user {:?} is listed twice", user.name));
@@ -1166,6 +1181,48 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// That each of `[[remote_files]]` names folders of a store that has a section, and databases.
+    fn check_remote_files(&self) -> Result<(), String> {
+        if !self.remote_files.is_empty() && !self.limits.allow_remote_paths {
+            return Err("[[remote_files]] needs limits.allow_remote_paths = true".into());
+        }
+        for files in &self.remote_files {
+            if files.paths.is_empty() || files.databases.is_empty() {
+                return Err("[[remote_files]] needs paths and databases".into());
+            }
+            for name in &files.databases {
+                if !valid_database_name(name) {
+                    return Err(format!("[[remote_files]]: {name:?} is not a database name"));
+                }
+            }
+            for path in &files.paths {
+                let section = match path.split_once("://").map(|(scheme, _)| scheme) {
+                    Some("s3" | "s3a" | "s3n") => self.s3.is_some().then_some(()).ok_or("[s3]"),
+                    Some("r2") => (self.r2.is_some() || self.s3.is_some()).then_some(()).ok_or("[r2]"),
+                    Some("gs" | "gcs") => (self.gcs.is_some() || self.s3.is_some()).then_some(()).ok_or("[gcs]"),
+                    Some("az" | "azure" | "abfs" | "abfss") => self.azure.is_some().then_some(()).ok_or("[azure]"),
+                    _ => return Err(format!("[[remote_files]]: {path:?} is not on object storage")),
+                };
+                if let Err(section) = section {
+                    return Err(format!("[[remote_files]]: {path:?} needs {section}, to read it with"));
+                }
+                // what else a path must be, the database says
+                pintaildb::Database::open_in_memory()
+                    .and_then(|database| database.grant_remote_files(path, pintaildb::RemoteAccess::default()))
+                    .map_err(|error| format!("[[remote_files]]: {}", error.message))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The folders of `[[remote_files]]` that the statements of database `name` may read.
+    pub fn remote_files_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a String> {
+        self.remote_files
+            .iter()
+            .filter(move |files| files.databases.iter().any(|database| database == name))
+            .flat_map(|files| &files.paths)
     }
 
     /// Database `name` of `[[databases]]`, if it is listed there.

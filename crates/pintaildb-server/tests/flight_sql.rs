@@ -35,6 +35,7 @@ fn config() -> Config {
         tenants: Default::default(),
         oidc: None,
         databases: Vec::new(),
+        remote_files: Vec::new(),
         s3: None,
         r2: None,
         gcs: None,
@@ -190,6 +191,74 @@ async fn queries_stream_record_batches_and_updates_count_rows() {
     );
     assert!(metrics.contains("pintaildb_result_rows_total 9000\n"), "{metrics}");
     assert!(metrics.contains("pintaildb_sessions 1\n"), "{metrics}");
+}
+
+#[tokio::test]
+async fn clients_cannot_give_credentials() {
+    let mut config = config();
+    config.external_access = true;
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    for sql in [
+        "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+        "CREATE PERSISTENT SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+        "DROP SECRET IF EXISTS s",
+        "SET s3_secret_access_key = 'hidden'",
+        "SELECT 1; CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+    ] {
+        let mut errors = vec![query(&mut client, sql).await.unwrap_err()];
+        errors.push(client.execute_update(sql.into(), None).await.unwrap_err().to_string());
+        if !sql.contains(';') {
+            errors.push(match client.prepare(sql.into(), None).await {
+                Err(error) => error.to_string(),
+                Ok(mut prepared) => prepared.execute_update().await.unwrap_err().to_string(),
+            });
+        }
+        for error in errors {
+            // where several statements in one request are not taken, that is the reason
+            let several = sql.contains(';') && error.contains("multiple statements");
+            assert!(several || error.contains("takes no credentials"), "{sql}: {error}");
+            assert!(!error.contains("hidden"), "{sql}: {error}");
+        }
+    }
+    let secrets = scalar(&mut client, "SELECT count(*) FROM pintaildb_secrets()").await;
+    assert_eq!(secrets.unwrap(), "0");
+}
+
+#[tokio::test]
+async fn listed_folders_are_read_with_the_servers_keys() {
+    use pintaildb_httpfs::test_server::{S3Credentials, TestServer};
+    use std::os::unix::fs::PermissionsExt;
+    let store = TestServer::start();
+    store.put("bucket/open/t.csv", b"i\n1\n2\n".to_vec());
+    *store.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "hidden".into(),
+        region: "eu-west-1".into(),
+    });
+    let keys = std::env::temp_dir().join(format!("pintail-flight-keys-{}.toml", std::process::id()));
+    std::fs::write(&keys, "access_key_id = \"key\"\nsecret_access_key = \"hidden\"\n").unwrap();
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = config();
+    config.s3 = Some(pintaildb_server::config::S3 {
+        region: Some("eu-west-1".into()),
+        endpoint: Some(format!("127.0.0.1:{}", store.port)),
+        url_style: Some("path".into()),
+        use_ssl: Some(false),
+        credentials_file: Some(keys.clone()),
+    });
+    config.remote_files = vec![pintaildb_server::config::RemoteFiles {
+        paths: vec!["s3://bucket/open".into()],
+        databases: vec!["sales".into()],
+    }];
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    let sum = scalar(&mut client, "SELECT sum(i)::VARCHAR FROM 's3://bucket/open/t.csv'").await;
+    assert_eq!(sum.unwrap(), "3");
+    let write = "COPY (SELECT 1) TO 's3://bucket/open/new.csv'";
+    let error = client.execute_update(write.into(), None).await.unwrap_err().to_string();
+    assert!(error.contains("may only read"), "{error}");
+    let _ = std::fs::remove_file(&keys);
 }
 
 #[tokio::test]

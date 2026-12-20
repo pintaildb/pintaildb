@@ -400,6 +400,37 @@ fn sums_proven_to_fit_run_in_two_phases() {
     });
 }
 
+/// Every copy of a scan of a Parquet file reads a share of its row groups, with and without read-ahead, on one thread
+/// and on several: each then sends a partial row for each of the 7 groups. One copy that read them all would send 7.
+#[test]
+fn copies_share_the_row_groups_of_a_parquet_file() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let file = std::env::temp_dir().join(format!("pintaildb-shares-{}.parquet", std::process::id()));
+    let at = file.display();
+    let fill = "SELECT i, i % 7 AS g FROM range(100000) r(i)";
+    connection
+        .query(&format!("COPY ({fill}) TO '{at}' (ROW_GROUP_SIZE 5000)"))
+        .unwrap();
+    let sql = format!("SELECT g, count(*), sum(i) FROM '{at}' GROUP BY g");
+    let expected = sorted(rows(&mut connection, &sql));
+    for depth in [-1, 0] {
+        for threads in [1, 4] {
+            connection.query(&format!("SET read_ahead_depth = {depth}")).unwrap();
+            connection.query(&format!("SET threads = {threads}")).unwrap();
+            let split = with_forced_partitions(Some(3), || rows(&mut connection, &sql));
+            assert_eq!(sorted(split), expected, "{threads} threads, read_ahead_depth {depth}");
+            let plan = with_forced_partitions(Some(3), || rows(&mut connection, &format!("EXPLAIN ANALYZE {sql}")));
+            let plan = plan.concat().join("\n");
+            assert!(
+                plan.contains("21 rows"),
+                "{threads} threads, read_ahead_depth {depth}:\n{plan}"
+            );
+        }
+    }
+    std::fs::remove_file(&file).ok();
+}
+
 /// `EXPLAIN ANALYZE` shows what all copies of a fragment did, and the optimized plan the exchanges and split scans the
 /// pass placed, with estimates.
 #[test]
