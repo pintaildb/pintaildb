@@ -3370,6 +3370,8 @@ impl<'a> Writer<'a> {
                 .written
                 .iter()
                 .find(|written| written.row_start == group.row_start && written.rows == group.rows)
+                // with a block that is still open, its rows are written like those in memory
+                .filter(|written| written.is_in_file())
                 .cloned();
             if let Some(written) = written {
                 // the rows a DELETE took are deletes of the row group (`RowVersionManager::Checkpoint`)
@@ -4040,6 +4042,19 @@ impl WrittenGroup {
 
     pub fn buffer(&self) -> std::sync::Arc<BufferManager> {
         self.buffer.clone()
+    }
+
+    /// Whether all its blocks have a place in the file, which those an append left open get at its commit.
+    fn is_in_file(&self) -> bool {
+        fn placed(column: &ColumnOut, buffer: &BufferManager) -> bool {
+            column
+                .segments
+                .iter()
+                .all(|segment| segment.block_id < 0 || buffer.resolve(segment.block_id as u64) < PROVISIONAL_BLOCK)
+                && column.validity.as_ref().is_none_or(|validity| placed(validity, buffer))
+                && column.children.iter().all(|child| placed(child, buffer))
+        }
+        self.columns.iter().all(|column| placed(column, &self.buffer))
     }
 
     /// `pragma_storage_info` of its columns, as row group `group`.

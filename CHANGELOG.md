@@ -788,6 +788,9 @@
   C++ (phase 858).
 - With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
   that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
+- A `CHECKPOINT`, also an automatic one, could come between an `INSERT` or `CREATE TABLE AS` of another connection and its
+  entry in the log. With many rows, the file could then not be read after it was opened again ("Corrupt database file:
+  block ... is past the end of the file"). A commit now keeps checkpoints out until the log has it.
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that

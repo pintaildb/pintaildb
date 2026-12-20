@@ -101,6 +101,8 @@ pub struct DatabaseInstance {
     /// held to read while a SELECT, SET or RESET runs (a SELECT whose result is streamed: until its reader has read it
     /// all), and to write while anything else does
     statements: RwLock<()>,
+    /// for tests: see [`Self::pause_before_log`]
+    pause_before_log: AtomicU64,
     /// Set when this database came from a file that takes no writes.
     file_access: Option<FileAccess>,
     /// The file of this database, if it has one that checkpoints go to.
@@ -742,6 +744,7 @@ impl DatabaseInstance {
             transactions: Mutex::new(OpenTransactions::default()),
             connections: AtomicU64::new(0),
             statements: RwLock::new(()),
+            pause_before_log: AtomicU64::new(0),
             file_access,
             file: None,
             changed: AtomicBool::new(false),
@@ -1323,15 +1326,34 @@ impl DatabaseInstance {
         }
     }
 
+    /// For tests: has each commit wait between its changes and its entry in the log, as a slow thread would.
+    #[doc(hidden)]
+    pub fn pause_before_log(&self, milliseconds: u64) {
+        self.pause_before_log.store(milliseconds, AtomicOrdering::Relaxed);
+    }
+
     /// Makes a commit durable, in the log of the file, and checkpoints if the log has grown past
     /// `threshold` bytes and nobody is in the middle of a transaction. A checkpoint that fails is the error it
     /// returns, with whether the commit is durable anyway, being in the log (`DuckTransactionManager::CommitTransaction`).
-    fn log_commit(&self, threshold: u64, entry_limit: u64, abort: &str) -> Result<Option<(Error, bool)>> {
+    ///
+    /// `held` is the lock of this database, kept since what is committed was written: until the log has that, no
+    /// checkpoint may come between, as the blocks an append left open have no place in the file yet.
+    fn log_commit(
+        &self,
+        held: Option<parking_lot::RwLockReadGuard<'_, ()>>,
+        threshold: u64,
+        entry_limit: u64,
+        abort: &str,
+    ) -> Result<Option<(Error, bool)>> {
         let Some(file) = self.file.as_ref().filter(|_| self.file_access.is_none()) else {
             return Ok(None);
         };
+        let pause = self.pause_before_log.load(AtomicOrdering::Relaxed);
+        if pause > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(pause));
+        }
         // what a statement is in the middle of isn't committed, nor are its rows all there
-        let reading = self.statements.read();
+        let reading = held.unwrap_or_else(|| self.statements.read());
         let blocks = file.buffer.block_manager();
         let mut log = file.log.lock();
         let identifier = blocks.main_header().db_identifier;
@@ -4937,32 +4959,46 @@ impl ClientContext {
                     self.end_transaction(transaction);
                     return Err(error);
                 }
+                let databases: Vec<_> = transaction.forks.iter().map(|(database, _)| database.clone()).collect();
+                let modified = transaction.modified.clone();
+                let is_modified =
+                    |database: &Arc<DatabaseInstance>| modified.as_ref().is_some_and(|db| Arc::ptr_eq(db, database));
+                // the one it wrote to comes last, and its lock is kept until the log has what it wrote: with another
+                // one to wait for then, two transactions could wait for each other
+                let mut held = None;
                 if !rollback {
-                    for (database, fork) in &transaction.forks {
-                        let _writing = database.statements.write();
-                        if let Err(error) = fork.commit() {
-                            drop(_writing);
+                    let mut order: Vec<usize> = (0..databases.len()).collect();
+                    order.sort_by_key(|&at| is_modified(&databases[at]));
+                    for at in order {
+                        let writing = databases[at].statements.write();
+                        if let Err(error) = transaction.forks[at].1.commit() {
+                            drop(writing);
                             self.end_transaction(transaction);
                             return Err(error);
                         }
+                        if is_modified(&databases[at]) {
+                            held = Some(parking_lot::RwLockWriteGuard::downgrade(writing));
+                        }
                     }
                 }
-                let databases: Vec<_> = transaction.forks.iter().map(|(database, _)| database.clone()).collect();
                 if !rollback {
                     // the secrets it changed stay as they are
                     transaction.secret_undo.clear();
                 }
                 self.end_transaction(transaction);
                 if !rollback {
-                    let current = self.db.clone();
                     let mut result = Ok(());
-                    for database in &databases {
-                        self.db = database.clone();
-                        result = result.and(self.log_commit());
+                    if let Some(modified) = modified.as_ref().filter(|_| held.is_some()) {
+                        result = self.log_commit_of(modified, held.take());
                     }
-                    self.db = current;
+                    for database in databases.iter().filter(|database| !is_modified(database)) {
+                        result = result.and(self.log_commit_of(database, None));
+                    }
                     result?;
                 }
+                // what still refers to one of them would keep it from being closed
+                drop(held);
+                drop(modified);
                 // a database detached while this transaction had it closes now
                 for database in databases {
                     if self.is_detached(&database) {
@@ -4996,18 +5032,22 @@ impl ClientContext {
 
     /// A commit, as far as this connection can fail one.
     fn log_commit(&self) -> Result<()> {
-        self.log_commit_of(&self.db.clone())
+        self.log_commit_of(&self.db.clone(), None)
     }
 
-    /// `log_commit` of `database`, which a statement wrote without running in it.
-    fn log_commit_of(&self, database: &Arc<DatabaseInstance>) -> Result<()> {
+    /// `log_commit` of `database`, whose lock is `held` since it was written, if it is.
+    fn log_commit_of(
+        &self,
+        database: &Arc<DatabaseInstance>,
+        held: Option<parking_lot::RwLockReadGuard<'_, ()>>,
+    ) -> Result<()> {
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
         let entry_limit = self
             .setting_text("wal_autocheckpoint_entries")
             .trim()
             .parse()
             .unwrap_or(0);
-        match database.log_commit(self.checkpoint_threshold(), entry_limit, &abort)? {
+        match database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort)? {
             None => Ok(()),
             Some((error, true)) => Err(self.autocheckpoint_error(database, error)),
             // `error.Merge`: with nothing in the log, the commit failed (`TransactionContext::Commit`)
@@ -5681,6 +5721,8 @@ impl ClientContext {
         );
         let previous_sequence_writes = self.sequence_writes.lock().expect("not poisoned").take();
         let db = self.db.clone();
+        // the lock of a statement that writes, until its changes are in the log
+        let mut writing = None;
         let result = if self.transaction.is_some() {
             // on a fork of its own, which nobody else writes to
             let before = changes_entries.then(|| self.catalog().snapshot());
@@ -5714,7 +5756,7 @@ impl ClientContext {
             self.execute_statement(statement)
         } else {
             // UPDATE and DELETE rewrite tables, which would pull the rows from under a scan
-            let _writing = db.statements.write();
+            writing = Some(db.statements.write());
             let before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
             // what others added stays: this is only known for sure while nobody else can write
             let rows = appending.as_ref().map(|table| table.row_count());
@@ -5778,11 +5820,12 @@ impl ClientContext {
                     return Err(error);
                 }
             }
-            // also for a SELECT, as `nextval` is one
-            self.log_commit()?;
+            // also for a SELECT, as `nextval` is one; not with the lock of a database that `USE` has left
+            let held = writing.take().filter(|_| Arc::ptr_eq(&db, &self.db));
+            self.log_commit_of(&self.db.clone(), held.map(parking_lot::RwLockWriteGuard::downgrade))?;
             // the sequences of another database the statement advanced commit there
             if let Some(database) = sequence_database.filter(|database| !Arc::ptr_eq(database, &self.db)) {
-                self.log_commit_of(&database)?;
+                self.log_commit_of(&database, None)?;
             }
         }
         result
