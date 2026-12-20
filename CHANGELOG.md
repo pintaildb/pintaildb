@@ -9,7 +9,8 @@
   written to, its statistics may be wrong until you run `CHECKPOINT` on it once with this release. See Fixes.
 - **Several connections of one process, in 0.1.0 to 0.1.3:** queries beside a large `INSERT` could count rows twice or
   miss some, and queries just after an `UPDATE` could miss the changed rows. In rare cases, a `CHECKPOINT` beside
-  statements that added many rows made the database file unreadable. See Fixes.
+  statements that added more than 614,400 rows to a table, together or alone, made part of that table unreadable. See
+  Fixes.
 - **Wrong results in 0.1.0 to 0.1.3:** `min` and `max` of a text column in a database file could give a cut-off text. See
   Fixes.
 - **Security, in 0.1.0 to 0.1.3:** preparing a statement could show the columns of a file that only another database's
@@ -800,11 +801,15 @@
   C++ (phase 858).
 - With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
   that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
-- **Unreadable files, in 0.1.0 to 0.1.3:** a `CHECKPOINT`, also an automatic one, could come between an `INSERT` or
-  `CREATE TABLE AS` of another connection and its entry in the log. When more than 614,400 rows of a table were on their
-  way into the file, from one statement or from several connections at once, the file could then not be read after it was
+- **Unreadable tables, in 0.1.0 to 0.1.3:** a `CHECKPOINT`, also an automatic one, could come between an `INSERT` or
+  `CREATE TABLE AS` of another connection and its entry in the log. When more than 614,400 rows were on their way to one
+  table then, from one statement or from several connections at once, some of them could not be read after the file was
   opened again ("Corrupt database file: block ... is past the end of the file"). This was rare. A commit now keeps
-  checkpoints out until the log has it (phase 872).
+  checkpoints out until the log has it. This release can't repair such a file, and neither can another `CHECKPOINT`.
+  While the database is still open, the table reads correctly: copy it to another file before closing. Afterwards, the
+  other tables can still be read and copied one by one; of the damaged table, only the rows in undamaged parts, for
+  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table. Load that table
+  again from its source or a backup (phase 872).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
