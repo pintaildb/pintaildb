@@ -310,6 +310,7 @@ impl ClientContext {
     /// `CREATE SECRET`: binds the statement and runs `PhysicalCreateSecret`; the result is a row
     /// with `true`.
     pub(crate) fn create_secret(&mut self, info: &CreateInfo) -> Result<MaterializedQueryResult> {
+        self.check_secret_statement("CREATE SECRET")?;
         let bound = self.bind_create_secret(info)?;
         let settings = self.secret_settings();
         let change = self
@@ -332,6 +333,7 @@ impl ClientContext {
 
     /// `DROP SECRET` (`PhysicalDrop` of a `SECRET_ENTRY`).
     pub(crate) fn drop_secret(&mut self, info: &DropInfo) -> Result<()> {
+        self.check_secret_statement("DROP SECRET")?;
         let persist_type = match info.secret_persist {
             Some("PERSISTENT") => SecretPersistType::Persistent,
             Some(_) => SecretPersistType::Temporary,

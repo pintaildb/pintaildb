@@ -160,6 +160,24 @@ async fn the_servers_users_log_in_to_the_notebook() {
     assert_eq!(outside.status, 400);
     assert!(outside.body.contains("disabled by configuration"), "{}", outside.body);
 
+    // nor does it take credentials, as SQL or as a connection
+    for sql in [
+        "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+        "SELECT 1; CREATE PERSISTENT SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+        "DROP SECRET IF EXISTS s",
+        "SET s3_secret_access_key = 'hidden'",
+    ] {
+        let answer = run(address, &alice, sql).await;
+        assert_eq!(answer.status, 400, "{sql}: {}", answer.body);
+        assert!(answer.body.contains("takes no credentials"), "{sql}: {}", answer.body);
+    }
+    let json = [("Cookie", alice.as_str()), ("Content-Type", "application/json")];
+    let new = serde_json::json!({
+        "name": "s", "type": "s3", "provider": "config", "options": { "key_id": "key", "secret": "hidden" },
+    });
+    let made = send(address, "POST", "/api/connections", &json, &new.to_string()).await;
+    assert_eq!(made.status, 403, "{}", made.body);
+
     // bob picks one of his databases
     let bob = log_in(address, "bob", "builder").await.cookie();
     assert_eq!(
