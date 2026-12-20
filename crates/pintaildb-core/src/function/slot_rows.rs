@@ -1867,7 +1867,7 @@ mod tests {
                     (extreme(false), Some(1)),
                     (extreme(true), Some(1)),
                 ],
-                LogicalTypeId::UBigint => vec![(extreme(false), Some(0)), (extreme(true), Some(0))],
+                LogicalTypeId::UBigInt => vec![(extreme(false), Some(0)), (extreme(true), Some(0))],
                 _ => vec![(CellKind::Double, Some(0)), (CellKind::Double, Some(0))],
             };
             let shape = KeyShape::new(&[LogicalType::BIGINT]).unwrap();
@@ -1895,7 +1895,7 @@ mod tests {
                     let number = |i: usize| (i * (of + 7919)) as i64 % 10_007 - if of == 0 { 5000 } else { 0 };
                     let mut column = match ty.id() {
                         LogicalTypeId::Integer => Vector::from_fn::<i32>(ty.clone(), ROWS, |i| number(i) as i32),
-                        LogicalTypeId::UBigint => Vector::from_fn::<u64>(ty.clone(), ROWS, |i| number(i) as u64),
+                        LogicalTypeId::UBigInt => Vector::from_fn::<u64>(ty.clone(), ROWS, |i| number(i) as u64),
                         _ => Vector::from_fn::<f64>(ty.clone(), ROWS, |i| number(i) as f64 / 8.0),
                     };
                     // some groups have no value at all
@@ -1959,7 +1959,7 @@ mod tests {
                     (all.rows.stride, slots.clone(), all.lists(&slots), both.lists(&of_slots))
                 };
                 let (shared, apart) = (filled(true), filled(false));
-                assert!(shared.0 < apart.0 || ty.id() == LogicalTypeId::UBigint);
+                assert!(shared.0 < apart.0 || ty.id() == LogicalTypeId::UBigInt);
                 assert_eq!(shared.1, apart.1);
                 assert_eq!(
                     format!("{:?}", shared.2),
