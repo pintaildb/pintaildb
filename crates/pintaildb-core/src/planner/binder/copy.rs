@@ -16,6 +16,7 @@ use crate::execution::csv::{
 use crate::execution::csv_sniffer::{Parsing, Sniffed, can_cast, sniff};
 use crate::execution::csv_state_machine::NewLine;
 use crate::execution::file_system::{self, Compression};
+use crate::execution::multi_file::{FileList, HivePartitions};
 use crate::execution::parquet::Partitioning;
 use crate::function::combine_types::force_max_logical_type;
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
@@ -1379,11 +1380,13 @@ impl Binder<'_> {
         let first_mismatch = first.mismatch.clone();
         let files = if arguments.union_by_name {
             // `UnionByName::UnionCols`: all the columns, each with a type all its files fit, which sniffs every file
+            let after = arguments
+                .files
+                .read_after_first(self.threads(), |path| Ok(Self::csv_sniff(&arguments, path)?.0))?;
             let paths = arguments.files.all()?;
             let mut files = Vec::with_capacity(paths.len());
             let mut sniffed = vec![first];
-            for path in &paths[1..] {
-                let (file, _) = Self::csv_sniff(&arguments, path)?;
+            for file in after {
                 for (column, ty) in file.names.iter().zip(&file.types) {
                     match names.iter().position(|n| n.eq_ignore_ascii_case(column)) {
                         Some(i) => types[i] = force_max_logical_type(&types[i], ty),
@@ -1449,12 +1452,7 @@ impl Binder<'_> {
             output_names.push(column.clone());
             output_types.push(LogicalType::VARCHAR);
         }
-        // `AutoDetectHivePartitioning` looks at every file, unless the first has no partitions
-        let hive = if hive_needs_all_files(&first_path, &arguments.hive) {
-            hive_columns_with(&arguments.files.all()?, &arguments.hive, &names)?
-        } else {
-            hive_columns_with(std::slice::from_ref(&first_path), &arguments.hive, &names)?
-        };
+        let hive = hive_columns_with(&arguments.files, &arguments.hive, &names)?;
         for (key, ty) in &hive {
             output_names.push(key.clone());
             output_types.push(ty.clone());
@@ -3497,11 +3495,6 @@ impl Binder<'_> {
     }
 }
 
-/// `HivePartitioning::Parse`: the keys of a path, sorted, with their values.
-fn sorted_parts(path: &str) -> std::collections::BTreeMap<String, Option<String>> {
-    hive_parts(path).into_iter().collect()
-}
-
 /// [`hive_partition_columns`] for a reader outside of the binder (a table function of an extension): `wanted` is
 /// `hive_partitioning` when the call gives it, and `autocast` is `hive_types_autocast`.
 pub fn reader_hive_columns(
@@ -3510,7 +3503,7 @@ pub fn reader_hive_columns(
     autocast: bool,
 ) -> Result<Vec<(String, LogicalType)>> {
     hive_partition_columns(
-        files,
+        &FileList::new(files.to_vec()),
         &HiveOptions {
             wanted,
             types: Vec::new(),
@@ -3521,95 +3514,93 @@ pub fn reader_hive_columns(
 
 /// The hive partition columns of `files` (`AutoDetectHivePartitioning` and `MultiFileReader::BindOptions`), by
 /// key: also those the files have as a column, which they override.
-/// Whether [`hive_partition_columns`] needs every file, given the first: not when hive partitioning is off, nor when
-/// it is detected and the first file's path has no partitions (`AutoDetectHivePartitioningInternal` stops there).
-pub(super) fn hive_needs_all_files(first: &str, options: &HiveOptions) -> bool {
-    let detected = options.wanted.is_none() && options.types.is_empty();
-    match options.wanted {
-        Some(false) => false,
-        _ => !(detected && sorted_parts(first).is_empty()),
-    }
-}
-
-pub(super) fn hive_partition_columns(files: &[String], options: &HiveOptions) -> Result<Vec<(String, LogicalType)>> {
+///
+/// C++ finds every file for them. This stops where the files after can't change what it gives: without partitions in
+/// the first file, at the first file that differs where they are detected, and, where they are asked for, once the
+/// type of each is known (given, not detected, or VARCHAR) while a remote glob is still being listed. The list then
+/// checks the files found later ([`FileList::expect_partitions`]).
+pub(super) fn hive_partition_columns(files: &FileList, options: &HiveOptions) -> Result<Vec<(String, LogicalType)>> {
     let invalid = |message: String| Error::new(ErrorKind::InvalidInput, message);
-    let Some(first_file) = files.first() else {
+    let Some(first_file) = files.first()? else {
         return Ok(Vec::new());
     };
-    let parts: Vec<_> = files.iter().map(|path| sorted_parts(path)).collect();
-    let first = &parts[0];
     let types_given = !options.types.is_empty();
-    if options.wanted == Some(false) && types_given {
-        return Err(invalid(
-            "cannot disable hive_partitioning when hive_types is enabled".to_string(),
-        ));
-    }
-    let enabled = match options.wanted {
-        Some(wanted) => wanted,
-        // hive_types implies hive_partitioning
-        None if types_given => true,
-        // `AutoDetectHivePartitioningInternal`
-        None => {
-            !first.is_empty()
-                && parts
-                    .iter()
-                    .all(|file| file.len() == first.len() && file.keys().all(|key| first.contains_key(key)))
+    if options.wanted == Some(false) {
+        if types_given {
+            return Err(invalid(
+                "cannot disable hive_partitioning when hive_types is enabled".to_string(),
+            ));
         }
-    };
-    if !enabled {
         return Ok(Vec::new());
     }
-    for (path, file) in files.iter().zip(&parts) {
-        if let Some(key) = first.keys().find(|key| !file.contains_key(*key)) {
-            return Err(binder_error(format!(
-                "Hive partition mismatch between file \"{first_file}\" and \"{path}\": key \"{key}\" not found"
-            )));
-        }
-        if file.len() != first.len() {
-            return Err(binder_error(format!(
-                "Hive partition mismatch between file \"{first_file}\" and \"{path}\""
-            )));
-        }
-    }
-    if let Some((name, _)) = options.types.iter().find(|(name, _)| !first.contains_key(name)) {
-        return Err(invalid(format!(
-            "Unknown hive_type: \"{name}\" does not appear to be a partition"
-        )));
+    // hive_types implies hive_partitioning
+    let asked = options.wanted == Some(true) || types_given;
+    let partitions = HivePartitions::of(first_file);
+    let keys = partitions.keys().to_vec();
+    if !asked && keys.is_empty() {
+        return Ok(Vec::new());
     }
     let parsing = Parsing {
         decimal_separator: b'.',
         ..Parsing::default()
     };
-    let mut hive = Vec::with_capacity(first.len());
-    for key in first.keys() {
-        if let Some((_, ty)) = options.types.iter().find(|(name, _)| name == key) {
-            hive.push((key.clone(), ty.clone()));
-            continue;
+    // `AutoDetectHiveTypesInternal`: the first candidate each value casts to, VARCHAR where they differ
+    let given: Vec<Option<&LogicalType>> = keys
+        .iter()
+        .map(|key| options.types.iter().find(|(name, _)| name == key).map(|(_, ty)| ty))
+        .collect();
+    let detects = |at: usize, detected: &[Option<LogicalType>]| {
+        given[at].is_none() && options.autocast && detected[at] != Some(LogicalType::VARCHAR)
+    };
+    let mut detected: Vec<Option<LogicalType>> = vec![None; keys.len()];
+    let mut at = 0;
+    loop {
+        if asked && files.listing() && !(0..keys.len()).any(|key| detects(key, &detected)) {
+            files.expect_partitions(partitions.clone())?;
+            break;
         }
-        if !options.autocast {
-            hive.push((key.clone(), LogicalType::VARCHAR));
-            continue;
+        let Some(path) = files.get(at)? else {
+            break;
+        };
+        at += 1;
+        if let Err(error) = partitions.check(&path) {
+            // `AutoDetectHivePartitioningInternal`: files that differ have no partitions unless they are asked for
+            return if asked { Err(error) } else { Ok(Vec::new()) };
         }
-        // `AutoDetectHiveTypesInternal`: the first candidate each value casts to, VARCHAR where they differ
-        let mut detected: Option<LogicalType> = None;
-        for value in parts.iter().filter_map(|file| file.get(key).cloned().flatten()) {
+        let values: std::collections::HashMap<String, Option<String>> = hive_parts(&path).into_iter().collect();
+        for (i, key) in keys.iter().enumerate() {
+            if !detects(i, &detected) {
+                continue;
+            }
+            let Some(Some(value)) = values.get(key) else {
+                continue;
+            };
             let ty = [LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::BIGINT]
                 .into_iter()
-                .find(|ty| can_cast(&value, ty, &parsing))
+                .find(|ty| can_cast(value, ty, &parsing))
                 .unwrap_or(LogicalType::VARCHAR);
-            detected = match detected {
+            detected[i] = match detected[i].take() {
                 Some(previous) if previous != ty => Some(LogicalType::VARCHAR),
                 _ => Some(ty),
             };
         }
-        hive.push((key.clone(), detected.unwrap_or(LogicalType::VARCHAR)));
     }
-    Ok(hive)
+    if let Some((name, _)) = options.types.iter().find(|(name, _)| !keys.contains(name)) {
+        return Err(invalid(format!(
+            "Unknown hive_type: \"{name}\" does not appear to be a partition"
+        )));
+    }
+    let types: Vec<LogicalType> = given
+        .iter()
+        .zip(detected)
+        .map(|(given, detected)| given.cloned().or(detected).unwrap_or(LogicalType::VARCHAR))
+        .collect();
+    Ok(keys.into_iter().zip(types).collect())
 }
 
 /// The hive partition columns of `files` that are not columns of the files themselves.
 pub(super) fn hive_columns(
-    files: &[String],
+    files: &FileList,
     wanted: Option<bool>,
     names: &[String],
 ) -> Result<Vec<(String, LogicalType)>> {
@@ -3622,7 +3613,7 @@ pub(super) fn hive_columns(
 
 /// [`hive_partition_columns`], without those the files have as a column.
 pub(super) fn hive_columns_with(
-    files: &[String],
+    files: &FileList,
     options: &HiveOptions,
     names: &[String],
 ) -> Result<Vec<(String, LogicalType)>> {
@@ -3720,7 +3711,7 @@ impl Binder<'_> {
         let mut names = ["filename", "content", "size", "last_modified"]
             .map(String::from)
             .to_vec();
-        let hive = hive_columns(&files, None, &names)?;
+        let hive = hive_columns(&FileList::new(files.clone()), None, &names)?;
         let mut rows = Vec::with_capacity(files.len());
         for file in files {
             let mut partitions = Vec::with_capacity(hive.len());

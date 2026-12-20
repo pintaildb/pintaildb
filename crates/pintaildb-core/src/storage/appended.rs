@@ -205,6 +205,14 @@ impl TableSource for AppendedTable {
         }
     }
 
+    fn part_starts(&self, group: usize, columns: &[usize], parts: usize) -> Result<Option<Vec<usize>>> {
+        let (part, inner, _) = self.groups[group];
+        match &self.parts[part] {
+            AppendedPart::Source(source) => source.part_starts(inner, columns, parts),
+            _ => Ok(None),
+        }
+    }
+
     fn packed_validity(&self, group: usize, column: usize) -> Result<Option<crate::catalog::PackedColumn>> {
         let (part, inner, _) = self.groups[group];
         match &self.parts[part] {

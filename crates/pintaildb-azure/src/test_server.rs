@@ -527,12 +527,21 @@ impl TestServer {
 
     fn list_blobs(&self, state: &State, container: &str, request: &Request) -> Vec<u8> {
         let prefix = format!("{container}/{}", request.query("prefix").unwrap_or_default());
-        let names: Vec<(String, Vec<u8>)> = state
+        // up to the delimiter after the prefix, if one is given; a name that ends there has no data
+        let delimiter = request.query("delimiter").filter(|delimiter| !delimiter.is_empty());
+        let mut names: Vec<(String, Option<Vec<u8>>)> = state
             .files
             .range(prefix.clone()..)
             .take_while(|(key, _)| key.starts_with(&prefix))
-            .map(|(key, data)| (key[container.len() + 1..].to_string(), data.clone()))
+            .map(|(key, data)| {
+                let end = delimiter.and_then(|delimiter| Some(key[prefix.len()..].find(delimiter)? + delimiter.len()));
+                match end {
+                    Some(end) => (key[container.len() + 1..prefix.len() + end].to_string(), None),
+                    None => (key[container.len() + 1..].to_string(), Some(data.clone())),
+                }
+            })
             .collect();
+        names.dedup();
         if names.is_empty()
             && !state.files.keys().any(|key| key.starts_with(&format!("{container}/")))
             && container == "missing"
@@ -546,6 +555,13 @@ impl TestServer {
         let (page, next) = self.page(&names, request.query("marker"));
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults><Blobs>");
         for (name, data) in page {
+            let Some(data) = data else {
+                xml += &format!(
+                    "<BlobPrefix><Name>{}</Name></BlobPrefix>",
+                    name.replace('&', "&amp;").replace('<', "&lt;")
+                );
+                continue;
+            };
             xml += &format!(
                 "<Blob><Name>{}</Name><Properties><Last-Modified>{DATE}</Last-Modified><Etag>{}</Etag>\
                  <Content-Length>{}</Content-Length></Properties></Blob>",

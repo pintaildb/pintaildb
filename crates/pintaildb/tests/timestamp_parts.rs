@@ -244,3 +244,113 @@ fn parts_across_month_and_year_ends_in_any_order() {
         "2024-12,2025-1"
     );
 }
+
+/// `epoch_ms`, `epoch_us` and `epoch_ns` of every type that has them, on a column and on each row as a constant.
+#[test]
+fn epochs_of_dates_and_timestamps() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query(
+        "CREATE TABLE e AS SELECT * FROM (VALUES (1, TIMESTAMP '1970-01-01 00:00:00.0005'),
+         (2, TIMESTAMP '1969-12-31 23:59:59.9995'), (3, TIMESTAMP '1969-12-31 23:59:59.999501'),
+         (4, TIMESTAMP '2009-01-04 02:52:00'), (5, TIMESTAMP 'infinity'), (6, TIMESTAMP '-infinity'), (7, NULL),
+         (8, TIMESTAMP '1677-09-22 00:00:00.123456')) v(i, ts)",
+    )
+    .unwrap();
+    let micros = "1:1/500/500000 2:-1/-500/-500000 3:0/-499/-499000 \
+                  4:1231037520000/1231037520000000/1231037520000000000 5:-/-/- 6:-/-/- 7:-/-/- \
+                  8:-9223286399877/-9223286399876544/-9223286399876544000";
+    for (ty, expected) in [
+        ("TIMESTAMP", micros),
+        ("TIMESTAMPTZ", micros),
+        (
+            "TIMESTAMP_S",
+            "1:0/0/0 2:0/0/0 3:0/0/0 4:1231037520000/1231037520000000/1231037520000000000 \
+             5:9223372036855/9223372036854775/- 6:-9223372036855/-9223372036854776/- 7:-/-/- \
+             8:-9223286400000/-9223286400000000/-9223286400000000000",
+        ),
+        (
+            "TIMESTAMP_MS",
+            "1:1/1000/1000000 2:-1/-1000/-1000000 3:0/0/0 4:1231037520000/1231037520000000/1231037520000000000 \
+             5:9223372036855/9223372036854775/- 6:-9223372036855/-9223372036854776/- 7:-/-/- \
+             8:-9223286399877/-9223286399877000/-9223286399877000000",
+        ),
+        (
+            "TIMESTAMP_NS",
+            "1:1/500/500000 2:-1/-500/-500000 3:0/-499/-499000 4:1231037520000/1231037520000000/1231037520000000000 \
+             5:9223372036855/9223372036854775/- 6:-9223372036855/-9223372036854776/- 7:-/-/- \
+             8:-9223286399877/-9223286399876544/-9223286399876544000",
+        ),
+        (
+            "DATE",
+            "1:0/0/0 2:-86400000/-86400000000/-86400000000000 3:-86400000/-86400000000/-86400000000000 \
+             4:1231027200000/1231027200000000/1231027200000000000 5:-/-/- 6:-/-/- 7:-/-/- \
+             8:-9223286400000/-9223286400000000/-9223286400000000000",
+        ),
+    ] {
+        let shown = "i || ':' || coalesce(epoch_ms(v)::VARCHAR, '-') || '/' || coalesce(epoch_us(v)::VARCHAR, '-') \
+                     || '/' || coalesce(epoch_ns(v)::VARCHAR, '-')";
+        let sql = format!("SELECT string_agg({shown}, ' ' ORDER BY i) FROM (SELECT i, ts::{ty} AS v FROM e)");
+        assert_eq!(one(&mut conn, &sql), expected, "{ty}");
+        // one row at a time: the values are constants
+        for (i, row) in (1..).zip(expected.split(' ')) {
+            let value = one(
+                &mut conn,
+                &format!("SELECT coalesce(ts::VARCHAR, '') FROM e WHERE i = {i}"),
+            );
+            let value = if value.is_empty() {
+                "NULL".to_string()
+            } else {
+                format!("'{value}'")
+            };
+            let sql = format!("SELECT {shown} FROM (SELECT {i} AS i, {value}::TIMESTAMP::{ty} AS v)");
+            assert_eq!(one(&mut conn, &sql), row, "{ty} {value}");
+        }
+    }
+    for (sql, message) in [
+        (
+            "SELECT epoch_ns(v) FROM (VALUES (TIMESTAMP '2400-01-01')) t(v)",
+            "Could not convert Timestamp(US) to Timestamp(NS)",
+        ),
+        (
+            "SELECT epoch_ns(v) FROM (VALUES (DATE '2400-01-01')) t(v)",
+            "Could not convert DATE (2400-01-01) to nanoseconds",
+        ),
+        (
+            "SELECT epoch_us(v) FROM (VALUES (DATE '300000-01-01')) t(v)",
+            "Could not convert DATE (300000-01-01) to microseconds",
+        ),
+    ] {
+        let error = conn.query(sql).err().unwrap_or_else(|| panic!("{sql} gave a result"));
+        assert!(error.to_string().contains(message), "{sql}: {error}");
+    }
+}
+
+/// Texts of the form most files have are read by their positions; they give the timestamps they were written from, and
+/// the others fail with the text in the error.
+#[test]
+fn texts_cast_to_the_timestamps_they_were_written_from() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    rows(&mut conn);
+    conn.query(
+        "CREATE TABLE texts AS SELECT ts, ts::VARCHAR AS plain, date_trunc('second', ts)::VARCHAR AS whole FROM t",
+    )
+    .unwrap();
+    for ty in ["TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS"] {
+        let sql = format!(
+            "SELECT count(*) FILTER (WHERE whole::{ty} IS DISTINCT FROM date_trunc('second', ts)::{ty}) || ' ' || \
+             count(*) FILTER (WHERE plain::{ty} IS DISTINCT FROM ts::{ty}) FROM texts"
+        );
+        assert_eq!(one(&mut conn, &sql), "0 0", "{ty}");
+    }
+    let sql = "SELECT string_agg(coalesce(try_cast(s AS TIMESTAMP)::VARCHAR, '-'), ',' ORDER BY i) FROM (VALUES \
+               (1, '2009-02-28T23:59:59'), (2, '2009-02-29 00:00:00'), (3, '2009-01-04 24:00:00'), \
+               (4, '2009-01-04 02:60:00'), (5, '2009/01/04 02:52:00'), (6, '2009-1-4 02:52:00.50'), (7, NULL)) v(i, s)";
+    assert_eq!(
+        one(&mut conn, sql),
+        "2009-02-28 23:59:59,-,2009-01-05 00:00:00,-,2009-01-04 02:52:00,2009-01-04 02:52:00.5,-"
+    );
+    let error = conn
+        .query("SELECT CAST(s AS TIMESTAMP) FROM (VALUES ('2009-02-29 00:00:00')) v(s)")
+        .expect_err("no such day");
+    assert!(error.to_string().contains("\"2009-02-29 00:00:00\""), "{error}");
+}

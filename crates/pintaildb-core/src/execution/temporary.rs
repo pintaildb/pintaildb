@@ -121,6 +121,8 @@ pub struct QueryMemory {
     force_spill: std::sync::atomic::AtomicBool,
     /// `gpu`: whether aggregates may run on the GPU, a [`GpuMode`]
     gpu: std::sync::atomic::AtomicU8,
+    /// what the query reads its tables by, if others may change them before it ends
+    snapshot: std::sync::OnceLock<Arc<super::snapshot::QuerySnapshot>>,
 }
 
 /// The `gpu` setting (`docs/GPU_DESIGN.md` §7): whether a query's scans and aggregates run on a GPU.
@@ -190,7 +192,17 @@ impl QueryMemory {
             encrypt_files: std::sync::atomic::AtomicBool::new(false),
             force_spill: std::sync::atomic::AtomicBool::new(false),
             gpu: std::sync::atomic::AtomicU8::new(GpuMode::Off as u8),
+            snapshot: std::sync::OnceLock::new(),
         })
+    }
+
+    /// What the plans made while the query runs read their tables by, said once, before it starts.
+    pub fn set_snapshot(&self, snapshot: Arc<super::snapshot::QuerySnapshot>) {
+        self.snapshot.get_or_init(|| snapshot);
+    }
+
+    pub fn snapshot(&self) -> Option<Arc<super::snapshot::QuerySnapshot>> {
+        self.snapshot.get().cloned()
     }
 
     /// `temp_file_encryption`.
