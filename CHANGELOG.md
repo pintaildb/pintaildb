@@ -643,6 +643,8 @@
 
 ### Fixes
 
+- With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
+  that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that

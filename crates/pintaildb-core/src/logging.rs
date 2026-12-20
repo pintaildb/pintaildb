@@ -1312,7 +1312,13 @@ thread_local! {
 
 /// Runs `f` with `target` as the logger of the files it opens.
 pub fn with_file_logging<R>(target: &Arc<LogTarget>, f: impl FnOnce() -> R) -> R {
-    let previous = FILE_LOGGER.with(|logger| logger.replace(Some(target.clone())));
+    with_file_logger(Some(target.clone()), f)
+}
+
+/// Runs `f` with `logger` ([`current_file_logger`] of the thread that `f` works for) as the logger of the files it
+/// opens; with none, they log nothing.
+pub fn with_file_logger<R>(logger: Option<Arc<LogTarget>>, f: impl FnOnce() -> R) -> R {
+    let previous = FILE_LOGGER.with(|current| current.replace(logger));
     let result = f();
     FILE_LOGGER.with(|logger| *logger.borrow_mut() = previous);
     result

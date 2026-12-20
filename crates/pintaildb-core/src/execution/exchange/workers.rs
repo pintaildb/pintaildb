@@ -16,6 +16,7 @@ use super::{
 use crate::execution::file_system::{current_file_system, with_file_system};
 use crate::execution::temporary::{QueryMemory, with_memory};
 use crate::execution::{create_physical, execute_plan_with};
+use crate::logging::{current_file_logger, with_file_logger};
 use crate::optimizer::distribute_cost::ClusterProfile;
 use crate::planner::envelope::{Capabilities, bind_placeholders, envelope_session, read_envelope};
 use crate::planner::fragment::{TableLookup, without_verification};
@@ -263,6 +264,7 @@ impl Workers for LocalWorkers {
         self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
         let exchanges: Vec<ExchangeId> = work.exchanges.iter().map(|(id, _)| *id).collect();
         let files = current_file_system();
+        let logger = current_file_logger();
         let fragments: Vec<Fragment<'_>> = work
             .fragments
             .iter()
@@ -272,9 +274,12 @@ impl Workers for LocalWorkers {
                 let interrupt = interrupt.clone();
                 let transport = &self.transport;
                 let files = files.clone();
+                let logger = logger.clone();
                 Box::new(move || {
                     let ran = with_file_system(files, || {
-                        worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
+                        with_file_logger(logger, || {
+                            worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
+                        })
                     });
                     for &(exchange, partition) in &fragment.reads {
                         let query = work.query;
