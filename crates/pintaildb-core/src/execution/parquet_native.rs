@@ -1701,6 +1701,7 @@ pub(super) struct NativeFilter {
 
 /// A cast of the column of a filter (at 0) that its expressions read at 1, made once for them all, and for the pushed
 /// field of the scan it is, if it is one.
+#[derive(Debug, Clone)]
 pub(super) struct SharedCast {
     pub cast: crate::planner::expression::BoundExpr,
     pub field: Option<usize>,
