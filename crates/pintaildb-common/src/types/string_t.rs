@@ -242,7 +242,8 @@ const CHUNK_SIZE: usize = 16 * 1024;
 
 /// One block of a [`StringHeap`], held by the pointer its allocation gave. Strings point into it, so it is written
 /// only through that pointer: a `&mut [u8]` over the block would end those pointers (under Stacked Borrows, which
-/// Miri checks), though the bytes they read are never written again.
+/// Miri checks), though the bytes they read are never written again. Its memory is not zeroed: only bytes written are
+/// read, through the strings made of them.
 struct Chunk {
     ptr: std::ptr::NonNull<u8>,
     len: usize,
@@ -250,7 +251,7 @@ struct Chunk {
 
 impl Chunk {
     fn new(len: usize) -> Self {
-        let block: Box<[u8]> = vec![0u8; len].into_boxed_slice();
+        let block = Box::<[u8]>::new_uninit_slice(len);
         let ptr = std::ptr::NonNull::new(Box::into_raw(block).cast::<u8>()).expect("a box is never null");
         Self { ptr, len }
     }
@@ -304,8 +305,9 @@ unsafe fn copy_short(bytes: &[u8], to: *mut u8) {
 
 impl Drop for Chunk {
     fn drop(&mut self) {
+        let block = self.ptr.as_ptr().cast::<std::mem::MaybeUninit<u8>>();
         // SAFETY: `ptr` and `len` are those of the boxed slice `new` leaked, which is freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len)) });
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(block, self.len)) });
     }
 }
 
