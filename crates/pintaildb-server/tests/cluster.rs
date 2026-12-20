@@ -901,7 +901,8 @@ async fn workers_read_the_listed_folders_with_the_keys_of_the_server() {
     std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
     let more = format!(
         "[s3]\nregion = \"eu-west-1\"\nendpoint = \"127.0.0.1:{}\"\nurl_style = \"path\"\nuse_ssl = false\n\
-         credentials_file = {keys:?}\n[[remote_files]]\npaths = [\"s3://bucket/t\"]\ndatabases = [\"one\"]\n",
+         credentials_file = {keys:?}\n[[remote_files]]\npaths = [\"s3://bucket/t\"]\ndatabases = [\"one\"]\n\
+         [limits]\nthreads = 1\n",
         store.port
     );
     let (server, address, _folder) = server_with(100, false, "server-listed", &more).await;
@@ -916,8 +917,9 @@ async fn workers_read_the_listed_folders_with_the_keys_of_the_server() {
     let waiting = cluster.clone();
     let registered = tokio::task::spawn_blocking(move || waiting.wait_for_workers(2, Duration::from_secs(60)));
     assert!(registered.await.unwrap());
+    // on a machine so slow and small (`limits.threads`) that the query misses the target
     cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
-        scan_bytes_per_second: 1e5,
+        scan_bytes_per_second: 1e4,
         target_seconds: 0.1,
         ..Default::default()
     }));
