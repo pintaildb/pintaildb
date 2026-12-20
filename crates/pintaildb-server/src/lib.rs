@@ -470,6 +470,9 @@ impl Server {
             (None, Some(dir)) => Database::open(dir.join(format!("{name}.db")), false)?,
             (None, None) => Database::open_in_memory()?,
         };
+        // its users' statements have no credentials but those the configuration gives, so far none: not their own, nor
+        // the ones of this machine
+        database.refuse_client_credentials();
         // Set by SQL, which gives the settings their types: `Database::set_startup_setting` stores text, which
         // `enable_external_access` doesn't read as false.
         let mut settings = Vec::new();

@@ -4,9 +4,23 @@
 
 ### Server
 
+- **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more;
+  those come only from the server's configuration. `CREATE SECRET`, `DROP SECRET`, the settings with keys, tokens,
+  headers or proxy passwords (`s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `extra_http_headers`,
+  `http_proxy_username`, `http_proxy_password`, `azure_storage_connection_string`, `azure_credential_chain`,
+  `azure_proxy_user_name`, `azure_proxy_password`) and URLs with a password or a signature are refused over Postgres,
+  Flight SQL and the notebook (SQLSTATE 42501). Statements read remote files anonymously: private files in S3, Google
+  Cloud Storage, R2, Azure and on web servers can't be read with SQL on a server. Remote `[[databases]]` open as before.
+  The shell, Python, the C API and embedded databases are unchanged; an application can have the same with
+  `Database::refuse_client_credentials`.
+- Security: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in a server's environment, which `[s3]` takes its keys
+  from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
+  use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
+  users who should not have its keys, replace the keys.
 - Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
   than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
-  need no keys: they read S3 with URLs that the server signs for each object with the secret of the user's session.
+  need no keys: they read S3 with URLs that the server makes for each object. As users have no credentials on a
+  server, these are objects that everyone may read.
   `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
