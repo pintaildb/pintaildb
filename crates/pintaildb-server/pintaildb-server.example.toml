@@ -6,7 +6,9 @@ listen = "127.0.0.1:5433"
 # Database `sales` is the file <data_dir>/sales.db. Leave it out to keep every database in memory.
 data_dir = "/var/lib/pintaildb"
 
-# Whether SQL may read and write the server's files and URLs (read_csv, COPY ... TO, ATTACH). Off by default.
+# Whether SQL may read and write the server's files and URLs (read_csv, COPY ... TO, ATTACH). Off by default. Files on
+# object storage and web servers are read without credentials: clients can't give any (CREATE SECRET is refused), and
+# those of [s3], [r2], [gcs] and [azure] open the files of [[databases]] only.
 external_access = false
 
 # Whether clients may also connect without TLS, and whether the server may run without [tls]. For local use only:
@@ -98,7 +100,7 @@ listen = "127.0.0.1:31337"
 # take longer than target_ms on its own. It takes two or more; start each with
 #   PINTAILDB_CLUSTER_SECRET=... pintaildb-server worker --coordinator <this server's cluster.listen>
 # They run queries of Parquet, CSV and JSON files (so external_access must be on); what reads a table runs here. They
-# need no keys: this server signs a URL for each S3 object a query reads, with the secret of its session.
+# need no keys: this server sends them a URL for each file a query reads, which is one that everyone may read.
 # The secret, 16 characters or more, is in secret_file (readable by its owner only), or in PINTAILDB_CLUSTER_SECRET.
 # Without [cluster.tls] every address must be one of this machine. With it, every process has a certificate signed by
 # a CA that signs for this cluster only, and the worker takes the same files as --tls-ca, --tls-cert and --tls-key.

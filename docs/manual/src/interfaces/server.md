@@ -162,7 +162,10 @@ shutdown_grace_ms = 5000           # how long sessions get to end on shutdown
 - **`external_access`.** Off by default: SQL can't read or write files and URLs on the server (`read_csv`,
   `COPY ... TO`, `ATTACH`), and clients can't change settings that would allow it. Only `search_path`, `schema`,
   `default_order`, `default_null_order` and `errors_as_json` can then be changed with `SET`. Turn it on only when
-  every user may read the server's files.
+  every user may read the server's files: all that the account the server runs as can read, its `credentials_file`s
+  included.
+- **Credentials for remote files** come only from this file, never from clients, whatever `external_access` is: see
+  [Remote files in statements](#remote-files-in-statements).
 - **`plaintext`.** Off by default. A server without `[tls]` must set it, and then queries and results cross the
   network readable. Use it only where the network is the machine, or one you trust.
 - **`shutdown_grace_ms`.** On SIGTERM or Ctrl-C the server stops taking clients and waits this long for sessions
@@ -240,6 +243,27 @@ share a folder: `max_size` then limits what they cache there together, so give t
 `SELECT * FROM pintaildb_remote_block_cache()` lists what the cache holds: a row per remote database file, with its
 size, how many of its blocks are cached, the bytes they and its write-ahead log take, when it was last used, and
 its folder. While `external_access` is off, it lists only the database the client is connected to.
+
+#### Remote files in statements
+
+With `external_access = true`, statements can read remote files (`SELECT ... FROM 's3://...'`), but only those that
+everyone may read: they are read without credentials. Clients can't give any, and the sections above open the files of
+`[[databases]]` and nothing else. Over every protocol, the server refuses with `Permission Error: ... this database takes
+no credentials for remote files from its clients` (SQLSTATE 42501):
+
+- `CREATE SECRET` and `DROP SECRET`, temporary and persistent;
+- `SET` of `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `extra_http_headers`, `http_proxy_username`,
+  `http_proxy_password`, `azure_storage_connection_string`, `azure_credential_chain`, `azure_proxy_user_name` and
+  `azure_proxy_password`, and of a proxy address with a user name in it;
+- URLs with a user name, with the signature of a pre-signed S3 or Google Cloud Storage URL or an Azure SAS, or with an
+  `access_token`, and S3 URLs with keys as parameters. A key in a parameter that only the web server knows as one can't be
+  told from any other parameter, and is sent.
+
+Credentials of the server's machine are not used for statements, nor shown to them: secrets stored by
+`CREATE PERSISTENT SECRET`, the AWS and Azure credential chains, and `AWS_ACCESS_KEY_ID` and the like in the environment.
+A proxy in `HTTP_PROXY` is used, without its password being shown. Settings that say where files are, such as
+`s3_endpoint` and `s3_region`, still work. To serve private data, make it a remote database in `[[databases]]`, or load it
+into a local one.
 
 ### Users
 
@@ -389,10 +413,10 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
 
 - **What they run.** Queries of Parquet, CSV and JSON files on S3 and web servers, and of local files when every worker
   is on the server's machine. A query that reads a table runs on the server. `EXPLAIN` shows which it is, and why.
-- **What they may read.** Workers have no credentials. For each S3 object a query reads, the server signs a URL with the
-  secret of the user's session. It reads that object only, and for 15 minutes; the server sends new ones while the
-  query runs. So the store lets a query read on the workers what it lets the user read. Files on Azure, and those read
-  with a bearer token, an encryption key of yours or a proxy, are read by the server.
+- **What they may read.** Workers have no credentials. The server gives them a URL for each file a query reads, with
+  the rights of the user's session and no more. As [users have no credentials](#remote-files-in-statements) on a server,
+  the remote files are those that everyone may read. Files on Azure, and those read through a proxy, are read by the
+  server.
 - **TLS.** `[cluster.tls]` is apart from the `[tls]` of the clients. Every process has a certificate, for TLS servers and
   clients, of a CA that signs for this cluster only: whoever has one, and the secret, is a member. Certificates are for
   the address each process is called at, or all for one `name` (`--tls-name`).
@@ -560,5 +584,6 @@ The ADBC driver refuses to send a message over 16 MiB unless you raise
   driver's batched inserts, or Flight SQL bulk ingest.
 - **Savepoints**, over either protocol.
 - **Server files and URLs** from SQL, unless `external_access = true`.
+- **Private remote files** from SQL, as [clients can't give credentials](#remote-files-in-statements).
 - **Changing server settings** with `SET` while `external_access` is off, apart from the few listed above.
 - **Reloading** anything but `[[users]]` without a restart.
