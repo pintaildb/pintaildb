@@ -916,8 +916,10 @@ async fn workers_read_the_listed_folders_with_the_keys_of_the_server() {
     let waiting = cluster.clone();
     let registered = tokio::task::spawn_blocking(move || waiting.wait_for_workers(2, Duration::from_secs(60)));
     assert!(registered.await.unwrap());
+    // on a machine so slow and small that the query misses the target
+    ask(&one, "SET threads = 1").await.unwrap();
     cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
-        scan_bytes_per_second: 1e5,
+        scan_bytes_per_second: 1e4,
         target_seconds: 0.1,
         ..Default::default()
     }));
