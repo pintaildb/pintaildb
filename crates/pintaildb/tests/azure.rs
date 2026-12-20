@@ -938,7 +938,7 @@ fn a_partition_filter_lists_only_the_directories_it_allows() {
     let mut connection = database.connect().unwrap();
     connection
         .query(&format!(
-            "SET azure_storage_connection_string = '{}'; SET threads = 2",
+            "CREATE SECRET s (TYPE azure, CONNECTION_STRING '{}'); SET threads = 2",
             server.connection_string()
         ))
         .unwrap();
