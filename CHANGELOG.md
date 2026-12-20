@@ -123,6 +123,8 @@
 
 ### Performance
 
+- A join on several threads takes less time to build from many rows: each thread keeps its rows in blocks, rather than
+  in columns that are copied each time they grow. TPC-DS Q78 at SF1 takes about 3% less time on 8 threads.
 - `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
   an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
   and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
