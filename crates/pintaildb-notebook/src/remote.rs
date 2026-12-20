@@ -28,6 +28,16 @@ pub(crate) fn answers(address: SocketAddr, host: &str) -> bool {
     !host.contains('@') && (name.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok())
 }
 
+/// Whether a request with this `Origin` header, for `host`, was sent by a page of another site. The token refuses those
+/// already; this refuses them whatever they know. `null`, which tells no site, is left to the token, as a browser may
+/// send it for the notebook's own page, which lets no referrer out.
+pub(crate) fn foreign(origin: &str, host: &str) -> bool {
+    origin != "null"
+        && !origin
+            .split_once("://")
+            .is_some_and(|(_, from)| from.eq_ignore_ascii_case(host))
+}
+
 /// The addresses to reach a server by that listens on `ip`: that one, or for all of them (0.0.0.0) the one this ssh
 /// session came to and the one this machine reaches others from.
 pub(crate) fn addresses(ip: IpAddr) -> Vec<IpAddr> {
@@ -129,6 +139,22 @@ mod tests {
             ] {
                 assert!(!answers(address, host), "{listens}: {host}");
             }
+        }
+    }
+
+    #[test]
+    fn pages_of_other_sites_are_foreign() {
+        for origin in ["http://10.0.0.2:8765", "HTTP://10.0.0.2:8765", "null"] {
+            assert!(!foreign(origin, "10.0.0.2:8765"), "{origin}");
+        }
+        for origin in [
+            "",
+            "http://evil.example",
+            "http://10.0.0.2:8766",
+            "http://10.0.0.2",
+            "10.0.0.2:8765",
+        ] {
+            assert!(foreign(origin, "10.0.0.2:8765"), "{origin}");
         }
     }
 

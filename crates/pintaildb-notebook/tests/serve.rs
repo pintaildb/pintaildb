@@ -262,6 +262,9 @@ fn a_server_on_the_network_answers_to_its_addresses() {
     assert_eq!(ask(host, Some(token)), 200);
     assert_eq!(ask(host, None), 401);
     assert_eq!(ask(&format!("evil.example:{}", address.port()), Some(token)), 403);
+    // from a page of another site, though it has the token; and from its own
+    assert_eq!(ask(&format!("{host}\r\nOrigin: http://evil.example"), Some(token)), 403);
+    assert_eq!(ask(&format!("{host}\r\nOrigin: http://{host}"), Some(token)), 200);
     server.stop();
     assert!(server.wait(std::time::Duration::from_secs(20)));
     // an address of documentation, so no computer's

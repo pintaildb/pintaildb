@@ -100,8 +100,8 @@ pintaildb notebook sales.db --listen 10.0.0.2
 Give the server's address on the network your laptop is on. `--listen 0.0.0.0` is every address it has, on all its
 networks; the links printed are then the ones most likely to work. Use this only on a network you trust:
 
-- Anyone who can reach the address and has the link can read and change the database, and read and write the files you
-  can.
+- Anyone who can reach the address and has the link can run any SQL, and so read and change the database, and read and
+  write files as you can.
 - Nothing is encrypted: someone who watches the network sees the link, the queries, their results, and credentials you
   type in the Connections section.
 

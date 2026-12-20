@@ -82,7 +82,7 @@ pub struct Options {
     #[arg(long, default_value_t = DEFAULT_PORT)]
     pub port: u16,
     /// The address of this computer to listen on; 0.0.0.0 is all of them. With one other than 127.0.0.1, whoever can
-    /// reach it and has the link can read and change the database, and the files you can. Nothing is encrypted.
+    /// reach it and has the link can run any SQL, and so read and write files as you can. Nothing is encrypted.
     #[arg(long, value_name = "ADDRESS", default_value_t = LOCAL)]
     pub listen: IpAddr,
     /// Print the URL but don't open a browser.
@@ -525,8 +525,9 @@ async fn run(app: Arc<App>, options: &Options, stop: Arc<Notify>) -> std::io::Re
     println!("PintailDB Notebook on {}\n\n{links}\nPress Ctrl+C to stop.", app.name);
     if !address.ip().is_loopback() {
         eprintln!(
-            "\nWarning: whoever can reach {} and has the link can read and change the database, and the files you can. \
-             The link,\nthe queries and their results cross the network unencrypted: use this on a network you trust.",
+            "\nWarning: whoever can reach {} and has the link can run any SQL, and so read and change the database and \
+             read and\nwrite files as you can. The link, the queries and their results cross the network unencrypted: \
+             use this only on a\nnetwork you trust.",
             if address.ip().is_unspecified() {
                 "this computer".to_string()
             } else {
@@ -985,7 +986,8 @@ fn refused(refusal: notebooks::Refusal) -> Response {
     }
 }
 
-/// Refuses a request for a host that isn't this server ([`remote::answers`]), and gives every answer its headers.
+/// Refuses a request for a host that isn't this server ([`remote::answers`]), and one that a page of another site sent
+/// ([`remote::foreign`]); gives every answer its headers.
 async fn check_host(State(address): State<SocketAddr>, request: Request, next: Next) -> Response {
     let host = request
         .headers()
@@ -1005,6 +1007,10 @@ async fn check_host(State(address): State<SocketAddr>, request: Request, next: N
                 "this server answers only to its address: open the link it printed".to_string()
             },
         );
+    }
+    let origin = request.headers().get(header::ORIGIN).map(|o| o.to_str().unwrap_or(""));
+    if origin.is_some_and(|origin| remote::foreign(origin, host)) {
+        return error(StatusCode::FORBIDDEN, "this server takes no requests from other sites");
     }
     let mut response = next.run(request).await;
     secure(&mut response);
