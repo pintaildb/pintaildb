@@ -176,11 +176,12 @@ pub fn cut(region: LogicalOperator) -> Cut {
     cut_with(region, gathers)
 }
 
-/// Whether [`cut`] cuts gathers in the middle of `region`: it has some, and what each gathers stands alone.
+/// Whether [`cut`] cuts gathers in the middle of `region`: it has some, what each gathers stands alone, and no rows of
+/// the region are shared. A caller may then hold a copy of it, which would count as one more holder of such rows.
 pub fn cuts_gathers(region: &LogicalOperator) -> bool {
     let mut gathers = Vec::new();
     middle_gathers(region, &mut gathers);
-    !gathers.is_empty() && gathers.into_iter().all(stands_alone)
+    !gathers.is_empty() && gathers.into_iter().all(stands_alone) && !shares_rows(region)
 }
 
 /// [`cut`], which leaves the gathers in the middle of `region` to the fragments that hold them: for workers that can
@@ -333,12 +334,9 @@ fn middle_gathers<'a>(op: &'a LogicalOperator, gathered: &mut Vec<&'a LogicalOpe
     }
 }
 
-/// Whether the rows of `op` depend on nothing that the rest of its plan does while it runs, so that it may start at
-/// once, and elsewhere: it reads no rows that operators share (those of a delim join, of a materialized or a recursive
-/// CTE), no filter that a join or a Top-N above it sets, and has no subquery in an expression, whose plan may.
-fn stands_alone(op: &LogicalOperator) -> bool {
-    use crate::planner::expression::BoundExprKind;
-    let shares = matches!(
+/// Whether operators of the plan `op` share rows: those of a delim join, of a materialized or of a recursive CTE.
+fn shares_rows(op: &LogicalOperator) -> bool {
+    matches!(
         op.kind,
         LogicalOperatorKind::CteRef { .. }
             | LogicalOperatorKind::DelimGet { .. }
@@ -347,7 +345,14 @@ fn stands_alone(op: &LogicalOperator) -> bool {
             | LogicalOperatorKind::RecursiveCte { .. }
             | LogicalOperatorKind::WorkingTable { .. }
             | LogicalOperatorKind::LateralJoin { .. }
-    );
+    ) || op.children.iter().any(shares_rows)
+}
+
+/// Whether the rows of `op`, which shares none ([`shares_rows`]), depend on nothing that the rest of its plan does
+/// while it runs, so that it may start at once, and elsewhere: no scan has a filter that a join or a Top-N above it
+/// sets, and no expression has a subquery, whose plan may.
+fn stands_alone(op: &LogicalOperator) -> bool {
+    use crate::planner::expression::BoundExprKind;
     let scan_filters: &[_] = match &op.kind {
         LogicalOperatorKind::Get { filters, .. } => filters,
         LogicalOperatorKind::ParquetScan { scan, .. } => &scan.filters,
@@ -362,7 +367,7 @@ fn stands_alone(op: &LogicalOperator) -> bool {
             );
         });
     }
-    !shares && !tied && op.children.iter().all(stands_alone)
+    !tied && op.children.iter().all(stands_alone)
 }
 
 /// How many copies the region below `op` runs as: the partitions of the split exchanges and split scans at its
