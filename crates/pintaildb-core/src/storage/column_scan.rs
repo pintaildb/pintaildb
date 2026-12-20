@@ -21,7 +21,7 @@ use super::table_data::{
 };
 use crate::catalog::{ColumnVectors, GroupVectors};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{DataChunk, SelectionVector, Vector, VectorCache};
+use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, Vector, VectorCache};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use std::ops::Range;
 use std::sync::Arc;
@@ -59,7 +59,8 @@ enum Data {
         at: SegmentAt,
         current: Option<Box<DictFsstSegment>>,
         /// the strings of the current segment's dictionary, once a vector read most of a vector's rows
-        entries: Option<Vector>,
+        /// with the cache of what is worked out of them, such as their hashes or groups
+        entries: Option<(Vector, Arc<DictionaryHashes>)>,
     },
     /// floats of ALP segments, decoded an ALP vector at a time
     Alp {
@@ -532,7 +533,7 @@ impl ColumnReader {
                         }
                     };
                     if kept * 2 >= count || reader.entry_count() <= SMALL_DICTIONARY {
-                        let dictionary = match whole {
+                        let (dictionary, cache) = match whole {
                             Some(dictionary) => dictionary,
                             None => {
                                 let entries = reader.all_entries()?;
@@ -540,7 +541,8 @@ impl ColumnReader {
                                 let (bytes, ends) = entries.into_parts();
                                 dictionary.set_strs_owned(bytes, &ends);
                                 dictionary.set_null(0, true);
-                                whole.insert(dictionary)
+                                let cache = DictionaryHashes::new(dictionary.capacity());
+                                whole.insert((dictionary, cache))
                             }
                         };
                         let mut selection: Vec<u32> = match keep {
@@ -557,6 +559,7 @@ impl ColumnReader {
                         }
                         let mut vector = dictionary.clone();
                         vector.slice(&SelectionVector::from_vec(selection), kept);
+                        vector.set_dictionary_hashes(Arc::clone(cache));
                         self.next += count;
                         return Ok(vector);
                     }

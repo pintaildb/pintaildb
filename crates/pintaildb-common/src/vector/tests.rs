@@ -413,3 +413,72 @@ fn shared_string_bytes_outlive_their_first_owner() {
         .collect();
     assert_eq!(values, ["short", "this string is longer than twelve bytes", "", "x"]);
 }
+
+#[test]
+fn rows_that_repeat_a_string_share_its_copy() {
+    let long = "a string too long to be inlined ".repeat(40);
+    let mut source = Vector::new(LogicalType::VARCHAR, 4);
+    let values = [Some(long.as_str()), Some("short"), None, Some(&long[1..])];
+    for (row, value) in values.iter().enumerate() {
+        let value = value.map_or(Value::null(LogicalType::VARCHAR), Value::varchar);
+        source.set_value(row, &value).unwrap();
+    }
+    let rows: Vec<u32> = [0, 3, 1, 2, 0].iter().flat_map(|&row| [row; 100]).collect();
+    let sel = SelectionVector::from_vec(rows.clone());
+    // into a vector of rows, and to the end of one that grows
+    for mut target in [
+        Vector::new(LogicalType::VARCHAR, 500),
+        Vector::new(LogicalType::VARCHAR, 0),
+    ] {
+        target.copy_from(&source, &sel, 500, 0, StringCopy::Deep);
+        for (at, &row) in rows.iter().enumerate() {
+            assert_eq!(
+                target.str_at(at),
+                values[row as usize].map(str::as_bytes),
+                "row {at}, of {row}"
+            );
+        }
+        // three copies of about 1.3 kB, not 300
+        assert!(target.string_buffer().allocated() < 100_000);
+    }
+}
+
+/// `each_str` gives what `str_at` gives for each row: of a flat vector, of a dictionary whole, sliced and over another
+/// one, and of a constant, with NULLs and both inlined and longer strings.
+#[test]
+fn each_string_is_that_at_its_row() {
+    let mut flat = Vector::new(LogicalType::VARCHAR, 6);
+    for (row, text) in [
+        Some(""),
+        Some("short"),
+        None,
+        Some("a text longer than 12"),
+        None,
+        Some("twelve bytes"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match text {
+            Some(text) => flat.set_str(row, text.as_bytes()),
+            None => flat.set_null(row, true),
+        }
+    }
+    let mut dictionary = flat.clone();
+    dictionary.slice(&SelectionVector::from_vec(vec![3, 3, 2, 0, 5, 1, 4, 3]), 8);
+    let mut twice = dictionary.clone();
+    twice.slice(&SelectionVector::from_vec(vec![7, 2, 4]), 3);
+    let constant = Vector::constant(&Value::varchar("the same text in each row"));
+    for (vector, rows) in [
+        (&flat, 6),
+        (&dictionary, 8),
+        (&dictionary, 5),
+        (&twice, 3),
+        (&constant, 4),
+    ] {
+        let mut seen = Vec::new();
+        vector.each_str(rows, |row, text| seen.push((row, text)));
+        let expected: Vec<_> = (0..rows).map(|row| (row, vector.str_at(row))).collect();
+        assert_eq!(seen, expected);
+    }
+}

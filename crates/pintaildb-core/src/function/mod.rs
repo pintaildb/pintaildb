@@ -35,6 +35,7 @@ mod printf;
 pub(crate) mod regexp;
 mod remap_struct;
 #[allow(dead_code)]
+pub(crate) mod slot_rows;
 mod std_heap;
 mod string_nested;
 mod strings;
