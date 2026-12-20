@@ -275,7 +275,7 @@ fn preparing_reads_with_the_connections_own_files_on_any_thread() {
         assert_eq!(prepared.result_columns().unwrap().0, ["i"]);
         // one that ran a statement of a database with the grant
         assert_eq!(text(&mut allowed, &format!("SELECT sum(i) FROM ({READ})")), "3");
-        let error = refused.prepare(READ).err().expect("prepared with another's keys");
+        let error = refused.prepare(READ).expect_err("prepared with another's keys");
         assert!(error.to_string().contains("403"), "{error}");
         // and one that ran a statement of a database without it
         refused.query("SELECT 1").unwrap();
