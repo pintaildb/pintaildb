@@ -1413,18 +1413,25 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
         && plain_timestamp(columns[2].logical_type())
         && result.logical_type().id() == LogicalTypeId::BigInt
     {
-        return executor::binary_fallible::<i64, i64, i64>(
-            &columns[1],
-            &columns[2],
-            result,
-            args.len(),
-            |start, end| {
-                if !Timestamp(start).is_finite() || !Timestamp(end).is_finite() {
-                    return Ok(None);
-                }
-                difference_of(part, Moment::Timestamp(start), Moment::Timestamp(end)).map(Some)
-            },
-        );
+        // a part of fixed length: its length is a constant of the loop
+        let (start, end, count) = (&columns[1], &columns[2], args.len());
+        let fixed = match part {
+            DatePart::Hour => Some(units_between::<MICROS_PER_HOUR> as fn(&Vector, &Vector, &mut Vector, usize)),
+            DatePart::Minute => Some(units_between::<MICROS_PER_MINUTE> as _),
+            DatePart::Second | DatePart::Epoch => Some(units_between::<MICROS_PER_SEC> as _),
+            DatePart::Milliseconds => Some(units_between::<1000> as _),
+            _ => None,
+        };
+        if let Some(between) = fixed {
+            between(start, end, result, count);
+            return Ok(());
+        }
+        return executor::binary_fallible::<i64, i64, i64>(start, end, result, count, |start, end| {
+            if !Timestamp(start).is_finite() || !Timestamp(end).is_finite() {
+                return Ok(None);
+            }
+            difference_of(part, Moment::Timestamp(start), Moment::Timestamp(end)).map(Some)
+        });
     }
     let ty = result.logical_type().clone();
     strict_rows(args, result, |row| {
@@ -1434,6 +1441,15 @@ fn date_diff(args: &DataChunk, result: &mut Vector) -> Result<()> {
         };
         Ok(Value::bigint(difference_of(part, start, end)?))
     })
+}
+
+/// `DateDiff` of a part of `UNIT` microseconds: how many of its boundaries lie between two timestamps, NULL for an
+/// infinite one.
+fn units_between<const UNIT: i64>(start: &Vector, end: &Vector, result: &mut Vector, count: usize) {
+    executor::binary_nullable::<i64, i64, i64>(start, end, result, count, |start, end| {
+        (Timestamp(start).is_finite() && Timestamp(end).is_finite())
+            .then(|| end.div_euclid(UNIT) - start.div_euclid(UNIT))
+    });
 }
 
 /// `DateDiff` of `part` between two finite moments.

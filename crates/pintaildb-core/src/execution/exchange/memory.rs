@@ -48,6 +48,8 @@ struct Partition {
     frames: VecDeque<(Frame, usize)>,
     first: u64,
     statistics: PartitionStatistics,
+    /// whether its consumer ended ([`ExchangeTransport::leave`])
+    left: bool,
 }
 
 impl Partition {
@@ -157,9 +159,11 @@ impl ExchangeTransport for InMemoryTransport {
         target.statistics.frames += 1;
         target.statistics.rows += rows;
         target.statistics.bytes += bytes as u64;
-        target.frames.push_back((frame, bytes));
-        state.held += bytes;
-        state.peak = state.peak.max(state.held);
+        if !target.left {
+            target.frames.push_back((frame, bytes));
+            state.held += bytes;
+            state.peak = state.peak.max(state.held);
+        }
         let writable = state.writable();
         drop(state);
         exchange.changed.notify_all();
@@ -224,6 +228,17 @@ impl ExchangeTransport for InMemoryTransport {
             exchange.changed.notify_all();
         }
         Ok(())
+    }
+
+    fn leave(&self, id: ExchangeId, partition: usize) {
+        let Ok(exchange) = self.exchange(id) else { return };
+        let mut state = exchange.state.lock();
+        let Ok(target) = state.partition(partition) else { return };
+        target.left = true;
+        let freed: usize = target.frames.drain(..).map(|(_, bytes)| bytes).sum();
+        state.held -= freed;
+        drop(state);
+        exchange.changed.notify_all();
     }
 
     fn wait_readable(&self, id: ExchangeId, partition: usize, sequence: u64, timeout: Duration) -> bool {
