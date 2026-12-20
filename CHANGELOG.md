@@ -123,6 +123,19 @@
 
 ### Performance
 
+- `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
+  an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
+  and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
+- `CREATE TABLE ... AS` whose rows come from one thread, which includes tables of fewer than about 120,000 rows, moves
+  them into the table instead of copying them while it still holds them: 200 MB of strings of 8 kB take a peak of
+  231 MB instead of 422 MB (phase 816).
+- Consecutive rows that repeat one long string, as after an `UNNEST` or a join, share one copy of it where a query or a
+  table stores them, rather than a copy each. On x86-64 Linux, a table made of 400 MB of such rows peaks at 36 MB
+  instead of 793 MB, a query that joins and counts them at 39 MB instead of 989 MB, and a join with a
+  `count(DISTINCT ...)` of a struct beside another aggregate at 37 MB instead of 416 MB (phase 816).
+- `count(DISTINCT ...)` beside other aggregates, of an argument that can differ from one evaluation to the next
+  (`random()`), makes the keys of long strings 128 rows at a time, not those of a whole chunk: 245 to 139 MB for 2000
+  strings of 60 to 100 kB (phase 816).
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
   TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).
@@ -155,11 +168,37 @@
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
   x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 38% less
   time (phases 728, 730).
+- `ORDER BY` fetches the values of the sorted rows ahead of reading them. On x86-64 Linux, sorts of TPC-H `lineitem` at
+  SF1 take 23 to 38% less time on one thread and 6 to 9% less on 8; at SF10 on 8 threads, 2 to 5% less (phase 745).
 - Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
   variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
   `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
   `percent_rank`, `cume_dist` and `ntile` with an ORDER BY of their own look each frame up in an index over the rows,
   also with EXCLUDE and FILTER. `SET debug_window_mode = 'separate'` goes through the rows as before (phase 785).
+- All threads work on a window partition that has more rows than a thread's share, such as that of a window without
+  PARTITION BY. One thread did before (phase 793).
+- Windows sort faster, and find the partitions and equal rows in the numbers they sorted by, where the keys are short.
+  Rows that arrive in the order of the window are not sorted, and pass through it as they came (phase 796).
+- Window frames with a constant offset, such as `ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING`, no longer write it out for
+  each row, which one thread did (phase 798).
+- The sort of a window's rows keeps all threads busy from its start, where the keys are short, and `count` of a column
+  without NULLs no longer copies the column (phase 798).
+- Rows that arrive in the opposite order of a window, as with `ORDER BY id DESC` over a table filled by `id`, are not
+  sorted: the window reads them from the last to the first (phase 798).
+- `PARTITION BY` and `ORDER BY` of windows over columns of integers, decimals, dates or times sort one number for each
+  row, made from the values themselves, and those over short texts one made from the bytes they differ in (phase 798).
+- Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
+  by their places among the different texts (phase 802).
+- All threads work on running sums and averages of integers and decimals, and on running `min` and `max` of numbers,
+  dates and times, within one partition (phase 805).
+- Windows over DISTINCT values: `sum`, `avg` and the deviations of `DOUBLE`s, and sums of 128-bit numbers, no longer go
+  through all rows of every frame; counts and sums of other values use all threads (phase 807).
+- Windows of `mode`, `product`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `arg_min`, `arg_max` and
+  `approx_count_distinct`, and of counts and sums of DISTINCT values with EXCLUDE, no longer go through all rows of
+  every frame; `list` and `string_agg` copy them directly (phase 809).
+- `length` of a list reads only how long it is, not its values (phase 809).
+- Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
+  by their places among the different texts (phase 802).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
@@ -574,6 +613,11 @@
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
   were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
   C++ (phase 824).
+- `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
+  the window is the one it ranks by (phase 796).
+- A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
+  leaves most rows out, `lag` and `lead` of far rows, and the sorts of one thread (phase 809).
+- `list(DISTINCT x)` over the rows of a window frame keeps a NULL among the values, as it does elsewhere (phase 809).
 - `SET`, `RESET` and `PRAGMA name = value` on a connection no longer wait while another connection's streamed result is
   open. A program that read two results in turn, with `SET threads` on the second connection, could wait forever: the
   `SET` waited for the first result to be read to its end.

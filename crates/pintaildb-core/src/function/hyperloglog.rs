@@ -24,10 +24,17 @@ impl Default for HyperLogLog {
 impl HyperLogLog {
     /// Algorithm 1
     pub fn insert(&mut self, hash: u64) {
-        let index = (hash & ((1 << PRECISION) - 1)) as usize;
-        let rest = (hash >> PRECISION) | (1u64 << Q);
-        let zeros = rest.trailing_zeros() as u8 + 1;
+        let (index, zeros) = Self::register(hash);
         self.registers[index] = self.registers[index].max(zeros);
+    }
+
+    /// The register a hash goes to, and what that then holds at least.
+    pub fn register(hash: u64) -> (usize, u8) {
+        let rest = (hash >> PRECISION) | (1u64 << Q);
+        (
+            (hash & ((1 << PRECISION) - 1)) as usize,
+            rest.trailing_zeros() as u8 + 1,
+        )
     }
 
     /// Algorithm 2
@@ -39,8 +46,13 @@ impl HyperLogLog {
 
     /// Algorithms 4 and 6
     pub fn count(&self) -> i64 {
+        Self::count_of(&self.registers)
+    }
+
+    /// [`Self::count`] of a sketch with these `registers`.
+    pub fn count_of(registers: &[u8]) -> i64 {
         let mut c = [0u32; Q + 2];
-        for &register in &self.registers {
+        for &register in registers {
             c[register as usize] += 1;
         }
         let m = M as f64;
