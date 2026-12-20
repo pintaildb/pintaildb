@@ -740,9 +740,14 @@ mod tests {
             let text = timestamp_ns_to_string(nanos, false);
             assert_eq!(written(|out| write_timestamp_ns(out, nanos)), text);
         }
-        let zones = ["UTC", "Asia/Kolkata", "America/New_York"];
-        let zones = zones.map(|name| Some(crate::timezone::find_zone(name).unwrap()));
-        for zone in zones.into_iter().chain([None]) {
+        // a zone's rules are unpacked by zstd, which Miri cannot run
+        let names: &[&str] = if cfg!(miri) {
+            &[]
+        } else {
+            &["UTC", "Asia/Kolkata", "America/New_York"]
+        };
+        let zones = names.iter().map(|name| Some(crate::timezone::find_zone(name).unwrap()));
+        for zone in zones.chain([None]) {
             crate::timezone::with_zone(zone.clone(), || {
                 let days = (-800_000..3_000_000).step_by(if cfg!(miri) { 900_007 } else { 977 });
                 let instants = days.map(|day: i64| day * 86_400_000_000 + day * 977_123 % 86_400_000_000);
