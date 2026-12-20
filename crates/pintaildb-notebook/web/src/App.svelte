@@ -1640,7 +1640,7 @@
           aria-haspopup="true"
           aria-expanded={transactionOpen}
           aria-controls={transactionOpen ? 'transaction-choices' : undefined}
-          >{transaction.aborted ? 'Transaction failed' : 'Transaction open'}<svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
+          ><span class="txn">{transaction.aborted ? 'Transaction failed' : 'Transaction open'}</span><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
         {#if transactionOpen}
           <div class="menu pop" id="transaction-choices" role="group" aria-label={transaction.aborted ? 'A transaction failed' : 'A transaction is open'}>
             {#if transaction.aborted}
@@ -2376,6 +2376,11 @@
   @media (max-width: 480px) {
     /* a file changed on disk still shows: its choices are there */
     .save:not(.disk-btn) { display: none; }
+    .menu.pop { position: fixed; left: 8px; right: 8px; width: auto; top: 52px; }
+    /* an open transaction is a "!" here, so the buttons after it stay on the screen; its name is still read out */
+    .disk-btn:has(.txn) { border-color: currentColor; font-weight: 700; }
+    .disk-btn:has(.txn)::before { content: '!' / ''; }
+    .txn { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   }
   @media (prefers-reduced-motion: reduce) { .tools, .add { transition: none; } }
 </style>

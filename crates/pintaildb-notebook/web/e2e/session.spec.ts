@@ -35,6 +35,13 @@ for (const scheme of ['light', 'dark'] as const) {
       await badge.click();
       await expect(choices).toContainText('lost unless it is committed');
       await accessible(page);
+      // on a phone's width the header's buttons and the choices stay on the screen
+      await page.setViewportSize({ width: 420, height: 800 });
+      for (const shown of [badge, choices, page.getByRole('button', { name: 'Notebook menu' }), page.getByRole('button', { name: 'Show or hide the inputs and tables' })]) {
+        await expect(shown).toBeInViewport({ ratio: 1 });
+      }
+      await accessible(page);
+      await page.setViewportSize({ width: 1280, height: 900 });
       await choices.getByRole('button', { name: 'Commit' }).click();
       await expect(badge).toHaveCount(0);
 
