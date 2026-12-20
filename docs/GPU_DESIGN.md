@@ -1145,7 +1145,7 @@ The GPU's times are what they were. The CPU's GROUP BY of many groups is 2 to 5 
 so the GPU gains less there: 2 to 3.4 times for millions of groups, and nothing for part and supplier with 4 sums. Its best cases are now groups
 by the calendar and few groups.
 
-**`auto` now takes the slower one in four rows:** 100,000 suppliers with 1 sum (52 ms for 31) and with 4 (125 for 100), part and supplier with
+**`auto` took the slower one in four rows,** three of which §12.18 put right: 100,000 suppliers with 1 sum (52 ms for 31) and with 4 (125 for 100), part and supplier with
 4 sums (959 for 780) and of a year (172 for 148). Its limits are from before the CPU's new GROUP BY. They stay for now, as phase 841, which is not
 in main yet, changes that code again: the rows with many groups are to be timed again after it, and the limits set by that.
 
@@ -1187,3 +1187,5 @@ It is still wrong by a little for sums by part and supplier of one year (about 3
 suppliers with three `FILTER`s, which the GPU does in 70 ms and the CPU in 104, now stay on the CPU.
 
 **Checks.** On the box clippy is clean and the Vulkan tests pass on all three devices, with the snapshot test of §12.17 in its final form.
+On the laptop clippy and the Metal tests pass, and the corpus with the GPU forced has no new failure (5,988 files pass). With the new limits `auto`
+leaves both groupings by 100,000 suppliers, and part and supplier with 4 sums, to the CPU; its other choices in the table of §12.17 are the same.
