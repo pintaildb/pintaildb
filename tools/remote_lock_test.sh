@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests on the build machine that tools/remote.sh does not change the files of a copy while a command runs in it, and
-# that commands which need no change still run side by side. It uses two small checkouts and a folder of copies of its
-# own there, next to the real one, so it takes no build slot from other commands. Its six parts run at the same time, each
-# with its own checkouts and copies. It takes about 30 seconds.
+# that commands which need no change still run side by side; also that a command arrives there as it was given. It uses
+# two small checkouts and a folder of copies of its own there, next to the real one, so it takes no build slot from other
+# commands. Its seven parts run at the same time, each with its own checkouts and copies. It takes about 30 seconds.
 #
 # Usage: tools/remote_lock_test.sh [REMOTE_SH]    REMOTE_SH: the script to test (default: the remote.sh next to this one)
 set -u
@@ -162,12 +162,23 @@ part6() {
     check "it names who holds the slot, and nobody else" [ "${told% since *}" = "waiting for one of 1 commands there to end: one" ]
 }
 
-for part in 1 2 3 4 5 6; do
+# 7. A command reaches its shell as it was given: nothing on the way replaces the variables in it. One of several lines is
+#    quoted in another way than one of a single line.
+part7() {
+    local got line='n=a-b; list=(x y); echo "${n//-/_} ${list[@]} $1 $2"'
+    got="$(cd "$work/one" && "$remote" bash -c "$line" _ '$HOME' '${HOME}' 2>>"$work/output")"
+    check "variables in a command are left to its shell" [ "$got" = 'a_b x y $HOME ${HOME}' ]
+    got="$(cd "$work/one" && "$remote" bash -c "true
+        $line" _ '$HOME' '${HOME}' 2>>"$work/output")"
+    check "and in a command of several lines" [ "$got" = 'a_b x y $HOME ${HOME}' ]
+}
+
+for part in 1 2 3 4 5 6 7; do
     (setup $part; part$part; exit $failed) >"$all_work/result$part" 2>&1 &
     parts[$part]=$!
     sleep 3 # so that they do not all connect at once
 done
-for part in 1 2 3 4 5 6; do
+for part in 1 2 3 4 5 6 7; do
     wait "${parts[$part]}" || failed=1
     cat "$all_work/result$part"
 done
