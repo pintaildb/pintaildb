@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests on the build machine that tools/remote.sh does not change the files of a copy while a command runs in it, and
 # that commands which need no change still run side by side. It uses two small checkouts and a folder of copies of its
-# own there, next to the real one, so it takes no build slot from other commands. Its five parts run at the same time, each
+# own there, next to the real one, so it takes no build slot from other commands. Its six parts run at the same time, each
 # with its own checkouts and copies. It takes about 30 seconds.
 #
 # Usage: tools/remote_lock_test.sh [REMOTE_SH]    REMOTE_SH: the script to test (default: the remote.sh next to this one)
@@ -148,12 +148,26 @@ part5() {
     check "unused copies are deleted" [ "$status$left" = 0 ]
 }
 
-for part in 1 2 3 4 5; do
+# 6. A command that waits for a slot names who holds one, and nobody whose name was left in a slot that is free.
+part6() {
+    export PINTAILDB_REMOTE_SLOTS=1
+    run one a 8 & pids=$!
+    started a
+    there "echo 'gone since 00:00' >$base/.build-slot-3.who; : >$base/.build-slot-3"
+    run two b 0 & pids+=" $!"
+    wait $pids
+    local told="$(grep -o 'waiting for one of 1 commands there to end: .*' "$work/output" | head -1)"
+    finish
+    check "with one slot, the second command waits" after "$(at b start)" "$(at a end)"
+    check "it names who holds the slot, and nobody else" [ "${told% since *}" = "waiting for one of 1 commands there to end: one" ]
+}
+
+for part in 1 2 3 4 5 6; do
     (setup $part; part$part; exit $failed) >"$all_work/result$part" 2>&1 &
     parts[$part]=$!
     sleep 3 # so that they do not all connect at once
 done
-for part in 1 2 3 4 5; do
+for part in 1 2 3 4 5 6; do
     wait "${parts[$part]}" || failed=1
     cat "$all_work/result$part"
 done
