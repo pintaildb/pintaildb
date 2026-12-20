@@ -207,8 +207,8 @@ How it runs:
   a carry, into 64-bit partials, and the CPU adds the partials up in 128 bits. The answer is exact.
 - **DOUBLE.** The CPU adds `DOUBLE`s in morsel order so that a query gives the same answer every time
   (`PhysicalAggregate::morsel_states`). Atomics on the GPU would add in a different order on each run. So the GPU
-  path adds them in a fixed tree, the same on every run. Its last bits may still differ from the CPU's. Until that is
-  agreed to be acceptable, `DOUBLE` sums stay on the CPU.
+  path adds them in a fixed tree, the same on every run. Its last bits may still differ from the CPU's, which is
+  not acceptable (decided 2026-12-20, §11), so `DOUBLE` sums stay on the CPU.
 - **Overflow errors.** Where the CPU raises an error on overflow (a `CAST` that does not fit; not `SUM`, which widens
   its result), the GPU sets a flag in its results and the query reruns that pipeline on the CPU to
   raise the same error.
@@ -277,8 +277,8 @@ VRAM. That is a cache design of its own, and a measurement on the box would come
 ## 11. Decisions needed
 
 1. ~~The `unsafe` exception for `crates/pintaildb-gpu`, FFI boundary only (§5.1).~~ Agreed 2026-12-18.
-2. Whether a `DOUBLE` sum whose last bits differ from the CPU's is acceptable (§5.4); until then `DOUBLE` sums stay on
-   the CPU.
+2. ~~Whether a `DOUBLE` sum whose last bits differ from the CPU's is acceptable (§5.4).~~ Decided 2026-12-20: it is not.
+   `DOUBLE` sums stay on the CPU, so that the `gpu` setting never changes a result.
 3. Whether the gate of G3 (1.5x on Q1 and Q6 at SF10) is the right bar to go on with G4 onwards.
 
 ## 12. G0 results: Metal from Rust (2026-12-18, phase 731)
@@ -1009,7 +1009,7 @@ GPU tests pass on all three devices; nothing was timed there.
 
 **Left:**
 
-- `DOUBLE`: whether its sums may differ in their last bits is still to be decided (§11). Columns are stored as ALP, which the kernel
+- `DOUBLE` in comparisons, `count`, `min` and `max`; its sums stay on the CPU (§11). Columns are stored as ALP, which the kernel
   does not decode.
 - `HUGEINT`, `UBIGINT` and decimals of more than 18 digits, whose values do not fit a signed 64-bit integer.
 - `min` and `max` of timestamps more than 71 minutes apart, which need more than 32 bits.
