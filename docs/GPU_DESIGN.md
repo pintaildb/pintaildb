@@ -1089,10 +1089,11 @@ SF10 (60M rows), the others a table of 30M rows:
 
 **Two of these say more about the CPU than about the GPU:** its `date_trunc` of a `DATE` column goes one `Value` at a time, as only
 timestamps have a typed kernel. In brackets is the CPU with the column cast to `TIMESTAMP` first, which takes that kernel.
+Phase 847, on a branch of its own, gives dates a typed kernel too: about 240 ms by month and 170 by week, measured apart.
 
 `auto` takes the GPU for all of them once the kernel is compiled.
 
-**Checks.** On the laptop all GPU tests pass, and the corpus, with the GPU forced and off, fails in the files it failed in before this
+**Checks.** On the laptop all GPU tests and clippy pass, and the corpus, with the GPU forced and off, fails in the files it failed in before this
 phase, and in files that read from the internet, which did not answer in time.
 
 **Left:** `day`, `dayofyear`, `week` and `decade`, and conditions on parts that the optimizer does not turn into ranges.
