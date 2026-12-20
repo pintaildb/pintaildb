@@ -869,7 +869,7 @@ for 40 MB, 284 for 56 MB and 478 for 72 MB. So a batch goes over its rows severa
 takes 16 MB, in the same command buffer. The last of those took 120 ms then, and parts of 12 to 32 MB are alike. Sorted keys need one pass, and
 get it: the bits of the first key's tiles say how far apart the values of a vector can be. Only Metal does this so far.
 
-**`auto`** takes such a table for groups by two or more columns, or by one of at least 65,536 values, and where there are at
+**`auto`** takes such a table for groups by two or more columns, or by one of at least 65,536 values (131,072 since §12.18), and where there are at
 least two rows for every place. With fewer values of one column, the CPU's threads keep their own sums by slot (phase 789),
 which is faster than atomics in shared memory.
 
@@ -1151,3 +1151,37 @@ in main yet, changes that code again: the rows with many groups are to be timed 
 
 **Checks.** On the laptop clippy and the Metal tests pass, and the corpus, with the GPU forced and off, has no file that fails and did not before this merge.
 On the box clippy is clean and the Vulkan tests pass on all three devices, with a first form of the new test that did not reach the GPU late; its final form ran on the laptop only.
+
+### 12.18 `auto` after phase 841 (2026-12-20, phase 849)
+
+Main at 208698c9 is merged in too, with phase 841's GROUP BY. Milliseconds, CPU / GPU, with 8 threads, 30M rows with random integer keys and sums of
+small decimals (medians of 6 runs, load 4 to 7):
+
+| Groups | 1 sum | 2 sums | 4 sums |
+|---|---|---|---|
+| 65,536 | 17 / 25 | 24 / 36 | 42 / 60 |
+| 131,072 | 19 / 25 | 32 / 36 | 64 / 61 |
+| 262,144 | 32 / 25 | 62 / 37 | 116 / 62 |
+| 524,288 | 60 / 26 | 100 / 38 | 163 / 63 |
+| 1,048,576 | 95 / 28 | 148 / 42 | 264 / 68 |
+| 4,194,304 | 176 / 38 | 193 / 60 | 274 / 110 |
+| two columns, nearly a group a row | 266 / 548 | 317 / 824 | 472 / 1466 |
+
+Groups by part and supplier of `lineitem` at SF10 go into a hash table, 8M groups of 60M rows:
+
+| What | CPU | GPU |
+|---|---|---|
+| `count(*)` | 334 | 117 |
+| 1 sum | 406 | 223 |
+| `avg` and `min` | 568 | 364 |
+| 2 sums | 502 | 450 |
+| 3 sums | 661 | 734 |
+| 4 sums and a count | 660 | 954 |
+| 1 sum, of a year's rows | 149 | 186 |
+| 1 sum, of three years' rows | 246 | 250 |
+
+So `auto` now takes the GPU for groups of one column from 131,072 values on, where it was 65,536 (`AUTO_MIN_GROUPS`), and into a hash table with at
+most two sums (`AUTO_MAX_HASHED_SUMS`). Computed keys, and several columns that need no hash table, are as before.
+
+It is still wrong by a little for sums by part and supplier of one year (about 30 ms): it does not know how many rows a filter leaves. And 100,000
+suppliers with three `FILTER`s, which the GPU does in 70 ms and the CPU in 104, now stay on the CPU.

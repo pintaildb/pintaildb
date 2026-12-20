@@ -79,8 +79,10 @@ const CODE_BITS: u32 = MAX_ENTRIES.ilog2() + 1;
 /// `gpu = 'auto'`: the fewest rows worth the GPU, how many row groups are looked at to tell whether it can read them, and
 /// of how many of their columns the CPU may have to decode one.
 const AUTO_MIN_ROWS: usize = 4_000_000;
-/// And where groups are too many for a threadgroup, the fewest of one column.
-const AUTO_MIN_GROUPS: usize = 1 << 16;
+/// And where groups are too many for a threadgroup, the fewest of one column; where they go into a hash table, the most sums
+/// of a group (§12.18).
+const AUTO_MIN_GROUPS: usize = 1 << 17;
+const AUTO_MAX_HASHED_SUMS: usize = 2;
 const SAMPLE_GROUPS: usize = 8;
 /// And how many queries it remembers to leave to the CPU.
 const MAX_REMEMBERED: usize = 1000;
@@ -1391,8 +1393,10 @@ impl Scan {
         // an error is the query's to find
         let (start, place) = self.sample(&*source, &groups).ok()??;
         let faster = match start.shape.hashed {
-            // the CPU has a hash table to fill too
-            Some(_) => !MOSTLY_GROUPS_BY.lock().contains(&self.keys_hash()),
+            // the CPU has a hash table to fill too, and adds more to a group it found for less
+            Some(_) => {
+                self.query.sums.len() <= AUTO_MAX_HASHED_SUMS && !MOSTLY_GROUPS_BY.lock().contains(&self.keys_hash())
+            }
             None => !start.shape.shared || self.shared_is_faster(start.shape.groups()),
         };
         if !faster {
@@ -1409,7 +1413,7 @@ impl Scan {
         }
     }
 
-    /// Whether the GPU is expected to be faster with a [`GroupTable`] of `groups` groups (§12.12). The CPU's threads do well
+    /// Whether the GPU is expected to be faster with a [`GroupTable`] of `groups` groups (§12.18). The CPU's threads do well
     /// with one integer column of few values, and about as well where the table has few rows a group.
     fn shared_is_faster(&self, groups: usize) -> bool {
         // which it has to compute where it is of a time
