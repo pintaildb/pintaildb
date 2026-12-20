@@ -1783,7 +1783,7 @@ mod tests {
             let row = |row: u64| {
                 let i = at * 256 + row;
                 let key = if at < 6 { i % 100 } else { i - i % 3 % 2 };
-                let null = u64::from(nulls && row % 5 == 0);
+                let null = u64::from(nulls && row.is_multiple_of(5));
                 let value = if null == 1 {
                     0
                 } else {
