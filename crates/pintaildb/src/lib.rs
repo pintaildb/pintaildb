@@ -239,6 +239,14 @@ impl Database {
         self.instance.local_workers(count, threads)
     }
 
+    /// From now on, no connection to this database can give credentials for remote files (`CREATE SECRET`, the settings
+    /// and URL parameters with keys), nor use or see those of this machine (stored secrets, the environment): remote
+    /// files are read anonymously. For a server, whose users' statements get no rights but those its operator
+    /// configures. It cannot be undone; call it before the first connection.
+    pub fn refuse_client_credentials(&self) {
+        self.instance.refuse_client_credentials();
+    }
+
     /// Gives every connection made from now on `workers`, as [`Connection::set_workers`] gives them to one.
     pub fn set_workers(
         &self,
