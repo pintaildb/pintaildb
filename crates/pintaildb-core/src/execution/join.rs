@@ -421,6 +421,9 @@ const BYTES_PER_KEY: usize = 64;
 /// hold apart stays small next to the memory limit.
 const LOCAL_BUILD_CHUNKS: usize = 64;
 
+/// The most rows of a block of the rows a thread sinks into the build side ([`BuildBlock`]).
+const BUILD_BLOCK_ROWS: usize = 32 * STANDARD_VECTOR_SIZE;
+
 /// How many partitions the keys of the build side go into.
 const PARTITIONS: usize = 64;
 
@@ -2132,8 +2135,10 @@ impl KeySegment {
 #[derive(Debug)]
 struct LocalBuild {
     /// the rows, copied in as they come, as C++ appends them to the blocks of its rows: not the chunks, which would
-    /// keep what they slice, and be freed together at the end, leaving room the allocator does not give back
-    columns: Vec<Vector>,
+    /// keep what they slice, and be freed together at the end, leaving room the allocator does not give back. They are
+    /// in blocks, as they are copied once more anyway, to the columns of the build: a column that grew would be copied
+    /// each time it does
+    blocks: Vec<BuildBlock>,
     /// how many chunks came
     chunks: usize,
     rows: usize,
@@ -2151,10 +2156,21 @@ struct LocalBuild {
     spilled_rows: usize,
 }
 
+/// Some of the rows of a [`LocalBuild`], one after another.
+#[derive(Debug)]
+struct BuildBlock {
+    columns: Vec<Vector>,
+    /// the first of them among the rows of the build
+    first: usize,
+    rows: usize,
+    /// how many rows it has room for
+    room: usize,
+}
+
 impl LocalBuild {
     fn new() -> Self {
         Self {
-            columns: Vec::new(),
+            blocks: Vec::new(),
             chunks: 0,
             rows: 0,
             bytes: 0,
@@ -2181,23 +2197,45 @@ impl LocalBuild {
     fn push_rows(&mut self, chunk: &DataChunk) -> usize {
         self.bytes += estimated_bytes(chunk) + chunk.len() * BYTES_PER_KEY;
         let first = self.rows;
-        if self.columns.is_empty() {
-            self.columns = chunk
-                .columns()
-                .iter()
-                .map(|column| Vector::with_room(column.logical_type().clone(), chunk.len().max(STANDARD_VECTOR_SIZE)))
-                .collect();
+        let full = |block: &BuildBlock| block.room - block.rows < chunk.len();
+        if self.blocks.last().is_none_or(full) {
+            // as many rows as there are, so that few rows take little room and many come in few blocks
+            let room = first.clamp(STANDARD_VECTOR_SIZE, BUILD_BLOCK_ROWS).max(chunk.len());
+            let with_room = |column: &Vector| Vector::with_room(column.logical_type().clone(), room);
+            self.blocks.push(BuildBlock {
+                columns: chunk.columns().iter().map(with_room).collect(),
+                first,
+                rows: 0,
+                room,
+            });
         }
-        let rows = self.rows + chunk.len();
-        for (target, source) in self.columns.iter_mut().zip(chunk.columns()) {
-            if target.capacity() < rows {
-                target.reserve(rows.next_power_of_two());
-            }
-            target.copy_range_from(source, 0, chunk.len(), self.rows, StringCopy::Reference);
+        let block = self.blocks.last_mut().expect("just pushed");
+        for (target, source) in block.columns.iter_mut().zip(chunk.columns()) {
+            target.copy_range_from(source, 0, chunk.len(), block.rows, StringCopy::Reference);
         }
-        self.rows = rows;
+        block.rows += chunk.len();
+        self.rows += chunk.len();
         self.chunks += 1;
         first
+    }
+
+    /// Takes the rows, as one chunk.
+    fn take_rows(&mut self) -> DataChunk {
+        let mut blocks = std::mem::take(&mut self.blocks);
+        if blocks.len() == 1 {
+            return DataChunk::from_columns(blocks.remove(0).columns, self.rows);
+        }
+        let types = blocks.first().map_or(&[][..], |block| &block.columns);
+        let mut columns: Vec<Vector> = types
+            .iter()
+            .map(|column| Vector::with_room(column.logical_type().clone(), self.rows))
+            .collect();
+        for block in &blocks {
+            for (target, source) in columns.iter_mut().zip(&block.columns) {
+                target.copy_range_from(source, 0, block.rows, block.first, StringCopy::Reference);
+            }
+        }
+        DataChunk::from_columns(columns, self.rows)
     }
 }
 
@@ -2691,12 +2729,12 @@ impl PhysicalJoin {
     fn hand_over(build: &mut JoinBuild, local: LocalBuild) -> usize {
         let first = build.count as u32;
         build.reserved += local.charged;
-        if local.rows > 0 {
-            for (pending, source) in build.pending.iter_mut().zip(local.columns) {
-                pending.push((source, build.count, local.rows));
+        for block in local.blocks.into_iter().filter(|block| block.rows > 0) {
+            for (pending, source) in build.pending.iter_mut().zip(block.columns) {
+                pending.push((source, build.count + block.first, block.rows));
             }
-            build.count += local.rows;
         }
+        build.count += local.rows;
         // the keys wait to be put after the others until the build is done, on its threads
         for (segments, keys) in build.segments.iter_mut().zip(local.keys) {
             if !keys.is_empty() {
@@ -2760,7 +2798,7 @@ impl PhysicalJoin {
         if (0..PARTITIONS).all(|p| new >> p & 1 == 0 || lot.keys[p].is_empty()) {
             return Ok(lot);
         }
-        let rows = DataChunk::from_columns(std::mem::take(&mut lot.columns), lot.rows);
+        let rows = lot.take_rows();
         let mut gone = vec![false; lot.rows];
         for partition in (0..PARTITIONS).filter(|p| new >> p & 1 == 1) {
             let keys = std::mem::take(&mut lot.keys[partition]);
@@ -2785,7 +2823,7 @@ impl PhysicalJoin {
         let count = live.len();
         let bytes = (lot.bytes as u128 * count as u128 / lot.rows as u128) as usize;
         let sel = SelectionVector::from_vec(live);
-        lot.columns = rows
+        let columns = rows
             .columns()
             .iter()
             .map(|source| {
@@ -2794,6 +2832,12 @@ impl PhysicalJoin {
                 column
             })
             .collect();
+        lot.blocks = vec![BuildBlock {
+            columns,
+            first: 0,
+            rows: count,
+            room: count,
+        }];
         lot.rows = count;
         lot.bytes = bytes;
         let charged = lot.charged.min(bytes);
@@ -4366,6 +4410,30 @@ mod tests {
     }
 
     #[test]
+    fn local_build_keeps_its_rows_in_blocks() {
+        const LEN: usize = 1500;
+        let mut local = LocalBuild::new();
+        for chunk in 0..8 {
+            let numbers: Vec<i64> = (chunk * LEN..(chunk + 1) * LEN).map(|row| row as i64).collect();
+            let strings: Vec<String> = numbers.iter().map(|row| format!("the string of row {row}")).collect();
+            let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+            assert_eq!(local.push_rows(&chunk_of(&numbers, &strings)), chunk * LEN);
+        }
+        let blocks: Vec<_> = local.blocks.iter().map(|b| (b.first, b.rows)).collect();
+        assert_eq!(
+            blocks,
+            vec![(0, LEN), (LEN, LEN), (2 * LEN, 2 * LEN), (4 * LEN, 4 * LEN)]
+        );
+        let rows = local.take_rows();
+        assert_eq!((rows.len(), local.blocks.len()), (8 * LEN, 0));
+        for row in 0..rows.len() {
+            assert_eq!(rows.columns()[0].get_value(row), Value::bigint(row as i64));
+            let string = format!("the string of row {row}");
+            assert_eq!(rows.columns()[1].get_value(row), Value::varchar(string.as_str()));
+        }
+    }
+
+    #[test]
     fn local_build_copies_its_rows_in() {
         let mut local = LocalBuild::new();
         local.push(
@@ -4378,7 +4446,11 @@ mod tests {
         local.push(&sliced, vec![Some((5, key_hash(&JoinKey::Word(9)), JoinKey::Word(9)))]);
         assert_eq!((local.rows, local.chunks), (3, 2));
         assert!(local.has_null_key);
-        let column = |c: usize| (0..3).map(|row| local.columns[c].get_value(row)).collect::<Vec<_>>();
+        let column = |c: usize| {
+            (0..3)
+                .map(|row| local.blocks[0].columns[c].get_value(row))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(column(0), vec![Value::bigint(1), Value::bigint(2), Value::bigint(9)]);
         assert_eq!(
             column(1),

@@ -2056,6 +2056,37 @@ fn absorb_listed_in_order<T>(
     Ok(())
 }
 
+/// [`absorb_listed_in_order`] of the states `ids` of `source`.
+fn absorb_selected<T: Copy>(
+    merged: &mut Vec<T>,
+    source: &[T],
+    ids: &[u32],
+    chunks: &[(usize, bool)],
+    targets: &[usize],
+    combine: impl Fn(&mut T, T) -> Result<()>,
+) -> Result<()> {
+    let mut first = 0;
+    for &(count, whole) in chunks {
+        let range = first..first + count;
+        first += count;
+        let ids = &ids[range.clone()];
+        if whole {
+            merged.extend(ids.iter().map(|&id| source[id as usize]));
+            continue;
+        }
+        for (&target, &id) in targets[range].iter().zip(ids) {
+            debug_assert!(target <= merged.len(), "a group numbered past the next");
+            let state = source[id as usize];
+            if target == merged.len() {
+                merged.push(state);
+            } else {
+                combine(&mut merged[target], state)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl StateList {
     /// An empty list for the states of `kind`.
     pub fn new(kind: AggregateKind) -> Self {
@@ -2458,6 +2489,29 @@ impl StateList {
         }
     }
 
+    /// Whether the merge reads states of this list where they are ([`Self::absorb_selected_in_order`]), rather than
+    /// have them taken apart by partition first: those that are numbers, which a read copies. Those of an `arg_min` or
+    /// `arg_max` may own bytes.
+    pub fn reads_in_place(&self) -> bool {
+        !matches!(self, Self::Bests(..) | Self::States(_))
+    }
+
+    /// The states `ids` as a list of their own.
+    pub fn select(&self, ids: &[u32]) -> StateList {
+        fn of<T: Clone>(list: &[T], ids: &[u32]) -> Vec<T> {
+            ids.iter().map(|&id| list[id as usize].clone()).collect()
+        }
+        match self {
+            Self::Counts(list) => Self::Counts(of(list, ids)),
+            Self::IntegerSums(list) => Self::IntegerSums(of(list, ids)),
+            Self::NarrowSums(list) => Self::NarrowSums(of(list, ids)),
+            Self::DoubleSums(list) => Self::DoubleSums(of(list, ids)),
+            Self::Extremes(list, what) => Self::Extremes(of(list, ids), what.clone()),
+            Self::Bests(list, what) => each_best!(list, rows => Self::Bests(of(rows, ids).into(), what.clone())),
+            Self::States(list) => Self::States(of(list, ids)),
+        }
+    }
+
     /// `CombineStates` of the states of groups that went into a table: `sourced`, in the order of their groups,
     /// whose ids in the table are `targets`, a chunk of `chunks` at a time; a chunk whose groups were all new and next
     /// in order (`true`) gives its states as they are. Groups from `before` on are new to this list: the first state
@@ -2613,6 +2667,39 @@ impl StateList {
             }
         }
         Ok(())
+    }
+
+    /// [`Self::absorb_in_order`] of the states `ids` of `source`, read where they are.
+    pub fn absorb_selected_in_order(
+        &mut self,
+        source: &StateList,
+        ids: &[u32],
+        chunks: &[(usize, bool)],
+        targets: &[usize],
+        kind: AggregateKind,
+    ) -> Result<()> {
+        match (&mut *self, source) {
+            (Self::Counts(merged), Self::Counts(source)) => {
+                absorb_selected(merged, source, ids, chunks, targets, ListedState::combine)
+            }
+            (Self::IntegerSums(merged), Self::IntegerSums(source)) => {
+                absorb_selected(merged, source, ids, chunks, targets, ListedState::combine)
+            }
+            (Self::NarrowSums(merged), Self::NarrowSums(source)) => {
+                absorb_selected(merged, source, ids, chunks, targets, ListedState::combine)
+            }
+            (Self::DoubleSums(merged), Self::DoubleSums(source)) => {
+                absorb_selected(merged, source, ids, chunks, targets, ListedState::combine)
+            }
+            (Self::Extremes(merged, of), Self::Extremes(source, _)) => {
+                let least = of.least;
+                absorb_selected(merged, source, ids, chunks, targets, |into, other| {
+                    combine_extreme(least, into, other);
+                    Ok(())
+                })
+            }
+            (_, source) => self.absorb_in_order(source.select(ids), chunks, targets, kind),
+        }
     }
 }
 
@@ -7047,6 +7134,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// States read where they are, by id, are absorbed as a list of them in that order is: into new groups, groups
+    /// there are, and both, and into a list of another form.
+    #[test]
+    fn states_absorbed_in_place() {
+        let sums = |n: i128| {
+            (0..n).map(|i| IntegerSum {
+                sum: i * 7,
+                count: i as u64,
+            })
+        };
+        let narrow = |n: i64| {
+            (0..n).map(|i| IntegerSum {
+                sum: i * 3,
+                count: i as u64,
+            })
+        };
+        let doubles = |n: u64| {
+            (0..n).map(|i| DoubleSum {
+                sum: i as f64,
+                count: i,
+            })
+        };
+        for (kind, source, merged) in [
+            (
+                AggregateKind::Count,
+                StateList::Counts((0..50).collect()),
+                StateList::Counts(vec![100; 4]),
+            ),
+            (
+                AggregateKind::SumInteger,
+                StateList::IntegerSums(sums(50).collect()),
+                StateList::IntegerSums(sums(4).collect()),
+            ),
+            (
+                AggregateKind::SumInteger,
+                StateList::NarrowSums(narrow(50).collect()),
+                StateList::NarrowSums(narrow(4).collect()),
+            ),
+            (
+                AggregateKind::SumDouble,
+                StateList::DoubleSums(doubles(50).collect()),
+                StateList::DoubleSums(doubles(4).collect()),
+            ),
+            (
+                AggregateKind::SumInteger,
+                StateList::IntegerSums(sums(50).collect()),
+                StateList::States(sums(4).map(|sum| sum.state()).collect()),
+            ),
+        ] {
+            assert!(source.reads_in_place());
+            // three new groups in a run, then one there was, a new one, one just made and the first
+            let (ids, chunks, targets) = (
+                [40, 3, 17, 8, 0, 49, 21],
+                [(3, true), (4, false)],
+                [4, 5, 6, 1, 7, 5, 0],
+            );
+            let (mut read, mut taken) = (merged.clone(), merged);
+            read.absorb_selected_in_order(&source, &ids, &chunks, &targets, kind)
+                .unwrap();
+            taken
+                .absorb_in_order(source.select(&ids), &chunks, &targets, kind)
+                .unwrap();
+            assert_eq!(read.len(), 8);
+            assert_eq!(format!("{read:?}"), format!("{taken:?}"));
+        }
+        assert!(!StateList::States(Vec::new()).reads_in_place());
     }
 
     /// `arg_min`s and `arg_max`es (and their variants that take NULLs) kept as keys ([`StateList::Bests`]) end as the

@@ -5235,8 +5235,45 @@ struct PartData {
     /// for a table whose rows went to their partitions as they were made, where the values are, in place of `values`
     rows: Option<PieceRows>,
     hashes: Vec<u64>,
-    /// per aggregate, the states of the groups, in the order of the values
+    /// per aggregate, the states of the groups
+    states: Vec<PieceStates>,
+    /// the ids the groups had in the table, in the order of the values, when some of `states` are the table's
+    ids: Vec<u32>,
+}
+
+/// The states of one aggregate of a piece of a table.
+#[derive(Debug)]
+enum PieceStates {
+    /// in the order of the values of the piece
+    Own(StateList),
+    /// those of the whole table, in the order of its ids, which its pieces share: the merge reads the piece's from
+    /// there ([`PartData::ids`]), where a list per piece would copy each state once more on its way
+    Table(Arc<StateList>),
+}
+
+/// The states of a table per aggregate as its pieces take them: a list each, or the table's.
+fn piece_states(
     states: Vec<StateList>,
+    to: impl Fn(usize) -> usize,
+    counts: &[usize],
+    pieces: &mut [PartData],
+) -> usize {
+    let mut bytes = 0;
+    for states in states {
+        if states.reads_in_place() {
+            bytes += states.len() * states.state_size();
+            let shared = Arc::new(states);
+            for piece in pieces.iter_mut() {
+                piece.states.push(PieceStates::Table(shared.clone()));
+            }
+        } else {
+            for (piece, list) in pieces.iter_mut().zip(states.partition(&to, counts)) {
+                bytes += list.listed_bytes().unwrap_or(0);
+                piece.states.push(PieceStates::Own(list));
+            }
+        }
+    }
+    bytes
 }
 
 /// Values of groups of a merge, in the order of their ids, for its output ([`PhysicalAggregate::set_output_of`]).
@@ -5337,6 +5374,23 @@ impl PartData {
                 Ok(self.take_values()?.into_iter().map(GroupValues::Chunk).collect())
             }
         }
+    }
+
+    /// What the hashes and ids of its groups take.
+    fn id_bytes(&self) -> usize {
+        self.hashes.capacity() * std::mem::size_of::<u64>() + self.ids.capacity() * std::mem::size_of::<u32>()
+    }
+
+    /// The states of its groups per aggregate, in lists of their own.
+    fn take_states(&mut self) -> Vec<StateList> {
+        let ids = std::mem::take(&mut self.ids);
+        std::mem::take(&mut self.states)
+            .into_iter()
+            .map(|states| match states {
+                PieceStates::Own(list) => list,
+                PieceStates::Table(list) => list.select(&ids),
+            })
+            .collect()
     }
 
     /// Roughly what the values of its groups take, in chunks or in rows.
@@ -5885,7 +5939,8 @@ impl PhysicalAggregate {
         if !partition.pieces.is_empty() {
             for mut piece in partition.pieces {
                 let values = piece.take_values()?;
-                self.absorb_values(&mut state, &values, &piece.hashes, piece.states, None)?;
+                let states = piece.take_states();
+                self.absorb_values(&mut state, &values, &piece.hashes, states, None)?;
             }
             // the pieces are gone, and the table that has their groups now counts instead, from which it grows
             if let Some(spill) = &self.spill {
@@ -6409,24 +6464,16 @@ impl PhysicalAggregate {
                 rows: Some(PieceRows::Pending(table.partition_len(partition) - count)),
                 hashes: Vec::with_capacity(count),
                 states: Vec::with_capacity(self.aggregates.len()),
+                ids: Vec::with_capacity(count),
             })
             .collect();
-        for (&hash, &partition) in table.hashes().iter().zip(&partition_of) {
-            pieces[partition as usize].hashes.push(hash);
+        for (id, (&hash, &partition)) in table.hashes().iter().zip(&partition_of).enumerate() {
+            let piece = &mut pieces[partition as usize];
+            piece.hashes.push(hash);
+            piece.ids.push(id as u32);
         }
-        for states in states {
-            let lists = states.partition(|id| partition_of[id] as usize, &counts);
-            for (piece, list) in pieces.iter_mut().zip(lists) {
-                piece.states.push(list);
-            }
-        }
-        let bytes = pieces
-            .iter()
-            .map(|piece| {
-                piece.hashes.capacity() * std::mem::size_of::<u64>()
-                    + piece.states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
-            })
-            .sum();
+        let bytes = piece_states(states, |id| partition_of[id] as usize, &counts, &mut pieces)
+            + pieces.iter().map(PartData::id_bytes).sum::<usize>();
         for (parts, piece) in parts.iter_mut().zip(pieces) {
             if !piece.hashes.is_empty() {
                 parts.push(piece);
@@ -6482,14 +6529,26 @@ impl PhysicalAggregate {
                         rows: None,
                         hashes: Vec::with_capacity(count),
                         states: Vec::with_capacity(piece.states.len()),
+                        ids: Vec::with_capacity(count),
                     })
                     .collect();
-                for (&hash, &k) in piece.hashes.iter().zip(&of) {
+                debug_assert_eq!(piece.ids.len(), piece.hashes.len());
+                for ((&hash, &id), &k) in piece.hashes.iter().zip(&piece.ids).zip(&of) {
                     split[k as usize].hashes.push(hash);
+                    split[k as usize].ids.push(id);
                 }
                 for states in piece.states {
-                    for (to, list) in split.iter_mut().zip(states.partition(|id| of[id] as usize, &counts)) {
-                        to.states.push(list);
+                    match states {
+                        PieceStates::Own(states) => {
+                            for (to, list) in split.iter_mut().zip(states.partition(|id| of[id] as usize, &counts)) {
+                                to.states.push(PieceStates::Own(list));
+                            }
+                        }
+                        PieceStates::Table(states) => {
+                            for to in &mut split {
+                                to.states.push(PieceStates::Table(states.clone()));
+                            }
+                        }
                     }
                 }
                 let mut first = 0;
@@ -6559,6 +6618,7 @@ impl PhysicalAggregate {
                     rows: None,
                     hashes: Vec::with_capacity(count),
                     states: Vec::with_capacity(self.aggregates.len()),
+                    ids: ids.iter().map(|&id| id as u32).collect(),
                 };
                 for batch in ids.chunks(STANDARD_VECTOR_SIZE) {
                     piece.values.push(table.gather(batch));
@@ -6567,23 +6627,14 @@ impl PhysicalAggregate {
                 piece
             })
             .collect();
-        for states in states {
-            let lists = states.partition(|id| partition_of[id] as usize, &counts);
-            for (piece, list) in pieces.iter_mut().zip(lists) {
-                piece.states.push(list);
-            }
-        }
         // each piece's share of the table's rows, which its values were gathered from: measuring the values walked
         // every string of every group (2% of TPC-DS Q4's samples at 8 threads, grouped by eight string columns)
         let bytes_per_group = table.row_bytes() / table.len().max(1);
-        let bytes = pieces
-            .iter()
-            .map(|piece| {
-                piece.hashes.len() * bytes_per_group
-                    + piece.hashes.capacity() * std::mem::size_of::<u64>()
-                    + piece.states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
-            })
-            .sum();
+        let bytes = piece_states(states, |id| partition_of[id] as usize, &counts, &mut pieces)
+            + pieces
+                .iter()
+                .map(|piece| piece.hashes.len() * bytes_per_group + piece.id_bytes())
+                .sum::<usize>();
         for (parts, piece) in parts.iter_mut().zip(pieces) {
             if !piece.hashes.is_empty() {
                 parts.push(piece);
@@ -7760,11 +7811,12 @@ impl PhysicalAggregate {
         let mut all = true;
         for part in state.parts.iter_mut().flatten().filter(|part| !part.hashes.is_empty()) {
             let values = part.take_values()?;
-            if shared.absorb(&values, &part.states) {
+            let states = part.take_states();
+            if shared.absorb(&values, &states) {
                 part.hashes.clear();
-                part.states.clear();
             } else {
                 part.values = values;
+                part.states = states.into_iter().map(PieceStates::Own).collect();
                 all = false;
             }
         }
@@ -8002,7 +8054,7 @@ impl PhysicalAggregate {
             .into_iter()
             .flatten()
             .filter(|part| !part.hashes.is_empty())
-            .map(|mut part| Ok((part.take_values()?, part.states)))
+            .map(|mut part| Ok((part.take_values()?, part.take_states())))
             .chain(runs.into_iter().map(|run| Ok((run.values, run.states))));
         let AggregateSinkState {
             slots: Some(slots),
@@ -8389,11 +8441,14 @@ impl PhysicalAggregate {
                 if files[partition].is_none() {
                     continue;
                 }
-                for piece in std::mem::take(parts) {
+                for mut piece in std::mem::take(parts) {
+                    // with states of its own, not to keep those of the table's other pieces while it waits
+                    let states = piece.take_states();
                     pieces_bytes[partition] += piece.value_bytes()
-                        + piece.hashes.capacity() * std::mem::size_of::<u64>()
-                        + piece.states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
-                        + piece.hashes.len() * self.unlisted_bytes_per_group(&piece.states);
+                        + piece.id_bytes()
+                        + states.iter().filter_map(StateList::listed_bytes).sum::<usize>()
+                        + piece.hashes.len() * self.unlisted_bytes_per_group(&states);
+                    piece.states = states.into_iter().map(PieceStates::Own).collect();
                     pieces[partition].push(piece);
                 }
             }
@@ -8662,7 +8717,13 @@ impl PhysicalAggregate {
         for (i, (aggregate, sourced)) in self.aggregates.iter().zip(part.states).enumerate() {
             let merged = &mut into.states[i];
             merged.reserve(next - merged.len());
-            merged.absorb_in_order(sourced, &chunks, &targets, aggregate.function.kind)?;
+            let kind = aggregate.function.kind;
+            match sourced {
+                PieceStates::Own(states) => merged.absorb_in_order(states, &chunks, &targets, kind)?,
+                PieceStates::Table(states) => {
+                    merged.absorb_selected_in_order(&states, &part.ids, &chunks, &targets, kind)?;
+                }
+            }
         }
         Ok(())
     }
@@ -8680,7 +8741,7 @@ impl PhysicalAggregate {
             let values = part.group_values()?;
             let mut state = AggregateSinkState::new(types.clone(), &self.aggregates);
             state.group_count = part.hashes.len();
-            state.states = part.states;
+            state.states = part.take_states();
             self.set_output_of(set, &state, values.into_iter(), &mut output)?;
         }
         Ok(output)
@@ -8913,7 +8974,8 @@ impl PhysicalAggregate {
         for mut part in std::mem::take(&mut local.parts).into_iter().flatten() {
             if !part.hashes.is_empty() {
                 let values = part.take_values()?;
-                self.absorb_values(state, &values, &part.hashes, part.states, None)?;
+                let states = part.take_states();
+                self.absorb_values(state, &values, &part.hashes, states, None)?;
             }
         }
         for run in std::mem::take(&mut local.runs) {
@@ -10943,6 +11005,7 @@ mod tests {
             rows: None,
             hashes,
             states: Vec::new(),
+            ids: Vec::new(),
         };
         // 5_000 hashes of one part, 5_000 of another, of which every tenth is in the first too; and two hashes that
         // differ only in the two lowest bits, which the table takes for the same
