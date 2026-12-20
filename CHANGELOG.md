@@ -23,7 +23,7 @@
   from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
   use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
   users who should not have its keys, replace the keys.
-- A prepared statement reads the columns of the files it names with its own connection's settings, credentials and
+- Security: a prepared statement reads the columns of the files it names with its own connection's settings, credentials and
   folders. Before, it used those of whatever statement had run last on the same thread of the server: preparing
   `SELECT * FROM 's3://...'` could fail now and then, or show the columns of a file that only another database may read.
   Applications that prepare statements of several databases, or on several threads, were affected too.
