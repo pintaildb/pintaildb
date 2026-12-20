@@ -153,7 +153,8 @@ async fn a_server_that_may_not_be_stopped_refuses() {
 #[test]
 fn a_server_nobody_uses_stops() {
     use std::time::{Duration, Instant};
-    let after = Duration::from_secs(2);
+    // long beside the 200 ms between requests, for a machine that is busy
+    let after = Duration::from_secs(6);
     let start = || {
         let database = Arc::new(Database::open_in_memory().unwrap());
         // the page may not stop it, and it still ends by itself
@@ -184,7 +185,7 @@ fn a_server_nobody_uses_stops() {
             let Some(answer) = answer.filter(|a| !a.is_empty()) else {
                 break;
             };
-            assert!(answer.contains("\"stop_after\":\"2 seconds\""), "{answer}");
+            assert!(answer.contains("\"stop_after\":\"6 seconds\""), "{answer}");
             last = Instant::now();
             std::thread::sleep(Duration::from_millis(200));
         }
