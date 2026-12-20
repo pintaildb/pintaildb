@@ -193,6 +193,36 @@ async fn queries_stream_record_batches_and_updates_count_rows() {
 }
 
 #[tokio::test]
+async fn clients_cannot_give_credentials() {
+    let mut config = config();
+    config.external_access = true;
+    let (_server, address) = start(config).await;
+    let mut client = logged_in(address).await;
+    for sql in [
+        "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+        "CREATE PERSISTENT SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+        "DROP SECRET IF EXISTS s",
+        "SET s3_secret_access_key = 'hidden'",
+        "SELECT 1; CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+    ] {
+        let mut errors = vec![query(&mut client, sql).await.unwrap_err()];
+        errors.push(client.execute_update(sql.into(), None).await.unwrap_err().to_string());
+        if !sql.contains(';') {
+            errors.push(match client.prepare(sql.into(), None).await {
+                Err(error) => error.to_string(),
+                Ok(mut prepared) => prepared.execute_update().await.unwrap_err().to_string(),
+            });
+        }
+        for error in errors {
+            assert!(error.contains("takes no credentials"), "{sql}: {error}");
+            assert!(!error.contains("hidden"), "{sql}: {error}");
+        }
+    }
+    let secrets = scalar(&mut client, "SELECT count(*) FROM pintaildb_secrets()").await;
+    assert_eq!(secrets.unwrap(), "0");
+}
+
+#[tokio::test]
 async fn logins_are_checked_and_sessions_are_their_own() {
     let mut config = config();
     config.flight.as_mut().unwrap().session_idle_secs = 1;
