@@ -1185,3 +1185,5 @@ most two sums (`AUTO_MAX_HASHED_SUMS`). Computed keys, and several columns that 
 
 It is still wrong by a little for sums by part and supplier of one year (about 30 ms): it does not know how many rows a filter leaves. And 100,000
 suppliers with three `FILTER`s, which the GPU does in 70 ms and the CPU in 104, now stay on the CPU.
+
+**Checks.** On the box clippy is clean and the Vulkan tests pass on all three devices, with the snapshot test of §12.17 in its final form.
