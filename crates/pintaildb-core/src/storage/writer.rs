@@ -4347,6 +4347,7 @@ pub fn write_row_group_data(s: &mut BinarySerializer, types: &[LogicalType], gro
 /// Whether a table of the file has statistics that a checkpoint should write again, as they were wrong and only made
 /// safe on reading them.
 pub fn has_repaired_statistics(catalog: &Catalog) -> bool {
+    use crate::catalog::TableOrView;
     catalog.schemas().iter().any(|schema| {
         schema.tables_and_views().iter().any(|entry| match entry {
             TableOrView::Table(table) => table.checkpointed().is_some_and(|source| {
