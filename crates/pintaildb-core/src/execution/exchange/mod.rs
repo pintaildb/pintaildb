@@ -255,6 +255,7 @@ pub(crate) struct FragmentContext {
     memory: Arc<super::temporary::QueryMemory>,
     interrupt: interrupt::InterruptState,
     file_system: Option<super::file_system::StatementFiles>,
+    file_logger: Option<Arc<crate::logging::LogTarget>>,
     zone: Option<Arc<pintaildb_common::timezone::Zone>>,
     profiler: Option<Arc<super::profiler::OperatorProfiler>>,
 }
@@ -266,6 +267,7 @@ impl FragmentContext {
             memory: super::temporary::current(),
             interrupt: interrupt::state(),
             file_system: super::file_system::current_file_system(),
+            file_logger: crate::logging::current_file_logger(),
             zone: crate::function::icu::current(),
             profiler: super::profiler::current(),
         }
@@ -274,9 +276,11 @@ impl FragmentContext {
     /// Runs `f` on this thread with the context.
     pub(crate) fn enter<T>(self, f: impl FnOnce() -> T) -> T {
         super::file_system::with_file_system(self.file_system, || {
-            crate::function::icu::with_zone(self.zone, || {
-                interrupt::with_state(self.interrupt, || {
-                    super::temporary::with_memory(self.memory, || super::profiler::with_profiler(self.profiler, f))
+            crate::logging::with_file_logger(self.file_logger, || {
+                crate::function::icu::with_zone(self.zone, || {
+                    interrupt::with_state(self.interrupt, || {
+                        super::temporary::with_memory(self.memory, || super::profiler::with_profiler(self.profiler, f))
+                    })
                 })
             })
         })

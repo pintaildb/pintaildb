@@ -758,6 +758,8 @@
 - `epoch`, `date_sub` and `date_diff` of dates beyond the range of timestamps (about the years 290309 BC to 294247)
   gave wrong numbers. `epoch` and `date_diff` in hours, minutes and seconds are now exact, and the rest is an error, as in
   C++ (phase 858).
+- With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
+  that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
 - Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
   `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
