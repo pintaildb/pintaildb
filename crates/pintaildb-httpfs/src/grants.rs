@@ -299,6 +299,7 @@ impl HttpFileSystem {
         let mut hosts = std::collections::HashSet::new();
         let mut grants = Vec::with_capacity(paths.len());
         for path in paths {
+            crate::url_credentials::check(path, opener)?;
             // what a secret adds to the requests of this path has no end of its own
             if opener.secret(path, &["http"])?.is_some() {
                 return Ok(None);

@@ -2,7 +2,8 @@
 
 PintailDB reads files over HTTP(S), and reads and writes files in Amazon S3, S3-compatible stores, Google Cloud
 Storage and Azure Blob Storage. This page shows the URL forms each store takes and its settings, and then secrets:
-the named credentials that PintailDB picks for a URL.
+the named credentials that PintailDB picks for a URL. On a [server](../interfaces/server.md#remote-files-in-statements)
+clients can't create secrets or give credentials in another way.
 
 Support for all of these is built in: there is nothing to install or load.
 

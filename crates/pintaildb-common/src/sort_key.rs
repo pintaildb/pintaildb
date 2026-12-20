@@ -420,12 +420,18 @@ pub struct KeyHasher(u64);
 const KEY_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
 impl KeyHasher {
+    #[inline]
     fn add(&mut self, word: u64) {
         self.0 = (self.0.rotate_left(23) ^ word).wrapping_mul(KEY_HASH_MULTIPLIER);
     }
 }
 
 impl std::hash::Hasher for KeyHasher {
+    /// As [`Self::write`] of the bytes of `word` from the lowest on, without a loop over them.
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        self.add(word);
+    }
     fn write(&mut self, bytes: &[u8]) {
         let mut chunks = bytes.chunks_exact(8);
         for chunk in &mut chunks {
@@ -438,6 +444,7 @@ impl std::hash::Hasher for KeyHasher {
             self.add(u64::from_le_bytes(word));
         }
     }
+    #[inline]
     fn finish(&self) -> u64 {
         // the table reads the low bits, and the multiplication moves entropy to the high ones
         let hash = self.0 ^ (self.0 >> 32);
@@ -728,6 +735,40 @@ impl SortKeys {
             self.ends.push(self.bytes.len());
         }
         Ok(())
+    }
+
+    /// The keys of `parts`, one part after another. In a rayon pool, its threads copy them.
+    pub fn concat(mut parts: Vec<Self>) -> Self {
+        if parts.len() < 2 {
+            return parts.pop().unwrap_or_default();
+        }
+        let mut bytes = vec![0u8; parts.iter().map(|part| part.bytes.len()).sum()];
+        let mut ends = vec![0usize; parts.iter().map(Self::len).sum()];
+        let (mut bytes_left, mut ends_left) = (bytes.as_mut_slice(), ends.as_mut_slice());
+        let mut before = 0;
+        rayon::scope(|scope| {
+            for part in &parts {
+                let (part_bytes, part_ends);
+                (part_bytes, bytes_left) = std::mem::take(&mut bytes_left).split_at_mut(part.bytes.len());
+                (part_ends, ends_left) = std::mem::take(&mut ends_left).split_at_mut(part.len());
+                let start = before;
+                before += part.bytes.len();
+                scope.spawn(move |_| {
+                    part_bytes.copy_from_slice(&part.bytes);
+                    for (to, end) in part_ends.iter_mut().zip(&part.ends) {
+                        *to = start + end;
+                    }
+                });
+            }
+        });
+        Self { bytes, ends }
+    }
+
+    /// How many bytes each key has, if they all have as many.
+    pub fn fixed_length(&self) -> Option<usize> {
+        let first = self.ends.first().copied().unwrap_or(0);
+        let fixed = (self.ends.windows(2)).all(|ends| ends[1] - ends[0] == first);
+        fixed.then_some(first)
     }
 
     /// Adds the keys of `other` after these.

@@ -148,7 +148,14 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
   the keys taken from the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) or a
   file of its own (0600, like the TLS key), never from the TOML itself. The server makes them a persistent
   secret of each instance at start, scoped to the bucket of each remote database.
-- Users' own `CREATE SECRET` and remote reads in SQL: allowed, as `enable_external_access` decides today; a
+- Credentials of users: none (decided 2026-12-20, done in phase 848). `CREATE SECRET`, `DROP SECRET`, the settings and
+  URL parameters with credentials are refused on every path to the server, and the secrets and keys of the server's
+  machine are neither used nor shown. So statements read remote files anonymously, where `enable_external_access` lets them
+  read any. `Server::database` calls `Database::refuse_client_credentials` (`pintaildb-main/src/client_credentials.rs`)
+  on each database it opens; the engine knows nothing of the server. The file systems learn of it from
+  `FileOpener::takes_credentials`. Whether the configuration should also give statements credentials, and for which
+  buckets and users, is open (§7, question 6).
+- Remote reads in SQL: allowed, as `enable_external_access` decides; a
   `[limits] allow_remote_paths` (default true) turns remote reads off for a server that should only serve its
   own databases.
 - Metrics: remote bytes read and written, requests and retries, per database
@@ -1243,10 +1250,14 @@ needed first: the trait sits in `pintaildb-common`, below every module that uses
 3. Settled in phase 329: MinIO's images are gone from Docker Hub and quay.io (its releases are source only), so it is
    built from the tag `RELEASE.2025-10-15T17-29-55Z` with Go into `~/.local/share/pintail-acceptance/bin/minio`,
    which the script runs. MinIO for the acceptance script: is its image already local, or may it be pulled?
-4. Should the server allow `CREATE SECRET` by its users at all, or take credentials only from its own configuration?
+4. Settled on 2026-12-20: only from its own configuration (phase 848, §4.4). Should the server allow `CREATE SECRET` by
+   its users at all, or take credentials only from its own configuration?
 5. A remote database's blocks: through the external file cache only (C++), or also a local disk cache, for a
    server that restarts often? (Phase 710 put remote files read by Parquet, CSV, JSON and blob readers in the
    external file cache, as C++ does; database blocks are not in it, as in C++.) (Phase 334 ported C++'s prefetch of adjacent blocks.)
    Settled in phase 725: also a local disk cache, PintailDB's own (C++ has none), off until
    `remote_block_cache_directory` names a folder, for database blocks only, at most `remote_block_cache_max_size`
    (10 GB by default).
+6. Should credentials of the server's configuration also serve statements (`SELECT ... FROM 's3://bucket/...'`), and for
+   which buckets, databases and users? Whoever may run such a statement reads what the server's keys read. Since phase 848
+   none do, so statements, and the workers of a cluster, read public files only.

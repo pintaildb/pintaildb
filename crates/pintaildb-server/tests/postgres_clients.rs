@@ -357,6 +357,113 @@ async fn clients_cannot_reach_the_servers_files() {
     assert!(client.simple_query("SET threads = 1").await.is_err());
 }
 
+/// Asserts that `error` refuses credentials, as Postgres clients see it.
+fn assert_no_credentials(what: &str, error: &tokio_postgres::Error) {
+    assert_eq!(sqlstate(error), "42501", "{what}: {error:?}");
+    let message = error.as_db_error().unwrap().message();
+    assert!(message.contains("takes no credentials"), "{what}: {message}");
+    assert!(!message.contains("hidden"), "{what}: {message}");
+}
+
+#[tokio::test]
+async fn clients_cannot_give_credentials() {
+    use pintaildb_httpfs::test_server::{S3Credentials, TestServer};
+    let store = TestServer::start();
+    store.put("bucket/t.csv", b"i\n1\n2\n".to_vec());
+    for external_access in [false, true] {
+        let mut config = test_config();
+        config.external_access = external_access;
+        let address = start_with(config).await;
+        let client = connect(address).await;
+        for sql in [
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+            "CREATE PERSISTENT SECRET s (TYPE s3, KEY_ID 'key', SECRET 'hidden')",
+            "CREATE SECRET s (TYPE s3, PROVIDER credential_chain)",
+            "DROP SECRET s",
+            "DROP PERSISTENT SECRET IF EXISTS s",
+            "SET s3_secret_access_key = 'hidden'",
+            "SET extra_http_headers = MAP {'Authorization': 'hidden'}",
+            "SET azure_storage_connection_string = 'AccountName=a;AccountKey=hidden'",
+        ] {
+            let error = client.simple_query(sql).await.unwrap_err();
+            assert_no_credentials(sql, &error);
+            let several = format!("SELECT 1; {sql}; SELECT 2");
+            let error = client.simple_query(&several).await.unwrap_err();
+            assert_no_credentials(&several, &error);
+            // the extended protocol, which prepares the statement
+            let error = client.execute(sql, &[]).await.unwrap_err();
+            assert_no_credentials(sql, &error);
+        }
+        assert_eq!(
+            simple_rows(&client, "SELECT count(*) FROM pintaildb_secrets()").await,
+            [[Some("0".to_string())]]
+        );
+        if !external_access {
+            continue;
+        }
+        // a bucket everyone may read is still read, and no other
+        *store.behaviour.credentials.lock().unwrap() = None;
+        client
+            .simple_query(&format!(
+                "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'",
+                store.port
+            ))
+            .await
+            .unwrap();
+        let read = "SELECT sum(i) FROM 's3://bucket/t.csv'";
+        assert_eq!(simple_rows(&client, read).await, [[Some("3".to_string())]]);
+        let signed = format!(
+            "SELECT * FROM read_csv('{}?X-Amz-Signature=hidden')",
+            store.url("bucket/t.csv")
+        );
+        assert_no_credentials(&signed, &client.simple_query(&signed).await.unwrap_err());
+        *store.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+            key_id: "key".into(),
+            secret: "hidden".into(),
+            region: "us-east-1".into(),
+        });
+        let error = client.simple_query(read).await.unwrap_err();
+        assert!(error.as_db_error().unwrap().message().contains("403"), "{error:?}");
+    }
+}
+
+/// The keys of `[s3]` open the database's own file. A statement of the database's users reads nothing with them, not
+/// even another object of the same bucket.
+#[tokio::test]
+async fn the_keys_of_a_remote_database_read_nothing_else() {
+    let (store, s3, dir) = remote_database("own-file", 0o600);
+    store.put("bucket/t.csv", b"i\n1\n2\n".to_vec());
+    let mut config = test_config();
+    config.external_access = true;
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    let client = connect(start_with(config).await).await;
+    assert_eq!(
+        simple_rows(&client, "SELECT count(*) FROM t").await,
+        [[Some("100000".to_string())]]
+    );
+    client
+        .simple_query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'eu-west-1'",
+            store.port
+        ))
+        .await
+        .unwrap();
+    for sql in [
+        "SELECT * FROM 's3://bucket/t.csv'",
+        "ATTACH 's3://bucket/sales.pintaildb' AS again (READ_ONLY)",
+    ] {
+        let error = client.simple_query(sql).await.unwrap_err();
+        assert!(
+            error.as_db_error().unwrap().message().contains("403"),
+            "{sql}: {error:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn sessions_of_one_database_share_its_tables_and_transactions_isolate() {
     let address = start().await;

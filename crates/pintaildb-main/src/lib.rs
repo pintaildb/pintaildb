@@ -4,6 +4,7 @@
 //! Databases and client contexts (the C++ baseline's `src/main`): running SQL text statement by statement through the
 //! parser, binder, planner and executor.
 
+mod client_credentials;
 mod dml_cte;
 pub(crate) mod explain;
 mod text_tree_renderer;
@@ -96,7 +97,8 @@ pub struct DatabaseInstance {
     transactions: Mutex<OpenTransactions>,
     /// `ConnectionManager::GetConnectionCount`: the connections made to this database that are open
     connections: AtomicU64,
-    /// held to read while a SELECT runs, and to write while anything else does
+    /// held to read while a SELECT, SET or RESET runs (a SELECT whose result is streamed: until its reader has read it
+    /// all), and to write while anything else does
     statements: RwLock<()>,
     /// Set when this database came from a file that takes no writes.
     file_access: Option<FileAccess>,
@@ -375,6 +377,8 @@ struct SettingsOpener {
     /// `HTTPParams::logger`: the connection's, for the requests its statement sends
     http_log: Arc<pintaildb_core::logging::HttpLog>,
     http_states: HttpStates,
+    /// not where the database refuses its clients' credentials; its secrets are none then
+    takes_credentials: bool,
 }
 
 /// The connection's counters of the requests its statements send.
@@ -412,7 +416,14 @@ impl pintaildb_common::file_system::FileOpener for SettingsOpener {
         secret_values(&db, path, types, &self.secret_settings, &self.connection_secrets)
     }
 
+    fn takes_credentials(&self) -> bool {
+        self.takes_credentials
+    }
+
     fn secret_refresher(&self) -> Option<pintaildb_common::file_system::SecretRefresher> {
+        if !self.takes_credentials {
+            return None;
+        }
         let (db, settings, connection) = (
             self.db.clone(),
             self.secret_settings.clone(),
@@ -2651,13 +2662,13 @@ fn is_write(statement: &Statement) -> bool {
     }
 }
 
-/// `SET VARIABLE` / `RESET VARIABLE`: what they change is the session's own (`ClientConfig::user_variables`).
-fn sets_session_variable(statement: &Statement) -> bool {
-    use pintaildb_parser::ast::SetScope;
-    match statement {
-        Statement::SetVariable { scope, .. } | Statement::ResetVariable { scope, .. } => *scope == SetScope::Variable,
-        _ => false,
-    }
+/// `SET` / `RESET` of a setting or a session variable (and the PRAGMAs that are one): they change no database. The
+/// settings have a lock of their own, and a session variable is the session's (`ClientConfig::user_variables`).
+fn sets_variable(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::SetVariable { .. } | Statement::ResetVariable { .. }
+    )
 }
 
 /// The name of the table (or other entry) a statement that `is_write` writes, as written.
@@ -2951,9 +2962,17 @@ impl ClientContext {
                 .filter_map(|name| Some((name.to_string(), settings::user_setting(name, &global, &self.settings)?)))
                 .collect()
         };
+        let takes_credentials = !self.home.refuses_client_credentials();
         SettingsOpener {
+            takes_credentials,
             settings: names
-                .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
+                .filter_map(|name| {
+                    let mut value = self.setting(name);
+                    if !takes_credentials {
+                        value = client_credentials::setting_without_credentials(name, value);
+                    }
+                    Some((name.to_string(), value?))
+                })
                 .collect(),
             user_settings,
             db: Arc::downgrade(&self.home),
@@ -2984,7 +3003,10 @@ impl ClientContext {
         }
         for setting in pintaildb_httpfs::SETTINGS {
             // `AWSEnvironmentCredentialsProvider::SetAll`: what the environment says is where the setting starts
-            let environment = pintaildb_httpfs::s3::auth::environment_value(setting.name);
+            // (but for keys the connections may not use, as they could read them here)
+            let environment = pintaildb_httpfs::s3::auth::environment_value(setting.name).filter(|_| {
+                !(client_credentials::is_credential(setting.name) && self.home.refuses_client_credentials())
+            });
             let default = environment.as_deref().or(setting.default);
             let ty = match setting.ty {
                 "UBIGINT" => LogicalType::UBIGINT,
@@ -3156,7 +3178,9 @@ impl ClientContext {
                 "UBIGINT" => LogicalType::UBIGINT,
                 _ => LogicalType::VARCHAR,
             };
-            let default_value = match pintaildb_azure::setting_default(setting) {
+            // `HTTP_PROXY` may have a password in it
+            let hidden = client_credentials::is_proxy(setting.name) && self.home.refuses_client_credentials();
+            let default_value = match pintaildb_azure::setting_default(setting).filter(|_| !hidden) {
                 None => Value::null(ty.clone()),
                 Some(text) => match setting.ty {
                     "BOOLEAN" => Value::boolean(text == "true"),
@@ -5634,9 +5658,10 @@ impl ClientContext {
             }
         } else if self.nested {
             self.execute_statement(statement)
-        } else if matches!(statement, Statement::Select(_)) || sets_session_variable(statement) {
-            // a session variable is the connection's own, and its value is a query that only reads
-            // (`PhysicalSetVariable` modifies no database), so it doesn't wait on another connection's open result
+        } else if matches!(statement, Statement::Select(_)) || sets_variable(statement) {
+            // a setting or a session variable is no part of a database, and its value only reads one
+            // (`PhysicalSet` and `PhysicalSetVariable` modify no database), so it doesn't wait on another
+            // connection's open result, whose reader may be waiting for this one
             let _reading = db.statements.read();
             self.execute_statement(statement)
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
@@ -7564,6 +7589,7 @@ impl ClientContext {
                 scope,
                 pragma,
             } => {
+                self.check_credential_setting(name)?;
                 // `TransformPragma`: a setting set with PRAGMA warns that it is deprecated
                 if *pragma {
                     self.log(
@@ -7595,6 +7621,7 @@ impl ClientContext {
                     }
                 })?;
                 let value = evaluate_scalar(&bound)?;
+                self.check_proxy_setting(name, &value)?;
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy")
                     && let Some(transaction) = &mut self.transaction
                 {
