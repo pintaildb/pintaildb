@@ -61,6 +61,19 @@
 
 ### Object storage
 
+- Azure globs (`az://`, `azure://`, `abfss://`) are listed as the query needs files, as S3's are: a query with a `LIMIT`
+  may list only the first page. A filter on their partitions (`WHERE year = 2025`) leaves the other directories out of
+  the listing under the same conditions as for S3 (see the next entry). They were listed whole before the query started.
+- A filter on the partitions of an S3 glob (`WHERE year = 2025`) lists only the directories it allows, or skips over the
+  others' files, when the types of the partitions are known before every file is listed (see the entry on `LIMIT`
+  below), for example with `hive_types = {'year': 'INTEGER'}`. It listed the whole glob. `EXPLAIN` then shows how many
+  files are read, without how many there are in all. Files in the directories left out are not checked for other
+  partitions than the first file's.
+- `union_by_name = true` reads the columns of the files on all of the query's threads, and starts while an S3 glob is
+  still being listed. It read them one file after another.
+- A query with a `LIMIT` over a partitioned S3 glob lists only the pages it needs when the types of the partitions are
+  known: `hive_types` gives them, `hive_types_autocast = false`, or, with `hive_partitioning = true`, their values are
+  found to be text. A file whose partitions differ from the first one's is then an error only if the query comes to it.
 - `EXPLAIN ANALYZE` shows the requests a query sent over HTTP and to S3, R2 and Google Cloud Storage: how many of each
   method, retries included, and the bytes received and sent. The box appears from a connection's first such request on.
 - `SET azure_http_stats = true` makes `EXPLAIN ANALYZE` show how many requests the query sent to Azure, by method, and

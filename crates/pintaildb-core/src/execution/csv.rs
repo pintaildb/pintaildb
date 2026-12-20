@@ -363,14 +363,21 @@ impl CsvFiles {
 
     /// Keeps the files found that `keep` says.
     pub fn retain(&mut self, keep: &[bool]) {
-        let mut paths = self.list.known();
-        let mut kept = keep.iter();
-        paths.retain(|_| kept.next().copied().unwrap_or(true));
         if let CsvLayout::Each(files) = &mut self.layout {
             let mut kept = keep.iter();
             files.retain(|_| kept.next().copied().unwrap_or(true));
         }
-        self.list = crate::execution::multi_file::FileList::new(paths);
+        self.list = self.list.keep(keep);
+    }
+
+    /// Lists no more of the directories `wanted` is false for ([`crate::execution::multi_file::FileList::pruned`]).
+    pub fn prune_directories(&mut self, wanted: pintaildb_common::file_system::DirectoryFilter) {
+        // files with a layout each were all found already
+        if matches!(self.layout, CsvLayout::Same(_))
+            && let Some(list) = self.list.pruned(wanted)
+        {
+            self.list = list;
+        }
     }
 }
 

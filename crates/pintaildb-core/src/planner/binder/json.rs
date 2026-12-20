@@ -424,13 +424,7 @@ impl Binder<'_> {
             output_names.push(column.clone());
             output_types.push(LogicalType::VARCHAR);
         }
-        // `AutoDetectHivePartitioning` looks at every file, unless the first has no partitions
-        let hive = match &first {
-            Some(first) if !super::copy::hive_needs_all_files(first, &hive_options) => {
-                super::copy::hive_columns_with(std::slice::from_ref(first), &hive_options, &names)?
-            }
-            _ => super::copy::hive_columns_with(&files.all()?, &hive_options, &names)?,
-        };
+        let hive = super::copy::hive_columns_with(&files, &hive_options, &names)?;
         for (key, ty) in &hive {
             output_names.push(key.clone());
             output_types.push(ty.clone());

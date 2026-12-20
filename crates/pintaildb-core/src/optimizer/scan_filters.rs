@@ -11,9 +11,12 @@ use super::rewriter::{can_throw, contains_barrier, split_conjuncts};
 use crate::planner::expression::BoundOperator;
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind as K};
+use pintaildb_common::file_system::DirectoryFilter;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::Value;
 use pintaildb_parser::ast::ComparisonOp;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The columns of the expression, in the query around the plan too, with `outer` for those.
 fn columns_of(expr: &BoundExpr, columns: &mut Vec<ColumnBinding>, outer: &mut bool) {
@@ -753,11 +756,21 @@ pub(crate) trait FileList {
     }
     /// The value of output column `at` in the file at `path`, if it is the same for all its rows.
     fn known_value(&self, at: usize, path: &str) -> Option<Value>;
+    /// The hive partition that gives output column `at`, and its type.
+    fn hive_partition(&self, at: usize) -> Option<(&str, &LogicalType)>;
+    /// Lists no more of the directories `wanted` is false for, where the files are still being listed.
+    fn prune_directories(&mut self, wanted: DirectoryFilter);
     /// Keeps the files `keep` says, as filters `file_filters` left them of `total`.
     fn keep_files(&mut self, keep: &[bool], file_filters: &str, total: usize);
     /// Keeps the filters that left files out and are gone from the plan (`file_filter_expressions`), for a
     /// scan whose SQL export reads all the files again.
     fn keep_pruned_filters(&mut self, _filters: Vec<BoundExpr>) {}
+}
+
+/// The hive partition of output column `at`, where those of `hive` come after `before` other columns.
+fn hive_partition_after(hive: &[(String, LogicalType)], before: usize, at: usize) -> Option<(&str, &LogicalType)> {
+    let (key, ty) = hive.get(at.checked_sub(before)?)?;
+    Some((key.as_str(), ty))
 }
 
 impl FileList for crate::execution::parquet::ParquetScanData {
@@ -770,16 +783,21 @@ impl FileList for crate::execution::parquet::ParquetScanData {
     fn known_value(&self, at: usize, path: &str) -> Option<Value> {
         crate::execution::parquet::ParquetScanData::known_value(self, at, path)
     }
+    fn hive_partition(&self, at: usize) -> Option<(&str, &LogicalType)> {
+        crate::execution::parquet::ParquetScanData::hive_partition(self, at)
+    }
+    fn prune_directories(&mut self, wanted: DirectoryFilter) {
+        if let Some(files) = self.files.pruned(wanted) {
+            self.files = files;
+        }
+    }
     fn keep_files(&mut self, keep: &[bool], file_filters: &str, total: usize) {
         // without union_by_name or maximum_files_for_stats, only the first file was opened
         if keep.first() == Some(&false) && !self.union_by_name && self.files_for_stats == 0 {
             self.initial_reader_pruned = true;
         }
         // the files kept are a list of their own, which the memo of the statistics tells from the one before
-        let mut keep = keep.iter();
-        let mut files = self.files.known();
-        files.retain(|_| keep.next().copied().unwrap_or(true));
-        self.files = crate::execution::multi_file::FileList::new(files);
+        self.files = self.files.keep(keep);
         self.file_filters.push_str(file_filters);
         self.total_files = Some(total);
     }
@@ -801,6 +819,12 @@ impl FileList for crate::execution::csv::CsvScanData {
             at,
             path,
         )
+    }
+    fn hive_partition(&self, at: usize) -> Option<(&str, &LogicalType)> {
+        hive_partition_after(&self.hive, self.names.len() + usize::from(self.filename), at)
+    }
+    fn prune_directories(&mut self, wanted: DirectoryFilter) {
+        self.files.prune_directories(wanted);
     }
     fn keep_files(&mut self, keep: &[bool], file_filters: &str, total: usize) {
         // the bytes sniffing read are of the first file
@@ -826,11 +850,16 @@ impl FileList for crate::execution::json_scan::JsonScanData {
     fn known_value(&self, at: usize, path: &str) -> Option<Value> {
         crate::execution::json_scan::JsonScanData::known_value(self, at, path)
     }
+    fn hive_partition(&self, at: usize) -> Option<(&str, &LogicalType)> {
+        hive_partition_after(&self.hive, self.names.len() + usize::from(self.filename), at)
+    }
+    fn prune_directories(&mut self, wanted: DirectoryFilter) {
+        if let Some(files) = self.files.pruned(wanted) {
+            self.files = files;
+        }
+    }
     fn keep_files(&mut self, keep: &[bool], file_filters: &str, total: usize) {
-        let mut keep = keep.iter();
-        let mut files = self.files.known();
-        files.retain(|_| keep.next().copied().unwrap_or(true));
-        self.files = crate::execution::multi_file::FileList::new(files);
+        self.files = self.files.keep(keep);
         self.file_filters.push_str(file_filters);
         self.total_files = Some(total);
     }
@@ -908,6 +937,100 @@ fn prune_files_by_zones(
     scan.keep_files(&keep, &file_filters, total);
 }
 
+/// Whether `conjunct` can be worked out from the columns `known` for each file alone.
+fn reads_only(conjunct: &BoundExpr, known: &[ColumnBinding]) -> bool {
+    // a subquery runs with the query (in a recursive CTE, once per round): not before it
+    fn has_subquery(expr: &BoundExpr) -> bool {
+        matches!(expr.kind, BoundExprKind::Subquery { .. }) || expr.children().into_iter().any(has_subquery)
+    }
+    let mut columns = Vec::new();
+    let mut outer = false;
+    columns_of(conjunct, &mut columns, &mut outer);
+    !columns.is_empty()
+        && !outer
+        && !conjunct.is_volatile()
+        && !has_subquery(conjunct)
+        && columns.iter().all(|c| known.contains(c))
+}
+
+/// `conjunct` with the columns as `value` gives them, if it gives all of them and it can be worked out.
+fn evaluate_with(conjunct: &BoundExpr, value: impl Fn(&ColumnBinding) -> Option<Value>) -> Option<Value> {
+    let mut copy = conjunct.clone();
+    let mut known = true;
+    copy.walk_mut(&mut |e| {
+        if let BoundExprKind::ColumnRef { binding, depth: 0 } = &e.kind {
+            match value(binding) {
+                Some(value) => *e = BoundExpr::constant(value),
+                None => known = false,
+            }
+        }
+    });
+    known
+        .then(|| crate::execution::expression_executor::try_evaluate_scalar(&copy))
+        .flatten()
+}
+
+/// Whether a filter's `value` drops the rows.
+fn drops(value: &Value) -> bool {
+    value.is_null() || value.data() == &pintaildb_common::value::ValueData::Bool(false)
+}
+
+/// The filters that read only hive partitions, for the directories of a glob still being listed (C++ lists them all,
+/// and then leaves files out).
+struct DirectoryFilters {
+    /// each filter, by its place among the conjuncts, and whether it ruled out a directory
+    filters: Vec<(usize, BoundExpr, AtomicBool)>,
+    /// the partitions they read, with their types
+    partitions: Vec<(ColumnBinding, String, LogicalType)>,
+}
+
+impl DirectoryFilters {
+    fn of(scan: &impl FileList, known: &[ColumnBinding], conjuncts: &[BoundExpr]) -> Option<Self> {
+        let partitions: Vec<_> = known
+            .iter()
+            .filter_map(|binding| {
+                let (key, ty) = scan.hive_partition(binding.column_index)?;
+                Some((*binding, key.to_string(), ty.clone()))
+            })
+            .collect();
+        let columns: Vec<ColumnBinding> = partitions.iter().map(|(binding, ..)| *binding).collect();
+        let filters: Vec<_> = conjuncts
+            .iter()
+            .enumerate()
+            .filter(|(_, conjunct)| reads_only(conjunct, &columns))
+            .map(|(at, conjunct)| (at, conjunct.clone(), AtomicBool::new(false)))
+            .collect();
+        (!filters.is_empty()).then_some(Self { filters, partitions })
+    }
+
+    /// Whether files below `directory` may pass. A filter that reads a partition the path has none of yet, or that
+    /// can't be worked out, says nothing.
+    fn wants(&self, directory: &str) -> bool {
+        let parts = crate::execution::csv::hive_parts(directory);
+        let value = |binding: &ColumnBinding| {
+            let (_, key, ty) = self.partitions.iter().find(|(column, ..)| column == binding)?;
+            if !parts.iter().any(|(part, _)| part.eq_ignore_ascii_case(key)) {
+                return None;
+            }
+            crate::execution::csv::hive_value(directory, key, ty).ok()
+        };
+        for (_, filter, ruled_out) in &self.filters {
+            if evaluate_with(filter, value).is_some_and(|value| drops(&value)) {
+                ruled_out.store(true, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the filter at `at` of the conjuncts ruled out a directory.
+    fn ruled_out(&self, at: usize) -> bool {
+        self.filters
+            .iter()
+            .any(|(place, _, ruled_out)| *place == at && ruled_out.load(Ordering::Relaxed))
+    }
+}
+
 /// `HivePartitioning::ApplyFiltersToFileList`: the filters that only read the hive partitions and the file name
 /// are worked out for each file, those of the files they are false for are left out, and the filters that could
 /// be worked out for every file are no longer needed.
@@ -926,48 +1049,35 @@ fn prune_files(scan: &mut impl FileList, bindings: &[ColumnBinding], conjuncts: 
     if known.is_empty() {
         return;
     }
-    // only now every file: a filter may leave some out
+    if !conjuncts.iter().any(|conjunct| reads_only(conjunct, &known)) {
+        return;
+    }
+    let directories = DirectoryFilters::of(scan, &known, conjuncts).map(Arc::new);
+    if let Some(directories) = &directories {
+        let directories = directories.clone();
+        scan.prune_directories(Arc::new(move |directory| directories.wants(directory)));
+    }
+    // only now every file that is left: a filter may leave some out
     let Some(paths) = scan.paths() else {
         return;
     };
     let mut keep = vec![true; paths.len()];
     let mut file_filters = String::new();
     let mut pruned = Vec::new();
+    let mut at = 0;
     conjuncts.retain(|conjunct| {
-        let mut columns = Vec::new();
-        let mut outer = false;
-        columns_of(conjunct, &mut columns, &mut outer);
-        // a subquery runs with the query (in a recursive CTE, once per round): not before it
-        fn has_subquery(expr: &BoundExpr) -> bool {
-            matches!(expr.kind, BoundExprKind::Subquery { .. }) || expr.children().into_iter().any(has_subquery)
-        }
-        if columns.is_empty()
-            || outer
-            || conjunct.is_volatile()
-            || has_subquery(conjunct)
-            || !columns.iter().all(|c| known.contains(c))
-        {
+        at += 1;
+        if !reads_only(conjunct, &known) {
             return true;
         }
         let mut preserved = false;
-        let mut applied = false;
+        let mut applied = directories
+            .as_ref()
+            .is_some_and(|directories| directories.ruled_out(at - 1));
         for (path, keep) in paths.iter().zip(keep.iter_mut()) {
-            let mut copy = conjunct.clone();
-            let mut known_values = true;
-            copy.walk_mut(&mut |e| {
-                if let BoundExprKind::ColumnRef { binding, depth: 0 } = &e.kind {
-                    match scan.known_value(binding.column_index, path) {
-                        Some(value) => *e = BoundExpr::constant(value),
-                        None => known_values = false,
-                    }
-                }
-            });
-            let result = known_values
-                .then(|| crate::execution::expression_executor::try_evaluate_scalar(&copy))
-                .flatten();
-            match result {
+            match evaluate_with(conjunct, |binding| scan.known_value(binding.column_index, path)) {
                 None => preserved = true,
-                Some(value) if value.is_null() || value.data() == &pintaildb_common::value::ValueData::Bool(false) => {
+                Some(value) if drops(&value) => {
                     *keep = false;
                     applied = true;
                 }
