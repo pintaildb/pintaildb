@@ -113,6 +113,24 @@ fn producers_pause_past_the_cap_until_frames_are_acknowledged() {
 }
 
 #[test]
+fn producers_do_not_wait_for_a_consumer_that_left() {
+    let transport = InMemoryTransport::new();
+    transport.open(ID, spec(2, 1, 16)).unwrap();
+    transport.push(ID, 0, chunk([1, 2]).into()).unwrap();
+    assert!(!transport.push(ID, 1, chunk([3]).into()).unwrap(), "24 bytes held");
+    transport.leave(ID, 0);
+    // what it had not read is gone, and what comes for it is dropped; the other partition keeps its own
+    assert!(transport.wait_writable(ID, Duration::from_millis(1)));
+    assert!(transport.push(ID, 0, chunk([4, 5, 6]).into()).unwrap());
+    assert!(!transport.push(ID, 1, chunk([7]).into()).unwrap(), "16 bytes held");
+    let Fetch::Frame(frame) = transport.fetch(ID, 1, 0).unwrap() else {
+        panic!("frame 0")
+    };
+    assert_eq!(values(&frame_chunk(frame)), [3]);
+    transport.producer_done(ID).unwrap();
+}
+
+#[test]
 fn a_failure_wakes_both_sides_and_keeps_its_first_message() {
     let transport = InMemoryTransport::new();
     transport.open(ID, spec(1, 1, 8)).unwrap();
