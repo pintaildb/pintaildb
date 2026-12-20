@@ -1048,7 +1048,8 @@ four rows are `lineitem` at SF10 (60M rows), the others a table of 30M rows:
 `auto` takes the GPU for all of them once the kernel is compiled. Sums of columns with NULLs take as long as before.
 
 **Checks.** On the laptop all GPU tests pass, and the corpus, with the GPU forced and off, fails in the files it failed in before this
-phase, and in some that read from the internet, which did not answer in time.
+phase, and in some that read from the internet, which did not answer in time. On the box the GPU tests pass on all three
+devices; nothing was timed there.
 
 **Left:** a `CASE` of strings, `x IS NOT DISTINCT FROM y` and a condition that is itself added up (`sum((x > 3)::INTEGER)`), arithmetic in
 conditions, and all that §12.14 lists.
