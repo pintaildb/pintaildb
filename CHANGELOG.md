@@ -23,10 +23,15 @@
   from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
   use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
   users who should not have its keys, replace the keys.
-- Security: a prepared statement reads the columns of the files it names with its own connection's settings, credentials and
-  folders. Before, it used those of whatever statement had run last on the same thread of the server: preparing
-  `SELECT * FROM 's3://...'` could fail now and then, or show the columns of a file that only another database may read.
-  Applications that prepare statements of several databases, or on several threads, were affected too.
+- Security, in 0.1.0 to 0.1.3: preparing a statement read the columns of the files it names with the settings and
+  credentials of whatever statement had run last on the same thread, also one of another database. So a user could learn
+  whether a file that only another database's secrets may read exists, and the names and types of its columns; of a CSV
+  file without a header that can be its first line. Running the statement used the user's own access, and gave no rows.
+  Affected are servers with `external_access = true` (not the default) whose connections have secrets or keys of their
+  own, and applications that prepare statements of several databases, or with different credentials, on one thread. Until
+  the upgrade, set `external_access = false` on such a server; an application can run any statement, such as `SELECT 1`,
+  on the connection just before it prepares there, on the same thread. A prepared statement now uses its own connection's
+  settings and credentials. Preparing `SELECT * FROM 's3://...'` also no longer fails now and then on a busy server.
 - A statement that can't be prepared and returns rows, sent over Postgres' extended protocol as most drivers do, now
   fails with the reason. Before, the client got rows without their columns ("DataRow field count does not match the
   number of columns"). Such an error, also of a statement with parameters, now aborts an open transaction as Postgres
