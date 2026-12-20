@@ -214,7 +214,9 @@ async fn clients_cannot_give_credentials() {
             });
         }
         for error in errors {
-            assert!(error.contains("takes no credentials"), "{sql}: {error}");
+            // where several statements in one request are not taken, that is the reason
+            let several = sql.contains(';') && error.contains("multiple statements");
+            assert!(several || error.contains("takes no credentials"), "{sql}: {error}");
             assert!(!error.contains("hidden"), "{sql}: {error}");
         }
     }
