@@ -60,6 +60,10 @@ const READ_BACK: &[&str] = &[
     "SELECT {'a': id, 'b': s}.b, struct_pack(x := id, y := s) FROM t",
     "SELECT date_part('year', d), date_trunc('month', d), time_bucket(INTERVAL 7 DAY, d) FROM t",
     "SELECT [id, v][2], list_sort([v, g, id]), length(s), contains(s, 'a'), [v, g, id][1:2] FROM t",
+    // DECIMAL arithmetic, which resolves to other types when its resolved types are resolved again: with an overflow
+    // check (the wide ones, the product of two DECIMAL(15,2)) and without
+    "SELECT sum(p * (1 - x)), sum(p * (1 - x) * (1 + x)), sum(x * x), sum(p * p) FROM m",
+    "SELECT p + x, p - x, x - 1, p % x, -p, wide + p, wide - 1, wide * 2, p * id FROM m WHERE p * x > 1",
     // an aggregate's state, whose type names the overload it was resolved to
     "SELECT finalize(sum(id) EXPORT_STATE), finalize(list(g ORDER BY g) EXPORT_STATE) FROM t",
 ];
@@ -72,6 +76,12 @@ fn plans_read_back_from_their_fragments_give_the_same_rows() {
         .query(
             "CREATE TABLE t AS SELECT i AS id, i % 4 AS g, i % 10 AS v, chr(97 + i % 5) || i AS s, \
              DATE '2026-01-01' + i::INTEGER AS d FROM range(200) r(i)",
+        )
+        .unwrap();
+    connection
+        .query(
+            "CREATE TABLE m AS SELECT i AS id, (i * 1.37)::DECIMAL(15,2) AS p, (i % 10 / 100 + 0.01)::DECIMAL(15,2) AS x, \
+             (i * 1000003)::DECIMAL(38,2) AS wide FROM range(200) r(i)",
         )
         .unwrap();
     let not_read: Vec<&str> = READ_BACK
@@ -214,6 +224,102 @@ fn workers_run_the_envelopes_they_are_sent() {
     assert_eq!(in_transaction, vec![vec!["500".to_string()]]);
     assert_eq!(workers.envelopes_sent(), sent);
     connection.query("COMMIT").unwrap();
+}
+
+/// A fragment runs on the threads its worker has, or on fewer where the session of its query lowered `threads`: the
+/// plan is cut before the query's memory, which knows its threads, is made.
+#[test]
+fn fragments_run_on_the_threads_of_their_worker() {
+    use pintaildb_core::execution::exchange::workers::{LocalWorkers, Workers};
+    use pintaildb_core::execution::exchange::{ExchangeTransport, InMemoryTransport};
+    use pintaildb_core::execution::temporary::QueryMemory;
+    use std::sync::{Arc, Mutex};
+    let database = pintaildb_main::DatabaseInstance::new();
+    let mut connection = pintaildb_main::ClientContext::new(Arc::clone(&database));
+    connection
+        .query("CREATE TABLE t AS SELECT i, i % 7 AS g FROM range(5000) r(i)")
+        .unwrap();
+    let machine = std::thread::available_parallelism().map_or(1, usize::from);
+    // the memory of every fragment that runs, which knows the threads it runs on
+    let ran: Arc<Mutex<Vec<Arc<QueryMemory>>>> = Arc::default();
+    let workers = (0..2)
+        .map(|_| {
+            let mut worker = database.fragment_worker(machine + 3);
+            let (memory, ran) = (Arc::clone(&worker.memory), Arc::clone(&ran));
+            worker.memory = Arc::new(move || {
+                let memory = memory();
+                ran.lock().unwrap().push(Arc::clone(&memory));
+                memory
+            });
+            worker
+        })
+        .collect();
+    let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
+    connection.set_workers(Some(Arc::new(LocalWorkers::new(workers, transport)) as Arc<dyn Workers>));
+    let mut threads = |setting: &str| {
+        connection.query(setting).unwrap();
+        with_forced_partitions(Some(2), || connection.query("SELECT g, count(*) FROM t GROUP BY g")).unwrap();
+        let ran = std::mem::take(&mut *ran.lock().unwrap());
+        assert!(!ran.is_empty(), "the workers ran the query");
+        let mut threads: Vec<usize> = ran.iter().map(|memory| memory.threads()).collect();
+        threads.dedup();
+        threads
+    };
+    assert_eq!(threads("RESET threads"), [machine + 3]);
+    if machine > 1 {
+        assert_eq!(threads("SET threads = 1"), [1]);
+    }
+}
+
+/// TPC-H over Parquet files, as a cluster runs it: the workers run fragments of every query, with the rows it has
+/// without them.
+#[test]
+fn workers_run_every_query_of_tpch() {
+    use pintaildb_core::execution::exchange::workers::Workers;
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("pintaildb-tpch-workers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("CALL dbgen(sf = 0.01)").unwrap();
+    for table in [
+        "customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier",
+    ] {
+        let file = dir.join(format!("{table}.parquet")).to_string_lossy().into_owned();
+        for sql in [
+            format!("COPY {table} TO '{file}' (FORMAT parquet)"),
+            format!("DROP TABLE {table}"),
+            format!("CREATE VIEW {table} AS SELECT * FROM '{file}'"),
+        ] {
+            connection.query(&sql).unwrap();
+        }
+    }
+    let queries = connection
+        .query("SELECT query FROM tpch_queries() ORDER BY query_nr")
+        .unwrap();
+    let queries: Vec<String> = (0..queries.row_count())
+        .map(|row| queries.value(0, row).try_to_string().unwrap())
+        .collect();
+    assert_eq!(queries.len(), 22);
+    let workers = Arc::new(database.local_workers(3, 2));
+    let mut stayed = Vec::new();
+    for strategy in [JoinStrategy::Broadcast, JoinStrategy::Partitioned] {
+        for (number, sql) in (1..).zip(&queries) {
+            let expected = rows(&mut connection, sql);
+            let sent = workers.envelopes_sent();
+            connection.set_workers(Some(Arc::clone(&workers) as Arc<dyn Workers>));
+            let run = with_forced_join_strategy(strategy, || {
+                with_forced_partitions(Some(3), || rows(&mut connection, sql))
+            });
+            connection.set_workers(None);
+            assert_eq!(run, expected, "query {number}, {strategy:?}");
+            if workers.envelopes_sent() == sent {
+                stayed.push((number, strategy));
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(stayed.is_empty(), "queries the workers did not run: {stayed:?}");
 }
 
 #[test]
