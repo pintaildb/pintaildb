@@ -247,8 +247,8 @@ async fn notebooks_are_renamed_copied_and_deleted() {
     // delete: only the version it was read at
     let (status, _) = request(address, "DELETE", "/api/notebooks/q2.pnb?version=stale", None).await;
     assert_eq!(status, 409);
-    let (status, _) = request(address, "DELETE", &format!("/api/notebooks/q2.pnb?version={v2}"), None).await;
-    assert_eq!(status, 204);
+    let (status, deleted) = request(address, "DELETE", &format!("/api/notebooks/q2.pnb?version={v2}"), None).await;
+    assert_eq!(status, 200);
     let (_, listed) = request(address, "GET", "/api/notebooks", None).await;
     let paths: Vec<_> = listed["notebooks"]
         .as_array()
@@ -257,6 +257,21 @@ async fn notebooks_are_renamed_copied_and_deleted() {
         .map(|n| n["path"].clone())
         .collect();
     assert_eq!(paths, vec![serde_json::json!("q3.pnb")], "{listed}");
+    // it is in the trash, and comes back once
+    let (_, trash) = request(address, "GET", "/api/trash", None).await;
+    assert_eq!(trash["trash"][0]["path"], "q2.pnb", "{trash}");
+    assert_eq!(trash["trash"][0]["id"], deleted["id"]);
+    assert_eq!(trash["days"], 30);
+    let restore = format!("/api/trash/{}/restore", deleted["id"]);
+    let (status, back) = request(address, "POST", &restore, None).await;
+    assert_eq!((status, &back["path"]), (200, &serde_json::json!("q2.pnb")));
+    assert_eq!(request(address, "POST", &restore, None).await.0, 404);
+    assert_eq!(request(address, "GET", "/api/notebooks/q2.pnb", None).await.0, 200);
+    // deleted again, and for good
+    let (_, deleted) = request(address, "DELETE", &format!("/api/notebooks/q2.pnb?version={v2}"), None).await;
+    let forever = format!("/api/trash/{}", deleted["id"]);
+    assert_eq!(request(address, "DELETE", &forever, None).await.0, 200);
+    assert_eq!(request(address, "DELETE", &forever, None).await.0, 404);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -541,4 +556,62 @@ async fn a_saved_notebook_keeps_each_source_as_lines() {
     assert_eq!(status, 200, "{resaved}");
     assert_eq!(resaved["version"], read["version"]);
     assert_eq!(std::fs::read_to_string(dir.join("lines.pnb")).unwrap(), text);
+}
+
+#[tokio::test]
+async fn an_earlier_version_is_compared_and_restored() {
+    let dir = temp_dir();
+    let address = start(&dir, Database::open_in_memory().unwrap()).await;
+    let save = |sql: &'static str, base: serde_json::Value| {
+        request(
+            address,
+            "PUT",
+            "/api/notebooks/a.pnb",
+            Some(serde_json::json!({ "notebook": notebook(sql), "base_version": base })),
+        )
+    };
+    let (_, first) = save("SELECT 1", serde_json::Value::Null).await;
+    let (_, second) = save("SELECT 2", first["version"].clone()).await;
+    let (status, listed) = request(address, "GET", "/api/versions?path=a.pnb", None).await;
+    assert_eq!(status, 200, "{listed}");
+    let id = listed["versions"][0].as_u64().unwrap();
+    let (status, changes) = request(
+        address,
+        "GET",
+        &format!("/api/versions/changes?path=a.pnb&id={id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{changes}");
+    let changes = changes["changes"].as_array().unwrap();
+    assert!(
+        changes.contains(&serde_json::json!({ "kind": "removed", "text": "  -SELECT 1" })),
+        "{changes:?}"
+    );
+    assert!(
+        changes.contains(&serde_json::json!({ "kind": "added", "text": "  +SELECT 2" })),
+        "{changes:?}"
+    );
+    let restore = |base: serde_json::Value| {
+        request(
+            address,
+            "POST",
+            "/api/versions/restore",
+            Some(serde_json::json!({ "path": "a.pnb", "id": id, "base_version": base })),
+        )
+    };
+    // from a version the file has no more: refused, with the one it has
+    let (status, refused) = restore(first["version"].clone()).await;
+    assert_eq!((status, &refused["version"]), (409, &second["version"]));
+    let (status, restored) = restore(second["version"].clone()).await;
+    assert_eq!((status, &restored["version"]), (200, &first["version"]));
+    let (_, listed) = request(address, "GET", "/api/versions?path=a.pnb", None).await;
+    assert_eq!(listed["versions"].as_array().unwrap().len(), 2);
+    for bad in ["path=../a.pnb", "path=a.txt"] {
+        assert_eq!(
+            request(address, "GET", &format!("/api/versions?{bad}"), None).await.0,
+            400
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
