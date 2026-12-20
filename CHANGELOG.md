@@ -123,6 +123,9 @@
 
 ### Performance
 
+- `date_trunc` of a DATE column works on the days of a whole vector, as it did on timestamps, where it made a general
+  value of each row. Revenue and count of TPC-H SF10 `lineitem` by `date_trunc('month', l_shipdate)`, at 8 threads on an
+  M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms (phase 847).
 - `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
   an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
   and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
