@@ -178,6 +178,30 @@
   `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
   `percent_rank`, `cume_dist` and `ntile` with an ORDER BY of their own look each frame up in an index over the rows,
   also with EXCLUDE and FILTER. `SET debug_window_mode = 'separate'` goes through the rows as before (phase 785).
+- All threads work on a window partition that has more rows than a thread's share, such as that of a window without
+  PARTITION BY. One thread did before (phase 793).
+- Windows sort faster, and find the partitions and equal rows in the numbers they sorted by, where the keys are short.
+  Rows that arrive in the order of the window are not sorted, and pass through it as they came (phase 796).
+- Window frames with a constant offset, such as `ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING`, no longer write it out for
+  each row, which one thread did (phase 798).
+- The sort of a window's rows keeps all threads busy from its start, where the keys are short, and `count` of a column
+  without NULLs no longer copies the column (phase 798).
+- Rows that arrive in the opposite order of a window, as with `ORDER BY id DESC` over a table filled by `id`, are not
+  sorted: the window reads them from the last to the first (phase 798).
+- `PARTITION BY` and `ORDER BY` of windows over columns of integers, decimals, dates or times sort one number for each
+  row, made from the values themselves, and those over short texts one made from the bytes they differ in (phase 798).
+- Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
+  by their places among the different texts (phase 802).
+- All threads work on running sums and averages of integers and decimals, and on running `min` and `max` of numbers,
+  dates and times, within one partition (phase 805).
+- Windows over DISTINCT values: `sum`, `avg` and the deviations of `DOUBLE`s, and sums of 128-bit numbers, no longer go
+  through all rows of every frame; counts and sums of other values use all threads (phase 807).
+- Windows of `mode`, `product`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `arg_min`, `arg_max` and
+  `approx_count_distinct`, and of counts and sums of DISTINCT values with EXCLUDE, no longer go through all rows of
+  every frame; `list` and `string_agg` copy them directly (phase 809).
+- `length` of a list reads only how long it is, not its values (phase 809).
+- Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
+  by their places among the different texts (phase 802).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
@@ -587,6 +611,11 @@
 
 ### Fixes
 
+- `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
+  the window is the one it ranks by (phase 796).
+- A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
+  leaves most rows out, `lag` and `lead` of far rows, and the sorts of one thread (phase 809).
+- `list(DISTINCT x)` over the rows of a window frame keeps a NULL among the values, as it does elsewhere (phase 809).
 - `SET`, `RESET` and `PRAGMA name = value` on a connection no longer wait while another connection's streamed result is
   open. A program that read two results in turn, with `SET threads` on the second connection, could wait forever: the
   `SET` waited for the first result to be read to its end.
