@@ -4,8 +4,11 @@
 
 ### Changes that may need attention
 
-- **Wrong results in 0.1.0 to 0.1.3:** `min` and `max` of a text column in a database file could give a cut-off text
-  when the column has texts longer than 12 bytes. See Fixes. The files are not damaged.
+- **Wrong results in 0.1.0 to 0.1.3, with database files of a storage version before 2.0:** filters on a text column
+  could miss rows, also in `DELETE` and `UPDATE`, which may have to be run again. If such a file was raised to 2.0 and
+  written to, its statistics may be wrong until you run `CHECKPOINT` on it once with this release. See Fixes.
+- **Wrong results in 0.1.0 to 0.1.3:** `min` and `max` of a text column in a database file could give a cut-off text. See
+  Fixes.
 - **Security, in 0.1.0 to 0.1.3:** preparing a statement could show the columns of a file that only another database's
   credentials may read. Servers with `external_access = true` are affected, and applications that use several databases
   or credentials on one thread. See Server.
@@ -778,8 +781,8 @@
 - **Wrong results:** `min` and `max` of a text column, without `GROUP BY`, gave a cut-off text when the table was in a
   database file and had texts longer than 12 bytes: `max` of `Clerk#000001000` gave `Clerk#000002`. This happened after a
   checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
-  affected, nor `min` and `max` with `GROUP BY`, and the files are not damaged: the same query gives the right text now
-  (phase 864).
+  affected, nor `min` and `max` with `GROUP BY`. The texts in the files are right, and the same query gives them now (phase
+  864).
 - `epoch`, `date_sub` and `date_diff` of dates beyond the range of timestamps (about the years 290309 BC to 294247)
   gave wrong numbers. `epoch` and `date_diff` in hours, minutes and seconds are now exact, and the rest is an error, as in
   C++ (phase 858).
