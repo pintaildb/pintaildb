@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.1.4
+
+### Changes that may need attention
+
+- **Wrong results in 0.1.0 to 0.1.3:** `min` and `max` of a text column in a database file could give a cut-off text
+  when the column has texts longer than 12 bytes. See Fixes. The files are not damaged.
+- **Security, in 0.1.0 to 0.1.3:** preparing a statement could show the columns of a file that only another database's
+  credentials may read. Servers with `external_access = true` are affected, and applications that use several databases
+  or credentials on one thread. See Server.
+- **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more. See
+  Server.
 
 ### Server
 
