@@ -405,7 +405,7 @@ the proxy too, apart from a managed identity's, which stay on the machine. `http
 
 To see the requests a query sends, log them:
 
-```sql
+```sql,no-run
 CALL enable_logging('HTTP');
 SELECT count(*) FROM 'az://my-container/data.parquet';
 SELECT request.type, request.url, response.status FROM pintaildb_logs_parsed('HTTP');

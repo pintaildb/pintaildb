@@ -1326,6 +1326,16 @@ the same ABI as a loaded one.
   - [x] azure: globs are listed as files are asked for, and a filter on hive partitions leaves directories out of the
     listing (phase 844)
   - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
+  - Object storage, what is left to choose from (listed 2026-12-20; none is planned yet, in the order suggested):
+    - [ ] a filter on hive partitions leaves directories out without `hive_types` too. Types detected from the values, the
+      default, need every file at bind (phase 795), so the filter comes too late to save listings (phases 806 and 844)
+    - [ ] runs against real storage, as the listing work of phases 795, 806 and 844 has only seen the tests' own servers:
+      `tools/s3_acceptance/run.sh` again on MinIO, the azure tests above on Azurite, then S3 and Azure accounts
+    - [ ] azure: list several directories at once, as S3 globs do (`s3_list_concurrency`)
+    - [ ] a filter on the file name shortens a listing
+    - [ ] the server gets its S3 keys from the machine's role (an instance's or container's), not only from a file or the
+      environment
+    - [ ] `allowed_paths` applies to `ca_cert_file`, as in C++, which reads it through the database's file system
 - [x] 51a. encodings (phase 378): `pintaildb-encodings`, compiled in behind the default `encodings` feature of
   `pintaildb-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with
   Python's codec names as aliases, in any case), and `pintaildb_encodings()` lists them with the reader's own
