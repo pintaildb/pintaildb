@@ -183,6 +183,11 @@
 
 ### Performance
 
+- Every part of a DATE column (`week`, `dayofweek`, `epoch`, `date_part('isoyear', d)`, ...), `last_day`, `monthname` and
+  `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
+  they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of
+  `l_shipdate`, at 8 threads on an M1 Pro: `week` 450 to 148 ms, `dayofweek` 374 to 69 ms, `epoch` 472 to 205 ms,
+  `last_day` 370 to 104 ms, `monthname` 743 to 81 ms, `date_diff` in days 1189 to 179 ms (phase 858).
 - Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
   for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
   takes less time (phase 857).
@@ -747,6 +752,9 @@
   checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
   affected, nor `min` and `max` with `GROUP BY`, and the files are not damaged: the same query gives the right text now
   (phase 864).
+- `epoch`, `date_sub` and `date_diff` of dates beyond the range of timestamps (about the years 290309 BC to 294247)
+  gave wrong numbers. `epoch` and `date_diff` in hours, minutes and seconds are now exact, and the rest is an error, as in
+  C++ (phase 858).
 - Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
   `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
