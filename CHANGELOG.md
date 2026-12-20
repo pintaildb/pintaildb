@@ -175,6 +175,10 @@
   time (phases 728, 730).
 - `ORDER BY` fetches the values of the sorted rows ahead of reading them. On x86-64 Linux, sorts of TPC-H `lineitem` at
   SF1 take 23 to 38% less time on one thread and 6 to 9% less on 8; at SF10 on 8 threads, 2 to 5% less (phase 745).
+- `ORDER BY` of many rows takes less time to put the sorted rows together: it looks up where the values of each chunk are
+  once, not again for each part of the result, and no longer copies the NULL flags of columns without NULLs, which text
+  columns stored with a dictionary were given. On an M1 Pro at 8 threads, sorts of TPC-H SF10 `lineitem` and `orders`
+  take 9 to 33% less time, and at SF1 3 to 8% less (phase 831).
 - Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
   variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
   `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
