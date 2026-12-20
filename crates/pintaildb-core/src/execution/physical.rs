@@ -4884,10 +4884,15 @@ const DENSE_MERGE_SLOTS: usize = 1 << 15;
 const SEEN_GROUPS_ERROR_RATE: f64 = 1.04 / 32.0;
 
 /// Past how many groups a thread's table that may flush gives its state lists room for all it holds before it goes
-/// out (`AggregateSinkState::sink_groups`) at once, rather than growing them by doubling: one chunk's worth, as a table
-/// with more mostly fills up, and few states are copied then. From 8192 groups, TPC-DS Q78 took 4% more cycles. Pages
-/// of the room that are never written mostly take no memory: 6321 groups on 8 threads peaked at 116 MB instead of 110.
-const SIZED_LIST_FROM: usize = STANDARD_VECTOR_SIZE;
+/// out (`AggregateSinkState::sink_groups`) at once, rather than growing them by doubling: the first where that room is
+/// a small part of the memory the thread may have ([`SIZED_LIST_PART`]), else the second. A table with more than a
+/// chunk of groups mostly fills up, and few states are copied then: from 8192 groups on, TPC-DS Q78 took 4% more cycles.
+const SIZED_LIST_FROM: [usize; 2] = [STANDARD_VECTOR_SIZE, 8192];
+
+/// The part of a thread's share of the memory limit that the room of its state lists may take for them to have it
+/// early ([`SIZED_LIST_FROM`]). The room counts against the limit whether it is used or not: without this, 6321 groups
+/// spilled on 8 threads at 60 MB and took 1.5 times as long.
+const SIZED_LIST_PART: usize = 8;
 
 /// How many partitions the groups of a thread's table go into when they leave it, a power of two: many, so that
 /// a partition's table in the merge stays small enough for the caches and threads that are slower (efficiency cores)
@@ -6800,7 +6805,12 @@ impl PhysicalAggregate {
             // take room for all the groups it holds before it goes out now, where doubling them up to there copied
             // each one five times more (TPC-DS Q78 at 8 threads: 118 MB of sums copied per run). After a flush the
             // fresh lists have that room already
-            if state.may_flush && !state.full && state.group_count > SIZED_LIST_FROM {
+            let [early, late] = SIZED_LIST_FROM;
+            if state.may_flush
+                && !state.full
+                && state.group_count > early
+                && (state.group_count > late || Self::lists_take_little(state))
+            {
                 for states in &mut state.states {
                     if states.capacity() < state.sink_groups {
                         states.reserve_exact(state.sink_groups + STANDARD_VECTOR_SIZE - states.len());
@@ -8211,6 +8221,15 @@ impl PhysicalAggregate {
                     .iter()
                     .map(|states| states.state_size() + rows)
                     .sum::<usize>())
+    }
+
+    /// Whether the state lists of a thread, with room for all the groups its table holds before it goes out, take a
+    /// small part of what the thread may have of the memory limit ([`SIZED_LIST_PART`]).
+    fn lists_take_little(state: &AggregateSinkState) -> bool {
+        let memory = super::temporary::current();
+        let group: usize = state.states.iter().map(StateList::state_size).sum();
+        let room = group * (state.sink_groups + STANDARD_VECTOR_SIZE);
+        room <= memory.limit() / memory.threads().max(1) / SIZED_LIST_PART
     }
 
     /// Whether a thread that looked its groups up so far is to have its states by slot of the range of its group
