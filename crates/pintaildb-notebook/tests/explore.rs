@@ -479,3 +479,37 @@ async fn an_inputs_choices_are_read_on_a_connection_of_their_own() {
     .await;
     assert_eq!((missing.status, missing.header("x-sql-error")), (400, "true"));
 }
+
+#[tokio::test]
+async fn the_schema_has_the_temporary_tables_and_the_open_transaction() {
+    let address = start().await;
+    let run = |sql: &'static str| {
+        request(
+            address,
+            "POST",
+            "/api/run",
+            Some(serde_json::json!({ "sql": sql, "rows": 10 })),
+        )
+    };
+    let schema = || async { request(address, "GET", "/api/schema", None).await.json() };
+    assert_eq!(schema().await["transaction"], serde_json::Value::Null);
+    let begun = "CREATE TABLE a (x INTEGER); BEGIN; INSERT INTO a VALUES (1); CREATE TEMP TABLE t AS SELECT 1 AS y; \
+                 FROM range(1000000)";
+    assert_eq!(run(begun).await.status, 200);
+    let open = schema().await;
+    assert_eq!(
+        open["transaction"],
+        serde_json::json!({ "aborted": false, "changed": true })
+    );
+    let tables = open["tables"].as_array().unwrap();
+    let t = tables.iter().find(|t| t["name"] == "t").unwrap();
+    assert_eq!(
+        (&t["database"], &t["view"], &t["rows"]),
+        (&"temp".into(), &false.into(), &1.into())
+    );
+    assert_eq!(t["columns"][0], serde_json::json!({ "name": "y", "type": "INTEGER" }));
+    assert_eq!(run("SELECT nope").await.status, 400);
+    assert_eq!(schema().await["transaction"]["aborted"], true);
+    assert_eq!(run("ROLLBACK").await.status, 200);
+    assert_eq!(schema().await["transaction"], serde_json::Value::Null);
+}

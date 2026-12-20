@@ -35,6 +35,10 @@
 
 ### Notebook
 
+- The notebook's header says **Transaction open** while a transaction a cell began hasn't ended, with **Commit** and
+  **Roll back**, and **Transaction failed** when only a rollback is left. The dialogs that restart the session and stop
+  the server warn of changes not committed.
+- The notebook's **Tables** panel and completion list temporary tables and views.
 - **Restart the session…** in the notebook's **⋯** menu gives the cells a new connection without stopping the server:
   settings, temporary tables and an open transaction are gone, the database stays. **Restart and run all** then runs
   every cell from the top.

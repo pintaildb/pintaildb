@@ -1114,11 +1114,12 @@ async fn keep_untitled(State(app): State<Arc<App>>, Json(request): Json<KeepUnti
     }
 }
 
-/// `GET /api/schema`: the tables and views with their columns, and the function names.
+/// `GET /api/schema`: the tables and views with their columns, the notebook's temporary ones too, its open transaction,
+/// and the function names.
 async fn schema(State(app): State<Arc<App>>) -> Response {
     let database = app.database.clone();
     match tokio::task::spawn_blocking(move || explore::schema(&database)).await {
-        Ok(Ok(schema)) => Json(schema).into_response(),
+        Ok(Ok(schema)) => Json(schema.with_session(app.kernel.session())).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
     }

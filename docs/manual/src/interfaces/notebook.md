@@ -132,6 +132,15 @@ its queries.
 A Markdown cell that is shown, not being edited, has no border or tint, so it reads as part of the page. It gets them
 back while it is selected or being edited.
 
+### An open transaction
+
+When a cell runs `BEGIN` and no cell has ended the transaction, the header says **Transaction open**. Until it is
+committed, only the notebook's session sees its changes, and they are lost if the server stops or the session restarts.
+Click it for **Commit**, which keeps the changes, and **Roll back**, which undoes them; both are in Commands too.
+
+It says **Transaction failed** when a statement failed in the transaction. The database then refuses every query until
+the transaction is rolled back, and **Roll back** does that.
+
 ### Restart the session
 
 **Restart the session…** in the **⋯** menu gives the cells a new connection, without stopping the server. It is the way
@@ -460,7 +469,11 @@ column** to filter by name.
   **Drop** drops it, **Cancel** or Escape keeps it. If the database refuses (another table's foreign key points at
   it, or the database is read-only), the panel says why and keeps the table. A view that reads a dropped table stays,
   and fails when it is read. The views of named cells have no bin: the cell makes them again when it runs.
-- The list is read again after each run, or with **Refresh**. Temporary tables don't show.
+- Temporary tables and views are at the end, under **temporary · this session**. They are the notebook's own, so they
+  have no eye and no profile, which are read outside its session; a temporary view is listed without its columns,
+  unless it is a named cell's.
+- The list is read again after each run, or with **Refresh**. A table made in a
+  [transaction that is still open](#an-open-transaction) shows once it is committed.
 
 Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser remembers which are folded.
 

@@ -119,6 +119,7 @@ Every source file, by module.
 | `src/external_resources.rs` | External resources: `ExternalResourceType` registry, the managed `ExternalResource`s, their lifecycle callbacks and table functions. |
 | `src/html_template.html` | The HTML page that `explain.rs` fills with a plan's JSON. |
 | `src/logging.rs` | Per-statement loggers, the query log, logging settings, and `enable_logging`, `disable_logging` and `truncate_pintaildb_logs`. |
+| `src/session.rs` | `SessionState`: a connection's open transaction and temporary tables, which a client reads from another thread through a `SessionWatch`. |
 | `src/settings.rs` | Configuration options (`SET`, `RESET`, `PRAGMA x = y`): `SettingDefinition`, global and session `SettingValues`, `find_setting`, `lookup_setting`, `set_variable` and extension options. |
 | `src/settings_table.rs` | The generated `SETTINGS` table: name, aliases, input type, scope and default of every setting. |
 | `src/statement_type.rs` | `StatementType`, `StatementReturnType` and `StatementProperties`: what kind of statement a result or prepared statement came from and what it returns. |

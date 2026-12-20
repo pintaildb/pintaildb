@@ -97,7 +97,10 @@ offer it).
 
 **Exploring never disturbs the kernel.** The schema tree and completion (`/api/schema`), a table's first rows, a
 column's profile and an input's list of choices are read on connections of their own (`explore.rs`), so they never
-close the result a cell has open; they see the database's tables but not the kernel's temporary ones. A cell's
+close the result a cell has open; they see the database's tables but not the kernel's temporary ones.
+What only the kernel's connection has, its open transaction and its temporary tables, it leaves in a `SessionWatch`
+before each query whose rows it streams and after each run; `/api/schema` adds it, so that never waits for a query.
+A cell's
 plan, an export (`COPY` to CSV, Parquet or JSON), a filter or sort over more rows than the page holds, and a chart of
 a result the page hasn't all of (`/api/chart`: the statement grouped by the chart's x and split column in the engine,
 `chart_sql`) run on the kernel, in the notebook's session, on the cell's last statement.
@@ -225,6 +228,7 @@ The Rust and web sources, their tests, and the build files.
 | `web/e2e/helpers.ts` | Helpers the browser tests share, such as forgetting the Untitled notebook so a test starts as a first visit. |
 | `web/e2e/notebook.spec.ts` | The notebook from the browser: run, scroll, stop, save, explore, chart, export. |
 | `web/e2e/restart.spec.ts` | Restarting the session from the page, and running all in the new one. |
+| `web/e2e/session.spec.ts` | The open transaction in the header, and temporary tables in the Tables panel. |
 | `web/e2e/stop.spec.ts` | Stopping the server from the page: asked first, the latest edit saved, not offered with `--no-stop`. |
 | `web/e2e/versions.spec.ts` | Earlier versions compared and restored, and the trash. |
 | `web/e2e/a11y.spec.ts` | Accessibility: axe finds no WCAG 2.1 A/AA problems on the notebook's views, in light and in dark. |

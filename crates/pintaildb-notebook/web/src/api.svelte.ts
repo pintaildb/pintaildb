@@ -607,6 +607,9 @@ export interface Schema {
   functions: string[];
   /** the SQL keywords; `reserved` are those a name must be quoted to be */
   keywords: { all: string[]; reserved: string[] };
+  /** the transaction a cell began and none has ended: `aborted`, it can only be rolled back; `changed`, it wrote to a
+   * database */
+  transaction: { aborted: boolean; changed: boolean } | null;
 }
 
 /** The first rows of a table or view, and a table's row count. */
@@ -645,7 +648,8 @@ export async function peekTable(t: SchemaTable): Promise<Peek> {
   return response.json();
 }
 
-/** The tables and views every connection sees, with their columns, and the function names. */
+/** The tables and views with their columns, the notebook's temporary ones too, its open transaction, and the function
+ * names. */
 export async function schema(): Promise<Schema> {
   const response = await send('/schema');
   if (!response.ok) throw await failure(response);
