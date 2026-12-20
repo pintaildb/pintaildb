@@ -1,7 +1,7 @@
 //! The notebook served in the background of another program, on threads of its own: what the Python package's
 //! `notebook` starts. `pintaildb notebook` itself serves in the foreground, until a signal stops it ([`crate::main`]).
 
-use crate::{App, Startup, listen, new_token, open_browser, open_database, serve, shown_name, state};
+use crate::{App, Startup, idle, listen, new_token, open_browser, open_database, serve, shown_name, state};
 use pintaildb::{Database, Error, ErrorKind};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -31,8 +31,8 @@ impl Drop for EndsWith {
     }
 }
 
-/// A notebook being served. It goes on until [`Server::stop`], the page's own Stop or the end of the process;
-/// dropping this doesn't stop it.
+/// A notebook being served. It goes on until [`Server::stop`], the page's own Stop, the time it stops after with nobody
+/// using it, or the end of the process; dropping this doesn't stop it.
 pub struct Server {
     url: String,
     name: String,
@@ -42,39 +42,48 @@ pub struct Server {
 
 impl Server {
     /// Opens what `files` name, as `pintaildb notebook FILES` does, and serves it. With `no_stop` the page can't stop
-    /// it.
+    /// it; with `stop_after` it stops when nobody has used it for that long.
     pub fn open(
         files: &[PathBuf],
         dir: Option<&Path>,
         read_only: bool,
         port: u16,
         no_stop: bool,
+        stop_after: Option<Duration>,
     ) -> pintaildb::Result<Server> {
         let startup = Startup::of(files, dir, None).map_err(invalid)?;
         let database = open_database(startup.database.as_deref(), read_only)?;
-        Self::start(Arc::new(database), &startup, port, no_stop)
+        Self::start(Arc::new(database), &startup, port, no_stop, stop_after)
     }
 
     /// Serves `database`, which the program has open, with `notebook` shown first. The notebook runs on connections
-    /// of its own, and keeps the database open until it stops. With `no_stop` the page can't stop it.
+    /// of its own, and keeps the database open until it stops. `no_stop` and `stop_after` are as for [`Server::open`].
     pub fn on(
         database: Arc<Database>,
         notebook: Option<PathBuf>,
         dir: Option<&Path>,
         port: u16,
         no_stop: bool,
+        stop_after: Option<Duration>,
     ) -> pintaildb::Result<Server> {
         let startup = Startup::of(notebook.as_slice(), dir, Some(&database)).map_err(invalid)?;
-        Self::start(database, &startup, port, no_stop)
+        Self::start(database, &startup, port, no_stop, stop_after)
     }
 
-    fn start(database: Arc<Database>, startup: &Startup, port: u16, no_stop: bool) -> pintaildb::Result<Server> {
+    fn start(
+        database: Arc<Database>,
+        startup: &Startup,
+        port: u16,
+        no_stop: bool,
+        stop_after: Option<Duration>,
+    ) -> pintaildb::Result<Server> {
         let token = new_token().ok_or_else(|| Error::new(ErrorKind::Io, "the system's random source failed"))?;
         let name = shown_name(&database);
         let app = App::new(database, name.clone(), token)?
             .with_notebooks(&startup.folder, startup.notebook.clone())
             .map_err(io)?
-            .with_state(state::default_dir());
+            .with_state(state::default_dir())
+            .with_stop_after(stop_after);
         let stop = Arc::new(Notify::new());
         let app = Arc::new(if no_stop { app } else { app.with_stop(stop.clone()) });
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -85,6 +94,7 @@ impl Server {
             .map_err(io)?;
         let listener = runtime.block_on(listen(port)).map_err(io)?;
         let url = app.url(listener.local_addr().map_err(io)?);
+        let unused = idle::unused(app.clone());
         let ended = Arc::new(Ended::default());
         let (stopped, ends) = (stop.clone(), EndsWith(ended.clone()));
         std::thread::Builder::new()
@@ -93,7 +103,12 @@ impl Server {
                 // dropped last, when the database is let go of
                 let _ends = ends;
                 // when it fails, there is nobody to tell: `wait` says it has ended
-                let _ = runtime.block_on(serve_until(app, listener, async move { stopped.notified().await }));
+                let _ = runtime.block_on(serve_until(app, listener, async move {
+                    tokio::select! {
+                        _ = stopped.notified() => {}
+                        _ = unused => {}
+                    }
+                }));
                 runtime.shutdown_timeout(STOP_WAIT);
             })
             .map_err(io)?;

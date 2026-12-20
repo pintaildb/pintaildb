@@ -87,6 +87,19 @@ def test_no_stop_keeps_the_page_from_stopping_it(con, how):
     assert not notebook.running
 
 
+def test_stop_after_is_read_and_passed_on(con):
+    options = {"port": 0, "open_browser": False}
+    with con.notebook(**options) as notebook:
+        assert info(notebook)["stop_after"] is None
+    with con.notebook(stop_after="90m", **options) as notebook:
+        assert info(notebook)["stop_after"] == "90 minutes"
+    with pintaildb.notebook("a.db", stop_after="2h", **options) as notebook:
+        assert info(notebook)["stop_after"] == "2 hours"
+    for wrong in ["soon", "10s"]:
+        with pytest.raises(pintaildb.InvalidInputException, match="stop_after"):
+            con.notebook(stop_after=wrong, **options)
+
+
 def test_the_page_is_served_and_the_api_needs_the_token(con):
     with con.notebook(port=0, open_browser=False) as notebook:
         with urllib.request.urlopen(notebook.url, timeout=30) as page:

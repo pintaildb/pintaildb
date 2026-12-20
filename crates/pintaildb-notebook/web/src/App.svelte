@@ -320,17 +320,27 @@
     dockQuery.addEventListener('change', docking);
     // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and every
     // half minute while it is in view
-    const relist = () => {
+    const relist = (unattended = false) => {
       if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused && !connection.stopped) {
-        refreshList();
+        refreshList(unattended);
       }
     };
-    window.addEventListener('focus', relist);
-    document.addEventListener('visibilitychange', relist);
-    const relistTimer = setInterval(relist, 30_000);
+    const back = () => relist();
+    window.addEventListener('focus', back);
+    document.addEventListener('visibilitychange', back);
+    // a page that is only open doesn't keep a server going that stops when nobody uses it (--stop-after)
+    let used = true;
+    const uses = ['pointermove', 'pointerdown', 'wheel', 'keydown'];
+    const using = () => (used = true);
+    for (const use of uses) window.addEventListener(use, using, { capture: true, passive: true });
+    const relistTimer = setInterval(() => {
+      relist(!used);
+      used = false;
+    }, 30_000);
     return () => {
-      window.removeEventListener('focus', relist);
-      document.removeEventListener('visibilitychange', relist);
+      window.removeEventListener('focus', back);
+      for (const use of uses) window.removeEventListener(use, using, { capture: true });
+      document.removeEventListener('visibilitychange', back);
       clearInterval(relistTimer);
       window.removeEventListener('keydown', keys, true);
       window.removeEventListener('beforeunload', leaving);
@@ -476,9 +486,9 @@
     }
   }
 
-  async function refreshList() {
+  async function refreshList(unattended = false) {
     try {
-      notebooks = await listNotebooks();
+      notebooks = await listNotebooks(unattended);
     } catch {
       // the list stays as it was
     }
@@ -1797,7 +1807,7 @@
       </div>
     {:else if conn.kind === 'ready' && !connection.online}
       <div class="banner" role="alert">
-        <span><b>The notebook server isn't answering.</b> Is <code>pintaildb notebook</code> still running?{path && saveState !== 'saved' ? ' Your edits are kept in this browser until they are saved.' : ''}</span>
+        <span><b>The notebook server isn't answering.</b> {conn.info.stop_after ? `It stops by itself after ${conn.info.stop_after} with nobody using it; start it again to go on.` : 'Is it still running?'}{path && saveState !== 'saved' ? ' Your edits are kept in this browser until they are saved.' : ''}</span>
         <button class="btn" type="button" onclick={reconnect}>Retry</button>
       </div>
     {:else if saveState === 'error'}

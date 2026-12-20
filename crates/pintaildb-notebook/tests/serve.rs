@@ -91,14 +91,14 @@ async fn other_hosts_are_refused() {
 fn a_background_server_lets_go_of_its_database() {
     let database = Arc::new(Database::open_in_memory().unwrap());
     let dir = std::env::temp_dir();
-    let server = Server::on(database.clone(), None, Some(&dir), 0, false).unwrap();
+    let server = Server::on(database.clone(), None, Some(&dir), 0, false, None).unwrap();
     assert!(server.url().starts_with("http://127.0.0.1:"));
     assert!(Arc::strong_count(&database) > 1);
     assert!(!server.wait(std::time::Duration::ZERO));
     server.stop();
     assert!(server.wait(std::time::Duration::from_secs(20)));
     assert_eq!(Arc::strong_count(&database), 1);
-    let refused = Server::on(database, Some("sales.db".into()), Some(&dir), 0, false);
+    let refused = Server::on(database, Some("sales.db".into()), Some(&dir), 0, false, None);
     assert!(refused.is_err_and(|e| e.to_string().contains("not a notebook")));
 }
 
@@ -111,6 +111,7 @@ fn the_page_stops_a_server_that_lets_it() {
         Some(&std::env::temp_dir()),
         0,
         false,
+        None,
     )
     .unwrap();
     let (host, token) = server
@@ -146,4 +147,49 @@ async fn a_server_that_may_not_be_stopped_refuses() {
     assert_eq!(status, 403);
     assert!(body.contains("--no-stop"), "{body}");
     assert_eq!(get(address, "/api/info", &host, Some(TOKEN)).await.0, 200);
+}
+
+/// With a time to stop after, requests keep the server going, but not those the page sends by itself.
+#[test]
+fn a_server_nobody_uses_stops() {
+    use std::time::{Duration, Instant};
+    let after = Duration::from_secs(2);
+    let start = || {
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        // the page may not stop it, and it still ends by itself
+        Server::on(database, None, Some(&std::env::temp_dir()), 0, true, Some(after)).unwrap()
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (attended, header) in [(true, ""), (false, "X-PintailDB-Unattended: 1\r\n")] {
+        let began = Instant::now();
+        let server = start();
+        let (host, token) = server
+            .url()
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once("/?token=")
+            .unwrap();
+        let request = format!(
+            "GET /api/info HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n{header}Connection: close\r\n\r\n"
+        );
+        let mut last = Instant::now();
+        while last - began < after * 2 {
+            let answer = runtime.block_on(async {
+                let mut stream = TcpStream::connect(host).await.ok()?;
+                stream.write_all(request.as_bytes()).await.ok()?;
+                let mut answer = String::new();
+                stream.read_to_string(&mut answer).await.ok()?;
+                Some(answer)
+            });
+            let Some(answer) = answer.filter(|a| !a.is_empty()) else {
+                break;
+            };
+            assert!(answer.contains("\"stop_after\":\"2 seconds\""), "{answer}");
+            last = Instant::now();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(last - began >= after * 2, attended, "{:?}", last - began);
+        assert!(server.wait(Duration::from_secs(20)));
+        assert!(last.elapsed() >= after || !attended);
+    }
 }

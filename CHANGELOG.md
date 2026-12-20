@@ -57,6 +57,9 @@
   with no Ctrl+C in the terminal. It asks first and saves the open notebook. `--no-stop` turns it off for a server that
   others use too (in Python, `pintaildb.notebook(no_stop=True)` and `con.notebook(no_stop=True)`), and the notebook of
   `pintaildb-server` never has it.
+- `pintaildb notebook --stop-after 2h` stops the server when nobody has used the notebook for that long, but not while a
+  cell runs or changes wait to be committed. In Python, `pintaildb.notebook(stop_after="2h")` and
+  `con.notebook(stop_after="2h")`.
 - Stopping the notebook, with Ctrl+C too, waits at most about 10 seconds for a request that can't be interrupted, and
   ends the runs still queued.
 

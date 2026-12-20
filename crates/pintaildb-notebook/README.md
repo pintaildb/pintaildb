@@ -95,6 +95,11 @@ signal does: the kernel's queries are interrupted and the requests begun get 5 s
 `--no-stop` refuses it on a personal server that others use too (`can_stop` in `/api/info` tells the page whether to
 offer it).
 
+**A server nobody uses can stop itself.** With `--stop-after`, `idle.rs` counts a request with the token as use from its
+begin to its end. The page's own half-minute listing carries `X-PintailDB-Unattended` when nobody touched the page since
+the last one, and doesn't count. A cell that runs counts though its page is gone, and so do uncommitted changes, which
+the kernel's `SessionWatch` tells. `serve_until` is given the wait for it beside the signal and the page's Stop.
+
 **Exploring never disturbs the kernel.** The schema tree and completion (`/api/schema`), a table's first rows, a
 column's profile and an input's list of choices are read on connections of their own (`explore.rs`), so they never
 close the result a cell has open; they see the database's tables but not the kernel's temporary ones.
@@ -150,6 +155,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/location.rs` | `locate`: reads the `LINE n:` and caret lines of an engine error back into a line and column of the cell's SQL for the editor to mark. |
 | `src/format.rs` | `format`: formats SQL (keywords in capitals, a clause a line, long lists and conditions one item a line), changing only whitespace and keyword case. |
 | `src/chart.rs` | Charts for a report made without a browser: the spec a cell saved or the page would suggest (`spec_of`), plotted from the rows `chart_sql` works out (`plot`, the page's rules), drawn as one SVG in the page's light colours (`svg`). |
+| `src/idle.rs` | `--stop-after`: when the notebook was last used (`Activity`), the wait for a server nobody uses (`unused`), and the time as written and in words. |
 | `src/history.rs` | The history of runs (`--history`): each run's folder with `run.json`, its report and a CSV snapshot of each result, compared with the run before; the oldest runs dropped past `--keep`. |
 | `src/schedule.rs` | `pintaildb notebook schedule DIR`: cron lines (`Cron`) read from the notebooks' `schedule`, the notebooks due run each minute as `--run --history` runs them. |
 | `src/webhook.rs` | The POST a failed (or recovered) run sends to `--webhook URL`, over http or https (rustls, the Mozilla roots), in 10 seconds. |

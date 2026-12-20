@@ -432,6 +432,11 @@ impl Kernel {
         lock(&self.session).state()
     }
 
+    /// Whether a run or a restart has the connection.
+    pub(crate) fn busy(&self) -> bool {
+        lock(&self.turns).busy
+    }
+
     /// Stops the query that is running, with an `INTERRUPT` error.
     pub fn cancel(&self) {
         lock(&self.interrupt).interrupt();

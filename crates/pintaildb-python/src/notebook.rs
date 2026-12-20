@@ -2,6 +2,8 @@
 //! background ([`PyNotebook`]), and `python -m pintaildb notebook` runs the shell's command ([`notebook_main`]).
 
 use crate::{SIGNAL_POLL, error};
+use pintaildb::{Error, ErrorKind};
+use pintaildb_notebook::idle;
 use pintaildb_notebook::server::Server;
 use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
@@ -60,8 +62,8 @@ impl PyNotebook {
         self.until_ended(py)
     }
 
-    /// Waits until the notebook is stopped, by `stop()` from another thread, from its page, or by Ctrl+C,
-    /// which stops it.
+    /// Waits until the notebook is stopped, by `stop()` from another thread, from its page, by the time
+    /// given as `stop_after`, or by Ctrl+C, which stops it.
     fn wait(&self, py: Python<'_>) -> PyResult<()> {
         match self.until_ended(py) {
             Err(signal) if signal.is_instance_of::<PyKeyboardInterrupt>(py) => self.stop(py),
@@ -87,9 +89,17 @@ impl PyNotebook {
     }
 }
 
+/// Reads `stop_after`, a time as the command's `--stop-after` takes it.
+pub(crate) fn stop_after(text: Option<&str>) -> pintaildb::Result<Option<Duration>> {
+    text.map(idle::parse)
+        .transpose()
+        .map_err(|why| Error::new(ErrorKind::InvalidInput, format!("stop_after: {why}")))
+}
+
 /// Opens `files` (a database, a notebook, or both) as `pintaildb notebook FILES` does, and serves them.
 #[pyfunction]
-#[pyo3(signature = (files, dir, port, open_browser, read_only, no_stop))]
+#[pyo3(signature = (files, dir, port, open_browser, read_only, no_stop, stop_after))]
+#[allow(clippy::too_many_arguments)] // as `pintaildb.notebook` passes them
 pub fn open_notebook(
     py: Python<'_>,
     files: Vec<PathBuf>,
@@ -98,8 +108,10 @@ pub fn open_notebook(
     open_browser: bool,
     read_only: bool,
     no_stop: bool,
+    stop_after: Option<String>,
 ) -> PyResult<Py<PyNotebook>> {
-    let server = py.detach(|| Server::open(&files, dir.as_deref(), read_only, port, no_stop));
+    let server = self::stop_after(stop_after.as_deref())
+        .and_then(|after| py.detach(|| Server::open(&files, dir.as_deref(), read_only, port, no_stop, after)));
     started(py, server, open_browser)
 }
 

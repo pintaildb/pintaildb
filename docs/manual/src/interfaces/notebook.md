@@ -44,6 +44,20 @@ it read-only (`--read-only`) in both.
 Relative paths in SQL (`FROM 'data.csv'`) are read from the notebook's folder, so a notebook finds its files
 wherever you start it from.
 
+### Stop when nobody uses it
+
+A server you forget goes on, and keeps the database file locked. With `--stop-after` it stops by itself:
+
+```bash
+pintaildb notebook sales.db --stop-after 2h
+```
+
+The time is a whole number and `s`, `m`, `h` or `d`, at least `1m`. It starts again whenever someone uses the notebook:
+runs a cell, edits, or moves the mouse or types in the page. A tab that is only open doesn't count. The server never
+stops while a cell runs, nor while a transaction has changes that aren't committed
+([An open transaction](#an-open-transaction)). Like any stop, it ends the session: its temporary tables go, and so does
+a database in memory.
+
 ### From Python
 
 The Python package has the notebook in it, so it needs no shell. `python -m pintaildb notebook` takes the same files
@@ -67,6 +81,7 @@ In a program, `pintaildb.notebook("sales.db")` or `con.notebook()` starts it in 
 | `--no-browser` | print the link, but don't open a browser |
 | `--read-only` | open the database read-only |
 | `--no-stop` | don't let the page stop the server: only Ctrl+C in the terminal does |
+| `--stop-after TIME` | stop the server when nobody has used the notebook for TIME, as `45m`, `2h` or `1d` (see [Stop when nobody uses it](#stop-when-nobody-uses-it)) |
 | `--run` | run the notebook's cells here, with no browser, and stop (see [Run a notebook from the command line](#run-a-notebook-from-the-command-line)) |
 | `--set NAME=VALUE` | with `--run`: the value of input `$NAME` |
 | `--set-file FILE` | with `--run`: the inputs' values from a JSON object; `--set` overrides it |

@@ -138,6 +138,8 @@ export interface Info {
   keeps_state?: boolean;
   /** the page may stop the server; not a shared one, nor one started with --no-stop */
   can_stop?: boolean;
+  /** the server stops by itself when nobody has used it for this long, in words ("2 hours") */
+  stop_after?: string | null;
   /** on a shared server: who is logged in, and the databases they may open */
   shared?: { user: string; databases: string[] } | null;
 }
@@ -458,8 +460,10 @@ export interface Listed {
   size: number;
 }
 
-export async function listNotebooks(): Promise<Listed[]> {
-  const response = await send('/notebooks');
+/** `unattended`: the page asks by itself, and nobody used it since it last did; the server doesn't count it as use
+ * (`--stop-after`). */
+export async function listNotebooks(unattended = false): Promise<Listed[]> {
+  const response = await send('/notebooks', unattended ? { headers: { 'X-PintailDB-Unattended': '1' } } : {});
   if (!response.ok) throw await failure(response);
   return (await response.json()).notebooks;
 }

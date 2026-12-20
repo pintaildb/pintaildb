@@ -1,4 +1,5 @@
-// Stopping the server from the page: asked first, the open notebook saved, and not offered with --no-stop.
+// Stopping the server from the page: asked first, the open notebook saved, and not offered with --no-stop. And what the
+// page does for one that stops when nobody uses it.
 import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -53,6 +54,34 @@ test('a server started with --no-stop offers no stop', async ({ page }) => {
     await page.getByRole('button', { name: 'Notebook menu' }).click();
     await expect(page.getByRole('menuitem', { name: 'Save as…' })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: 'Stop the notebook server…' })).toHaveCount(0);
+  } finally {
+    server.end();
+  }
+});
+
+test('a page nobody touches says so, and tells why the server is gone', async ({ page }) => {
+  const server = await startServer(['--stop-after', '2h']);
+  try {
+    await page.clock.install();
+    await page.goto(server.url);
+    await expect(cell(page, 0)).toBeVisible();
+    const listing = async () => {
+      const asked = page.waitForRequest((r) => r.url().endsWith('/api/notebooks'));
+      await page.clock.fastForward(30_000);
+      return (await asked).headers()['x-pintaildb-unattended'];
+    };
+    await listing();
+    expect(await listing()).toBe('1');
+    await page.mouse.move(200, 200);
+    await page.mouse.move(220, 220);
+    expect(await listing()).toBeUndefined();
+    expect(await listing()).toBe('1');
+
+    const ended = new Promise((done) => server.process.once('exit', done));
+    server.process.kill();
+    await ended;
+    await page.clock.fastForward(30_000);
+    await expect(page.getByRole('alert')).toContainText('stops by itself after 2 hours with nobody using it');
   } finally {
     server.end();
   }

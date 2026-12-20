@@ -23,6 +23,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -35,6 +36,7 @@ pub mod explore;
 mod format;
 pub mod headless;
 pub mod history;
+pub mod idle;
 pub mod kernel;
 mod location;
 mod named;
@@ -84,6 +86,10 @@ pub struct Options {
     /// Don't let the page stop the server, for one that others use too: only Ctrl+C here does.
     #[arg(long)]
     pub no_stop: bool,
+    /// Stop the server when nobody has used the notebook for TIME, as 45m, 2h or 1d. A query that runs, and changes
+    /// not yet committed, keep it going.
+    #[arg(long, value_name = "TIME", value_parser = idle::parse, conflicts_with = "run")]
+    pub stop_after: Option<Duration>,
     /// Run the notebook's cells here, in order, with no browser, and stop; the exit code is 1 when a cell fails.
     #[arg(long)]
     pub run: bool,
@@ -259,6 +265,10 @@ pub struct App {
     shared: Option<shared::Owner>,
     /// what stops the server when the page asks (`/api/stop`); `None`: the page may not
     stop: Option<Arc<Notify>>,
+    /// when it was last used
+    activity: Arc<idle::Activity>,
+    /// the server stops when nobody has used it for this long; `None`: it goes on
+    stop_after: Option<Duration>,
 }
 
 impl App {
@@ -288,6 +298,8 @@ impl App {
             state: None,
             shared: None,
             stop: None,
+            activity: Arc::default(),
+            stop_after: None,
         })
     }
 
@@ -305,6 +317,12 @@ impl App {
     /// Lets the page stop the server: `/api/stop` rings `stop`, which whoever serves the app waits for.
     fn with_stop(mut self, stop: Arc<Notify>) -> Self {
         self.stop = Some(stop);
+        self
+    }
+
+    /// Stops the server when nobody has used it for `time`; whoever serves the app waits for [`idle::unused`].
+    fn with_stop_after(mut self, time: Option<Duration>) -> Self {
+        self.stop_after = time;
         self
     }
 
@@ -453,7 +471,7 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
     let app = match app {
         // the Untitled notebook outlives this run and this port
         Ok(app) => {
-            let app = app.with_state(state::default_dir());
+            let app = app.with_state(state::default_dir()).with_stop_after(options.stop_after);
             Arc::new(if options.no_stop {
                 app
             } else {
@@ -498,10 +516,12 @@ async fn run(app: Arc<App>, options: &Options, stop: Arc<Notify>) -> std::io::Re
         eprintln!("Couldn't open a browser; open the URL above.");
     }
     let exports = app.exports.dir().to_path_buf();
+    let unused = idle::unused(app.clone());
     server::serve_until(app, listener, async move {
         tokio::select! {
             _ = stop_signal() => eprintln!("Stopping…"),
             _ = stop.notified() => eprintln!("Stopping, as asked in the notebook page…"),
+            after = unused => eprintln!("Stopping, as nobody used the notebook for {}…", idle::words(after)),
         }
         tokio::spawn(async move {
             // a second signal stops at once
@@ -554,6 +574,8 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
             api_routes()
                 // not of a shared server: there it would end everyone's work
                 .route("/stop", post(stop_server))
+                // inside the token's check: a request without it is no use of the notebook
+                .route_layer(middleware::from_fn_with_state(app.clone(), idle::count))
                 .route_layer(middleware::from_fn_with_state(app.clone(), require_token)),
         )
         // a link the browser follows to save a file can't send the token: the ticket, made for one export and good
@@ -1030,6 +1052,8 @@ async fn info(State(app): State<Arc<App>>) -> Response {
             "keeps_state": app.state.is_some(),
             // the page may stop the server (`/api/stop`)
             "can_stop": app.stop.is_some(),
+            // how long the server goes on with nobody using it, in words; null: until it is stopped
+            "stop_after": app.stop_after.map(idle::words),
             // a shared server's user, the databases they may open, and where they log out and pick another
             "shared": app.shared.as_ref().map(|owner| serde_json::json!({
                 "user": owner.user,
@@ -1403,7 +1427,10 @@ async fn download(State(app): State<Arc<App>>, Path(ticket): Path<String>) -> Re
     let length = file.metadata().await.map(|m| m.len()).ok();
     // the open file keeps its bytes; where a file in use can't be removed, the folder goes when the server stops
     let _ = std::fs::remove_file(&found.path);
-    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(idle::Sending {
+        file,
+        _in_use: app.activity.begin(),
+    }));
     let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(found.format.mime()));
