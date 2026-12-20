@@ -308,10 +308,11 @@ impl SlotRows {
     /// Gives the aggregates of `nullable` that have no word for their NULLs one.
     pub fn make_nullable(&mut self, nullable: &[bool]) {
         let before = self.stride;
-        for i in 0..self.cells.len() {
+        debug_assert_eq!(nullable.len(), self.cells.len());
+        for (i, &nullable) in nullable.iter().enumerate() {
             if let Some(same) = self.cells[i].same {
                 self.cells[i].nulls = self.cells[same].nulls;
-            } else if nullable[i] && self.cells[i].nulls.is_none() {
+            } else if nullable && self.cells[i].nulls.is_none() {
                 self.cells[i].nulls = Some(self.stride);
                 self.stride += 1;
             }
