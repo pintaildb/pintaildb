@@ -13,6 +13,7 @@
     listNotebooks,
     readNotebook,
     renameNotebook,
+    restartSession,
     restoreTrashed,
     restoreVersion,
     saveNotebook,
@@ -39,7 +40,7 @@
   import SchemaTree from './SchemaTree.svelte';
   import InputsPanel, { type InputDraft, type PanelInput } from './InputsPanel.svelte';
   import Sidebar from './Sidebar.svelte';
-  import { refreshCatalog } from './catalog.svelte';
+  import { forgetCellViews, refreshCatalog } from './catalog.svelte';
   import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
   import SqlCell from './SqlCell.svelte';
 
@@ -62,6 +63,7 @@
     | { kind: 'delete'; error: string }
     | { kind: 'leave'; error: string }
     | { kind: 'stop'; busy: boolean; error: string }
+    | { kind: 'restart'; busy: boolean; error: string }
     | { kind: 'keys' }
     | { kind: 'trash' }
     | { kind: 'history'; path: string }
@@ -147,12 +149,15 @@
   let ranWith = $state<Record<string, { at: number; sql: string } | null>>({});
   let changedAt = $state<Record<string, number>>({});
   let viewSql: Record<string, string> = {};
+  // when the session was last restarted: results from before it are out of date
+  let restartedAt = $state(0);
   // a notebook opened (or read again) starts with no results
   $effect.pre(() => {
     void generation;
     ranWith = {};
     changedAt = {};
     viewSql = {};
+    restartedAt = 0;
   });
   // Whether the file keeps each SQL cell's result; then a run is a change to save, as an edit is.
   let keepResults = $state(false);
@@ -210,6 +215,7 @@
     const ran = ranWith[cell.id];
     if (!ran) return null;
     if (ran.sql !== cell.source) return 'edited since it ran';
+    if (ran.at < restartedAt) return 'ran before the session was restarted';
     for (const source of sourcesOf(cells, cell.id)) {
       const at = changedAt[source.id];
       if (at !== undefined && at > ran.at) return source.kind === 'input' ? `$${source.name} changed since it ran` : `${source.name} changed since it ran`;
@@ -389,6 +395,36 @@
     } catch {
       // the banner stays
     }
+  }
+
+  function restartDialog() {
+    menuOpen = false;
+    dialog = { kind: 'restart', busy: false, error: '' };
+  }
+
+  /** Starts the session again; with `run`, runs every cell in it. */
+  async function restartNow(run: boolean) {
+    if (dialog?.kind !== 'restart') return;
+    dialog.busy = true;
+    const gen = generation;
+    try {
+      // what runs here ends by its own Stop, and what waits is taken out of the line: none goes on in the new session
+      stopRunning();
+      waiting = [];
+      for (const id of Object.keys(runningCells)) if (runningCells[id]) refs[id]?.stop?.();
+      await restartSession();
+      while (runAll || Object.values(runningCells).some(Boolean)) await new Promise((r) => setTimeout(r, 20));
+    } catch (e) {
+      dialog = { kind: 'restart', busy: false, error: (e as Error).message };
+      return;
+    }
+    dialog = null;
+    restartedAt = ++clock;
+    viewSql = {};
+    forgetCellViews();
+    refreshCatalog();
+    if (!run) showToast('The session was restarted.');
+    else if (gen === generation) await runCells(0);
   }
 
   function stopDialog() {
@@ -1236,6 +1272,7 @@
     const after = () => (focused ? cells.findIndex((c) => c.id === focused) + 1 : cells.length);
     const list: Command[] = [
       { id: 'run-all', label: 'Run all cells', group: 'Notebook', keys: 'Ctrl/⌘+Shift+Enter', run: () => runCells(0) },
+      { id: 'restart', label: 'Restart the session, or restart and run all…', group: 'Notebook', run: restartDialog },
       { id: 'save', label: 'Save', group: 'Notebook', keys: 'Ctrl/⌘+S', run: () => save() },
       { id: 'find', label: 'Find and replace', group: 'Notebook', keys: 'Ctrl/⌘+Shift+F', run: openFind },
       { id: 'new', label: 'New notebook…', group: 'Notebook', run: () => nameDialog('new') },
@@ -1600,8 +1637,9 @@
             <button type="button" role="menuitem" onclick={openFind}>Find and replace… <span class="key">Ctrl/⌘+Shift+F</span></button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
           {/if}
+          <hr />
+          <button type="button" role="menuitem" onclick={restartDialog}>Restart the session…</button>
           {#if conn.kind === 'ready' && conn.info.can_stop && online}
-            <hr />
             <button type="button" role="menuitem" onclick={stopDialog}>Stop the notebook server…</button>
           {/if}
         </div>
@@ -1997,6 +2035,20 @@
           <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
           <button class="btn" type="button" onclick={() => answerLeave('discard')}>Discard</button>
           <button class="btn pri" type="button" onclick={() => answerLeave('keep')}>{saveState === 'conflict' ? 'Keep mine' : 'Try again'}</button>
+        </div>
+      {:else if dialog.kind === 'restart'}
+        <h2 id="dialog-title">Restart the session?</h2>
+        <p>
+          What the cells set up is gone: settings, temporary tables, named cells until they run again, and changes not
+          committed yet{Object.values(runningCells).some(Boolean) ? '. The query running here ends' : ''}. The tables in the
+          database stay, and so do your cells.
+        </p>
+        <p>Your other notebooks and tabs on this server use the same session, so it restarts for them too.</p>
+        {#if dialog.error}<p class="formerr" role="alert">{dialog.error}</p>{/if}
+        <div class="actions">
+          <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
+          <button class="btn" type="button" onclick={() => restartNow(false)} disabled={dialog.busy}>Restart</button>
+          <button class="btn pri" type="button" onclick={() => restartNow(true)} disabled={dialog.busy}>{dialog.busy ? 'Restarting…' : 'Restart and run all'}</button>
         </div>
       {:else if dialog.kind === 'stop'}
         <h2 id="dialog-title">Stop the notebook server?</h2>
