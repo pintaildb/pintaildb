@@ -12,7 +12,7 @@ fn rows(conn: &mut Connection, sql: &str) -> Vec<String> {
         .map(|row| {
             let values: Vec<String> = (0..columns)
                 .map(|column| {
-                    let value = result.try_value(row, column).unwrap();
+                    let value = result.try_value(column, row).unwrap();
                     value.try_to_string().unwrap_or_else(|_| "NULL".to_string())
                 })
                 .collect();
@@ -58,9 +58,9 @@ fn aggregates_of_unions_are_those_of_the_stored_rows() {
             "SELECT count(*), count(small.i), count(k), sum(small.i) FROM {t} \
              RIGHT JOIN (SELECT i FROM small UNION ALL SELECT -1) small ON small.i = k",
             "SELECT count(*), count(x.i), count(k) FROM {t} FULL JOIN (SELECT -i AS i FROM small) x ON x.i = k",
-            // aggregates that see their rows in order, DISTINCT ones and several grouping sets
-            "SELECT s, first(k), last(k) FROM {t} GROUP BY s ORDER BY s",
-            "SELECT first(s), last(s), md5(string_agg(k::VARCHAR, ',')) FROM {t} WHERE k % 1000 = 5",
+            // aggregates that see their rows in order (a join's rows have none), DISTINCT ones and several grouping sets
+            "SELECT s, first(k), last(k) FROM {t} WHERE s <> 'e' GROUP BY s ORDER BY s",
+            "SELECT first(s), last(s), md5(string_agg(k::VARCHAR, ',')) FROM {t} WHERE k % 1000 = 5 AND s <> 'e'",
             "SELECT count(DISTINCT k), count(DISTINCT s) FROM {t}",
             "SELECT s, count(DISTINCT k) FROM {t} GROUP BY s ORDER BY s",
             "SELECT s, g, count(*) FROM {t} GROUP BY ROLLUP (s, g) ORDER BY ALL",
