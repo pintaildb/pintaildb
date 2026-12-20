@@ -2877,6 +2877,56 @@ fn state_to_value_of(
 /// caller then goes a value at a time), else the value to store, `None` for NULL.
 type TypedSlot<T> = Option<Result<Option<T>>>;
 
+/// What [`finalize_states_typed`] reads of a state, be it an [`AggregateState`] or one that a [`StateList`] keeps as it
+/// is.
+#[derive(Clone, Copy)]
+enum StateNumbers {
+    Count(i64),
+    Integer { sum: i128, count: u64 },
+    Double { sum: f64, count: u64 },
+    Deviation(Dev),
+    Other,
+}
+
+trait ReadState {
+    fn numbers(&self) -> StateNumbers;
+}
+
+impl ReadState for AggregateState {
+    fn numbers(&self) -> StateNumbers {
+        match self {
+            Self::Count(n) => StateNumbers::Count(*n),
+            Self::Integer { sum, count } => StateNumbers::Integer {
+                sum: *sum,
+                count: *count,
+            },
+            Self::Double { sum, count } => StateNumbers::Double {
+                sum: *sum,
+                count: *count,
+            },
+            state => deviation(state).map_or(StateNumbers::Other, StateNumbers::Deviation),
+        }
+    }
+}
+
+impl<S: Copy + Into<i128>> ReadState for IntegerSum<S> {
+    fn numbers(&self) -> StateNumbers {
+        StateNumbers::Integer {
+            sum: self.sum.into(),
+            count: self.count,
+        }
+    }
+}
+
+impl ReadState for DoubleSum {
+    fn numbers(&self) -> StateNumbers {
+        StateNumbers::Double {
+            sum: self.sum,
+            count: self.count,
+        }
+    }
+}
+
 /// Stores `read` of each of `states` in the typed data of `column` from its first row on.
 /// `column` is a flat vector of at least `states.len()` valid rows, as `Vector::new` makes. False,
 /// with the validity untouched, when `read` does not handle a state: the per-value path then
@@ -2886,6 +2936,11 @@ fn write_states_typed<T: NativeType>(
     column: &mut Vector,
     read: impl Fn(&AggregateState) -> TypedSlot<T>,
 ) -> Result<bool> {
+    write_typed(states, column, read)
+}
+
+/// [`write_states_typed`] of states of any kind.
+fn write_typed<T: NativeType, S>(states: &[S], column: &mut Vector, read: impl Fn(&S) -> TypedSlot<T>) -> Result<bool> {
     let mut nulls = Vec::new();
     {
         let out = column.data_mut::<T>();
@@ -3004,27 +3059,27 @@ fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &
 
 /// [`AggregateFunction::finalize`] of each of `states` on the typed data of `column`, for counts,
 /// sums and averages whose result is of the type `finalize` makes. False for the others.
-fn finalize_states_typed(
+fn finalize_states_typed<R: ReadState>(
     kind: AggregateKind,
-    states: &[AggregateState],
+    states: &[R],
     return_type: &LogicalType,
     input: Option<&LogicalType>,
     column: &mut Vector,
 ) -> Result<bool> {
     use AggregateKind::*;
-    use AggregateState as S;
+    use StateNumbers as S;
     let max_width = pintaildb_common::types::decimal::MAX_WIDTH;
     match kind {
         CountStar | Count if *return_type == LogicalType::BIGINT => {
-            write_states_typed::<i64>(states, column, |state| match state {
-                S::Count(n) => Some(Ok(Some(*n))),
+            write_typed::<i64, R>(states, column, |state| match state.numbers() {
+                S::Count(n) => Some(Ok(Some(n))),
                 _ => None,
             })
         }
         SumInteger | SumNoOverflow if *return_type == LogicalType::HUGEINT => {
-            write_states_typed::<i128>(states, column, |state| match state {
+            write_typed::<i128, R>(states, column, |state| match state.numbers() {
                 S::Integer { count: 0, .. } => Some(Ok(None)),
-                S::Integer { sum, .. } => Some(Ok(Some(*sum))),
+                S::Integer { sum, .. } => Some(Ok(Some(sum))),
                 _ => None,
             })
         }
@@ -3037,20 +3092,20 @@ fn finalize_states_typed(
                 return Ok(false);
             }
             let limit = 10u128.pow(max_width as u32);
-            write_states_typed::<i128>(states, column, |state| match state {
+            write_typed::<i128, R>(states, column, |state| match state.numbers() {
                 S::Integer { count: 0, .. } => Some(Ok(None)),
                 S::Integer { sum, .. } if sum.unsigned_abs() >= limit => Some(Err(Error::new(
                     ErrorKind::OutOfRange,
                     format!("Overflow in SUM of DECIMAL: the result does not fit in DECIMAL({max_width})"),
                 ))),
-                S::Integer { sum, .. } => Some(Ok(Some(*sum))),
+                S::Integer { sum, .. } => Some(Ok(Some(sum))),
                 _ => None,
             })
         }
         AvgInteger if *return_type == LogicalType::DOUBLE => {
-            write_states_typed::<f64>(states, column, |state| match state {
+            write_typed::<f64, R>(states, column, |state| match state.numbers() {
                 S::Integer { count: 0, .. } => Some(Ok(None)),
-                S::Integer { sum, count } => Some(Ok(Some(int_to_double(*sum) / *count as f64))),
+                S::Integer { sum, count } => Some(Ok(Some(int_to_double(sum) / count as f64))),
                 _ => None,
             })
         }
@@ -3059,23 +3114,26 @@ fn finalize_states_typed(
                 return Ok(false);
             };
             let power = uhuge_to_double(10u128.pow(scale as u32));
-            write_states_typed::<f64>(states, column, |state| match state {
+            write_typed::<f64, R>(states, column, |state| match state.numbers() {
                 S::Integer { count: 0, .. } => Some(Ok(None)),
-                S::Integer { sum, count } => Some(Ok(Some(int_to_double(*sum) / (*count as f64 * power)))),
+                S::Integer { sum, count } => Some(Ok(Some(int_to_double(sum) / (count as f64 * power)))),
                 _ => None,
             })
         }
         SumDouble | AvgDouble if *return_type == LogicalType::DOUBLE => {
             let average = kind == AvgDouble;
-            write_states_typed::<f64>(states, column, |state| match state {
+            write_typed::<f64, R>(states, column, |state| match state.numbers() {
                 S::Double { count: 0, .. } => Some(Ok(None)),
-                S::Double { sum, count } if average => Some(Ok(Some(*sum / *count as f64))),
-                S::Double { sum, .. } => Some(Ok(Some(*sum))),
+                S::Double { sum, count } if average => Some(Ok(Some(sum / count as f64))),
+                S::Double { sum, .. } => Some(Ok(Some(sum))),
                 _ => None,
             })
         }
         Holistic(holistic) if is_deviation(holistic) && *return_type == LogicalType::DOUBLE => {
-            write_states_typed::<f64>(states, column, |state| Some(Ok(deviation(state)?.result(holistic))))
+            write_typed::<f64, R>(states, column, |state| match state.numbers() {
+                S::Deviation(dev) => Some(Ok(dev.result(holistic))),
+                _ => None,
+            })
         }
         _ => Ok(false),
     }
@@ -5786,7 +5844,7 @@ impl AggregateFunction {
     }
 
     /// [`Self::finalize_into`] of states `range` of a [`StateList`]: counts that are the result go into the column as
-    /// they are.
+    /// they are, and sums and averages of the states as the list has them.
     pub fn finalize_list_into(
         &self,
         states: &StateList,
@@ -5802,6 +5860,24 @@ impl AggregateFunction {
         {
             column.data_mut::<i64>()[..range.len()].copy_from_slice(&counts[range]);
             return Ok(());
+        }
+        if self.export.is_none() && self.user.is_none() {
+            let range = range.clone();
+            let written = match states {
+                StateList::IntegerSums(sums) => {
+                    finalize_states_typed(self.kind, &sums[range], return_type, input, column)?
+                }
+                StateList::NarrowSums(sums) => {
+                    finalize_states_typed(self.kind, &sums[range], return_type, input, column)?
+                }
+                StateList::DoubleSums(sums) => {
+                    finalize_states_typed(self.kind, &sums[range], return_type, input, column)?
+                }
+                _ => false,
+            };
+            if written {
+                return Ok(());
+            }
         }
         if let StateList::Bests(list, of) = states
             && self.export.is_none()
@@ -7135,6 +7211,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Sums and averages are written from the lists that keep them as they are as from the same states.
+    #[test]
+    fn listed_sums_are_finalized_as_states_are() {
+        use AggregateKind::*;
+        let decimal = LogicalType::decimal(18, 2);
+        let huge = LogicalType::decimal(pintaildb_common::types::decimal::MAX_WIDTH, 2);
+        // a group of no rows among them, which is NULL
+        let count = |group: usize| (group % 5) as u64;
+        let sum = |group: usize| {
+            if group.is_multiple_of(5) {
+                0
+            } else {
+                group as i64 * 7919 - 9_000_000
+            }
+        };
+        let groups = 3000;
+        let narrow: Vec<IntegerSum<i64>> = (0..groups)
+            .map(|group| IntegerSum {
+                sum: sum(group),
+                count: count(group),
+            })
+            .collect();
+        let wide: Vec<IntegerSum> = (0..groups)
+            .map(|group| IntegerSum {
+                sum: i128::from(sum(group)) << 40,
+                count: count(group),
+            })
+            .collect();
+        let double: Vec<DoubleSum> = (0..groups)
+            .map(|group| DoubleSum {
+                sum: sum(group) as f64 / 3.0,
+                count: count(group),
+            })
+            .collect();
+        let integers = [
+            (SumInteger, LogicalType::BIGINT, LogicalType::HUGEINT),
+            (SumNoOverflow, LogicalType::BIGINT, LogicalType::HUGEINT),
+            (AvgInteger, LogicalType::BIGINT, LogicalType::DOUBLE),
+            (SumDecimal, decimal.clone(), huge.clone()),
+            (AvgDecimal, decimal.clone(), LogicalType::DOUBLE),
+        ];
+        let doubles = [SumDouble, AvgDouble].map(|kind| (kind, LogicalType::DOUBLE, LogicalType::DOUBLE));
+        let cases = integers
+            .iter()
+            .flat_map(|case| {
+                [
+                    (case, StateList::NarrowSums(narrow.clone())),
+                    (case, StateList::IntegerSums(wide.clone())),
+                ]
+            })
+            .chain(doubles.iter().map(|case| (case, StateList::DoubleSums(double.clone()))));
+        let finalized = |kind: AggregateKind, list: &StateList, input: &LogicalType, ty: &LogicalType| {
+            let function = AggregateFunction {
+                name: "sum".to_string(),
+                arguments: vec![input.clone()],
+                return_type: ty.clone(),
+                kind,
+                export: None,
+                user: None,
+                proven_no_overflow: false,
+            };
+            let range = 100..100 + STANDARD_VECTOR_SIZE;
+            let mut column = Vector::new(ty.clone(), range.len());
+            function.finalize_list_into(list, range.clone(), ty, Some(input), &mut column)?;
+            Ok::<_, Error>((0..range.len()).map(|row| column.get_value(row)).collect::<Vec<_>>())
+        };
+        for ((kind, input, ty), list) in cases {
+            let states = StateList::States(list.clone().into_states());
+            let listed = finalized(*kind, &list, input, ty).unwrap();
+            assert_eq!(
+                listed,
+                finalized(*kind, &states, input, ty).unwrap(),
+                "{kind:?} of {input}"
+            );
+            assert!(listed[0].is_null() && !listed[1].is_null(), "{kind:?} of {input}");
+        }
+        // a sum that its type can't have is the same error
+        let list = StateList::IntegerSums(vec![
+            IntegerSum {
+                sum: i128::MAX,
+                count: 1
+            };
+            groups
+        ]);
+        let states = StateList::States(list.clone().into_states());
+        let [listed, states] = [list, states].map(|list| finalized(SumDecimal, &list, &decimal, &huge).unwrap_err());
+        assert_eq!(listed.to_string(), states.to_string());
     }
 
     /// States read where they are, by id, are absorbed as a list of them in that order is: into new groups, groups
