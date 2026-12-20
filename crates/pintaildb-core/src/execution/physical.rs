@@ -7699,9 +7699,8 @@ impl PhysicalAggregate {
         count: usize,
         state: &mut AggregateSinkState,
     ) -> Result<bool> {
-        let plain = |input: &AggregateInput| {
-            input.filtered.is_none() && input.distinct_keys.is_none() && input.order_keys.is_none()
-        };
+        let plain =
+            |input: &AggregateInput| input.filtered.is_none() && input.distinct.is_none() && input.order_keys.is_none();
         let usable = state.may_flush
             && !state.full
             && !state.entries_off
