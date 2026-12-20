@@ -2491,9 +2491,9 @@ impl StateList {
 
     /// Whether the merge reads states of this list where they are ([`Self::absorb_selected_in_order`]), rather than
     /// have them taken apart by partition first: those that are numbers, which a read copies. Those of an `arg_min` or
-    /// `arg_max` may own bytes.
+    /// `arg_max` may own bytes, as may the texts of a [`Self::Values`].
     pub fn reads_in_place(&self) -> bool {
-        !matches!(self, Self::Bests(..) | Self::States(_))
+        !matches!(self, Self::Values(..) | Self::Bests(..) | Self::States(_))
     }
 
     /// The states `ids` as a list of their own.
@@ -2507,6 +2507,7 @@ impl StateList {
             Self::NarrowSums(list) => Self::NarrowSums(of(list, ids)),
             Self::DoubleSums(list) => Self::DoubleSums(of(list, ids)),
             Self::Extremes(list, what) => Self::Extremes(of(list, ids), what.clone()),
+            Self::Values(list, what) => Self::Values(map_value!(list, rows => of(rows, ids)), what.clone()),
             Self::Bests(list, what) => each_best!(list, rows => Self::Bests(of(rows, ids).into(), what.clone())),
             Self::States(list) => Self::States(of(list, ids)),
         }
@@ -7202,6 +7203,19 @@ mod tests {
             assert_eq!(format!("{read:?}"), format!("{taken:?}"));
         }
         assert!(!StateList::States(Vec::new()).reads_in_place());
+        // values of their own type may be texts with bytes of their own: not read in place, but picked by id all the same
+        let values = StateList::Values(
+            ValueList::Doubles((0..50).map(|i| (i % 7 != 0).then_some(f64::from(i))).collect()),
+            ExtremeOf {
+                ty: LogicalType::DOUBLE,
+                least: true,
+            },
+        );
+        assert!(!values.reads_in_place());
+        let StateList::Values(ValueList::Doubles(picked), _) = values.select(&[40, 7, 3, 40]) else {
+            panic!("a list of the same kind");
+        };
+        assert_eq!(picked, [Some(40.0), None, Some(3.0), Some(40.0)]);
     }
 
     /// `arg_min`s and `arg_max`es (and their variants that take NULLs) kept as keys ([`StateList::Bests`]) end as the
