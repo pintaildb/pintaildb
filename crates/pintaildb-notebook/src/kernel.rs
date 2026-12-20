@@ -525,23 +525,20 @@ impl Kernel {
         let _turn = Turn { kernel: self };
         self.close_all();
         let (closed, done) = sync_channel(1);
-        let sent = lock(&self.jobs)
-            .send(Job::Connect(Box::new(connection), closed))
-            .is_ok();
-        let mut ended = Err(Failure::Stopped);
-        while sent {
+        // fails only when the kernel thread is gone, which drops `closed` too: the wait below then ends
+        let _ = lock(&self.jobs).send(Job::Connect(Box::new(connection), closed));
+        let ended = loop {
             // a page being read may still hold the old query
             self.cancel();
             match done.recv_timeout(AGAIN) {
                 Ok(()) => {
                     *lock(&self.interrupt) = interrupt;
-                    ended = Ok(());
-                    break;
+                    break Ok(());
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err(Failure::Stopped),
             }
-        }
+        };
         lock(&self.turns).restarting = false;
         ended
     }
