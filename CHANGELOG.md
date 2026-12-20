@@ -227,6 +227,8 @@
 - A FULL join builds its hash table on the side with the narrower rows, as LEFT and RIGHT joins do.
 - A join on integer keys that are close together, such as a primary key, finds its rows through an array for builds
   of more than 8 million rows too, and VARCHAR keys of 8 to 31 bytes are compared as four words.
+- `length` of a VARCHAR column whose statistics say it is all ASCII takes the lengths from the strings' headers, as
+  `strlen` does, without reading the strings to count characters.
 - Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
   found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
 - A join under an aggregate or a projection no longer copies the VARCHAR columns of its build side that nothing above

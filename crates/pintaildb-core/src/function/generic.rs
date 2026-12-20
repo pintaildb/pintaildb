@@ -265,6 +265,27 @@ fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
+/// `LengthPropagateStats`: `function`, if it is `length` of a VARCHAR, for strings that are all ASCII: it gives their
+/// bytes ([`strlen`]), which their headers hold, in place of counting characters. Its name and types stay, and so does
+/// what EXPLAIN shows. `None` of any other function.
+pub(crate) fn length_of_ascii(function: &ScalarFunction) -> Option<ScalarFunction> {
+    let of_varchar = matches!(function.arguments.as_slice(), [argument] if argument.id() == LogicalTypeId::Varchar);
+    (of_varchar && function.bound.is_none() && std::ptr::fn_addr_eq(function.function, value_length as ScalarCallback))
+        .then(|| {
+            let mut ascii = function.clone();
+            ascii.function = strlen;
+            ascii
+        })
+}
+
+/// Whether `function` is what [`length_of_ascii`] gives.
+pub(crate) fn is_length_of_ascii(function: &ScalarFunction) -> bool {
+    matches!(
+        function.name.as_str(),
+        "length" | "len" | "array_length" | "char_length" | "character_length"
+    ) && std::ptr::fn_addr_eq(function.function, strlen as ScalarCallback)
+}
+
 fn concat(args: &DataChunk, result: &mut Vector) -> Result<()> {
     let is_blob = result.logical_type().id() == LogicalTypeId::Blob;
     row_wise(args, result, |row| {
