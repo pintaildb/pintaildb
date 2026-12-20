@@ -42,6 +42,7 @@ mod location;
 mod named;
 pub mod notebooks;
 mod params;
+mod remote;
 pub mod schedule;
 pub mod server;
 pub mod shared;
@@ -512,6 +513,12 @@ async fn run(app: Arc<App>, options: &Options, stop: Arc<Notify>) -> std::io::Re
         "PintailDB Notebook on {}\n\n    {url}\n\nPress Ctrl+C to stop.",
         app.name
     );
+    if let Some(command) = remote::tunnel(address.port()) {
+        println!(
+            "\nYou are connected over ssh. To open the notebook on your own computer, run this there, leave it running, \
+             and open\nthe link above in its browser:\n\n    {command}"
+        );
+    }
     if !options.no_browser && open_browser(&url).is_err() {
         eprintln!("Couldn't open a browser; open the URL above.");
     }
@@ -980,7 +987,10 @@ async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, n
     if !allowed.iter().any(|a| a.eq_ignore_ascii_case(host)) {
         return error(
             StatusCode::FORBIDDEN,
-            "this server answers only on 127.0.0.1 and localhost",
+            &format!(
+                "this server answers only on {}; over an ssh tunnel, use the same port on both sides",
+                allowed[..2].join(" and ")
+            ),
         );
     }
     let mut response = next.run(request).await;

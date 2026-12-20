@@ -194,3 +194,37 @@ fn a_server_nobody_uses_stops() {
         assert!(last.elapsed() >= after || !attended);
     }
 }
+
+/// Over ssh, the command says how to reach it from the computer the user sits at, on the port it has.
+#[cfg(unix)]
+#[test]
+fn over_ssh_it_prints_the_tunnel() {
+    use std::io::{BufRead, BufReader};
+    let dir = std::env::temp_dir();
+    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_pintaildb-notebook"))
+        .args(["--no-browser", "--port", "0", "--dir"])
+        .arg(&dir)
+        .env("USER", "ana")
+        .env("SSH_CONNECTION", "192.0.2.7 51034 192.0.2.10 22")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut printed = Vec::new();
+    for line in BufReader::new(server.stdout.take().unwrap()).lines() {
+        printed.push(line.unwrap());
+        if printed.last().is_some_and(|l| l.trim_start().starts_with("ssh ")) {
+            break;
+        }
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let url = printed
+        .iter()
+        .find_map(|l| l.trim().strip_prefix("http://127.0.0.1:"))
+        .unwrap();
+    let port = url.split('/').next().unwrap();
+    assert_eq!(
+        printed.last().unwrap().trim(),
+        format!("ssh -N -L {port}:127.0.0.1:{port} ana@192.0.2.10")
+    );
+}

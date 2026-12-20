@@ -44,6 +44,38 @@ it read-only (`--read-only`) in both.
 Relative paths in SQL (`FROM 'data.csv'`) are read from the notebook's folder, so a notebook finds its files
 wherever you start it from.
 
+### Open a notebook that runs on another computer
+
+The notebook answers only on the computer it runs on. If you start it on a server, the link doesn't open on your
+laptop: there, `127.0.0.1` is the laptop itself. An ssh tunnel brings the server's port to your laptop:
+
+1. On the server, start the notebook and leave it running:
+
+   ```bash
+   pintaildb notebook sales.db --no-browser
+   ```
+
+   Over ssh, it prints the command for the next step, with your name and the server's address in it.
+2. On your laptop, run that command in a terminal, and leave it running. It prints nothing:
+
+   ```bash
+   ssh -N -L 8765:127.0.0.1:8765 ana@server.example
+   ```
+
+3. Open the link that the server printed, with its `?token=...`, in your laptop's browser.
+
+If it doesn't open:
+
+- **"this server answers only on …"**: the port must be the same on both sides of the tunnel. Take the one in the link;
+  it isn't 8765 if that was taken on the server.
+- **"Address already in use"** from `ssh`: something on your laptop has that port, often another notebook. Start the one
+  on the server with another, such as `--port 8770`.
+- **The page asks for the new link**: the notebook was started again since, and has a new token. Paste the link it
+  printed last.
+
+Whoever has the link can read and change the database, so share it with care. A notebook for several people, each
+with a login, is [part of the server](server.md#the-notebook).
+
 ### Stop when nobody uses it
 
 A server you forget goes on, and keeps the database file locked. With `--stop-after` it stops by itself:

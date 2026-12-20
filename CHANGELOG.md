@@ -49,6 +49,8 @@
 
 ### Notebook
 
+- Started over ssh, `pintaildb notebook` prints the `ssh` command that opens it in the browser of the computer you
+  connected from. The manual explains it under **Open a notebook that runs on another computer**.
 - The notebook's header says **Transaction open** while a transaction a cell began hasn't ended, with **Commit** and
   **Roll back**, and **Transaction failed** when only a rollback is left. The dialogs that restart the session and stop
   the server warn of changes not committed.

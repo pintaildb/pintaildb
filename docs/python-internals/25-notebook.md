@@ -127,7 +127,7 @@ The page is open to anyone who can reach 127.0.0.1 and has the token. Every `/ap
 GET /                     -> 200, the page ("PintailDB Notebook")
 GET /api/info             -> 200 {"database":":memory:","keeps_state":true,"notebook":null,"notebook_dir":"…","read_only":false,"version":"v0.1.2"}
 GET /api/info, wrong token -> 401 {"error":"open the link printed in the terminal; it carries the token"}
-GET /api/info, Host: evil.example:80 -> 403 {"error":"this server answers only on 127.0.0.1 and localhost"}
+GET /api/info, Host: evil.example:80 -> 403 {"error":"this server answers only on 127.0.0.1:8765 and localhost:8765; over an ssh tunnel, use the same port on both sides"}
 ```
 
 ## Step 5: what the notebook can and cannot see

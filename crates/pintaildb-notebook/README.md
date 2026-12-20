@@ -157,6 +157,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/chart.rs` | Charts for a report made without a browser: the spec a cell saved or the page would suggest (`spec_of`), plotted from the rows `chart_sql` works out (`plot`, the page's rules), drawn as one SVG in the page's light colours (`svg`). |
 | `src/idle.rs` | `--stop-after`: when the notebook was last used (`Activity`), the wait for a server nobody uses (`unused`), and the time as written and in words. |
 | `src/history.rs` | The history of runs (`--history`): each run's folder with `run.json`, its report and a CSV snapshot of each result, compared with the run before; the oldest runs dropped past `--keep`. |
+| `src/remote.rs` | The `ssh` command printed to whoever starts the notebook over ssh, to open it on their own computer. |
 | `src/schedule.rs` | `pintaildb notebook schedule DIR`: cron lines (`Cron`) read from the notebooks' `schedule`, the notebooks due run each minute as `--run --history` runs them. |
 | `src/webhook.rs` | The POST a failed (or recovered) run sends to `--webhook URL`, over http or https (rustls, the Mozilla roots), in 10 seconds. |
 | `src/headless.rs` | `pintaildb notebook FILE --run`: `main` runs the cells in order without a browser, exits 1 on the first failure, and writes a report with `report_html` or `report_markdown`; takes inputs from a JSON file (`--set-file`), writes the named cells' results with `COPY` to a folder (`--output`), and prints a JSON summary (`--json`, cells as `history::cell_entry` gives them). |
