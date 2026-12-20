@@ -397,7 +397,8 @@ fn queries_beside_inserts_find_whole_inserts() {
 }
 
 /// What is known of a column's values takes in those of an UPDATE when a query first needs it: the queries that run at
-/// once then all have to find the new values, as has a transaction that begins just then.
+/// once then all have to find the new values, as has a transaction that begins just then. (The rounds with an ALTER
+/// passed before phase 872 too.)
 #[test]
 fn queries_at_once_after_a_change() {
     const THREADS: usize = 6;
@@ -470,7 +471,7 @@ fn queries_at_once_after_a_change() {
 }
 
 /// A query that is interrupted while it works out what is known of the rows an UPDATE changed leaves nothing behind
-/// that hides them from the next.
+/// that hides them from the next. (This passed before phase 872 too.)
 #[test]
 fn interrupted_after_a_change() {
     let in_file = DatabaseInstance::open_file(&file("interrupted"), false).unwrap();
@@ -516,7 +517,7 @@ fn interrupted_after_a_change() {
 }
 
 /// One CHECKPOINT that waits while a commit still has to write its log, and the file opened again with no other
-/// checkpoint after it, which would put right what the first got wrong: the rows of an append left a block open, whose
+/// checkpoint after it: the rows of an append left a block open, whose
 /// place in the file is not known before the log is written.
 #[test]
 fn one_checkpoint_between_a_change_and_its_log() {
