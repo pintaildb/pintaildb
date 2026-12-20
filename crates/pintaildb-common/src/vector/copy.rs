@@ -45,7 +45,9 @@ impl Vector {
             return self.copy_from(source, &sel, count, target_offset, strings);
         }
         let end = target_offset + count;
-        if self.capacity() < end {
+        // rows that go to the end, into room kept for them, are written there once; others over what is there
+        let append = self.starts_append(target_offset, count);
+        if !append && self.capacity() < end {
             self.resize(end.next_power_of_two());
         }
         if !source.validity().all_valid() || !self.validity().all_valid() {
@@ -56,7 +58,11 @@ impl Vector {
         macro_rules! copy {
             ($t:ty) => {{
                 let input = &source.data::<$t>()[start..start + count];
-                self.data_mut::<$t>()[target_offset..end].copy_from_slice(input);
+                if append {
+                    self.appended(count).append_slice(input);
+                } else {
+                    self.data_mut::<$t>()[target_offset..end].copy_from_slice(input);
+                }
             }};
         }
         match self.physical_type() {
@@ -77,6 +83,10 @@ impl Vector {
             PhysicalType::Varchar => {
                 self.keep_strings_alive(source);
                 let input = &source.data::<StringT>()[start..start + count];
+                if append {
+                    // the strings stay valid, as below
+                    return self.appended(count).append_slice(input);
+                }
                 // SAFETY: the copied strings point into `source`'s string buffer (or are inlined),
                 // which keep_strings_alive just registered with this vector.
                 let out = unsafe { self.string_data_mut() };
@@ -93,7 +103,9 @@ impl Vector {
     /// are read through its selection, whose kind is looked at once rather than per row.
     fn copy_selected_range(&mut self, source: &Vector, start: usize, count: usize, target_offset: usize) {
         let end = target_offset + count;
-        if self.capacity() < end {
+        // rows that go to the end, into room kept for them, are written there once; others over what is there
+        let append = self.starts_append(target_offset, count);
+        if !append && self.capacity() < end {
             self.resize(end.next_power_of_two());
         }
         let u = source.to_unified(start + count);
@@ -104,6 +116,20 @@ impl Vector {
         macro_rules! copy {
             ($t:ty) => {{
                 let input = u.data::<$t>();
+                if append {
+                    let out = self.appended(count);
+                    let mut gather = |rows: &[u32]| out.append_with(count, |i| input[rows[i] as usize]);
+                    match &u.sel {
+                        SelectionVector::Identity => out.append_slice(&input[start..start + count]),
+                        SelectionVector::Zero => out.append_with(count, |_| input[0]),
+                        SelectionVector::Explicit(rows) => gather(&rows[start..start + count]),
+                        SelectionVector::Window {
+                            indices,
+                            start: first,
+                        } => gather(&indices[first + start..first + start + count]),
+                    }
+                    return;
+                }
                 let out = &mut self.data_mut::<$t>()[target_offset..end];
                 let mut gather = |rows: &[u32]| {
                     for (value, &row) in out.iter_mut().zip(rows) {
@@ -163,7 +189,9 @@ impl Vector {
             return;
         }
         let end = target_offset + count;
-        if self.capacity() < end {
+        // rows that go to the end, into room kept for them, are written there once; others over what is there
+        let append = self.starts_append(target_offset, count);
+        if !append && self.capacity() < end {
             self.resize(end.next_power_of_two());
         }
         // Struct and array rows live in their children; their unified format carries only
@@ -188,6 +216,11 @@ impl Vector {
         macro_rules! copy {
             ($t:ty) => {{
                 let input = u.data::<$t>();
+                if append {
+                    return self
+                        .appended(count)
+                        .append_with(count, |i| input[u.sel.get(sel.get(i))]);
+                }
                 let out = self.data_mut::<$t>();
                 for i in 0..count {
                     out[target_offset + i] = input[u.sel.get(sel.get(i))];
@@ -214,8 +247,35 @@ impl Vector {
                     // the buffer and its lock taken once for all rows; a string's bytes are read without it
                     let buffer = self.string_buffer();
                     let mut writer = buffer.writer();
+                    // the string copied last and its copy, which the rows after it that point at the same bytes share:
+                    // an UNNEST or a join can repeat a long string over a whole vector
+                    let mut last: Option<(*const [u8], StringT)> = None;
+                    let mut add = |bytes: &[u8]| match last {
+                        Some((copied, string)) if std::ptr::eq(copied, bytes) => string,
+                        _ => {
+                            let string = writer.add(bytes);
+                            last = Some((std::ptr::from_ref(bytes), string));
+                            string
+                        }
+                    };
                     let input = u.data::<StringT>();
                     let all_valid = u.validity.all_valid();
+                    if append {
+                        return self.appended(count).append_with(count, |i| {
+                            let row = sel.get(i);
+                            let index = u.sel.get(row);
+                            // what a NULL row holds may point nowhere
+                            if !all_valid && !u.validity.is_valid(index) {
+                                return StringT::default();
+                            }
+                            let string = input[index];
+                            if string.is_inlined() {
+                                string
+                            } else {
+                                add(u.str_at(row))
+                            }
+                        });
+                    }
                     // SAFETY: the strings written are inlined or point into `buffer`, this vector's own string buffer.
                     let out = unsafe { self.string_data_mut() };
                     for (i, slot) in out[target_offset..end].iter_mut().enumerate() {
@@ -227,7 +287,7 @@ impl Vector {
                             *slot = if string.is_inlined() {
                                 string
                             } else {
-                                writer.add(u.str_at(row))
+                                add(u.str_at(row))
                             };
                         }
                     }
@@ -235,6 +295,12 @@ impl Vector {
                 StringCopy::Reference => {
                     self.keep_strings_alive(source);
                     let input = u.data::<StringT>();
+                    if append {
+                        // the strings stay valid, as below
+                        return self
+                            .appended(count)
+                            .append_with(count, |i| input[u.sel.get(sel.get(i))]);
+                    }
                     // SAFETY: the copied strings point into `source`'s string buffer (or are
                     // inlined), which keep_strings_alive just registered with this vector.
                     let out = unsafe { self.string_data_mut() };
@@ -315,6 +381,67 @@ mod tests {
     use super::*;
     use crate::types::LogicalType;
     use crate::value::Value;
+
+    /// Rows copied to the end of a vector with room for them, from flat, dictionary and constant vectors with NULLs, in
+    /// pieces that end within a word: each row is what it is in a vector made with all its rows, which grows once its
+    /// room is used up and which a clone does not see change.
+    #[test]
+    fn appends_read_as_copies() {
+        for ty in [
+            LogicalType::BOOLEAN,
+            LogicalType::SMALLINT,
+            LogicalType::INTEGER,
+            LogicalType::BIGINT,
+            LogicalType::HUGEINT,
+            LogicalType::VARCHAR,
+        ] {
+            let mut flat = Vector::new(ty.clone(), 40);
+            for row in 0..40 {
+                let value = match ty.physical_type() {
+                    _ if row % 7 == 3 => Value::null(ty.clone()),
+                    PhysicalType::Varchar if row % 2 == 0 => Value::varchar(format!("a string not inlined, {row}")),
+                    PhysicalType::Varchar => Value::varchar(format!("{row}")),
+                    PhysicalType::Bool => Value::boolean(row % 3 == 0),
+                    PhysicalType::Int16 => Value::smallint(row as i16),
+                    PhysicalType::Int32 => Value::integer(row as i32),
+                    PhysicalType::Int64 => Value::bigint(row as i64),
+                    _ => Value::hugeint(row as i128),
+                };
+                flat.set_value(row, &value).unwrap();
+            }
+            let mut dictionary = flat.clone();
+            dictionary.slice(&SelectionVector::from_vec((0..40).rev().collect()), 40);
+            let mut constant = flat.clone();
+            constant.slice(&SelectionVector::from_vec(vec![5; 40]), 40);
+            for strings in [StringCopy::Deep, StringCopy::Reference] {
+                let mut appended = Vector::with_room(ty.clone(), 64);
+                let mut copied = Vector::new(ty.clone(), 128);
+                let mut rows = 0;
+                let mut before: Option<(Vector, usize)> = None;
+                for (source, start, count) in [
+                    (&flat, 0, 3),
+                    (&dictionary, 1, 5),
+                    (&constant, 0, 2),
+                    (&flat, 10, 30),
+                    (&dictionary, 0, 40),
+                    (&flat, 2, 9),
+                ] {
+                    appended.copy_range_from(source, start, count, rows, strings);
+                    copied.copy_range_from(source, start, count, rows, strings);
+                    rows += count;
+                    if let Some((clone, rows)) = &before {
+                        for row in 0..*rows {
+                            assert_eq!(clone.get_value(row), copied.get_value(row), "{ty} clone, row {row}");
+                        }
+                    }
+                    for row in 0..rows {
+                        assert_eq!(appended.get_value(row), copied.get_value(row), "{ty} row {row}");
+                    }
+                    before = (rows == 40).then(|| (appended.clone(), rows));
+                }
+            }
+        }
+    }
 
     /// Strings copied deep are read after their source is gone, the inlined and the long, through a selection and
     /// next to NULLs, and rows of the target that were NULL take what is copied over them.

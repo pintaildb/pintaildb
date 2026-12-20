@@ -443,13 +443,14 @@ impl TestServer {
             self.behaviour.presigned.fetch_add(1, Ordering::SeqCst);
             return None;
         }
-        if header("x-amz-content-sha256") != hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
-            return Some(Self::s3_error("400 Bad Request", "XAmzContentSHA256Mismatch", "", ""));
-        }
+        // as S3, which denies who did not sign before it looks at the rest
         let authorization = header("authorization");
         let Some(rest) = authorization.strip_prefix("AWS4-HMAC-SHA256 Credential=") else {
             return Some(Self::s3_error("403 Forbidden", "AccessDenied", "", ""));
         };
+        if header("x-amz-content-sha256") != hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
+            return Some(Self::s3_error("400 Bad Request", "XAmzContentSHA256Mismatch", "", ""));
+        }
         let mut parts = rest.split(", ");
         let credential = parts.next()?;
         let signed = parts.next()?.strip_prefix("SignedHeaders=")?;

@@ -70,7 +70,7 @@ impl Concat {
                 return source.clone();
             }
         }
-        let mut target = DataChunk::new(&self.types);
+        let mut target = DataChunk::with_room(&self.types);
         let mut offset = 0;
         for &(part, chunk, first, rows) in pieces {
             let source = &self.parts[part].chunks[chunk];
@@ -199,7 +199,7 @@ impl ColumnDataCollection {
             .filter(|last| last.len() < STANDARD_VECTOR_SIZE)?;
         let filled = last.len();
         if last.capacity() < STANDARD_VECTOR_SIZE {
-            let mut full = DataChunk::new(&self.types);
+            let mut full = DataChunk::with_room(&self.types);
             for (column, source) in full.columns_mut().iter_mut().zip(last.columns()) {
                 column.copy_range_from(source, 0, filled, 0, StringCopy::Reference);
             }
@@ -219,7 +219,7 @@ impl ColumnDataCollection {
         let mut done = 0;
         while done < chunk.len() {
             if self.partial_last().is_none() {
-                self.chunks.push(DataChunk::new(&self.types));
+                self.chunks.push(DataChunk::with_room(&self.types));
             }
             let target = self.chunks.last_mut().expect("just ensured");
             let offset = target.len();

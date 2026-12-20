@@ -2541,7 +2541,7 @@ fn globs_list_by_directory_when_directories_are_dense() {
     // 50 keys of one directory on a first page of more: dense if 20 listings or more go at once, which the default
     // of four a core gives only from 5 cores on, so listed again by directory, and `data/z/` is not
     connection.query("SET async_threads = 32").unwrap();
-    b.list_delay_ms.store(50, Ordering::SeqCst);
+    b.list_delay_ms.store(250, Ordering::SeqCst);
     let lists = glob(&mut connection);
     assert!(lists.iter().any(|target| target.contains("delimiter=%2F")), "{lists:?}");
     for directory in ["y%3D1", "y%3D2", "y%3D3"] {
@@ -3190,12 +3190,13 @@ fn a_partitioned_glob_lists_no_further_than_its_types_need() {
                 "{extension}"
             );
         }
-        // a filter on the partition leaves out the files of the others
+        // a filter on the partition leaves out the files of the others, and the rest of their pages: one page of the
+        // first, four of the second, one of the third, and one that finds nothing after it
         let query = format!(
             "SELECT count(*) || ' ' || min(i) FROM {} WHERE k = '2'",
             scan(", hive_types = {'k': 'VARCHAR'}")
         );
-        assert_eq!(run(&query), ok("400 400", 12), "{extension}");
+        assert_eq!(run(&query), ok("400 400", 7), "{extension}");
         // an unknown partition is the bind's error
         let (result, lists) = run(&format!("SELECT * FROM {}", scan(", hive_types = {'q': 'VARCHAR'}")));
         assert!(result.unwrap_err().contains("Unknown hive_type: \"q\""), "{extension}");

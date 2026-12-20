@@ -363,9 +363,8 @@ impl FileListState {
                         continue;
                     }
                     None => {
-                        let (pattern, found) = (pattern.clone(), *found);
+                        let (pattern, found, left_out) = (pattern.clone(), *found, glob.left_out());
                         self.current = None;
-                        let left_out = glob.left_out();
                         self.left_out |= left_out;
                         // what a directory left out has is not known, so the pattern may find files
                         if !found && !left_out && !self.allow_empty {

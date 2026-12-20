@@ -4,9 +4,23 @@
 
 ### Server
 
+- **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more;
+  those come only from the server's configuration. `CREATE SECRET`, `DROP SECRET`, the settings with keys, tokens,
+  headers or proxy passwords (`s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `extra_http_headers`,
+  `http_proxy_username`, `http_proxy_password`, `azure_storage_connection_string`, `azure_credential_chain`,
+  `azure_proxy_user_name`, `azure_proxy_password`) and URLs with a password or a signature are refused over Postgres,
+  Flight SQL and the notebook (SQLSTATE 42501). Statements read remote files anonymously: private files in S3, Google
+  Cloud Storage, R2, Azure and on web servers can't be read with SQL on a server. Remote `[[databases]]` open as before.
+  The shell, Python, the C API and embedded databases are unchanged; an application can have the same with
+  `Database::refuse_client_credentials`.
+- Security: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in a server's environment, which `[s3]` takes its keys
+  from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
+  use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
+  users who should not have its keys, replace the keys.
 - Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
   than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
-  need no keys: they read S3 with URLs that the server signs for each object with the secret of the user's session.
+  need no keys: they read S3 with URLs that the server makes for each object. As users have no credentials on a
+  server, these are objects that everyone may read.
   `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
 - Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
   `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
@@ -136,20 +150,86 @@
 
 ### Performance
 
+- Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
+  both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
+  again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
+  on 8, and about 6% less time on one thread, on x86-64 Linux (phase 783).
+- `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
+  an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
+  and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
+- `CREATE TABLE ... AS` whose rows come from one thread, which includes tables of fewer than about 120,000 rows, moves
+  them into the table instead of copying them while it still holds them: 200 MB of strings of 8 kB take a peak of
+  231 MB instead of 422 MB (phase 816).
+- Consecutive rows that repeat one long string, as after an `UNNEST` or a join, share one copy of it where a query or a
+  table stores them, rather than a copy each. On x86-64 Linux, a table made of 400 MB of such rows peaks at 36 MB
+  instead of 793 MB, a query that joins and counts them at 39 MB instead of 989 MB, and a join with a
+  `count(DISTINCT ...)` of a struct beside another aggregate at 37 MB instead of 416 MB (phase 816).
+- `count(DISTINCT ...)` beside other aggregates, of an argument that can differ from one evaluation to the next
+  (`random()`), makes the keys of long strings 128 rows at a time, not those of a whole chunk: 245 to 139 MB for 2000
+  strings of 60 to 100 kB (phase 816).
+- Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
+  rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
+  TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).
+- TIMESTAMP and TIMESTAMPTZ columns stored in microseconds are read from Parquet files by PintailDB's own decoder.
+  One such column in a query sent the whole scan to the slower Arrow reader. And where a filter keeps no row of a
+  batch, the other columns' pages are now passed over without decompressing them, in every codec. A `SELECT *` that
+  keeps a few rows of a year of New York taxi trips takes about half the time it took.
+- `INSERT INTO ... SELECT` reads only the fields it needs of STRUCT and VARIANT columns, as a SELECT does and as C++
+  does: `INSERT INTO t SELECT v.a::BIGINT FROM s` scans `v.a`. Before, it read the whole column of a table or
+  Parquet file and took the field out of it (phase 764).
+- `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
+- So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
+  use; before, it read and joined every column of both tables (phase 767).
 - `GROUP BY` of one integer column whose values fill most of a range of up to about 4 million (ids, codes) is about
   twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
   instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
   Sums that statistics prove to fit in 64 bits take half the memory, in every `GROUP BY`.
+- Such a `GROUP BY` with several aggregates (`sum`, `avg`, `count`, `min` and `max` of numbers, dates and times) keeps
+  the states of a group side by side, so that a row finds them in one place: with five aggregates and 1 million groups
+  it takes about 0.4 of the time it took (phase 800).
+- `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
+  the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
+  than have a table of all groups each and then put those together (phases 801 and 804). For text,
+  from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
+  those to a table of its own (phase 812).
+- `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
+  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808).
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
   each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
   x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 38% less
   time (phases 728, 730).
+- `ORDER BY` fetches the values of the sorted rows ahead of reading them. On x86-64 Linux, sorts of TPC-H `lineitem` at
+  SF1 take 23 to 38% less time on one thread and 6 to 9% less on 8; at SF10 on 8 threads, 2 to 5% less (phase 745).
 - Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
   variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
   `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
   `percent_rank`, `cume_dist` and `ntile` with an ORDER BY of their own look each frame up in an index over the rows,
   also with EXCLUDE and FILTER. `SET debug_window_mode = 'separate'` goes through the rows as before (phase 785).
+- All threads work on a window partition that has more rows than a thread's share, such as that of a window without
+  PARTITION BY. One thread did before (phase 793).
+- Windows sort faster, and find the partitions and equal rows in the numbers they sorted by, where the keys are short.
+  Rows that arrive in the order of the window are not sorted, and pass through it as they came (phase 796).
+- Window frames with a constant offset, such as `ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING`, no longer write it out for
+  each row, which one thread did (phase 798).
+- The sort of a window's rows keeps all threads busy from its start, where the keys are short, and `count` of a column
+  without NULLs no longer copies the column (phase 798).
+- Rows that arrive in the opposite order of a window, as with `ORDER BY id DESC` over a table filled by `id`, are not
+  sorted: the window reads them from the last to the first (phase 798).
+- `PARTITION BY` and `ORDER BY` of windows over columns of integers, decimals, dates or times sort one number for each
+  row, made from the values themselves, and those over short texts one made from the bytes they differ in (phase 798).
+- Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
+  by their places among the different texts (phase 802).
+- All threads work on running sums and averages of integers and decimals, and on running `min` and `max` of numbers,
+  dates and times, within one partition (phase 805).
+- Windows over DISTINCT values: `sum`, `avg` and the deviations of `DOUBLE`s, and sums of 128-bit numbers, no longer go
+  through all rows of every frame; counts and sums of other values use all threads (phase 807).
+- Windows of `mode`, `product`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `arg_min`, `arg_max` and
+  `approx_count_distinct`, and of counts and sums of DISTINCT values with EXCLUDE, no longer go through all rows of
+  every frame; `list` and `string_agg` copy them directly (phase 809).
+- `length` of a list reads only how long it is, not its values (phase 809).
+- Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
+  by their places among the different texts (phase 802).
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
@@ -175,11 +255,15 @@
   of more than 8 million rows too, and VARCHAR keys of 8 to 31 bytes are compared as four words.
 - Joins on VARCHAR keys start to probe sooner: the smallest and largest key, which filter the other side's scan, are
   found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
+- A join under an aggregate or a projection no longer copies the VARCHAR columns of its build side that nothing above
+  it reads, such as a string key that is only joined on, and VARCHAR keys go into the join's hash table without
+  copies on the way. 20 million rows joined to 5 million on an 18-byte key take 10-20% fewer CPU cycles (phase 790).
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
   more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged
-  (phase 734).
+  (phase 734). Rows that come in the order of their group are left alone: they were never looked up, and stay in runs
+  that are put together without a hash (phase 834).
 - A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
   table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
   the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a
@@ -556,6 +640,14 @@
 
 ### Fixes
 
+- `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
+  the window is the one it ranks by (phase 796).
+- A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
+  leaves most rows out, `lag` and `lead` of far rows, and the sorts of one thread (phase 809).
+- `list(DISTINCT x)` over the rows of a window frame keeps a NULL among the values, as it does elsewhere (phase 809).
+- `SET`, `RESET` and `PRAGMA name = value` on a connection no longer wait while another connection's streamed result is
+  open. A program that read two results in turn, with `SET threads` on the second connection, could wait forever: the
+  `SET` waited for the first result to be read to its end.
 - A filter on a table in a database file no longer loses rows that pass it. A scan skips vectors by the statistics of
   the file's segments, and went wrong in four ways. `UPDATE`, `DELETE` and Top-N queries use the same scan, so an
   `UPDATE` or `DELETE` with such a filter left out rows too. The files themselves were right.
@@ -606,6 +698,11 @@
 - A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
   no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
   spills its rows to the temporary directory instead (phase 657).
+- A join without equality conditions, which can't spill, failed with an out-of-memory error (`could not allocate block
+  of size ...`) when hash joins of the same query filled `memory_limit` first, as happened now and then on a busy
+  machine. It now takes the room those joins hold, and they spill the rows that come next. What can't spill still has
+  to fit in `memory_limit` by itself. Until those joins spill or end, the query can hold more than the limit, by at
+  most what they hold.
 - A correlated subquery whose join spilled to disk lost the rows of the partitions it spilled: under a tight
   `memory_limit`, `SELECT a.i, (SELECT b.x FROM b WHERE b.x = a.i) FROM a` could return half of `a`'s rows. The join
   inside a DELIM join now gives them after its input, as other joins do (phase 651).

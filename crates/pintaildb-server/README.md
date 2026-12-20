@@ -44,7 +44,9 @@ for (as in Postgres, the user's name when it names none). Every session of a dat
 the first time any session needs it: a `[[databases]]` entry (a local file or a remote one read with the server's
 `[s3]` settings), else `<data_dir>/<name>.db`, else an in-memory database. Opening it sets the database's limits as
 global settings (`max_execution_time`, `memory_limit`, `threads`) and, unless `external_access = true`, turns
-external access off, allows only the settings clients may change, and locks the configuration. A new statement on a
+external access off, allows only the settings clients may change, and locks the configuration. Always, it calls
+`Database::refuse_client_credentials`: no statement over any protocol can give credentials for remote files, nor use
+those of the server's machine. A new statement on a
 session closes the result still streaming on it, as one connection can hold only one.
 
 **Every query waits for a permit.** `limits.max_running_queries` is a semaphore over the whole server; a database
