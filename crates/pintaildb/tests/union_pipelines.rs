@@ -1,7 +1,9 @@
 //! A UNION ALL below an aggregate: its branches go into the aggregate as they come, each a pipeline of its own. The
 //! results are those of the same rows in a table.
 
-use pintaildb::{Connection, Database};
+use pintaildb::{Connection, Database, ErrorKind};
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn rows(conn: &mut Connection, sql: &str) -> Vec<String> {
     let result = conn.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -62,6 +64,9 @@ fn aggregates_of_unions_are_those_of_the_stored_rows() {
             "SELECT count(DISTINCT k), count(DISTINCT s) FROM {t}",
             "SELECT s, count(DISTINCT k) FROM {t} GROUP BY s ORDER BY s",
             "SELECT s, g, count(*) FROM {t} GROUP BY ROLLUP (s, g) ORDER BY ALL",
+            // a LIMIT above the union, and one above the aggregate
+            "SELECT count(*), sum(k) FROM (SELECT k FROM {t} LIMIT 120000)",
+            "SELECT k, count(*) FROM {t} GROUP BY k ORDER BY k LIMIT 3",
             // unions of unions, and others that read the rows than an aggregate
             "SELECT count(*), sum(k) FROM (SELECT k FROM {t} UNION ALL SELECT k + 1 FROM {t} UNION ALL SELECT i FROM small)",
             "SELECT DISTINCT s FROM {t} ORDER BY s",
@@ -135,4 +140,58 @@ fn branches_larger_than_the_memory_limit() {
         "SELECT count(*), sum(n), sum(a) FROM (SELECT i, count(*) AS n, max(a) AS a FROM ({branch} UNION ALL {branch}) GROUP BY i)"
     );
     assert_eq!(rows(&mut conn, &sql), ["2000000|4000000|2000001000000"]);
+}
+
+/// An error in any branch ends the query with that error, and the connection goes on.
+#[test]
+fn an_error_in_one_branch() {
+    let mut conn = connect();
+    let good = "SELECT i AS x FROM big";
+    let bad = "SELECT CASE WHEN i = 299999 THEN error('branch failed') ELSE i END FROM big";
+    for threads in [1, 4] {
+        conn.query(&format!("SET threads = {threads}")).unwrap();
+        for branches in [[bad, good, good], [good, bad, good], [good, good, bad]] {
+            let union = branches.join(" UNION ALL ");
+            for sql in [
+                format!("SELECT count(x), sum(x) FROM ({union})"),
+                format!("SELECT x % 10, count(*) FROM ({union}) GROUP BY 1"),
+            ] {
+                let error = conn.query(&sql).map(|_| ()).expect_err(&sql);
+                assert!(error.to_string().contains("branch failed"), "{error}");
+                assert_eq!(rows(&mut conn, "SELECT count(*) FROM big"), ["300000"]);
+            }
+        }
+    }
+}
+
+/// An interrupt ends the query in its first branch and in a later one, and the connection goes on.
+#[test]
+fn an_interrupt_in_any_branch() {
+    let long = "SELECT i FROM range(1000000000000) t(i) WHERE i % 7 = 3";
+    let short = "SELECT i FROM range(10) t(i)";
+    for (first, second) in [(long, short), (short, long)] {
+        let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+        // a broken interrupt fails the test with this deadline's message instead of hanging it
+        conn.query("SET max_execution_time = 30000").unwrap();
+        let handle = conn.interrupt_handle();
+        let (send, done) = mpsc::channel();
+        let sql = format!("SELECT i % 3, count(*) FROM ({first} UNION ALL {second}) GROUP BY 1");
+        let worker = std::thread::spawn(move || {
+            send.send(conn.query(&sql).map(|_| ())).unwrap();
+            conn
+        });
+        // more than once, as the start of the query clears an interrupt that comes before it
+        let result = loop {
+            match done.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Timeout) => handle.interrupt(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the query thread panicked"),
+            }
+        };
+        let error = result.expect_err("the query was interrupted");
+        assert_eq!(error.kind, ErrorKind::Interrupt, "{error}");
+        assert!(error.to_string().contains("Interrupted!"), "{error}");
+        let mut conn = worker.join().unwrap();
+        assert_eq!(rows(&mut conn, "SELECT 42"), ["42"]);
+    }
 }
