@@ -169,6 +169,9 @@
 
 ### Performance
 
+- Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
+  for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
+  takes less time (phase 857).
 - `date_trunc` of a DATE column works on the days of a whole vector, as it did on timestamps, where it made a general
   value of each row. Revenue and count of TPC-H SF10 `lineitem` by `date_trunc('month', l_shipdate)`, at 8 threads on an
   M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms (phase 847).
