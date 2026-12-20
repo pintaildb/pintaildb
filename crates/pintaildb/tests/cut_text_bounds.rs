@@ -1,4 +1,5 @@
-//! The statistics of a table in its file keep 12 bytes of the bounds of texts. A query that is answered from them, or
+//! The statistics of a table in its file keep 12 bytes of the bounds of texts, or 8 in the files of storage versions
+//! before 2.0, which don't say either whether a bound was cut. A query that is answered from them, or
 //! that leaves out row groups by them, must not take a cut bound as a text of the table: each query gives here what
 //! it gives without the optimizer, on texts that share their first 12 bytes.
 
@@ -23,7 +24,18 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
 }
 
 /// Texts as an expression of the row `i`, and constants about their first 12 bytes.
-const COLUMNS: [(&str, &str, &[&str]); 7] = [
+const COLUMNS: [(&str, &str, &[&str]); 9] = [
+    // bounds of fewer bytes than are kept, and of one more than the 8 of older files
+    (
+        "day",
+        "['Friday', 'Monday', 'Saturday', 'Wednesday'][1 + i % 4]",
+        &["Friday", "Saturday", "Wednesda", "Wednesday"],
+    ),
+    (
+        "brief",
+        "CASE WHEN i % 5 = 0 THEN '' ELSE 'ab' || (i % 5) END",
+        &["", "ab1", "ab4"],
+    ),
     (
         "shared",
         "'Clerk#000000' || lpad((i % 1000)::VARCHAR, 6, '0')",
@@ -76,7 +88,7 @@ fn queries(table: &str) -> Vec<String> {
             format!("SELECT min({c}), max({c}) FROM {table}"),
             format!("SELECT count(*), max({c}) FROM {table} WHERE i >= 0"),
             format!("SELECT min(x), max(x) FROM (SELECT {c} AS x FROM {table} WHERE {c} IS NOT NULL)"),
-            format!("SELECT i // 3000 AS part, min({c}), max({c}) FROM {table} GROUP BY part ORDER BY part"),
+            format!("SELECT i // 2000 AS part, min({c}), max({c}) FROM {table} GROUP BY part ORDER BY part"),
             format!("SELECT {c} FROM {table} ORDER BY {c} LIMIT 3"),
             format!("SELECT {c}, i FROM {table} ORDER BY {c} DESC NULLS LAST, i LIMIT 3"),
             format!("SELECT count(*) FROM {table} WHERE {c} = (SELECT max({c}) FROM {table})"),
@@ -101,7 +113,17 @@ fn queries(table: &str) -> Vec<String> {
 
 #[test]
 fn cut_bounds_of_texts_are_not_taken_as_texts() {
-    let directory = std::env::temp_dir().join(format!("pintail-cut-text-bounds-{}", std::process::id()));
+    check("v2.0.0");
+}
+
+#[test]
+fn cut_bounds_of_older_files_are_not_taken_as_texts() {
+    check("v1.0.0");
+    check("v1.5.0");
+}
+
+fn check(version: &str) {
+    let directory = std::env::temp_dir().join(format!("pintail-cut-text-bounds-{version}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("texts.db");
     let _ = std::fs::remove_file(&path);
@@ -110,11 +132,14 @@ fn cut_bounds_of_texts_are_not_taken_as_texts() {
         .map(|(name, text, _)| format!("{text} AS {name}"))
         .collect();
     let columns = columns.join(", ");
-    let attach = format!("ATTACH '{}' AS file (ROW_GROUP_SIZE 2048)", path.display());
+    let attach = format!(
+        "ATTACH '{}' AS file (ROW_GROUP_SIZE 2048, STORAGE_VERSION '{version}')",
+        path.display()
+    );
     let changes: [&[&str]; 4] = [
         &[
             "CREATE TABLE file.small AS SELECT i, {columns} FROM range(10) r(i)",
-            "CREATE TABLE file.many AS SELECT i, {columns} FROM range(9000) r(i)",
+            "CREATE TABLE file.many AS SELECT i, {columns} FROM range(5000) r(i)",
         ],
         // texts beyond the bounds, with the same first 12 bytes
         &[
@@ -153,6 +178,13 @@ fn cut_bounds_of_texts_are_not_taken_as_texts() {
                     rows(&mut connection, "SELECT min(shared), max(shared) FROM file.small"),
                     [["Clerk#000000000000", "Clerk#000000000009"]]
                 );
+                assert_eq!(
+                    rows(
+                        &mut connection,
+                        "SELECT count(*), (SELECT max(day) FROM file.small) FROM file.small WHERE day = 'Friday'"
+                    ),
+                    [["3", "Wednesday"]]
+                );
             }
             let queries: Vec<String> = ["file.small", "file.many"].into_iter().flat_map(queries).collect();
             let found: Vec<_> = queries.iter().map(|sql| rows(&mut connection, sql)).collect();
@@ -161,7 +193,7 @@ fn cut_bounds_of_texts_are_not_taken_as_texts() {
                 assert_eq!(
                     found,
                     rows(&mut connection, sql),
-                    "step {step}, checkpoint {checkpoint}: {sql}"
+                    "{version}, step {step}, checkpoint {checkpoint}: {sql}"
                 );
             }
         }

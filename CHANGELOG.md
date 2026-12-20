@@ -750,6 +750,11 @@
 
 ### Fixes
 
+- **Wrong results:** in database files of a storage version before 2.0, a filter for the smallest text of a column found
+  nothing: `WHERE day = 'Friday'` gave no rows where `Friday` is the first of the names, and `<=` and `CASE WHEN`
+  comparisons with it were wrong as well. `min` and `max` of texts longer than 8 bytes gave a cut-off text. This happened
+  once the file was opened again, whichever program had written it, in every release so far (0.1.0 to 0.1.3). The stored
+  texts are not damaged (phase 869).
 - **Wrong results:** `min` and `max` of a text column, without `GROUP BY`, gave a cut-off text when the table was in a
   database file and had texts longer than 12 bytes: `max` of `Clerk#000001000` gave `Clerk#000002`. This happened after a
   checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
