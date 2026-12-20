@@ -278,11 +278,12 @@ impl TableCatalogEntry {
                 other => other.clone(),
             })
             .collect();
+        let (source, rows) = self.copied_parts();
         let mut table = Self::new(
             self.schema.clone(),
             self.name.clone(),
             self.columns.clone(),
-            self.storage.read().clone(),
+            rows,
             constraints,
         );
         table.generated.clone_from(&self.generated);
@@ -293,7 +294,7 @@ impl TableCatalogEntry {
             self.from_query.load(std::sync::atomic::Ordering::Relaxed),
             std::sync::atomic::Ordering::Relaxed,
         );
-        *table.source.write() = self.source.read().clone();
+        *table.source.write() = source;
         table.set_checkpointed_columns(self.checkpointed(), self.checkpointed_columns());
         {
             // what is known of the rows stays known, other than how often they changed
@@ -735,13 +736,6 @@ impl Fork {
         if stops_checkpoints && !std::mem::replace(&mut self.stops_checkpoints, true) {
             self.database.versions.lock().writers += 1;
         }
-    }
-
-    /// The tables it started with: those of the database, and its copies of them.
-    pub fn copies(&self) -> impl Iterator<Item = (&Arc<TableCatalogEntry>, &Arc<TableCatalogEntry>)> {
-        self.tables
-            .iter()
-            .filter_map(|copy| copy.origin.as_ref().map(|origin| (&origin.table, copy)))
     }
 
     pub fn is_of(&self, database: &Arc<Catalog>) -> bool {
