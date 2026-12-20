@@ -572,7 +572,10 @@ fn gpu_finds_the_least_and_most() {
                  TIMESTAMP '2021-01-01' + to_microseconds((hash(i, 12) % 100000000000000)::BIGINT) AS at, \
                  CASE WHEN hash(i, 8) % 7 <> 3 AND hash(i, 13) % 4 > 0 \
                      THEN TIMESTAMP '1965-01-01' + to_seconds((hash(i, 14) % 300000000)::BIGINT) END AS seen, \
-                 TIMESTAMP '2000-01-01' + to_seconds((i * 400)::BIGINT) AS steady, (hash(i, 15) % 100003)::INTEGER AS most \
+                 TIMESTAMP '2000-01-01' + to_seconds((i * 400)::BIGINT) AS steady, (hash(i, 15) % 100003)::INTEGER AS most, \
+                 NULL::TIMESTAMP AS never, CASE i % 5 WHEN 0 THEN TIMESTAMP 'infinity' WHEN 1 THEN TIMESTAMP '-infinity' \
+                     WHEN 2 THEN TIMESTAMP '1970-01-01' END AS ends, \
+                 CASE WHEN i % 5 = 0 THEN TIMESTAMP 'infinity' ELSE TIMESTAMP '2020-01-01' END AS open \
              FROM range(600123) r(i)",
             "CHECKPOINT",
         ] {
@@ -599,6 +602,13 @@ fn gpu_finds_the_least_and_most() {
         "SELECT most, g, max(at), min(seen), min(v) FROM t GROUP BY most, g",
         "SELECT many, min(steady), max(steady) FROM t WHERE v < 900 GROUP BY many",
         "SELECT g, min(at) FILTER (WHERE v > 990), max(CASE WHEN n > 10 THEN seen END) FROM t GROUP BY g",
+        // no rows, and groups that are left without any
+        "SELECT min(at), max(seen), count(*) FROM t WHERE v > 500 AND v < 501",
+        "SELECT many, min(at), max(seen) FROM t WHERE many < 5 AND v > 900 GROUP BY many",
+        // the ends of a timestamp's range
+        "SELECT g, min(ends), max(ends), min(open), max(open) FROM t GROUP BY g",
+        "SELECT most, min(ends), max(open) FROM t GROUP BY most",
+        "SELECT g, min(never), max(never), max(at) FROM t GROUP BY g",
         // these are the CPU's: a range of more than 62 bits, nothing but NULLs, strings
         "SELECT g, min(wide), max(wide) FROM t GROUP BY g",
         "SELECT g, min(none), max(v) FROM t GROUP BY g",
@@ -623,8 +633,8 @@ fn gpu_finds_the_least_and_most() {
     context.query("BEGIN").unwrap();
     for change in [
         // just past what the file has, and far past it
-        "INSERT INTO t SELECT i, 1001, tiny, u, big, wide, money, day, 500, g, many, s, none, at, seen, steady, most FROM few WHERE i = 7",
-        "INSERT INTO t SELECT i, -1001, tiny, u, 1, wide, money, DATE '1200-01-01', -1, g, many, s, 4, TIMESTAMP '1960-01-01', seen, steady, most FROM few WHERE i = 9",
+        "INSERT INTO t SELECT i, 1001, tiny, u, big, wide, money, day, 500, g, many, s, none, at, seen, steady, most, at, ends, open FROM few WHERE i = 7",
+        "INSERT INTO t SELECT i, -1001, tiny, u, 1, wide, money, DATE '1200-01-01', -1, g, many, s, 4, TIMESTAMP '1960-01-01', seen, steady, most, never, ends, open FROM few WHERE i = 9",
         "UPDATE t SET v = 2000000000, day = DATE '5000-01-01' WHERE i % 100000 = 5",
         "DELETE FROM t WHERE v > 900",
         "UPDATE t SET at = TIMESTAMP '-infinity' WHERE i % 200000 = 5",
