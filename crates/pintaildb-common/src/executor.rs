@@ -13,34 +13,42 @@
 
 use crate::Result;
 use crate::types::{NativeType, StringT};
-use crate::vector::{SelectionVector, ValidityMask, Vector, VectorType, max_index};
+use crate::vector::{SelectionVector, Slots, ValidityMask, Vector, VectorType, max_index};
 use std::convert::Infallible;
 
 const ENTRY: usize = 64;
 
-/// Runs `op(i)` for every valid row `i < count` of `validity`, visiting 64-row entries at a
-/// time so all-valid and all-NULL entries skip the per-row bit test (`ExecuteFlat`).
+/// Puts a value for each row `i < count` of `validity` into `slots`, `value(i)` for the valid ones, visiting 64-row
+/// entries at a time so all-valid and all-NULL entries skip the per-row bit test (`ExecuteFlat`).
 #[inline(always)]
-fn for_each_valid<E>(
+fn put_valid<R: NativeType, E>(
+    slots: &mut Slots<'_, R>,
     validity: &ValidityMask,
     count: usize,
-    mut op: impl FnMut(usize) -> Result<(), E>,
+    mut value: impl FnMut(usize) -> Result<R, E>,
 ) -> Result<(), E> {
-    // one call of `op`, so that it inlines; whether an entry is all valid doesn't change along its rows
+    // one call of `value`, so that it inlines; whether an entry is all valid doesn't change along its rows
     let entries = validity.entries();
     for start in (0..count).step_by(ENTRY) {
         let entry = entries.map_or(u64::MAX, |entries| entries.get(start / ENTRY).copied().unwrap_or(0));
-        if entry == 0 {
-            continue;
-        }
-        let end = (start + ENTRY).min(count);
-        for i in start..end {
-            if entry == u64::MAX || entry & (1 << (i - start)) != 0 {
-                op(i)?;
+        slots.put((count - start).min(ENTRY), |i| {
+            if entry == u64::MAX || entry & (1 << i) != 0 {
+                value(start + i)
+            } else {
+                Ok(R::default())
             }
-        }
+        })?;
     }
     Ok(())
+}
+
+/// `value`, or the value a NULL row has, the row being one of `nulls` then.
+#[inline(always)]
+fn or_null<R: NativeType>(value: Option<R>, row: usize, nulls: &mut Vec<usize>) -> R {
+    value.unwrap_or_else(|| {
+        nulls.push(row);
+        R::default()
+    })
 }
 
 fn prepare_constant(result: &mut Vector) {
@@ -77,16 +85,9 @@ where
             *result.validity_mut() = input.validity().clone();
             let a = input.data::<A>();
             let mut nulls = Vec::new();
-            {
-                let out = result.data_mut::<R>();
-                for_each_valid(input.validity(), count, |i| {
-                    match f(a[i])? {
-                        Some(r) => out[i] = r,
-                        None => nulls.push(i),
-                    }
-                    Ok(())
-                })?;
-            }
+            result.overwrite(count, |slots| {
+                put_valid(slots, input.validity(), count, |i| Ok(or_null(f(a[i])?, i, &mut nulls)))
+            })?;
             nulls.into_iter().for_each(|i| result.set_null(i, true));
             Ok(())
         }
@@ -95,20 +96,13 @@ where
             let u = input.to_unified(count);
             let a = u.data::<A>();
             let mut nulls = Vec::new();
-            {
-                let out = result.data_mut::<R>();
-                for (i, slot) in out.iter_mut().enumerate().take(count) {
+            result.overwrite(count, |slots| {
+                slots.put(count, |i| {
                     let idx = u.sel.get(i);
-                    if !u.validity.is_valid(idx) {
-                        nulls.push(i);
-                        continue;
-                    }
-                    match f(a[idx])? {
-                        Some(r) => *slot = r,
-                        None => nulls.push(i),
-                    }
-                }
-            }
+                    let value = if u.validity.is_valid(idx) { f(a[idx])? } else { None };
+                    Ok(or_null(value, i, &mut nulls))
+                })
+            })?;
             nulls.into_iter().for_each(|i| result.set_null(i, true));
             Ok(())
         }
@@ -217,55 +211,32 @@ where
             _ => right.validity().slice(0, count),
         };
         let (a, b) = (left.data::<A>(), right.data::<B>());
-        {
-            let out = result.data_mut::<R>();
-            // Specialize on which side is constant so the hot loop has no per-row branching.
-            match (lt, rt) {
-                (Flat, Flat) => for_each_valid(&validity, count, |i| {
-                    match f(a[i], b[i])? {
-                        Some(r) => out[i] = r,
-                        None => nulls.push(i),
-                    }
-                    Ok(())
-                })?,
-                (Flat, _) => {
-                    let b0 = b[0];
-                    for_each_valid(&validity, count, |i| {
-                        match f(a[i], b0)? {
-                            Some(r) => out[i] = r,
-                            None => nulls.push(i),
-                        }
-                        Ok(())
-                    })?
-                }
-                _ => {
-                    let a0 = a[0];
-                    for_each_valid(&validity, count, |i| {
-                        match f(a0, b[i])? {
-                            Some(r) => out[i] = r,
-                            None => nulls.push(i),
-                        }
-                        Ok(())
-                    })?
-                }
+        // Specialize on which side is constant so the hot loop has no per-row branching.
+        result.overwrite(count, |slots| match (lt, rt) {
+            (Flat, Flat) => put_valid(slots, &validity, count, |i| Ok(or_null(f(a[i], b[i])?, i, &mut nulls))),
+            (Flat, _) => {
+                let b0 = b[0];
+                put_valid(slots, &validity, count, |i| Ok(or_null(f(a[i], b0)?, i, &mut nulls)))
             }
-        }
+            _ => {
+                let a0 = a[0];
+                put_valid(slots, &validity, count, |i| Ok(or_null(f(a0, b[i])?, i, &mut nulls)))
+            }
+        })?;
         *result.validity_mut() = validity;
     } else {
         let (lu, ru) = (left.to_unified(count), right.to_unified(count));
         let (a, b) = (lu.data::<A>(), ru.data::<B>());
-        let out = result.data_mut::<R>();
         // no NULL on either side: a loop for the kind of selection of each, with no check of a row's validity
         if lu.validity.all_valid() && ru.validity.all_valid() {
             use crate::vector::SelectionVector::{Identity, Zero};
             macro_rules! each {
                 ($left:expr, $right:expr) => {{
-                    for (i, slot) in out.iter_mut().enumerate().take(count) {
-                        match f(a[$left(i)], b[$right(i)])? {
-                            Some(r) => *slot = r,
-                            None => nulls.push(i),
-                        }
-                    }
+                    result.overwrite(count, |slots| {
+                        slots.put(count, |i| {
+                            Ok(or_null(f(a[$left(i)], b[$right(i)])?, i, &mut nulls))
+                        })
+                    })?
                 }};
             }
             match ((&lu.sel, lu.sel.indices()), (&ru.sel, ru.sel.indices())) {
@@ -279,17 +250,14 @@ where
             nulls.into_iter().for_each(|i| result.set_null(i, true));
             return Ok(());
         }
-        for (i, slot) in out.iter_mut().enumerate().take(count) {
-            let (li, ri) = (lu.sel.get(i), ru.sel.get(i));
-            if !lu.validity.is_valid(li) || !ru.validity.is_valid(ri) {
-                nulls.push(i);
-                continue;
-            }
-            match f(a[li], b[ri])? {
-                Some(r) => *slot = r,
-                None => nulls.push(i),
-            }
-        }
+        result.overwrite(count, |slots| {
+            slots.put(count, |i| {
+                let (li, ri) = (lu.sel.get(i), ru.sel.get(i));
+                let valid = lu.validity.is_valid(li) && ru.validity.is_valid(ri);
+                let value = if valid { f(a[li], b[ri])? } else { None };
+                Ok(or_null(value, i, &mut nulls))
+            })
+        })?;
     }
     nulls.into_iter().for_each(|i| result.set_null(i, true));
     Ok(())
@@ -345,7 +313,6 @@ pub fn binary_simple<A: NativeType, B: NativeType, R: NativeType>(
         _ => right.validity().slice(0, count),
     };
     let (a, b) = (left.data::<A>(), right.data::<B>());
-    let out = &mut result.data_mut::<R>()[..count];
     let (a, b) = match (lt, rt) {
         (Flat, Flat) => (Operand::Rows(&a[..count]), Operand::Rows(&b[..count])),
         (Flat, _) => (Operand::Rows(&a[..count]), Operand::Same(b[0])),
@@ -354,11 +321,11 @@ pub fn binary_simple<A: NativeType, B: NativeType, R: NativeType>(
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if crate::simd::has_x86_64_v3() {
         // SAFETY: the processor has x86-64-v3, all that `fill_binary_v3` is compiled for.
-        unsafe { fill_binary_v3(out, a, b, &f) };
+        unsafe { fill_binary_v3(result, count, a, b, &f) };
         *result.validity_mut() = validity;
         return;
     }
-    fill_binary(out, a, b, &f);
+    fill_binary(result, count, a, b, &f);
     *result.validity_mut() = validity;
 }
 
@@ -369,32 +336,32 @@ enum Operand<'a, T> {
     Same(T),
 }
 
-/// `out[i] = f(a[i], b[i])`, in a loop the compiler vectorizes; one of the two has rows.
+/// `result[i] = f(a[i], b[i])` of `count` rows, in a loop the compiler vectorizes; one of the two has rows, `count`
+/// of them.
 #[inline(always)]
 fn fill_binary<A: NativeType, B: NativeType, R: NativeType>(
-    out: &mut [R],
+    result: &mut Vector,
+    count: usize,
     a: Operand<'_, A>,
     b: Operand<'_, B>,
     f: &impl Fn(A, B) -> R,
 ) {
-    match (a, b) {
+    let filled: Result<(), Infallible> = result.overwrite(count, |slots| match (a, b) {
         (Operand::Rows(a), Operand::Rows(b)) => {
-            for ((slot, &x), &y) in out.iter_mut().zip(a).zip(b) {
-                *slot = f(x, y);
-            }
+            let (a, b) = (&a[..count], &b[..count]);
+            slots.put(count, |i| Ok(f(a[i], b[i])))
         }
         (Operand::Rows(a), Operand::Same(y)) => {
-            for (slot, &x) in out.iter_mut().zip(a) {
-                *slot = f(x, y);
-            }
+            let a = &a[..count];
+            slots.put(count, |i| Ok(f(a[i], y)))
         }
         (Operand::Same(x), Operand::Rows(b)) => {
-            for (slot, &y) in out.iter_mut().zip(b) {
-                *slot = f(x, y);
-            }
+            let b = &b[..count];
+            slots.put(count, |i| Ok(f(x, b[i])))
         }
-        (Operand::Same(x), Operand::Same(y)) => out.fill(f(x, y)),
-    }
+        (Operand::Same(x), Operand::Same(y)) => slots.put(count, |_| Ok(f(x, y))),
+    });
+    let Ok(()) = filled;
 }
 
 /// [`fill_binary`] compiled for x86-64-v3: the x86 builds are for any x86-64, whose SSE2 multiplies no 64-bit lanes
@@ -402,12 +369,13 @@ fn fill_binary<A: NativeType, B: NativeType, R: NativeType>(
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2,bmi1,bmi2,fma,f16c,lzcnt,movbe,popcnt")]
 fn fill_binary_v3<A: NativeType, B: NativeType, R: NativeType>(
-    out: &mut [R],
+    result: &mut Vector,
+    count: usize,
     a: Operand<'_, A>,
     b: Operand<'_, B>,
     f: &impl Fn(A, B) -> R,
 ) {
-    fill_binary(out, a, b, f);
+    fill_binary(result, count, a, b, f);
 }
 
 pub fn binary_fallible<A: NativeType, B: NativeType, R: NativeType>(
@@ -431,16 +399,13 @@ pub fn unary_str<R: NativeType>(input: &Vector, result: &mut Vector, count: usiz
         result.prepare_flat(count);
     }
     let mut nulls = Vec::new();
-    {
-        let out = result.data_mut::<R>();
-        for (i, slot) in out.iter_mut().enumerate().take(rows) {
-            if u.is_valid(i) {
-                *slot = f(u.str_at(i));
-            } else {
-                nulls.push(i);
-            }
-        }
-    }
+    let put: Result<(), Infallible> = result.overwrite(rows, |slots| {
+        slots.put(rows, |i| {
+            let value = u.is_valid(i).then(|| f(u.str_at(i)));
+            Ok(or_null(value, i, &mut nulls))
+        })
+    });
+    let Ok(()) = put;
     nulls.into_iter().for_each(|i| result.set_null(i, true));
 }
 
@@ -479,20 +444,19 @@ pub fn unary_short_str<R: NativeType>(
     }
     let strings = u.data::<StringT>();
     let mut nulls = Vec::new();
-    {
-        let out = result.data_mut::<R>();
-        for (i, slot) in out.iter_mut().enumerate().take(rows) {
-            if !u.is_valid(i) {
-                nulls.push(i);
-                continue;
-            }
-            let string = &strings[u.sel.get(i)];
-            *slot = match string.inlined_words() {
-                Some((low, high)) => short(low, high, string.len()),
-                None => long(u.str_at(i)),
-            };
-        }
-    }
+    let put: Result<(), Infallible> = result.overwrite(rows, |slots| {
+        slots.put(rows, |i| {
+            let value = u.is_valid(i).then(|| {
+                let string = &strings[u.sel.get(i)];
+                match string.inlined_words() {
+                    Some((low, high)) => short(low, high, string.len()),
+                    None => long(u.str_at(i)),
+                }
+            });
+            Ok(or_null(value, i, &mut nulls))
+        })
+    });
+    let Ok(()) = put;
     nulls.into_iter().for_each(|i| result.set_null(i, true));
 }
 

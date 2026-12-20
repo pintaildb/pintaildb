@@ -23,6 +23,20 @@
   from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
   use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
   users who should not have its keys, replace the keys.
+- Security, in 0.1.0 to 0.1.3: preparing a statement read the columns of the files it names with the settings and
+  credentials of whatever statement had run last on the same thread, also one of another database. So a user could learn
+  whether a file that only another database's secrets may read exists, and the names and types of its columns; of a CSV
+  file without a header that can be its first line. Running the statement used the user's own access, and gave no rows.
+  Affected are servers with `external_access = true` (not the default) whose connections have secrets or keys of their
+  own, and applications that prepare statements of several databases, or with different credentials, on one thread:
+  upgrade them. Until then, set `external_access = false` on such a server. A prepared statement now uses its own
+  connection's settings and credentials. Preparing `SELECT * FROM 's3://...'` also no longer fails now and then on a
+  busy server.
+- A statement that can't be prepared and returns rows, sent over Postgres' extended protocol as most drivers do, now
+  fails with the reason. Before, the client got rows without their columns ("DataRow field count does not match the
+  number of columns"). Such an error, also of a statement with parameters, now aborts an open transaction as Postgres
+  does, so a `COMMIT` after it keeps nothing, and it counts in `/metrics` and the audit log. A text with nothing but a
+  comment is an empty query.
 - Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
   than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
   need no keys: they read S3 with URLs that the server makes for each object. On a
@@ -169,6 +183,14 @@
 
 ### Performance
 
+- Every part of a DATE column (`week`, `dayofweek`, `epoch`, `date_part('isoyear', d)`, ...), `last_day`, `monthname` and
+  `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
+  they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of
+  `l_shipdate`, at 8 threads on an M1 Pro: `week` 450 to 148 ms, `dayofweek` 374 to 69 ms, `epoch` 472 to 205 ms,
+  `last_day` 370 to 104 ms, `monthname` 743 to 81 ms, `date_diff` in days 1189 to 179 ms (phase 858).
+- Queries clear less memory that they then write over: the results of arithmetic, number casts and packed text keys, the
+  rows of a GROUP BY's table and long texts go into memory as it is. TPC-DS Q4 at SF1 takes about 3% less time on
+  8 threads, Q78 about 2%.
 - Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
   for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
   takes less time (phase 857).
@@ -728,6 +750,16 @@
 
 ### Fixes
 
+- **Wrong results:** `min` and `max` of a text column, without `GROUP BY`, gave a cut-off text when the table was in a
+  database file and had texts longer than 12 bytes: `max` of `Clerk#000001000` gave `Clerk#000002`. This happened after a
+  checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
+  affected, nor `min` and `max` with `GROUP BY`, and the files are not damaged: the same query gives the right text now
+  (phase 864).
+- `epoch`, `date_sub` and `date_diff` of dates beyond the range of timestamps (about the years 290309 BC to 294247)
+  gave wrong numbers. `epoch` and `date_diff` in hours, minutes and seconds are now exact, and the rest is an error, as in
+  C++ (phase 858).
+- With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
+  that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
 - Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
   `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there

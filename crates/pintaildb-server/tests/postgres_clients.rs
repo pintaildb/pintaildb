@@ -253,6 +253,55 @@ async fn an_error_reports_its_sqlstate_and_stops_the_statements_after_it() {
     assert_eq!(simple_rows(&client, "SELECT 1 + 1").await, [[Some("2".to_string())]]);
 }
 
+/// A statement that returns rows and can't be prepared fails with the error of preparing it: run all the same, it would
+/// send rows whose columns the client was not told.
+#[tokio::test]
+async fn a_statement_that_cannot_be_prepared_fails_with_its_error() {
+    let (server, address) = start_server(test_config()).await;
+    let client = connect(address).await;
+    let count = "SELECT count(*) FROM t";
+    let one = [[Some("1".to_string())]];
+    client.simple_query("PREPARE p AS SELECT 1").await.unwrap();
+    for (sql, part) in [
+        ("SELECT 1; SELECT 2", "multiple statements"),
+        ("EXECUTE p", "EXECUTE"),
+        ("SELECT * FROM missing", "missing"),
+        ("SELEC 1", "SELEC"),
+    ] {
+        let error = client.query(sql, &[]).await.unwrap_err();
+        let message = error
+            .as_db_error()
+            .unwrap_or_else(|| panic!("{sql}: {error:?}"))
+            .message();
+        assert!(message.contains(part), "{sql}: {message}");
+    }
+    assert_eq!(
+        sample(&server.render_metrics(), "pintaildb_queries_total{outcome=\"error\"}"),
+        4.0
+    );
+    // several statements that return no rows run, and a comment is an empty query
+    client
+        .execute("CREATE TABLE t (i INTEGER); INSERT INTO t VALUES (1)", &[])
+        .await
+        .unwrap();
+    assert_eq!(simple_rows(&client, count).await, one);
+    assert!(client.query("-- ping", &[]).await.unwrap().is_empty());
+
+    // the error aborts the transaction, so its COMMIT keeps nothing; with parameters too
+    let failing: [(&str, &[&(dyn tokio_postgres::types::ToSql + Sync)]); 2] = [
+        ("SELECT * FROM missing", &[]),
+        ("SELECT * FROM missing WHERE i = $1", &[&1i32]),
+    ];
+    for (sql, parameters) in failing {
+        client.simple_query("BEGIN; INSERT INTO t VALUES (2)").await.unwrap();
+        let error = client.query(sql, parameters).await.unwrap_err();
+        assert_eq!(sqlstate(&error), "42P01", "{sql}");
+        assert!(client.simple_query("SELECT 1").await.is_err(), "{sql}");
+        client.simple_query("COMMIT").await.unwrap();
+        assert_eq!(simple_rows(&client, count).await, one, "{sql}");
+    }
+}
+
 #[tokio::test]
 async fn prepared_statements_bind_parameters_and_return_binary_values() {
     let address = start().await;
@@ -485,7 +534,10 @@ async fn listed_folders_are_read_with_the_servers_keys() {
         for path in ["open/t.csv", "open/*.csv"] {
             let sql = format!("SELECT sum(i) FROM 's3://bucket/{path}'");
             assert_eq!(simple_rows(&client, &sql).await, [[Some("3".to_string())]]);
-            client.query(&sql, &[]).await.unwrap();
+            // the extended protocol, whose statement is prepared on another thread than the last one ran on
+            let held = hold_queries().await;
+            assert_eq!(client.query(&sql, &[]).await.unwrap().len(), 1);
+            drop(held);
         }
         // writes, other objects, local files and other databases
         let other = connect_as(address, "alice", PASSWORD, "hr").await.unwrap();

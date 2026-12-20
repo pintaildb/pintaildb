@@ -3,18 +3,24 @@
 use crate::types::{NativeType, StringHeap, StringT};
 use parking_lot::Mutex;
 use std::fmt;
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 // `DataBuffer` relies on u128 words being 16-byte aligned.
 const _: () = assert!(align_of::<u128>() == 16);
 
+/// What a zeroed buffer that nothing has written yet reads: the widest values of a standard vector.
+static ZEROS: [u128; 2048] = [0; 2048];
+
 /// Zero-initialized storage for a flat vector's values, aligned to 16 bytes so it can be viewed
-/// as a slice of any [`NativeType`]. Its words may be those of a larger buffer it is a [`Self::range`] of, read where
+/// as a slice of any [`NativeType`]. It takes memory when it is first written, so that values which fill it
+/// ([`Self::overwrite`]) are written into new memory that nothing zeroed before them. Its words may be those of a larger buffer it is a [`Self::range`] of, read where
 /// they are: they are copied, its own only, before anything writes to them.
 pub(crate) struct DataBuffer {
     words: Words,
     /// the first word of the bytes, every slice of them is made from: the `as_mut_ptr` of [`Words::Own`]'s vector,
-    /// taken again whenever the vector is made or moves, or a word of the [`Words::Of`] buffer's
+    /// taken again whenever the vector is made or moves, a word of the [`Words::Of`] buffer's, or [`ZEROS`], which
+    /// nothing writes
     start: *mut u128,
     bytes: usize,
 }
@@ -23,11 +29,14 @@ pub(crate) struct DataBuffer {
 enum Words {
     /// its own, `bytes.div_ceil(16)` of them at least
     Own(Vec<u128>),
+    /// none yet: it reads as zeros, those of [`ZEROS`], which has at least its bytes
+    Zeros,
     /// those of a buffer with its own words, which nothing writes while this one holds it, from the word given on
     Of(Arc<DataBuffer>, usize),
 }
 
-// SAFETY: `start` points into the vector the buffer owns, or into the words of the `Arc<DataBuffer>` it holds, which
+// SAFETY: `start` points into the vector the buffer owns, into `ZEROS`, which is never written (`as_mut_slice` gives
+// the buffer words of its own first), or into the words of the `Arc<DataBuffer>` it holds, which
 // nothing writes while it is shared (writing takes `&mut`, which `Arc::make_mut` gets only by copying a shared
 // buffer); so the buffer is as safe to send and share as the `Vec<u128>` and `Arc<DataBuffer>` it holds.
 unsafe impl Send for DataBuffer {}
@@ -38,6 +47,7 @@ impl Clone for DataBuffer {
     fn clone(&self) -> Self {
         match &self.words {
             Words::Own(words) => Self::own(words.clone(), self.bytes),
+            Words::Zeros => Self::zeroed(self.bytes),
             Words::Of(whole, first) => Self {
                 words: Words::Of(Arc::clone(whole), *first),
                 start: self.start,
@@ -71,7 +81,51 @@ impl DataBuffer {
     }
 
     pub(crate) fn zeroed(bytes: usize) -> Self {
-        Self::own(vec![0; bytes.div_ceil(16)], bytes)
+        if bytes == 0 || bytes > size_of_val(&ZEROS) {
+            return Self::own(vec![0; bytes.div_ceil(16)], bytes);
+        }
+        Self {
+            words: Words::Zeros,
+            start: ZEROS.as_ptr().cast_mut(),
+            bytes,
+        }
+    }
+
+    /// Writes the first `count` values of `T`, those `write` puts into the [`Slots`] it is given, in order. Where it
+    /// puts fewer, or fails, the values it left out are as they were; memory is zeroed for those only.
+    #[inline(always)]
+    pub(crate) fn overwrite<T: NativeType, E>(
+        &mut self,
+        count: usize,
+        write: impl FnOnce(&mut Slots<'_, T>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let fits = self.bytes / size_of::<T>();
+        assert!(count <= fits, "{count} values in a buffer for {fits}");
+        if !matches!(self.words, Words::Zeros) {
+            let values = &mut self.as_mut_slice::<T>()[..count];
+            // SAFETY: a `MaybeUninit<T>` has the layout of a `T`, and `Slots` only ever writes values to them, so the
+            // buffer's words stay initialized.
+            let values = unsafe { &mut *(std::ptr::from_mut(values) as *mut [MaybeUninit<T>]) };
+            return write(&mut Slots { values, put: 0 });
+        }
+        let len = self.bytes.div_ceil(16);
+        let mut words: Vec<u128> = Vec::with_capacity(len);
+        let out = words.spare_capacity_mut().as_mut_ptr();
+        // SAFETY: the capacity is `len` words, 16-byte aligned, which hold `self.bytes` bytes and so `count` values of
+        // `T`, whose alignment is 16 at most (`NativeType`); nothing else refers to them while the slice does.
+        let values = unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<T>>(), count) };
+        let mut slots = Slots { values, put: 0 };
+        // (on an error the new memory goes, and the buffer reads as zeros still)
+        write(&mut slots)?;
+        let written = slots.put * size_of::<T>();
+        // SAFETY: `written <= self.bytes <= len * 16`: the bytes zeroed are within the capacity. With them all `len`
+        // words are initialized, the bytes before them being those of the values that were put.
+        unsafe {
+            std::ptr::write_bytes(out.cast::<u8>().add(written), 0, len * 16 - written);
+            words.set_len(len);
+        }
+        *self = Self::own(words, self.bytes);
+        Ok(())
     }
 
     /// `count` values of `T`, value `i` being `value(i)`, written into new memory without zeroing it first: of a
@@ -116,9 +170,11 @@ impl DataBuffer {
     }
 
     /// Makes the words this buffer's own: those of a range copied, with the bytes of the last one past the values
-    /// zero, as every other buffer's.
+    /// zero, as every other buffer's; new ones, zeroed, if it has none yet.
     fn unshare(&mut self) {
-        if let Words::Of(..) = self.words {
+        if let Words::Zeros = self.words {
+            *self = Self::own(vec![0; self.bytes.div_ceil(16)], self.bytes);
+        } else if let Words::Of(..) = self.words {
             let mut words = self.as_slice::<u128>().to_vec();
             let tail = self.bytes % 16;
             if tail != 0 {
@@ -138,7 +194,7 @@ impl DataBuffer {
             return None;
         }
         let (whole, first) = match &this.words {
-            Words::Own(_) => (Arc::clone(this), from / 16),
+            Words::Own(_) | Words::Zeros => (Arc::clone(this), from / 16),
             Words::Of(whole, first) => (Arc::clone(whole), first + from / 16),
         };
         // SAFETY: the word `first` is within the whole buffer's words: `from + bytes` bytes are within `this`, whose
@@ -226,6 +282,10 @@ impl DataBuffer {
     /// Grows to `bytes`, zero-filling the new space.
     pub(crate) fn grow(&mut self, bytes: usize) {
         if bytes > self.bytes {
+            if let Words::Zeros = self.words {
+                *self = Self::zeroed(bytes);
+                return;
+            }
             self.unshare();
             if let Words::Own(words) = &mut self.words {
                 words.resize(bytes.div_ceil(16), 0);
@@ -233,6 +293,26 @@ impl DataBuffer {
             }
             self.bytes = bytes;
         }
+    }
+}
+
+/// The places of the values [`DataBuffer::overwrite`] writes, filled one after another: what they held is not read,
+/// as it may be memory that was never written.
+pub(crate) struct Slots<'a, T> {
+    values: &'a mut [MaybeUninit<T>],
+    /// how many have their value
+    put: usize,
+}
+
+impl<T: NativeType> Slots<'_, T> {
+    /// Puts the next `count` values, value `i` of them being `value(i)`. After an error none of them counts as put.
+    #[inline(always)]
+    pub(crate) fn put<E>(&mut self, count: usize, mut value: impl FnMut(usize) -> Result<T, E>) -> Result<(), E> {
+        for (i, slot) in self.values[self.put..][..count].iter_mut().enumerate() {
+            slot.write(value(i)?);
+        }
+        self.put += count;
+        Ok(())
     }
 }
 
@@ -323,6 +403,46 @@ mod tests {
         }
         let wide = DataBuffer::from_fn::<u128>(3, |i| u128::MAX - i as u128);
         assert_eq!(wide.as_slice::<u128>(), &[u128::MAX, u128::MAX - 1, u128::MAX - 2]);
+    }
+
+    /// A zeroed buffer has no memory of its own until it is written, reads as zeros until then, and what is put into it
+    /// is followed by zeros, or by the values that were there.
+    #[test]
+    fn a_zeroed_buffer_takes_memory_when_written() {
+        let zeros = DataBuffer::zeroed(10 * 4);
+        assert!(std::ptr::eq(zeros.start, super::ZEROS.as_ptr()));
+        assert_eq!(zeros.as_slice::<i32>(), &[0; 10]);
+        let mut written = zeros.clone();
+        written.as_mut_slice::<i32>()[9] = 7;
+        assert_eq!(written.as_slice::<i32>()[8..], [0, 7]);
+        assert_eq!(zeros.as_slice::<i32>(), &[0; 10]);
+        let put = |buffer: &mut DataBuffer, fails: bool| {
+            buffer.overwrite::<i32, ()>(5, |slots| {
+                slots.put(2, |i| Ok(i as i32 + 1))?;
+                slots.put(1, |_| if fails { Err(()) } else { Ok(3) })
+            })
+        };
+        let mut filled = zeros.clone();
+        assert_eq!(put(&mut filled, true), Err(()));
+        assert_eq!(filled.as_slice::<i32>(), &[0; 10]);
+        assert_eq!(put(&mut filled, false), Ok(()));
+        assert_eq!(filled.as_slice::<i32>(), &[1, 2, 3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(put(&mut written, false), Ok(()));
+        assert_eq!(written.as_slice::<i32>(), &[1, 2, 3, 0, 0, 0, 0, 0, 0, 7]);
+        // grown, appended to and read in part
+        let mut grown = zeros.clone();
+        grown.grow(12 * 4);
+        assert_eq!(grown.as_slice::<i32>(), &[0; 12]);
+        grown.append_slice::<i32>(&[5]);
+        assert_eq!(grown.as_slice::<i32>()[10..], [0, 0, 5]);
+        let mut part = DataBuffer::range(&Arc::new(zeros), 16, 8).expect("a range that starts a word");
+        part.as_mut_slice::<i32>()[1] = 4;
+        assert_eq!(part.as_slice::<i32>(), &[0, 4]);
+        // more than there are zeros to share
+        let mut large = DataBuffer::zeroed(size_of_val(&super::ZEROS) + 4);
+        assert!(large.as_slice::<i32>().iter().all(|&v| v == 0));
+        assert_eq!(put(&mut large, false), Ok(()));
+        assert_eq!(large.as_slice::<i32>()[..4], [1, 2, 3, 0]);
     }
 
     /// A range reads its buffer's words where they are until it is written, and then neither sees the other's writes;

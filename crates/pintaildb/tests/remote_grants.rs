@@ -252,3 +252,75 @@ fn a_database_without_other_files_reads_the_granted_ones() {
         );
     }
 }
+
+/// Preparing reads the header of the file with the files of the connection, whatever ran on the thread before: a server
+/// prepares on any thread of a pool.
+#[test]
+fn preparing_reads_with_the_connections_own_files_on_any_thread() {
+    const READ: &str = "SELECT * FROM 's3://bucket/open/1.csv'";
+    let store = store();
+    let (_database, mut allowed) = granted(&store);
+    let other = Database::open_in_memory().unwrap();
+    let mut refused = other.connect().unwrap();
+    refused
+        .query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'eu-west-1'",
+            store.port
+        ))
+        .unwrap();
+    std::thread::spawn(move || {
+        // a thread no statement ran on
+        let prepared = allowed.prepare(READ).unwrap();
+        assert_eq!(prepared.result_columns().unwrap().0, ["i"]);
+        // one that ran a statement of a database with the grant
+        assert_eq!(text(&mut allowed, &format!("SELECT sum(i) FROM ({READ})")), "3");
+        let error = refused.prepare(READ).expect_err("prepared with another's keys");
+        assert!(error.to_string().contains("403"), "{error}");
+        // and one that ran a statement of a database without it
+        refused.query("SELECT 1").unwrap();
+        allowed.prepare(READ).unwrap();
+    })
+    .join()
+    .unwrap();
+}
+
+/// Preparing has nothing of the credentials of a database whose statement ran last on the thread: the names and types of
+/// a file's columns, or the first line of a file without a header, would tell what is in it.
+#[test]
+fn preparing_takes_no_secret_of_the_database_that_ran_last_on_the_thread() {
+    let store = store();
+    store.put("bucket/people.csv", b"alice,hidden\nbob,kept\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut owner = database.connect().unwrap();
+    owner
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET '{KEY}', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', URL_STYLE 'path', USE_SSL false)",
+            store.port
+        ))
+        .unwrap();
+    let other = Database::open_in_memory().unwrap();
+    let mut client = other.connect().unwrap();
+    client
+        .query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'eu-west-1'",
+            store.port
+        ))
+        .unwrap();
+    let mut told = Vec::new();
+    for path in ["s3://bucket/4.csv", "s3://bucket/people.csv"] {
+        let sql = format!("SELECT * FROM '{path}'");
+        owner.query(&sql).unwrap();
+        match client.prepare(&sql) {
+            Ok(prepared) => {
+                let columns = format!("{:?}", prepared.result_columns());
+                let rows = client.execute(&prepared, &[]).map(|result| result.row_count());
+                told.push(format!("{path}: columns {columns}, running it {rows:?}"));
+            }
+            Err(error) => assert!(error.to_string().contains("403"), "{path}: {error}"),
+        }
+    }
+    assert!(told.is_empty(), "prepared with another database's secret: {told:#?}");
+}
