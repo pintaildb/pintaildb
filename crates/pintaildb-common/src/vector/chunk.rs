@@ -28,6 +28,19 @@ impl DataChunk {
         }
     }
 
+    /// An empty chunk to copy up to [`STANDARD_VECTOR_SIZE`] rows into from the first on, each column at its end: its
+    /// vectors have the room, not zeroed, and hold the rows copied only ([`Vector::with_room`]).
+    pub fn with_room(types: &[LogicalType]) -> Self {
+        Self {
+            columns: types
+                .iter()
+                .map(|t| Vector::with_room(t.clone(), STANDARD_VECTOR_SIZE))
+                .collect(),
+            count: 0,
+            capacity: STANDARD_VECTOR_SIZE,
+        }
+    }
+
     /// A chunk over existing vectors holding `count` rows.
     pub fn from_columns(columns: Vec<Vector>, count: usize) -> Self {
         Self {
