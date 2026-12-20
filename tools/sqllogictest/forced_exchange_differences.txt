@@ -29,6 +29,6 @@ test/sql/pragma/profiling/test_profiling_bytes_scanned.test
 # which the optimizer reads once, still counts once
 test/sql/pragma/profiling/test_profiling_bytes_scanned_csv.test
 test/sql/pragma/profiling/test_profiling_bytes_scanned_json.test
-# counts the READ entries a scan leaves in the FileSystem log: the threads that run fragments don't have the statement's
-# logger, so the reads of a split scan are not logged (its rows are right)
+# counts the reads of a Parquet file's bloom filters in the FileSystem log, where one is expected: each of the three
+# parts of the split scan reads those of its own row groups
 test/sql/copy/parquet/bloom_filter_coalesced_reads.test

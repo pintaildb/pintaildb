@@ -562,6 +562,48 @@ fn a_query_that_stops_reading_stops_the_fragments() {
     });
 }
 
+/// The parts of a split scan log what they read of its file where the statement logs, in this process and on workers in
+/// it.
+#[test]
+fn the_reads_of_a_split_scan_are_logged() {
+    use pintaildb_core::execution::exchange::workers::Workers;
+    use std::sync::Arc;
+    let file = std::env::temp_dir().join(format!("pintaildb-logged-scan-{}.parquet", std::process::id()));
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query(FILL).unwrap();
+    connection
+        .query(&format!("COPY t TO '{}' (ROW_GROUP_SIZE 20000)", file.display()))
+        .unwrap();
+    connection.query("SET enable_external_file_cache = false").unwrap();
+    let sql = format!("SELECT size, sum(supplier) FROM '{}' GROUP BY size", file.display());
+    let mut logged = |partitions: Option<usize>, workers: Option<Arc<dyn Workers>>| -> u64 {
+        connection.query("CALL truncate_pintaildb_logs()").unwrap();
+        connection.query("CALL enable_logging('FileSystem')").unwrap();
+        connection.set_workers(workers);
+        with_forced_partitions(partitions, || connection.query(&sql)).unwrap();
+        connection.set_workers(None);
+        connection.query("CALL disable_logging()").unwrap();
+        let bytes = rows(
+            &mut connection,
+            "SELECT coalesce(sum(bytes), 0)::BIGINT FROM pintaildb_logs_parsed('FileSystem') WHERE op = 'READ'",
+        );
+        bytes[0][0].parse().unwrap()
+    };
+    // at least the two columns, however the reads of the parts are put together
+    let whole = logged(None, None);
+    assert!(whole > 200_000, "{whole} bytes logged of the scan as it is");
+    let workers: Arc<dyn Workers> = Arc::new(database.local_workers(2, 2));
+    for (name, workers) in [("fragments", None), ("workers", Some(workers))] {
+        let read = logged(Some(3), workers);
+        assert!(
+            read * 10 >= whole * 9,
+            "{name}: {read} bytes logged, {whole} without exchanges"
+        );
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
 /// A gather in the middle of the plan is an exchange as well, whose reader may end before it has read every row: the
 /// fragments that write it must not wait for it, whose exchange holds far less than they give.
 #[test]

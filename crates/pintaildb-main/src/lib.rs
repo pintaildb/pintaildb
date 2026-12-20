@@ -2956,6 +2956,23 @@ impl ClientContext {
         self.statement_files_with(Arc::new(self.file_opener()))
     }
 
+    /// [`Self::statement_files`] for work that starts now, with the settings the database's file system keeps itself
+    /// brought up to date.
+    fn start_files(&self) -> pintaildb_core::execution::file_system::StatementFiles {
+        // `VirtualFileSystem::SetDisabledFileSystems`: the setting only ever grows, so this takes what it says now
+        self.db.file_system.set_disabled(
+            self.setting_text("disabled_filesystems")
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(str::to_string),
+        );
+        // what the file systems route by (`s3_url_scheme_aliases`), as the database's settings say now
+        let opener = Arc::new(self.file_opener());
+        pintaildb_common::file_system::FileSystem::apply_settings(&*self.db.file_system, &*opener);
+        // with `FileSystem::GetHomeDirectory` and `file_search_path` of this connection
+        self.statement_files_with(opener)
+    }
+
     /// The database's file system with `opener`, and this connection's `home_directory` and `file_search_path`.
     fn statement_files_with(
         &self,
@@ -4544,7 +4561,7 @@ impl ClientContext {
         let _casts = pintaildb_core::function::cast_rules::RegisteredCastsGuard::set(&self.home.user_functions);
         // binds names as running the statement does: with the schemas `USE` and `SET schema` give
         let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
-        self.prepare_statement(statements.remove(0))
+        self.prepare_with_files(statements.remove(0))
     }
 
     /// [`Self::prepare`] for a statement already parsed (or built). Binding it gives the names and types of its
@@ -4554,7 +4571,25 @@ impl ClientContext {
         self.last_profile = None;
         let _casts = pintaildb_core::function::cast_rules::RegisteredCastsGuard::set(&self.home.user_functions);
         let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
-        self.prepare_statement(statement)
+        self.prepare_with_files(statement)
+    }
+
+    /// [`Self::prepare_statement`] outside of a statement: binding reads the headers of the files the statement names,
+    /// with this connection's files. The thread may have none, or still have those of another connection, which may
+    /// read what this one may not.
+    fn prepare_with_files(&mut self, statement: Statement) -> Result<Arc<PreparedStatementData>> {
+        let files = self.start_files();
+        pintaildb_core::execution::file_system::with_file_system(Some(files), || self.prepare_statement(statement))
+    }
+
+    /// What [`Self::query`] does with the `error` of a statement of `sql`, for a caller that runs no statement after
+    /// `error` (preparing it failed, say): an open transaction is aborted, unless its policy spares such errors, and
+    /// the error it gives back shows the place in `sql`.
+    pub fn fail_statement(&mut self, error: &Error, sql: &str) -> Error {
+        if let Some(transaction) = &mut self.transaction {
+            transaction.apply_invalidation_policy(error.kind);
+        }
+        self.process_error(error, sql)
     }
 
     fn prepare_statement(&mut self, statement: Statement) -> Result<Arc<PreparedStatementData>> {
@@ -4720,7 +4755,8 @@ impl ClientContext {
         let mut binder = Binder::with_options(&catalog, self.bind_options());
         binder.session = Some(self.session_values());
         let names = binder.extract_table_names(qualified);
-        binder.bind(statement)?;
+        // binding reads files, as in `prepare_with_files`
+        pintaildb_core::execution::file_system::with_file_system(Some(self.start_files()), || binder.bind(statement))?;
         Ok(names.names())
     }
 
@@ -5418,18 +5454,7 @@ impl ClientContext {
     }
 
     fn run_statement_inner(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
-        // `VirtualFileSystem::SetDisabledFileSystems`: the setting only ever grows, so this takes what it says now
-        self.db.file_system.set_disabled(
-            self.setting_text("disabled_filesystems")
-                .split(',')
-                .filter(|name| !name.is_empty())
-                .map(str::to_string),
-        );
-        // what the file systems route by (`s3_url_scheme_aliases`), as the database's settings say now
-        let opener = Arc::new(self.file_opener());
-        pintaildb_common::file_system::FileSystem::apply_settings(&*self.db.file_system, &*opener);
-        // with `FileSystem::GetHomeDirectory` and `file_search_path` of this connection
-        pintaildb_core::execution::file_system::set_file_system(Some(self.statement_files_with(opener)));
+        pintaildb_core::execution::file_system::set_file_system(Some(self.start_files()));
         // secrets live in the secret manager of the database, not in a catalog
         match statement {
             // a pragma function an extension registered is the statements it gives

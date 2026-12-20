@@ -678,7 +678,8 @@ impl SimpleQueryHandler for Session {
 #[derive(Debug, Clone)]
 pub struct Statement {
     sql: String,
-    /// `None` for a statement that can't be prepared (several statements, say), which runs as a simple query
+    /// `None` for a statement that can't be prepared and returns no rows (several statements, say), which runs as a
+    /// simple query
     prepared: Option<Arc<PreparedStatement>>,
     parameter_types: Vec<Type>,
     columns: Option<(Vec<String>, Vec<LogicalType>)>,
@@ -721,9 +722,10 @@ impl QueryParser for Parser {
             }
         };
         open.close_stream().await;
-        let connection = open.connection.clone();
+        let opened = open.clone();
         let statement = tokio::task::spawn_blocking(move || {
-            let mut connection = lock(&connection);
+            let mut connection = lock(&opened.connection);
+            let started = Instant::now();
             let properties = connection.statement_properties(&sql);
             match connection.prepare(&sql) {
                 Ok(prepared) => {
@@ -736,31 +738,51 @@ impl QueryParser for Parser {
                     let columns = prepared
                         .result_columns()
                         .map(|(names, types)| (names.to_vec(), types.to_vec()));
-                    Ok(Statement {
+                    Ok(Some(Statement {
                         sql,
                         prepared: Some(Arc::new(prepared)),
                         parameter_types,
                         columns,
                         properties,
                         answered: None,
-                    })
+                    }))
                 }
+                // nothing but comments: an empty query
+                Err(_) if connection.parse(&sql).is_ok_and(|statements| statements.is_empty()) => Ok(None),
                 // what can't be prepared runs as a simple query, unless it has parameters to bind
-                Err(error) if sql.contains('$') || sql.contains('?') => Err(error),
-                Err(_) => Ok(Statement {
-                    sql,
-                    prepared: None,
-                    parameter_types: Vec::new(),
-                    columns: None,
-                    properties,
-                    answered: None,
-                }),
+                Err(_)
+                    if properties.is_some_and(|p| p.return_type != StatementReturnType::QueryResult)
+                        && !sql.contains('$')
+                        && !sql.contains('?') =>
+                {
+                    Ok(Some(Statement {
+                        sql,
+                        prepared: None,
+                        parameter_types: Vec::new(),
+                        columns: None,
+                        properties,
+                        answered: None,
+                    }))
+                }
+                // one that returns rows does not run: the client would get them without having been told their columns.
+                // The statement failed, for its transaction, the log and the metrics too
+                Err(error) => {
+                    let error = connection.fail_statement(&error, &sql);
+                    let kind = Some(error.kind);
+                    opened.statements.fetch_add(1, Ordering::Relaxed);
+                    log_statement(&opened.who, &sql, started, 0, kind);
+                    opened
+                        .server
+                        .metrics()
+                        .query(QueryOutcome::of(kind), Some(started.elapsed()));
+                    Err(error)
+                }
             }
         })
         .await
         .map_err(|error| PgWireError::ApiError(Box::new(error)))?
         .map_err(|error| encode::error(&error))?;
-        Ok(Some(statement))
+        Ok(statement)
     }
 
     fn get_parameter_types(&self, statement: &Statement) -> PgWireResult<Vec<Type>> {

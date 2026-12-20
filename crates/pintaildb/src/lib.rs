@@ -441,6 +441,14 @@ impl Connection {
         })
     }
 
+    /// Fails a statement of `sql` that [`Self::prepare`] gave `error` for as [`Self::query`] would have failed it: an
+    /// open transaction is aborted, so that only ROLLBACK runs in it (`default_transaction_invalidation_policy` can spare
+    /// some errors), and the error it gives back shows the place in `sql`. Preparing alone leaves the transaction as it
+    /// was. A server whose clients were told that their statement failed calls this.
+    pub fn fail_statement(&mut self, error: &Error, sql: &str) -> Error {
+        self.context.fail_statement(error, sql)
+    }
+
     /// Parses `sql` into statements as [`Self::query`] would, with this session's parser settings. A statement can be
     /// changed or built from parts, then run with [`Self::query_statement`].
     pub fn parse(&self, sql: &str) -> Result<Vec<ast::Statement>> {
