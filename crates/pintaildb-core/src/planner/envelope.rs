@@ -12,7 +12,7 @@
 //!
 //! An exchange that gathers in the middle of a region (below the one row of a scalar subquery, say) is cut as well: it
 //! is an exchange of one partition, which the one copy of the region reads. Not where what one of them gathers shares
-//! state with the rest of the plan ([`stands_alone`]), such as the rows of a delim join above it: then the regions run
+//! state with the rest of the region ([`stands_alone`]), such as the rows of a delim join above it: then the regions run
 //! them as gathers of their own, which start their fragments when they run, as `execution/exchange/plan.rs` does. So
 //! the fragment around one holds an exchange that is no placeholder and is not written, and stays with the
 //! coordinator, while the workers may run those below it.
@@ -176,12 +176,13 @@ pub fn cut(region: LogicalOperator) -> Cut {
     cut_with(region, gathers)
 }
 
-/// Whether [`cut`] cuts gathers in the middle of `region`: it has some, what each gathers stands alone, and no rows of
-/// the region are shared. A caller may then hold a copy of it, which would count as one more holder of such rows.
+/// Whether [`cut`] cuts gathers in the middle of `region`: it has some, what each gathers stands alone, and the region
+/// makes no rows that its operators share. Those it only reads (of a CTE around it) are there before it starts. A caller
+/// may then hold a copy of the region: that is one more holder of such rows, which others outside of it hold anyway.
 pub fn cuts_gathers(region: &LogicalOperator) -> bool {
     let mut gathers = Vec::new();
     middle_gathers(region, &mut gathers);
-    !gathers.is_empty() && gathers.into_iter().all(stands_alone) && !shares_rows(region)
+    !gathers.is_empty() && gathers.into_iter().all(stands_alone) && only_reads_rows(region)
 }
 
 /// [`cut`], which leaves the gathers in the middle of `region` to the fragments that hold them: for workers that can
@@ -334,21 +335,7 @@ fn middle_gathers<'a>(op: &'a LogicalOperator, gathered: &mut Vec<&'a LogicalOpe
     }
 }
 
-/// Whether operators of the plan `op` share rows: those of a delim join, of a materialized or of a recursive CTE.
-fn shares_rows(op: &LogicalOperator) -> bool {
-    matches!(
-        op.kind,
-        LogicalOperatorKind::CteRef { .. }
-            | LogicalOperatorKind::DelimGet { .. }
-            | LogicalOperatorKind::DelimJoin { .. }
-            | LogicalOperatorKind::MaterializedCte { .. }
-            | LogicalOperatorKind::RecursiveCte { .. }
-            | LogicalOperatorKind::WorkingTable { .. }
-            | LogicalOperatorKind::LateralJoin { .. }
-    ) || op.children.iter().any(shares_rows)
-}
-
-/// Whether the rows of `op`, which shares none ([`shares_rows`]), depend on nothing that the rest of its plan does
+/// Whether the rows of `op`, which makes no shared ones ([`only_reads_rows`]), depend on nothing that the rest of its plan does
 /// while it runs, so that it may start at once, and elsewhere: no scan has a filter that a join or a Top-N above it
 /// sets, and no expression has a subquery, whose plan may.
 fn stands_alone(op: &LogicalOperator) -> bool {
