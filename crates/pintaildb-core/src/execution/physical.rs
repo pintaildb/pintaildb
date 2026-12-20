@@ -406,7 +406,7 @@ struct FileScan {
 /// `PhysicalTableScan` over a table's in-memory rows.
 #[derive(Debug)]
 pub struct PhysicalTableScan {
-    pub table: Arc<TableCatalogEntry>,
+    pub table: super::snapshot::ScannedTable,
     pub column_ids: Vec<usize>,
     /// the positions in `column_ids` that it outputs, without one all of them
     pub projection: Option<Vec<usize>>,
