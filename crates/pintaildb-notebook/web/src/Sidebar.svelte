@@ -19,6 +19,8 @@
     onnew: () => void;
     /** read the folder's notebooks again */
     onrefresh: () => void;
+    /** show the notebooks deleted */
+    ontrash: () => void;
     /** the Markdown headings and named cells, in order; the one in view; going to one */
     outline: OutlineItem[];
     inView: string | null;
@@ -30,7 +32,7 @@
     /** a shared server's connections are its operator's: no section */
     withConnections?: boolean;
   }
-  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, outline, inView, onjump, connections, canUse, onconnections, withConnections = true }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, ontrash, outline, inView, onjump, connections, canUse, onconnections, withConnections = true }: Props = $props();
   let panel = $state<Connections>();
 
   const FOLDED = 'pintaildb-notebook-folded';
@@ -107,6 +109,7 @@
             {#if !untitled}<li class="empty">No notebooks here yet.</li>{/if}
           {/each}
         </ul>
+        <button class="trash" type="button" onclick={ontrash}>Trash</button>
       </div>
     {/if}
   </section>
@@ -183,6 +186,9 @@
   /* a long name still leaves the start of its folder in view */
   .nb .folder:not(:empty) { min-width: 4.5em; }
   .nb .age { flex: none; color: var(--mute); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .trash { border: 0; background: none; color: var(--mute); font: 13px Inter, system-ui, sans-serif; padding: 4px 8px; border-radius: 6px; cursor: pointer; }
+  .trash:hover { color: var(--ink); background: var(--active); }
+  .trash:focus-visible { outline: 2px solid var(--kw); }
   .empty { color: var(--mute); font-size: 13px; padding: 4px 8px; }
   .outline button { padding-top: 4px; padding-bottom: 4px; font-size: 13.5px; }
   .outline .top { font-weight: 600; }

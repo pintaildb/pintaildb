@@ -733,6 +733,33 @@ how many cells differ. If the file was deleted, you can save it again or close i
 A save that fails (because the notebook server stopped, say) is tried again, with a banner, and your edits are kept in
 the browser meanwhile. The page asks before you leave a notebook, or close the tab, with edits that aren't saved.
 
+### Earlier versions
+
+Edits are saved as you type, so the notebook keeps earlier versions to go back to. **History…** in the **⋯** menu
+lists them by time, and shows what changed since the one you pick, cell by cell. **Restore this version** makes the
+notebook what it was then. The notebook as it is now is kept as a version first, so you can undo a restore the same
+way.
+
+A save keeps the version it replaces when:
+
+- the last one kept is 5 minutes older, or the notebook was left alone for 5 minutes;
+- the save drops a cell with text in it;
+- someone else changed the file, and you chose to save over it.
+
+All versions of the last day are kept, then the last one of each day, 200 at most for a notebook. They don't include
+[saved results](#saved-results). The Untitled notebook has none: save it to a file to have them.
+
+### Deleted notebooks
+
+**Delete…** moves the notebook to the trash, and the message that says so has an **Undo**. **Trash**, under the list
+of notebooks, shows what was deleted. **Restore** puts a notebook back with its earlier versions, under a free name
+when another notebook has its name now. **Delete forever** removes it at once. After 30 days that happens by itself,
+when the trash is opened or another notebook is deleted.
+
+Versions and trash are files in `.pintaildb-notebook`, a hidden folder in the notebook folder. So they go where the
+folder goes, and whoever can read the folder can read them, also a text you have since taken out of a notebook. Git
+leaves the folder alone. To remove all versions and deleted notebooks, delete it.
+
 ### Notebooks in git
 
 A saved notebook is laid out to diff well: each cell's source is a list of its lines, the keys come in the same order
@@ -825,7 +852,7 @@ notebooks you trust, as you would run only SQL scripts you trust.
 `pintaildb-server` serves the notebook to its users when its configuration has a `[notebook]` section (see
 [the server's notebook](server.md#the-notebook)). Each person logs in with their server user and password, or through
 the single sign-on proxy in front of the server, and gets a kernel of their own on a database they may open. The
-notebooks are one folder everyone shares. The status bar shows who is logged in, **Change database**, and **Log out**.
+notebooks are one folder everyone shares, and so are their [earlier versions](#earlier-versions) and the trash. The status bar shows who is logged in, **Change database**, and **Log out**.
 What differs from the notebook on your own machine:
 
 - the database's limits and file sandbox apply: without the server's `external_access = true`, exports to a file and

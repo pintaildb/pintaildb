@@ -13,6 +13,8 @@
     listNotebooks,
     readNotebook,
     renameNotebook,
+    restoreTrashed,
+    restoreVersion,
     saveNotebook,
     setInputs,
     stopServer,
@@ -31,6 +33,8 @@
   import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
   import FindBar from './FindBar.svelte';
+  import History from './History.svelte';
+  import Trash from './Trash.svelte';
   import CommandPalette, { type Command } from './CommandPalette.svelte';
   import SchemaTree from './SchemaTree.svelte';
   import InputsPanel, { type InputDraft, type PanelInput } from './InputsPanel.svelte';
@@ -59,6 +63,8 @@
     | { kind: 'leave'; error: string }
     | { kind: 'stop'; busy: boolean; error: string }
     | { kind: 'keys' }
+    | { kind: 'trash' }
+    | { kind: 'history'; path: string }
     | { kind: 'schedule'; line: string; error: string }
     | { kind: 'export'; format: 'html' | 'md'; code: boolean; rows: number; runFirst: boolean; busy: boolean; error: string };
 
@@ -801,18 +807,61 @@
     if (inFlight) await inFlight;
     const target = path;
     try {
-      if (version) await deleteNotebook(target, version);
+      const trashed = version ? await deleteNotebook(target, version) : null;
       store.remove(UNSAVED + target);
       if (store.get(LAST, null) === target) store.remove(LAST);
       dialog = null;
       await refreshList();
       openScratch();
-      showToast(`Deleted ${target}.`);
+      if (trashed === null) showToast(`Deleted ${target}.`);
+      else showToast(`Moved ${target} to the trash.`, () => undelete(trashed));
     } catch (e) {
       if (dialog?.kind === 'delete') {
         dialog.error = e instanceof Conflict ? `${target} changed on disk since it was opened; reload it first.` : (e as Error).message;
       }
     }
+  }
+
+  /** Puts a deleted notebook back and opens it. */
+  async function restoreDeleted(id: number) {
+    const back = await restoreTrashed(id);
+    await refreshList();
+    dialog = null;
+    await open(back);
+  }
+
+  async function undelete(id: number) {
+    try {
+      await restoreDeleted(id);
+    } catch (e) {
+      showToast(`Couldn't restore it: ${(e as Error).message}`);
+    }
+  }
+
+  /** The earlier versions of the open notebook, once its edits are in its file: they are compared with that. */
+  async function showHistory() {
+    menuOpen = false;
+    if (!path || !(await canLeave())) return;
+    if (saveState !== 'saved') {
+      // its edits were given up: the cells are the file's again
+      await reload();
+    }
+    if (path) dialog = { kind: 'history', path };
+  }
+
+  async function restoreTo(id: number) {
+    if (!path || !version) return;
+    const target = path;
+    try {
+      await restoreVersion(target, id, version);
+    } catch (e) {
+      throw e instanceof Conflict ? new Error(`${target} changed on disk since it was opened; reload it first.`) : e;
+    }
+    dialog = null;
+    if (await open(target, false)) {
+      showToast(`Restored the version of ${new Date(id).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}.`);
+    }
+    await refreshList();
   }
 
   async function goUntitled() {
@@ -1193,6 +1242,8 @@
       { id: 'export', label: 'Export as a report (HTML or Markdown)…', group: 'Notebook', run: exportDialog },
       { id: 'save-as', label: 'Save as…', group: 'Notebook', run: () => nameDialog('save-as') },
       ...(path ? [{ id: 'rename', label: 'Rename…', group: 'Notebook', run: () => nameDialog('rename') }] : []),
+      ...(path ? [{ id: 'history', label: 'History: earlier versions…', group: 'Notebook', run: showHistory }] : []),
+      { id: 'trash', label: 'Trash: deleted notebooks…', group: 'Notebook', run: () => (dialog = { kind: 'trash' }) },
       ...(path ? [{ id: 'schedule', label: 'Schedule runs…', group: 'Notebook', run: scheduleDialog }] : []),
       ...(path ? [{ id: 'keep-results', label: keepResults ? 'Stop saving results in the file' : 'Save results in the file', group: 'Notebook', run: toggleResults }] : []),
       { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
@@ -1534,6 +1585,7 @@
             </button>
             <button type="button" role="menuitem" onclick={scheduleDialog}>Schedule…{#if schedule}<span class="key">{schedule}</span>{/if}</button>
             <button type="button" role="menuitem" onclick={() => nameDialog('rename')}>Rename…</button>
+            <button type="button" role="menuitem" onclick={showHistory}>History…</button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'delete', error: '' }))}>Delete…</button>
           {/if}
           {#if narrow}
@@ -1605,6 +1657,7 @@
       onopen={(p) => (afterChoice(), open(p))}
       onnew={() => (afterChoice(), nameDialog('new'))}
       onrefresh={refreshList}
+      ontrash={() => (afterChoice(), (dialog = { kind: 'trash' }))}
       {outline}
       {inView}
       onjump={jumpTo}
@@ -1921,7 +1974,7 @@
 {#if dialog}
   <div class="scrim" role="presentation" onclick={(e) => e.target === e.currentTarget && closeDialog()}>
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1" bind:this={dialogEl} onkeydown={trapFocus}>
+    <div class="dialog" class:wide-dialog={dialog.kind === 'history'} role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1" bind:this={dialogEl} onkeydown={trapFocus}>
       {#if dialog.kind === 'keys'}
         <h2 id="dialog-title">Keyboard shortcuts</h2>
         <table>
@@ -1999,9 +2052,13 @@
             <button class="btn pri" type="submit">Schedule</button>
           </div>
         </form>
+      {:else if dialog.kind === 'history'}
+        <History path={dialog.path} onrestore={restoreTo} onclose={closeDialog} />
+      {:else if dialog.kind === 'trash'}
+        <Trash onrestore={restoreDeleted} onclose={closeDialog} />
       {:else if dialog.kind === 'delete'}
         <h2 id="dialog-title">Delete {path}?</h2>
-        <p>The file is removed from the notebook folder. This can't be undone.</p>
+        <p>It moves to the trash, with its earlier versions. You can restore it from there.</p>
         {#if dialog.error}<p class="formerr">{dialog.error}</p>{/if}
         <div class="actions">
           <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
@@ -2085,14 +2142,14 @@
   .save.warn { color: var(--err); }
   .sp { flex: 1; }
   .progress { font-size: 13px; color: var(--mute); white-space: nowrap; }
-  .btn { font: 500 14px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 0 12px; height: 34px; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
-  .btn:hover:not(:disabled) { border-color: var(--ink); }
-  .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn, .dialog :global(.btn) { font: 500 14px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 0 12px; height: 34px; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
+  .btn:hover:not(:disabled), .dialog :global(.btn:hover:not(:disabled)) { border-color: var(--ink); }
+  .btn:disabled, .dialog :global(.btn:disabled) { opacity: 0.5; cursor: default; }
   /* the main action (Run all, a dialog's yes): the blue */
-  .btn.pri { background: var(--cell-on-bar); color: var(--on-accent); border-color: var(--cell-on-bar); }
-  .btn.pri:hover:not(:disabled) { border-color: var(--cell-on-bar); filter: brightness(1.08); }
-  .btn.pri.danger { background: var(--err); border-color: var(--err); color: var(--bg); }
-  .btn:focus-visible, .icon:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
+  .btn.pri, .dialog :global(.btn.pri) { background: var(--cell-on-bar); color: var(--on-accent); border-color: var(--cell-on-bar); }
+  .btn.pri:hover:not(:disabled), .dialog :global(.btn.pri:hover:not(:disabled)) { border-color: var(--cell-on-bar); filter: brightness(1.08); }
+  .btn.pri.danger, .dialog :global(.btn.pri.danger) { background: var(--err); border-color: var(--err); color: var(--bg); }
+  .btn:focus-visible, .dialog :global(.btn:focus-visible), .icon:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
   .icon { width: 34px; height: 34px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; cursor: pointer; font-size: 15px; flex-shrink: 0; }
   .icon:disabled { opacity: 0.5; cursor: default; }
   .menu-wrap { position: relative; flex-shrink: 0; }
@@ -2158,8 +2215,9 @@
   .toast button { background: none; border: 0; color: var(--toast-link); text-decoration: underline; text-underline-offset: 3px; font: 600 14px Inter, sans-serif; cursor: pointer; }
   .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / 0.35); display: grid; place-items: center; z-index: 30; padding: 16px; }
   .dialog { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; width: min(460px, 100%); outline: none; }
-  .dialog h2 { margin: 0 0 14px; font: 700 20px 'Space Grotesk', Inter, sans-serif; overflow-wrap: anywhere; }
-  .dialog p { margin: 0 0 8px; font-size: 14px; }
+  .dialog.wide-dialog { width: min(860px, 100%); }
+  .dialog :global(h2) { margin: 0 0 14px; font: 700 20px 'Space Grotesk', Inter, sans-serif; overflow-wrap: anywhere; }
+  .dialog :global(p) { margin: 0 0 8px; font-size: 14px; }
   .dialog label { display: block; font-size: 13px; color: var(--mute); margin-bottom: 6px; overflow-wrap: anywhere; }
   .dialog input { width: 100%; font: 16px Inter, system-ui, sans-serif; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
   .dialog input:focus { outline: 2px solid var(--kw); }
@@ -2169,7 +2227,7 @@
   .ext { font: 15px Inter, system-ui, sans-serif; color: var(--mute); }
   .dialog td { padding: 5px 10px 5px 0; vertical-align: top; font-size: 14px; }
   kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
-  .formerr { color: var(--err); font-size: 13px; margin: 8px 0 0; overflow-wrap: anywhere; }
+  .formerr, .dialog :global(.formerr) { color: var(--err); font-size: 13px; margin: 8px 0 0; overflow-wrap: anywhere; }
   .export fieldset { border: 0; padding: 0; margin: 0 0 10px; }
   .copy-inputs { border: 0; padding: 0; margin: 14px 0 0; }
   .copy-inputs legend { font-size: 13px; color: var(--mute); padding: 0; margin-bottom: 6px; }
@@ -2183,7 +2241,7 @@
   .export .hint { color: var(--mute); font-size: 13px; margin-top: 4px; }
   .schedule .hint { color: var(--mute); font-size: 13px; margin: 8px 0 0; }
   #schedule-line { font-family: var(--mono); }
-  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+  .actions, .dialog :global(.actions) { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
   .drawer-scrim { position: fixed; inset: 51px 0 0 0; background: rgb(0 0 0 / 0.3); z-index: 9; }
   @media (max-width: 760px) {
     .app :global(.side) { position: fixed; top: 51px; bottom: 0; left: 0; width: min(300px, 85vw); z-index: 10; }

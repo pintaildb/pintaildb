@@ -40,6 +40,12 @@
   made there shows in the panel alone unless asked to be a cell too; a cell's **⋯** moves one there, and a card's
   back. **Add an input $name** on a cell opens the form, the kind guessed from the SQL. `--set` refuses a number
   outside the input's range.
+- **History…** in the notebook's **⋯** menu shows earlier versions of a notebook, what changed since each, and restores
+  one. Versions are kept as you edit: every 5 minutes or so, before a cell is dropped, and before you save over a change
+  someone else made.
+- Deleting a notebook moves it to the **Trash**, under the list of notebooks, from where it can be restored for 30 days;
+  the message after a delete has an **Undo**. Versions and trash are in `.pintaildb-notebook`, a hidden folder of the
+  notebook folder.
 - **Stop the notebook server…** in the notebook's **⋯** menu and in Commands stops `pintaildb notebook` from the page,
   with no Ctrl+C in the terminal. It asks first and saves the open notebook. `--no-stop` turns it off for a server that
   others use too (in Python, `pintaildb.notebook(no_stop=True)` and `con.notebook(no_stop=True)`), and the notebook of
