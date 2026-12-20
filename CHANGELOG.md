@@ -190,6 +190,11 @@
 - A GROUP BY with many groups on several threads takes less time: the threads that put the groups together read what
   each thread summed where it is, rather than copies of it by partition. With the change above, TPC-DS Q78 at SF1 takes
   about 5% less time on 8 threads.
+- A scan without a filter of a table with fewer row groups than twice the threads takes less memory: each thread reads
+  its own part of a row group, where one decoded the whole group and kept it for the others. The parts start where the
+  segments of the longest strings do, so that their dictionaries are not decoded twice. Reading `ps_comment` of TPC-H
+  SF1 at 8 threads peaks at 67 MiB instead of 201, and `DISTINCT ON (ps_partkey) *` of `partsupp` at 137 MiB instead of
+  240 (the C++ baseline: 132), as fast or faster (phase 784).
 - Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
   both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
   again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
