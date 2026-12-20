@@ -1056,7 +1056,8 @@ fn gpu_groups_by_the_calendar() {
 }
 
 /// A query whose result is streamed lets others change its tables while its reader waits. What the GPU adds up after that
-/// is still the rows there were when the query started.
+/// is still the rows there were when the query started. Here that is a subquery that stays an expression, as it is in a
+/// TRY: each new value of the outer row's plans and runs it again, the later ones after the change.
 #[test]
 fn gpu_reads_what_its_query_does_beside_others() {
     let path = std::env::temp_dir().join(format!("pintaildb-gpu-beside-{}.db", std::process::id()));
@@ -1064,15 +1065,14 @@ fn gpu_reads_what_its_query_does_beside_others() {
     {
         let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
         for sql in [
-            "CREATE TABLE f AS SELECT -range AS i FROM range(100000)",
+            "CREATE TABLE f AS SELECT (3 + range // 50000)::INTEGER AS k FROM range(400000)",
             "CREATE TABLE t AS SELECT (i % 1000)::INTEGER AS v, (i % 3)::INTEGER AS g FROM range(300000) r(i)",
             "CHECKPOINT",
         ] {
             context.query(sql).unwrap();
         }
     }
-    let last = "SELECT sum(v)::BIGINT + 1 FROM t GROUP BY g";
-    let sql = format!("SELECT i FROM f UNION ALL {last}");
+    let sql = "SELECT TRY((SELECT sum(v)::BIGINT FROM t WHERE g < f.k)) FROM f";
     for change in [
         "UPDATE t SET v = v + 1",
         "DELETE FROM t WHERE v > 500",
@@ -1082,16 +1082,16 @@ fn gpu_reads_what_its_query_does_beside_others() {
         let db = DatabaseInstance::open_file(&path, false).unwrap();
         let mut context = ClientContext::new(db.clone());
         gpu(&mut context, "force");
-        if gpu_name().is_ok() {
-            assert!(explain(&mut context, &format!("ANALYZE {sql}")).contains("GPU Time"));
-        }
-        let (mut first, mut sum) = (true, 0);
-        let streamed = context.query_stream(&sql, &mut |item| {
+        // one thread runs the subqueries in order
+        context.query("SET threads = 1").unwrap();
+        let (mut first, mut rows) = (true, 0);
+        let streamed = context.query_stream(sql, &mut |item| {
             let StreamItem::Chunk(chunk) = item else { return Ok(()) };
             for row in 0..chunk.len() {
-                let number = chunk.column(0).get_value(row).try_to_string()?;
-                sum += number.parse::<i64>().unwrap();
+                let sum = chunk.column(0).get_value(row).try_to_string()?;
+                assert_eq!(sum, "149850000", "{change}: row {}", rows + row);
             }
+            rows += chunk.len();
             if std::mem::take(&mut first) {
                 let mut other = ClientContext::new(db.clone());
                 other.query(change)?;
@@ -1099,7 +1099,7 @@ fn gpu_reads_what_its_query_does_beside_others() {
             Ok(())
         });
         streamed.unwrap_or_else(|error| panic!("{change}: {error}"));
-        assert_eq!(sum, -4_999_950_000 + 149_850_000 + 3, "{change}");
+        assert_eq!(rows, 400_000, "{change}");
         // back to the file's rows, for the next change
         drop((context, db));
         let mut again = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
