@@ -789,19 +789,28 @@ async fn ask(client: &tokio_postgres::Client, sql: &str) -> Result<Vec<Vec<Strin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_each_user() {
+async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_its_users() {
     let files = Folder::new("server-files");
-    let store = object_store();
+    // a store everyone may read, and one that takes only signed requests: users have no credentials to give
+    let (store, private) = (TestServer::start(), object_store());
     for part in 0..3 {
         let name = format!("bucket/t/{part}.parquet");
         store.put(&name, files.parquet(part * 10_000, 10_000));
+        private.put(&name, files.parquet(part * 10_000, 10_000));
     }
     let (server, address, _folder) = server(100).await;
     let cluster = server.cluster().unwrap().clone();
     let [one, two] = [client(address, "one").await, client(address, "two").await];
-    ask(&one, &s3_secret("s", &store, "")).await.unwrap();
-    let wrong = s3_secret("s", &store, "").replace("the-secret-key", "another-key");
-    ask(&two, &wrong).await.unwrap();
+    for (client, store) in [(&one, &store), (&two, &private)] {
+        let error = ask(client, &s3_secret("s", store, "")).await.unwrap_err();
+        assert!(error.contains("takes no credentials"), "{error}");
+        let reach = format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'eu-west-1'",
+            store.port
+        );
+        ask(client, &reach).await.unwrap();
+    }
     let sql = "SELECT g, count(*), sum(i) FROM 's3://bucket/t/*.parquet' GROUP BY g";
     // without workers it runs here
     let expected = ask(&one, sql).await.unwrap();
@@ -825,18 +834,17 @@ async fn a_server_sends_large_queries_to_its_workers_with_the_rights_of_each_use
     ask(&one, "SET explain_output = 'optimized_only'").await.unwrap();
     let plan = ask(&one, &format!("EXPLAIN {sql}")).await.unwrap().concat().concat();
     assert_eq!(cluster.fragments_sent(), 0);
-    let read = granted(&store);
     assert_eq!(ask(&one, sql).await.unwrap(), expected, "{plan}");
     let sent = cluster.fragments_sent();
     assert!(sent > 0, "{plan}");
-    assert!(granted(&store) > read);
     let metrics = server.render_metrics();
     assert!(metrics.contains("pintaildb_cluster_workers 2\n"), "{metrics}");
     assert!(metrics.contains(&format!("pintaildb_cluster_fragments_total {sent}\n")));
-    // a user whose secret the store refuses reads nothing, though the workers have just read the files for another
+    // a store that wants a signature lets no user read, here or on the workers
     let error = ask(&two, sql).await.unwrap_err();
     assert!(error.contains("403"), "{error}");
     assert_eq!(cluster.fragments_sent(), sent);
+    assert_eq!(granted(&private), 0);
     // what reads a table runs here, without exchanges
     ask(
         &one,

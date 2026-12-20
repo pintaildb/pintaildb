@@ -85,6 +85,12 @@ pub trait FileOpener {
         Ok(None)
     }
 
+    /// Whether a URL may have credentials in it: not where the client's database refuses them. Its settings and its
+    /// secrets have none then.
+    fn takes_credentials(&self) -> bool {
+        true
+    }
+
     /// What refreshes the client's secrets (httpfs's `TryRefreshS3SecretForPath`), for as long as the requests of a
     /// file need it, which can be after the statement that opened it; `None` if its secrets cannot be refreshed.
     fn secret_refresher(&self) -> Option<SecretRefresher> {
@@ -230,6 +236,15 @@ impl GlobFiles for FoundFiles {
     fn next_files(&mut self) -> Result<Option<Vec<String>>> {
         Ok(self.0.take())
     }
+}
+
+/// The error for `what`, which a client gave where its database takes no credentials from its clients
+/// ([`FileOpener::takes_credentials`]).
+pub fn credentials_refused(what: &str) -> crate::Error {
+    crate::Error::new(
+        crate::ErrorKind::Permission,
+        format!("{what} is not allowed: this database takes no credentials for remote files from its clients"),
+    )
 }
 
 /// An opener with no client: every setting at its default.

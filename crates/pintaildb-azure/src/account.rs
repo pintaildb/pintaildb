@@ -15,7 +15,7 @@ use crate::url::{BLOB_PREFIXES, DFS_PREFIXES, ParsedUrl};
 use base64::Engine;
 use bytes::Bytes;
 use parking_lot::Mutex;
-use pintaildb_common::file_system::{FileOpener, SecretRefresher, SecretValues};
+use pintaildb_common::file_system::{FileOpener, SecretRefresher, SecretValues, credentials_refused};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_httpfs::NamedRedaction;
 use pintaildb_httpfs::client::{Counters, HttpParams, Logger, Method, Proxy, Response};
@@ -480,6 +480,15 @@ fn from_secret(params: HttpParams, secret: &SecretValues, parsed: &ParsedUrl, se
     })
 }
 
+/// Refuses `url`, an account's, with a user name or a query in it, which a SAS could be, for a client that may not
+/// give credentials: `azure_endpoint`, `azure_account_name` and the path make it up.
+fn check_account_url(url: &str, opener: &dyn FileOpener) -> Result<()> {
+    if !opener.takes_credentials() && url.contains(['@', '?']) {
+        return Err(credentials_refused("An Azure endpoint with a user name or parameters"));
+    }
+    Ok(())
+}
+
 /// `GetBlobStorageAccountClient(opener, account, endpoint)`: from the `azure_*` settings, with no secret.
 fn blob_from_settings(opener: &dyn FileOpener, parsed: &ParsedUrl) -> Result<Account> {
     let params = transport(opener, ProxyOptions::of_settings(opener))?;
@@ -502,6 +511,8 @@ fn blob_from_settings(opener: &dyn FileOpener, parsed: &ParsedUrl) -> Result<Acc
     if account.is_empty() {
         return Err(invalid("No valid Azure credentials found!"));
     }
+    let url = account_url(&account, &endpoint);
+    check_account_url(&url, opener)?;
     let chain = setting(opener, "azure_credential_chain");
     let credential = if chain.is_empty() {
         Credential::Anonymous
@@ -512,7 +523,7 @@ fn blob_from_settings(opener: &dyn FileOpener, parsed: &ParsedUrl) -> Result<Acc
         )
     };
     Ok(Account {
-        url: account_url(&account, &endpoint),
+        url,
         credential,
         params,
         renewal: None,
@@ -554,9 +565,11 @@ pub fn connect_dfs(opener: &dyn FileOpener, path: &str, parsed: &ParsedUrl) -> R
              easier a fully qualified path has to be provided or secret must be created."
         )));
     }
+    let url = account_url(&parsed.storage_account_name, &parsed.endpoint);
+    check_account_url(&url, opener)?;
     let params = transport(opener, ProxyOptions::of_settings(opener))?;
     Ok(Account {
-        url: account_url(&parsed.storage_account_name, &parsed.endpoint),
+        url,
         credential: Credential::Anonymous,
         params,
         renewal: None,

@@ -443,6 +443,24 @@ fn read_query_parameters(query: &str, config: &mut Config) -> Result<()> {
     Ok(())
 }
 
+/// Refuses the parameters of `query` that are keys, for a client that may not give any.
+fn refuse_query_credentials(query: &str) -> Result<()> {
+    let parameters = super::url::parse_query_parameters(query)?;
+    for name in [
+        "s3_access_key_id",
+        "s3_secret_access_key",
+        "s3_session_token",
+        "s3_sse_c_key",
+    ] {
+        if parameters.contains_key(name) {
+            return Err(pintaildb_common::file_system::credentials_refused(&format!(
+                "{name} in a URL"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `EndpointIsAWS`.
 fn endpoint_is_aws(endpoint: &Endpoint) -> bool {
     endpoint.is_empty() || (endpoint.host().starts_with("s3.") && endpoint.host().ends_with(".amazonaws.com"))
@@ -484,6 +502,9 @@ impl AuthParams {
             && !config.compatibility_mode
             && let Some((_, query)) = path.split_once('?')
         {
+            if !opener.takes_credentials() {
+                refuse_query_credentials(query)?;
+            }
             read_query_parameters(query, &mut config)?;
         }
         // `GetLegacyURLParameterHint`: what an error says of a `?` in a URL whose parameters are not read

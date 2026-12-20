@@ -28,6 +28,7 @@
 pub mod client;
 mod grants;
 mod log;
+mod url_credentials;
 pub use log::NamedRedaction;
 pub mod s3;
 mod status;
@@ -296,6 +297,7 @@ impl HttpFileSystem {
     /// `types` for it says (`ReadSecrets`): its `verify_ssl` overrides the setting (`override_verify_ssl`), and its
     /// `extra_http_headers` are merged over the setting's, a header at a time.
     pub fn params_for(path: &str, opener: &dyn FileOpener, types: &[&str]) -> Result<HttpParams> {
+        url_credentials::check(path, opener)?;
         let mut params = Self::params(opener);
         params.counters = client::Counters(opener.http_state());
         if let Some(headers) = opener.setting("extra_http_headers") {
