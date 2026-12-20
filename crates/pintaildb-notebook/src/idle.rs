@@ -150,7 +150,7 @@ pub(crate) fn words(time: Duration) -> String {
     let seconds = time.as_secs();
     let (size, unit) = [(24 * 60 * 60, "day"), (60 * 60, "hour"), (60, "minute")]
         .into_iter()
-        .find(|(size, _)| seconds >= *size && seconds % size == 0)
+        .find(|(size, _)| seconds >= *size && seconds.is_multiple_of(*size))
         .unwrap_or((1, "second"));
     let n = seconds / size;
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })

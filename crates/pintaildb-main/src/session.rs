@@ -2,7 +2,7 @@
 //! that shows them reads them from a [`SessionWatch`], also while a streamed query has the connection.
 
 use crate::{ClientContext, TableDescriptionColumn};
-use pintaildb_core::catalog::TableOrView;
+use pintaildb_core::catalog::{TEMP_SCHEMA, TableOrView};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// An open transaction (`BEGIN`), as a client shows it.
@@ -51,7 +51,14 @@ impl SessionWatch {
 impl ClientContext {
     /// What the connection holds now.
     pub fn session_state(&self) -> SessionState {
-        let temporary = self.temp.tables_and_views().into_iter().map(|entry| match entry {
+        // a transaction has its own copy of the temporary objects, which the databases it touched share
+        let schema = self
+            .transaction
+            .as_ref()
+            .and_then(|transaction| transaction.forks.first())
+            .and_then(|(_, fork)| fork.catalog.get_schema(TEMP_SCHEMA))
+            .unwrap_or_else(|| self.temp.clone());
+        let temporary = schema.tables_and_views().into_iter().map(|entry| match entry {
             TableOrView::Table(table) => TemporaryEntry {
                 name: table.name.clone(),
                 columns: table

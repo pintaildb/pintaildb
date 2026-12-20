@@ -1218,7 +1218,8 @@ mod tests {
         assert!(kernel.run("SELECT 'x'::INTEGER", 10).is_err());
         assert!(kernel.session().transaction.is_some_and(|t| t.aborted));
         ok(kernel.run("ROLLBACK", 10));
-        assert!(kernel.session().transaction.is_none());
+        // and takes the temporary table made in it along
+        assert!(kernel.session().transaction.is_none() && kernel.session().temporary.is_empty());
         ok(kernel.run("CREATE TEMP VIEW v AS SELECT 1; BEGIN", 10));
         assert!(kernel.session().transaction.is_some_and(|t| !t.changed));
         assert!(
