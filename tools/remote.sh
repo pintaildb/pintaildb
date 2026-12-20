@@ -457,7 +457,9 @@ trap "kill $holder 2>/dev/null" EXIT
 run='
 run=(); events=/dev/null
 if command -v systemd-run >/dev/null && systemctl --user cat builds.slice >/dev/null 2>&1; then
-    run=(systemd-run --user --scope --quiet --collect --slice=builds.slice -p OOMPolicy=stop)
+    # without --expand-environment=no, systemd-run itself would replace the ${...} in the text of a command of several
+    # lines, mostly by nothing
+    run=(systemd-run --user --scope --quiet --collect --expand-environment=no --slice=builds.slice -p OOMPolicy=stop)
     events=/sys/fs/cgroup$(systemctl --user show -P ControlGroup builds.slice)/memory.events
 else
     echo "remote.sh: no builds.slice there (see tools/builds.slice): the memory of builds is not capped" >&2

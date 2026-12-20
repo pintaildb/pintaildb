@@ -20,7 +20,7 @@ use crate::planner::expression::{BoundExpr, BoundExprKind};
 use parking_lot::Mutex;
 use pintaildb_common::hash::{combine_hash, hash_vector};
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
-use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId};
+use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
@@ -211,7 +211,6 @@ fn characters(bytes: &[u8]) -> usize {
 /// `length` of each string of the one argument, a VARCHAR or BLOB, into the BIGINT `result`, read from the strings
 /// as they lie, without a value for each row. False, with nothing done, for an argument of another type.
 fn string_lengths(args: &DataChunk, result: &mut Vector, length: impl Fn(&[u8]) -> usize) -> bool {
-    use pintaildb_common::types::PhysicalType;
     if args.column_count() != 1
         || args.column(0).physical_type() != PhysicalType::Varchar
         || result.physical_type() != PhysicalType::Int64
@@ -237,6 +236,24 @@ fn string_lengths(args: &DataChunk, result: &mut Vector, length: impl Fn(&[u8]) 
 
 fn value_length(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if string_lengths(args, result, characters) {
+        return Ok(());
+    }
+    let count = args.len();
+    if let [lists] = args.columns()
+        && lists.physical_type() == PhysicalType::List
+        && result.physical_type() == PhysicalType::Int64
+    {
+        // from the entries: the values are not looked at
+        result.prepare_flat(count.max(1));
+        let lists = lists.to_unified(count);
+        let entries = lists.data::<ListEntry>();
+        for row in 0..count {
+            if lists.is_valid(row) {
+                result.data_mut::<i64>()[row] = entries[lists.sel.get(row)].length as i64;
+            } else {
+                result.set_null(row, true);
+            }
+        }
         return Ok(());
     }
     strict_rows(args, result, |row| {
@@ -585,7 +602,6 @@ fn contains_in_word(text: &[u8], needle: &[u8], starts: usize) -> bool {
 /// `contains` of strings and a constant needle of 1 to 12 bytes: a text that is inlined is searched in the words it
 /// lies in ([`in_word`]), a longer one with a search set up once. False, with nothing done, for other arguments.
 fn contains_constant(args: &DataChunk, result: &mut Vector) -> bool {
-    use pintaildb_common::types::PhysicalType;
     use pintaildb_common::types::StringT;
     use pintaildb_common::vector::VectorType;
     if args.column_count() != 2 {
@@ -1699,7 +1715,6 @@ fn double_of(value: &Value) -> f64 {
 
 /// Whether the argument and the result are DOUBLE vectors, which the rounding functions then work on typed.
 fn doubles(args: &DataChunk, result: &Vector) -> bool {
-    use pintaildb_common::types::PhysicalType;
     args.column(0).physical_type() == PhysicalType::Double && result.physical_type() == PhysicalType::Double
 }
 
