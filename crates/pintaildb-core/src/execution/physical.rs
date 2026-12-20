@@ -140,6 +140,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn share_source(&self, _share: usize, _shares: usize) -> Result<Option<(SharedSourceState, usize)>> {
         Ok(None)
     }
+    /// What [`Self::parallel_source`] gives, of a source of a single morsel that is worth a thread of its own: such a
+    /// source runs on one thread, but beside others (the branches of a UNION ALL).
+    fn lone_source(&self) -> Option<(SharedSourceState, usize)> {
+        None
+    }
     /// Morsel `index` of [`Self::parallel_source`]; `None` if it has no rows left.
     fn parallel_chunk(&self, _state: &SharedSourceState, _index: usize) -> Result<Option<DataChunk>> {
         unreachable!("{} is not a parallel source", self.name())

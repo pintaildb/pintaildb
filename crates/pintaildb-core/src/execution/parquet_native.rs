@@ -1696,6 +1696,14 @@ pub(super) struct NativeFilter {
     pub column: usize,
     pub exprs: Vec<crate::planner::expression::BoundExpr>,
     pub at: usize,
+    pub cast: Option<SharedCast>,
+}
+
+/// A cast of the column of a filter (at 0) that its expressions read at 1, made once for them all, and for the pushed
+/// field of the scan it is, if it is one.
+pub(super) struct SharedCast {
+    pub cast: crate::planner::expression::BoundExpr,
+    pub field: Option<usize>,
 }
 
 /// What the reader's filters did to a batch: the rows they kept, which of the scan's filter columns ran, in turn
@@ -1705,6 +1713,8 @@ pub(super) struct NativeFiltered {
     pub kept: usize,
     pub ran: Vec<usize>,
     pub emptied_by: Option<usize>,
+    /// the pushed fields of the scan the filters made on the way, for the rows kept
+    pub made: Vec<(usize, Vector)>,
 }
 
 impl NativeColumn {
@@ -2123,6 +2133,8 @@ impl NativeReader {
         let mut keep: Option<Vec<u32>> = None;
         let mut ran = Vec::new();
         let mut emptied_by = None;
+        // the pushed fields made so far, each with the rows it was made for, as of a column read
+        let mut made: Vec<(usize, Vector, Option<Vec<u32>>)> = Vec::new();
         for filter in &self.filters {
             if keep.as_ref().is_some_and(Vec::is_empty) {
                 break;
@@ -2136,6 +2148,16 @@ impl NativeReader {
             let mut chunk = DataChunk::from_columns(vec![part.clone()], rows_of.len());
             let mut failed = false;
             for expr in &filter.exprs {
+                if let Some(shared) = &filter.cast
+                    && chunk.column_count() == 1
+                    && reads_column(expr, 1)
+                {
+                    let Ok(cast) = crate::execution::expression_executor::execute(&shared.cast, &chunk) else {
+                        failed = true;
+                        break;
+                    };
+                    chunk = DataChunk::from_columns(vec![chunk.column(0).clone(), cast], chunk.len());
+                }
                 // a filter that fails is left to the scan, which runs it again and says why
                 let Ok((sel, matched)) = crate::execution::expression_executor::select(expr, &chunk) else {
                     failed = true;
@@ -2158,28 +2180,31 @@ impl NativeReader {
                 emptied_by = Some(filter.at);
             }
             keep = (rows_of.len() < rows).then_some(rows_of);
+            if let Some(field) = filter.cast.as_ref().and_then(|shared| shared.field)
+                && chunk.column_count() > 1
+            {
+                made.push((field, chunk.column(1).clone(), keep.clone()));
+            }
         }
         let kept = keep.as_ref().map_or(rows, Vec::len);
+        let made = made
+            .into_iter()
+            .map(|(field, vector, of)| {
+                (
+                    field,
+                    match &keep {
+                        Some(keep) => kept_rows(vector, of, keep),
+                        None => vector,
+                    },
+                )
+            })
+            .collect();
         let columns = read
             .into_iter()
             .zip(&mut self.readers)
             .map(|(read, reader)| match (read, &keep) {
                 (Some((part, _)), None) => Ok(part),
-                (Some((mut part, of)), Some(keep)) => {
-                    // the rows kept, by where they are among the rows the column was read for
-                    let at: Vec<u32> = match of {
-                        None => keep.clone(),
-                        Some(of) if of.len() == kept => return Ok(part),
-                        Some(of) => {
-                            let mut from = of.iter().enumerate();
-                            keep.iter()
-                                .map(|&row| from.find(|&(_, &read)| read == row).map_or(0, |(at, _)| at as u32))
-                                .collect()
-                        }
-                    };
-                    part.slice(&SelectionVector::from_vec(at), kept);
-                    Ok(part)
-                }
+                (Some((part, of)), Some(keep)) => Ok(kept_rows(part, of, keep)),
                 // no row of the batch kept: the column passed over, whole pages where a run of such batches covers them
                 (None, Some(keep)) if keep.is_empty() => reader.skip(rows),
                 (None, keep) => reader.read_rows(rows, keep.as_deref()),
@@ -2188,7 +2213,12 @@ impl NativeReader {
         Ok(NativeBatch {
             rows,
             columns,
-            filtered: Some(NativeFiltered { kept, ran, emptied_by }),
+            filtered: Some(NativeFiltered {
+                kept,
+                ran,
+                emptied_by,
+                made,
+            }),
         })
     }
 
@@ -2239,6 +2269,7 @@ impl NativeReader {
                         kept: 0,
                         ran: Vec::new(),
                         emptied_by: None,
+                        made: Vec::new(),
                     }),
                 })));
             }
@@ -2280,6 +2311,30 @@ impl NativeReader {
             })));
         }
     }
+}
+
+/// The rows `keep` of a vector that has the rows `of` of a batch, all of them while `None`.
+fn kept_rows(mut vector: Vector, of: Option<Vec<u32>>, keep: &[u32]) -> Vector {
+    // by where they are among the rows the vector has
+    let at: Vec<u32> = match of {
+        None => keep.to_vec(),
+        Some(of) if of.len() == keep.len() => return vector,
+        Some(of) => {
+            let mut from = of.iter().enumerate();
+            keep.iter()
+                .map(|&row| from.find(|&(_, &read)| read == row).map_or(0, |(at, _)| at as u32))
+                .collect()
+        }
+    };
+    vector.slice(&SelectionVector::from_vec(at), keep.len());
+    vector
+}
+
+/// Whether `expr` reads the column `at` of its chunk.
+fn reads_column(expr: &crate::planner::expression::BoundExpr, at: usize) -> bool {
+    let mut reads = false;
+    expr.walk(&mut |e| reads |= matches!(e.kind, crate::planner::expression::BoundExprKind::Reference(of) if of == at));
+    reads
 }
 
 impl Iterator for NativeReader {
