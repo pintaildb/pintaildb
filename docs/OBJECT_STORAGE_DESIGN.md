@@ -1073,8 +1073,10 @@ of them, as phases 676 and 806 did for S3. **Not in C++**, which lists everythin
   every account and Azurite take, and its markers are its own. So when a page ends in a directory that is ruled out, the
   directories beside it and beside those it is in are listed by themselves (`delimiter=/`), and each one wanted is then
   listed alone (`Glob::beside`). When the last page had names of `n` directories, the `d` left take about `d / n` pages;
-  the wanted ones take at least one request each. Where that is more, the glob goes on page by page, for good. It can
-  then have taken a few requests more than the whole listing, and also where the directories are of very different sizes.
+  the wanted ones take at least one request each. Where that is more, the glob goes on page by page, for good. Once
+  directories of a level were listed to the end, their mean size tells what leaving one out saves; where that is less
+  than it costs, that level is listed whole from then on. It can still take a few requests more than the whole listing
+  (33 for 30 in the test, for one month of every year), and more where directories are of very different sizes.
 - An account with a hierarchical namespace may sort `a/x` before `a-b`, others the other way round. Where the directories'
   names leave open which were listed, or a directory's names don't come after it, the glob goes on page by page.
 - A glob opened for a scan now gives the files in the order Azure lists them in, page by page. C++ sorts them all;

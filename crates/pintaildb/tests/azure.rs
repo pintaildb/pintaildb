@@ -977,8 +977,8 @@ fn a_partition_filter_lists_only_the_directories_it_allows() {
             ("y IN (2001, 2003)", "600 300 1199", 14),
             ("y = 2000 AND m = 1", "150 0 149", 6),
             ("y = 1999", "0 NULL NULL", 4),
-            // in every year
-            ("m = 2", "1500 150 2999", 41),
+            // in every year, where too little is left out to save a request: the first two years tell
+            ("m = 2", "1500 150 2999", 33),
             // filters that rule out no directory
             ("y + i = 2005", "1 5 5", whole),
             ("y = 2009 OR i = 3", "301 3 2999", whole),

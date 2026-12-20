@@ -18,6 +18,7 @@ use crate::rest::RequestFailure;
 use crate::{Properties, operation_error, remember_listed, segments_match};
 use pintaildb_common::file_system::{DirectoryFilter, FileOpener, GlobFiles, MetadataCache, glob_match};
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// What a listing gives: a file, or a directory (its name without a `/` at its end).
@@ -103,6 +104,10 @@ struct Seen {
     last: String,
     /// how many directories of each depth below the prefix the page has names of
     directories: Vec<usize>,
+    /// how many names the page has of the directory of each depth that its last name is in
+    within: Vec<usize>,
+    /// how many names the page has
+    names: usize,
     /// the names came in an order that tells which directories are done
     in_order: bool,
 }
@@ -112,6 +117,8 @@ impl Seen {
         let mut seen = Self {
             last: before.map_or_else(String::new, |before| before.last.clone()),
             directories: Vec::new(),
+            within: Vec::new(),
+            names: page.listed.len(),
             in_order: before.is_none_or(|before| before.in_order),
         };
         let mut previous: Option<String> = None;
@@ -121,12 +128,21 @@ impl Seen {
             let shared = previous.as_ref().map_or(0, |previous| {
                 previous.bytes().zip(key.bytes()).take_while(|(a, b)| a == b).count()
             });
+            let mut depths = 0;
             for (depth, at) in slashes(&key, prefix).enumerate() {
                 if seen.directories.len() <= depth {
                     seen.directories.push(0);
                 }
-                seen.directories[depth] += usize::from(previous.is_none() || at >= shared);
+                let new = previous.is_none() || at >= shared;
+                seen.directories[depth] += usize::from(new);
+                if new {
+                    seen.within.truncate(depth);
+                    seen.within.push(0);
+                }
+                seen.within[depth] += 1;
+                depths = depth + 1;
             }
+            seen.within.truncate(depths);
             seen.last.clone_from(&key);
             previous = Some(key);
         }
@@ -138,6 +154,11 @@ impl Seen {
 fn slashes<'a>(key: &'a str, prefix: &str) -> impl Iterator<Item = usize> + 'a {
     let start = prefix.len();
     key.match_indices('/').map(|(at, _)| at).filter(move |at| *at >= start)
+}
+
+/// How many directories deep `directory`, which ends in `/`, is in the container.
+fn level(directory: &str) -> usize {
+    directory.matches('/').count()
 }
 
 /// Whether `next` can come right after `key` where each directory's names come together, whichever way `/` sorts among
@@ -179,6 +200,8 @@ struct Names {
     seen: Option<Seen>,
     /// it goes on page by page, whatever is wanted
     settled: bool,
+    /// how many names it gave
+    listed: usize,
 }
 
 /// What is still to do.
@@ -213,6 +236,11 @@ pub struct Glob {
     wanted: Option<DirectoryFilter>,
     /// directories that are not wanted were not listed
     left_out: bool,
+    /// how many directories of each level (the `/` in their names) were listed by themselves to the end, and the names
+    /// they had
+    sizes: BTreeMap<usize, (usize, usize)>,
+    /// the levels at which leaving out a directory does not save the requests it takes to find out what is beside it
+    not_worth: BTreeSet<usize>,
 }
 
 impl Glob {
@@ -235,6 +263,8 @@ impl Glob {
             steps: vec![step],
             wanted: None,
             left_out: false,
+            sizes: BTreeMap::new(),
+            not_worth: BTreeSet::new(),
         }
     }
 
@@ -326,6 +356,9 @@ impl Glob {
             match self.beside(&names)? {
                 Beside::Wanted => {}
                 Beside::Names => names.settled = true,
+                Beside::NotWorth(level) => {
+                    self.not_worth.insert(level);
+                }
                 Beside::Steps(steps) => {
                     self.left_out = true;
                     self.steps.extend(steps);
@@ -339,7 +372,13 @@ impl Glob {
                 found.push(self.found(listed));
             }
         }
-        if !page.next.is_empty() {
+        names.listed += page.listed.len();
+        if page.next.is_empty() {
+            if names.prefix.ends_with('/') {
+                let size = self.sizes.entry(level(&names.prefix)).or_default();
+                *size = (size.0 + 1, size.1 + names.listed);
+            }
+        } else {
             names.seen = Some(Seen::of(&page, &names.prefix, names.seen.as_ref()));
             names.marker = page.next;
             self.steps.push(Step::Names(names));
@@ -354,6 +393,9 @@ impl Glob {
     /// The names go on as they were where that would not save requests, as far as the last page tells: it had names of
     /// `n` directories of that depth, so the `d` directories left take about `d / n` pages, where the wanted ones alone
     /// take one each or more. They also do where the order of the names leaves open which directories are done.
+    ///
+    /// Once directories of the level that is not wanted were listed to the end, their size tells how many names leaving
+    /// it out saves. Where that is fewer than the pages it costs would hold, that level is listed whole from then on.
     fn beside(&self, names: &Names) -> Result<Beside> {
         let Some(seen) = &names.seen else {
             return Ok(Beside::Wanted);
@@ -376,16 +418,23 @@ impl Glob {
         if !seen.in_order {
             return Ok(Beside::Names);
         }
+        let left_out = path.last().map_or("", |(_, end)| &seen.last[..=*end]);
+        let left_out_level = level(left_out);
+        if self.not_worth.contains(&left_out_level) {
+            return Ok(Beside::Wanted);
+        }
+        let (mut requests, mut unwanted, mut unwanted_above) = (0, 0, false);
         let of_a_page = seen.directories.get(depth).copied().unwrap_or(1).max(1);
         // the last name's own directory has names left too
         let (mut directories, mut wanted) = (1, 0);
         let mut steps = Vec::new();
-        for (parent, end) in path {
+        for (at, (parent, end)) in path.into_iter().enumerate() {
             let child = &seen.last[..end];
             let mut after = Vec::new();
             let mut marker = String::new();
             loop {
                 let page = self.page(&seen.last[..parent], &marker, false)?;
+                requests += 1;
                 for listed in page.listed {
                     match comes_before(&listed.name, child) {
                         // the directory itself too
@@ -396,6 +445,11 @@ impl Glob {
                     if listed.properties.is_directory {
                         directories += 1;
                         if !self.wants(&listed.key()) {
+                            if at == depth {
+                                unwanted += 1;
+                            } else {
+                                unwanted_above = true;
+                            }
                             continue;
                         }
                         wanted += 1;
@@ -424,6 +478,16 @@ impl Glob {
                     Step::File(listed)
                 }
             }));
+        }
+        if let Some((count, names)) = self.sizes.get(&left_out_level)
+            && !unwanted_above
+        {
+            let size = names / count;
+            let saved = size.saturating_sub(seen.within.get(depth).copied().unwrap_or(0)) + unwanted * size;
+            // each wanted one listed by itself ends in a page that is half full, say
+            if 2 * saved <= (2 * requests + wanted) * seen.names {
+                return Ok(Beside::NotWorth(left_out_level));
+            }
         }
         Ok(Beside::Steps(steps))
     }
@@ -492,6 +556,8 @@ enum Beside {
     Wanted,
     /// the rest is to be listed page by page
     Names,
+    /// the next page is to be listed, and leaving out directories of this level is not to be tried again
+    NotWorth(usize),
     /// the steps in place of the rest, the next last
     Steps(Vec<Step>),
 }
@@ -539,7 +605,6 @@ impl GlobFiles for Glob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Names in pages of `size`, with `/` before every other character where `directories_first`.
@@ -623,6 +688,8 @@ mod tests {
             })],
             wanted: None,
             left_out: false,
+            sizes: BTreeMap::new(),
+            not_worth: BTreeSet::new(),
         };
         let mut found = Vec::new();
         for _ in 0..pages {
@@ -719,6 +786,22 @@ mod tests {
         assert_eq!(files.len(), 500);
         // ten pages, and two to find out
         assert_eq!(requests, 12);
+        // 10 directories of `months` of 15 files each, of which one month is wanted
+        let months = |months: usize| -> Vec<String> {
+            (0..10 * months * 15)
+                .map(|file| format!("y={}/m={:02}/f{file:04}", file / (months * 15), file / 15 % months))
+                .collect()
+        };
+        let second: fn(&str) -> bool = |directory| !directory.contains("/m=") || directory.ends_with("/m=01/");
+        // half a page to leave out in each directory, which a request to find out does not save: the first two tell
+        let (files, requests) = run(&months(2), (10, false), "*/*/*", 1, second);
+        assert_eq!(files.len(), 150);
+        assert_eq!(requests, 33);
+        // where there are ten more months to leave out, it does: of 180 pages, one, two to find out and two of the month
+        // wanted in each directory, and the one that lists the directories
+        let (files, requests) = run(&months(12), (10, false), "*/*/*", 1, second);
+        assert_eq!(files.len(), 150);
+        assert_eq!(requests, 51);
     }
 
     #[test]
