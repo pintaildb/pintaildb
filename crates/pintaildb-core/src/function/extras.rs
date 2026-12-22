@@ -1122,6 +1122,34 @@ fn bucketed_of(value: &Value) -> Bucketed {
     }
 }
 
+/// The parameters of the overloads of `time_bucket` (`TimeBucketFun::GetFunctions`): a width and what to bucket, then
+/// an offset, an origin or nothing. Those of a time zone's name and of TIMESTAMPTZ_NS need ICU (`ICUTimeBucket`); those
+/// of TIMESTAMPTZ are there without it too, as the buckets are UTC's.
+fn time_bucket_overloads(icu: bool) -> Vec<Vec<LogicalType>> {
+    let zoned = LogicalType::new(LogicalTypeId::TimestampTz);
+    let width = LogicalType::INTERVAL;
+    let mut overloads = Vec::new();
+    let mut add = |bucketed: LogicalType, thirds: &[&LogicalType]| {
+        overloads.push(vec![width.clone(), bucketed.clone()]);
+        for third in thirds {
+            overloads.push(vec![width.clone(), bucketed.clone(), (*third).clone()]);
+        }
+    };
+    for ty in [LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::TIME] {
+        add(ty.clone(), &[&width, &ty]);
+    }
+    if icu {
+        add(zoned.clone(), &[&width, &zoned, &LogicalType::VARCHAR]);
+        add(
+            LogicalType::new(LogicalTypeId::TimestampTzNs),
+            &[&width, &zoned, &LogicalType::VARCHAR],
+        );
+    } else {
+        add(zoned.clone(), &[&width, &zoned]);
+    }
+    overloads
+}
+
 fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if args.columns()[1].logical_type().id() == LogicalTypeId::TimestampTz && super::icu::current().is_some() {
         return super::icu::functions::time_bucket(args, result);
@@ -1151,7 +1179,7 @@ fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
         let ValueData::Interval(width) = row[0].data() else {
             return Err(invalid("time_bucket needs an INTERVAL as its width"));
         };
-        // an infinite date or timestamp is its own bucket, and an infinite origin has none
+        // an infinite origin has no buckets, and else an infinite date or timestamp is its own
         let finite = |value: &Value| match value.logical_type().id() {
             LogicalTypeId::Date => value.as_i128().is_none_or(|days| Date(days as i32).is_finite()),
             LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz => value
@@ -1159,6 +1187,9 @@ fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
                 .is_none_or(|micros| Timestamp(micros as i64).is_finite()),
             _ => true,
         };
+        if row.get(2).is_some_and(|origin| !finite(origin)) {
+            return Ok(Value::null(ty.clone()));
+        }
         if !finite(&row[1]) {
             let positive = row[1].as_i128().is_some_and(|v| v > 0);
             return Ok(match ty.id() {
@@ -1176,9 +1207,6 @@ fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
                     }
                 }
             });
-        }
-        if row.get(2).is_some_and(|origin| !finite(origin)) {
-            return Ok(Value::null(ty.clone()));
         }
         let arg = match row.get(2).map(Value::data) {
             Some(ValueData::Interval(offset)) => Some(BucketArg::Offset(*offset)),
@@ -1979,47 +2007,20 @@ pub fn bind_function(name: &str, names: &[String], mut children: Vec<BoundExpr>)
             simple(2, 2, ty.clone(), nextafter, casted(children, &ty))
         }
         "time_bucket" => {
-            count_args(&lower, &children, 2, 3)?;
-            // the overloads are those of DATE, TIMESTAMP and TIMESTAMPTZ
-            if children[1..].iter().any(|c| is_timestamp_of_other_unit(&c.return_type)) {
-                // a text names a time zone, which only the overload of ICU takes
-                let zone = children
-                    .get(2)
-                    .is_some_and(|c| c.return_type.id() == LogicalTypeId::Varchar);
-                if zone && super::icu::current().is_none() {
-                    return Err(binder_error(format!(
-                        "No function matches the given name and argument types 'time_bucket(INTERVAL, {}, VARCHAR)'.",
-                        children[1].return_type
-                    )));
-                }
-                let zoned = zone
-                    || children[1..]
-                        .iter()
-                        .any(|c| c.return_type.id() == LogicalTypeId::TimestampTz);
-                let common = if zoned {
-                    LogicalType::new(LogicalTypeId::TimestampTz)
-                } else {
-                    LogicalType::TIMESTAMP
+            let mut set = super::ScalarFunctionSet::new(&lower);
+            for arguments in time_bucket_overloads(super::icu::current().is_some()) {
+                let ty = match arguments[1].id() {
+                    LogicalTypeId::TimestampTzNs => LogicalType::new(LogicalTypeId::TimestampTz),
+                    _ => arguments[1].clone(),
                 };
-                for child in &mut children[1..] {
-                    if child.return_type.id() == LogicalTypeId::Date || is_timestamp_of_other_unit(&child.return_type) {
-                        *child = child.clone().cast_to(&common, false);
-                    }
-                }
+                set.add(super::ScalarFunction::new(&lower, arguments, ty, time_bucket));
             }
-            let mut ty = children[1].return_type.clone();
-            if ty.id() == LogicalTypeId::TimestampTzNs && super::icu::current().is_some() {
-                ty = LogicalType::new(LogicalTypeId::TimestampTz);
-            }
-            if !matches!(
-                ty.id(),
-                LogicalTypeId::Date | LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz | LogicalTypeId::Time
-            ) {
-                return Err(binder_error(format!(
-                    "No function matches the given name and argument types 'time_bucket(INTERVAL, {ty})'."
-                )));
-            }
-            Ok(bound_function(&lower, children, ty, time_bucket))
+            super::binder::bind_scalar_function(
+                &set,
+                children,
+                false,
+                &crate::execution::expression_executor::try_evaluate_scalar,
+            )
         }
         "normalized_interval" => simple(1, 1, LogicalType::INTERVAL, normalized_interval, children),
         "create_sort_key" => bind_create_sort_key(children),

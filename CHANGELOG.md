@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `time_bucket` with an origin of another type gives the type that both cast to, as in DuckDB: a DATE with a TIMESTAMP as
+  its origin gives a TIMESTAMP, and either with a TIMESTAMPTZ a TIMESTAMPTZ. Before, a DATE stayed a DATE and lost the
+  origin's time
+  ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+- `time_bucket` no longer ignores a text as its third argument. After a DATE or TIMESTAMP, a constant text is an error, so
+  write `DATE '2024-01-01'` for an origin; a column of texts names time zones, which need `LOAD icu`
+  ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+- `time_bucket` of an infinite date or timestamp with an infinite origin gives NULL, as in DuckDB. Before, it gave the
+  infinity ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+
 ### Fixes
 
 - Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
