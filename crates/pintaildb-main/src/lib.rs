@@ -13,6 +13,7 @@ mod triggers;
 mod export;
 mod external_resources;
 mod logging;
+pub mod open_files;
 mod remote_grants;
 mod secret;
 mod session;
@@ -126,12 +127,13 @@ pub struct DatabaseInstance {
     workers: RwLock<Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>>,
     /// `PINTAILDB_WORKERS`: the workers in this process that every connection's fragments run on, made once
     env_workers: std::sync::OnceLock<Option<Arc<dyn pintaildb_core::execution::exchange::workers::Workers>>>,
-    /// databases detached from this one that a transaction still holds, whose files can't be attached again yet
-    /// (`DatabaseFilePathManager` keeps their paths until they close)
-    detaching: Mutex<Vec<std::sync::Weak<DatabaseInstance>>>,
+    /// tells this database from all others the process has had
+    number: u64,
     /// `DETACH` of the database the connections were made to (`DatabaseManager::DetachDatabase` of the
     /// default one): it is gone by name, and only keeps what is attached
     detached: AtomicBool,
+    /// set once it was detached and closed: its file may be somebody else's
+    closed: AtomicBool,
     /// `DatabaseInstance::GetLogManager`
     log_manager: pintaildb_core::logging::SharedLogManager,
     /// `DBConfig::secret_manager`: the secrets and their storages
@@ -168,6 +170,9 @@ pub struct DatabaseInstance {
     loaded_extensions: Mutex<Vec<pintaildb_ext_host::LoadedExtension>>,
     /// what the rows of its tables in memory take of `memory_limit` (IN_MEMORY_TABLE), as of the last statement
     table_memory: Mutex<Option<storage::buffer_pool::Offloadable>>,
+    /// `AttachedDatabase::stored_database_path`: its file, which nobody else in this process can open until this goes. It
+    /// drops after [`Self::file`], and so after the checkpoint at the end.
+    open_file: Mutex<Option<open_files::OpenFile>>,
     /// `DBConfig::db_cache_entry`: what a cache of open databases gave it to hold, which goes only once the database
     /// has gone, its checkpoint at the end included (the last field, so the last to drop)
     cache_entry: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
@@ -208,6 +213,10 @@ pub struct AttachOptions {
     buffer_pool: Option<Arc<storage::buffer_pool::BufferPool>>,
     /// The file system a database opened on its own (not attached) reads its file with, which becomes its own.
     file_system: Option<Arc<pintaildb_common::file_system::VirtualFileSystem>>,
+    /// What the database is called in errors about its file being open, if not by the file's name.
+    opened_as: Option<&'static str>,
+    /// The file, where whoever opens it has taken it already.
+    taken: Mutex<Option<open_files::OpenFile>>,
 }
 
 /// `StorageOptions::SetEncryptionVersion`: the encryption version a new file gets. Version 1 needs v1.5.0, so an
@@ -765,8 +774,12 @@ impl DatabaseInstance {
             attached: RwLock::default(),
             workers: RwLock::default(),
             env_workers: std::sync::OnceLock::new(),
-            detaching: Mutex::default(),
+            number: {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+            },
             detached: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
             remote_grants: RwLock::default(),
@@ -787,6 +800,7 @@ impl DatabaseInstance {
             replacement_scans: RwLock::new(new_replacement_scans(extension_scans)),
             loaded_extensions: Mutex::new(Vec::new()),
             table_memory: Mutex::new(None),
+            open_file: Mutex::new(None),
             cache_entry: Mutex::new(None),
         }
     }
@@ -1111,6 +1125,28 @@ impl DatabaseInstance {
         if !options.pintaildb_type && storage::is_open_file(path) {
             return Self::open_data_file(path, options);
         }
+        // before anything looks at the file, which another database may be writing
+        let taken = options.taken.lock().take();
+        let open_file = match taken {
+            Some(open_file) => open_file,
+            None => {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                open_files::take_to_open(path, options.opened_as.unwrap_or(&stem), read_only)?
+            }
+        };
+        let db = Self::open_taken(path, options)?;
+        if db.file.is_some() {
+            *db.open_file.lock() = Some(open_file);
+        }
+        if !options.no_write_ahead {
+            Self::finish_opening(&db);
+        }
+        Ok(db)
+    }
+
+    /// [`Self::open_with`] of a database file that nobody else in this process has open.
+    fn open_taken(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
+        let read_only = options.read_only;
         let text = path.to_string_lossy();
         if pintaildb_common::file_system::is_remote(&text) {
             return Self::open_remote(path, options);
@@ -1336,12 +1372,15 @@ impl DatabaseInstance {
                 });
             }
         }
-        let db = Arc::new(db);
-        // what holds on to it, once whoever opened it is done with it (`ATTACH` names it first)
-        if !options.no_write_ahead {
-            Self::write_ahead_with(&db);
+        Ok(Arc::new(db))
+    }
+
+    /// What refers to a database that was opened, once whoever opened it is done with it (`ATTACH` names it first).
+    fn finish_opening(db: &Arc<DatabaseInstance>) {
+        if let Some(open_file) = &*db.open_file.lock() {
+            open_file.opened(Arc::downgrade(db));
         }
-        Ok(db)
+        Self::write_ahead_with(db);
     }
 
     /// Appends of a database in a file go to blocks of their own ahead of a checkpoint (`OptimisticDataWriter`).
@@ -2657,6 +2696,9 @@ pub struct ClientContext {
     result_request: Option<ResultRequest>,
     /// what is wanted of the result of the SELECT running now, until its result collector takes it
     result_target: Option<ResultRequest>,
+    /// `MetaTransaction::UseDatabase`: the attached databases that the running statement found by name, which a DETACH
+    /// closes only once it has ended
+    used: Arc<Mutex<Vec<Arc<DatabaseInstance>>>>,
     /// what the streamed query that runs reads its tables by
     snapshot: Option<Arc<pintaildb_core::execution::snapshot::QuerySnapshot>>,
     /// its temporary objects, which the `temp` catalog holds in C++
@@ -3020,6 +3062,7 @@ impl ClientContext {
             nested: false,
             result_request: None,
             result_target: None,
+            used: Arc::default(),
             snapshot: None,
             temp: SessionTemp::new_schema(),
             session_watch: None,
@@ -3620,7 +3663,7 @@ impl ClientContext {
         let (db, session) = (self.home.clone(), self.settings.clone());
         let (list_db, list_session) = (self.home.clone(), self.settings.clone());
         let files_db = self.home.clone();
-        let attached_db = self.home.clone();
+        let (attached_db, used) = (self.home.clone(), self.used.clone());
         let transaction_catalogs: Vec<(Arc<Catalog>, Arc<Catalog>)> = self
             .transaction
             .as_ref()
@@ -3735,6 +3778,7 @@ impl ClientContext {
                         read_only: true,
                         settings: Some(home.settings.clone()),
                         buffer_pool: Some(home.buffer_pool.clone()),
+                        opened_as: Some("__pintaildb_reader"),
                         ..AttachOptions::default()
                     };
                     let database = DatabaseInstance::open_with(Path::new(path), &options)?;
@@ -3812,11 +3856,16 @@ impl ClientContext {
                 let catalog = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
                     attached_db.catalog.clone()
                 } else {
-                    attached_db
-                        .attached
-                        .read()
-                        .get(&name.to_lowercase())
-                        .map(|database| database.catalog.clone())?
+                    let database = attached_db.attached.read().get(&name.to_lowercase()).cloned()?;
+                    let catalog = database.catalog.clone();
+                    // (what only binds, without running, keeps nothing)
+                    if pintaildb_core::execution::interrupt::state().is_active() {
+                        let mut used = used.lock();
+                        if !used.iter().any(|other| Arc::ptr_eq(other, &database)) {
+                            used.push(database);
+                        }
+                    }
+                    catalog
                 };
                 // a database the transaction changed is read as the transaction sees it
                 Some(
@@ -5027,6 +5076,17 @@ impl ClientContext {
         transaction_type: TransactionType,
         modifier: TransactionModifier,
     ) -> Result<MaterializedQueryResult> {
+        let result = self.change_transaction(transaction_type, modifier);
+        // the last to use a database that was detached meanwhile
+        let closed = self.close_detached_home();
+        result.and_then(|result| closed.map(|()| result))
+    }
+
+    fn change_transaction(
+        &mut self,
+        transaction_type: TransactionType,
+        modifier: TransactionModifier,
+    ) -> Result<MaterializedQueryResult> {
         let error = |message: &str| Error::new(ErrorKind::Transaction, message);
         match transaction_type {
             TransactionType::Begin => {
@@ -5084,7 +5144,8 @@ impl ClientContext {
                     order.sort_by_key(|&at| is_modified(&databases[at]));
                     for at in order {
                         let writing = databases[at].statements.write();
-                        if let Err(error) = transaction.forks[at].1.commit() {
+                        let valid = self.check_valid(&databases[at]);
+                        if let Err(error) = valid.and_then(|()| transaction.forks[at].1.commit()) {
                             drop(writing);
                             self.end_transaction(transaction);
                             return Err(error);
@@ -5126,6 +5187,10 @@ impl ClientContext {
                 let invalid = self.touched_invalid(&transaction);
                 let databases: Vec<_> = transaction.forks.iter().map(|(database, _)| database.clone()).collect();
                 // what the transaction attached is not attached any more; what it detached stays detached
+                transaction
+                    .attached
+                    .iter()
+                    .for_each(|database| database.mark_detached());
                 let mut attached = self.home.attached.write();
                 attached.retain(|_, database| !transaction.attached.iter().any(|a| Arc::ptr_eq(a, database)));
                 drop(attached);
@@ -5259,8 +5324,6 @@ impl ClientContext {
                 .eq_ignore_ascii_case("before_wal_flush")
     }
 
-    /// `ValidChecker`: a database that had a fatal error takes nothing more, and neither does what
-    /// else is attached if it was the one this connection was made to.
     /// Whether `database` was detached: it is not the connection's, nor attached to it.
     fn is_detached(&self, database: &Arc<DatabaseInstance>) -> bool {
         !Arc::ptr_eq(database, &self.home) && !self.home.attached.read().values().any(|a| Arc::ptr_eq(a, database))
@@ -5275,6 +5338,8 @@ impl ClientContext {
             .find_map(|(database, _)| self.check_valid(database).err())
     }
 
+    /// `ValidChecker`: a database that had a fatal error takes nothing more, and neither does what
+    /// else is attached if it was the one this connection was made to. Nor does one that was detached and closed.
     fn check_valid(&self, database: &DatabaseInstance) -> Result<()> {
         if let Some(reason) = &*self.home.invalid.lock() {
             return Err(Error::new(
@@ -5288,6 +5353,12 @@ impl ClientContext {
         if let Some(reason) = &*database.invalid.lock() {
             return Err(database.invalid_error(reason));
         }
+        if database.closed.load(AtomicOrdering::SeqCst) {
+            return Err(Error::new(
+                ErrorKind::Catalog,
+                format!("Catalog with name {} does not exist!", database.name),
+            ));
+        }
         Ok(())
     }
 
@@ -5298,6 +5369,11 @@ impl ClientContext {
             database.transactions.lock().open.remove(&self.id);
         }
         self.db.transactions.lock().open.remove(&self.id);
+        // BEGIN counted it at the database that was the default one then
+        self.home.transactions.lock().open.remove(&self.id);
+        for database in self.home.attached.read().values() {
+            database.transactions.lock().open.remove(&self.id);
+        }
     }
 
     /// `plan` written as a plan fragment and read back (`planner::fragment::round_trip`), each of its tables found by
@@ -5514,13 +5590,14 @@ impl ClientContext {
         if let Some(transaction) = &mut self.transaction {
             let mut fork = {
                 let _reading = db.statements.read();
+                // with the lock, so that a DETACH of the database sees it
+                db.transactions.lock().open.insert(self.id);
                 db.catalog.fork()
             };
             // the temporary objects the transaction made so far are those of its first database's fork
             if let Some((_, first)) = transaction.forks.first() {
                 fork.share_temp(first);
             }
-            db.transactions.lock().open.insert(self.id);
             transaction.forks.push((db, fork));
         }
     }
@@ -5557,6 +5634,9 @@ impl ClientContext {
         let mut result = interrupt::with_state(state, || {
             pintaildb_core::function::icu::with_zone(zone, || catch_panic(|| self.run_statement_inner(statement)))
         });
+        // the last statement to use a database that was detached meanwhile closes it
+        let used = std::mem::take(&mut *self.used.lock());
+        drop(used);
         // `ClientContext::Query`: the statements after a failed one are not bothered by an interruption
         if result.is_err() {
             self.interrupt.clear();
@@ -5845,13 +5925,14 @@ impl ClientContext {
                 // its reader may take its time, or wait for a statement of another connection
                 let reading = statement_lock::StreamedRead::start(&db, self.id, sender);
                 self.snapshot = Some(reading.snapshot());
-                let result = self.execute_statement(statement);
+                let result = self.check_valid(&db).and_then(|()| self.execute_statement(statement));
                 self.snapshot = None;
                 drop(reading);
-                result
+                // the last to use a database that was detached meanwhile
+                result.and_then(|result| self.close_detached_home().map(|()| result))
             } else {
                 let _reading = db.statements.read();
-                self.execute_statement(statement)
+                self.check_valid(&db).and_then(|()| self.execute_statement(statement))
             }
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
             // which takes the lock of the database that it is about
@@ -5862,7 +5943,8 @@ impl ClientContext {
             let before = (changes_entries && db.catalog.has_forks()).then(|| db.catalog.snapshot());
             // what others added stays: this is only known for sure while nobody else can write
             let rows = appending.as_ref().map(|table| table.row_count());
-            let result = self.execute_statement(statement);
+            // it may have been closed while this waited for the lock
+            let result = self.check_valid(&db).and_then(|()| self.execute_statement(statement));
             if result.is_err()
                 && let (Some(table), Some(rows)) = (&appending, rows)
             {
@@ -6780,55 +6862,28 @@ impl ClientContext {
                 format!("Cannot open database \"{path}\" in read-only mode: database does not exist"),
             ));
         }
-        // `DatabaseFilePathManager::InsertDatabasePath`: one file, one read-write attachment
-        if !in_memory {
-            let canonical = std::fs::canonicalize(&path).ok();
-            // a detached database the connection was made to has let go of its file
-            let mut databases: Vec<Arc<DatabaseInstance>> = (!self.home.is_detached())
-                .then(|| self.home.clone())
-                .into_iter()
-                .collect();
-            databases.extend(self.home.attached.read().values().cloned());
-            // a file whose database was detached but is still held is not free yet
-            let detaching: Vec<Arc<DatabaseInstance>> = self
-                .home
-                .detaching
-                .lock()
-                .iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .collect();
-            for existing in detaching {
-                let Some(file) = &existing.file else { continue };
-                let same = canonical.as_ref().map_or(file.path == Path::new(&path), |c| {
-                    std::fs::canonicalize(&file.path).is_ok_and(|p| p == *c)
-                });
-                if same {
-                    return Err(Error::new(
-                        ErrorKind::ResourceInUse,
-                        format!(
-                            "Unique file handle conflict: Cannot attach {name} - the database file \"{path}\" is in \
-                             the process of being detached"
-                        ),
-                    ));
+        // `DatabaseFilePathManager::InsertDatabasePath`: one file, one read-write attachment, from before it is opened
+        // until it has been closed
+        if !in_memory && (options.pintaildb_type || !storage::is_open_file(Path::new(&path))) {
+            let asker = open_files::Asker::Attach {
+                home: self.home.number,
+                if_not_exists: info.on_conflict == Conflict::Ignore,
+            };
+            let taken = loop {
+                match open_files::OpenFile::take(Path::new(&path), &name, options.read_only, asker) {
+                    Ok(taken) => break taken,
+                    Err(open_files::Taken::Conflict(error)) => return Err(error),
+                    // `DatabaseManager::AttachDatabase`: another connection attaches it, and may not be done yet
+                    Err(open_files::Taken::Attached) => {
+                        if self.find_database(&name).is_some() {
+                            return Ok(name);
+                        }
+                        pintaildb_core::execution::interrupt::check()?;
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
                 }
-            }
-            for existing in databases {
-                let Some(file) = &existing.file else { continue };
-                let same = canonical.as_ref().map_or(file.path == Path::new(&path), |c| {
-                    std::fs::canonicalize(&file.path).is_ok_and(|p| p == *c)
-                });
-                let existing_read_only = matches!(existing.file_access, Some(FileAccess::ReadOnly(_)));
-                if same && !(options.read_only && existing_read_only) {
-                    return Err(Error::new(
-                        ErrorKind::ResourceInUse,
-                        format!(
-                            "Unique file handle conflict: Cannot attach {name} - the database file \"{path}\" is \
-                             already attached by database \"{}\"",
-                            existing.name
-                        ),
-                    ));
-                }
-            }
+            };
+            *options.taken.lock() = Some(taken);
         }
         let database = if in_memory {
             let mut database = DatabaseInstance::with_file_access(None);
@@ -6868,7 +6923,7 @@ impl ClientContext {
                     false,
                 )?;
             }
-            DatabaseInstance::write_ahead_with(&opened);
+            DatabaseInstance::finish_opening(&opened);
             opened
         };
         database.catalog.set_database_list(self.database_list());
@@ -6881,10 +6936,19 @@ impl ClientContext {
         database
             .checkpoint_on_shutdown
             .store(on_shutdown, AtomicOrdering::SeqCst);
+        // `DatabaseManager::FinalizeAttach`: another connection may have attached another file by this name meanwhile
+        match self.home.attached.write().entry(name.to_lowercase()) {
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(database.clone()),
+            std::collections::btree_map::Entry::Occupied(_) => {
+                return Err(Error::new(
+                    ErrorKind::Binder,
+                    format!("Failed to attach database: database with name \"{name}\" already exists"),
+                ));
+            }
+        };
         if let Some(transaction) = &mut self.transaction {
-            transaction.attached.push(database.clone());
+            transaction.attached.push(database);
         }
-        self.home.attached.write().insert(name.to_lowercase(), database);
         Ok(name)
     }
 
@@ -6955,16 +7019,7 @@ impl ClientContext {
             && !self.home.attached.read().contains_key(&name.to_lowercase())
             && !self.home.detached.swap(true, AtomicOrdering::SeqCst)
         {
-            let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
-            return self.home.close_checkpoint(&abort).map_err(|error| {
-                Error::new(
-                    error.kind,
-                    format!(
-                        "Detached database '{}', but CHECKPOINT during DETACH failed. \n{}",
-                        self.home.name, error.message
-                    ),
-                )
-            });
+            return self.close_detached_home();
         }
         let removed = self.home.attached.write().remove(&name.to_lowercase());
         let Some(database) = removed else {
@@ -6976,20 +7031,53 @@ impl ClientContext {
             }
             return Ok(());
         };
-        // `AttachedDatabase::Close`: the last one to hold it checkpoints it, here or once a transaction that still
-        // has it ends
-        if Arc::strong_count(&database) > 1 {
-            let mut detaching = self.home.detaching.lock();
-            detaching.retain(|weak| weak.strong_count() > 0);
-            detaching.push(Arc::downgrade(&database));
-        }
+        // `AttachedDatabase::Close`: the last one to hold it checkpoints it, here or once a statement or a transaction
+        // that still has it ends
+        database.mark_detached();
         self.close_detached(database)
+    }
+
+    /// Closes the database the connections were made to, if it was detached and nobody uses it any more: no transaction
+    /// and no open result. The last one to use it calls this again. The connections keep the database, so its file is let
+    /// go here, and nothing is written to it from then on ([`Self::check_valid`]).
+    fn close_detached_home(&self) -> Result<()> {
+        let home = &self.home;
+        if !home.is_detached() || home.closed.load(AtomicOrdering::SeqCst) {
+            return Ok(());
+        }
+        home.mark_detached();
+        // the statements that run now may write
+        let _writing = home.statements.write();
+        // (a streamed query that let go of the lock counts as a transaction)
+        if !home.transactions.lock().open.is_empty() {
+            return Ok(());
+        }
+        if home.closed.swap(true, AtomicOrdering::SeqCst) {
+            return Ok(());
+        }
+        let open_file = home.open_file.lock().take();
+        if let Some(open_file) = &open_file {
+            open_file.closing();
+        }
+        let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
+        home.close_checkpoint(&abort).map_err(|error| {
+            Error::new(
+                error.kind,
+                format!(
+                    "Detached database '{}', but CHECKPOINT during DETACH failed. \n{}",
+                    home.name, error.message
+                ),
+            )
+        })
     }
 
     /// `AttachedDatabase::Close(DatabaseCloseAction::CHECKPOINT)` of a detached database nobody else holds.
     fn close_detached(&self, database: Arc<DatabaseInstance>) -> Result<()> {
         if Arc::strong_count(&database) > 1 {
             return Ok(());
+        }
+        if let Some(open_file) = &*database.open_file.lock() {
+            open_file.closing();
         }
         // `InvokeCloseIfLastReference`: `checkpoint_on_detach` decides, and by default `checkpoint_on_shutdown` does
         match self.setting_text("checkpoint_on_detach").to_uppercase().as_str() {
@@ -9156,6 +9244,13 @@ fn on_create_conflict(conflict: AstConflict) -> OnCreateConflict {
 }
 
 impl DatabaseInstance {
+    /// `AttachedDatabase::OnDetach`
+    fn mark_detached(&self) {
+        if let Some(open_file) = &*self.open_file.lock() {
+            open_file.detached();
+        }
+    }
+
     /// Whether `DETACH` took this database away by name (only the one connections were made to).
     fn is_detached(&self) -> bool {
         self.detached.load(AtomicOrdering::SeqCst)
@@ -9199,6 +9294,8 @@ impl Drop for ClientContext {
     fn drop(&mut self) {
         if let Some(transaction) = self.transaction.take() {
             self.end_transaction(transaction);
+            // the last to use a database that was detached meanwhile; an error stays with the log, which has everything
+            let _ = self.close_detached_home();
         }
         self.home.connections.fetch_sub(1, AtomicOrdering::SeqCst);
     }

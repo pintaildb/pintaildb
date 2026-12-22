@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- Opening a database file that the same process has open already is an error now, unless both only read it. Before, it gave
+  a second database that could damage the file. Open it once and make several connections from that `Database`; in the C
+  API, open it through the instance cache. Python's `connect` does this already.
+
 ### New features
 
 - `pintaildb notebook --listen ADDRESS` lets other computers open the notebook without an ssh tunnel. The link's token is
@@ -14,6 +20,8 @@
 
 ### Fixes
 
+- Tables could be lost, mostly without an error, when several connections of one process attached and detached the same
+  database file at the same time. An `ATTACH` while the file is still being detached now fails, as in C++.
 - Statements on other connections, such as `INSERT`, `CREATE` or `COMMIT`, no longer wait while a streamed result is open
   and not read to its end. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused.
 - A damaged compressed text column is always reported as corrupt. Before, a query that read only rows before the damage
