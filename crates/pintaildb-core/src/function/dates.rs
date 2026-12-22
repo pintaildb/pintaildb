@@ -37,6 +37,18 @@ enum Moment {
     Interval(Interval),
 }
 
+/// The microseconds of a timestamp of type `id`, stored as `raw` in the unit of that type; `None` for an infinity, which
+/// every one of these types stores as the same two numbers.
+#[inline(always)]
+fn finite_micros(id: LogicalTypeId, raw: i64) -> Option<i64> {
+    Timestamp(raw).is_finite().then(|| match id {
+        LogicalTypeId::TimestampSec => raw.saturating_mul(MICROS_PER_SEC),
+        LogicalTypeId::TimestampMs => raw.saturating_mul(1000),
+        LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => raw.div_euclid(1000),
+        _ => raw,
+    })
+}
+
 fn moment(value: &Value) -> Option<Moment> {
     let int = value.as_i128();
     Some(match value.logical_type().id() {
@@ -56,24 +68,7 @@ fn moment(value: &Value) -> Option<Moment> {
             };
             Moment::Interval(*interval)
         }
-        LogicalTypeId::TimestampSec
-        | LogicalTypeId::TimestampMs
-        | LogicalTypeId::TimestampNs
-        | LogicalTypeId::TimestampTzNs => {
-            let raw = int? as i64;
-            Moment::Timestamp(match value.logical_type().id() {
-                LogicalTypeId::TimestampSec => raw.saturating_mul(MICROS_PER_SEC),
-                LogicalTypeId::TimestampMs => raw.saturating_mul(1000),
-                _ => raw.div_euclid(1000),
-            })
-        }
-        _ => {
-            let micros = int? as i64;
-            if !Timestamp(micros).is_finite() {
-                return None;
-            }
-            Moment::Timestamp(micros)
-        }
+        id => Moment::Timestamp(finite_micros(id, int? as i64)?),
     })
 }
 
@@ -946,7 +941,7 @@ fn micros_of(moment: Moment) -> Option<i64> {
 }
 
 /// `epoch_ms`, `epoch_us` and `epoch_ns` of a DATE or a timestamp: `scale` is 1, 1000 or 1,000,000 units a millisecond.
-/// NULL for an infinite DATE or timestamp in microseconds; the other precisions scale theirs like any value.
+/// NULL for an infinite one.
 fn epoch_scaled(args: &DataChunk, result: &mut Vector, scale: i64) -> Result<()> {
     let (input, count) = (args.column(0), args.len());
     let id = input.logical_type().id();
@@ -967,21 +962,22 @@ fn epoch_scaled(args: &DataChunk, result: &mut Vector, scale: i64) -> Result<()>
             }
         });
     }
-    let nanos = matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs);
     // a TIMESTAMP_NS keeps its nanoseconds
-    if nanos && scale == 1_000_000 {
+    if scale == 1_000_000 && matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs) {
         executor::unary_nullable::<i64, i64>(input, result, count, |raw| Timestamp(raw).is_finite().then_some(raw));
         return Ok(());
     }
+    // a loop of its own for each type
+    macro_rules! scaled {
+        ($id:expr) => {
+            micros_scaled(input, result, count, scale, |raw| finite_micros($id, raw))
+        };
+    }
     match id {
-        LogicalTypeId::TimestampSec => micros_scaled(input, result, count, scale, |raw| {
-            Some(raw.saturating_mul(MICROS_PER_SEC))
-        }),
-        LogicalTypeId::TimestampMs => micros_scaled(input, result, count, scale, |raw| Some(raw.saturating_mul(1000))),
-        _ if nanos => micros_scaled(input, result, count, scale, |raw| Some(raw.div_euclid(1000))),
-        _ => micros_scaled(input, result, count, scale, |raw| {
-            Timestamp(raw).is_finite().then_some(raw)
-        }),
+        LogicalTypeId::TimestampSec => scaled!(LogicalTypeId::TimestampSec),
+        LogicalTypeId::TimestampMs => scaled!(LogicalTypeId::TimestampMs),
+        LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => scaled!(LogicalTypeId::TimestampNs),
+        _ => scaled!(LogicalTypeId::Timestamp),
     }
 }
 
@@ -1110,7 +1106,11 @@ fn nanosecond(args: &DataChunk, result: &mut Vector) -> Result<()> {
             LogicalTypeId::TimeNs | LogicalTypeId::TimestampNs
         ) && let Some(nanos) = row[0].as_i128()
         {
-            return Ok(Value::bigint(nanos.rem_euclid(60_000_000_000) as i64));
+            // an infinite TIMESTAMP_NS has no parts; a TIME_NS is never infinite
+            return Ok(match moment(&row[0]) {
+                Some(_) => Value::bigint(nanos.rem_euclid(60_000_000_000) as i64),
+                None => Value::null(LogicalType::BIGINT),
+            });
         }
         Ok(match moment(&row[0]) {
             Some(m) => match part_of(DatePart::Microseconds, m)? {
@@ -1356,11 +1356,12 @@ fn date_trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
             Some(m) => micros_of(m).expect("a date or a timestamp"),
             None => {
                 let raw = row[1].as_i128().unwrap_or(0);
-                return Ok(Value::timestamp(if raw > 0 {
+                let infinity = if raw > 0 {
                     Timestamp::INFINITY
                 } else {
                     Timestamp::NINFINITY
-                }));
+                };
+                return Value::new(ty.clone(), ValueData::Int64(infinity.0));
             }
         };
         let truncated = truncate(part, micros)?;
@@ -2190,7 +2191,11 @@ fn shift_moments_by(
                 1000
             };
             executor::binary_fallible(moments, intervals, result, count, |ticks: i64, interval: Interval| {
-                add_interval(ticks.saturating_mul(scale), by(interval)?).map(Some)
+                let interval = by(interval)?;
+                if !Timestamp(ticks).is_finite() {
+                    return Ok(Some(ticks));
+                }
+                add_interval(ticks.saturating_mul(scale), interval).map(Some)
             })
         }
         _ => executor::binary_fallible(moments, intervals, result, count, |micros: i64, interval: Interval| {
