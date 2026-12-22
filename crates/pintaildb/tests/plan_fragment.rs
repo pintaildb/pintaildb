@@ -338,6 +338,8 @@ fn fragments_run_on_the_threads_of_their_worker() {
 struct Losing {
     workers: Arc<LocalWorkers>,
     times: usize,
+    /// whether one is lost only once the cut gave its rows, rather than before
+    late: bool,
     /// how often each cut lost one
     lost: Mutex<HashMap<u64, usize>>,
 }
@@ -347,8 +349,16 @@ impl Losing {
         Arc::new(Self {
             workers: Arc::clone(workers),
             times,
+            late: false,
             lost: Mutex::default(),
         })
+    }
+
+    fn lose(&self, work: &Work) -> pintaildb::Result<()> {
+        for (id, _) in &work.exchanges {
+            self.transport().fail(*id, "a worker was lost");
+        }
+        Err(Error::new(ErrorKind::Connection, "a worker was lost"))
     }
 }
 
@@ -366,18 +376,18 @@ impl Workers for Losing {
     }
 
     fn run(&self, work: &Work, interrupt: InterruptState) -> pintaildb::Result<()> {
-        {
+        let loses = {
             let mut lost = self.lost.lock().unwrap();
             let lost = lost.entry(work.query).or_default();
-            if *lost < self.times {
-                *lost += 1;
-                for (id, _) in &work.exchanges {
-                    self.transport().fail(*id, "a worker was lost");
-                }
-                return Err(Error::new(ErrorKind::Connection, "a worker was lost"));
-            }
+            let loses = *lost < self.times;
+            *lost += usize::from(loses);
+            loses
+        };
+        if loses && !self.late {
+            return self.lose(work);
         }
-        self.workers.run(work, interrupt)
+        self.workers.run(work, interrupt)?;
+        if loses { self.lose(work) } else { Ok(()) }
     }
 }
 
@@ -408,6 +418,34 @@ fn a_cut_that_loses_a_worker_runs_again_once() {
     assert_eq!(workers.envelopes_sent() - sent, 2 * once, "it ran once after the loss");
 }
 
+/// Rows that were handed on can't be taken back, and a second run would give them again, in another order.
+#[test]
+fn a_cut_that_gave_rows_does_not_run_again() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET max_execution_time = 120000").unwrap();
+    let workers = Arc::new(database.local_workers(2, 1));
+    // more rows than the gather holds at once, so that some were read when the workers are done
+    let sql = "SELECT i, count(*), 'a text of some length ' || i AS s FROM range(200000) r(i) GROUP BY i";
+    let run = |connection: &mut Connection, losing: Losing| {
+        let sent = workers.envelopes_sent();
+        connection.set_workers(Some(Arc::new(losing) as Arc<dyn Workers>));
+        let result = with_forced_partitions(Some(2), || connection.query(sql));
+        (result.map(|result| result.row_count()), workers.envelopes_sent() - sent)
+    };
+    let losing = |times: usize| Losing {
+        workers: Arc::clone(&workers),
+        times,
+        late: true,
+        lost: Mutex::default(),
+    };
+    let (rows, once) = run(&mut connection, losing(0));
+    assert!(rows.unwrap() == 200_000 && once > 0);
+    let (result, sent) = run(&mut connection, losing(1));
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Connection);
+    assert_eq!(sent, once);
+}
+
 /// Only the cut runs again, not its statement: what others of the statement's cuts gave, what it wrote and what a
 /// sequence counted stay as they are, once.
 #[test]
@@ -429,8 +467,7 @@ fn a_statement_with_effects_has_them_once_when_its_cuts_run_again() {
         connection.set_workers(Some(Arc::clone(&losing) as Arc<dyn Workers>));
         with_forced_partitions(Some(2), || connection.query(sql)).unwrap();
         connection.set_workers(None);
-        let cuts = losing.lost.lock().unwrap().len();
-        cuts
+        losing.lost.lock().unwrap().len()
     };
     assert!(lose(&format!("INSERT INTO t {all}")) > 0);
     assert!(lose(&format!("COPY ({all}) TO '{}' (HEADER)", file.display())) > 0);

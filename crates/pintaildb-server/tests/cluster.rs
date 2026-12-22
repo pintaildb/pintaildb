@@ -2,7 +2,7 @@
 //! the errors the query has in one process, a query that is interrupted stops on them, one that dies is
 //! replaced by those left, and with TLS only the cluster's own processes take part.
 
-use pintaildb::{Connection, Database, StreamItem};
+use pintaildb::{Connection, Database};
 use pintaildb_cluster::{Cluster, SecurityOptions, TlsFiles};
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
 use pintaildb_core::execution::exchange::workers::Workers;
@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 const SECRET: &str = "a secret of the cluster's tests";
 const LONG_QUERY: &str = "SELECT i % 7 AS g, count(*) FROM range(1000000000000) t(i) GROUP BY g";
+
+/// No query of these tests takes so long, unless something is wrong.
+const TIME_LIMIT: &str = "SET max_execution_time = 120000";
 
 fn secret() -> String {
     SECRET.replace(' ', "-")
@@ -170,6 +173,8 @@ fn cluster(workers: usize) -> (Arc<Cluster>, Vec<WorkerProcess>) {
 fn connection(cluster: &Arc<Cluster>) -> Connection {
     let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
     connection.set_workers(Some(Arc::clone(cluster) as Arc<dyn Workers>));
+    // a test that goes wrong ends
+    connection.query(TIME_LIMIT).unwrap();
     connection
 }
 
@@ -380,6 +385,10 @@ fn a_query_whose_worker_dies_runs_again_on_those_left() {
         };
         assert_eq!(rows, expected, "{sql}");
         assert_eq!(cluster.worker_count(), 1);
+        // the next runs on the one that is left
+        let sent = cluster.fragments_sent();
+        assert_eq!(distributed(&mut connection, &query).unwrap(), expected);
+        assert!(cluster.fragments_sent() > sent);
         processes.push(WorkerProcess::start(cluster.address(), &plain(&secret()), &[]));
         assert!(cluster.wait_for_workers(2, Duration::from_secs(60)));
     }
@@ -394,22 +403,22 @@ fn a_query_that_runs_again_can_be_stopped() {
     let mut connection = connection(&cluster);
     // how many fragments one run of it is
     let file = std::env::temp_dir().join(format!("pintaildb-cluster-stop-{}.csv", std::process::id()));
-    let small = LONG_QUERY.replace("1000000000000", "1000");
+    let copy = |query: &str| format!("COPY ({query}) TO '{}'", file.display());
     let sent = cluster.fragments_sent();
-    distributed(&mut connection, &small).unwrap();
+    distributed(&mut connection, &copy(&LONG_QUERY.replace("1000000000000", "1000"))).unwrap();
     let once = cluster.fragments_sent() - sent;
+    std::fs::remove_file(&file).unwrap();
     for deadline in [false, true] {
         let setting = if deadline {
             "SET max_execution_time = 5000"
         } else {
-            "RESET max_execution_time"
+            TIME_LIMIT
         };
         connection.query(setting).unwrap();
         let interrupt = connection.interrupt_handle();
         let started = Instant::now();
         let sent = cluster.fragments_sent();
         let again = || cluster.fragments_sent() - sent == 2 * once;
-        let copy = format!("COPY ({LONG_QUERY}) TO '{}'", file.display());
         let error = std::thread::scope(|scope| {
             if !deadline {
                 scope.spawn(|| {
@@ -421,7 +430,7 @@ fn a_query_that_runs_again_can_be_stopped() {
                 });
             }
             let dies = processes.pop().unwrap();
-            with_a_worker_lost(&cluster, dies, || distributed(&mut connection, &copy)).unwrap_err()
+            with_a_worker_lost(&cluster, dies, || distributed(&mut connection, &copy(LONG_QUERY))).unwrap_err()
         });
         assert_eq!(error.kind, pintaildb::ErrorKind::Interrupt, "{error}");
         assert!(again(), "it ran again before it was stopped");
@@ -483,39 +492,6 @@ fn a_query_fails_when_the_last_worker_dies() {
     assert_eq!(error.kind, pintaildb::ErrorKind::Connection, "{error}");
     assert!(started.elapsed() < Duration::from_secs(30));
     assert_eq!(cluster.worker_count(), 0);
-}
-
-/// Rows that went on can't be taken back, and the query would give them again, in another order.
-#[cfg(unix)]
-#[test]
-fn a_query_that_gave_rows_fails_when_its_worker_dies() {
-    let (cluster, mut processes) = cluster(2);
-    let mut connection = connection(&cluster);
-    let mut dies = Some(processes.pop().unwrap());
-    let sent = cluster.fragments_sent();
-    let mut once = 0;
-    // more rows than the exchanges hold, so that no worker is done when the first of them arrive
-    let sql = "SELECT i, i % 7 AS g FROM range(1000000000000) r(i)";
-    let error = with_forced_partitions(Some(2), || {
-        connection.query_stream(sql, |item| {
-            if matches!(item, StreamItem::Chunk(_)) && dies.take().is_some() {
-                once = cluster.fragments_sent() - sent;
-            }
-            Ok(())
-        })
-    })
-    .unwrap_err();
-    assert!(error.message.contains("the worker at"), "{error}");
-    assert!(once > 0);
-    assert_eq!(cluster.fragments_sent() - sent, once, "it did not run again");
-    // the next runs on the worker that is left
-    let rows = distributed(
-        &mut connection,
-        "SELECT i % 2 AS g, count(*) FROM range(1000) r(i) GROUP BY g",
-    )
-    .unwrap();
-    assert_eq!(rows, [["0", "500"], ["1", "500"]]);
-    assert_eq!(cluster.worker_count(), 1);
 }
 
 #[test]
