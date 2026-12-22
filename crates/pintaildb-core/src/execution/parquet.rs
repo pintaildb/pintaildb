@@ -3026,12 +3026,12 @@ fn native_filters(
         };
         let mut exprs = exprs;
         exprs.iter_mut().for_each(to_first);
-        let cast = shared_cast(scan, column, &mut exprs);
+        let shared = shared_by_filters(scan, column, &mut exprs);
         out.push(native::NativeFilter {
             column: *native,
             exprs,
             at,
-            cast,
+            shared,
         });
     }
     out
@@ -3059,12 +3059,75 @@ pub(super) fn text_cast(expr: &crate::planner::expression::BoundExpr) -> Option<
     }
 }
 
-/// Whether both are the same cast from text of the same column.
-pub(super) fn same_cast_of_column(
-    a: &crate::planner::expression::BoundExpr,
-    b: &crate::planner::expression::BoundExpr,
-) -> bool {
-    same_text_cast(a, b) && text_cast(a) == text_cast(b)
+/// The column of a value worth making once for a filter and what is above the scan: a cast from text, or a function of
+/// one column and constants, casts between them included. Not arithmetic, which costs no more than passing its result
+/// on, nor a function of a cast from text, where the cast is what is shared, nor of a nested column, whose fields a
+/// scan puts out by themselves.
+pub(super) fn shared_value(expr: &crate::planner::expression::BoundExpr) -> Option<usize> {
+    use crate::planner::expression::{BoundExpr, BoundExprKind};
+    if let Some((at, _)) = text_cast(expr) {
+        return Some(at);
+    }
+    let BoundExprKind::Function { is_operator, .. } = &expr.kind else {
+        return None;
+    };
+    if *is_operator && expr.return_type.is_numeric() {
+        return None;
+    }
+    fn plain(expr: &BoundExpr) -> bool {
+        let own = match &expr.kind {
+            BoundExprKind::Constant(_) => true,
+            // a user-defined cast looks the same as its TRY_CAST
+            BoundExprKind::Function { function, .. } => function.bound.is_none() || function.name != "CAST",
+            BoundExprKind::Cast { .. } => text_cast(expr).is_none(),
+            BoundExprKind::Reference(_) => !expr.return_type.is_nested(),
+            _ => false,
+        };
+        own && expr.children().into_iter().all(plain)
+    }
+    let mut columns = Vec::new();
+    referenced_columns(expr, &mut columns);
+    match columns[..] {
+        [at] if plain(expr) && !expr.is_volatile() && !crate::optimizer::rewriter::contains_barrier(expr) => Some(at),
+        _ => None,
+    }
+}
+
+/// `expr` with the column it reads at `to`.
+pub(super) fn of_column(
+    expr: &crate::planner::expression::BoundExpr,
+    to: usize,
+) -> crate::planner::expression::BoundExpr {
+    let mut expr = expr.clone();
+    expr.walk_mut(&mut |e| {
+        if let crate::planner::expression::BoundExprKind::Reference(at) = &mut e.kind {
+            *at = to;
+        }
+    });
+    expr
+}
+
+/// Whether both are the same shared value ([`shared_value`]) of the same column, whatever they are called.
+pub(super) fn same_value(a: &crate::planner::expression::BoundExpr, b: &crate::planner::expression::BoundExpr) -> bool {
+    use crate::planner::expression::{BoundExpr, BoundExprKind};
+    if text_cast(a).is_some() || text_cast(b).is_some() {
+        return same_text_cast(a, b) && text_cast(a) == text_cast(b);
+    }
+    let name = |expr: &BoundExpr| match &expr.kind {
+        BoundExprKind::Function { function, .. } => Some(function.name.clone()),
+        _ => None,
+    };
+    let unnamed = |expr: &BoundExpr| {
+        let mut expr = expr.clone();
+        expr.walk_mut(&mut |e| e.alias.clear());
+        format!("{expr:?}")
+    };
+    name(a) == name(b)
+        && a.return_type == b.return_type
+        && a.return_type.collation() == b.return_type.collation()
+        && shared_value(a).is_some()
+        && shared_value(a) == shared_value(b)
+        && unnamed(a) == unnamed(b)
 }
 
 /// The columns `expr` reads ([`page_index::referenced`]).
@@ -3072,25 +3135,68 @@ pub(super) fn referenced_columns(expr: &crate::planner::expression::BoundExpr, c
     page_index::referenced(expr, columns);
 }
 
-/// The casts from text in `expr`.
-pub(super) fn text_casts(
+/// The shared values in `expr` ([`shared_value`]), outer ones first.
+pub(super) fn shared_values(
     expr: &crate::planner::expression::BoundExpr,
     found: &mut Vec<crate::planner::expression::BoundExpr>,
 ) {
     expr.walk(&mut |e| {
-        if text_cast(e).is_some() {
+        if shared_value(e).is_some() {
             found.push(e.clone());
         }
     });
 }
 
-/// Makes each cast of `expr` that is the same as `cast` the column `to`.
-pub(super) fn replace_text_cast(
+/// The shared values in the filter `expr` that every row it keeps has without an error: those that cannot fail, and
+/// those the filter works out for each row it keeps, so not one that only some branch of an OR or a CASE reads.
+pub(super) fn values_of_kept_rows(
+    expr: &crate::planner::expression::BoundExpr,
+    found: &mut Vec<crate::planner::expression::BoundExpr>,
+) {
+    use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator};
+    /// Whether `expr` can fail; a function with bind data, as user-defined ones have, is taken to.
+    fn can_fail(expr: &BoundExpr) -> bool {
+        let mut bound = false;
+        expr.walk(&mut |e| {
+            bound |= matches!(&e.kind, BoundExprKind::Function { function, .. }
+                if function.bound.is_some() && !function.cannot_error);
+        });
+        bound || crate::optimizer::rewriter::can_throw(expr)
+    }
+    /// `made`: `expr` is worked out for every row the filter keeps
+    fn visit(expr: &BoundExpr, made: bool, found: &mut Vec<BoundExpr>) {
+        if shared_value(expr).is_some() && (made || !can_fail(expr)) {
+            found.push(expr.clone());
+        }
+        let short_circuits = matches!(
+            expr.kind,
+            BoundExprKind::Conjunction { .. }
+                | BoundExprKind::Case { .. }
+                | BoundExprKind::Operator {
+                    op: BoundOperator::Coalesce | BoundOperator::Try | BoundOperator::HasError,
+                    ..
+                }
+        );
+        for child in expr.children() {
+            visit(child, made && !short_circuits, found);
+        }
+    }
+    match &expr.kind {
+        // each of them is true for a row that is kept
+        BoundExprKind::Conjunction { and: true, children } => {
+            children.iter().for_each(|child| values_of_kept_rows(child, found));
+        }
+        _ => visit(expr, true, found),
+    }
+}
+
+/// Makes each value of `expr` that is the same as `value` the column `to`.
+pub(super) fn replace_value(
     expr: &mut crate::planner::expression::BoundExpr,
-    cast: &crate::planner::expression::BoundExpr,
+    value: &crate::planner::expression::BoundExpr,
     to: usize,
 ) {
-    if same_cast_of_column(expr, cast) {
+    if same_value(expr, value) {
         // it keeps its name
         let alias = if expr.alias.is_empty() {
             expr.to_string()
@@ -3105,39 +3211,39 @@ pub(super) fn replace_text_cast(
         return;
     }
     for child in expr.children_mut() {
-        replace_text_cast(child, cast, to);
+        replace_value(child, value, to);
     }
 }
 
-/// The cast from text that the filters `exprs` of the scan's `column` (at 0 in them) make more than once, or that is a
-/// pushed field of the scan as well: they read it at 1 then, so that each text is converted once.
-fn shared_cast(
+/// The value that the filters `exprs` of the scan's `column` (at 0 in them) make more than once, or that is a pushed
+/// field of the scan as well: they read it at 1 then, so that it is worked out once for each row.
+fn shared_by_filters(
     scan: &ParquetScanData,
     column: usize,
     exprs: &mut [crate::planner::expression::BoundExpr],
-) -> Option<native::SharedCast> {
-    let mut casts = Vec::new();
-    exprs.iter().for_each(|expr| text_casts(expr, &mut casts));
-    let field = |cast: &crate::planner::expression::BoundExpr| {
+) -> Option<native::SharedValue> {
+    let mut values = Vec::new();
+    exprs.iter().for_each(|expr| shared_values(expr, &mut values));
+    let field = |value: &crate::planner::expression::BoundExpr| {
         scan.extracts
             .iter()
-            .position(|(base, extract)| *base == column && same_text_cast(&extract.expression, cast))
+            .position(|(base, extract)| *base == column && same_value(&extract.expression, value))
     };
-    let cast = casts
+    let value = values
         .iter()
-        .find(|cast| field(cast).is_some())
+        .find(|value| field(value).is_some())
         .or_else(|| {
-            casts
+            values
                 .iter()
-                .find(|cast| casts.iter().filter(|other| same_text_cast(other, cast)).count() > 1)
+                .find(|value| values.iter().filter(|other| same_value(other, value)).count() > 1)
         })?
         .clone();
     for expr in exprs {
-        replace_text_cast(expr, &cast, 1);
+        replace_value(expr, &value, 1);
     }
-    Some(native::SharedCast {
-        field: field(&cast),
-        cast,
+    Some(native::SharedValue {
+        field: field(&value),
+        value,
     })
 }
 

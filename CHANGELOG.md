@@ -31,6 +31,8 @@
 - Reading and filtering text columns with several threads takes less time and memory: for the strings of TPC-H's
   `customer` table, 4.7 instead of 13.0 ms at 8 threads.
 - A Parquet text column that a filter and the query both cast, such as `ts::TIMESTAMP`, is converted once for each row.
+- A function of a Parquet column that a filter and the query both use, such as `strftime(ts, '%Y-%m')`, is worked out
+  once for each row ([#4](https://github.com/pintaildb/pintaildb/pull/4)).
 - A `GROUP BY` with many groups copies its counts and sums less, and shares its tables between threads also for `min` and
   `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL.
 - With workers (experimental), all of them read a table filtered by an `IN` list of five or more constants, not just one.
