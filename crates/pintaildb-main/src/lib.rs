@@ -1370,13 +1370,14 @@ impl DatabaseInstance {
     /// `held` is the lock of this database, kept since what is committed was written. Nobody may read before the rows it
     /// appended have moved from memory to blocks, which making the entries of the log does. Others may read while those
     /// are written to the disk, but no checkpoint may come before the log has them, as the blocks an append left open
-    /// have no place in the file until then.
+    /// have no place in the file until then. `valid` fails if something has invalidated the database.
     fn log_commit(
         &self,
         mut held: Option<parking_lot::RwLockWriteGuard<'_, ()>>,
         threshold: u64,
         entry_limit: u64,
         abort: &str,
+        valid: &dyn Fn() -> Result<()>,
     ) -> Result<Option<(Error, bool)>> {
         let Some(file) = self.file.as_ref().filter(|_| self.file_access.is_none()) else {
             return Ok(None);
@@ -1391,9 +1392,7 @@ impl DatabaseInstance {
         let mut log = file.log.lock();
         // a checkpoint or a commit this one waited for may have failed: what follows in the log could not be told from
         // what is in the file, or would come after a gap
-        if let Some(reason) = &*self.invalid.lock() {
-            return Err(self.invalid_error(reason));
-        }
+        valid()?;
         let identifier = blocks.main_header().db_identifier;
         // `AutomaticCheckpoint`: what the log held before this commit
         let entries = log.entries();
@@ -1410,9 +1409,7 @@ impl DatabaseInstance {
             {
                 let _writing = self.statements.write();
                 // one it waited for may have failed: this commit is nowhere but in memory
-                if let Some(reason) = &*self.invalid.lock() {
-                    return Err(self.invalid_error(reason));
-                }
+                valid()?;
                 return Ok(self.checkpoint_or_invalidate(abort).err().map(|error| (error, false)));
             }
             return Ok(None);
@@ -5143,7 +5140,8 @@ impl ClientContext {
             .trim()
             .parse()
             .unwrap_or(0);
-        match database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort)? {
+        let valid = || self.check_valid(database);
+        match database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort, &valid)? {
             None => Ok(()),
             Some((error, true)) => Err(self.autocheckpoint_error(database, error)),
             // `error.Merge`: with nothing in the log, the commit failed (`TransactionContext::Commit`)

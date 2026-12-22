@@ -244,7 +244,8 @@ fn logs_with_commits_behind_a_marker() {
     let twice = [&p.next[..], &parts("parts", "INSERT INTO t VALUES (4)").next].concat();
     let none: &[u8] = &[];
     // (the file, its log, its second log, what is there)
-    let cases: [(&str, &[u8], Vec<u8>, &[u8], &[usize]); 9] = [
+    type Case<'a> = (&'a str, &'a [u8], Vec<u8>, &'a [u8], &'a [usize]);
+    let cases: [Case; 9] = [
         ("unfinished", &p.before, [&p.log[..], &p.marker].concat(), none, &[1, 2]),
         (
             "finished",
@@ -341,9 +342,9 @@ fn a_delete_behind_a_finished_marker_is_refused() {
     std::fs::write(&path, &p.after).unwrap();
     std::fs::write(with(&path, ".wal"), &log).unwrap();
     for read_only in [true, false] {
-        let error = DatabaseInstance::open_file(&path, read_only)
-            .err()
-            .expect("it can't be told");
+        let Err(error) = DatabaseInstance::open_file(&path, read_only) else {
+            panic!("it can't be told");
+        };
         assert!(error.message.contains("behind the marker of a checkpoint"), "{error}");
     }
     assert_eq!(std::fs::read(&path).unwrap(), p.after);
