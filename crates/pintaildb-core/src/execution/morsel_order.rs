@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 /// What the bits of a batch index above the morsels of a pipeline are: which pipeline it is of.
-const PIPELINE_SHIFT: usize = 40;
+pub(super) const PIPELINE_SHIFT: usize = 40;
 
 #[derive(Debug)]
 pub(crate) struct MorselOrder<T> {

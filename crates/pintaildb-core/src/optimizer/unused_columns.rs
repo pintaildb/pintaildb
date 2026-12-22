@@ -128,7 +128,7 @@ fn has_recursive_cte(op: &LogicalOperator) -> bool {
 
 fn has_repeated_projection(plan: &LogicalOperator) -> bool {
     fn visit(op: &LogicalOperator, seen: &mut HashSet<usize>) -> bool {
-        if let K::Projection { table_index, .. } = &op.kind
+        if let K::Projection { table_index, .. } | K::Union { table_index, .. } = &op.kind
             && !seen.insert(*table_index)
         {
             return true;
@@ -255,6 +255,9 @@ fn collect_columns(expr: &BoundExpr, used: &mut HashSet<ColumnBinding>) {
 fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnBinding>) {
     if !by_position && matches!(op.kind, K::RecursiveCte { .. }) {
         prune_recursive_cte(op, used);
+    }
+    if !by_position && matches!(op.kind, K::Union { .. }) && prune_union(op, used) {
+        return;
     }
     // a scan of a CTE read by position has all of its columns read
     if let K::CteRef { .. } = &op.kind
@@ -833,6 +836,57 @@ fn prune_materialized_cte(
         renumber(&mut op.children[1], &renumbering);
         CTE_READER_RENUMBERING.with(|r| r.borrow_mut().extend(renumbering));
     }
+    true
+}
+
+/// `RemoveUnusedColumns` of a UNION ALL (a UNION has a DISTINCT above it, which reads all of its columns): a projection
+/// of the columns something reads (the first, if none is) goes on top of each child. Not when what reads the union
+/// could not be renumbered (a subquery plan, projections kept in place).
+fn prune_union(op: &mut LogicalOperator, used: &mut HashSet<ColumnBinding>) -> bool {
+    if WINDOW_RENUMBERING.with(|r| r.borrow().is_none()) || KEEP_PROJECTION_COLUMNS.with(std::cell::Cell::get) {
+        return false;
+    }
+    let K::Union { table_index, types } = &mut op.kind else {
+        return false;
+    };
+    let table_index = *table_index;
+    let mut kept: Vec<usize> = (0..types.len())
+        .filter(|&column| used.contains(&ColumnBinding::new(table_index, column)))
+        .collect();
+    if kept.is_empty() {
+        kept.push(0);
+    }
+    if kept.len() >= types.len() {
+        return false;
+    }
+    *types = kept.iter().map(|&column| types[column].clone()).collect();
+    for child in std::mem::take(&mut op.children) {
+        let (bindings, child_types) = (child.column_bindings(), child.types());
+        let expressions = kept
+            .iter()
+            .map(|&column| BoundExpr::column_ref(bindings[column], child_types[column].clone(), String::new()))
+            .collect();
+        let mut narrowed = LogicalOperator::new(
+            K::Projection {
+                table_index: next_table_index(),
+                expressions,
+            },
+            vec![child],
+        );
+        // the union reads all of the projection, by position
+        visit(&mut narrowed, true, used);
+        op.children.push(narrowed);
+    }
+    WINDOW_RENUMBERING.with(|r| {
+        if let Some(renumbering) = r.borrow_mut().as_mut() {
+            for (new, &old) in kept.iter().enumerate().filter(|(new, old)| new != *old) {
+                renumbering.insert(
+                    ColumnBinding::new(table_index, old),
+                    ColumnBinding::new(table_index, new),
+                );
+            }
+        }
+    });
     true
 }
 

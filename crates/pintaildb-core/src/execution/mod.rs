@@ -637,6 +637,93 @@ fn aggregate_in_scan(op: &mut LogicalOperator) {
     }));
 }
 
+/// A cast from text that a projection or an aggregate makes of a column of the Parquet scan below it, and that a filter
+/// of the scan on that column makes too: the scan puts it out, as it has it for the rows its filter kept, so that each
+/// text is converted once. (C++ converts it for each comparison of the filter, and again above the scan.)
+fn share_filter_casts(op: &mut LogicalOperator) {
+    if !matches!(
+        op.kind,
+        LogicalOperatorKind::Projection { .. } | LogicalOperatorKind::Aggregate { .. }
+    ) || op.children.len() != 1
+    {
+        return;
+    }
+    let LogicalOperatorKind::ParquetScan { scan, .. } = &op.children[0].kind else {
+        return;
+    };
+    if !scan.native_decoder || scan.filters.is_empty() || scan.aggregate.is_some() {
+        return;
+    }
+    // the casts of the filters that read one column, of the scan's own columns
+    let mut filtered = Vec::new();
+    for filter in &scan.filters {
+        let mut columns = Vec::new();
+        parquet::referenced_columns(filter, &mut columns);
+        if let [column] = columns[..]
+            && column < scan.types.len()
+            && !scan.byte_lengths.contains(&column)
+        {
+            parquet::text_casts(filter, &mut filtered);
+        }
+    }
+    if filtered.is_empty() {
+        return;
+    }
+    let output = scan.output.clone();
+    let mut wanted = Vec::new();
+    for expr in op.expressions_mut() {
+        parquet::text_casts(expr, &mut wanted);
+    }
+    for cast in wanted {
+        let at = parquet::text_cast(&cast).expect("a cast from text").0;
+        let Some(own) = output.as_ref().map_or(Some(at), |output| output.get(at).copied()) else {
+            continue;
+        };
+        let mut of_scan = cast.clone();
+        of_scan.children_mut()[0].kind = BoundExprKind::Reference(own);
+        if !filtered
+            .iter()
+            .any(|other| parquet::same_cast_of_column(other, &of_scan))
+        {
+            continue;
+        }
+        let LogicalOperatorKind::ParquetScan { scan, .. } = &mut op.children[0].kind else {
+            unreachable!("checked above");
+        };
+        let scan = Arc::make_mut(scan);
+        let mut expression = cast.clone();
+        expression.children_mut()[0].kind = BoundExprKind::Reference(0);
+        let known = scan
+            .extracts
+            .iter()
+            .position(|(base, extract)| *base == own && parquet::same_cast_of_column(&extract.expression, &expression));
+        // the same cast made in two places: the first put it in the scan, and replaced them all
+        if known.is_some() {
+            continue;
+        }
+        let column = scan.output_types().len();
+        let name = scan.names.get(own).cloned().unwrap_or_default();
+        scan.extracts.push((
+            own,
+            Arc::new(crate::planner::logical::PushedExtract {
+                names: vec![name],
+                expression,
+                variant_path: None,
+            }),
+        ));
+        let to = match &mut scan.output {
+            Some(output) => {
+                output.push(column);
+                output.len() - 1
+            }
+            None => column,
+        };
+        for expr in op.expressions_mut() {
+            parquet::replace_text_cast(expr, &cast, to);
+        }
+    }
+}
+
 /// `HasSingleValuePartitions`: whether each file of the scan below `op` has one value of its output columns
 /// `columns`, followed through projections and filters (`MultiFileReader::GetPartitionInfo`: they are hive
 /// partitions).
@@ -777,6 +864,7 @@ fn prepare(mut op: LogicalOperator) -> Prepared {
     if exchange::forced::forced_partitions().is_none() {
         aggregate_in_scan(&mut op);
     }
+    share_filter_casts(&mut op);
     // `CreatePlan(LogicalSample)`: a SYSTEM sample of rows keeps them at the rate of their number
     // to the child's estimated rows
     let child_cardinality = match &op.kind {
@@ -1450,6 +1538,8 @@ struct Pipeline<'a> {
     sink: &'a dyn PhysicalOperator,
     /// which of the sink's children this pipeline comes from
     input: usize,
+    /// what the batches of its morsels count from: those of a UNION's branches follow one another
+    first_batch: usize,
     /// the last pipeline of this input of the sink
     finish_input: bool,
     finalize: bool,
@@ -1670,7 +1760,8 @@ impl Pipeline<'_> {
                 let profiler = profiler::current();
                 let mut started = profiler.as_ref().map(|_| std::time::Instant::now());
                 let mut sink = |chunk: &DataChunk| -> Result<()> {
-                    self.sink.sink_local_input(self.input, &mut local, index, chunk)?;
+                    self.sink
+                        .sink_local_input(self.input, &mut local, self.first_batch + index, chunk)?;
                     Self::push_direct(direct, &mut consumer_states, chunk, &mut |position, d, chunk| {
                         d.sink
                             .sink_local_input(d.input, &mut consumer_locals[position], base + index, chunk)
@@ -1696,7 +1787,7 @@ impl Pipeline<'_> {
                 }
                 // the rows held back are of this batch (`PARTITIONED`: a cache spans no two of them)
                 self.flush_caches(&mut states, &mut sink)?;
-                self.sink.batch_done_local(&mut local, index)?;
+                self.sink.batch_done_local(&mut local, self.first_batch + index)?;
                 for (d, consumer_local) in direct.iter().zip(consumer_locals.iter_mut()) {
                     d.sink.batch_done_local(consumer_local, base + index)?;
                 }
@@ -1779,9 +1870,129 @@ impl Pipeline<'_> {
         error.into_inner().map_or(Ok(()), Err)
     }
 
-    /// `PipelineExecutor::Execute` + `PipelineFinishEvent` of pipeline `me` of `pipelines`. A direct
-    /// consumer of a CTE got its rows from the CTE's pipelines, and only finishes.
+    /// `PipelineExecutor::Execute` + `PipelineFinishEvent` of pipeline `me` of `pipelines`.
     fn run(
+        &self,
+        threads: usize,
+        me: usize,
+        pipelines: &[Pipeline<'_>],
+        schedule: &cte_fanout::Schedule,
+    ) -> Result<()> {
+        self.feed(threads, me, pipelines, schedule)?;
+        self.finish()
+    }
+
+    /// `PipelineFinishEvent`
+    fn finish(&self) -> Result<()> {
+        if self.finish_input {
+            self.sink.finish_input(self.input)?;
+        }
+        if self.finalize {
+            self.sink.finalize()?;
+        }
+        Ok(())
+    }
+
+    /// Whether it can run beside the other branches of a UNION ALL into its sink: a pipeline through a union, of which
+    /// nothing has to be built first but a CTE it scans, which runs before all of them. (One through a join would have
+    /// the tables of all the branches' joins in memory at once, where each goes once its branch is done.)
+    fn is_branch(&self) -> bool {
+        !self.source.is_sink()
+            && self.operators.iter().any(|op| op.is_union())
+            && self
+                .operators
+                .iter()
+                .all(|op| op.parallel_operator() && !op.is_sink() && !op.may_stop_early())
+            && self.sink.parallel_sink_input(self.input)
+    }
+
+    /// Pipelines into one sink at once, each with what threads share of its source and how many morsels it has: a
+    /// thread takes its next morsel from the one of which the fewest were taken, so that those of few large morsels
+    /// start first and all end together (C++ has the pipelines of a union in the scheduler at once). Of more branches
+    /// than threads, the later ones start as the earlier ones have no more morsels.
+    fn run_branches(branches: &[(&Pipeline<'_>, SharedSourceState, usize)], threads: usize) -> Result<()> {
+        let Some((first, ..)) = branches.first() else {
+            return Ok(());
+        };
+        let (sink, input) = (first.sink, first.input);
+        let total: usize = branches.iter().map(|(_, _, morsels)| morsels).sum();
+        let taken = Mutex::new(vec![0_usize; branches.len()]);
+        let take = || {
+            let mut taken = taken.lock();
+            let open = (0..branches.len()).filter(|&at| taken[at] < branches[at].2);
+            let at = open.take(threads).min_by_key(|&at| taken[at])?;
+            taken[at] += 1;
+            Some((at, taken[at] - 1))
+        };
+        let failed = AtomicBool::new(false);
+        let error = Mutex::new(None);
+        let memory = temporary::current();
+        let query_profiler = profiler::current();
+        let interrupt = interrupt::state();
+        let worker = || -> Result<()> {
+            let mut local = sink.local_sink_state_input(input);
+            let mut states: Vec<Option<OperatorStates>> = branches.iter().map(|_| None).collect();
+            while !failed.load(Ordering::Relaxed)
+                && let Some((at, index)) = take()
+            {
+                let (branch, shared, _) = &branches[at];
+                let states = states[at].get_or_insert_with(|| branch.operator_states(true));
+                let batch = branch.first_batch + index;
+                let profiler = profiler::current();
+                let mut started = profiler.as_ref().map(|_| std::time::Instant::now());
+                let mut into_sink =
+                    |chunk: &DataChunk| -> Result<()> { sink.sink_local_input(input, &mut local, batch, chunk) };
+                let mut emit = |chunk: DataChunk| -> Result<()> {
+                    if let (Some(profiler), Some(started)) = (&profiler, started) {
+                        profiler.record(
+                            branch.source,
+                            started.elapsed(),
+                            &chunk,
+                            profiler::is_scan(branch.source),
+                        );
+                    }
+                    branch.push_into(chunk, 0, states, &mut into_sink)?;
+                    if started.is_some() {
+                        started = Some(std::time::Instant::now());
+                    }
+                    Ok(())
+                };
+                branch.source.parallel_chunks(shared, index, &mut emit)?;
+                branch.flush_caches(states, &mut into_sink)?;
+                sink.batch_done_local(&mut local, batch)?;
+            }
+            if failed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            sink.combine_local_input(input, local)
+        };
+        let tasks: Vec<_> = (0..threads.min(total))
+            .map(|_| {
+                let (worker, failed, error) = (&worker, &failed, &error);
+                let (memory, query_profiler, interrupt) = (&memory, &query_profiler, &interrupt);
+                move || {
+                    let run = || {
+                        interrupt::with_state(interrupt.clone(), || temporary::with_memory(Arc::clone(memory), worker))
+                    };
+                    if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
+                        failed.store(true, Ordering::Relaxed);
+                        error.lock().get_or_insert(failure);
+                    }
+                }
+            })
+            .collect();
+        workers::run_all(tasks);
+        if let Some(profiler) = &query_profiler {
+            branches
+                .iter()
+                .for_each(|(branch, ..)| profiler.set_rows_scanned(branch.source));
+        }
+        error.into_inner().map_or(Ok(()), Err)
+    }
+
+    /// The rows of pipeline `me` of `pipelines` into its sink. A direct consumer of a CTE got them from the CTE's
+    /// pipelines.
+    fn feed(
         &self,
         threads: usize,
         me: usize,
@@ -1846,12 +2057,6 @@ impl Pipeline<'_> {
                 d.finish_operators(&mut states, &mut |chunk| d.sink.sink_input(d.input, chunk))?;
             }
         }
-        if self.finish_input {
-            self.sink.finish_input(self.input)?;
-        }
-        if self.finalize {
-            self.sink.finalize()?;
-        }
         Ok(())
     }
 }
@@ -1872,48 +2077,84 @@ fn constant_rows(rows: &[Vec<BoundExpr>], types: &[pintaildb_common::types::Logi
 /// pipelines that feed `sink` and the ones they depend on.
 fn build_pipelines<'a>(sink: &'a dyn PhysicalOperator, pipelines: &mut Vec<Pipeline<'a>>) {
     for input in sink.sink_children() {
-        let mut operators = Vec::new();
-        let mut current = sink.children()[input].as_ref();
-        // walk down through the streaming operators to this pipeline's source
-        while !current.is_source() {
-            operators.push(current);
-            if current.is_sink() {
-                // a join: its build side runs first
-                build_pipelines(current, pipelines);
-            }
-            current = current.children()[0].as_ref();
+        let mut branches = 0;
+        build_branch(
+            sink,
+            input,
+            sink.children()[input].as_ref(),
+            &[],
+            &mut branches,
+            pipelines,
+        );
+        pipelines.last_mut().expect("just added").finish_input = true;
+    }
+    pipelines.last_mut().expect("just added").finalize = true;
+}
+
+/// Whether the rows of a UNION can go on into `sink` through the operators `above` it as its branches give them,
+/// rather than being kept: each branch is then a pipeline of its own (`MetaPipeline::CreateUnionPipeline`). It takes a
+/// parallel sink that does not depend on the order of its rows (an aggregate), through parallel operators; other sinks
+/// get the rows of the branches in their order, from the UNION.
+fn streams_union(sink: &dyn PhysicalOperator, input: usize, above: &[&dyn PhysicalOperator]) -> bool {
+    use physical::ExternalInput;
+    sink.external_input() != ExternalInput::Unsupported
+        && sink.parallel_sink_input(input)
+        && above
+            .iter()
+            .all(|op| op.external_input() != ExternalInput::Unsupported && op.parallel_operator())
+}
+
+/// The pipelines of the rows of `current`, which go through the operators `above` it, the topmost first, into input
+/// `input` of `sink`. `branches` counts the pipelines with a source of their own into that input.
+fn build_branch<'a>(
+    sink: &'a dyn PhysicalOperator,
+    input: usize,
+    mut current: &'a dyn PhysicalOperator,
+    above: &[&'a dyn PhysicalOperator],
+    branches: &mut usize,
+    pipelines: &mut Vec<Pipeline<'a>>,
+) {
+    let mut operators = above.to_vec();
+    // walk down through the streaming operators to this pipeline's source
+    while !current.is_source() {
+        operators.push(current);
+        if current.is_sink() {
+            // a join: its build side runs first
+            build_pipelines(current, pipelines);
         }
+        current = current.children()[0].as_ref();
+    }
+    let pipeline = |source, operators, first_batch| Pipeline {
+        source,
+        operators,
+        sink,
+        input,
+        first_batch,
+        finish_input: false,
+        finalize: false,
+    };
+    if current.is_union() && streams_union(sink, input, &operators) {
+        operators.push(current);
+        for child in current.children() {
+            build_branch(sink, input, child.as_ref(), &operators, branches, pipelines);
+        }
+    } else {
         if current.is_sink() {
             // the source is also a sink (e.g. INSERT): its own input pipeline runs first
             build_pipelines(current, pipelines);
         }
-        operators.reverse();
-        // the rows of RIGHT and FULL joins that nothing matched go through the operators above them
-        let unmatched: Vec<Pipeline<'a>> = operators
-            .iter()
-            .enumerate()
-            .filter(|(_, op)| op.has_unmatched_source())
-            .map(|(position, op)| Pipeline {
-                source: *op,
-                operators: operators[position + 1..].to_vec(),
-                sink,
-                input,
-                finish_input: false,
-                finalize: false,
-            })
-            .collect();
-        pipelines.push(Pipeline {
-            source: current,
-            operators,
-            sink,
-            input,
-            finish_input: false,
-            finalize: false,
-        });
-        pipelines.extend(unmatched);
-        pipelines.last_mut().expect("just added").finish_input = true;
+        let through = operators.iter().rev().copied().collect();
+        pipelines.push(pipeline(current, through, *branches << morsel_order::PIPELINE_SHIFT));
+        *branches += 1;
     }
-    pipelines.last_mut().expect("just added").finalize = true;
+    // The rows of RIGHT and FULL joins that nothing matched go through the operators above them, the lowest join's
+    // first. Those of a join above a UNION come once, after all its branches.
+    for position in (above.len()..operators.len()).rev() {
+        if operators[position].has_unmatched_source() {
+            let through = operators[..position].iter().rev().copied().collect();
+            pipelines.push(pipeline(operators[position], through, 0));
+        }
+    }
 }
 
 /// Runs a plan with resolved column bindings, and returns its rows.
@@ -2054,10 +2295,66 @@ pub fn execute_plan_with(root: &dyn PhysicalOperator, threads: usize) -> Result<
     for pipeline in &pipelines {
         pipeline.sink.begin_sink()?;
     }
-    for &index in &schedule.order {
-        pipelines[index].run(threads, index, &pipelines, &schedule)?;
+    let groups = union_branches(&pipelines, &schedule, threads);
+    for (at, &index) in schedule.order.iter().enumerate() {
+        let Some(group) = groups.iter().find(|group| group.contains(&index)) else {
+            pipelines[index].run(threads, index, &pipelines, &schedule)?;
+            continue;
+        };
+        // the branches run where the last of them would have: what each waits for is done by then
+        if schedule.order[at + 1..].iter().any(|later| group.contains(later)) {
+            continue;
+        }
+        let mut branches = Vec::new();
+        let mut alone = Vec::new();
+        for &member in group {
+            let branch = &pipelines[member];
+            match branch.parallel_source(threads).or_else(|| branch.source.lone_source()) {
+                Some((shared, morsels)) if !branch.source.open_ended(&shared) => {
+                    branches.push((member, (branch, shared, morsels)));
+                }
+                _ => alone.push(member),
+            }
+        }
+        // one alone has nothing to run beside
+        if branches.len() < 2 {
+            alone.extend(branches.drain(..).map(|(member, _)| member));
+            alone.sort_unstable();
+        }
+        for member in alone {
+            pipelines[member].feed(threads, member, &pipelines, &schedule)?;
+        }
+        let branches: Vec<_> = branches.into_iter().map(|(_, branch)| branch).collect();
+        Pipeline::run_branches(&branches, threads)?;
+        for &member in group {
+            pipelines[member].finish()?;
+        }
     }
     Ok(())
+}
+
+/// The pipelines that are branches of one UNION ALL and can run at once ([`Pipeline::is_branch`]), two or more each, by
+/// index.
+fn union_branches(pipelines: &[Pipeline<'_>], schedule: &cte_fanout::Schedule, threads: usize) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    if threads < 2 {
+        return groups;
+    }
+    for (index, pipeline) in pipelines.iter().enumerate() {
+        if schedule.fed[index] || !schedule.direct[index].is_empty() || !pipeline.is_branch() {
+            continue;
+        }
+        let same_sink = |group: &&mut Vec<usize>| {
+            let first = &pipelines[group[0]];
+            std::ptr::addr_eq(first.sink, pipeline.sink) && first.input == pipeline.input
+        };
+        match groups.iter_mut().find(same_sink) {
+            Some(group) => group.push(index),
+            None => groups.push(vec![index]),
+        }
+    }
+    groups.retain(|group| group.len() > 1);
+    groups
 }
 
 pub(crate) use pintaildb_common::prefetch;

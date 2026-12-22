@@ -3026,13 +3026,119 @@ fn native_filters(
         };
         let mut exprs = exprs;
         exprs.iter_mut().for_each(to_first);
+        let cast = shared_cast(scan, column, &mut exprs);
         out.push(native::NativeFilter {
             column: *native,
             exprs,
             at,
+            cast,
         });
     }
     out
+}
+
+/// Whether `expr` casts text from a column ([`BoundExprKind::Reference`]) as `like` does, whatever the column.
+///
+/// [`BoundExprKind::Reference`]: crate::planner::expression::BoundExprKind::Reference
+fn same_text_cast(expr: &crate::planner::expression::BoundExpr, like: &crate::planner::expression::BoundExpr) -> bool {
+    text_cast(expr).is_some()
+        && text_cast(expr).map(|(_, try_cast)| try_cast) == text_cast(like).map(|(_, try_cast)| try_cast)
+        && expr.return_type == like.return_type
+        && expr.return_type.collation() == like.return_type.collation()
+}
+
+/// The column of which `expr` is a cast from text, and whether it is a TRY_CAST.
+pub(super) fn text_cast(expr: &crate::planner::expression::BoundExpr) -> Option<(usize, bool)> {
+    use crate::planner::expression::BoundExprKind;
+    let BoundExprKind::Cast { child, try_cast, .. } = &expr.kind else {
+        return None;
+    };
+    match child.kind {
+        BoundExprKind::Reference(at) if child.return_type.id() == LogicalTypeId::Varchar => Some((at, *try_cast)),
+        _ => None,
+    }
+}
+
+/// Whether both are the same cast from text of the same column.
+pub(super) fn same_cast_of_column(
+    a: &crate::planner::expression::BoundExpr,
+    b: &crate::planner::expression::BoundExpr,
+) -> bool {
+    same_text_cast(a, b) && text_cast(a) == text_cast(b)
+}
+
+/// The columns `expr` reads ([`page_index::referenced`]).
+pub(super) fn referenced_columns(expr: &crate::planner::expression::BoundExpr, columns: &mut Vec<usize>) {
+    page_index::referenced(expr, columns);
+}
+
+/// The casts from text in `expr`.
+pub(super) fn text_casts(
+    expr: &crate::planner::expression::BoundExpr,
+    found: &mut Vec<crate::planner::expression::BoundExpr>,
+) {
+    expr.walk(&mut |e| {
+        if text_cast(e).is_some() {
+            found.push(e.clone());
+        }
+    });
+}
+
+/// Makes each cast of `expr` that is the same as `cast` the column `to`.
+pub(super) fn replace_text_cast(
+    expr: &mut crate::planner::expression::BoundExpr,
+    cast: &crate::planner::expression::BoundExpr,
+    to: usize,
+) {
+    if same_cast_of_column(expr, cast) {
+        // it keeps its name
+        let alias = if expr.alias.is_empty() {
+            expr.to_string()
+        } else {
+            expr.alias.clone()
+        };
+        *expr = crate::planner::expression::BoundExpr::new(
+            crate::planner::expression::BoundExprKind::Reference(to),
+            expr.return_type.clone(),
+        )
+        .with_alias(alias);
+        return;
+    }
+    for child in expr.children_mut() {
+        replace_text_cast(child, cast, to);
+    }
+}
+
+/// The cast from text that the filters `exprs` of the scan's `column` (at 0 in them) make more than once, or that is a
+/// pushed field of the scan as well: they read it at 1 then, so that each text is converted once.
+fn shared_cast(
+    scan: &ParquetScanData,
+    column: usize,
+    exprs: &mut [crate::planner::expression::BoundExpr],
+) -> Option<native::SharedCast> {
+    let mut casts = Vec::new();
+    exprs.iter().for_each(|expr| text_casts(expr, &mut casts));
+    let field = |cast: &crate::planner::expression::BoundExpr| {
+        scan.extracts
+            .iter()
+            .position(|(base, extract)| *base == column && same_text_cast(&extract.expression, cast))
+    };
+    let cast = casts
+        .iter()
+        .find(|cast| field(cast).is_some())
+        .or_else(|| {
+            casts
+                .iter()
+                .find(|cast| casts.iter().filter(|other| same_text_cast(other, cast)).count() > 1)
+        })?
+        .clone();
+    for expr in exprs {
+        replace_text_cast(expr, &cast, 1);
+    }
+    Some(native::SharedCast {
+        field: field(&cast),
+        cast,
+    })
 }
 
 /// `PAGE_INDEX_WHOLE_CHUNK_AFTER_CACHED_BLOCKS`: a column chunk with at least this many small cached blocks is read
@@ -3615,6 +3721,9 @@ fn top_n_rules_out(
     })
 }
 
+/// A file of one row group is worth a thread beside others from this many rows on: those of a row group of a table.
+const LONE_ROW_GROUP_ROWS: i64 = 122_880;
+
 /// The `read_parquet` table function.
 #[derive(Debug)]
 pub struct PhysicalParquetScan {
@@ -3644,6 +3753,19 @@ impl PhysicalParquetScan {
             return Ok(None);
         }
         let mut chunk = self.batch_columns(state, batch, path)?;
+        // the casts the reader's filters made that are pushed fields too go along, after the other columns, through
+        // the filters that are left
+        let first_made = chunk.column_count();
+        let made = batch.native_filtered().map_or(&[][..], |native| native.made.as_slice());
+        if !made.is_empty() {
+            let columns = chunk
+                .columns()
+                .iter()
+                .chain(made.iter().map(|(_, vector)| vector))
+                .cloned()
+                .collect();
+            chunk = DataChunk::from_columns(columns, chunk.len());
+        }
         if let Some(filter) = &self.filter {
             if state.row_group.is_some() {
                 // a row group read with prefetching: the filters run a column at a time, for what they tell it
@@ -3683,8 +3805,12 @@ impl PhysicalParquetScan {
         }
         // the pushed fields, of the columns they are of
         if !self.scan.extracts.is_empty() {
-            let mut columns: Vec<_> = (0..chunk.column_count()).map(|c| chunk.column(c).clone()).collect();
-            for (base, extract) in &self.scan.extracts {
+            let mut columns: Vec<_> = (0..first_made).map(|c| chunk.column(c).clone()).collect();
+            for (at, (base, extract)) in self.scan.extracts.iter().enumerate() {
+                if let Some(of_made) = made.iter().position(|(of, _)| *of == at) {
+                    columns.push(chunk.column(first_made + of_made).clone());
+                    continue;
+                }
                 let input = DataChunk::from_columns(vec![chunk.column(*base).clone()], chunk.len());
                 columns.push(crate::execution::expression_executor::execute(
                     &extract.expression,
@@ -5109,6 +5235,23 @@ impl PhysicalOperator for PhysicalParquetScan {
         if morsels.len() < 2 {
             return None;
         }
+        Some(self.source_of(morsels, logger, file_logger))
+    }
+    fn lone_source(&self) -> Option<(super::physical::SharedSourceState, usize)> {
+        if self.scan.files.listing() || !self.filter.as_ref().is_none_or(super::physical::parallel_expression) {
+            return None;
+        }
+        // an error is the scan's, read in order
+        let morsels = self.all_morsels().ok()?;
+        let [(file, Some(group))] = morsels[..] else {
+            return None;
+        };
+        let (metadata, _) = self.scan.footers.metadata(&self.scan.files.path(file)).ok()?;
+        if metadata.row_group(group).num_rows() < LONE_ROW_GROUP_ROWS {
+            return None;
+        }
+        let file_logger = crate::logging::current_file_logger();
+        let logger = self.logger.clone().or_else(|| file_logger.clone());
         Some(self.source_of(morsels, logger, file_logger))
     }
     /// Every `shares`-th row group: they are as they are in the files, whoever reads them.

@@ -140,6 +140,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn share_source(&self, _share: usize, _shares: usize) -> Result<Option<(SharedSourceState, usize)>> {
         Ok(None)
     }
+    /// What [`Self::parallel_source`] gives, of a source of a single morsel that is worth a thread of its own: such a
+    /// source runs on one thread, but beside others (the branches of a UNION ALL).
+    fn lone_source(&self) -> Option<(SharedSourceState, usize)> {
+        None
+    }
     /// Morsel `index` of [`Self::parallel_source`]; `None` if it has no rows left.
     fn parallel_chunk(&self, _state: &SharedSourceState, _index: usize) -> Result<Option<DataChunk>> {
         unreachable!("{} is not a parallel source", self.name())
@@ -343,6 +348,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     /// `GetExternalInputCost`).
     fn external_input(&self) -> ExternalInput {
         ExternalInput::Unsupported
+    }
+
+    /// Whether it is a UNION ALL, whose branches can be pipelines of their own.
+    fn is_union(&self) -> bool {
+        false
     }
 
     /// The materialized CTE this operator is, if it is one.
@@ -3699,7 +3709,8 @@ impl PhysicalOperator for PhysicalLateralJoin {
     }
 }
 
-/// `PhysicalUnion`: collects the rows of its children, and emits them in that order.
+/// `PhysicalUnion`: collects the rows of its children, and emits them in that order. Below an aggregate it keeps no
+/// rows: its children's pipelines push them through it into the aggregate (`streams_union`).
 #[derive(Debug)]
 pub struct PhysicalUnion {
     pub types: Vec<LogicalType>,
@@ -3726,6 +3737,18 @@ impl PhysicalOperator for PhysicalUnion {
     }
     fn children(&self) -> &[Box<dyn PhysicalOperator>] {
         &self.children
+    }
+    fn is_union(&self) -> bool {
+        true
+    }
+    fn external_input(&self) -> ExternalInput {
+        ExternalInput::Pipelined
+    }
+    fn parallel_operator(&self) -> bool {
+        true
+    }
+    fn execute(&self, input: DataChunk) -> Result<DataChunk> {
+        Ok(input)
     }
     fn is_sink(&self) -> bool {
         true

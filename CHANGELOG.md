@@ -270,6 +270,13 @@
 - Queries clear less memory that they then write over: the results of arithmetic, number casts and packed text keys, the
   rows of a GROUP BY's table and long texts go into memory as it is. TPC-DS Q4 at SF1 takes about 3% less time on
   8 threads, Q78 about 2%.
+- The rows of a `UNION ALL` below a `GROUP BY` or another aggregate go into it as each branch gives them, where they were
+  all kept first. Such a query takes the memory of its groups rather than of its rows, and no longer fails with "keeping
+  more than 2 GiB of rows, which needs spilling to disk, is not yet ported" (phase 865).
+- Queries over a `UNION ALL` read and compute only the columns the query uses, where every branch read all of its own. Its
+  branches run side by side below an aggregate, so files of one row group no longer wait for one another (phase 867).
+- A text column of a Parquet file that a filter casts, and the query casts again, such as
+  `WHERE ts::TIMESTAMP >= ... AND ts::TIMESTAMP < ...`, is converted once for each row rather than each time (phase 867).
 - Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
   for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
   takes less time (phase 857).
