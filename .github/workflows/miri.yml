@@ -1,0 +1,35 @@
+name: Miri
+
+# Checks the unsafe code in pintaildb-common for undefined behavior. It takes about two hours, so a pull request runs it
+# only when it changes that crate; a release tag always does.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["crates/pintaildb-common/**", ".github/workflows/miri.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: miri-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  miri:
+    # Checks the unsafe code in pintaildb-common (string_t, vector buffers) for undefined behavior.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      # `+nightly`: rust-toolchain.toml pins the stable toolchain, which has no Miri
+      - run: cargo +nightly miri test -p pintaildb-common
+        env:
+          PROPTEST_CASES: "8"
+          MIRIFLAGS: -Zmiri-disable-isolation
