@@ -2,7 +2,8 @@
 //! files this process has open, so that none is open twice.
 //!
 //! Two databases on one file would each keep their own catalog, free blocks and log, and the one to write its
-//! checkpoint last would undo the other's commits. The file's lock can't tell them apart, as it belongs to the process.
+//! checkpoint last would undo the other's commits; and as a checkpoint ends by deleting the log, a commit the other one was
+//! just writing to it would be confirmed and nowhere on the disk. The file's lock can't tell them apart, as it belongs to the process.
 //! So a file is taken here before it is opened, and let go once the database that had it has closed, its last
 //! checkpoint included. In C++ only databases of one instance (or one instance cache) share a manager; here all of the
 //! process do.

@@ -57,6 +57,22 @@ def test_a_connections_notebook_shares_its_database(con):
     assert con.execute("SELECT count(*) FROM made").fetchone() == (1,)
 
 
+def test_notebooks_of_a_file_that_is_open_share_its_database(tmp_path):
+    path = str(tmp_path / "open.db")
+    with pintaildb.connect(path) as con:
+        con.execute("CREATE TABLE t AS SELECT 1 AS i")
+        with (
+            pintaildb.notebook(path, port=0, open_browser=False) as a,
+            pintaildb.notebook(path, port=0, open_browser=False) as b,
+        ):
+            run(a, "INSERT INTO t VALUES (2)")
+            run(b, "INSERT INTO t VALUES (3)")
+            assert con.execute("SELECT sum(i) FROM t").fetchone() == (6,)
+        con.execute("INSERT INTO t VALUES (4)")
+    with pintaildb.connect(path) as con:
+        assert con.execute("SELECT sum(i) FROM t").fetchone() == (10,)
+
+
 def test_the_page_stops_the_notebook_and_the_program_goes_on(con):
     notebook = con.notebook(port=0, open_browser=False)
     assert info(notebook)["can_stop"] is True
