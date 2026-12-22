@@ -308,7 +308,7 @@ PRAGMA version;
 │ library_version │ source_id │    codename     │
 │     varchar     │  varchar  │     varchar     │
 ├─────────────────┼───────────┼─────────────────┤
-│ v0.1.4          │ pintaildb │ Unknown Version │
+│ v0.1.5          │ pintaildb │ Unknown Version │
 └─────────────────┴───────────┴─────────────────┘
 ```
 
@@ -334,7 +334,7 @@ PRAGMA user_agent;
 │         user_agent          │
 │           varchar           │
 ├─────────────────────────────┤
-│ pintaildb/v0.1.4(osx_arm64) │
+│ pintaildb/v0.1.5(osx_arm64) │
 └─────────────────────────────┘
 ```
 
