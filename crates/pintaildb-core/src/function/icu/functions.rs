@@ -7,6 +7,7 @@
 use super::Zone;
 use super::calendared::{self, Cal};
 use crate::function::dates::{Part, date_part_of, parse_part, truncate};
+use crate::function::strftime::{Stamp, format_rows};
 use pintaildb_common::executor;
 use pintaildb_common::types::{DatePart, Interval, LogicalTypeId, MICROS_PER_DAY, MICROS_PER_SEC, NANOS_PER_MICRO};
 use pintaildb_common::vector::{DataChunk, Vector, VectorType};
@@ -726,23 +727,17 @@ pub fn icu_functions() -> Vec<crate::function::ScalarFunctionSet> {
 /// and its name for `%Z`. An infinity is spelled out.
 pub fn strftime(zone: &Zone, input: &Vector, formats: &Vector, result: &mut Vector, count: usize) -> Result<()> {
     let nanoseconds = input.logical_type().id() == LogicalTypeId::TimestampTzNs;
-    let constant = input.vector_type() == VectorType::Constant && formats.vector_type() == VectorType::Constant;
-    let rows = if constant { 1 } else { count };
-    let values = input.to_unified(rows);
+    let constant = input.vector_type() == VectorType::Constant;
+    let values = input.to_unified(if constant { 1 } else { count });
     let raw = values.data::<i64>();
-    let texts = formats.to_unified(rows);
     let mut clock = Clock::new(zone);
-    result.prepare_flat(rows.max(1));
-    for row in 0..rows {
-        let (value_index, format_index) = (values.sel.get(row), texts.sel.get(row));
-        if !values.validity.is_valid(value_index) || !texts.validity.is_valid(format_index) {
-            result.set_null(row, true);
-            continue;
+    format_rows(formats, constant, count, &zone.name, result, |row| {
+        if !values.is_valid(row) {
+            return Ok(None);
         }
-        let value = raw[value_index];
+        let value = raw[values.sel.get(row)];
         if !is_finite(value) {
-            result.set_str(row, if value > 0 { b"infinity" } else { b"-infinity" });
-            continue;
+            return Ok(Some(Stamp::Infinite { positive: value > 0 }));
         }
         let (instant, nanos) = if nanoseconds {
             (value.div_euclid(NANOS_PER_MICRO), value.rem_euclid(NANOS_PER_MICRO))
@@ -771,20 +766,13 @@ pub fn strftime(zone: &Zone, input: &Vector, formats: &Vector, result: &mut Vect
                 (offset, local)
             }
         };
-        let format = String::from_utf8_lossy(texts.str_at(row));
-        let text = crate::function::dates::strftime_in_zone(
-            &format,
-            local.div_euclid(MICROS_PER_DAY) as i32,
-            local.rem_euclid(MICROS_PER_DAY),
+        Ok(Some(Stamp::Finite {
+            days: local.div_euclid(MICROS_PER_DAY) as i32,
+            time: local.rem_euclid(MICROS_PER_DAY),
             nanos,
-            Some((offset, &zone.name)),
-        )?;
-        result.set_str(row, text.as_bytes());
-    }
-    if constant {
-        result.set_constant();
-    }
-    Ok(())
+            offset,
+        }))
+    })
 }
 
 /// `ICUMakeTimestampTZFunc::Operation`: the instant of local parts in a zone. As ICU's lenient calendar does, a
