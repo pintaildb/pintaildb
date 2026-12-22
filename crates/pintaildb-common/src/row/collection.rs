@@ -17,6 +17,7 @@ use crate::sort_key::{OrderModifiers, create_sort_keys};
 use crate::types::{Interval, PhysicalType, StringT};
 use crate::vector::{DataChunk, SelectionVector, StringBuffer, StringCopy, Vector};
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -101,18 +102,23 @@ unsafe fn set_valid(flags: *mut u8, width: usize) {
     }
 }
 
-/// One block of rows, zeroed, 8-byte aligned, held by the pointer its allocation gave. Row pointers into it are
+/// One block of rows, 8-byte aligned, held by the pointer its allocation gave. Row pointers into it are
 /// all taken from that pointer, and the block is never reached through a `&` or `&mut` of all of it: one would end
 /// (or make read-only) the row pointers given before it, under Stacked Borrows, which Miri checks.
+/// Its memory is zeroed only for rows that need it ([`TupleDataCollection::zeroes`]).
 struct RowBlock {
     ptr: NonNull<u64>,
     words: usize,
 }
 
 impl RowBlock {
-    fn new(words: usize) -> Self {
-        let block: Box<[u64]> = vec![0u64; words].into_boxed_slice();
-        let ptr = NonNull::new(Box::into_raw(block).cast::<u64>()).expect("a box is never null");
+    fn new(words: usize, zeroed: bool) -> Self {
+        let block = if zeroed {
+            Box::into_raw(vec![0u64; words].into_boxed_slice()).cast::<u64>()
+        } else {
+            Box::into_raw(Box::<[u64]>::new_uninit_slice(words)).cast::<u64>()
+        };
+        let ptr = NonNull::new(block).expect("a box is never null");
         Self { ptr, words }
     }
 
@@ -133,8 +139,10 @@ impl RowBlock {
 
 impl Drop for RowBlock {
     fn drop(&mut self) {
-        // SAFETY: `ptr` and `words` are those of the boxed slice `new` leaked, which is freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.words)) });
+        let words = self.ptr.as_ptr().cast::<MaybeUninit<u64>>();
+        // SAFETY: `ptr` and `words` are those of the boxed slice `new` leaked, which is freed only here; a
+        // `MaybeUninit<u64>` has the layout of a `u64`, and says nothing of whether the word was written.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(words, self.words)) });
     }
 }
 
@@ -157,6 +165,10 @@ pub struct TupleDataCollection {
     rows_in_last: usize,
     rows_per_block: usize,
     count: usize,
+    /// whether blocks are zeroed for the rows to come: aggregate states start as zeros, and a STRUCT leaves the bytes
+    /// of its NULLs' fields alone. Of other rows `append` writes all that is read, the value of a NULL too, so that
+    /// zeroing them first would only write them twice
+    zeroes: bool,
     strings: Arc<StringBuffer>,
     nested: NestedStores,
 }
@@ -180,6 +192,7 @@ impl TupleDataCollection {
     fn with_block_size(layout: TupleDataLayout, block_bytes: usize) -> Result<Self> {
         let rows_per_block = (block_bytes / layout.row_width().max(1)).max(1);
         Ok(Self {
+            zeroes: layout.aggregate_count() > 0 || has_nested(&layout),
             layout,
             blocks: Vec::new(),
             used_blocks: 0,
@@ -210,7 +223,8 @@ impl TupleDataCollection {
         self.block_bytes + self.strings.allocated()
     }
 
-    /// Reserves space for `count` rows and returns their addresses, in order; the rows' bytes are zeroed.
+    /// Reserves space for `count` rows and returns their addresses, in order; the rows' bytes are zeroed if
+    /// [`Self::zeroes`] says so, and not to be read before they are written otherwise.
     fn allocate_rows(&mut self, count: usize) -> Vec<RowPtr> {
         let mut rows = Vec::with_capacity(count);
         self.allocate_rows_into(count, &mut rows);
@@ -226,7 +240,7 @@ impl TupleDataCollection {
             if self.used_blocks == 0 || self.rows_in_last == self.rows_per_block {
                 if self.used_blocks == self.blocks.len() {
                     let words = (self.rows_per_block * width).div_ceil(8);
-                    self.blocks.push(RowBlock::new(words.max(1)));
+                    self.blocks.push(RowBlock::new(words.max(1), self.zeroes));
                     self.block_bytes += words.max(1) * 8;
                 }
                 self.used_blocks += 1;
@@ -372,11 +386,11 @@ impl TupleDataCollection {
         })
     }
 
-    /// Forgets every row and keeps the blocks for the rows to come, zeroed as new ones are: a collection filled
+    /// Forgets every row and keeps the blocks for the rows to come, as new ones are: a collection filled
     /// and emptied over and over asks for its memory once. Previously returned [`RowPtr`]s must not be used.
     pub fn clear(&mut self) {
-        for block in &mut self.blocks[..self.used_blocks] {
-            block.zero();
+        if self.zeroes {
+            self.blocks[..self.used_blocks].iter_mut().for_each(RowBlock::zero);
         }
         self.used_blocks = 0;
         self.rows_in_last = 0;
@@ -610,6 +624,8 @@ unsafe fn scatter(
                     if u.validity.is_valid(idx) {
                         row.as_ptr().add(offset).cast::<$t>().write_unaligned(data[idx]);
                     } else {
+                        // (a reader may load the value before it looks whether the row has one)
+                        row.as_ptr().add(offset).cast::<$t>().write_unaligned(<$t>::default());
                         set_invalid(row.as_ptr(), column);
                     }
                 }
@@ -649,6 +665,10 @@ unsafe fn scatter(
                         };
                         row.as_ptr().add(offset).cast::<StringT>().write_unaligned(string);
                     } else {
+                        row.as_ptr()
+                            .add(offset)
+                            .cast::<StringT>()
+                            .write_unaligned(StringT::default());
                         set_invalid(row.as_ptr(), column);
                     }
                 }
@@ -799,7 +819,7 @@ unsafe fn gather_flat(
         ($t:ty) => {{
             let out = &mut target.data_mut::<$t>()[at..at + rows.len()];
             for (slot, row) in out.iter_mut().zip(rows) {
-                // SAFETY: in-bounds unaligned read of a value the scatter wrote (or zeroes).
+                // SAFETY: in-bounds unaligned read of a value the scatter wrote, for a NULL too (or zeroes).
                 *slot = unsafe { row.as_ptr().add(offset).cast::<$t>().read_unaligned() };
             }
         }};

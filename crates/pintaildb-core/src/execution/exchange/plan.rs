@@ -19,6 +19,7 @@ use super::{
 use crate::execution::execute_plan_with;
 use crate::execution::file_system::with_file_system;
 use crate::execution::physical::{PhysicalOperator, SharedSourceState, SourceState};
+use crate::logging::with_file_logger;
 use crate::planner::envelope::{Cut, CutPlan, ForWorkers, FragmentEnvelope};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind};
 use pintaildb_common::Result;
@@ -630,8 +631,10 @@ impl PhysicalFragmentGather {
             .name("pintaildb-fragments".into())
             .spawn(move || {
                 if let Some((workers, work)) = remote {
-                    // workers in this process read files as the statement does
-                    return with_file_system(context.file_system.clone(), || workers.run(&work, interrupt));
+                    // workers in this process read files as the statement does, and log that where it does
+                    return with_file_system(context.file_system.clone(), || {
+                        with_file_logger(context.file_logger.clone(), || workers.run(&work, interrupt))
+                    });
                 }
                 context.enter(|| {
                     let fragments: Vec<Fragment<'_>> = fragments

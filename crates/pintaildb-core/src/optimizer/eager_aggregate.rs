@@ -439,9 +439,10 @@ fn extreme(partitions: &[&Partition], column: &Column, keep: Ordering) -> Option
         } else {
             zone.max.as_ref()
         }?;
-        // string statistics are exact when the string fits in what they keep
+        // string statistics are exact when the string fits in what they keep (`StringStatsType::EXACT_STATS`); those
+        // read from a file are cut to it already
         if let ValueData::Bytes(bytes) = bound.data()
-            && bytes.len() > zone_map::STRING_STATISTICS_BYTES
+            && (zone.cut || bytes.len() > zone_map::STRING_STATISTICS_BYTES)
         {
             return None;
         }

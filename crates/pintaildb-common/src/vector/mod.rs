@@ -26,6 +26,7 @@ use crate::types::{Interval, ListEntry, LogicalType, NativeType, PhysicalType, S
 use crate::value::{Value, ValueData};
 use crate::{Error, ErrorKind, Result};
 use buffer::DataBuffer;
+pub(crate) use buffer::Slots;
 use std::sync::Arc;
 
 /// How a vector stores its rows (`VectorType`). FSST and shredded vectors are storage-level
@@ -472,6 +473,24 @@ impl Vector {
             "use set_str or string_data_mut to write strings"
         );
         Arc::make_mut(&mut self.flat_mut().data).as_mut_slice()
+    }
+
+    /// Writes the first `count` values of a flat or constant vector, those `write` puts into the [`Slots`] it is given:
+    /// [`Self::data_mut`] for values that are written in order and not read before, as it takes new memory for a
+    /// vector just made without zeroing it first. Values left out, or all of them after an error, are as they were, but
+    /// for those already put into memory the vector had. Not available for strings, as there.
+    #[inline(always)]
+    pub(crate) fn overwrite<T: NativeType, E>(
+        &mut self,
+        count: usize,
+        write: impl FnOnce(&mut Slots<'_, T>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.check_native::<T>();
+        assert!(
+            T::PHYSICAL != PhysicalType::Varchar,
+            "use set_str or string_data_mut to write strings"
+        );
+        Arc::make_mut(&mut self.flat_mut().data).overwrite(count, write)
     }
 
     /// The values of a flat or constant vector of integers or floats as their bytes, in the machine's order;

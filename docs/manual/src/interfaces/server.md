@@ -34,15 +34,7 @@ The binary has five commands:
 
 ### Docker
 
-Each release is on Docker Hub as `pintaildb/pintaildb-server`, for `linux/amd64` and `linux/arm64`, with the
-notebook's web app in it:
-
-```bash
-docker pull pintaildb/pintaildb-server
-```
-
-The commands below call the image `pintaildb-server`; with the one from Docker Hub, write `pintaildb/pintaildb-server`
-instead. Or build it yourself with the repository's
+Build the image, with the notebook's web app in it, with the repository's
 [`Dockerfile`](https://github.com/pintaildb/pintaildb/blob/main/Dockerfile), from the repository root:
 
 ```bash
