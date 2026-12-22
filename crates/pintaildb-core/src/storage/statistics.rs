@@ -97,6 +97,40 @@ pub struct StringBounds {
     pub min_length: Option<u64>,
     pub max_length: Option<u64>,
     pub total_length: Option<u64>,
+    /// whether a bound was one that [`StringBounds::repair`] had to make safe
+    pub repaired: bool,
+}
+
+impl StringBounds {
+    /// Releases 0.1.0 to 0.1.3 wrote a bound cut to 8 bytes or fewer, of a file that went from a storage version before
+    /// 2.0 to a later one, with a byte behind it that marked it as cut, 0 for the minimum and 0xFF for the maximum, but
+    /// as an exact bound: above the smallest string where that was whole. An exact bound that ends so is taken as the cut
+    /// one before that byte, which holds for a string that does end so too.
+    fn repair(mut self) -> Self {
+        if self.has_bounds && self.min_exact && self.min.last() == Some(&0) {
+            self.min.pop();
+            self.min_exact = false;
+            self.repaired = true;
+        }
+        if self.has_bounds && self.max_exact && self.max.last() == Some(&0xFF) {
+            self.max.pop();
+            self.max_exact = false;
+            self.repaired = true;
+        }
+        self
+    }
+}
+
+impl BaseStatistics {
+    /// Whether the bounds of strings here or in a nested part were repaired on reading them.
+    pub fn repaired(&self) -> bool {
+        self.strings.as_ref().is_some_and(|strings| strings.repaired)
+            || self.children.iter().any(BaseStatistics::repaired)
+            || self
+                .variant_shredded
+                .as_ref()
+                .is_some_and(|shredded| shredded.1.repaired())
+    }
 }
 
 /// `StringStatsData::LEGACY_MAX_STRING_MINMAX_SIZE` and `CURRENT_MAX_STRING_MINMAX_SIZE`.
@@ -130,6 +164,7 @@ fn string_stats(d: &mut BinaryDeserializer<'_>) -> Result<Option<StringBounds>> 
                 min_length: None,
                 max_length: has_max_length.then_some(max_length as u64),
                 total_length: None,
+                repaired: false,
             }));
         }
         let exact = has_max_length
@@ -150,6 +185,7 @@ fn string_stats(d: &mut BinaryDeserializer<'_>) -> Result<Option<StringBounds>> 
             min_length: None,
             max_length: has_max_length.then_some(max_length as u64),
             total_length: None,
+            repaired: false,
         }));
     }
     let max_length = d.read_optional_property::<u32>(204, "max_string_length")?;
@@ -180,19 +216,24 @@ fn string_stats(d: &mut BinaryDeserializer<'_>) -> Result<Option<StringBounds>> 
             min_length,
             max_length,
             total_length,
+            repaired: false,
         }));
     };
-    Ok(Some(StringBounds {
-        has_bounds: true,
-        min: min_max.0[..min_size].to_vec(),
-        min_exact: packed & (1 << 1) != 0,
-        max: min_max.0[CURRENT_MINMAX_SIZE..CURRENT_MINMAX_SIZE + max_size].to_vec(),
-        max_exact: packed & (1 << 2) != 0,
-        has_unicode,
-        min_length,
-        max_length,
-        total_length,
-    }))
+    Ok(Some(
+        StringBounds {
+            has_bounds: true,
+            min: min_max.0[..min_size].to_vec(),
+            min_exact: packed & (1 << 1) != 0,
+            max: min_max.0[CURRENT_MINMAX_SIZE..CURRENT_MINMAX_SIZE + max_size].to_vec(),
+            max_exact: packed & (1 << 2) != 0,
+            has_unicode,
+            min_length,
+            max_length,
+            total_length,
+            repaired: false,
+        }
+        .repair(),
+    ))
 }
 
 /// `BaseStatistics::Deserialize`, as a value. `ty` is the column's type, or `None` for validity.
@@ -516,6 +557,32 @@ fn skip_data_chunk(d: &mut BinaryDeserializer<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_marked_as_cut_by_a_byte_are_not_exact() {
+        let bounds = |min: &[u8], max: &[u8], exact: bool| StringBounds {
+            has_bounds: true,
+            min: min.to_vec(),
+            min_exact: exact,
+            max: max.to_vec(),
+            max_exact: exact,
+            has_unicode: false,
+            min_length: None,
+            max_length: Some(9),
+            total_length: None,
+            repaired: false,
+        };
+        let wrong = bounds(b"Friday\0", b"Wednesda\xFF", true).repair();
+        assert!(wrong.repaired && !wrong.min_exact && !wrong.max_exact);
+        assert_eq!((&wrong.min[..], &wrong.max[..]), (&b"Friday"[..], &b"Wednesda"[..]));
+        for fine in [
+            bounds(b"Friday", b"Wednesday", true),
+            bounds(b"Friday\0", b"a\xFF", false),
+            bounds(b"", b"", true),
+        ] {
+            assert_eq!(fine.clone().repair(), fine);
+        }
+    }
     use pintaildb_common::serializer::{BinarySerializer, SerializationOptions};
 
     #[test]

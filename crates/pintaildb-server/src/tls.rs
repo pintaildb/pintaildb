@@ -22,6 +22,10 @@ pub fn acceptor(tls: &Tls) -> Result<(TlsAcceptor, Vec<u8>), String> {
     }
     let key = PrivateKeyDer::from_pem_file(&tls.key).map_err(|error| format!("{}: {error}", tls.key.display()))?;
     // ring, named: with a provider chosen by features, another crate's features could change it
+    #[allow(
+        deprecated,
+        reason = "ring is the provider the build has; rustls advises against it for lack of post-quantum keys"
+    )]
     let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?
