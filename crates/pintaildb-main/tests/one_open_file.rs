@@ -1,6 +1,8 @@
 //! A database file is open once in a process: from before it is opened until it has closed, its last checkpoint
 //! included (`open_files`). Two databases on one file would lose each other's commits.
 
+use pintaildb_common::vector::DataChunk;
+use pintaildb_core::function::udf::{CopyToBindInput, CopyToBound, CopyToSink, CopyToUdf, UserCopyFunction};
 use pintaildb_main::{ClientContext, DatabaseInstance};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -422,4 +424,217 @@ fn a_detach_whose_checkpoint_fails_lets_go_of_the_file() {
         assert_eq!(number(&mut c, "SELECT count(*) FROM a.t"), round);
         run(&mut c, "DETACH a");
     }
+}
+
+/// A copy function as a client registers one, which empties its file.
+struct Emptying;
+
+impl CopyToUdf for Emptying {
+    fn bind(&self, _: CopyToBindInput) -> pintaildb_common::Result<Arc<dyn CopyToBound>> {
+        Ok(Arc::new(Self))
+    }
+}
+
+impl CopyToBound for Emptying {
+    fn initialize(&self, path: &str) -> pintaildb_common::Result<Box<dyn CopyToSink>> {
+        std::fs::write(path, b"").unwrap();
+        Ok(Box::new(Self))
+    }
+}
+
+impl CopyToSink for Emptying {
+    fn sink(&mut self, _: &DataChunk) -> pintaildb_common::Result<()> {
+        Ok(())
+    }
+    fn finalize(&mut self) -> pintaildb_common::Result<()> {
+        Ok(())
+    }
+}
+
+/// A connection to a database in memory, with the format `emptying`.
+fn copier() -> ClientContext {
+    let c = ClientContext::new(DatabaseInstance::new());
+    c.user_functions().register_copy(UserCopyFunction {
+        name: "emptying".into(),
+        copy_to: Some(Arc::new(Emptying)),
+        copy_from: None,
+    });
+    c
+}
+
+/// No COPY of `c` writes to `path`, in any format: the error has `with` and names the file, which stays as it is.
+fn is_not_copied_over(c: &mut ClientContext, path: &Path, with: &str) {
+    let before = std::fs::read(path).ok();
+    for (query, options) in [
+        ("SELECT 1 AS a", ""),
+        ("SELECT 1 AS a", "(FORMAT csv)"),
+        ("SELECT 1 AS a", "(FORMAT csv, USE_TMP_FILE false)"),
+        ("SELECT 1 AS a", "(FORMAT csv, PER_THREAD_OUTPUT, OVERWRITE)"),
+        ("SELECT 1 AS a", "(FORMAT json)"),
+        ("SELECT 1 AS a", "(FORMAT parquet)"),
+        ("SELECT 1 AS a", "(FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE)"),
+        ("SELECT 1 AS a, 2 AS b", "(FORMAT csv, PARTITION_BY (a), OVERWRITE)"),
+        ("SELECT 1 AS a, 2 AS b", "(FORMAT parquet, PARTITION_BY (a), OVERWRITE)"),
+        ("SELECT 'a'::BLOB AS a", "(FORMAT blob)"),
+        ("SELECT 1 AS a", "(FORMAT emptying)"),
+    ] {
+        let sql = format!("COPY ({query}) TO '{}' {options}", path.display());
+        let error = match c.query(&sql) {
+            Ok(_) => panic!("{sql}: no error"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(with), "{sql}: {error}");
+        assert!(error.contains(&path.display().to_string()), "{sql}: {error}");
+        assert!(std::fs::read(path).ok() == before, "{sql} changed the file");
+    }
+}
+
+const LOGS: [&str; 3] = [".wal", ".wal.checkpoint", ".wal.recovery"];
+
+#[test]
+fn copy_leaves_the_files_of_another_database() {
+    let folder = Folder::new("copy");
+    let path = folder.file("a.db");
+    let db = open(&path);
+    let mut owner = ClientContext::new(db.clone());
+    run(&mut owner, "CREATE TABLE t AS SELECT 1 AS i; CHECKPOINT");
+    run(&mut owner, "INSERT INTO t VALUES (2)");
+    let mut c = copier();
+    let with = "belongs to database \"a\", which this process has open";
+    is_not_copied_over(&mut c, &path, with);
+    is_not_copied_over(&mut c, &folder.0.join(".").join("a.db"), with);
+    for log in LOGS {
+        is_not_copied_over(&mut c, &folder.file(&format!("a.db{log}")), with);
+    }
+    // prepared before the file was opened
+    let later = folder.file("later.db");
+    let copy = c
+        .prepare(&format!("COPY (SELECT 1 AS a) TO '{}'", later.display()))
+        .unwrap();
+    let opened = open(&later);
+    let error = c.execute_prepared(&copy, &[]).unwrap_err().to_string();
+    assert!(error.contains("belongs to database \"later\""), "{error}");
+    drop(opened);
+    // others next to it are nobody's
+    run(&mut c, &format!("COPY (SELECT 1 AS a) TO '{}.csv'", path.display()));
+    assert_eq!(number(&mut owner, "SELECT sum(i) FROM t"), 3);
+    drop((owner, db));
+    assert_eq!(number(&mut ClientContext::new(open(&path)), "SELECT sum(i) FROM t"), 3);
+    // nor one that is only read
+    let reader = DatabaseInstance::open_file(&path, true).unwrap();
+    is_not_copied_over(&mut c, &path, with);
+    drop(reader);
+    // once it is closed, the file is one like any other
+    run(&mut c, &format!("COPY (SELECT 1 AS a) TO '{}'", path.display()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"a\n1\n");
+}
+
+#[test]
+fn copy_leaves_the_files_of_its_own_databases() {
+    let folder = Folder::new("copy-own");
+    let path = folder.file("a.db");
+    let mut c = copier();
+    run(
+        &mut c,
+        &format!("ATTACH '{}' AS a; CREATE TABLE a.t AS SELECT 1 AS i", path.display()),
+    );
+    is_not_copied_over(&mut c, &path, "belongs to an attached database");
+    for log in LOGS {
+        is_not_copied_over(
+            &mut c,
+            &folder.file(&format!("a.db{log}")),
+            "belongs to an attached database",
+        );
+    }
+    assert_eq!(number(&mut c, "SELECT i FROM a.t"), 1);
+    // and that of the database the connection was made to
+    let path = folder.file("b.db");
+    let mut c = ClientContext::new(open(&path));
+    let copy = format!("COPY (SELECT 1 AS a) TO '{}' (FORMAT parquet)", path.display());
+    fails(&mut c, &copy, "belongs to an attached database");
+}
+
+#[test]
+fn copy_leaves_the_files_of_a_detached_database() {
+    let folder = Folder::new("copy-detached");
+    let path = folder.file("a.db");
+    let db = DatabaseInstance::new();
+    let (mut writer, mut other) = (ClientContext::new(db.clone()), ClientContext::new(db));
+    run(&mut writer, &format!("ATTACH '{}' AS a", path.display()));
+    run(&mut writer, "CREATE TABLE a.t(i INTEGER)");
+    run(&mut writer, "BEGIN; INSERT INTO a.t VALUES (1)");
+    run(&mut other, "DETACH a");
+    let mut c = copier();
+    is_not_copied_over(&mut c, &path, "is still being closed");
+    is_not_copied_over(&mut c, &folder.file("a.db.wal"), "is still being closed");
+    let copy = format!("COPY (SELECT 1 AS a) TO '{}'", path.display());
+    fails(&mut other, &copy, "is still being closed");
+    run(&mut writer, "COMMIT");
+    assert_eq!(number(&mut ClientContext::new(open(&path)), "SELECT i FROM t"), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_leaves_the_files_of_a_database_opened_through_a_link() {
+    let folder = Folder::new("copy-link");
+    let (path, link) = (folder.file("a.db"), folder.file("link.db"));
+    drop(open(&path));
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let db = open(&link);
+    run(&mut ClientContext::new(db.clone()), "CREATE TABLE t AS SELECT 1 AS i");
+    let mut c = copier();
+    let with = "which this process has open";
+    is_not_copied_over(&mut c, &path, with);
+    is_not_copied_over(&mut c, &link, with);
+    std::fs::hard_link(&path, folder.file("hard.db")).unwrap();
+    is_not_copied_over(&mut c, &folder.file("hard.db"), with);
+    // the log is next to the link
+    is_not_copied_over(&mut c, &folder.file("link.db.wal"), with);
+    drop(db);
+    assert_eq!(number(&mut ClientContext::new(open(&path)), "SELECT i FROM t"), 1);
+}
+
+#[test]
+fn copy_does_not_clear_a_folder_with_an_open_database() {
+    let folder = Folder::new("copy-folder");
+    std::fs::create_dir_all(folder.file("out").join("below")).unwrap();
+    let path = folder.file("out").join("below").join("a.db");
+    let db = open(&path);
+    run(&mut ClientContext::new(db.clone()), "CREATE TABLE t AS SELECT 1 AS i");
+    let mut c = copier();
+    let copies: Vec<String> = [
+        "FORMAT csv, PARTITION_BY (a)",
+        "FORMAT csv, PER_THREAD_OUTPUT",
+        "FORMAT parquet, PARTITION_BY (a)",
+        "FORMAT parquet, PER_THREAD_OUTPUT",
+    ]
+    .iter()
+    .map(|options| {
+        let out = folder.file("out");
+        format!(
+            "COPY (SELECT 1 AS a, 2 AS b) TO '{}' ({options}, OVERWRITE)",
+            out.display()
+        )
+    })
+    .collect();
+    for copy in &copies {
+        fails(&mut c, copy, "a.db\" open");
+        assert!(path.exists(), "{copy}");
+    }
+    // without clearing it, files are added next to the database
+    run(&mut c, &copies[0].replace("OVERWRITE", "OVERWRITE_OR_IGNORE"));
+    drop(db);
+    assert_eq!(number(&mut ClientContext::new(open(&path)), "SELECT i FROM t"), 1);
+    run(&mut c, &copies[0]);
+    assert!(!path.exists());
+}
+
+#[test]
+fn copy_from_database_writes_to_an_attached_file() {
+    let folder = Folder::new("copy-database");
+    let mut c = ClientContext::new(open(&folder.file("a.db")));
+    run(&mut c, "CREATE TABLE t AS SELECT 1 AS i");
+    run(&mut c, &format!("ATTACH '{}' AS b", folder.file("b.db").display()));
+    run(&mut c, "COPY FROM DATABASE a TO b");
+    assert_eq!(number(&mut c, "SELECT i FROM b.t"), 1);
 }
