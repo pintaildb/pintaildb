@@ -936,8 +936,13 @@ part_function!(timezone_minute, TimezoneMinute);
 part_function!(epoch, Epoch);
 part_function!(julian, JulianDay);
 
+/// The microseconds since the epoch of a date or a timestamp.
 fn micros_of(moment: Moment) -> Option<i64> {
-    split(moment).map(|(days, time)| i64::from(days) * MICROS_PER_DAY + time)
+    match moment {
+        // as they are: the start of the first day there is, is out of range
+        Moment::Timestamp(micros) => Some(micros),
+        other => split(other).map(|(days, time)| i64::from(days) * MICROS_PER_DAY + time),
+    }
 }
 
 /// `epoch_ms`, `epoch_us` and `epoch_ns` of a DATE or a timestamp: `scale` is 1, 1000 or 1,000,000 units a millisecond.
