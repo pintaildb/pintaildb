@@ -9,6 +9,11 @@
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
   were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
   C++ (phase 824).
+### Performance
+
+- `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP column, also as `date_part`, work on whole
+  vectors with a division less per row. The average fare by hour of 31 million taxi rides, with a filter on the hour,
+  from GZIP Parquet files on a Ryzen 7 9700X: 838 to 676 ms at 1 thread, 196 to 167 ms at 8 (phase 874).
 
 ## 0.1.4
 
