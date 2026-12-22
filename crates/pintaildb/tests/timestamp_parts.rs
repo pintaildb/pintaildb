@@ -360,6 +360,7 @@ fn texts_cast_to_the_timestamps_they_were_written_from() {
 #[test]
 fn times_of_day_at_the_ends_of_the_range_filtered_and_of_other_types() {
     let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query("LOAD icu").unwrap();
     conn.query("SET TimeZone = 'Asia/Kolkata'").unwrap();
     conn.query(
         "CREATE TABLE t AS
