@@ -4,7 +4,7 @@ Writes listed_functions.tsv: the baseline's rows of pintaildb_functions() for th
 whose rows its typed registry doesn't make (scalar functions bound by name, table functions, pragmas)."""
 import csv, io, subprocess, sys
 pintaildb, pintail, out = sys.argv[1:4]
-OWN = [('table', 'pintaildb_remote_block_cache')]
+OWN = [('table', 'pintaildb_remote_block_cache'), ('table', 'pintaildb_damaged_rows')]
 
 def rows(binary, sql, extra=()):
     r = subprocess.run([binary, *extra, '-csv', '-c', sql], capture_output=True, text=True, check=True)

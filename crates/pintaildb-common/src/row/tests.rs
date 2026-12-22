@@ -541,3 +541,52 @@ fn partitioned_rows_keep_each_partition_in_order() {
         }
     }
 }
+
+/// Rows put where others were, in blocks nothing zeroed since: a NULL has the value a reader may load before it looks
+/// whether the row has one, not what was there.
+#[test]
+fn rows_after_a_clear_show_nothing_of_those_before() {
+    let types = [LogicalType::BIGINT, LogicalType::VARCHAR, LogicalType::decimal(30, 2)];
+    let chunk_of = |values: &[Option<i64>]| {
+        let mut chunk = DataChunk::with_capacity(&types, values.len());
+        for value in values {
+            let row = match value {
+                None => types.clone().map(Value::null),
+                Some(v) => [
+                    Value::bigint(*v),
+                    Value::varchar(v.to_string()),
+                    Value::decimal(i128::from(*v), 30, 2).unwrap(),
+                ],
+            };
+            chunk.append_row(&row).unwrap();
+        }
+        chunk
+    };
+    let layout = TupleDataLayout::new(types.to_vec(), vec![], RowValidity::CanHaveNull);
+    let matcher = RowMatcher::new(&layout, vec![ComparisonType::NotDistinctFrom; types.len()]).unwrap();
+    let mut rows = TupleDataCollection::new(layout).unwrap();
+    rows.append(&chunk_of(&[Some(1234567), Some(-1), Some(99), Some(5)]));
+    rows.clear();
+    let second = chunk_of(&[None, Some(0), None, Some(7)]);
+    let ptrs = rows.append(&second);
+    let back = rows.scan().next().unwrap();
+    for column in 0..types.len() {
+        for row in 0..second.len() {
+            assert_eq!(back.get_value(column, row), second.get_value(column, row));
+        }
+    }
+    assert_eq!(back.column(0).data::<i64>()[..4], [0, 0, 0, 7]);
+    // NULL is NULL, and neither a 0 nor what was there
+    let mut sel = vec![0, 1, 2, 3];
+    // SAFETY: the pointers were just given by `append`.
+    unsafe {
+        matcher.match_rows(
+            &rows,
+            &chunk_of(&[None, None, Some(99), Some(7)]),
+            &ptrs,
+            &mut sel,
+            None,
+        )
+    };
+    assert_eq!(sel, [0, 3]);
+}

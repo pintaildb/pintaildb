@@ -36,3 +36,6 @@ test = ["pytest>=7"]
 [tool.maturin]
 python-source = "python"
 module-name = "pintaildb._pintaildb"
+# On Linux the module has its line tables in it: 560 MB each, and the x86_64 wheel has two, where PyPI takes files of up to
+# 100 MB. The names of functions stay, for backtraces.
+config = ['profile.release.strip="debuginfo"']

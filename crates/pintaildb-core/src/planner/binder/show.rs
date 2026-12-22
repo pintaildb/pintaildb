@@ -1693,6 +1693,50 @@ impl Binder<'_> {
         self.bind_rows(table_ref, "pragma_metadata_info", names, types, rows)
     }
 
+    /// `pintaildb_damaged_rows`, PintailDB's own: the row groups of which a column can't be read, as a checkpoint of
+    /// 0.1.0 to 0.1.3 lost it ([`crate::storage::damaged`]), in all databases or the one named.
+    pub(super) fn bind_damaged_rows(
+        &mut self,
+        call: &pintaildb_parser::ast::FunctionExpr,
+        table_ref: &TableRef,
+    ) -> Result<LogicalOperator> {
+        let wanted = match call.args.as_slice() {
+            [] => None,
+            [argument] if argument.name.is_empty() => {
+                let value = evaluate_scalar(&self.bind_expression(&argument.expr)?)?;
+                if value.is_null() {
+                    return Err(binder_error(
+                        "Database argument for pintaildb_damaged_rows cannot be NULL",
+                    ));
+                }
+                Some(value.try_to_string()?)
+            }
+            _ => return Err(binder_error("pintaildb_damaged_rows takes the name of a database")),
+        };
+        let mut databases: Vec<String> = self.catalog.databases().into_iter().map(|db| db.name).collect();
+        if let Some(wanted) = &wanted {
+            databases.retain(|name| name.eq_ignore_ascii_case(wanted));
+            if databases.is_empty() {
+                return Err(pintaildb_common::Error::new(
+                    pintaildb_common::ErrorKind::Catalog,
+                    format!("Catalog with name {wanted} does not exist!"),
+                ));
+            }
+        }
+        let mut rows = Vec::new();
+        for database in databases {
+            let mut found = Ok((Vec::new(), false));
+            self.catalog
+                .with_database(&database, &mut |catalog| found = catalog.damaged_rows());
+            let (damaged, skipped) = found?;
+            for group in damaged {
+                rows.push(group.listing_row(&database, skipped)?);
+            }
+        }
+        let (names, types) = crate::storage::damaged::listing_columns();
+        self.bind_rows(table_ref, "pintaildb_damaged_rows", names, types, rows)
+    }
+
     pub(super) fn bind_storage_info(
         &mut self,
         call: &pintaildb_parser::ast::FunctionExpr,

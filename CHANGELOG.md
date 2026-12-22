@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Performance
+
+- Threads that read a table of few row groups take less memory also where its strings are short, or where a filter
+  keeps most of the rows: each thread reads its own part of a row group, and of a part of a segment of strings decodes
+  those of its rows, where one thread decoded the group for the others. On TPC-H SF1 at 8 threads, reading the
+  strings of `customer` peaks at 58 MiB instead of 70 and takes 4.7 ms instead of 13.0, and a filter of `partsupp` that
+  keeps half its rows peaks at 75 MiB instead of 161 (phase 856).
+
+### Fixes
+
+- A damaged database file, in which the lengths of a compressed text column add up to more than its stored text, is now
+  always reported as corrupt. Before, a filter that keeps few rows, or a read of single rows by row id, gave a result
+  without an error when the rows it read came before the damage (phase 856).
+
+## 0.1.4
+
+### Changes that may need attention
+
+- **Confirmed commits could be lost after a failed write to the log, in 0.1.0 to 0.1.3:** if writing the log (`.wal`)
+  failed partway, for example on a full disk, and the program went on, later commits were reported as done but could be
+  missing after the database was opened again, or it did not open at all. Killing the process does not cause this. Now
+  the database takes no more statements after such a failure until it is opened again. See Fixes.
+- **Wrong results in 0.1.0 to 0.1.3, with database files of a storage version before 2.0:** filters on a text column
+  could miss rows, also in `DELETE` and `UPDATE`, which may have to be run again. If such a file was raised to 2.0 and
+  written to, its statistics may be wrong until you run `CHECKPOINT` on it once with this release. See Fixes.
+- **Several connections of one process, in 0.1.0 to 0.1.3:** queries beside a large `INSERT` could count rows twice or
+  miss some, and queries just after an `UPDATE` could miss the changed rows. In rare cases, a `CHECKPOINT` beside
+  statements that added more than 614,400 rows to a table, together or alone, made part of that table unreadable. See
+  Fixes.
+- **Wrong results in 0.1.0 to 0.1.3:** `min` and `max` of a text column in a database file could give a cut-off text. See
+  Fixes.
+- **Security, in 0.1.0 to 0.1.3:** preparing a statement could show the columns of a file that only another database's
+  credentials may read. Servers with `external_access = true` are affected, and applications that use several databases
+  or credentials on one thread. See Server.
+- **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more. See
+  Server.
+
+### Attached databases and storage
+
+- `pintaildb_damaged_rows()` and the `SKIP_DAMAGED_ROWS` option of `ATTACH` help with tables that a `CHECKPOINT` of
+  0.1.0 to 0.1.3 made unreadable ("Corrupt database file: block ... is past the end of the file", see Fixes). The
+  function lists the row groups with lost values, their row ids and the columns that are lost. The other columns of
+  those rows can still be read by naming them. `ATTACH 'old.db' AS old (READ_ONLY, SKIP_DAMAGED_ROWS)` leaves those row
+  groups out, so that `COPY FROM DATABASE old TO new` saves the rest, and gives the rows left out as its result, with
+  how many of them the write-ahead log changes. It also opens a file whose log has an `UPDATE` of such a table. The lost
+  values can't be recovered: they were not written to the file, or nothing in it says for certain where. The damaged
+  file stays as it is, and without the option reading the table is an error as before (phase 876).
+
 ### Server
 
 - **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more;
@@ -23,6 +71,20 @@
   from, any user could show them after `LOAD httpfs`, and with `external_access = true` read files with them. So could they
   use the secrets stored in the server account's home folder. Neither is possible now. If a server ran like that, with
   users who should not have its keys, replace the keys.
+- Security, in 0.1.0 to 0.1.3: preparing a statement read the columns of the files it names with the settings and
+  credentials of whatever statement had run last on the same thread, also one of another database. So a user could learn
+  whether a file that only another database's secrets may read exists, and the names and types of its columns; of a CSV
+  file without a header that can be its first line. Running the statement used the user's own access, and gave no rows.
+  Affected are servers with `external_access = true` (not the default) whose connections have secrets or keys of their
+  own, and applications that prepare statements of several databases, or with different credentials, on one thread:
+  upgrade them. Until then, set `external_access = false` on such a server. A prepared statement now uses its own
+  connection's settings and credentials. Preparing `SELECT * FROM 's3://...'` also no longer fails now and then on a
+  busy server.
+- A statement that can't be prepared and returns rows, sent over Postgres' extended protocol as most drivers do, now
+  fails with the reason. Before, the client got rows without their columns ("DataRow field count does not match the
+  number of columns"). Such an error, also of a statement with parameters, now aborts an open transaction as Postgres
+  does, so a `COMMIT` after it keeps nothing, and it counts in `/metrics` and the audit log. A text with nothing but a
+  comment is an empty query.
 - Workers (experimental): with a `[cluster]` section, a server sends the queries of files that it expects to take longer
   than `target_ms` to worker processes (`pintaildb-server worker`), on its machine or, with TLS, on others. Workers
   need no keys: they read S3 with URLs that the server makes for each object. On a
@@ -169,11 +231,14 @@
 
 ### Performance
 
-- Threads that read a table of few row groups take less memory also where its strings are short, or where a filter
-  keeps most of the rows: each thread reads its own part of a row group, and of a part of a segment of strings decodes
-  those of its rows, where one thread decoded the group for the others. On TPC-H SF1 at 8 threads, reading the
-  strings of `customer` peaks at 58 MiB instead of 70 and takes 4.7 ms instead of 13.0, and a filter of `partsupp` that
-  keeps half its rows peaks at 75 MiB instead of 161 (phase 856).
+- Every part of a DATE column (`week`, `dayofweek`, `epoch`, `date_part('isoyear', d)`, ...), `last_day`, `monthname` and
+  `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
+  they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of
+  `l_shipdate`, at 8 threads on an M1 Pro: `week` 450 to 148 ms, `dayofweek` 374 to 69 ms, `epoch` 472 to 205 ms,
+  `last_day` 370 to 104 ms, `monthname` 743 to 81 ms, `date_diff` in days 1189 to 179 ms (phase 858).
+- Queries clear less memory that they then write over: the results of arithmetic, number casts and packed text keys, the
+  rows of a GROUP BY's table and long texts go into memory as it is. TPC-DS Q4 at SF1 takes about 3% less time on
+  8 threads, Q78 about 2%.
 - Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
   for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
   takes less time (phase 857).
@@ -733,14 +798,66 @@
 
 ### Fixes
 
-- A damaged database file, in which the lengths of a compressed text column add up to more than its stored text, is now
-  always reported as corrupt. Before, a filter that keeps few rows, or a read of single rows by row id, gave a result
-  without an error when the rows it read came before the damage (phase 856).
-- Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
-  `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
-  every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
-  were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
-  C++ (phase 824).
+- A commit whose write to the log (`.wal`) fails now stops the database until it is opened again (or detached and
+  attached; a server has to be restarted), and the log is cut back to the last confirmed commit. Before, the database
+  went on behind an entry that was only partly written, so that later commits were missing from the file when it was
+  opened again, or it did not open ("computed checksum ... does not match"). Tried with 0.1.0 and 0.1.3 (phase 879).
+- After a checkpoint fails, nothing more goes to the file or its log, also not from connections that were waiting for
+  the checkpoint. Before, their commits could leave a database that did not open: "WAL checkpoint marker must be at the
+  end of the WAL" or "WAL file does not match the database file". This was seen only with the test setting
+  `debug_checkpoint_abort`, which stops a checkpoint as a crash would. Files left like that open now, with those
+  commits, unless the checkpoint had finished writing the file and an `UPDATE` or `DELETE` follows: such a file is still
+  refused, and not changed (phase 879).
+- Opening a database whose log is in two parts (`.wal` and `.wal.checkpoint`, as a crash during a checkpoint of DuckDB
+  leaves it) puts them together first. Before, a second crash at the wrong moment could have made changes count twice
+  (phase 879).
+- A database that can't be written while it is opened, as on a full disk with changes left in its log, says so when it
+  is changed, rather than that writing the file is not ported. It can be read as before (phase 879).
+- **Wrong results in 0.1.0 to 0.1.3:** after an `UPDATE` gave a column values beyond its earlier least or greatest one,
+  a query for those values could find no rows when another connection of the same process queried the table at the same
+  moment. The same query was right afterwards, but a transaction that began at that moment could keep the mistake until
+  its end. `max` and `min` of the column could be wrong in the same way. Until you update,
+  `SET disabled_optimizers = 'statistics_propagation'` avoids it (phase 872).
+- **Wrong results in 0.1.0 to 0.1.3:** a query of a table in a database file could count rows twice or miss rows, or fail
+  with "index out of bounds", while another connection of the same process added many rows to that table, as an `INSERT`
+  of 200,000 rows does. A transaction that began just then could see the same. Each query now sees all rows of such a
+  statement or none. The files are not affected, unless what such a query gave was written to them (phase 872).
+- **Wrong results:** in database files that were written with a storage version before 2.0, such as those of the C++
+  baseline's 1.x releases, filters missed the rows with the smallest text of a column: `WHERE day = 'Friday'` found
+  nothing where `Friday` is the first of the names. `<=`, `<>`, `>`, `IN`, joins and `CASE WHEN` with that text were
+  wrong too. **`DELETE` and `UPDATE` with such filters left out rows**, so they may have to be run again. `min` and
+  `max` of texts longer than 8 bytes gave a cut-off text. Releases 0.1.0 to 0.1.3 are affected, once a file is opened
+  again or after a `CHECKPOINT`; tables in memory, and those written with storage version 2.0 from the start, are not
+  affected. Until you update, `SET disabled_optimizers = 'statistics_propagation'` avoids the wrong results (phase 869).
+- **Wrong statistics in files:** a file can be raised from such an older storage version to 2.0 or newer by attaching it
+  with `STORAGE_VERSION`, in PintailDB or the C++ baseline. When releases 0.1.0 to 0.1.3 then added rows to a table from
+  before that and wrote a checkpoint, they could write a wrong smallest text into its statistics, with which the C++
+  baseline misses the same rows. The rows themselves are intact, and files that were never raised are not affected. To
+  put such a file right: update to this release, which reads it correctly; open it and run `CHECKPOINT`, which writes
+  the statistics again; then run again any `DELETE` or `UPDATE` that may have missed rows. Don't write to it with an
+  older release after that. Without updating, `COPY FROM DATABASE` into a new file gives one with the right statistics
+  (phase 869).
+- **Wrong results:** `min` and `max` of a text column, without `GROUP BY`, gave a cut-off text when the table was in a
+  database file and had texts longer than 12 bytes: `max` of `Clerk#000001000` gave `Clerk#000002`. This happened after a
+  checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
+  affected, nor `min` and `max` with `GROUP BY`. The texts in the files are right, and the same query gives them now (phase
+  864).
+- `epoch`, `date_sub` and `date_diff` of dates beyond the range of timestamps (about the years 290309 BC to 294247)
+  gave wrong numbers. `epoch` and `date_diff` in hours, minutes and seconds are now exact, and the rest is an error, as in
+  C++ (phase 858).
+- With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
+  that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
+- **Unreadable tables, in 0.1.0 to 0.1.3:** a `CHECKPOINT`, also an automatic one, could come between an `INSERT` or
+  `CREATE TABLE AS` of another connection and its entry in the log. When more than 614,400 rows were on their way to one
+  table then, from one statement or from several connections at once, some of them could not be read after the file was
+  opened again ("Corrupt database file: block ... is past the end of the file"). This was rare. A commit now keeps
+  checkpoints out until the log has it. This release can't repair such a file, and neither can another `CHECKPOINT`.
+  While the database is still open, the table reads correctly: copy it to another file before closing. Afterwards, the
+  other tables can still be read and copied one by one; of the damaged table, only the rows in undamaged parts, for
+  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table, and if the log
+  beside such a file (`.wal`) has an `UPDATE` of that table, the database does not open at all. `ATTACH` with the new
+  option `SKIP_DAMAGED_ROWS` opens it and leaves the damaged rows out (see Attached databases and storage). Keep the file
+  and its log until you have what you need, and load the lost rows again from their source or a backup (phase 872).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that

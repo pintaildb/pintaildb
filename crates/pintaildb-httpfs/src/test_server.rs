@@ -185,6 +185,10 @@ impl TestServer {
             .collect::<Result<Vec<_>, _>>()
             .expect("the test certificate");
         let key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM.as_bytes()).expect("the test key");
+        #[allow(
+            deprecated,
+            reason = "ring is the provider the build has; rustls advises against it for lack of post-quantum keys"
+        )]
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
             .expect("TLS versions")

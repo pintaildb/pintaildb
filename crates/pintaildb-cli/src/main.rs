@@ -953,6 +953,8 @@ fn returns_rows(statement: &Statement, result: &QueryResult) -> bool {
         | Statement::Delete(_)
         | Statement::Merge(_)
         | Statement::Copy(_) => !status("Count"),
+        // with `SKIP_DAMAGED_ROWS`, the rows left out
+        Statement::Attach(_) => !status("Success"),
         Statement::Pragma(_) | Statement::Execute { .. } => {
             !(status("Count") || (status("Success") && result.row_count() == 0))
         }

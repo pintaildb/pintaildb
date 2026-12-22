@@ -119,8 +119,6 @@ pub struct QueryMemory {
     /// `debug_force_external`, or the forced-spill test mode ([`FORCE_SPILL_VARIABLE`]): an operator that can spill
     /// holds no more than [`FORCED_SPILL_BYTES`] in memory
     force_spill: std::sync::atomic::AtomicBool,
-    /// what the query reads its tables by, if others may change them before it ends
-    snapshot: std::sync::OnceLock<Arc<super::snapshot::QuerySnapshot>>,
 }
 
 /// The environment variable of the forced-spill test mode (`docs/DISTRIBUTED.md` §9): with `PINTAILDB_FORCE_SPILL=1`,
@@ -155,17 +153,7 @@ impl QueryMemory {
             transaction_start: std::sync::atomic::AtomicI64::new(i64::MIN),
             encrypt_files: std::sync::atomic::AtomicBool::new(false),
             force_spill: std::sync::atomic::AtomicBool::new(false),
-            snapshot: std::sync::OnceLock::new(),
         })
-    }
-
-    /// What the plans made while the query runs read their tables by, said once, before it starts.
-    pub fn set_snapshot(&self, snapshot: Arc<super::snapshot::QuerySnapshot>) {
-        self.snapshot.get_or_init(|| snapshot);
-    }
-
-    pub fn snapshot(&self) -> Option<Arc<super::snapshot::QuerySnapshot>> {
-        self.snapshot.get().cloned()
     }
 
     /// `temp_file_encryption`.

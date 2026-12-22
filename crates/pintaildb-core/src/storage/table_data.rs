@@ -969,6 +969,16 @@ impl DiskTable {
         scan_table_column(&self.buffer, &stored, &self.table.columns[column].ty, rows)
     }
 
+    /// The damaged row groups of the table in the file ([`super::damaged`]).
+    pub fn damaged_rows(&self) -> Result<Vec<super::damaged::DamagedRows>> {
+        super::damaged::damaged_rows(&self.buffer, &self.table, self)
+    }
+
+    /// The rows that were left out because they can't be read.
+    pub(super) fn skipped_rows(&self) -> &[super::damaged::SkippedRows] {
+        &self.table.skipped_rows
+    }
+
     pub fn next_row_id(&self) -> u64 {
         self.table.next_row_id
     }
@@ -982,6 +992,12 @@ impl DiskTable {
     /// Where the table's statistics and row groups are in the file, and the metadata sub-blocks they take.
     pub(super) fn table_data(&self) -> (MetaBlockPointer, &[u64]) {
         (self.table.table_pointer, &self.table.table_blocks)
+    }
+
+    /// Whether the statistics of the table had a bound that was made safe on reading it ([`super::statistics`]).
+    pub(super) fn repaired_statistics(&self) -> bool {
+        let mut columns = self.table.column_statistics.iter().flatten();
+        columns.any(super::statistics::BaseStatistics::repaired)
     }
 
     pub(super) fn group_at(&self, row_start: u64, rows: usize) -> Option<usize> {
@@ -1152,21 +1168,25 @@ pub(super) fn column_statistics(
         (Some(3), _) => Some(Box::new(crate::catalog::VariantStatistics::Inconsistent)),
         _ => None,
     };
-    // strings keep their bounds as prefixes: a cut minimum's followed by a 0 byte is below all of them, and a cut
-    // maximum's followed by 0xFF (a byte UTF-8 never has) above all that start with it
+    // strings keep their bounds as prefixes: a cut minimum's followed by a 0 byte is below all of them where they are
+    // known to be longer, and a cut maximum's followed by 0xFF (a byte UTF-8 never has) above all that start with it
     let string_bound = |is_min: bool| {
         let strings = stored.strings.as_ref().filter(|strings| strings.has_bounds)?;
         if !matches!(ty.id(), LogicalTypeId::Varchar | LogicalTypeId::Blob) {
             return None;
         }
-        // a cut bound differs from its prefix, which tells it was cut (`TRUNCATED_STATS`); a cut minimum was longer
+        // a cut bound differs from its prefix, which tells it was cut (`TRUNCATED_STATS`). A minimum marked as cut may
+        // be a whole string, as files before 2.0 don't tell the two apart: then its prefix is the bound
+        let longer = strings
+            .min_length
+            .is_some_and(|length| length > strings.min.len() as u64);
         let mut bytes = if is_min {
             strings.min.clone()
         } else {
             strings.max.clone()
         };
         match is_min {
-            true if !strings.min_exact => bytes.push(0),
+            true if !strings.min_exact && longer => bytes.push(0),
             false if !strings.max_exact => bytes.push(0xFF),
             _ => {}
         }
@@ -1387,6 +1407,7 @@ impl TableSource for DiskTable {
                     min,
                     max,
                     has_null,
+                    cut: pointer.statistics.strings.as_ref().is_some_and(is_cut),
                     ..ColumnZone::default()
                 };
                 result.push((group_start + start, rows, zone));
@@ -1729,6 +1750,7 @@ pub(super) fn column_zone(stored: &PersistentColumn, ty: &LogicalType) -> Result
             }
         }
         let (min, max) = if varchar {
+            zone.cut |= pointer.statistics.strings.as_ref().is_some_and(is_cut);
             string_bounds(pointer.statistics.strings.as_ref())
         } else {
             (
@@ -1757,6 +1779,11 @@ pub(super) fn column_zone(stored: &PersistentColumn, ty: &LogicalType) -> Result
     }
     zone.unknown |= zone.min.is_none();
     Ok(zone)
+}
+
+/// Whether a bound of the strings of a segment may be a prefix of the string (`TRUNCATED_STATS`).
+fn is_cut(bounds: &super::statistics::StringBounds) -> bool {
+    !(bounds.min_exact && bounds.max_exact)
 }
 
 /// Bounds of the strings of a segment, from what its statistics keep of them: a truncated minimum is still below
