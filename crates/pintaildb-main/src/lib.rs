@@ -170,6 +170,9 @@ pub struct DatabaseInstance {
     cache_entry: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
+/// The file stays as it is, so that nothing more is lost, and no checkpoint writes the tables without the rows.
+const SKIP_NEEDS_READ_ONLY: &str = "SKIP_DAMAGED_ROWS leaves out rows that can't be read, so it needs READ_ONLY";
+
 /// What `ATTACH` can say of a file.
 #[derive(Debug, Default)]
 pub struct AttachOptions {
@@ -190,6 +193,8 @@ pub struct AttachOptions {
     no_write_ahead: bool,
     /// `DEFAULT_TABLE`, by its schema (if given) and name
     pub default_table: Option<(Option<String>, String)>,
+    /// `SKIP_DAMAGED_ROWS`: the rows that can't be read are left out of the tables, of a file that is only read
+    pub skip_damaged_rows: bool,
     /// `HIDDEN`
     pub hidden: bool,
     /// `StorageOptions`: the options that go to the storage, by name, as given (`AttachOptions::options`)
@@ -358,6 +363,8 @@ enum FileAccess {
     ReadOnly(String),
     /// Storing changes is not ported, and they must not get lost silently.
     WritesNotPorted,
+    /// What its log has could not be written to it as it was opened, with why.
+    NotWritten(String),
 }
 
 /// Which connections have a transaction open.
@@ -1183,6 +1190,12 @@ impl DatabaseInstance {
             current("remote_block_cache_directory"),
             current("remote_block_cache_max_size"),
         );
+        if options.skip_damaged_rows {
+            if !read_only {
+                return Err(Error::new(ErrorKind::InvalidInput, SKIP_NEEDS_READ_ONLY));
+            }
+            *db.catalog.skipped_rows.lock() = Some(Vec::new());
+        }
         let buffer = storage::load_database(
             path,
             &db.catalog,
@@ -1285,19 +1298,24 @@ impl DatabaseInstance {
         if db.file_access.is_none()
             && let Some(file) = &db.file
         {
-            match storage::replayed_log_end(path, &file.buffer)? {
-                storage::wal::ReplayedLog::Checkpointed => {
+            match storage::replayed_log_end(path, &file.buffer) {
+                // it can be read, and stays as it is
+                Err(error) if error.kind == ErrorKind::Io => {
+                    db.file_access = Some(FileAccess::NotWritten(error.message));
+                }
+                Err(error) => return Err(error),
+                Ok(storage::wal::ReplayedLog::Checkpointed) => {
                     let mut log = path.as_os_str().to_owned();
                     log.push(".wal");
                     std::fs::remove_file(&log).map_err(|error| {
                         Error::new(ErrorKind::Io, format!("{}: {error}", Path::new(&log).display()))
                     })?;
                 }
-                storage::wal::ReplayedLog::Ends(end, version) => {
+                Ok(storage::wal::ReplayedLog::Ends(end, version)) => {
                     let mut log = file.log.lock();
                     *log = std::mem::take(&mut *log).with_replayed(Some((end, version)));
                 }
-                storage::wal::ReplayedLog::None => {}
+                Ok(storage::wal::ReplayedLog::None) => {}
             }
         }
         // a log that was replayed can end in anything a crash leaves, so it isn't added to: its
@@ -1305,9 +1323,14 @@ impl DatabaseInstance {
         // `RecoveryMode::NO_WAL_WRITES`: the log stays until a checkpoint writes what it replayed
         if db.file_access.is_none() && storage::has_log(path) {
             db.changed.store(true, AtomicOrdering::SeqCst);
-            if !options.no_wal_writes && db.write_checkpoint().is_err() {
+            if !options.no_wal_writes
+                && let Err(error) = db.write_checkpoint()
+            {
                 db.changed.store(false, AtomicOrdering::SeqCst);
-                db.file_access = Some(FileAccess::WritesNotPorted);
+                db.file_access = Some(match error.kind {
+                    ErrorKind::Io => FileAccess::NotWritten(error.message),
+                    _ => FileAccess::WritesNotPorted,
+                });
             }
         }
         let db = Arc::new(db);
@@ -1332,6 +1355,14 @@ impl DatabaseInstance {
         self.pause_before_log.store(milliseconds, AtomicOrdering::Relaxed);
     }
 
+    /// For tests: the log finds room for so many bytes more on the disk, until a write has failed.
+    #[doc(hidden)]
+    pub fn leave_room_in_log(&self, bytes: usize, keep_part: bool) {
+        if let Some(file) = &self.file {
+            file.log.lock().leave_room(bytes, keep_part);
+        }
+    }
+
     /// Makes a commit durable, in the log of the file, and checkpoints if the log has grown past
     /// `threshold` bytes and nobody is in the middle of a transaction. A checkpoint that fails is the error it
     /// returns, with whether the commit is durable anyway, being in the log (`DuckTransactionManager::CommitTransaction`).
@@ -1339,13 +1370,14 @@ impl DatabaseInstance {
     /// `held` is the lock of this database, kept since what is committed was written. Nobody may read before the rows it
     /// appended have moved from memory to blocks, which making the entries of the log does. Others may read while those
     /// are written to the disk, but no checkpoint may come before the log has them, as the blocks an append left open
-    /// have no place in the file until then.
+    /// have no place in the file until then. `valid` fails if something has invalidated the database.
     fn log_commit(
         &self,
         mut held: Option<parking_lot::RwLockWriteGuard<'_, ()>>,
         threshold: u64,
         entry_limit: u64,
         abort: &str,
+        valid: &dyn Fn() -> Result<()>,
     ) -> Result<Option<(Error, bool)>> {
         let Some(file) = self.file.as_ref().filter(|_| self.file_access.is_none()) else {
             return Ok(None);
@@ -1358,6 +1390,9 @@ impl DatabaseInstance {
         let mut reading = held.is_none().then(|| self.statements.read());
         let blocks = file.buffer.block_manager();
         let mut log = file.log.lock();
+        // a checkpoint or a commit this one waited for may have failed: what follows in the log could not be told from
+        // what is in the file, or would come after a gap
+        valid()?;
         let identifier = blocks.main_header().db_identifier;
         // `AutomaticCheckpoint`: what the log held before this commit
         let entries = log.entries();
@@ -1373,7 +1408,9 @@ impl DatabaseInstance {
                 && !self.catalog.has_writers()
             {
                 let _writing = self.statements.write();
-                return Ok(self.write_checkpoint_with(abort).err().map(|error| (error, false)));
+                // one it waited for may have failed: this commit is nowhere but in memory
+                valid()?;
+                return Ok(self.checkpoint_or_invalidate(abort).err().map(|error| (error, false)));
             }
             return Ok(None);
         }
@@ -1386,7 +1423,7 @@ impl DatabaseInstance {
         let ahead: Option<storage::log_writer::WriteAhead> = Some(&write_ahead);
         // `before_wal_flush`: the entries are written, and the crash comes before their `WAL_FLUSH`
         let crash = abort == "before_wal_flush";
-        if !log.commit(
+        let logged = log.commit(
             &file.path,
             &self.catalog,
             &file.name,
@@ -1400,8 +1437,26 @@ impl DatabaseInstance {
                     reading = Some(parking_lot::RwLockWriteGuard::downgrade(writing));
                 }
             },
-        )? {
-            return Ok(None);
+        );
+        match logged {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                // the change is in memory, where others may have read it, and not in the log: later ones can't follow
+                if error.kind != ErrorKind::Io {
+                    return Err(error);
+                }
+                self.invalidate(&format!("{LOG_FAILED}: {}", error.message));
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!(
+                        "{LOG_FAILED}: {}\nThis change is not confirmed; all that was confirmed before is safe. The \
+                         database takes no more statements until it is opened again, or detached and attached (a server \
+                         has to be restarted). If the disk is full, make room first.",
+                        error.message
+                    ),
+                ));
+            }
         }
         if crash {
             const CRASH: &str = "Simulated crash before WAL_FLUSH write";
@@ -1419,7 +1474,11 @@ impl DatabaseInstance {
         drop((held, reading));
         if full && (!updates || self.transactions.lock().open.is_empty()) && !self.catalog.has_writers() {
             let _writing = self.statements.write();
-            return Ok(self.write_checkpoint_with(abort).err().map(|error| (error, true)));
+            // one it waited for may have failed, and then the log says what is in the file
+            if self.invalid.lock().is_some() {
+                return Ok(None);
+            }
+            return Ok(self.checkpoint_or_invalidate(abort).err().map(|error| (error, true)));
         }
         Ok(None)
     }
@@ -1476,6 +1535,13 @@ impl DatabaseInstance {
         self.write_checkpoint_with("")
     }
 
+    /// A checkpoint while others may wait for the lock of the database, which is held: if it fails, they find the
+    /// database invalidated once they have it, as what is on disk can't be vouched for.
+    fn checkpoint_or_invalidate(&self, abort: &str) -> Result<()> {
+        self.write_checkpoint_with(abort)
+            .inspect_err(|error| self.invalidate(&error.message))
+    }
+
     /// `CheckpointOnShutdown`, as a database is closed: once, and not of an invalidated one.
     fn close_checkpoint(&self, abort: &str) -> Result<()> {
         if !self.checkpoint_on_shutdown.swap(false, AtomicOrdering::SeqCst) || self.invalid.lock().is_some() {
@@ -1486,6 +1552,27 @@ impl DatabaseInstance {
             self.invalidate(&error.message);
         }
         result
+    }
+
+    /// `AttachedDatabase::Invalidate`: what a statement gets of a database that `reason` invalidated.
+    fn invalid_error(&self, reason: &str) -> Error {
+        let cause = if reason.starts_with(LOG_FAILED) {
+            "writing its write-ahead log failed"
+        } else {
+            "checkpointing failed"
+        };
+        let recovery = if self.file.is_none() {
+            "It is an in-memory database, so its data cannot be recovered."
+        } else {
+            "Detach and reattach it before using it again."
+        };
+        Error::new(
+            ErrorKind::Io,
+            format!(
+                "Database \"{}\" has been invalidated because {cause}. {recovery} Original error: {reason}",
+                self.name
+            ),
+        )
     }
 
     /// What is a crash in a test is one here too: nothing is undone, nor does anything run again.
@@ -1703,12 +1790,8 @@ impl DatabaseInstance {
             return Ok(());
         }
         let mut log = file.log.lock();
-        let mut marked = None;
         let log_ref = &mut *log;
-        let mut mark = |root: storage::metadata::MetaBlockPointer| {
-            marked = Some(log_ref.mark_checkpoint(&file.path, root)?);
-            Ok(())
-        };
+        let mut mark = |root: storage::metadata::MetaBlockPointer| log_ref.mark_checkpoint(&file.path, root);
         let settings = self.checkpoint_settings(file)?;
         let options = settings.options(abort);
         let result =
@@ -1724,9 +1807,6 @@ impl DatabaseInstance {
                 Err(error)
             }
             Err(error) => {
-                if let Some(size) = marked {
-                    log.unmark_checkpoint(&file.path, size)?;
-                }
                 self.changed.store(true, AtomicOrdering::SeqCst);
                 Err(error)
             }
@@ -1749,6 +1829,14 @@ impl DatabaseInstance {
                     statement_type_name(statement)
                 ),
             )),
+            Some(FileAccess::NotWritten(reason)) => Err(Error::new(
+                ErrorKind::Io,
+                format!(
+                    "This database can only be read: it could not be written as it was opened, and the changes in its \
+                     write-ahead log stay there. If the disk is full, make room, then open it again.\nOriginal error: \
+                     \"{reason}\""
+                ),
+            )),
             Some(FileAccess::WritesNotPorted) => Err(Error::not_implemented(
                 "writing to this database file is not yet ported to pintaildb: it is from a version before \
                  v2.0.0, or it has an index of an extension",
@@ -1756,6 +1844,9 @@ impl DatabaseInstance {
         }
     }
 }
+
+/// How the reason of a database starts that was invalidated as a commit could not be written to its log.
+const LOG_FAILED: &str = "Failed to write the WAL";
 
 /// Pragmas that only switch the C++ baseline's debug verification, profiling, progress output or
 /// checkpointing, none of which changes a result; pintail runs them as no-ops.
@@ -5049,7 +5140,8 @@ impl ClientContext {
             .trim()
             .parse()
             .unwrap_or(0);
-        match database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort)? {
+        let valid = || self.check_valid(database);
+        match database.log_commit(held, self.checkpoint_threshold(), entry_limit, &abort, &valid)? {
             None => Ok(()),
             Some((error, true)) => Err(self.autocheckpoint_error(database, error)),
             // `error.Merge`: with nothing in the log, the commit failed (`TransactionContext::Commit`)
@@ -5183,20 +5275,7 @@ impl ClientContext {
             ));
         }
         if let Some(reason) = &*database.invalid.lock() {
-            // `AttachedDatabase::Invalidate`
-            let recovery = if database.file.is_none() {
-                "It is an in-memory database, so its data cannot be recovered."
-            } else {
-                "Detach and reattach it before using it again."
-            };
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!(
-                    "Database \"{}\" has been invalidated because checkpointing failed. {recovery} Original error: \
-                     {reason}",
-                    database.name
-                ),
-            ));
+            return Err(database.invalid_error(reason));
         }
         Ok(())
     }
@@ -6260,7 +6339,7 @@ impl ClientContext {
                     .parsed_options
                     .push((name, Expr::constant(pintaildb_parser::ast::Literal::string(text))));
             }
-            self.attach(&attach)
+            self.attach(&attach).map(|_| ())
         })();
         if let Err(error) = attached {
             if let Some(owned) = &attachment.owned {
@@ -6272,7 +6351,59 @@ impl ClientContext {
         Ok(())
     }
 
-    fn attach(&mut self, info: &pintaildb_parser::ast::AttachInfo) -> Result<()> {
+    /// Says which rows `SKIP_DAMAGED_ROWS` left out of the tables of `database`, attached as `name`.
+    fn warn_of_skipped_rows(&self, name: &str, database: &DatabaseInstance) -> Result<()> {
+        let skipped = database.catalog.skipped_rows.lock().clone().unwrap_or_default();
+        for groups in skipped.chunk_by(|a, b| (&a.schema, &a.table) == (&b.schema, &b.table)) {
+            // row groups next to each other as one range
+            let ids: Vec<String> = groups
+                .chunk_by(|a, b| a.end_row_id == b.first_row_id)
+                .map(|run| format!("{} to {}", run[0].first_row_id, run[run.len() - 1].end_row_id - 1))
+                .collect();
+            let rows: usize = groups.iter().map(|group| group.rows).sum();
+            let changes: usize = groups.iter().map(|group| group.log_changes).sum();
+            let unapplied = match changes {
+                0 => String::new(),
+                _ => format!(", with what the write-ahead log changes in {changes} of them"),
+            };
+            let message = format!(
+                "{rows} rows of table \"{}.{}\" in database \"{name}\" can't be read and are left out: those with row \
+                 ids {}{unapplied}. See pintaildb_damaged_rows('{}').",
+                groups[0].schema,
+                groups[0].table,
+                ids.join(", "),
+                name.replace('\'', "''")
+            );
+            self.log("", pintaildb_core::logging::LogLevel::Warning, &message)?;
+        }
+        Ok(())
+    }
+
+    /// The result of an `ATTACH` with `SKIP_DAMAGED_ROWS`: the rows it left out, as the log is off unless asked for.
+    fn skipped_rows(&self, name: &str) -> Result<MaterializedQueryResult> {
+        let (names, types) = storage::damaged::listing_columns();
+        let mut collection = ColumnDataCollection::new(types.clone());
+        let skipped = self
+            .find_database(name)
+            .and_then(|database| database.catalog.skipped_rows.lock().clone())
+            .unwrap_or_default();
+        for groups in skipped.chunks(pintaildb_common::STANDARD_VECTOR_SIZE) {
+            let mut chunk = pintaildb_common::vector::DataChunk::new(&types);
+            for group in groups {
+                chunk.append_row(&group.clone().listing_row(name, true)?)?;
+            }
+            collection.append(&chunk);
+        }
+        Ok(MaterializedQueryResult {
+            memory: None,
+            names,
+            types,
+            collection: collection.into(),
+        })
+    }
+
+    /// Returns the name the database is attached under.
+    fn attach(&mut self, info: &pintaildb_parser::ast::AttachInfo) -> Result<String> {
         use pintaildb_parser::ast::OnCreateConflict as Conflict;
         if info.external_resource.is_some() {
             return Err(pintaildb_core::unported("ATTACH TO EXTERNAL RESOURCE"));
@@ -6423,6 +6554,7 @@ impl ClientContext {
                     };
                 }
                 "hidden" => options.hidden = attach_bool(value)?,
+                "skip_damaged_rows" => options.skip_damaged_rows = attach_bool(value)?,
                 // `CompressInMemory`: what a database in memory does with its blocks; pintail keeps those of a
                 // database in memory as rows either way, so it only checks the value
                 "compress" => {
@@ -6491,6 +6623,9 @@ impl ClientContext {
         if remote && !mode_given {
             options.read_only = true;
         }
+        if options.skip_damaged_rows && !options.read_only {
+            return Err(Error::new(ErrorKind::InvalidInput, SKIP_NEEDS_READ_ONLY));
+        }
         // `StorageManager::Initialize`
         if compress_given && !in_memory {
             return Err(Error::new(
@@ -6549,6 +6684,19 @@ impl ClientContext {
                     ),
                 ));
             }
+            // nor is one with rows left out the one asked for, or the other way round
+            let existing_skips = existing.catalog.skipped_rows.lock().is_some();
+            if info.on_conflict != Conflict::Error && existing_skips != options.skip_damaged_rows {
+                let mode = |skips: bool| if skips { "with" } else { "without" };
+                return Err(Error::new(
+                    ErrorKind::Binder,
+                    format!(
+                        "Database {name} is already attached {} SKIP_DAMAGED_ROWS, cannot re-attach {} it",
+                        mode(existing_skips),
+                        mode(options.skip_damaged_rows)
+                    ),
+                ));
+            }
             // `DatabaseManager::AttachDatabase`: the attachment that stays takes the default table given
             if let Some((schema, table)) = options.default_table.clone()
                 && info.on_conflict != Conflict::Error
@@ -6556,7 +6704,7 @@ impl ClientContext {
                 existing.catalog.set_default_table(schema, table);
             }
             if info.on_conflict == Conflict::Ignore {
-                return Ok(());
+                return Ok(name);
             }
             // `HasConflictingAttachOptions`: the same file stays; another one takes its place
             if info.on_conflict == Conflict::Replace {
@@ -6568,7 +6716,7 @@ impl ClientContext {
                     None => in_memory,
                 };
                 if same {
-                    return Ok(());
+                    return Ok(name);
                 }
                 self.detach(&name, false)?;
                 return self.attach(&pintaildb_parser::ast::AttachInfo {
@@ -6703,6 +6851,7 @@ impl ClientContext {
             opened
         };
         database.catalog.set_database_list(self.database_list());
+        self.warn_of_skipped_rows(&name, &database)?;
         if let Some((schema, table)) = options.default_table.clone() {
             database.catalog.set_default_table(schema, table);
         }
@@ -6715,7 +6864,7 @@ impl ClientContext {
             transaction.attached.push(database.clone());
         }
         self.home.attached.write().insert(name.to_lowercase(), database);
-        Ok(())
+        Ok(name)
     }
 
     /// Whether an encrypted database is attached that takes writes.
@@ -7483,6 +7632,8 @@ impl ClientContext {
             std::thread::sleep(std::time::Duration::from_millis(1));
             writing = database.statements.write();
         }
+        // one it waited for may have failed
+        self.check_valid(&database)?;
         // one that was asked for also puts wrong statistics in the file right, which is no change of its own
         if database.file.is_some()
             && database.file_access.is_none()
@@ -7490,7 +7641,7 @@ impl ClientContext {
         {
             database.changed.store(true, AtomicOrdering::SeqCst);
         }
-        let result = database.write_checkpoint_with(&abort);
+        let result = database.checkpoint_or_invalidate(&abort);
         drop(writing);
         // whatever went wrong, what is on disk can't be vouched for now; only the database that a
         // connection was made to takes everything down with it
@@ -7687,7 +7838,10 @@ impl ClientContext {
                 return Ok(Self::success());
             }
             Statement::Attach(info) => {
-                self.attach(info)?;
+                let name = self.attach(info)?;
+                if statement_type::skips_damaged_rows(info) {
+                    return self.skipped_rows(&name);
+                }
                 return Ok(Self::success());
             }
             Statement::Detach { name, if_exists } => {

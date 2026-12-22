@@ -471,6 +471,13 @@ Every `interval_minutes`, each database file changed since its last backup is co
 `<dir>/<name>/<name>-<UTC time>.db`. A backup is a database file of its own. To restore one, stop the server, copy
 the backup over `<data_dir>/<name>.db`, remove `<name>.db.wal` beside it if there is one, and start the server.
 
+### When the disk is full
+
+If a commit can't be written, as on a full disk, that statement fails, and so does every later statement of every client
+on that database ("database has been invalidated"). Other databases of the server go on. Everything confirmed before
+that is safe. Make room on the disk, then restart the server: it opens the database again as it was after the last
+confirmed commit.
+
 ### Token logins (OpenID Connect)
 
 ```toml

@@ -96,6 +96,9 @@ Invalid Input Error: Cannot execute statement of type "INSERT" on database "hist
 
 `READ_WRITE` is the default and can be written out: `ATTACH 'history.db' (READ_WRITE)`.
 
+With `READ_ONLY`, the option `SKIP_DAMAGED_ROWS` leaves out rows that a checkpoint of releases 0.1.0 to 0.1.3 damaged
+(see [Rescue a damaged table](../storage/file.md#rescue-a-damaged-table)).
+
 ## List the databases
 
 `SHOW DATABASES` lists the databases attached to the session:
