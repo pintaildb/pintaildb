@@ -38,7 +38,7 @@
 ### Documentation
 
 - The server's image has a description on [Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server): how to start it,
-  connect to it, turn on TLS and upgrade it. Every release updates it 
+  connect to it, turn on TLS and upgrade it. Every release updates it
   ([#19](https://github.com/pintaildb/pintaildb/pull/19)).
 
 ## 0.1.5
