@@ -200,7 +200,14 @@ jobs:
           - os: ubuntu-24.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.os }}
+    # without a login for Docker Hub the images are built and tested, and not published
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    outputs:
+      login: ${{ steps.login.outputs.login }}
     steps:
+      - id: login
+        run: echo "login=${DOCKERHUB_USERNAME:+true}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - name: Build the image
@@ -212,14 +219,14 @@ jobs:
           tags: pintaildb-server:smoke
       - name: Smoke test the image
         run: crates/pintaildb-server/docker/smoke-test.sh pintaildb-server:smoke
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_USERNAME != ''
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       # the same build again, every layer from the builder's cache: only the push is new
       - name: Push the image by digest
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_USERNAME != ''
         id: push
         uses: docker/build-push-action@v6
         with:
@@ -227,13 +234,13 @@ jobs:
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=docker.io/${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Keep the digest
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_USERNAME != ''
         run: |
           mkdir -p digests
           touch "digests/${DIGEST#sha256:}"
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: startsWith(github.ref, 'refs/tags/v') && env.DOCKERHUB_USERNAME != ''
         uses: actions/upload-artifact@v4
         with:
           retention-days: 1
@@ -243,7 +250,7 @@ jobs:
 
   # After the GitHub release, so that a failed release publishes no image: one tag for both platforms
   docker-publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && needs.docker.outputs.login == 'true'
     needs: [docker, release]
     runs-on: ubuntu-latest
     steps:
