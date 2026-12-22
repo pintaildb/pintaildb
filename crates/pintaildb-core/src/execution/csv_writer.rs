@@ -6,12 +6,14 @@ use std::borrow::Cow;
 
 use pintaildb_common::Result;
 use pintaildb_common::string_cast::{
-    append_date, append_decimal, append_double, append_integer, append_timestamp, append_unsigned, format_float,
+    append_date, append_decimal, append_double, append_float, append_integer, append_timestamp, append_unsigned,
 };
-use pintaildb_common::types::{Date, LogicalTypeId, PhysicalType, Timestamp, extension_type_text};
-use pintaildb_common::vector::{DataChunk, UnifiedFormat, Vector};
+use pintaildb_common::types::{Date, LogicalType, LogicalTypeId, PhysicalType, Timestamp, extension_type_text};
+use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector};
 
 use super::csv::CsvWriteOptions;
+use crate::function::cast::{CastMode, cast_vector};
+use crate::function::dates::strftime_column;
 
 /// What the text of numbers, booleans, dates and timestamps is made of.
 const PLAIN_BYTES: &[u8] = b"0123456789+-.: ()BCaefilnrstuy";
@@ -39,17 +41,16 @@ enum Cells<'a> {
     Enum8(&'a [u8], &'a [String]),
     Enum16(&'a [u16], &'a [String]),
     Enum32(&'a [u32], &'a [String]),
-    /// any other type: the text of its values
-    Values(&'a Vector),
 }
 
 impl<'a> Cells<'a> {
-    fn new(options: &CsvWriteOptions, vector: &'a Vector, data: &'a UnifiedFormat) -> Self {
+    /// `None` for a column that is made into texts first ([`CsvWriteOptions::texts`]).
+    fn new(options: &CsvWriteOptions, vector: &'a Vector, data: &'a UnifiedFormat) -> Option<Self> {
         let ty = vector.logical_type();
         if extension_type_text(ty).is_some() {
-            return Self::Values(vector);
+            return None;
         }
-        match ty.id() {
+        Some(match ty.id() {
             LogicalTypeId::Boolean => Self::Bool(data.data()),
             LogicalTypeId::TinyInt => Self::Int8(data.data()),
             LogicalTypeId::SmallInt => Self::Int16(data.data()),
@@ -69,27 +70,56 @@ impl<'a> Cells<'a> {
                 (Some((width, scale)), PhysicalType::Int32) => Self::Decimal32(data.data(), width, scale),
                 (Some((width, scale)), PhysicalType::Int64) => Self::Decimal64(data.data(), width, scale),
                 (Some((width, scale)), PhysicalType::Int128) => Self::Decimal128(data.data(), width, scale),
-                _ => Self::Values(vector),
+                _ => return None,
             },
             LogicalTypeId::Enum => match vector.physical_type() {
                 PhysicalType::UInt8 => Self::Enum8(data.data(), ty.enum_values()),
                 PhysicalType::UInt16 => Self::Enum16(data.data(), ty.enum_values()),
                 PhysicalType::UInt32 => Self::Enum32(data.data(), ty.enum_values()),
-                _ => Self::Values(vector),
+                _ => return None,
             },
-            _ => Self::Values(vector),
-        }
+            _ => return None,
+        })
     }
 }
 
 struct Column<'a> {
     cells: Cells<'a>,
-    data: Option<&'a UnifiedFormat>,
+    data: &'a UnifiedFormat,
+    /// Whether the data is of the written rows alone, in their order.
+    gathered: bool,
     /// `FORCE_QUOTE`
     force: bool,
 }
 
 impl CsvWriteOptions {
+    /// The texts of `rows` of `vector`, which has `count`: by strftime with the format the COPY gave for its type, or by
+    /// the cast to VARCHAR (`CreateCastExpressions`).
+    fn texts(&self, vector: &Vector, count: usize, rows: &[usize]) -> Result<UnifiedFormat> {
+        let format = match vector.logical_type().id() {
+            LogicalTypeId::Date => &self.date_format,
+            LogicalTypeId::Timestamp
+            | LogicalTypeId::TimestampTz
+            | LogicalTypeId::TimestampNs
+            | LogicalTypeId::TimestampTzNs => &self.timestamp_format,
+            _ => &None,
+        };
+        let mut vector = vector.clone();
+        if rows.len() != count || rows.iter().enumerate().any(|(position, &row)| position != row) {
+            let selection = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
+            vector.slice(&selection, rows.len());
+        }
+        let texts = match format {
+            Some(format) => strftime_column(&vector, format, rows.len())?,
+            None => {
+                let mut texts = Vector::new(LogicalType::VARCHAR, 0);
+                cast_vector(&vector, &mut texts, rows.len(), CastMode::Strict)?;
+                texts
+            }
+        };
+        Ok(texts.to_unified(rows.len()))
+    }
+
     /// Appends `columns` of `rows` of `chunk` as lines of CSV.
     pub(super) fn write_csv_rows(
         &self,
@@ -98,26 +128,27 @@ impl CsvWriteOptions {
         rows: &[usize],
         columns: &[usize],
     ) -> Result<()> {
-        let nested = |vector: &Vector| {
-            matches!(
-                vector.physical_type(),
-                PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
-            )
-        };
-        let data: Vec<Option<UnifiedFormat>> = columns
-            .iter()
-            .map(|&column| chunk.column(column))
-            .map(|vector| (!nested(vector)).then(|| vector.to_unified(chunk.len())))
-            .collect();
-        let cells: Vec<Column<'_>> = columns
-            .iter()
+        let vectors = || columns.iter().map(|&column| chunk.column(column));
+        let data: Vec<UnifiedFormat> = vectors().map(|vector| vector.to_unified(chunk.len())).collect();
+        let typed: Vec<Option<Cells<'_>>> = vectors()
             .zip(&data)
-            .map(|(&column, data)| Column {
-                cells: match data {
-                    Some(data) => Cells::new(self, chunk.column(column), data),
-                    None => Cells::Values(chunk.column(column)),
-                },
-                data: data.as_ref(),
+            .map(|(vector, data)| Cells::new(self, vector, data))
+            .collect();
+        let texts = vectors()
+            .zip(&typed)
+            .map(|(vector, typed)| match typed {
+                Some(_) => Ok(None),
+                None => self.texts(vector, chunk.len(), rows).map(Some),
+            })
+            .collect::<Result<Vec<Option<UnifiedFormat>>>>()?;
+        let cells: Vec<Column<'_>> = typed
+            .into_iter()
+            .zip(data.iter().zip(&texts))
+            .zip(columns)
+            .map(|((typed, (data, texts)), &column)| Column {
+                cells: typed.unwrap_or(Cells::Text),
+                data: texts.as_ref().unwrap_or(data),
+                gathered: texts.is_some(),
                 force: self.force_quote.get(column).copied().unwrap_or(false),
             })
             .collect();
@@ -135,27 +166,21 @@ impl CsvWriteOptions {
                 .next()
                 .is_some_and(|byte| PLAIN_BYTES.contains(&byte));
         let mut scratch = Vec::new();
-        for &row in rows {
+        for (position, &row) in rows.iter().enumerate() {
             for (i, column) in cells.iter().enumerate() {
                 if i > 0 {
                     out.extend_from_slice(&self.delimiter);
                 }
-                let index = match column.data {
-                    Some(data) => {
-                        let index = data.sel.get(row);
-                        if !data.validity.is_valid(index) {
-                            out.extend_from_slice(self.null_str.as_bytes());
-                            continue;
-                        }
-                        index
-                    }
-                    None => row,
-                };
+                let row = if column.gathered { position } else { row };
+                let index = column.data.sel.get(row);
+                if !column.data.validity.is_valid(index) {
+                    out.extend_from_slice(self.null_str.as_bytes());
+                    continue;
+                }
                 let start = out.len();
                 match &column.cells {
                     Cells::Text => {
-                        let bytes = column.data.map_or(&b""[..], |data| data.str_at(row));
-                        self.write_text(out, bytes, column.force, &special);
+                        self.write_text(out, column.data.str_at(row), column.force, &special);
                         continue;
                     }
                     Cells::Enum8(values, names) => {
@@ -180,15 +205,6 @@ impl CsvWriteOptions {
                         self.write_text(out, names[values[index] as usize].as_bytes(), column.force, &special);
                         continue;
                     }
-                    Cells::Values(vector) => {
-                        let value = vector.get_value(row);
-                        if value.is_null() {
-                            out.extend_from_slice(self.null_str.as_bytes());
-                        } else {
-                            self.write_text(out, self.formatted(&value)?.as_bytes(), column.force, &special);
-                        }
-                        continue;
-                    }
                     Cells::Bool(values) => out.extend_from_slice(if values[index] { b"true" } else { b"false" }),
                     Cells::Int8(values) => append_integer(out, values[index].into()),
                     Cells::Int16(values) => append_integer(out, values[index].into()),
@@ -198,7 +214,7 @@ impl CsvWriteOptions {
                     Cells::UInt16(values) => append_unsigned(out, values[index].into()),
                     Cells::UInt32(values) => append_unsigned(out, values[index].into()),
                     Cells::UInt64(values) => append_unsigned(out, values[index]),
-                    Cells::Float(values) => out.extend_from_slice(format_float(values[index]).as_bytes()),
+                    Cells::Float(values) => append_float(out, values[index]),
                     Cells::Double(values) => append_double(out, values[index]),
                     Cells::Date(values) => append_date(out, Date(values[index])),
                     Cells::Timestamp(values) => append_timestamp(out, Timestamp(values[index])),

@@ -2928,14 +2928,6 @@ impl CsvWriteOptions {
         out.extend_from_slice(self.new_line.as_bytes());
     }
 
-    /// A value as text: with the format of its type, if there is one.
-    pub(super) fn formatted(&self, value: &Value) -> Result<String> {
-        match self.formatted_temporal(value)? {
-            Some(text) => Ok(text),
-            None => value.try_to_string(),
-        }
-    }
-
     /// A date or timestamp in the format the COPY gave for its type, if it gave one.
     fn formatted_temporal(&self, value: &Value) -> Result<Option<String>> {
         const MICROS_PER_DAY: i64 = 86_400_000_000;

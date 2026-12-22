@@ -4,7 +4,7 @@
 use crate::fmt_float::format_finite;
 pub use crate::fmt_float::{FloatFormat, FloatSpec, format_hex_float, format_with_spec};
 use crate::types::{
-    Date, MICROS_PER_HOUR, NANOS_PER_DAY, NANOS_PER_MICRO, Time, TimeTz, Timestamp, time_ns_to_string,
+    Date, Interval, MICROS_PER_HOUR, NANOS_PER_DAY, NANOS_PER_MICRO, Time, TimeTz, Timestamp, time_ns_to_string,
     timestamp_ns_to_string, timestamp_to_string,
 };
 
@@ -448,6 +448,13 @@ pub fn write_uuid(out: &mut [u8; 36], stored: i128) {
 /// A string inside of a nested value's rendering (`VectorCastHelpers::WriteEscapedString`): quoted
 /// with `'` where it would not read back as itself. STRUCT keys are always quoted.
 pub fn escape_nested_string(text: &str, struct_key: bool) -> String {
+    let mut out = Vec::with_capacity(text.len() + 2);
+    append_nested_string(&mut out, text, struct_key);
+    String::from_utf8(out).expect("text with ASCII added")
+}
+
+/// Appends what [`escape_nested_string`] gives.
+pub fn append_nested_string(out: &mut Vec<u8>, text: &str, struct_key: bool) {
     let bytes = text.as_bytes();
     let is_special = |c: &u8| {
         matches!(
@@ -462,18 +469,62 @@ pub fn escape_nested_string(text: &str, struct_key: bool) -> String {
         || text.eq_ignore_ascii_case("null")
         || bytes.iter().any(is_special);
     if !needs_quotes {
-        return text.to_string();
+        out.extend_from_slice(bytes);
+        return;
     }
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('\'');
-    for c in text.chars() {
-        if c == '\'' || c == '\\' {
-            out.push('\\');
+    out.push(b'\'');
+    for &c in bytes {
+        if c == b'\'' || c == b'\\' {
+            out.push(b'\\');
         }
         out.push(c);
     }
-    out.push('\'');
-    out
+    out.push(b'\'');
+}
+
+/// Appends an INTERVAL, as its `Display` gives it.
+pub fn append_interval(out: &mut Vec<u8>, value: Interval) {
+    let start = out.len();
+    let years = value.months / 12;
+    for (number, name) in [
+        (years, &b" year"[..]),
+        (value.months - years * 12, b" month"),
+        (value.days, b" day"),
+    ] {
+        if number == 0 {
+            continue;
+        }
+        if out.len() > start {
+            out.push(b' ');
+        }
+        append_integer(out, number.into());
+        out.extend_from_slice(name);
+        if number != 1 && number != -1 {
+            out.push(b's');
+        }
+    }
+    if value.micros == 0 {
+        if out.len() == start {
+            out.extend_from_slice(b"00:00:00");
+        }
+        return;
+    }
+    if out.len() > start {
+        out.push(b' ');
+    }
+    if value.micros < 0 {
+        out.push(b'-');
+    }
+    let micros = value.micros.unsigned_abs();
+    append_padded(out, micros / 3_600_000_000, 2);
+    out.push(b':');
+    append_padded(out, micros / 60_000_000 % 60, 2);
+    out.push(b':');
+    append_padded(out, micros / 1_000_000 % 60, 2);
+    if !micros.is_multiple_of(1_000_000) {
+        out.push(b'.');
+        append_fraction(out, micros % 1_000_000, 6);
+    }
 }
 
 /// Renders a BLOB (`Blob::ToString`): printable ASCII as-is, everything else (including `\`,
@@ -500,6 +551,32 @@ pub fn append_blob(out: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appended_intervals_are_those_of_display() {
+        let numbers = [0, 1, -1, 2, 11, 12, -12, 13, 25, -30, i32::MAX, i32::MIN];
+        let micros = [
+            0,
+            1,
+            -1,
+            1_000_000,
+            90_500_000,
+            -3_600_000_000,
+            86_399_999_990,
+            i64::MAX,
+            i64::MIN,
+        ];
+        for months in numbers {
+            for days in numbers {
+                for micros in micros {
+                    let value = Interval::new(months, days, micros);
+                    let mut out = b"before".to_vec();
+                    append_interval(&mut out, value);
+                    assert_eq!(String::from_utf8(out).unwrap(), format!("before{value}"));
+                }
+            }
+        }
+    }
 
     /// Expected strings come from `SELECT x::VARCHAR` in the C++ baseline.
     #[test]
