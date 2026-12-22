@@ -108,6 +108,17 @@ pub fn replayed_log_end(path: &Path, buffer: &BufferManager) -> Result<wal::Repl
     wal::replayed_end(path, buffer)
 }
 
+/// `TryRemoveFile`.
+fn remove_if_there(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(pintaildb_common::Error::new(
+            pintaildb_common::ErrorKind::Io,
+            format!("{}: {error}", path.display()),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Whether a write-ahead log is next to the file at `path`.
 pub fn has_log(path: &Path) -> bool {
     let mut log = path.as_os_str().to_owned();

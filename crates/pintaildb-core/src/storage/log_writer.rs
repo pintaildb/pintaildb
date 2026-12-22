@@ -701,6 +701,8 @@ pub struct WriteAheadLog {
     last_commit_updates: bool,
     /// of an encrypted file, whose log is encrypted as well
     encryption: Option<super::encryption::FileEncryption>,
+    /// see [`Self::leave_room`]
+    room: Option<usize>,
 }
 
 impl std::fmt::Debug for WriteAheadLog {
@@ -722,6 +724,30 @@ fn log_path(path: &Path) -> PathBuf {
 
 fn io_error(path: &Path, error: std::io::Error) -> Error {
     Error::new(ErrorKind::Io, format!("{}: {error}", path.display()))
+}
+
+/// `WriteAheadLog::WriteHeader`, in `version` of the file: which file the log is of, from v1.3.0 on.
+pub(super) fn log_header(
+    version: StorageVersion,
+    wal_version: u64,
+    identifier: &[u8; DB_IDENTIFIER_LEN],
+    iteration: u64,
+) -> Vec<u8> {
+    let mut s = BinarySerializer::new(SerializationOptions {
+        target: version,
+        ..Default::default()
+    });
+    s.write_object_value(|s| {
+        s.write_property(100, "wal_type", &wal_type::WAL_VERSION);
+        s.write_property(101, "version", &wal_version);
+        if s.should_serialize(StorageVersion::V1_3_0) {
+            s.write_list(102, "db_identifier", DB_IDENTIFIER_LEN, |s, i| {
+                identifier[i].write_value(s)
+            });
+            s.write_property(103, "checkpoint_iteration", &iteration);
+        }
+    });
+    s.into_bytes()
 }
 
 impl WriteAheadLog {
@@ -790,38 +816,50 @@ impl WriteAheadLog {
             .write(true)
             .open(&wal)
             .map_err(|error| io_error(&wal, error))?;
-        let mut s = BinarySerializer::new(SerializationOptions {
-            target: self.version,
-            ..Default::default()
-        });
-        let wal_version = self.wal_version();
-        s.write_object_value(|s| {
-            s.write_property(100, "wal_type", &wal_type::WAL_VERSION);
-            s.write_property(101, "version", &wal_version);
-            // which file the log is of, from v1.3.0 on
-            if s.should_serialize(StorageVersion::V1_3_0) {
-                s.write_list(102, "db_identifier", DB_IDENTIFIER_LEN, |s, i| {
-                    identifier[i].write_value(s)
-                });
-                s.write_property(103, "checkpoint_iteration", &iteration);
-            }
-        });
-        let header = s.into_bytes();
-        file.write_all(&header).map_err(|error| io_error(&wal, error))?;
+        let header = log_header(self.version, self.wal_version(), identifier, iteration);
+        if let Err(error) = self.write(&mut file, &header) {
+            // an empty log is none
+            let _ = file.set_len(0);
+            return Err(io_error(&wal, error));
+        }
         self.size = header.len() as u64;
         self.file = Some(file);
         Ok(())
     }
 
+    /// Adds `data` at the end of the log, all of it or, unless that can't be undone either, nothing.
     fn append(&mut self, path: &Path, data: &[u8]) -> Result<()> {
         let wal = log_path(path);
-        let file = self.file.as_mut().expect("opened first");
-        crate::execution::profiler::time_metric("storage.write_to_wal_latency", || {
-            file.write_all(data).map_err(|error| io_error(&wal, error))?;
+        let mut file = self.file.take().expect("opened first");
+        let result = crate::execution::profiler::time_metric("storage.write_to_wal_latency", || {
+            if let Err(error) = self.write(&mut file, data) {
+                // a disk may take part of it before it is full: what came after that would be lost behind it
+                let _ = file.set_len(self.size);
+                let _ = file.seek(std::io::SeekFrom::Start(self.size));
+                return Err(io_error(&wal, error));
+            }
+            self.size += data.len() as u64;
             file.sync_data().map_err(|error| io_error(&wal, error))
-        })?;
-        self.size += data.len() as u64;
-        Ok(())
+        });
+        self.file = Some(file);
+        result
+    }
+
+    fn write(&mut self, file: &mut File, data: &[u8]) -> std::io::Result<()> {
+        if let Some(room) = self.room.take() {
+            if room < data.len() {
+                file.write_all(&data[..room])?;
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.room = Some(room - data.len());
+        }
+        file.write_all(data)
+    }
+
+    /// For tests: the log finds room for so many bytes more, and after the write that fails has all it wants again.
+    #[doc(hidden)]
+    pub fn leave_room(&mut self, bytes: usize) {
+        self.room = Some(bytes);
     }
 
     /// Fails for what can't be logged. This comes first, as `log_rows` moves on what is durable of a
@@ -1177,9 +1215,9 @@ impl WriteAheadLog {
         Ok(records.0.len() as u64)
     }
 
-    /// `WriteCheckpoint`: before a checkpoint, for a crash during it to be told from one after it.
-    /// Returns what the log held, to go back to if the checkpoint fails.
-    pub fn mark_checkpoint(&mut self, path: &Path, root: MetaBlockPointer) -> Result<u64> {
+    /// `WriteCheckpoint`: before a checkpoint, for a crash during it to be told from one after it. It stays if the
+    /// checkpoint fails, whether that has written the header or not, and nothing may be committed after it.
+    pub fn mark_checkpoint(&mut self, path: &Path, root: MetaBlockPointer) -> Result<()> {
         if self.file.is_none()
             && let Some(end) = self.replayed.take()
         {
@@ -1195,21 +1233,15 @@ impl WriteAheadLog {
             self.file = Some(file);
             self.size = end;
         }
-        let size = self.size;
         if self.file.is_some() {
+            // `WALStartCheckpoint`: with a marker in this log, one left from an earlier checkpoint would count
+            let mut second = path.as_os_str().to_owned();
+            second.push(".wal.checkpoint");
+            super::remove_if_there(Path::new(&second))?;
             let mut records = Records(Vec::new(), self.version, 0, self.encryption.clone(), false);
             records.entry(wal_type::CHECKPOINT, |s| s.write_property(101, "meta_block", &root));
             records.entry(wal_type::WAL_FLUSH, |_| {});
             self.append(path, &records.0)?;
-        }
-        Ok(size)
-    }
-
-    /// A checkpoint that failed leaves no marker behind, which only makes sense at the end.
-    pub fn unmark_checkpoint(&mut self, path: &Path, size: u64) -> Result<()> {
-        if let Some(file) = &self.file {
-            file.set_len(size).map_err(|error| io_error(&log_path(path), error))?;
-            self.size = size;
         }
         Ok(())
     }

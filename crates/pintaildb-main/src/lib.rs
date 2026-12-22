@@ -1332,6 +1332,14 @@ impl DatabaseInstance {
         self.pause_before_log.store(milliseconds, AtomicOrdering::Relaxed);
     }
 
+    /// For tests: the log finds room for so many bytes more on the disk, until a write has failed.
+    #[doc(hidden)]
+    pub fn leave_room_in_log(&self, bytes: usize) {
+        if let Some(file) = &self.file {
+            file.log.lock().leave_room(bytes);
+        }
+    }
+
     /// Makes a commit durable, in the log of the file, and checkpoints if the log has grown past
     /// `threshold` bytes and nobody is in the middle of a transaction. A checkpoint that fails is the error it
     /// returns, with whether the commit is durable anyway, being in the log (`DuckTransactionManager::CommitTransaction`).
@@ -1358,6 +1366,11 @@ impl DatabaseInstance {
         let mut reading = held.is_none().then(|| self.statements.read());
         let blocks = file.buffer.block_manager();
         let mut log = file.log.lock();
+        // a checkpoint or a commit this one waited for may have failed: what follows in the log could not be told from
+        // what is in the file, or would come after a gap
+        if let Some(reason) = &*self.invalid.lock() {
+            return Err(self.invalid_error(reason));
+        }
         let identifier = blocks.main_header().db_identifier;
         // `AutomaticCheckpoint`: what the log held before this commit
         let entries = log.entries();
@@ -1373,7 +1386,11 @@ impl DatabaseInstance {
                 && !self.catalog.has_writers()
             {
                 let _writing = self.statements.write();
-                return Ok(self.write_checkpoint_with(abort).err().map(|error| (error, false)));
+                // one it waited for may have failed: this commit is nowhere but in memory
+                if let Some(reason) = &*self.invalid.lock() {
+                    return Err(self.invalid_error(reason));
+                }
+                return Ok(self.checkpoint_or_invalidate(abort).err().map(|error| (error, false)));
             }
             return Ok(None);
         }
@@ -1386,7 +1403,7 @@ impl DatabaseInstance {
         let ahead: Option<storage::log_writer::WriteAhead> = Some(&write_ahead);
         // `before_wal_flush`: the entries are written, and the crash comes before their `WAL_FLUSH`
         let crash = abort == "before_wal_flush";
-        if !log.commit(
+        let logged = log.commit(
             &file.path,
             &self.catalog,
             &file.name,
@@ -1400,8 +1417,17 @@ impl DatabaseInstance {
                     reading = Some(parking_lot::RwLockWriteGuard::downgrade(writing));
                 }
             },
-        )? {
-            return Ok(None);
+        );
+        match logged {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                // the change is in memory, where others may have read it, and not in the log: later ones can't follow
+                if error.kind == ErrorKind::Io {
+                    self.invalidate(&format!("{LOG_FAILED}: {}", error.message));
+                }
+                return Err(error);
+            }
         }
         if crash {
             const CRASH: &str = "Simulated crash before WAL_FLUSH write";
@@ -1419,7 +1445,11 @@ impl DatabaseInstance {
         drop((held, reading));
         if full && (!updates || self.transactions.lock().open.is_empty()) && !self.catalog.has_writers() {
             let _writing = self.statements.write();
-            return Ok(self.write_checkpoint_with(abort).err().map(|error| (error, true)));
+            // one it waited for may have failed, and then the log says what is in the file
+            if self.invalid.lock().is_some() {
+                return Ok(None);
+            }
+            return Ok(self.checkpoint_or_invalidate(abort).err().map(|error| (error, true)));
         }
         Ok(None)
     }
@@ -1476,6 +1506,13 @@ impl DatabaseInstance {
         self.write_checkpoint_with("")
     }
 
+    /// A checkpoint while others may wait for the lock of the database, which is held: if it fails, they find the
+    /// database invalidated once they have it, as what is on disk can't be vouched for.
+    fn checkpoint_or_invalidate(&self, abort: &str) -> Result<()> {
+        self.write_checkpoint_with(abort)
+            .inspect_err(|error| self.invalidate(&error.message))
+    }
+
     /// `CheckpointOnShutdown`, as a database is closed: once, and not of an invalidated one.
     fn close_checkpoint(&self, abort: &str) -> Result<()> {
         if !self.checkpoint_on_shutdown.swap(false, AtomicOrdering::SeqCst) || self.invalid.lock().is_some() {
@@ -1486,6 +1523,27 @@ impl DatabaseInstance {
             self.invalidate(&error.message);
         }
         result
+    }
+
+    /// `AttachedDatabase::Invalidate`: what a statement gets of a database that `reason` invalidated.
+    fn invalid_error(&self, reason: &str) -> Error {
+        let cause = if reason.starts_with(LOG_FAILED) {
+            "writing its write-ahead log failed"
+        } else {
+            "checkpointing failed"
+        };
+        let recovery = if self.file.is_none() {
+            "It is an in-memory database, so its data cannot be recovered."
+        } else {
+            "Detach and reattach it before using it again."
+        };
+        Error::new(
+            ErrorKind::Io,
+            format!(
+                "Database \"{}\" has been invalidated because {cause}. {recovery} Original error: {reason}",
+                self.name
+            ),
+        )
     }
 
     /// What is a crash in a test is one here too: nothing is undone, nor does anything run again.
@@ -1703,12 +1761,8 @@ impl DatabaseInstance {
             return Ok(());
         }
         let mut log = file.log.lock();
-        let mut marked = None;
         let log_ref = &mut *log;
-        let mut mark = |root: storage::metadata::MetaBlockPointer| {
-            marked = Some(log_ref.mark_checkpoint(&file.path, root)?);
-            Ok(())
-        };
+        let mut mark = |root: storage::metadata::MetaBlockPointer| log_ref.mark_checkpoint(&file.path, root);
         let settings = self.checkpoint_settings(file)?;
         let options = settings.options(abort);
         let result =
@@ -1724,9 +1778,6 @@ impl DatabaseInstance {
                 Err(error)
             }
             Err(error) => {
-                if let Some(size) = marked {
-                    log.unmark_checkpoint(&file.path, size)?;
-                }
                 self.changed.store(true, AtomicOrdering::SeqCst);
                 Err(error)
             }
@@ -1756,6 +1807,9 @@ impl DatabaseInstance {
         }
     }
 }
+
+/// How the reason of a database starts that was invalidated as a commit could not be written to its log.
+const LOG_FAILED: &str = "Failed to write the WAL";
 
 /// Pragmas that only switch the C++ baseline's debug verification, profiling, progress output or
 /// checkpointing, none of which changes a result; pintail runs them as no-ops.
@@ -5183,20 +5237,7 @@ impl ClientContext {
             ));
         }
         if let Some(reason) = &*database.invalid.lock() {
-            // `AttachedDatabase::Invalidate`
-            let recovery = if database.file.is_none() {
-                "It is an in-memory database, so its data cannot be recovered."
-            } else {
-                "Detach and reattach it before using it again."
-            };
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!(
-                    "Database \"{}\" has been invalidated because checkpointing failed. {recovery} Original error: \
-                     {reason}",
-                    database.name
-                ),
-            ));
+            return Err(database.invalid_error(reason));
         }
         Ok(())
     }
@@ -7483,6 +7524,8 @@ impl ClientContext {
             std::thread::sleep(std::time::Duration::from_millis(1));
             writing = database.statements.write();
         }
+        // one it waited for may have failed
+        self.check_valid(&database)?;
         // one that was asked for also puts wrong statistics in the file right, which is no change of its own
         if database.file.is_some()
             && database.file_access.is_none()
@@ -7490,7 +7533,7 @@ impl ClientContext {
         {
             database.changed.store(true, AtomicOrdering::SeqCst);
         }
-        let result = database.write_checkpoint_with(&abort);
+        let result = database.checkpoint_or_invalidate(&abort);
         drop(writing);
         // whatever went wrong, what is on disk can't be vouched for now; only the database that a
         // connection was made to takes everything down with it

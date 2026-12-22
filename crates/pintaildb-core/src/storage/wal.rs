@@ -688,16 +688,27 @@ struct Scan {
     records: Vec<Record>,
     /// With where it ended, if the marker of a checkpoint was read in full.
     checkpoint: Option<(MetaBlockPointer, usize)>,
-    /// Where the last entry started, or would have.
-    last_position: usize,
-    /// Where what was committed ends, before a checkpoint marker: where the log goes on
-    /// (`WriteAheadLog::Initialize` with the size that replay left)
+    /// How many of the records come before that marker.
+    before_marker: usize,
+    /// Where the marker started.
+    marker_start: usize,
+    /// Where the version entry ends.
+    header_end: usize,
+    /// Where what was committed ends.
     committed_end: usize,
     /// the version of its entries
     version: u64,
     expected_iteration: Option<u64>,
     /// `replay_entry_count`: the entries read, of every kind, where the log did not end torn
     entries: Option<u64>,
+}
+
+impl Scan {
+    /// Records committed behind the marker of a checkpoint: versions up to 0.1.4 let those go on that waited for a
+    /// checkpoint which failed.
+    fn behind_marker(&self) -> bool {
+        self.checkpoint.is_some() && self.records.len() > self.before_marker
+    }
 }
 
 /// `abort`, `abort_on_wal_failure`, refuses a log that ends torn, as a crash leaves it.
@@ -711,25 +722,22 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
     let mut records = Vec::new();
     let mut committed = 0;
     let mut position = 0;
-    let mut last_position;
     let mut checkpoint = None;
-    let mut committed_end = 0;
-    let mut marker_start = None;
+    let (mut header_end, mut committed_end) = (0, 0);
+    let (mut before_marker, mut marker_start) = (0, 0);
     let mut entries = Some(0u64);
     loop {
-        last_position = position;
         match reader.next(data, position) {
             Ok((entry, next)) => {
-                position = next;
                 entries = entries.map(|count| count + 1);
                 match entry {
                     Entry::Record(record) => records.push(record),
-                    Entry::Version => committed_end = next,
+                    Entry::Version => (header_end, committed_end) = (next, next),
                     Entry::Checkpoint(_) if checkpoint.is_some() => {
                         return Err(corrupt("a log has more than one checkpoint marker"));
                     }
                     Entry::Checkpoint(pointer) => {
-                        marker_start = Some(last_position);
+                        (before_marker, marker_start) = (records.len(), position);
                         checkpoint = Some((pointer, next));
                     }
                     Entry::Flush => {
@@ -740,6 +748,7 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
                         }
                     }
                 }
+                position = next;
             }
             // what a crash leaves at the end of a log
             Err(error) if error.kind == ErrorKind::Serialization && !abort => {
@@ -753,8 +762,10 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
     Ok(Scan {
         records,
         checkpoint,
-        last_position,
-        committed_end: marker_start.map_or(committed_end, |start| start.min(committed_end)),
+        before_marker,
+        marker_start,
+        header_end,
+        committed_end,
         version: reader.version,
         expected_iteration: reader.expected_iteration,
         entries,
@@ -839,17 +850,18 @@ fn replay_log(
         crate::execution::profiler::add_counter("storage.wal_replay_entry_count", entries);
     }
     let mut after = None;
-    if let Some((marker, end)) = scanned.checkpoint {
+    if let Some((marker, _)) = scanned.checkpoint {
         if kind == LogKind::Checkpoint {
             return Err(corrupt("a checkpoint WAL cannot contain a checkpoint marker"));
-        }
-        if scanned.last_position != end {
-            return Err(corrupt("WAL checkpoint marker must be at the end of the WAL"));
         }
         let clean = marker.block_pointer == buffer.block_manager().header().meta_block;
         let checkpoint_log = read_log(path, ".wal.checkpoint", buffer)?;
         match (checkpoint_log, clean) {
-            (None, true) => return Ok(Vec::new()),
+            // the file has what comes before the marker, and only that
+            (None, true) => return behind_marker(scanned),
+            (Some(_), true) if scanned.behind_marker() => {
+                return Err(corrupt("WAL checkpoint marker must be at the end of the WAL"));
+            }
             (None, false) => {}
             (Some(log), true) => return replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort),
             (Some(log), false) => after = Some(log),
@@ -861,6 +873,19 @@ fn replay_log(
     let mut records = scanned.records;
     if let Some(log) = after {
         records.extend(replay_log(&log, path, buffer, file, LogKind::Checkpoint, abort)?);
+    }
+    Ok(records)
+}
+
+/// The records behind the marker of a checkpoint that is in the file. They name rows by the ids from before it, which
+/// may be others in the file, as a checkpoint leaves out deleted rows.
+fn behind_marker(mut scanned: Scan) -> Result<Vec<Record>> {
+    let records = scanned.records.split_off(scanned.before_marker);
+    let by_row_id = |record: &Record| matches!(record, Record::Delete(_) | Record::Update { .. });
+    if records.iter().any(by_row_id) {
+        return Err(corrupt(
+            "the WAL has an UPDATE or DELETE behind the marker of a checkpoint that finished, whose rows can't be told",
+        ));
     }
     Ok(records)
 }
@@ -898,23 +923,70 @@ pub enum ReplayedLog {
     Ends(u64, u64),
 }
 
-/// [`ReplayedLog`] of the log of the file at `path`.
+/// [`ReplayedLog`] of the log of the file at `path`, which becomes one that can go on, as `ReplayInternal` leaves it: a
+/// second log, or what was committed behind the marker of a checkpoint, is made part of it. A crash at any point leaves
+/// logs that say the same.
 pub(super) fn replayed_end(path: &Path, buffer: &BufferManager) -> Result<ReplayedLog> {
+    let (wal, second) = (with_suffix(path, ".wal"), with_suffix(path, ".wal.checkpoint"));
+    let failed = |path: &Path, error: std::io::Error| Error::new(ErrorKind::Io, format!("{}: {error}", path.display()));
     let Some(data) = read_log(path, ".wal", buffer)? else {
         return Ok(ReplayedLog::None);
     };
-    let header = buffer.block_manager().header();
+    let blocks = buffer.block_manager();
     let file = FileState::of(buffer);
     let Ok(scanned) = scan(&data, &file, LogKind::Main, false) else {
         return Ok(ReplayedLog::None);
     };
-    let clean = scanned
-        .checkpoint
-        .is_some_and(|(marker, _)| marker.block_pointer == header.meta_block);
-    if clean && read_log(path, ".wal.checkpoint", buffer)?.is_none() {
-        return Ok(ReplayedLog::Checkpointed);
+    let Some((marker, marker_end)) = scanned.checkpoint else {
+        return Ok(ReplayedLog::Ends(scanned.committed_end as u64, scanned.version));
+    };
+    let clean = marker.block_pointer == blocks.header().meta_block;
+    let second_log = match read_log(path, ".wal.checkpoint", buffer)? {
+        Some(data) => Some((scan(&data, &file, LogKind::Checkpoint, false)?, data)),
+        None => None,
+    };
+    if clean && let Some((second_scan, _)) = &second_log {
+        std::fs::rename(&second, &wal).map_err(|error| failed(&second, error))?;
+        return Ok(ReplayedLog::Ends(second_scan.committed_end as u64, second_scan.version));
     }
-    Ok(ReplayedLog::Ends(scanned.committed_end as u64, scanned.version))
+    if !scanned.behind_marker() && second_log.is_none() {
+        return Ok(if clean {
+            ReplayedLog::Checkpointed
+        } else {
+            let end = scanned.marker_start.min(scanned.committed_end);
+            ReplayedLog::Ends(end as u64, scanned.version)
+        });
+    }
+    // `MergeIntoRecoveryWAL`
+    let mut merged = match scanned.expected_iteration {
+        // the first log was of the file before the checkpoint, and what is left of it goes on after that
+        Some(iteration) => super::log_writer::log_header(
+            pintaildb_common::serializer::StorageVersion::V1_3_0,
+            scanned.version,
+            &blocks.main_header().db_identifier,
+            iteration,
+        ),
+        None if clean => data[..scanned.header_end].to_vec(),
+        None => data[..scanned.marker_start].to_vec(),
+    };
+    if scanned.behind_marker() {
+        merged.extend_from_slice(&data[marker_end..scanned.committed_end]);
+    }
+    if let Some((second_scan, data)) = &second_log {
+        if second_scan.version != scanned.version {
+            return Err(corrupt("the logs of a checkpoint are of different versions"));
+        }
+        merged.extend_from_slice(&data[second_scan.header_end..second_scan.committed_end]);
+    }
+    let recovery = with_suffix(path, ".wal.recovery");
+    let written = std::fs::File::create(&recovery).and_then(|mut file| {
+        std::io::Write::write_all(&mut file, &merged)?;
+        file.sync_all()
+    });
+    written.map_err(|error| failed(&recovery, error))?;
+    std::fs::rename(&recovery, &wal).map_err(|error| failed(&recovery, error))?;
+    super::remove_if_there(&second)?;
+    Ok(ReplayedLog::Ends(merged.len() as u64, scanned.version))
 }
 
 /// A table while a log is replayed. Row ids are what records name rows by, and deleting rows in
