@@ -103,6 +103,8 @@ pub struct StoredTable {
     /// (`read_metadata_pointers`).
     pub table_pointer: MetaBlockPointer,
     pub table_blocks: Vec<u64>,
+    /// The rows left out of `row_groups` because they can't be read ([`super::damaged`]).
+    pub skipped_rows: Vec<super::damaged::SkippedRows>,
     /// Where the ART of each index is, for what reads one.
     pub indexes: Vec<g::IndexStorageInfo>,
     /// What `COMMENT ON TABLE` and `COMMENT ON COLUMN` said, the columns by name.
@@ -410,6 +412,7 @@ pub(super) fn convert_entry(info: g::CreateInfo) -> Result<Converted> {
                 next_row_id: 0,
                 table_pointer: MetaBlockPointer::new(INVALID_BLOCK, 0),
                 table_blocks: Vec::new(),
+                skipped_rows: Vec::new(),
                 indexes: Vec::new(),
                 comment: entry_comment,
                 column_comments,

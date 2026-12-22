@@ -2142,6 +2142,10 @@ async fn jwks_server(jwks: Arc<std::sync::Mutex<String>>, served: Arc<std::sync:
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = rustls_pki_types::PrivateKeyDer::from_pem_file(fixture("server.key")).unwrap();
+    #[allow(
+        deprecated,
+        reason = "ring is the provider the build has; rustls advises against it for lack of post-quantum keys"
+    )]
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()

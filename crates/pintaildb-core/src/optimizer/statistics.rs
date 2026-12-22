@@ -629,7 +629,9 @@ pub(super) fn table_statistics(table: &Arc<TableCatalogEntry>) -> Option<Arc<Vec
             Some(columns) if cached.covered >= rows && cached.updated.is_empty() => return Some(columns),
             Some(columns) => {
                 let updated = !cached.updated.is_empty();
-                let mut positions = std::mem::take(&mut cached.updated);
+                // they stay there until what is known covers them: others who ask meanwhile, or a transaction that takes
+                // a copy of this, would go by bounds without them, as would everybody if this fails
+                let mut positions = cached.updated.clone();
                 positions.extend(cached.covered..rows);
                 positions.retain(|position| *position < rows);
                 positions.sort_unstable();
@@ -679,6 +681,7 @@ pub(super) fn table_statistics(table: &Arc<TableCatalogEntry>) -> Option<Arc<Vec
     if cached.version == version {
         cached.columns = Some(columns.clone());
         cached.covered = rows;
+        cached.updated.clear();
     } else {
         // it isn't known what these saw of what came since
         cached.forget();

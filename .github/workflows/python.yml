@@ -21,6 +21,8 @@ env:
   WEB_DIST: crates/pintaildb-notebook/web/dist
   # the notebook's web app must be in the wheels: build.rs fails without it rather than serve the fallback page
   PINTAILDB_NOTEBOOK_REQUIRE_WEB: "1"
+  # sccache's server ends after 10 minutes without a request, and pintaildb-core alone compiles for longer on Windows
+  SCCACHE_IDLE_TIMEOUT: "0"
 
 permissions:
   contents: read
@@ -110,11 +112,15 @@ jobs:
         working-directory: ${{ env.PACKAGE }}
         run: |
           python -m pip install --quiet wheel
+          # the container that built them runs as root
+          sudo chown -R "$(id -u)" dist dist-v3
           wheel=$(ls dist/*.whl)
           python -m wheel unpack "$wheel" -d plain
           python -m wheel unpack dist-v3/*.whl -d v3
           module=$(cd v3/* && ls pintaildb/_pintaildb*.so)
-          cp "v3/"*/"$module" "plain/"*/pintaildb/_pintaildb_x86_64_v3.abi3.so
+          # the target doesn't exist yet, so a * in its path would stay a *: the folder is found first
+          package=$(echo plain/*/pintaildb)
+          cp v3/*/"$module" "$package/_pintaildb_x86_64_v3.abi3.so"
           rm "$wheel"
           # wheel pack writes the RECORD again, with the new file in it
           python -m wheel pack plain/* -d dist

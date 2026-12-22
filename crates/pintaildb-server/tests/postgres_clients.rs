@@ -116,6 +116,10 @@ fn tls_connector() -> MakeRustlsConnect {
     for certificate in rustls_pki_types::pem::PemObject::pem_slice_iter(&pem) {
         roots.add(certificate.unwrap()).unwrap();
     }
+    #[allow(
+        deprecated,
+        reason = "ring is the provider the build has; rustls advises against it for lack of post-quantum keys"
+    )]
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
