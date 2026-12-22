@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixes
+
+- Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
+  tried after a quarter of a second. The notebook's webhook and the server's OIDC key requests do the same
+  ([#6](https://github.com/pintaildb/pintaildb/pull/6)).
+- `time_bucket`, and `range` and `generate_series` with an INTERVAL, take TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS too, and
+  give TIMESTAMPs. Before, they failed ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
+- `date_trunc` of a TIMESTAMP_NS rounds to microseconds first, as in DuckDB: a value less than half a microsecond before
+  midnight now truncates to the next day ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
+
 ## 0.1.5
 
 ### Changes that may need attention
@@ -38,16 +48,9 @@
   and not read to its end. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused.
 - A damaged compressed text column is always reported as corrupt. Before, a query that read only rows before the damage
   gave a result without an error.
-- Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
-  tried after a quarter of a second. The notebook's webhook and the server's OIDC key requests do the same
-  ([#6](https://github.com/pintaildb/pintaildb/pull/6)).
 - Date functions such as `hour`, `date_part`, `date_trunc`, `date_diff` and `strftime`, and adding an INTERVAL, gave wrong
   results or an error for `infinity` and `-infinity` of the types TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS. They now
   give NULL or keep the infinity, as for TIMESTAMP ([#3](https://github.com/pintaildb/pintaildb/pull/3)).
-- `time_bucket`, and `range` and `generate_series` with an INTERVAL, take TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS too, and
-  give TIMESTAMPs. Before, they failed ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
-- `date_trunc` of a TIMESTAMP_NS rounds to microseconds first, as in DuckDB: a value less than half a microsecond before
-  midnight now truncates to the next day ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
 
 ### Performance
 
