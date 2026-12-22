@@ -9,28 +9,34 @@
   every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
   were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
   C++ (phase 824).
+- A damaged database file, in which the lengths of a compressed text column add up to more than its stored text, is now
+  always reported as corrupt. Before, a filter that keeps few rows, or a read of single rows by row id, gave a result
+  without an error when the rows it read came before the damage (phase 856).
+
 ### Performance
 
 - `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP column, also as `date_part`, work on whole
   vectors with a division less per row. The average fare by hour of 31 million taxi rides, with a filter on the hour,
   from GZIP Parquet files on a Ryzen 7 9700X: 838 to 676 ms at 1 thread, 196 to 167 ms at 8 (phase 874).
-### Performance
-
 - With workers (experimental), a table filtered by an `IN` list of five or more constants is read by all of them, each a
   share. Before, one worker read all of it (phase 871).
-### Performance
-
 - Threads that read a table of few row groups take less memory also where its strings are short, or where a filter
   keeps most of the rows: each thread reads its own part of a row group, and of a part of a segment of strings decodes
   those of its rows, where one thread decoded the group for the others. On TPC-H SF1 at 8 threads, reading the
   strings of `customer` peaks at 58 MiB instead of 70 and takes 4.7 ms instead of 13.0, and a filter of `partsupp` that
   keeps half its rows peaks at 75 MiB instead of 161 (phase 856).
+- A GROUP BY on several threads copies its counts and sums less while its groups grow: a thread takes room for all the
+  groups it keeps once it has more than 2,048, not 8,192. TPC-DS Q78 at SF1 takes about 3% less time on 8 threads.
+- The rows of a `UNION ALL` below a `GROUP BY` or another aggregate go into it as each branch gives them, where they were
+  all kept first. Such a query takes the memory of its groups rather than of its rows, and no longer fails with "keeping
+  more than 2 GiB of rows, which needs spilling to disk, is not yet ported" (phase 865).
+- Queries over a `UNION ALL` read and compute only the columns the query uses, where every branch read all of its own. Its
+  branches run side by side below an aggregate, so files of one row group no longer wait for one another (phase 867).
+- A text column of a Parquet file that a filter casts, and the query casts again, such as
+  `WHERE ts::TIMESTAMP >= ... AND ts::TIMESTAMP < ...`, is converted once for each row rather than each time (phase 867).
+- `min` and `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL columns go to the tables that threads share when the groups are
+  many, as those of integers do (phase 821).
 
-### Fixes
-
-- A damaged database file, in which the lengths of a compressed text column add up to more than its stored text, is now
-  always reported as corrupt. Before, a filter that keeps few rows, or a read of single rows by row id, gave a result
-  without an error when the rows it read came before the damage (phase 856).
 ### Notebook
 
 - `pintaildb notebook --listen ADDRESS` lets other computers open the notebook, with no ssh tunnel: an address of this
@@ -262,8 +268,6 @@
 
 ### Performance
 
-- A GROUP BY on several threads copies its counts and sums less while its groups grow: a thread takes room for all the
-  groups it keeps once it has more than 2,048, not 8,192. TPC-DS Q78 at SF1 takes about 3% less time on 8 threads.
 - Every part of a DATE column (`week`, `dayofweek`, `epoch`, `date_part('isoyear', d)`, ...), `last_day`, `monthname` and
   `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
   they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of
@@ -272,13 +276,6 @@
 - Queries clear less memory that they then write over: the results of arithmetic, number casts and packed text keys, the
   rows of a GROUP BY's table and long texts go into memory as it is. TPC-DS Q4 at SF1 takes about 3% less time on
   8 threads, Q78 about 2%.
-- The rows of a `UNION ALL` below a `GROUP BY` or another aggregate go into it as each branch gives them, where they were
-  all kept first. Such a query takes the memory of its groups rather than of its rows, and no longer fails with "keeping
-  more than 2 GiB of rows, which needs spilling to disk, is not yet ported" (phase 865).
-- Queries over a `UNION ALL` read and compute only the columns the query uses, where every branch read all of its own. Its
-  branches run side by side below an aggregate, so files of one row group no longer wait for one another (phase 867).
-- A text column of a Parquet file that a filter casts, and the query casts again, such as
-  `WHERE ts::TIMESTAMP >= ... AND ts::TIMESTAMP < ...`, is converted once for each row rather than each time (phase 867).
 - Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
   for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
   takes less time (phase 857).
@@ -301,8 +298,6 @@
 - `min` and `max` of texts keep those of up to 30 bytes without an allocation for each group in each thread, and the
   first longer one of each group in an allocation for many: with many groups on several threads, these took most of the
   time (phase 817).
-- `min` and `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL columns go to the tables that threads share when the groups are
-  many, as those of integers do (phase 821).
 - Joins that spill to disk copy the strings of the build rows they keep once instead of twice, and the rows a join gives
   are listed without growing the lists for each vector. `strlen` and `octet_length` read the lengths of a whole column
   from its strings' headers (phase 826).
