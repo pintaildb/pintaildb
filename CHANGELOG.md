@@ -25,7 +25,7 @@
 ### Performance
 
 - `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
-  0.9 s at 8 threads ([#NUM](https://github.com/pintaildb/pintaildb/pull/NUM)).
+  0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
 - `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP are faster: a filter and average by hour over
   31 million taxi rides takes 15% to 19% less time.
 - Queries over `UNION ALL` read only the columns they use, and run its branches side by side below an aggregate. Below a
