@@ -175,7 +175,7 @@ fn results_are_those_of_a_reader_that_shares_nothing() {
     // each call of a volatile function is another
     let found = rows(
         &mut conn,
-        &format!("SELECT count(*) FROM {from} WHERE round(random(), 3 + k % 1) <> round(random(), 3 + k % 1)"),
+        &format!("SELECT count(*) FROM {from} WHERE greatest(random(), k - 100.0) <> greatest(random(), k - 100.0)"),
     );
     assert_ne!(found.unwrap(), ["0"]);
 }
