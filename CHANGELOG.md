@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### New features
+
+- Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, where the
+  query failed before. It still fails if rows of that part were already passed on, or if no worker is left.
+
 ### Fixes
 
 - Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is

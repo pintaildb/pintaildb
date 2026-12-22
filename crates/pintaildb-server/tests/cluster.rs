@@ -1,8 +1,8 @@
 //! A cluster of worker processes (`pintaildb-server worker`): the fragments of a query run on them with the rows and
-//! the errors the query has in one process, a query that is interrupted stops on them, one that dies is an error, not
-//! a wait, and with TLS only the cluster's own processes take part.
+//! the errors the query has in one process, a query that is interrupted stops on them, one that dies is
+//! replaced by those left, and with TLS only the cluster's own processes take part.
 
-use pintaildb::{Connection, Database};
+use pintaildb::{Connection, Database, StreamItem};
 use pintaildb_cluster::{Cluster, SecurityOptions, TlsFiles};
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
 use pintaildb_core::execution::exchange::workers::Workers;
@@ -301,34 +301,160 @@ fn an_interrupted_query_stops_on_the_workers() {
     assert_eq!(rows, [["0", "500"], ["1", "500"]]);
 }
 
-#[test]
-fn a_query_fails_when_its_worker_dies_and_the_next_runs_on_those_left() {
-    let (cluster, mut processes) = cluster(2);
-    let mut connection = connection(&cluster);
-    let started = Instant::now();
-    let dies = processes.pop().unwrap();
-    let error = std::thread::scope(|scope| {
+/// Runs `run` on `cluster` while `dies`, one of its workers, does nothing: it is stopped before the query, whose
+/// fragments therefore can't end without it, and killed once they were sent.
+#[cfg(unix)]
+fn with_a_worker_lost<T>(cluster: &Cluster, dies: WorkerProcess, run: impl FnOnce() -> T) -> T {
+    let stopped = Command::new("kill")
+        .args(["-STOP", &dies.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    let sent = cluster.fragments_sent();
+    std::thread::scope(|scope| {
         scope.spawn(|| {
             let dies = dies;
-            while cluster.fragments_sent() == 0 {
+            let until = Instant::now() + Duration::from_secs(60);
+            while cluster.fragments_sent() == sent && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(200));
             drop(dies);
         });
+        run()
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_query_whose_worker_dies_runs_again_on_those_left() {
+    let (cluster, mut processes) = cluster(2);
+    let mut connection = connection(&cluster);
+    let file = std::env::temp_dir().join(format!("pintaildb-cluster-lost-{}.parquet", std::process::id()));
+    let at = file.display();
+    connection
+        .query(&format!(
+            "COPY (SELECT i, i % 7 AS g FROM range(100000) r(i)) TO '{at}' (ROW_GROUP_SIZE 5000)"
+        ))
+        .unwrap();
+    connection
+        .query("CREATE TABLE t (g BIGINT, c BIGINT, s HUGEINT)")
+        .unwrap();
+    let query = format!("SELECT g, count(*) AS c, sum(i) AS s FROM '{at}' GROUP BY g");
+    let expected = run(&mut connection, &query).unwrap();
+    // also what writes the rows writes them once
+    for (sql, written) in [(query.clone(), false), (format!("INSERT INTO t {query}"), true)] {
+        let sent = cluster.fragments_sent();
+        distributed(&mut connection, &sql).unwrap();
+        let once = cluster.fragments_sent() - sent;
+        connection.query("DELETE FROM t").unwrap();
+        let dies = processes.pop().unwrap();
+        let sent = cluster.fragments_sent();
+        let rows = with_a_worker_lost(&cluster, dies, || distributed(&mut connection, &sql)).unwrap();
+        assert_eq!(cluster.fragments_sent() - sent, 2 * once, "{sql}: all of it ran again");
+        let rows = match written {
+            true => run(&mut connection, "FROM t").unwrap(),
+            false => rows,
+        };
+        assert_eq!(rows, expected, "{sql}");
+        assert_eq!(cluster.worker_count(), 1);
+        processes.push(WorkerProcess::start(cluster.address(), &plain(&secret()), &[]));
+        assert!(cluster.wait_for_workers(2, Duration::from_secs(60)));
+    }
+    std::fs::remove_file(&file).ok();
+}
+
+/// Stop and a deadline end the run that comes after the loss of a worker, too.
+#[cfg(unix)]
+#[test]
+fn a_query_that_runs_again_can_be_stopped() {
+    let (cluster, mut processes) = cluster(2);
+    let mut connection = connection(&cluster);
+    // how many fragments one run of it is
+    let file = std::env::temp_dir().join(format!("pintaildb-cluster-stop-{}.csv", std::process::id()));
+    let small = LONG_QUERY.replace("1000000000000", "1000");
+    let sent = cluster.fragments_sent();
+    distributed(&mut connection, &small).unwrap();
+    let once = cluster.fragments_sent() - sent;
+    for deadline in [false, true] {
+        let setting = if deadline {
+            "SET max_execution_time = 5000"
+        } else {
+            "RESET max_execution_time"
+        };
+        connection.query(setting).unwrap();
+        let interrupt = connection.interrupt_handle();
+        let started = Instant::now();
+        let sent = cluster.fragments_sent();
+        let again = || cluster.fragments_sent() - sent == 2 * once;
+        let copy = format!("COPY ({LONG_QUERY}) TO '{}'", file.display());
+        let error = std::thread::scope(|scope| {
+            if !deadline {
+                scope.spawn(|| {
+                    while !again() && started.elapsed() < Duration::from_secs(60) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    interrupt.interrupt();
+                });
+            }
+            let dies = processes.pop().unwrap();
+            with_a_worker_lost(&cluster, dies, || distributed(&mut connection, &copy)).unwrap_err()
+        });
+        assert_eq!(error.kind, pintaildb::ErrorKind::Interrupt, "{error}");
+        assert!(again(), "it ran again before it was stopped");
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(!file.exists(), "a statement that was stopped leaves no file");
+        processes.push(WorkerProcess::start(cluster.address(), &plain(&secret()), &[]));
+        assert!(cluster.wait_for_workers(2, Duration::from_secs(60)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_query_fails_when_the_last_worker_dies() {
+    let (cluster, mut processes) = cluster(1);
+    let mut connection = connection(&cluster);
+    let started = Instant::now();
+    let error = with_a_worker_lost(&cluster, processes.pop().unwrap(), || {
         distributed(&mut connection, LONG_QUERY).unwrap_err()
     });
-    assert!(error.message.contains("the worker at"), "{error}");
+    assert_eq!(error.kind, pintaildb::ErrorKind::Connection, "{error}");
     assert!(started.elapsed() < Duration::from_secs(30));
-    assert_eq!(cluster.worker_count(), 1);
+    assert_eq!(cluster.worker_count(), 0);
+}
+
+/// Rows that went on can't be taken back, and the query would give them again, in another order.
+#[cfg(unix)]
+#[test]
+fn a_query_that_gave_rows_fails_when_its_worker_dies() {
+    let (cluster, mut processes) = cluster(2);
+    let mut connection = connection(&cluster);
+    let mut dies = Some(processes.pop().unwrap());
     let sent = cluster.fragments_sent();
+    let mut once = 0;
+    // more rows than the exchanges hold, so that no worker is done when the first of them arrive
+    let sql = "SELECT i, i % 7 AS g FROM range(1000000000000) r(i)";
+    let error = with_forced_partitions(Some(2), || {
+        connection.query_stream(sql, |item| {
+            if matches!(item, StreamItem::Chunk(_)) && dies.take().is_some() {
+                once = cluster.fragments_sent() - sent;
+            }
+            Ok(())
+        })
+    })
+    .unwrap_err();
+    assert!(error.message.contains("the worker at"), "{error}");
+    assert!(once > 0);
+    assert_eq!(cluster.fragments_sent() - sent, once, "it did not run again");
+    // the next runs on the worker that is left
     let rows = distributed(
         &mut connection,
         "SELECT i % 2 AS g, count(*) FROM range(1000) r(i) GROUP BY g",
     )
     .unwrap();
     assert_eq!(rows, [["0", "500"], ["1", "500"]]);
-    assert!(cluster.fragments_sent() > sent);
+    assert_eq!(cluster.worker_count(), 1);
 }
 
 #[test]

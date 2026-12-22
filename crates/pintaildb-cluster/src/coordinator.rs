@@ -245,18 +245,13 @@ impl Cluster {
     }
 
     /// The rights of this thread's statement to read the remote files of `paths`, for workers; none where it has no
-    /// such files, and None where it can't pass them on to `members`.
-    fn grants(
-        &self,
-        members: &BTreeMap<String, Member>,
-        paths: &[String],
-        look: bool,
-    ) -> Result<Option<Vec<ReadGrant>>> {
+    /// such files, and None where it can't pass them on to `members`. Each server's files are looked at.
+    fn grants(&self, members: &BTreeMap<String, Member>, paths: &[String]) -> Result<Option<Vec<ReadGrant>>> {
         if paths.is_empty() {
             return Ok(Some(Vec::new()));
         }
         let here = members.values().all(|member| member.here);
-        let grants = objects::grants(paths, self.granted_for(), look)?;
+        let grants = objects::grants(paths, self.granted_for(), true)?;
         Ok(grants.filter(|grants| here || !grants.iter().any(|grant| objects::of_this_machine(&grant.get))))
     }
 
@@ -345,23 +340,58 @@ impl Cluster {
 
     /// Whether each of `members` was found to see the files of the servers of `grants` as this process does.
     fn all_saw(&self, members: &BTreeMap<String, Member>, grants: &[ReadGrant]) -> bool {
+        members.keys().all(|address| self.saw(address, grants))
+    }
+
+    fn saw(&self, address: &str, grants: &[ReadGrant]) -> bool {
         let servers: BTreeSet<&str> = grants.iter().map(|grant| objects::server(&grant.get)).collect();
         let looked = self.members.looked.lock();
-        members.keys().all(|address| {
-            servers.iter().all(|server| {
-                looked
-                    .get(&(address.clone(), server.to_string()))
-                    .is_some_and(|last| last.same)
-            })
+        servers.iter().all(|server| {
+            looked
+                .get(&(address.to_string(), server.to_string()))
+                .is_some_and(|last| last.same)
         })
     }
 
     /// Whether each of `members` sees every file of `paths` that is not remote as this process does.
-    fn all_see<'a>(&self, members: &BTreeMap<String, Member>, paths: impl Iterator<Item = &'a String>) -> bool {
-        let mut paths = paths.filter(|path| !is_remote(path));
-        let here = members.values().all(|member| member.here);
-        let same_directory = members.values().all(|member| member.directory == self.directory);
-        paths.all(|path| here && seen_by_workers(path, same_directory))
+    fn all_see<'a>(&self, members: &BTreeMap<String, Member>, paths: impl Iterator<Item = &'a String> + Clone) -> bool {
+        members.values().all(|member| self.sees(member, paths.clone()))
+    }
+
+    fn sees<'a>(&self, member: &Member, paths: impl Iterator<Item = &'a String>) -> bool {
+        let same_directory = member.directory == self.directory;
+        paths
+            .filter(|path| !is_remote(path))
+            .all(|path| member.here && seen_by_workers(path, same_directory))
+    }
+
+    /// The workers `work` runs on, with the rights to its remote files: those that see its files as this process does,
+    /// as others may have joined since the query was planned (one that takes the place of a worker that was lost, say).
+    fn members_for(&self, work: &Work) -> Result<(BTreeMap<String, Member>, Vec<ReadGrant>)> {
+        let lost = |message| Err(Error::new(ErrorKind::Connection, message));
+        let mut members = self.members.alive();
+        if members.is_empty() {
+            return lost("the cluster has no workers left");
+        }
+        let files = || work.fragments.iter().flat_map(|fragment| &fragment.files);
+        let remote = objects::remote(files());
+        let grants = match remote.is_empty() {
+            true => Some(Vec::new()),
+            false => objects::grants(&remote, self.granted_for(), false)?,
+        };
+        let Some(grants) = grants else {
+            return lost("the workers can no longer be given the rights to the files of the query");
+        };
+        let of_here = grants.iter().any(|grant| objects::of_this_machine(&grant.get));
+        // the copies of a fragment read the same files, each of which is looked at here
+        let unique: BTreeSet<&String> = files().collect();
+        members.retain(|address, member| {
+            (member.here || !of_here) && self.sees(member, unique.iter().copied()) && self.saw(address, &grants)
+        });
+        if members.is_empty() {
+            return lost("the cluster has no workers left that see the files of the query");
+        }
+        Ok((members, grants))
     }
 
     /// The share of `work` of each worker of `members`, by address.
@@ -553,6 +583,7 @@ impl Cluster {
                     }),
                     Err(status) => {
                         if is_gone(&status) {
+                            tracing::warn!("the worker at {address} was lost while it ran a query");
                             self.members.workers.lock().remove(&address);
                         }
                         Err(Failed::itself(Error::new(
@@ -616,7 +647,7 @@ impl Workers for Cluster {
         // a listing that fails does so again where the scan asks for its files
         find_files(plan).is_ok()
             && self
-                .grants(&members, &objects::remote(scanned_paths(plan).iter()), true)
+                .grants(&members, &objects::remote(paths.iter()))
                 // what it may not read is an error here too
                 .is_ok_and(|grants| grants.is_some_and(|grants| self.all_see_remote(&members, &grants)))
     }
@@ -637,26 +668,11 @@ impl Workers for Cluster {
             .runtime
             .as_ref()
             .expect("a cluster has a runtime until it is dropped");
-        let members = self.members.alive();
-        let files = || work.fragments.iter().flat_map(|fragment| &fragment.files);
-        let result = if members.is_empty() {
-            Err(Error::new(ErrorKind::Connection, "the cluster has no workers left"))
-        } else {
-            self.grants(&members, &objects::remote(files()), false)
-                .and_then(|grants| match grants {
-                    Some(grants) if self.all_see(&members, files()) && self.all_saw(&members, &grants) => {
-                        self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
-                        let shares = self.shares(work, &members, &grants)?;
-                        runtime.block_on(self.run_shares(work, &members, shares, &interrupt))
-                    }
-                    // one came since the query was planned; elsewhere, the same path may be another file
-                    _ => Err(Error::new(
-                        ErrorKind::Connection,
-                        "a worker that does not see the files of the query joined the cluster as it started: run it \
-                         again",
-                    )),
-                })
-        };
+        let result = self.members_for(work).and_then(|(members, grants)| {
+            let shares = self.shares(work, &members, &grants)?;
+            self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
+            runtime.block_on(self.run_shares(work, &members, shares, &interrupt))
+        });
         if let Err(error) = &result {
             for (id, _) in &work.exchanges {
                 self.transport.fail(*id, &error.message);

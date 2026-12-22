@@ -2,9 +2,15 @@
 //! (its tables found in the catalog, its functions in the registry), written again to the same bytes, and the plan
 //! read back is what runs, with the same rows as the plan itself; a plan the format cannot hold yet runs as it is.
 
-use pintaildb::{Connection, Database};
+use pintaildb::{Connection, Database, Error, ErrorKind};
+use pintaildb_common::interrupt::InterruptState;
+use pintaildb_core::execution::exchange::ExchangeTransport;
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
+use pintaildb_core::execution::exchange::workers::{LocalWorkers, Work, Workers};
 use pintaildb_core::planner::fragment::{take_counts, with_verification};
+use pintaildb_core::planner::logical::{ExchangePartitioning, LogicalOperator};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
     let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -288,10 +294,8 @@ fn workers_get_the_shared_rows_their_fragments_read() {
 /// plan is cut before the query's memory, which knows its threads, is made.
 #[test]
 fn fragments_run_on_the_threads_of_their_worker() {
-    use pintaildb_core::execution::exchange::workers::{LocalWorkers, Workers};
-    use pintaildb_core::execution::exchange::{ExchangeTransport, InMemoryTransport};
+    use pintaildb_core::execution::exchange::InMemoryTransport;
     use pintaildb_core::execution::temporary::QueryMemory;
-    use std::sync::{Arc, Mutex};
     let database = pintaildb_main::DatabaseInstance::new();
     let mut connection = pintaildb_main::ClientContext::new(Arc::clone(&database));
     connection
@@ -329,12 +333,128 @@ fn fragments_run_on_the_threads_of_their_worker() {
     }
 }
 
+/// Workers of which one is lost whenever they run a cut, the first `times` times.
+#[derive(Debug)]
+struct Losing {
+    workers: Arc<LocalWorkers>,
+    times: usize,
+    /// how often each cut lost one
+    lost: Mutex<HashMap<u64, usize>>,
+}
+
+impl Losing {
+    fn new(workers: &Arc<LocalWorkers>, times: usize) -> Arc<Self> {
+        Arc::new(Self {
+            workers: Arc::clone(workers),
+            times,
+            lost: Mutex::default(),
+        })
+    }
+}
+
+impl Workers for Losing {
+    fn transport(&self) -> Arc<dyn ExchangeTransport> {
+        self.workers.transport()
+    }
+
+    fn can_run(&self, plan: &LogicalOperator) -> bool {
+        self.workers.can_run(plan)
+    }
+
+    fn byte_cap(&self, partitioning: &ExchangePartitioning) -> usize {
+        self.workers.byte_cap(partitioning)
+    }
+
+    fn run(&self, work: &Work, interrupt: InterruptState) -> pintaildb::Result<()> {
+        {
+            let mut lost = self.lost.lock().unwrap();
+            let lost = lost.entry(work.query).or_default();
+            if *lost < self.times {
+                *lost += 1;
+                for (id, _) in &work.exchanges {
+                    self.transport().fail(*id, "a worker was lost");
+                }
+                return Err(Error::new(ErrorKind::Connection, "a worker was lost"));
+            }
+        }
+        self.workers.run(work, interrupt)
+    }
+}
+
+/// A cut that loses a worker runs again, but once only, and not for another error.
+#[test]
+fn a_cut_that_loses_a_worker_runs_again_once() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let workers = Arc::new(database.local_workers(2, 1));
+    let sql = "SELECT i % 3 AS g, count(*) FROM range(3000) r(i) GROUP BY g";
+    let expected = rows(&mut connection, sql);
+    let mut with = |workers: Arc<Losing>, sql: &str| {
+        connection.set_workers(Some(workers as Arc<dyn Workers>));
+        with_forced_partitions(Some(2), || connection.query(sql).map(|_| rows(&mut connection, sql)))
+    };
+    assert_eq!(with(Losing::new(&workers, 1), sql).unwrap(), expected);
+    let error = with(Losing::new(&workers, 2), sql).unwrap_err();
+    assert_eq!(
+        (error.kind, &*error.message),
+        (ErrorKind::Connection, "a worker was lost")
+    );
+    let sent = workers.envelopes_sent();
+    let wrong = "SELECT i % 3 AS g, sum(CAST('x' || i AS INTEGER)) FROM range(3000) r(i) GROUP BY g";
+    let error = with(Losing::new(&workers, 0), wrong).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conversion, "{error}");
+    let once = workers.envelopes_sent() - sent;
+    with(Losing::new(&workers, 1), wrong).unwrap_err();
+    assert_eq!(workers.envelopes_sent() - sent, 2 * once, "it ran once after the loss");
+}
+
+/// Only the cut runs again, not its statement: what others of the statement's cuts gave, what it wrote and what a
+/// sequence counted stay as they are, once.
+#[test]
+fn a_statement_with_effects_has_them_once_when_its_cuts_run_again() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let file = std::env::temp_dir().join(format!("pintaildb-lost-copy-{}.csv", std::process::id()));
+    connection.query("CREATE TABLE t (g BIGINT, c BIGINT)").unwrap();
+    connection.query("CREATE SEQUENCE s").unwrap();
+    // three cuts, the later of which lose their workers once the rows of those before are written
+    let groups =
+        |copy: usize| format!("SELECT {copy} * 10 + i % 3 AS g, count(*) AS c FROM range(3000) r(i) GROUP BY ALL");
+    let all = format!("{} UNION ALL {} UNION ALL {}", groups(0), groups(1), groups(2));
+    let expected = rows(&mut connection, &all);
+    assert_eq!(expected.len(), 9);
+    let workers = Arc::new(database.local_workers(2, 1));
+    let mut lose = |sql: &str| {
+        let losing = Losing::new(&workers, 1);
+        connection.set_workers(Some(Arc::clone(&losing) as Arc<dyn Workers>));
+        with_forced_partitions(Some(2), || connection.query(sql)).unwrap();
+        connection.set_workers(None);
+        let cuts = losing.lost.lock().unwrap().len();
+        cuts
+    };
+    assert!(lose(&format!("INSERT INTO t {all}")) > 0);
+    assert!(lose(&format!("COPY ({all}) TO '{}' (HEADER)", file.display())) > 0);
+    assert!(
+        lose(&format!(
+            "CREATE TABLE numbered AS SELECT nextval('s') AS n, g FROM ({all})"
+        )) > 0
+    );
+    assert_eq!(rows(&mut connection, "FROM t"), expected);
+    assert_eq!(rows(&mut connection, &format!("FROM '{}'", file.display())), expected);
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT count(*), min(n), max(n), nextval('s') FROM numbered"
+        ),
+        [["9", "1", "9", "10"]]
+    );
+    std::fs::remove_file(&file).ok();
+}
+
 /// TPC-H over Parquet files, as a cluster runs it: the workers run fragments of every query, with the rows it has
-/// without them.
+/// without them, also when each cut of it loses a worker at first.
 #[test]
 fn workers_run_every_query_of_tpch() {
-    use pintaildb_core::execution::exchange::workers::Workers;
-    use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("pintaildb-tpch-workers-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let database = Database::open_in_memory().unwrap();
@@ -368,7 +488,10 @@ fn workers_run_every_query_of_tpch() {
             let expected = rows(&mut connection, sql);
             let sent = workers.envelopes_sent();
             take_counts();
-            connection.set_workers(Some(Arc::clone(&workers) as Arc<dyn Workers>));
+            connection.set_workers(Some(match strategy {
+                JoinStrategy::Broadcast => Losing::new(&workers, 1) as Arc<dyn Workers>,
+                _ => Arc::clone(&workers) as Arc<dyn Workers>,
+            }));
             let run = with_forced_join_strategy(strategy, || {
                 with_forced_partitions(Some(3), || rows(&mut connection, sql))
             });
