@@ -837,8 +837,11 @@ pub struct SessionValues {
     /// the client's replacement scans, the connection's and then the database's: what to read for a table name the
     /// catalog does not have
     pub replacement_scans: Vec<ReplacementScan>,
-    /// `DatabaseManager::IsAttachedDatabaseFile`: the files of the attached databases
-    pub database_files: Box<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>,
+    /// `DatabaseManager::IsAttachedDatabaseFile`: for a database file that the process has open, or one of its logs,
+    /// whose it is, as the end of an error message
+    pub database_file_owner: Box<dyn Fn(&std::path::Path) -> Option<String> + Send + Sync>,
+    /// a database file in the folder, or below it, that the process has open
+    pub open_database_below: Box<dyn Fn(&std::path::Path) -> Option<std::path::PathBuf> + Send + Sync>,
     /// the catalog of an attached database by name (`Catalog::GetCatalogEntry`), committed state
     pub attached_catalog: AttachedCatalogLookup,
     /// `pintaildb_prepared_statements()`: the connection's prepared statements

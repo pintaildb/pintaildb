@@ -636,6 +636,7 @@ impl Binder<'_> {
             )));
         };
         let path = self.user_copy_path(info)?;
+        self.check_copy_target(&path)?;
         let select = self.copy_to_select(info)?;
         let bound = self.bind_select_statement(&select)?;
         let names = super::copy::unique_names(&bound.names);

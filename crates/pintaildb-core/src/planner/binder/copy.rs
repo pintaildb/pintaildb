@@ -1858,35 +1858,34 @@ impl Binder<'_> {
         self.bind_rewritten(&select, table_ref, "sniff_csv")
     }
 
-    /// `DatabaseManager::IsAttachedDatabaseFile`: `path` or one of its WAL files is a database file.
-    fn is_attached_database_file(&self, path: &str) -> bool {
-        if path.contains("://") {
-            return false;
+    /// What a COPY TO may not write to: a database file that the process has open, or a log of one, which it would
+    /// destroy, and the files of extensions.
+    pub(super) fn check_copy_target(&self, path: &str) -> Result<()> {
+        let owner = self
+            .session
+            .as_ref()
+            .filter(|_| !path.is_empty())
+            .and_then(|session| (session.database_file_owner)(std::path::Path::new(path)));
+        if let Some(owner) = owner {
+            return Err(binder_error(format!("Cannot COPY to \"{path}\": {owner}")));
         }
-        let Some(session) = &self.session else {
-            return false;
-        };
-        let files = (session.database_files)();
-        let given = std::path::Path::new(path);
-        let canonical = std::fs::canonicalize(given).unwrap_or_else(|_| {
-            // a file that does not exist yet: its directory canonicalized
-            let parent = given
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(std::path::Path::new("."));
-            match (std::fs::canonicalize(parent), given.file_name()) {
-                (Ok(directory), Some(name)) => directory.join(name),
-                _ => given.to_path_buf(),
-            }
-        });
-        let canonical = canonical.to_string_lossy();
-        [".wal", ".wal.checkpoint", ".wal.recovery", ""]
-            .into_iter()
-            .any(|suffix| {
-                canonical
-                    .strip_suffix(suffix)
-                    .is_some_and(|database| files.iter().any(|file| file.to_string_lossy() == database))
-            })
+        crate::execution::file_system::verify_not_extension(path)
+    }
+
+    /// What a COPY TO with OVERWRITE may not clear: a folder with a database file that the process has open.
+    fn check_cleared_folder(&self, path: &str) -> Result<()> {
+        let open = self
+            .session
+            .as_ref()
+            .and_then(|session| (session.open_database_below)(std::path::Path::new(path)));
+        match open {
+            Some(file) => Err(binder_error(format!(
+                "Cannot COPY to \"{path}\" with OVERWRITE, which deletes what is in it: this process has the database \
+                 file \"{}\" open",
+                file.display()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The file a COPY names, with its format.
@@ -1910,11 +1909,6 @@ impl Binder<'_> {
         };
         // `FileSystem::ExpandPath`: `~` and `file:` URLs
         let path = crate::execution::file_system::expand_path(&path);
-        if !info.is_from && !path.is_empty() && self.is_attached_database_file(&path) {
-            return Err(binder_error(format!(
-                "Cannot COPY to \"{path}\": the file belongs to an attached database"
-            )));
-        }
         let format = if info.format.is_empty() {
             // `ExtractFormat`: the extension before that of the compression
             let lower = path.to_lowercase();
@@ -2213,7 +2207,7 @@ impl Binder<'_> {
         if let Some(path) = self.parquet_copy_path(info)? {
             self.check_file_access(&path)?;
             if !info.is_from {
-                crate::execution::file_system::verify_not_extension(&path)?;
+                self.check_copy_target(&path)?;
             }
             return if info.is_from {
                 self.bind_copy_from_parquet(info, &path)
@@ -2224,7 +2218,7 @@ impl Binder<'_> {
         let (path, tsv) = self.copy_target(info)?;
         self.check_file_access(&path)?;
         if !info.is_from {
-            crate::execution::file_system::verify_not_extension(&path)?;
+            self.check_copy_target(&path)?;
         }
         if !info.is_from && info.format.eq_ignore_ascii_case("blob") {
             return self.bind_copy_to_blob(info, path);
@@ -2849,7 +2843,7 @@ impl Binder<'_> {
             _ => {}
         }
         let order = self.bind_copy_order(info, &bound.names, &bound.types)?;
-        options.partitioning = partition.bind_ordered(&path, &bound.names, &extension, !order.is_empty())?;
+        options.partitioning = partition.bind_ordered(self, &path, &bound.names, &extension, !order.is_empty())?;
         if let Some(partitioning) = options.partitioning.as_mut() {
             partitioning.order = order;
         }
@@ -2934,7 +2928,7 @@ impl Binder<'_> {
             layout.timestamp_format = options.timestamp_format.clone();
             options.geojson = Some(layout);
         }
-        options.rotation = partition.rotation(&path, &extension, file_size_bytes, None, per_thread)?;
+        options.rotation = partition.rotation(self, &path, &extension, file_size_bytes, None, per_thread)?;
         let format = match geojson {
             Some(_) => "geojson",
             None if self.copy_json => "json",
@@ -3177,7 +3171,7 @@ impl PartitionOptions {
     }
 
     /// `PrepareOutputDirectory`: a directory to write files into, cleared with OVERWRITE.
-    fn prepare_directory(&self, path: &str) -> Result<()> {
+    fn prepare_directory(&self, binder: &Binder<'_>, path: &str) -> Result<()> {
         if pintaildb_common::file_system::is_remote(path) {
             return self.prepare_remote_directory(path);
         }
@@ -3199,6 +3193,7 @@ impl PartitionOptions {
         let occupied = std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some());
         if occupied && !self.overwrite_or_ignore && !self.append {
             if self.overwrite {
+                binder.check_cleared_folder(path)?;
                 std::fs::remove_dir_all(path)
                     .map_err(|e| Error::new(ErrorKind::Io, format!("Could not clear \"{path}\": {e}")))?;
             } else {
@@ -3237,6 +3232,7 @@ impl PartitionOptions {
     /// `FILE_SIZE_BYTES`, `ROW_GROUPS_PER_FILE` and `PER_THREAD_OUTPUT`: files in the directory of `path`.
     pub(super) fn rotation(
         &self,
+        binder: &Binder<'_>,
         path: &str,
         extension: &str,
         file_size_bytes: Option<usize>,
@@ -3247,7 +3243,7 @@ impl PartitionOptions {
             return Ok(None);
         }
         if self.columns.is_none() {
-            self.prepare_directory(path)?;
+            self.prepare_directory(binder, path)?;
             crate::execution::file_system::create_directory_all(path)?;
         }
         Ok(Some(crate::execution::parquet::Rotation {
@@ -3264,6 +3260,7 @@ impl PartitionOptions {
     /// partition written to the directory itself.
     pub(super) fn bind_ordered(
         &self,
+        binder: &Binder<'_>,
         path: &str,
         names: &[String],
         extension: &str,
@@ -3306,7 +3303,7 @@ impl PartitionOptions {
                  option can be used to write partition columns.",
             ));
         }
-        self.prepare_directory(path)?;
+        self.prepare_directory(binder, path)?;
         Ok(Some(Partitioning {
             columns,
             write_columns: self.write_columns,

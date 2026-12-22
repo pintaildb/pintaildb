@@ -1070,7 +1070,7 @@ impl Binder<'_> {
             MAX_UNCOMPRESSED_PAGE_SIZE
         });
         let order = self.bind_copy_order(info, &bound.names, &bound.types)?;
-        options.partitioning = partition.bind_ordered(&path, &bound.names, "parquet", !order.is_empty())?;
+        options.partitioning = partition.bind_ordered(self, &path, &bound.names, "parquet", !order.is_empty())?;
         if let Some(partitioning) = options.partitioning.as_mut() {
             partitioning.order = order;
         }
@@ -1113,7 +1113,8 @@ impl Binder<'_> {
                 .collect();
             options.writer.shredding = self.bind_shredding(&value, &variants)?;
         }
-        options.rotation = partition.rotation(&path, "parquet", file_size_bytes, row_groups_per_file, per_thread)?;
+        options.rotation =
+            partition.rotation(self, &path, "parquet", file_size_bytes, row_groups_per_file, per_thread)?;
         options.output = output.build(options.partitioning.is_some(), per_thread, ordered, None)?;
         options.output.column_types = output.column_types(&bound.names, &bound.types)?;
         options.writer.return_stats = options.output.return_stats;
