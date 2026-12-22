@@ -653,3 +653,4 @@ table	sql_tokenize		sql	VARCHAR
 scalar	pintaildb_format_sql	VARCHAR	sql	VARCHAR	false	CONSISTENT
 scalar	pintaildb_format_sql	VARCHAR	sql;config	VARCHAR;MAP(VARCHAR, VARCHAR)	false	CONSISTENT
 table	pintaildb_remote_block_cache					
+table	pintaildb_damaged_rows					

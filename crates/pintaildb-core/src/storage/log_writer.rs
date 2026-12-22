@@ -703,6 +703,7 @@ pub struct WriteAheadLog {
     encryption: Option<super::encryption::FileEncryption>,
     /// see [`Self::leave_room`]
     room: Option<usize>,
+    keep_part: bool,
 }
 
 impl std::fmt::Debug for WriteAheadLog {
@@ -834,7 +835,9 @@ impl WriteAheadLog {
         let result = crate::execution::profiler::time_metric("storage.write_to_wal_latency", || {
             if let Err(error) = self.write(&mut file, data) {
                 // a disk may take part of it before it is full: what came after that would be lost behind it
-                let _ = file.set_len(self.size);
+                if !std::mem::take(&mut self.keep_part) {
+                    let _ = file.set_len(self.size);
+                }
                 let _ = file.seek(std::io::SeekFrom::Start(self.size));
                 return Err(io_error(&wal, error));
             }
@@ -857,9 +860,11 @@ impl WriteAheadLog {
     }
 
     /// For tests: the log finds room for so many bytes more, and after the write that fails has all it wants again.
+    /// With `keep_part`, what that one wrote can't be taken back either.
     #[doc(hidden)]
-    pub fn leave_room(&mut self, bytes: usize) {
+    pub fn leave_room(&mut self, bytes: usize, keep_part: bool) {
         self.room = Some(bytes);
+        self.keep_part = keep_part;
     }
 
     /// Fails for what can't be logged. This comes first, as `log_rows` moves on what is durable of a

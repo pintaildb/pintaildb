@@ -4,25 +4,37 @@
 
 ### Changes that may need attention
 
-- **Confirmed changes could be lost after a failed write, in 0.1.4 and before:** if writing the log (`.wal`) failed
-  partway, for example on a full disk, and the program went on, later commits were confirmed but could be missing after
-  the database was opened again, or it could not be opened at all. See Fixes.
+- **Confirmed commits could be lost after a failed write to the log, in 0.1.4 and before:** if writing the log (`.wal`)
+  failed partway, for example on a full disk, and the program went on, later commits were reported as done but could be
+  missing after the database was opened again, or it did not open at all. Killing the process does not cause this. Now
+  the database takes no more statements after such a failure until it is opened again. See Attached databases and
+  storage.
 
-### Fixes
+### Attached databases and storage
 
-- A commit whose write to the log (`.wal`) fails now stops the database until it is opened (or detached and attached)
-  again, and the log is cut back to the last commit that was confirmed. Before, the database went on behind an entry that
-  was only partly written: commits after it were reported as done, but on opening the file again they were missing, or
-  the file did not open ("computed checksum ... does not match"). This needed a failed write, such as a full disk or a
-  file size limit; killing the process does not cause it. Found in 0.1.3 and 0.1.4.
-- After a checkpoint fails, nothing more is written to the file or its log, also not by connections that were waiting for
-  that checkpoint. Before, their commits could leave a database that did not open: "WAL checkpoint marker must be at the
-  end of the WAL", or "WAL file does not match the database file".
-- Files with commits behind the marker of a failed checkpoint in their log open now, with those commits. Only if that
-  checkpoint had got as far as the file's header and an `UPDATE` or `DELETE` follows is the file still refused, as its
-  rows can't be told for certain; nothing in it is changed then.
+- A commit whose write to the log (`.wal`) fails now stops the database until it is opened again (or detached and
+  attached; a server has to be restarted), and the log is cut back to the last confirmed commit. Before, the database
+  went on behind an entry that was only partly written, so that later commits were missing from the file when it was
+  opened again, or it did not open ("computed checksum ... does not match"). VERSIONS (phase 879).
+- After a checkpoint fails, nothing more goes to the file or its log, also not from connections that were waiting for
+  the checkpoint. Before, their commits could leave a database that did not open: "WAL checkpoint marker must be at the
+  end of the WAL" or "WAL file does not match the database file". This was seen only with the test setting
+  `debug_checkpoint_abort`, which stops a checkpoint as a crash would. Files left like that open now, with those
+  commits, unless the checkpoint had finished writing the file and an `UPDATE` or `DELETE` follows: such a file is still
+  refused, and not changed (phase 879).
 - Opening a database whose log is in two parts (`.wal` and `.wal.checkpoint`, as a crash during a checkpoint of DuckDB
-  leaves it) puts them together first, so that another crash can't make changes count twice.
+  leaves it) puts them together first. Before, a second crash at the wrong moment could have made changes count twice
+  (phase 879).
+- A database that can't be written while it is opened, as on a full disk with changes left in its log, says so when it
+  is changed, rather than that writing the file is not ported. It can be read as before (phase 879).
+- `pintaildb_damaged_rows()` and the `SKIP_DAMAGED_ROWS` option of `ATTACH` help with tables that a `CHECKPOINT` of
+  0.1.0 to 0.1.3 made unreadable ("Corrupt database file: block ... is past the end of the file", see 0.1.4). The
+  function lists the row groups with lost values, their row ids and the columns that are lost. The other columns of
+  those rows can still be read by naming them. `ATTACH 'old.db' AS old (READ_ONLY, SKIP_DAMAGED_ROWS)` leaves those row
+  groups out, so that `COPY FROM DATABASE old TO new` saves the rest, and gives the rows left out as its result, with
+  how many of them the write-ahead log changes. It also opens a file whose log has an `UPDATE` of such a table. The lost
+  values can't be recovered: they were not written to the file, or nothing in it says for certain where. The damaged
+  file stays as it is, and without the option reading the table is an error as before (phase 876).
 
 ## 0.1.4
 

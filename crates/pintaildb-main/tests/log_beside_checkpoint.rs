@@ -56,7 +56,8 @@ fn reopened(path: &Path, context: &str) -> Vec<usize> {
 /// that could not be read behind it.
 #[test]
 fn a_commit_the_disk_takes_part_of() {
-    for first in [true, false] {
+    // the part it took may stay, where taking it back fails too
+    for (first, keep_part) in [(true, false), (true, true), (false, false), (false, true)] {
         for room in [0, 1, 7, 8, 16, 20, 40, 100, 1000, 5000] {
             let path = file("part");
             let db = DatabaseInstance::open_file(&path, false).unwrap();
@@ -66,7 +67,7 @@ fn a_commit_the_disk_takes_part_of() {
                 // the commit that fails starts a log
                 run(&db, "CHECKPOINT");
             }
-            db.leave_room_in_log(room);
+            db.leave_room_in_log(room, keep_part);
             let mut connection = ClientContext::new(db.clone());
             assert!(
                 connection
@@ -85,12 +86,15 @@ fn a_commit_the_disk_takes_part_of() {
 /// The same of the marker that a checkpoint puts in the log.
 #[test]
 fn a_marker_the_disk_takes_part_of() {
-    for room in [0, 1, 8, 20, 30, 45] {
+    for (room, keep_part) in [0, 1, 8, 20, 30, 45]
+        .into_iter()
+        .flat_map(|room| [(room, false), (room, true)])
+    {
         let path = file("marker");
         let db = DatabaseInstance::open_file(&path, false).unwrap();
         run(&db, SETTINGS);
         run(&db, "CREATE TABLE t(i INTEGER); INSERT INTO t VALUES (1)");
-        db.leave_room_in_log(room);
+        db.leave_room_in_log(room, keep_part);
         let mut connection = ClientContext::new(db.clone());
         assert!(connection.query("CHECKPOINT").is_err(), "room for {room}");
         assert!(connection.query("INSERT INTO t VALUES (2)").is_err(), "room for {room}");
@@ -348,6 +352,41 @@ fn a_delete_behind_a_finished_marker_is_refused() {
     std::fs::write(&path, &p.before).unwrap();
     std::fs::write(with(&path, ".wal"), [&p.log[..], &p.marker, &p.next].concat()).unwrap();
     assert_eq!(reopened(&path, "unfinished"), [2]);
+}
+
+/// An attached database goes on once it is detached and attached again.
+#[test]
+fn attached_again_after_a_failed_write() {
+    let path = file("attached");
+    let db = DatabaseInstance::open_file(&path, false).unwrap();
+    run(
+        &db,
+        &format!("{SETTINGS}; CREATE TABLE t(i INTEGER); INSERT INTO t VALUES (1)"),
+    );
+    drop(db);
+    let attach = format!("ATTACH '{}' AS m", path.display());
+    let db = DatabaseInstance::new();
+    let mut connection = ClientContext::new(db.clone());
+    // its log can't be written as it is opened, as on a disk that is still full: it can be read
+    let wal = with(&path, ".wal");
+    let mut permissions = std::fs::metadata(&wal).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&wal, permissions.clone()).unwrap();
+    // (not so for who may write any file)
+    if std::fs::OpenOptions::new().write(true).open(&wal).is_err() {
+        connection.query(&attach).unwrap();
+        assert_eq!(connection.query("FROM m.t").unwrap().row_count(), 1);
+        let error = connection.query("INSERT INTO m.t VALUES (5)").err().unwrap();
+        assert!(error.message.contains("can only be read"), "{error}");
+        connection.query("DETACH m").unwrap();
+    }
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&wal, permissions).unwrap();
+    connection.query(&attach).unwrap();
+    connection.query("INSERT INTO m.t VALUES (2)").unwrap();
+    drop((connection, db));
+    assert_eq!(reopened(&path, "attached"), [1, 2]);
 }
 
 const KILLED: &str = "PINTAILDB_TEST_KILLED";

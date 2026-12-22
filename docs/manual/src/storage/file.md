@@ -151,7 +151,9 @@ groups straight into the database file rather than into the log. See
 If a commit can't be written to the log, for example because the disk is full, the statement fails and the database takes
 no more statements: "Database ... has been invalidated because writing its write-ahead log failed". The same happens
 after a checkpoint that failed. Everything confirmed before that is safe. Make room, then open the database again, or
-`DETACH` it and `ATTACH` it again if it was attached.
+`DETACH` it and `ATTACH` it again if it was attached. A [server](../interfaces/server.md) has to be restarted.
+
+If the disk is still full when the database is opened, it can only be read, and what is in the log stays there.
 
 ## Inspect a database
 
@@ -320,6 +322,54 @@ SELECT * FROM secret.notes;
 The cipher is AES in GCM mode by default; `ENCRYPTION_CIPHER 'CTR'` chooses CTR mode instead. Encryption needs
 a storage version of `v1.4.0` or later. The key is a string; keep it outside your scripts, since anyone who
 has it can read the file.
+
+## Rescue a damaged table
+
+In releases 0.1.0 to 0.1.3, a `CHECKPOINT` of one connection beside a large `INSERT` of another could, in rare cases,
+leave a table that can't be read once the file is opened again:
+
+```text,no-check
+Data Corruption Error: Corrupt database file: block 4611686018427387905 is past the end of the file, which has 3 blocks
+```
+
+Some values of that table are lost, and no option brings them back. The rest can be saved. Open the file read-only and
+list what is damaged:
+
+```sql,no-run
+ATTACH 'old.db' AS damaged (READ_ONLY);
+SELECT table_name, first_row_id, last_row_id, row_count, damaged_columns
+FROM pintaildb_damaged_rows('damaged');
+```
+
+There is a row for each damaged row group: its table (under the name it had at the last checkpoint), its row ids, how
+many rows it had at the last checkpoint, and the columns with lost values. Only this kind of damage is listed. A file
+damaged in another way, by a failing disk for example, can have none.
+
+With `SKIP_DAMAGED_ROWS`, the tables read as if those row groups were not there, so the rest can be copied to a new
+file. The option needs `READ_ONLY`, and the damaged file is not changed. The result of this `ATTACH` is the list of the
+rows left out, in the columns of `pintaildb_damaged_rows`; it is empty if nothing is damaged. A warning goes to the log
+as well:
+
+```sql,no-run
+ATTACH 'old.db' AS undamaged (READ_ONLY, SKIP_DAMAGED_ROWS);
+ATTACH 'new.db';
+COPY FROM DATABASE undamaged TO new;
+```
+
+If the write-ahead log beside the file has an `UPDATE` of the damaged table, already the first `ATTACH` fails with the
+error above. Use this option from the start then. What the log changes in the rows left out is not applied:
+`log_changes_left_out` counts the rows of each row group that the log deletes or updates.
+
+The rows left out may still have columns that can be read. Without the option, a query that names only those columns
+works, so they can be added with NULL for the lost ones. For a table `t` whose column `price` is lost in the rows with
+ids 614400 to 737279:
+
+```sql,no-run
+INSERT INTO new.t (id, day)
+SELECT id, day FROM damaged.t WHERE rowid BETWEEN 614400 AND 737279;
+```
+
+Then load the lost values again from where they came from, or from a backup.
 
 ## Several processes
 
