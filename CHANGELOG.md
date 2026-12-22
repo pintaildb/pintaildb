@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.1.5
+
+### Changes that may need attention
+
+- **Tables could be lost, in 0.1.0 to 0.1.4,** when several connections of one process attached and detached the same
+  database file at the same time, mostly without an error. Programs that do so should update. See Fixes.
+- **Breaking:** a process can no longer open a database file that it has open already, unless both only read it. See
+  Breaking changes.
+
 ### Breaking changes
 
 - Opening a database file that the same process has open already is an error now, unless both only read it. Before, it gave
