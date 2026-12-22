@@ -44,6 +44,10 @@
 - Date functions such as `hour`, `date_part`, `date_trunc`, `date_diff` and `strftime`, and adding an INTERVAL, gave wrong
   results or an error for `infinity` and `-infinity` of the types TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS. They now
   give NULL or keep the infinity, as for TIMESTAMP ([#3](https://github.com/pintaildb/pintaildb/pull/3)).
+- `time_bucket`, and `range` and `generate_series` with an INTERVAL, take TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS too, and
+  give TIMESTAMPs. Before, they failed ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
+- `date_trunc` of a TIMESTAMP_NS rounds to microseconds first, as in DuckDB: a value less than half a microsecond before
+  midnight now truncates to the next day ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
 
 ### Performance
 
