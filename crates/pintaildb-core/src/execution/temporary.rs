@@ -825,8 +825,9 @@ pub fn with_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Runs `f` with `mode` as the `gpu` of this thread's [`current`], as [`with_threads`] does with the threads.
-pub fn with_gpu<T>(mode: GpuMode, f: impl FnOnce() -> T) -> T {
+/// Runs `f` with `mode` as the `gpu` of this thread's [`current`], and `threads` threads, as [`with_threads`]: how many the
+/// CPU has tells whether the GPU is faster.
+pub fn with_gpu<T>(mode: GpuMode, threads: usize, f: impl FnOnce() -> T) -> T {
     struct Restore(Arc<QueryMemory>, GpuMode);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -836,7 +837,7 @@ pub fn with_gpu<T>(mode: GpuMode, f: impl FnOnce() -> T) -> T {
     let memory = current();
     let _restore = Restore(Arc::clone(&memory), memory.gpu());
     memory.set_gpu(mode);
-    f()
+    with_threads(threads, f)
 }
 
 /// Chunks written one after another to a temporary file, and read back in that order.

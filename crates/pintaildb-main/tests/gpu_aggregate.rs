@@ -258,6 +258,33 @@ fn auto_picks_the_gpu_where_it_is_faster() {
     assert!(analyzed.contains("GPU Time"), "{analyzed}");
     // another constant is the same kernel
     assert!(planned(&mut context, &sql.replace("4000", "3999")));
+    // which a CPU of many threads is faster with depends on how many rows a filter leaves, and one of few threads is slower
+    for (sql, few_threads, many_threads) in [
+        ("SELECT v, sum(d) FROM big GROUP BY v", true, false),
+        ("SELECT v, sum(d) FROM big WHERE n < 270 GROUP BY v", true, true),
+        (
+            "SELECT v, sum(d) FROM big WHERE s <> 'a' AND n < 800 GROUP BY v",
+            true,
+            false,
+        ),
+        ("SELECT v, sum(d) FROM big WHERE s = 'a' GROUP BY v", true, true),
+        ("SELECT s, sum(v) FROM small GROUP BY s", true, false),
+    ] {
+        context.query("SET threads = 1").unwrap();
+        let mut tries = 0;
+        while planned(&mut context, sql) != few_threads {
+            tries += 1;
+            assert!(tries < 1000, "the kernel is never ready: {sql}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // that kernel is the one for this too
+        context.query("SET threads = 8").unwrap();
+        assert_eq!(planned(&mut context, sql), many_threads, "{sql}");
+        let auto = rows(&mut context, sql);
+        gpu(&mut context, "off");
+        assert_eq!(auto, rows(&mut context, sql), "{sql}");
+        context.query("RESET gpu").unwrap();
+    }
     // groups for a table that all batches share, whose kernel is ready some time after too
     // and for a hash table; the last one's groups are nearly as many as the rows, which is the CPU's after all
     for (many, stays) in [
@@ -288,6 +315,17 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         assert!(rows(&mut context, many) == on_gpu);
         gpu(&mut context, "auto");
     }
+    // the same of the rows a filter leaves, which is known only when the scan is done: the next one is the CPU's
+    let many = "SELECT count(*), sum(x) FROM (SELECT i, v, sum(d) AS x FROM big WHERE n < 450 GROUP BY i, v)";
+    let mut tries = 0;
+    while !planned(&mut context, many) {
+        tries += 1;
+        assert!(tries < 1000, "the kernel is never ready");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let on_gpu = rows(&mut context, many);
+    assert!(!planned(&mut context, many));
+    assert_eq!(rows(&mut context, many), on_gpu);
     // these stay on the CPU however often they run: few rows, few rows the zone maps leave, strings of too many
     // values for their dictionary, and one integer column of few values
     for sql in [

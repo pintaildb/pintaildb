@@ -7322,9 +7322,10 @@ impl ClientContext {
                 logical_optimized = explain::cost_model_node(&choice, logical_optimized);
             }
         }
-        let physical_plan = pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), || {
-            pintaildb_core::execution::create_prepared_plan(plan)
-        });
+        let physical_plan =
+            pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
+                pintaildb_core::execution::create_prepared_plan(plan)
+            });
         let physical = explain::physical_tree(physical_plan.as_ref(), Some(&optimized), Some(&estimate), analyze);
         Ok(([logical, logical_optimized, physical], names, types))
     }
@@ -8557,7 +8558,7 @@ impl ClientContext {
             plan
         };
         let creating = profiling.map(|_| std::time::Instant::now());
-        let plan = pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), || {
+        let plan = pintaildb_core::execution::temporary::with_gpu(self.gpu_mode(), self.thread_count(), || {
             pintaildb_core::execution::exchange::workers::with_workers(workers, self.thread_count(), || {
                 create_plan(plan)
             })

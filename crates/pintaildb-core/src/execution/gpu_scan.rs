@@ -77,13 +77,26 @@ const MORSEL_GROUPS: usize = 1 << 16;
 const MAX_ENTRIES: usize = 256;
 /// The most bits of a code of such a dictionary.
 const CODE_BITS: u32 = MAX_ENTRIES.ilog2() + 1;
-/// `gpu = 'auto'`: the fewest rows worth the GPU, how many row groups are looked at to tell whether it can read them, and
-/// of how many of their columns the CPU may have to decode one.
+/// `gpu = 'auto'`: the fewest rows worth the GPU, and where the CPU takes long for few rows, as it has few threads or many
+/// groups (§12.21).
 const AUTO_MIN_ROWS: usize = 4_000_000;
-/// And where groups are too many for a threadgroup, the fewest of one column; where they go into a hash table, the most sums
-/// of a group (§12.18).
+const AUTO_MIN_SLOW_ROWS: usize = 1_000_000;
+/// With so many threads or fewer, the GPU is faster however many groups there are, and rows a filter leaves.
+const AUTO_FEW_THREADS: usize = 2;
+/// With more, where groups are too many for a threadgroup, the fewest of one column; where they go into a hash table, the
+/// most sums of a group.
 const AUTO_MIN_GROUPS: usize = 1 << 17;
 const AUTO_MAX_HASHED_SUMS: usize = 2;
+/// Fewer groups than that are the GPU's too if a filter leaves no more than this share of the rows; and the share for a CPU of
+/// many threads, with groups that its caches hold.
+const AUTO_MAX_PASSING: f64 = 0.75;
+const AUTO_MAX_PASSING_CACHED: f64 = 0.4;
+const AUTO_CACHED_GROUPS: usize = 1 << 15;
+const AUTO_MANY_THREADS: usize = 5;
+/// The least share of the rows a filter leaves for the sample to say how many those are.
+const AUTO_MIN_PASSING_TOLD: f64 = 0.1;
+/// How many row groups are looked at to tell whether the GPU can read them, and of how many of their columns the CPU may have
+/// to decode one.
 const SAMPLE_GROUPS: usize = 8;
 /// Of each of those, the rows the filter is tried on.
 const SAMPLE_ROWS: usize = 512;
@@ -218,6 +231,8 @@ struct Start {
     /// the values of string groups met so far, per input
     entries: Vec<Entries>,
     shape: Shape,
+    /// the share of the rows that the filter leaves, as far as it is known; otherwise all
+    passing: f64,
 }
 
 /// What a few of the row groups tell of a scan.
@@ -225,8 +240,6 @@ struct Sample {
     start: Start,
     /// where their blocks are
     place: ColumnPlace,
-    /// the share of their rows that the filter leaves, if it could be tried
-    passing: Option<f64>,
 }
 
 /// Rows a filter was tried on.
@@ -1422,22 +1435,25 @@ impl Scan {
         if !cfg!(target_os = "macos") {
             return None;
         }
-        if GPU_FAILED.load(Ordering::Relaxed) || self.table.row_count() < AUTO_MIN_ROWS {
+        if GPU_FAILED.load(Ordering::Relaxed) || self.table.row_count() < AUTO_MIN_SLOW_ROWS {
             return None;
         }
         let source = self.table.source()?;
         let groups = self.groups(&*source);
-        if groups.iter().map(|&g| source.group_rows(g)).sum::<usize>() < AUTO_MIN_ROWS {
+        let rows = groups.iter().map(|&g| source.group_rows(g)).sum::<usize>();
+        let few_threads = temporary::current().threads() <= AUTO_FEW_THREADS;
+        if rows < AUTO_MIN_SLOW_ROWS || (rows < AUTO_MIN_ROWS && !few_threads && !self.has_many_groups()) {
             return None;
         }
         // an error is the query's to find
-        let Sample { start, place, passing } = self.sample(&*source, &groups).ok()??;
+        let Sample { start, place } = self.sample(&*source, &groups).ok()??;
         let faster = match start.shape.hashed {
             // the CPU has a hash table to fill too, and adds more to a group it found for less
             Some(_) => {
-                self.query.sums.len() <= AUTO_MAX_HASHED_SUMS && !MOSTLY_GROUPS_BY.lock().contains(&self.keys_hash())
+                (few_threads || self.query.sums.len() <= AUTO_MAX_HASHED_SUMS)
+                    && !MOSTLY_GROUPS_BY.lock().contains(&self.keys_hash(start.passing))
             }
-            None => !start.shape.shared || self.shared_is_faster(start.shape.groups()),
+            None => !start.shape.shared || self.shared_is_faster(start.shape.groups(), start.passing),
         };
         if !faster {
             return None;
@@ -1453,22 +1469,40 @@ impl Scan {
         }
     }
 
-    /// Whether the GPU is expected to be faster with a [`GroupTable`] of `groups` groups (§12.18). The CPU's threads do well
-    /// with one integer column of few values, and about as well where the table has few rows a group.
-    fn shared_is_faster(&self, groups: usize) -> bool {
+    /// Whether its keys alone tell of many groups: strings are not known yet.
+    fn has_many_groups(&self) -> bool {
+        let dims = self.dims(&self.start().entries).into_iter();
+        dims.fold(1u64, u64::saturating_mul) >= AUTO_MIN_GROUPS as u64
+    }
+
+    /// Whether the GPU is expected to be faster with a [`GroupTable`] of `groups` groups, where the filter leaves `passing` of
+    /// the rows (§12.21). The CPU's threads do well with all rows by one integer column of few values, and about as well where
+    /// the table has few rows a group.
+    fn shared_is_faster(&self, groups: usize, passing: f64) -> bool {
+        let threads = temporary::current().threads();
+        let most = if threads >= AUTO_MANY_THREADS && groups < AUTO_CACHED_GROUPS {
+            AUTO_MAX_PASSING_CACHED
+        } else {
+            AUTO_MAX_PASSING
+        };
         // which it has to compute where it is of a time
         let computed = |key: &Program| key.0.iter().any(|op| matches!(op, Op::DivBy(_) | Op::Month));
-        (self.keys.len() > 1 || groups >= AUTO_MIN_GROUPS || self.query.keys.iter().any(computed))
+        (threads <= AUTO_FEW_THREADS
+            || passing <= most
+            || self.keys.len() > 1
+            || groups >= AUTO_MIN_GROUPS
+            || self.query.keys.iter().any(computed))
             && groups <= self.table.row_count() / 2
     }
 
-    /// Tells what the scan groups by: a table as long as it is, and columns. Two that are the same only make the slower plan
-    /// more likely.
-    fn keys_hash(&self) -> u64 {
+    /// Tells what the scan groups by: a table as long as it is, columns, and about how many of the rows. Two that are the same
+    /// only make the slower plan more likely.
+    fn keys_hash(&self, passing: f64) -> u64 {
         let mut hasher = DefaultHasher::new();
         let columns: Vec<usize> = self.inputs.iter().map(|input| input.column).collect();
         (&self.table.name, self.table.row_count(), columns).hash(&mut hasher);
         self.query.keys.hash(&mut hasher);
+        ((passing * 10.0).round() as u8).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -1478,7 +1512,7 @@ impl Scan {
         let mut start = self.start();
         let mut tried = Tried::default();
         let filter = self.query.filter.as_ref();
-        let reads = |c: usize| filter.is_some_and(|f| f.0.iter().any(|op| *op == Op::Column(c as u8)));
+        let reads = |c: usize| filter.is_some_and(|f| f.0.contains(&Op::Column(c as u8)));
         let mut place = ColumnPlace::Memory;
         let sampled = SAMPLE_GROUPS.min(groups.len());
         let mut unreadable = 0;
@@ -1534,8 +1568,8 @@ impl Scan {
             }
         }
         self.lay_out(&start.entries, &mut start.shape);
-        let passing = if filter.is_some() { tried.passing() } else { Some(1.0) };
-        Ok(fits(&self.query, start.shape.groups(), self.table.row_count()).then_some(Sample { start, place, passing }))
+        start.passing = tried.passing().unwrap_or(1.0);
+        Ok(fits(&self.query, start.shape.groups(), self.table.row_count()).then_some(Sample { start, place }))
     }
 
     /// Opens the GPU and compiles the kernel for batches of `shape` on a thread of its own, one at a time.
@@ -1694,6 +1728,7 @@ impl Scan {
         Start {
             entries: vec![Entries::default(); self.inputs.len()],
             shape: Shape::new(self.inputs.len()),
+            passing: 1.0,
         }
     }
 
@@ -1988,10 +2023,14 @@ impl Filling {
         Ok(())
     }
 
-    /// Whether most rows are groups of their own, as far as the second batch tells (in the first, they are with any large
-    /// number of groups). Then the CPU is about as fast: the groups are the work, and reading them out takes it either way.
-    fn mostly_groups(&self) -> bool {
-        self.places > 0 && self.rows >= STANDARD_VECTOR_SIZE * 60 * BATCH_GROUPS && self.groups >= self.rows / 10 * 9
+    /// Whether most rows, of which a filter leaves `passing`, are groups of their own, as far as the second batch tells (in
+    /// the first, they are with any large number of groups). Then the CPU is about as fast: the groups are the work, and
+    /// reading them out takes it either way.
+    fn mostly_groups(&self, passing: f64) -> bool {
+        self.places > 0
+            && self.rows >= STANDARD_VECTOR_SIZE * 60 * BATCH_GROUPS
+            && passing >= AUTO_MIN_PASSING_TOLD
+            && self.groups as f64 >= self.rows as f64 * passing * 0.9
     }
 }
 
@@ -2096,12 +2135,7 @@ impl GpuScanPlan {
             {
                 progress.finish(scan, done)?;
             }
-            if self.auto && progress.table.as_ref().is_some_and(Filling::mostly_groups) {
-                let mut met = MOSTLY_GROUPS_BY.lock();
-                if met.len() >= MAX_REMEMBERED {
-                    met.clear();
-                }
-                met.insert(scan.keys_hash());
+            if self.met_mostly_groups(&progress) {
                 return Err(Stop::Unfit(MOSTLY_GROUPS));
             }
             if progress.table.as_ref().is_some_and(|table| !table.has_room(rows)) {
@@ -2124,6 +2158,8 @@ impl GpuScanPlan {
         for done in pending {
             progress.finish(scan, done)?;
         }
+        // too late for this query, but not for the next
+        self.met_mostly_groups(&progress);
         let Progress {
             totals,
             table,
@@ -2144,6 +2180,21 @@ impl GpuScanPlan {
             _held: held,
         };
         Ok((Output::Groups(Box::new(groups)), batches, seconds))
+    }
+
+    /// Whether `gpu = 'auto'` left the query to the GPU though most of its rows are groups of their own, which is remembered.
+    fn met_mostly_groups(&self, progress: &Progress) -> bool {
+        let passing = self.start.passing;
+        let table = progress.table.as_ref();
+        if !self.auto || !table.is_some_and(|table| table.mostly_groups(passing)) {
+            return false;
+        }
+        let mut met = MOSTLY_GROUPS_BY.lock();
+        if met.len() >= MAX_REMEMBERED {
+            met.clear();
+        }
+        met.insert(self.scan.keys_hash(passing));
+        true
     }
 
     /// A table for all batches of `shape`, and what it holds of the query's memory. A hash table has `1 << places` places.

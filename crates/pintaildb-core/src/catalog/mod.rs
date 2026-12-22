@@ -283,9 +283,9 @@ impl PackedColumn {
             let first = place * at.bits as usize;
             let last = first + at.bits as usize;
             // up to 64 bits from any bit on are in 9 bytes
-            let bytes = (first / 8..last.div_ceil(8)).enumerate();
-            let bits = bytes.fold(Some(0u128), |bits, (i, b)| {
-                Some(bits? | u128::from(byte(at.byte + b)?) << (8 * i))
+            let mut bytes = (first / 8..last.div_ceil(8)).enumerate();
+            let bits = bytes.try_fold(0u128, |bits, (i, b)| {
+                Some(bits | u128::from(byte(at.byte + b)?) << (8 * i))
             })?;
             Some((bits >> (first % 8)) as u64 & u64::MAX.checked_shr(64 - at.bits).unwrap_or(0))
         };
