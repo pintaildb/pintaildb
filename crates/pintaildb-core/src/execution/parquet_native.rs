@@ -1696,14 +1696,14 @@ pub(super) struct NativeFilter {
     pub column: usize,
     pub exprs: Vec<crate::planner::expression::BoundExpr>,
     pub at: usize,
-    pub cast: Option<SharedCast>,
+    pub shared: Option<SharedValue>,
 }
 
-/// A cast of the column of a filter (at 0) that its expressions read at 1, made once for them all, and for the pushed
-/// field of the scan it is, if it is one.
+/// A value of the column of a filter (at 0) that its expressions read at 1, a cast or a function of it, made once for
+/// them all, and for the pushed field of the scan it is, if it is one.
 #[derive(Debug, Clone)]
-pub(super) struct SharedCast {
-    pub cast: crate::planner::expression::BoundExpr,
+pub(super) struct SharedValue {
+    pub value: crate::planner::expression::BoundExpr,
     pub field: Option<usize>,
 }
 
@@ -2149,15 +2149,15 @@ impl NativeReader {
             let mut chunk = DataChunk::from_columns(vec![part.clone()], rows_of.len());
             let mut failed = false;
             for expr in &filter.exprs {
-                if let Some(shared) = &filter.cast
+                if let Some(shared) = &filter.shared
                     && chunk.column_count() == 1
                     && reads_column(expr, 1)
                 {
-                    let Ok(cast) = crate::execution::expression_executor::execute(&shared.cast, &chunk) else {
+                    let Ok(value) = crate::execution::expression_executor::execute(&shared.value, &chunk) else {
                         failed = true;
                         break;
                     };
-                    chunk = DataChunk::from_columns(vec![chunk.column(0).clone(), cast], chunk.len());
+                    chunk = DataChunk::from_columns(vec![chunk.column(0).clone(), value], chunk.len());
                 }
                 // a filter that fails is left to the scan, which runs it again and says why
                 let Ok((sel, matched)) = crate::execution::expression_executor::select(expr, &chunk) else {
@@ -2181,7 +2181,7 @@ impl NativeReader {
                 emptied_by = Some(filter.at);
             }
             keep = (rows_of.len() < rows).then_some(rows_of);
-            if let Some(field) = filter.cast.as_ref().and_then(|shared| shared.field)
+            if let Some(field) = filter.shared.as_ref().and_then(|shared| shared.field)
                 && chunk.column_count() > 1
             {
                 made.push((field, chunk.column(1).clone(), keep.clone()));

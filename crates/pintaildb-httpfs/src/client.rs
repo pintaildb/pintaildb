@@ -517,7 +517,7 @@ async fn connect(target: &Target, params: &HttpParams) -> Result<Sender, Request
         Some(proxy) => (proxy.host.as_str(), proxy.port),
         None => (target.host.as_str(), target.port),
     };
-    let mut tcp = tokio::net::TcpStream::connect((host, port))
+    let mut tcp = crate::connect::connect(host, port)
         .await
         .map_err(|error| RequestError(format!("Could not establish connection ({error})")))?;
     let _ = tcp.set_nodelay(true);

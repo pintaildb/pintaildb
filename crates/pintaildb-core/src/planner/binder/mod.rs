@@ -837,8 +837,11 @@ pub struct SessionValues {
     /// the client's replacement scans, the connection's and then the database's: what to read for a table name the
     /// catalog does not have
     pub replacement_scans: Vec<ReplacementScan>,
-    /// `DatabaseManager::IsAttachedDatabaseFile`: the files of the attached databases
-    pub database_files: Box<dyn Fn() -> Vec<std::path::PathBuf> + Send + Sync>,
+    /// `DatabaseManager::IsAttachedDatabaseFile`: for a database file that the process has open, or one of its logs,
+    /// whose it is, as the end of an error message
+    pub database_file_owner: DatabaseFileLookup<String>,
+    /// a database file in the folder, or below it, that the process has open
+    pub open_database_below: DatabaseFileLookup<std::path::PathBuf>,
     /// the catalog of an attached database by name (`Catalog::GetCatalogEntry`), committed state
     pub attached_catalog: AttachedCatalogLookup,
     /// `pintaildb_prepared_statements()`: the connection's prepared statements
@@ -866,6 +869,9 @@ pub struct PreparedStatementRow {
     /// the types of its result, where it has a plan to run (`physical_plan`), or `[BIGINT]` of what changes rows
     pub result_types: Option<Vec<String>>,
 }
+
+/// [`SessionValues::database_file_owner`] and [`SessionValues::open_database_below`].
+pub type DatabaseFileLookup<T> = Box<dyn Fn(&std::path::Path) -> Option<T> + Send + Sync>;
 
 /// [`SessionValues::attached_catalog`].
 pub type AttachedCatalogLookup = Box<dyn Fn(&str) -> Option<Arc<crate::catalog::Catalog>> + Send + Sync>;

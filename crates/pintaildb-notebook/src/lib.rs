@@ -358,7 +358,8 @@ impl App {
 /// Opens the database at `path`, or one in memory.
 fn open_database(path: Option<&FilePath>, read_only: bool) -> pintaildb::Result<Database> {
     match path {
-        Some(path) => Database::open(path, read_only),
+        // (a Python program may have the file open already: the notebook then runs on that database)
+        Some(path) => Database::open_shared(path, read_only),
         None => Database::open_in_memory(),
     }
 }

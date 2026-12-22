@@ -8,6 +8,7 @@
 use super::binder::bind_scalar_function;
 use super::bit_functions::strict_rows;
 use super::nested::bound_function;
+use super::strftime::{Stamp, format_one, format_rows};
 use super::strptime::{ParseError, Spec, StrpFormat, format_error};
 use super::{BuiltinFunctions, ScalarCallback, ScalarFunction, ScalarFunctionSet};
 use crate::execution::expression_executor::evaluate_scalar;
@@ -17,7 +18,7 @@ use pintaildb_common::types::{
     MICROS_PER_SEC, NativeType, Time, TimeTz, Timestamp,
 };
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, executor};
 
 fn out_of_range(message: impl Into<String>) -> Error {
@@ -35,6 +36,18 @@ enum Moment {
     Timestamp(i64),
     Time(i64),
     Interval(Interval),
+}
+
+/// The microseconds of a timestamp of type `id`, stored as `raw` in the unit of that type; `None` for an infinity, which
+/// every one of these types stores as the same two numbers.
+#[inline(always)]
+fn finite_micros(id: LogicalTypeId, raw: i64) -> Option<i64> {
+    Timestamp(raw).is_finite().then(|| match id {
+        LogicalTypeId::TimestampSec => raw.saturating_mul(MICROS_PER_SEC),
+        LogicalTypeId::TimestampMs => raw.saturating_mul(1000),
+        LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => raw.div_euclid(1000),
+        _ => raw,
+    })
 }
 
 fn moment(value: &Value) -> Option<Moment> {
@@ -56,24 +69,7 @@ fn moment(value: &Value) -> Option<Moment> {
             };
             Moment::Interval(*interval)
         }
-        LogicalTypeId::TimestampSec
-        | LogicalTypeId::TimestampMs
-        | LogicalTypeId::TimestampNs
-        | LogicalTypeId::TimestampTzNs => {
-            let raw = int? as i64;
-            Moment::Timestamp(match value.logical_type().id() {
-                LogicalTypeId::TimestampSec => raw.saturating_mul(MICROS_PER_SEC),
-                LogicalTypeId::TimestampMs => raw.saturating_mul(1000),
-                _ => raw.div_euclid(1000),
-            })
-        }
-        _ => {
-            let micros = int? as i64;
-            if !Timestamp(micros).is_finite() {
-                return None;
-            }
-            Moment::Timestamp(micros)
-        }
+        id => Moment::Timestamp(finite_micros(id, int? as i64)?),
     })
 }
 
@@ -89,17 +85,17 @@ fn split(moment: Moment) -> Option<(i32, i64)> {
     }
 }
 
-fn weekday_from_sunday(days: i32) -> i32 {
+pub(super) fn weekday_from_sunday(days: i32) -> i32 {
     (i64::from(days) + 4).rem_euclid(7) as i32
 }
 
-fn weekday_from_monday(days: i32) -> i32 {
+pub(super) fn weekday_from_monday(days: i32) -> i32 {
     (i64::from(days) + 3).rem_euclid(7) as i32
 }
 
 /// The days of January 1st, which can lie before the first date there is: dates repeat every
 /// 400 years.
-fn first_of_year(year: i32) -> i32 {
+pub(super) fn first_of_year(year: i32) -> i32 {
     match Date::from_ymd(year, 1, 1) {
         Some(date) => date.0,
         None if year < 0 => Date::from_ymd(year + 400, 1, 1).expect("in range").0 - 146_097,
@@ -108,7 +104,7 @@ fn first_of_year(year: i32) -> i32 {
 }
 
 /// The ISO year and week.
-fn iso_week(days: i32) -> (i32, i32) {
+pub(super) fn iso_week(days: i32) -> (i32, i32) {
     let thursday = days - weekday_from_monday(days) + 3;
     let (year, _, _) = Date(thursday).to_ymd();
     (year, (thursday - first_of_year(year)) / 7 + 1)
@@ -941,12 +937,17 @@ part_function!(timezone_minute, TimezoneMinute);
 part_function!(epoch, Epoch);
 part_function!(julian, JulianDay);
 
+/// The microseconds since the epoch of a date or a timestamp.
 fn micros_of(moment: Moment) -> Option<i64> {
-    split(moment).map(|(days, time)| i64::from(days) * MICROS_PER_DAY + time)
+    match moment {
+        // as they are: the start of the first day there is, is out of range
+        Moment::Timestamp(micros) => Some(micros),
+        other => split(other).map(|(days, time)| i64::from(days) * MICROS_PER_DAY + time),
+    }
 }
 
 /// `epoch_ms`, `epoch_us` and `epoch_ns` of a DATE or a timestamp: `scale` is 1, 1000 or 1,000,000 units a millisecond.
-/// NULL for an infinite DATE or timestamp in microseconds; the other precisions scale theirs like any value.
+/// NULL for an infinite one.
 fn epoch_scaled(args: &DataChunk, result: &mut Vector, scale: i64) -> Result<()> {
     let (input, count) = (args.column(0), args.len());
     let id = input.logical_type().id();
@@ -967,21 +968,22 @@ fn epoch_scaled(args: &DataChunk, result: &mut Vector, scale: i64) -> Result<()>
             }
         });
     }
-    let nanos = matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs);
     // a TIMESTAMP_NS keeps its nanoseconds
-    if nanos && scale == 1_000_000 {
+    if scale == 1_000_000 && matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs) {
         executor::unary_nullable::<i64, i64>(input, result, count, |raw| Timestamp(raw).is_finite().then_some(raw));
         return Ok(());
     }
+    // a loop of its own for each type
+    macro_rules! scaled {
+        ($id:expr) => {
+            micros_scaled(input, result, count, scale, |raw| finite_micros($id, raw))
+        };
+    }
     match id {
-        LogicalTypeId::TimestampSec => micros_scaled(input, result, count, scale, |raw| {
-            Some(raw.saturating_mul(MICROS_PER_SEC))
-        }),
-        LogicalTypeId::TimestampMs => micros_scaled(input, result, count, scale, |raw| Some(raw.saturating_mul(1000))),
-        _ if nanos => micros_scaled(input, result, count, scale, |raw| Some(raw.div_euclid(1000))),
-        _ => micros_scaled(input, result, count, scale, |raw| {
-            Timestamp(raw).is_finite().then_some(raw)
-        }),
+        LogicalTypeId::TimestampSec => scaled!(LogicalTypeId::TimestampSec),
+        LogicalTypeId::TimestampMs => scaled!(LogicalTypeId::TimestampMs),
+        LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => scaled!(LogicalTypeId::TimestampNs),
+        _ => scaled!(LogicalTypeId::Timestamp),
     }
 }
 
@@ -1110,7 +1112,11 @@ fn nanosecond(args: &DataChunk, result: &mut Vector) -> Result<()> {
             LogicalTypeId::TimeNs | LogicalTypeId::TimestampNs
         ) && let Some(nanos) = row[0].as_i128()
         {
-            return Ok(Value::bigint(nanos.rem_euclid(60_000_000_000) as i64));
+            // an infinite TIMESTAMP_NS has no parts; a TIME_NS is never infinite
+            return Ok(match moment(&row[0]) {
+                Some(_) => Value::bigint(nanos.rem_euclid(60_000_000_000) as i64),
+                None => Value::null(LogicalType::BIGINT),
+            });
         }
         Ok(match moment(&row[0]) {
             Some(m) => match part_of(DatePart::Microseconds, m)? {
@@ -1356,11 +1362,12 @@ fn date_trunc(args: &DataChunk, result: &mut Vector) -> Result<()> {
             Some(m) => micros_of(m).expect("a date or a timestamp"),
             None => {
                 let raw = row[1].as_i128().unwrap_or(0);
-                return Ok(Value::timestamp(if raw > 0 {
+                let infinity = if raw > 0 {
                     Timestamp::INFINITY
                 } else {
                     Timestamp::NINFINITY
-                }));
+                };
+                return Value::new(ty.clone(), ValueData::Int64(infinity.0));
             }
         };
         let truncated = truncate(part, micros)?;
@@ -2190,7 +2197,11 @@ fn shift_moments_by(
                 1000
             };
             executor::binary_fallible(moments, intervals, result, count, |ticks: i64, interval: Interval| {
-                add_interval(ticks.saturating_mul(scale), by(interval)?).map(Some)
+                let interval = by(interval)?;
+                if !Timestamp(ticks).is_finite() {
+                    return Ok(Some(ticks));
+                }
+                add_interval(ticks.saturating_mul(scale), interval).map(Some)
             })
         }
         _ => executor::binary_fallible(moments, intervals, result, count, |micros: i64, interval: Interval| {
@@ -2586,101 +2597,12 @@ pub(crate) fn strftime_in_zone(
     nanos: i64,
     zone: Option<(i32, &str)>,
 ) -> Result<String> {
-    let zoned = zone.is_some();
-    let (year, month, day) = Date(days).to_ymd();
-    let hour = time / MICROS_PER_HOUR;
-    let minute = (time / MICROS_PER_MINUTE) % 60;
-    let second = (time / MICROS_PER_SEC) % 60;
-    let fraction = time % MICROS_PER_SEC;
-    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
-    let doy = days - first_of_year(year) + 1;
-    let sunday_week = (doy + 6 - weekday_from_sunday(days)) / 7;
-    let monday_week = (doy + 6 - weekday_from_monday(days)) / 7;
-    let (iso_year, iso) = iso_week(days);
-    let mut out = String::new();
-    let mut chars = format.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        let padded = chars.peek() != Some(&'-');
-        if !padded {
-            chars.next();
-        }
-        let Some(specifier) = chars.next() else {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("Failed to parse format specifier {format}: Trailing format character %"),
-            ));
-        };
-        let pad = |value: i64, width: usize| {
-            if padded {
-                format!("{value:0width$}")
-            } else {
-                value.to_string()
-            }
-        };
-        match specifier {
-            'a' => out += &DAY_NAMES[weekday_from_sunday(days) as usize][..3],
-            'A' => out += DAY_NAMES[weekday_from_sunday(days) as usize],
-            'b' | 'h' => out += &MONTH_NAMES[month as usize - 1][..3],
-            'B' => out += MONTH_NAMES[month as usize - 1],
-            'c' => out += &strftime_text("%Y-%m-%d %H:%M:%S", days, time, zoned)?,
-            'x' => out += &strftime_text("%Y-%m-%d", days, time, zoned)?,
-            'X' => out += &strftime_text("%H:%M:%S", days, time, zoned)?,
-            'd' => out += &pad(i64::from(day), 2),
-            'e' => out += &format!("{day:2}"),
-            'f' => out += &format!("{fraction:06}"),
-            'g' => out += &format!("{:03}", fraction / 1000),
-            'n' => out += &format!("{:09}", fraction * 1000 + nanos),
-            'H' => out += &pad(hour, 2),
-            'I' => out += &pad(hour12, 2),
-            'j' => out += &pad(i64::from(doy), 3),
-            'm' => out += &pad(i64::from(month), 2),
-            'M' => out += &pad(minute, 2),
-            'p' => out += if hour < 12 { "AM" } else { "PM" },
-            'S' => out += &pad(second, 2),
-            'u' => out += &(weekday_from_monday(days) + 1).to_string(),
-            'w' => out += &weekday_from_sunday(days).to_string(),
-            'U' => out += &pad(i64::from(sunday_week), 2),
-            'W' => out += &pad(i64::from(monday_week), 2),
-            'V' => out += &pad(i64::from(iso), 2),
-            'G' if (0..=9999).contains(&iso_year) => out += &format!("{iso_year:04}"),
-            'G' => out += &iso_year.to_string(),
-            // `AbsValue(year) % 100`
-            'y' => out += &pad(i64::from(year.unsigned_abs() % 100), 2),
-            'Y' if year < 0 => out += &year.to_string(),
-            'Y' => out += &format!("{year:04}"),
-            'z' => {
-                let offset = zone.map_or(0, |(offset, _)| offset);
-                out.push(if offset < 0 { '-' } else { '+' });
-                let offset = offset.unsigned_abs();
-                let (hh, mm, ss) = (offset / 3600, offset % 3600 / 60, offset % 60);
-                out += &format!("{hh:02}");
-                if mm != 0 || ss != 0 {
-                    out += &format!(":{mm:02}");
-                }
-                if ss != 0 {
-                    out += &format!(":{ss:02}");
-                }
-            }
-            'Z' => out += zone.map_or("", |(_, name)| name),
-            '%' => out.push('%'),
-            other => {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "Failed to parse format specifier {format}: Unrecognized format for strftime/strptime: %{other}"
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(out)
+    let (offset, name) = zone.unwrap_or((0, ""));
+    format_one(format, days, time, nanos, offset, name)
 }
 
-fn strftime(args: &DataChunk, result: &mut Vector) -> Result<()> {
+pub(super) fn strftime(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    // both orders of the arguments are spelled the same
     let (value, format) = if args.columns()[0].logical_type().id() == LogicalTypeId::Varchar {
         (&args.columns()[1], &args.columns()[0])
     } else {
@@ -2689,33 +2611,41 @@ fn strftime(args: &DataChunk, result: &mut Vector) -> Result<()> {
     if let Some(zone) = icu_zone(value.logical_type()) {
         return super::icu::functions::strftime(&zone, value, format, result, args.len());
     }
-    strict_rows(args, result, |row| {
-        // both orders of the arguments are spelled the same
-        let (value, format) = if row[0].logical_type().id() == LogicalTypeId::Varchar {
-            (&row[1], &row[0])
-        } else {
-            (&row[0], &row[1])
-        };
-        let Some((days, time)) = moment(value).and_then(split) else {
-            return Ok(Value::varchar(value.try_to_string()?));
-        };
-        let zoned = matches!(
-            value.logical_type().id(),
-            LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
-        );
-        let nanos = match value.logical_type().id() {
-            LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => {
-                value.as_i128().map_or(0, |raw| (raw as i64).rem_euclid(1000))
-            }
-            _ => 0,
-        };
-        Ok(Value::varchar(strftime_text_nanos(
-            &format.try_to_string()?,
-            days,
-            time,
-            nanos,
-            zoned,
-        )?))
+    let count = args.len();
+    let constant = value.vector_type() == VectorType::Constant;
+    let values = value.to_unified(if constant { 1 } else { count });
+    let at = |row: usize| values.is_valid(row).then(|| values.sel.get(row));
+    let id = value.logical_type().id();
+    if id == LogicalTypeId::Date {
+        let days = values.data::<i32>();
+        return format_rows(format, constant, count, "", result, |row| {
+            Ok(at(row).map(|at| match Date(days[at]) {
+                date if date.is_finite() => Stamp::Finite {
+                    days: date.0,
+                    time: 0,
+                    nanos: 0,
+                    offset: 0,
+                },
+                date => Stamp::Infinite { positive: date.0 > 0 },
+            }))
+        });
+    }
+    let zone = match id {
+        LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs => "UTC",
+        _ => "",
+    };
+    let nanoseconds = matches!(id, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs);
+    let raw = values.data::<i64>();
+    format_rows(format, constant, count, zone, result, |row| {
+        Ok(at(row).map(|at| match finite_micros(id, raw[at]) {
+            Some(micros) => Stamp::Finite {
+                days: micros.div_euclid(MICROS_PER_DAY) as i32,
+                time: micros.rem_euclid(MICROS_PER_DAY),
+                nanos: if nanoseconds { raw[at].rem_euclid(1000) } else { 0 },
+                offset: 0,
+            },
+            None => Stamp::Infinite { positive: raw[at] > 0 },
+        }))
     })
 }
 
@@ -2990,8 +2920,13 @@ pub fn bind_date_function(name: &str, children: Vec<BoundExpr>) -> Result<BoundE
     } else {
         None
     };
+    let truncates = lower == "date_trunc" || lower == "datetrunc";
     let id = value.return_type.id();
     let value = match id {
+        // `date_trunc` has no overloads for these: they are cast, which rounds a TIMESTAMP_NS
+        LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs | LogicalTypeId::TimestampNs if truncates => {
+            value.clone().cast_to(&LogicalType::TIMESTAMP, false)
+        }
         LogicalTypeId::Date
         | LogicalTypeId::Timestamp
         | LogicalTypeId::TimestampTz

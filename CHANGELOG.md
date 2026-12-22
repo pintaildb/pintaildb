@@ -2,11 +2,64 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `time_bucket` with an origin of another type gives the type that both cast to, as in DuckDB: a DATE with a TIMESTAMP as
+  its origin gives a TIMESTAMP, and either with a TIMESTAMPTZ a TIMESTAMPTZ. Before, a DATE stayed a DATE and lost the
+  origin's time
+  ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+- `time_bucket` no longer ignores a text as its third argument. After a DATE or TIMESTAMP, a constant text is an error, so
+  write `DATE '2024-01-01'` for an origin; a column of texts names time zones, which need `LOAD icu`
+  ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+- `time_bucket` of an infinite date or timestamp with an infinite origin gives NULL, as in DuckDB. Before, it gave the
+  infinity ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+
 ### New features
 
 - On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
   TPC-H Q1 at scale 10 takes 24 instead of 105 ms. `SET gpu = 'off'` turns it off; on Linux and Windows, `'force'` tries
   a GPU that shares the processor's memory (experimental) ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
+
+### Fixes
+
+- Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
+  tried after a quarter of a second. The notebook's webhook and the server's OIDC key requests do the same
+  ([#6](https://github.com/pintaildb/pintaildb/pull/6)).
+- `time_bucket`, and `range` and `generate_series` with an INTERVAL, take TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS too, and
+  give TIMESTAMPs. Before, they failed ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
+- `date_trunc` of a TIMESTAMP_NS rounds to microseconds first, as in DuckDB: a value less than half a microsecond before
+  midnight now truncates to the next day ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
+- `COPY ... TO` could overwrite a database file, or its log, that another database of the same process had open, and with
+  Parquet or Avro even the connection's own. Such a `COPY` is an error now, and so is one with `OVERWRITE` into a folder
+  that has an open database file in it ([#10](https://github.com/pintaildb/pintaildb/pull/10)).
+- Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
+  wide frames at once. Before, it could go on for several seconds
+  ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
+
+### Performance
+
+- `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
+  0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
+
+## 0.1.5
+
+### Changes that may need attention
+
+- **Tables could be lost, in 0.1.0 to 0.1.4,** when several connections of one process attached and detached the same
+  database file at the same time, mostly without an error. Programs that do so should update. See Fixes.
+- **Breaking:** a process can no longer open a database file that it has open already, unless both only read it. See
+  Breaking changes.
+
+### Breaking changes
+
+- Opening a database file that the same process has open already is an error now, unless both only read it. Before, it gave
+  a second database that could damage the file. Open it once and make several connections from that `Database`; in the C
+  API, open it through the instance cache. Python's `connect` does this already. An `ATTACH` of a file that is still
+  being detached can fail, so try again
+  ([#5](https://github.com/pintaildb/pintaildb/pull/5)).
+
+### New features
+
 - `pintaildb notebook --listen ADDRESS` lets other computers open the notebook without an ssh tunnel. The link's token is
   still needed, but nothing is encrypted, so use it only on networks you trust. In Python: `pintaildb.notebook(listen=...)`.
 - `pintaildb notebook --stop-after 2h` stops the server when nobody has used the notebook for that long. A running cell
@@ -17,10 +70,16 @@
 
 ### Fixes
 
+- Tables could be lost, mostly without an error, when several connections of one process attached and detached the same
+  database file at the same time. An `ATTACH` while the file is still being detached now fails
+  ([#5](https://github.com/pintaildb/pintaildb/pull/5)).
 - Statements on other connections, such as `INSERT`, `CREATE` or `COMMIT`, no longer wait while a streamed result is open
   and not read to its end. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused.
 - A damaged compressed text column is always reported as corrupt. Before, a query that read only rows before the damage
   gave a result without an error.
+- Date functions such as `hour`, `date_part`, `date_trunc`, `date_diff` and `strftime`, and adding an INTERVAL, gave wrong
+  results or an error for `infinity` and `-infinity` of the types TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS. They now
+  give NULL or keep the infinity, as for TIMESTAMP ([#3](https://github.com/pintaildb/pintaildb/pull/3)).
 
 ### Performance
 
@@ -31,6 +90,8 @@
 - Reading and filtering text columns with several threads takes less time and memory: for the strings of TPC-H's
   `customer` table, 4.7 instead of 13.0 ms at 8 threads.
 - A Parquet text column that a filter and the query both cast, such as `ts::TIMESTAMP`, is converted once for each row.
+- A function of a Parquet column that a filter and the query both use, such as `strftime(ts, '%Y-%m')`, is worked out
+  once for each row ([#4](https://github.com/pintaildb/pintaildb/pull/4)).
 - A `GROUP BY` with many groups copies its counts and sums less, and shares its tables between threads also for `min` and
   `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL.
 - With workers (experimental), all of them read a table filtered by an `IN` list of five or more constants, not just one.

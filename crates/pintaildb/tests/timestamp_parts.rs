@@ -265,19 +265,19 @@ fn epochs_of_dates_and_timestamps() {
         (
             "TIMESTAMP_S",
             "1:0/0/0 2:0/0/0 3:0/0/0 4:1231037520000/1231037520000000/1231037520000000000 \
-             5:9223372036855/9223372036854775/- 6:-9223372036855/-9223372036854776/- 7:-/-/- \
+             5:-/-/- 6:-/-/- 7:-/-/- \
              8:-9223286400000/-9223286400000000/-9223286400000000000",
         ),
         (
             "TIMESTAMP_MS",
             "1:1/1000/1000000 2:-1/-1000/-1000000 3:0/0/0 4:1231037520000/1231037520000000/1231037520000000000 \
-             5:9223372036855/9223372036854775/- 6:-9223372036855/-9223372036854776/- 7:-/-/- \
+             5:-/-/- 6:-/-/- 7:-/-/- \
              8:-9223286399877/-9223286399877000/-9223286399877000000",
         ),
         (
             "TIMESTAMP_NS",
             "1:1/500/500000 2:-1/-500/-500000 3:0/-499/-499000 4:1231037520000/1231037520000000/1231037520000000000 \
-             5:9223372036855/9223372036854775/- 6:-9223372036855/-9223372036854776/- 7:-/-/- \
+             5:-/-/- 6:-/-/- 7:-/-/- \
              8:-9223286399877/-9223286399876544/-9223286399876544000",
         ),
         (
@@ -407,4 +407,601 @@ fn times_of_day_at_the_ends_of_the_range_filtered_and_of_other_types() {
     }
     let sql = "SELECT count(hour(ts)) FROM t WHERE NOT isfinite(ts) OR ts IS NULL";
     assert_eq!(one(&mut conn, sql), "0");
+}
+
+/// The infinities of the timestamps in seconds, milliseconds and nanoseconds are infinities, not numbers of that unit:
+/// they have no parts, no names and no differences, and stay as they are when truncated, formatted or moved.
+#[test]
+fn infinities_of_every_precision() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query("LOAD icu").unwrap();
+    conn.query("SET TimeZone = 'UTC'").unwrap();
+    for ty in [
+        "TIMESTAMP",
+        "TIMESTAMP_S",
+        "TIMESTAMP_MS",
+        "TIMESTAMP_NS",
+        "TIMESTAMPTZ",
+        "TIMESTAMPTZ_NS",
+    ] {
+        let finite = "2024-02-29 13:47:16";
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE t AS SELECT i, CAST(s AS {ty}) AS ts, \
+             CAST('2024-01-01 00:00:00' AS {ty}) AS other FROM (VALUES (1, 'infinity'), (2, '-infinity'), \
+             (3, NULL), (4, '{finite}')) v(i, s)"
+        ))
+        .unwrap();
+        // what each expression over the timestamp `X` gives for the infinities, `None` for the infinity itself, and for
+        // the finite one
+        let mut checks: Vec<(String, Option<&str>, &str)> = Vec::new();
+        for (part, finite) in [
+            ("year", "2024"),
+            ("month", "2"),
+            ("quarter", "1"),
+            ("dow", "4"),
+            ("week", "9"),
+            ("era", "1"),
+            ("hour", "13"),
+            ("minute", "47"),
+            ("second", "16"),
+            ("milliseconds", "16000"),
+            ("microseconds", "16000000"),
+            ("timezone", "0"),
+        ] {
+            checks.push((format!("date_part('{part}', X)"), Some("-"), finite));
+            // a part name that is not constant
+            checks.push((
+                format!("date_part(['{part}'][1 + i % 1], X)::BIGINT"),
+                Some("-"),
+                finite,
+            ));
+        }
+        checks.push((
+            "date_part(['year', 'second'], X)".to_string(),
+            Some("{'year': NULL, 'second': NULL}"),
+            "{'year': 2024, 'second': 16}",
+        ));
+        for (part, finite) in [
+            ("year", "2024-01-01 00:00:00"),
+            ("month", "2024-02-01 00:00:00"),
+            ("week", "2024-02-26 00:00:00"),
+            ("day", "2024-02-29 00:00:00"),
+            ("hour", "2024-02-29 13:00:00"),
+            ("second", "2024-02-29 13:47:16"),
+        ] {
+            checks.push((format!("date_trunc('{part}', X)::TIMESTAMP"), None, finite));
+            checks.push((format!("date_trunc(['{part}'][1 + i % 1], X)::TIMESTAMP"), None, finite));
+        }
+        checks.push(("strftime(X, '%Y %H')".to_string(), None, "2024 13"));
+        checks.push(("strftime('%n', X)".to_string(), None, "000000000"));
+        // not every function takes a TIMESTAMPTZ_NS
+        if ty != "TIMESTAMPTZ_NS" {
+            for (function, finite) in [
+                ("hour(X)", "13"),
+                ("minute(X)", "47"),
+                ("second(X)", "16"),
+                ("millisecond(X)", "16000"),
+                ("microsecond(X)", "16000000"),
+                ("nanosecond(X)", "16000000000"),
+                ("epoch(X)::BIGINT", "1709214436"),
+                ("epoch_ms(X)", "1709214436000"),
+                ("epoch_us(X)", "1709214436000000"),
+                ("dayname(X)", "Thursday"),
+                ("monthname(X)", "February"),
+                ("last_day(X)", "2024-02-29"),
+                ("date_diff('day', X, other)", "-59"),
+                ("date_diff('hour', other, X)", "1429"),
+                ("date_sub('month', other, X)", "1"),
+            ] {
+                checks.push((function.to_string(), Some("-"), finite));
+            }
+            for (moved, finite) in [
+                ("X + INTERVAL 1 DAY", "2024-03-01 13:47:16"),
+                ("INTERVAL 1 HOUR + X", "2024-02-29 14:47:16"),
+                ("X - INTERVAL 1 MONTH", "2024-01-29 13:47:16"),
+            ] {
+                checks.push((format!("({moved})::TIMESTAMP"), None, finite));
+            }
+        }
+        checks.push(("epoch_ns(X)".to_string(), Some("-"), "1709214436000000000"));
+        for (expression, infinite, of_finite) in checks {
+            let text = |x: &str| format!("coalesce(({})::VARCHAR, '-')", expression.replace('X', x));
+            let null = if expression.contains("['year', 'second']") {
+                "-"
+            } else {
+                infinite.unwrap_or("-")
+            };
+            let expected = [
+                infinite.unwrap_or("infinity"),
+                infinite.unwrap_or("-infinity"),
+                null,
+                of_finite,
+            ];
+            let sql = format!("SELECT string_agg({}, '|' ORDER BY i) FROM t", text("ts"));
+            assert_eq!(
+                one(&mut conn, &sql),
+                expected.join("|"),
+                "{expression} of a {ty} column"
+            );
+            for (value, expected) in ["'infinity'", "'-infinity'", "NULL", &format!("'{finite}'")]
+                .iter()
+                .zip(expected)
+            {
+                let constant = expression
+                    .replace("i % 1", "0")
+                    .replace("other", &format!("CAST('2024-01-01' AS {ty})"));
+                let sql = format!(
+                    "SELECT coalesce(({})::VARCHAR, '-')",
+                    constant.replace('X', &format!("CAST({value} AS {ty})"))
+                );
+                assert_eq!(one(&mut conn, &sql), expected, "{sql}");
+            }
+        }
+    }
+}
+
+/// A filter on a part takes no infinity, whose rows have none, from a table with NULLs and ordinary values too.
+#[test]
+fn filters_on_parts_leave_out_infinities() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    for ty in ["TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS"] {
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE t AS SELECT i, CAST(CASE i % 5 WHEN 0 THEN 'infinity' WHEN 1 THEN '-infinity' \
+             WHEN 2 THEN NULL WHEN 3 THEN '2024-01-01 03:04:05' ELSE '2024-01-01 23:47:16' END AS {ty}) AS ts \
+             FROM range(10000) r(i)"
+        ))
+        .unwrap();
+        for (filter, expected) in [
+            ("hour(ts) = 3", "2000"),
+            ("hour(ts) = 23", "2000"),
+            ("hour(ts) = 0", "0"),
+            ("minute(ts) = 47", "2000"),
+            ("date_part('year', ts) > 2024", "0"),
+            ("date_part('year', ts) < 2024", "0"),
+            ("hour(ts) IS NULL", "6000"),
+            ("epoch_ms(ts) IS NOT NULL", "4000"),
+            ("date_trunc('day', ts) = 'infinity'", "2000"),
+            ("date_trunc('day', ts) = '-infinity'", "2000"),
+        ] {
+            let sql = format!("SELECT count(*) FROM t WHERE {filter}");
+            assert_eq!(one(&mut conn, &sql), expected, "{ty}: {filter}");
+        }
+    }
+}
+
+/// The largest and the smallest finite value of each precision are no infinities, and what is out of the range of the
+/// type a function works in fails.
+#[test]
+fn ends_of_the_range_of_every_precision() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    const PRECISION: &str = "Could not convert Timestamp to higher precision";
+    const RANGE: &str = "Date and time not in timestamp range";
+    const NANOS: &str = "Cannot add interval to timestamp_ns";
+    // the hour by way of nanoseconds, the hour truncated to, the day's name, an hour later and an hour earlier
+    for (ty, value, expected) in [
+        (
+            "TIMESTAMP_S",
+            "294247-01-10 04:00:54",
+            [
+                Err(PRECISION),
+                Ok("294247-01-10 04:00:00"),
+                Ok("Sunday"),
+                Err(RANGE),
+                Ok("294247-01-10 03:00:54"),
+            ],
+        ),
+        (
+            "TIMESTAMP_S",
+            "290309-12-21 (BC) 19:59:06",
+            [
+                Err(PRECISION),
+                Err("Date out of range"),
+                Ok("Sunday"),
+                Ok("290309-12-21 (BC) 20:59:06"),
+                Err(RANGE),
+            ],
+        ),
+        (
+            "TIMESTAMP_MS",
+            "294247-01-10 04:00:54.775",
+            [
+                Err(PRECISION),
+                Ok("294247-01-10 04:00:00"),
+                Ok("Sunday"),
+                Err(RANGE),
+                Ok("294247-01-10 03:00:54.775"),
+            ],
+        ),
+        (
+            "TIMESTAMP_MS",
+            "290309-12-22 (BC) 00:00:00",
+            [
+                Err(PRECISION),
+                Ok("290309-12-22 (BC) 00:00:00"),
+                Ok("Monday"),
+                Ok("290309-12-22 (BC) 01:00:00"),
+                Ok("290309-12-21 (BC) 23:00:00"),
+            ],
+        ),
+        (
+            "TIMESTAMP_NS",
+            "2262-04-11 23:47:16.854775806",
+            [
+                Ok("23"),
+                Ok("2262-04-11 23:00:00"),
+                Ok("Friday"),
+                Err(NANOS),
+                Ok("2262-04-11 22:47:16.854775806"),
+            ],
+        ),
+        (
+            "TIMESTAMP_NS",
+            "1677-09-21 00:12:43.145224194",
+            [
+                Ok("0"),
+                Ok("1677-09-21 00:00:00"),
+                Ok("Tuesday"),
+                Ok("1677-09-21 01:12:43.145224194"),
+                Err(NANOS),
+            ],
+        ),
+    ] {
+        for (expression, expected) in [
+            "hour(x)",
+            "date_trunc('hour', x)",
+            "dayname(x)",
+            "x + INTERVAL 1 HOUR",
+            "x - INTERVAL 1 HOUR",
+        ]
+        .iter()
+        .zip(expected)
+        {
+            for source in [
+                format!("(SELECT CAST('{value}' AS {ty}) AS x)"),
+                format!("(VALUES (CAST('{value}' AS {ty})), (NULL), ('infinity')) v(x) WHERE isfinite(x)"),
+            ] {
+                let sql = format!("SELECT CAST({expression} AS VARCHAR) FROM {source}");
+                match expected {
+                    Ok(expected) => assert_eq!(one(&mut conn, &sql), expected, "{sql}"),
+                    Err(message) => {
+                        let error = conn.query(&sql).err().unwrap_or_else(|| panic!("{sql} gave a result"));
+                        assert!(error.to_string().contains(message), "{sql}: {error}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `time_bucket` takes the other precisions as the TIMESTAMP they round to; the expected values are DuckDB 2.0.1's.
+#[test]
+fn buckets_of_every_precision() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    for ty in ["TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS"] {
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE t AS SELECT i, CAST(x AS {ty}) AS x FROM (VALUES (1, '2024-02-29 13:00:01'),
+             (2, NULL), (3, 'infinity'), (4, '-infinity'), (5, '1969-12-31 23:59:59')) v(i, x)"
+        ))
+        .unwrap();
+        for (call, expected) in [
+            (
+                "time_bucket(INTERVAL 1 DAY, x)",
+                [
+                    "2024-02-29 00:00:00",
+                    "NULL",
+                    "infinity",
+                    "-infinity",
+                    "1969-12-31 00:00:00",
+                ],
+            ),
+            (
+                "time_bucket(INTERVAL 1 MONTH, x)",
+                [
+                    "2024-02-01 00:00:00",
+                    "NULL",
+                    "infinity",
+                    "-infinity",
+                    "1969-12-01 00:00:00",
+                ],
+            ),
+            (
+                "time_bucket(INTERVAL 1 DAY, x, INTERVAL 1 HOUR)",
+                [
+                    "2024-02-29 01:00:00",
+                    "NULL",
+                    "infinity",
+                    "-infinity",
+                    "1969-12-31 01:00:00",
+                ],
+            ),
+            // as the origin, where an infinity has no buckets
+            (
+                "time_bucket(INTERVAL 1 DAY, TIMESTAMP '2024-02-29', x)",
+                ["2024-02-28 13:00:01", "NULL", "NULL", "NULL", "2024-02-28 23:59:59"],
+            ),
+            (
+                "time_bucket(INTERVAL 1 DAY, DATE '2024-02-29', x)",
+                ["2024-02-28 13:00:01", "NULL", "NULL", "NULL", "2024-02-28 23:59:59"],
+            ),
+        ] {
+            for (i, expected) in (1..).zip(expected) {
+                let column = format!("SELECT coalesce(CAST({call} AS VARCHAR), 'NULL') FROM t WHERE i = {i}");
+                assert_eq!(one(&mut conn, &column), expected, "{ty}: {column}");
+                let value = one(
+                    &mut conn,
+                    &format!("SELECT coalesce(CAST(x AS VARCHAR), 'NULL') FROM t WHERE i = {i}"),
+                );
+                let constant = match value.as_str() {
+                    "NULL" => format!("CAST(NULL AS {ty})"),
+                    text => format!("CAST('{text}' AS {ty})"),
+                };
+                let sql = format!(
+                    "SELECT coalesce(CAST({} AS VARCHAR), 'NULL')",
+                    call.replace('x', &constant)
+                );
+                assert_eq!(one(&mut conn, &sql), expected, "{sql}");
+            }
+            let sql = format!("SELECT DISTINCT typeof({call}) FROM t");
+            assert_eq!(one(&mut conn, &sql), "TIMESTAMP", "{ty}: {sql}");
+        }
+    }
+    // a text is a time zone, which needs ICU, and not an origin
+    let zoned = "SELECT concat_ws('|', typeof(b), b) FROM
+        (SELECT time_bucket(INTERVAL 1 DAY, CAST('2024-02-29 13:00:01' AS TIMESTAMP_S), 'Asia/Tokyo') AS b)";
+    let error = conn
+        .query(zoned)
+        .err()
+        .unwrap_or_else(|| panic!("{zoned} gave a result"))
+        .to_string();
+    assert!(error.contains("Could not choose a best candidate function"), "{error}");
+    conn.query("LOAD icu").unwrap();
+    conn.query("SET TimeZone = 'UTC'").unwrap();
+    assert_eq!(one(&mut conn, zoned), "TIMESTAMP WITH TIME ZONE|2024-02-28 15:00:00+00");
+    // half a microsecond rounds up
+    for (nanos, expected) in [("9999994", "2024-02-29 00:00:00"), ("9999995", "2024-03-01 00:00:00")] {
+        let sql = format!(
+            "SELECT CAST(time_bucket(INTERVAL 1 DAY, CAST('2024-02-29 23:59:59.{nanos}' AS TIMESTAMP_NS)) AS VARCHAR)"
+        );
+        assert_eq!(one(&mut conn, &sql), expected, "{sql}");
+    }
+}
+
+/// `time_bucket` of a mix of types is of the type that both cast to, and a text is a time zone or refused; the expected
+/// results are DuckDB 2.0.1's, which always has ICU.
+#[test]
+fn buckets_of_mixed_types() {
+    const DAY: &str = "DATE '2024-02-29'";
+    const TS: &str = "TIMESTAMP '2024-01-01 05:00:00'";
+    const NS: &str = "TIMESTAMP_NS '2024-01-01 05:00:00'";
+    const TZ: &str = "TIMESTAMPTZ '2024-01-01 05:00:00+00'";
+    const AMBIGUOUS: &str = "Could not choose a best candidate function";
+    const NONE: &str = "No function matches";
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    // the calls with constants and with columns
+    let check = |conn: &mut Connection, value: &str, third: &str, constant: &str, column: &str| {
+        let calls = [
+            (
+                format!("SELECT time_bucket(INTERVAL 1 DAY, {value}, {third}) AS b"),
+                constant,
+            ),
+            (
+                format!(
+                    "SELECT time_bucket(INTERVAL 1 DAY, x, y) AS b FROM (SELECT {value} AS x, {third} AS y FROM range(1))"
+                ),
+                column,
+            ),
+        ];
+        for (call, expected) in calls {
+            let sql = format!("SELECT concat_ws('|', typeof(b), b) FROM ({call})");
+            if expected == AMBIGUOUS || expected == NONE {
+                let error = conn
+                    .query(&sql)
+                    .err()
+                    .unwrap_or_else(|| panic!("{sql} runs"))
+                    .to_string();
+                assert!(error.contains(expected), "{sql}: {error}");
+            } else {
+                assert_eq!(one(conn, &sql), expected, "{sql}");
+            }
+        }
+    };
+    for icu in [false, true] {
+        if icu {
+            conn.query("LOAD icu").unwrap();
+            conn.query("SET TimeZone = 'UTC'").unwrap();
+        }
+        for (value, origin, expected) in [
+            (DAY, DAY, "DATE|2024-02-29"),
+            (DAY, TS, "TIMESTAMP|2024-02-28 05:00:00"),
+            (DAY, NS, "TIMESTAMP|2024-02-28 05:00:00"),
+            (DAY, TZ, "TIMESTAMP WITH TIME ZONE|2024-02-28 05:00:00+00"),
+            (DAY, "INTERVAL 1 HOUR", "DATE|2024-02-28"),
+            (TS, DAY, "TIMESTAMP|2024-01-01 00:00:00"),
+            (TS, TS, "TIMESTAMP|2024-01-01 05:00:00"),
+            (TS, TZ, "TIMESTAMP WITH TIME ZONE|2024-01-01 05:00:00+00"),
+            (TZ, DAY, "TIMESTAMP WITH TIME ZONE|2024-01-01 00:00:00+00"),
+            (TZ, TS, "TIMESTAMP WITH TIME ZONE|2024-01-01 05:00:00+00"),
+            (TZ, TZ, "TIMESTAMP WITH TIME ZONE|2024-01-01 05:00:00+00"),
+            (TZ, NS, NONE),
+            (NS, TZ, NONE),
+        ] {
+            check(&mut conn, value, origin, expected, expected);
+        }
+        // a column of texts is one of time zones, which need ICU
+        let zoned = |bucket| if icu { bucket } else { NONE };
+        let day = zoned("TIMESTAMP WITH TIME ZONE|2024-02-29 00:00:00+00");
+        let first = zoned("TIMESTAMP WITH TIME ZONE|2024-01-01 00:00:00+00");
+        check(&mut conn, DAY, "'UTC'", AMBIGUOUS, day);
+        check(&mut conn, TS, "'UTC'", AMBIGUOUS, first);
+        check(&mut conn, NS, "'UTC'", AMBIGUOUS, NONE);
+        check(&mut conn, TZ, "'UTC'", if icu { first } else { AMBIGUOUS }, first);
+    }
+    // a DATE is midnight in the session's zone
+    conn.query("SET TimeZone = 'Asia/Tokyo'").unwrap();
+    let expected = "TIMESTAMP WITH TIME ZONE|2024-02-28 14:00:00+09";
+    check(&mut conn, DAY, TZ, expected, expected);
+    // infinities, a text as the width, and a NULL
+    for (call, expected) in [
+        ("DATE 'infinity', TIMESTAMP '2024-01-01'", "TIMESTAMP|infinity"),
+        ("DATE '2024-02-29', TIMESTAMP 'infinity'", "TIMESTAMP"),
+        ("DATE 'infinity', TIMESTAMP 'infinity'", "TIMESTAMP"),
+        ("TIMESTAMP '2024-02-29', NULL", "TIMESTAMP"),
+        ("NULL, DATE '2024-02-29'", "DATE"),
+    ] {
+        let sql = format!("SELECT concat_ws('|', typeof(b), b) FROM (SELECT time_bucket('1 day', {call}) AS b)");
+        assert_eq!(one(&mut conn, &sql), expected, "{sql}");
+    }
+}
+
+/// `range` and `generate_series` take the other precisions as TIMESTAMPs; the expected values are DuckDB 2.0.1's.
+#[test]
+fn series_of_every_precision() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    for ty in ["TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS"] {
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE t AS SELECT i, CAST(x AS {ty}) AS x FROM (VALUES (1, '2024-02-29 13:00:01'),
+             (2, NULL), (3, 'infinity'), (4, '-infinity')) v(i, x)"
+        ))
+        .unwrap();
+        for (x, source) in [
+            ("x", " FROM t WHERE i = 1".to_string()),
+            (&*format!("CAST('2024-02-29 13:00:01' AS {ty})"), String::new()),
+        ] {
+            for (call, expected) in [
+                (
+                    format!("generate_series({x}, {x}, INTERVAL 1 DAY)"),
+                    "[2024-02-29 13:00:01]",
+                ),
+                (format!("range({x}, {x}, INTERVAL 1 DAY)"), "[]"),
+                (
+                    format!("generate_series({x}, DATE '2024-03-02', INTERVAL 1 DAY)"),
+                    "[2024-02-29 13:00:01, 2024-03-01 13:00:01]",
+                ),
+                (
+                    format!("generate_series({x}, TIMESTAMP '2024-02-28 13:00:01', INTERVAL (-1) DAY)"),
+                    "[2024-02-29 13:00:01, 2024-02-28 13:00:01]",
+                ),
+            ] {
+                let text = one(&mut conn, &format!("SELECT CAST({call} AS VARCHAR){source}"));
+                assert_eq!(text.replace('\'', ""), expected, "{ty}: {call}");
+                let sql = format!("SELECT typeof({call}){source}");
+                assert_eq!(one(&mut conn, &sql), "TIMESTAMP[]", "{ty}: {sql}");
+            }
+        }
+        let null = "SELECT generate_series(x, x, INTERVAL 1 DAY) IS NULL FROM t WHERE i = 2";
+        assert_eq!(one(&mut conn, null), "true", "{ty}");
+        for sql in [
+            "SELECT generate_series(x, x, INTERVAL 1 DAY) FROM t WHERE i = 3".to_string(),
+            "SELECT range(x, x, INTERVAL 1 DAY) FROM t WHERE i = 4".to_string(),
+            format!("SELECT generate_series(CAST('infinity' AS {ty}), CAST('infinity' AS {ty}), INTERVAL 1 DAY)"),
+        ] {
+            let error = conn
+                .query(&sql)
+                .err()
+                .unwrap_or_else(|| panic!("{ty}: {sql} gave a result"));
+            let expected = "Interval infinite bounds not supported";
+            assert!(error.to_string().contains(expected), "{ty}: {sql}: {error}");
+        }
+        let table = format!(
+            "SELECT string_agg(CAST(g AS VARCHAR), ', ' ORDER BY g) FROM generate_series(CAST('2024-02-29' AS {ty}),
+             CAST('2024-03-01' AS {ty}), INTERVAL 1 DAY) r(g)"
+        );
+        assert_eq!(
+            one(&mut conn, &table),
+            "2024-02-29 00:00:00, 2024-03-01 00:00:00",
+            "{ty}"
+        );
+    }
+}
+
+/// `date_trunc` of a TIMESTAMP_NS truncates the microseconds it rounds to, so it can be later than its input; the
+/// expected values are DuckDB 2.0.1's.
+#[test]
+fn truncating_nanoseconds_rounds_them_first() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    let values = [
+        (
+            "2024-02-29 23:59:59.9999994",
+            "2024-02-29 00:00:00",
+            "2024-02-29 23:00:00",
+        ),
+        (
+            "2024-02-29 23:59:59.9999995",
+            "2024-03-01 00:00:00",
+            "2024-03-01 00:00:00",
+        ),
+        (
+            "1969-12-31 23:59:59.9999994",
+            "1969-12-31 00:00:00",
+            "1969-12-31 23:00:00",
+        ),
+        (
+            "1969-12-31 23:59:59.9999996",
+            "1970-01-01 00:00:00",
+            "1970-01-01 00:00:00",
+        ),
+        (
+            "1960-02-28 22:59:59.9999996",
+            "1960-02-28 00:00:00",
+            "1960-02-28 23:00:00",
+        ),
+        ("infinity", "infinity", "infinity"),
+        ("-infinity", "-infinity", "-infinity"),
+    ];
+    conn.query("CREATE TABLE t (day_part VARCHAR, hour_part VARCHAR, x TIMESTAMP_NS)")
+        .unwrap();
+    for (value, day, hour) in values {
+        conn.query(&format!("INSERT INTO t VALUES ('day', 'hour', '{value}')"))
+            .unwrap();
+        for name in ["date_trunc", "datetrunc"] {
+            let sql = format!(
+                "SELECT concat_ws('|', {name}('day', x), {name}('hour', x)) FROM (SELECT '{value}'::TIMESTAMP_NS AS x)"
+            );
+            assert_eq!(one(&mut conn, &sql), format!("{day}|{hour}"), "{sql}");
+            // a column, with a part name that is constant and one that is not
+            let sql = format!(
+                "SELECT concat_ws('|', {name}('day', x), {name}('hour', x), {name}(day_part, x), {name}(hour_part, x))
+                 FROM t WHERE x = '{value}'::TIMESTAMP_NS"
+            );
+            assert_eq!(one(&mut conn, &sql), format!("{day}|{hour}|{day}|{hour}"), "{sql}");
+        }
+        // a filter keeps the rows whose result it names
+        for comparison in ["=", ">=", "<="] {
+            let filter = format!("date_trunc('day', x) {comparison} '{day}'::TIMESTAMP");
+            let sql = format!("SELECT count(*) FROM t WHERE {filter} AND x = '{value}'::TIMESTAMP_NS");
+            assert_eq!(one(&mut conn, &sql), "1", "{sql}");
+        }
+        for comparison in ["<>", ">", "<"] {
+            let filter = format!("date_trunc('day', x) {comparison} '{day}'::TIMESTAMP");
+            let sql = format!("SELECT count(*) FROM t WHERE {filter} AND x = '{value}'::TIMESTAMP_NS");
+            assert_eq!(one(&mut conn, &sql), "0", "{sql}");
+        }
+    }
+    conn.query("INSERT INTO t VALUES ('day', 'hour', NULL)").unwrap();
+    for part in ["'day'", "day_part"] {
+        let sql = format!("SELECT date_trunc({part}, x) IS NULL FROM t WHERE x IS NULL");
+        assert_eq!(one(&mut conn, &sql), "true", "{sql}");
+    }
+    assert_eq!(
+        one(&mut conn, "SELECT date_trunc('day', NULL::TIMESTAMP_NS) IS NULL"),
+        "true"
+    );
+    // date_part does not round
+    let sql = "SELECT date_part('day', '2024-02-29 23:59:59.9999996'::TIMESTAMP_NS)";
+    assert_eq!(one(&mut conn, sql), "29");
+    // many row groups, so that filters go by their smallest and largest values
+    conn.query(
+        "CREATE TABLE many AS SELECT make_timestamp_ns(1709251199999999600 + (i // 100000) * 86400000000000) AS x
+         FROM range(400000) r(i)",
+    )
+    .unwrap();
+    for (filter, expected) in [
+        ("date_trunc('day', x) = '2024-03-01'", "100000"),
+        ("date_trunc('day', x) = '2024-02-29'", "0"),
+        ("date_trunc('day', x) >= '2024-03-04'", "100000"),
+        ("date_trunc('day', x) < '2024-03-02'", "100000"),
+    ] {
+        let sql = format!("SELECT count(*) FROM many WHERE {filter}");
+        assert_eq!(one(&mut conn, &sql), expected, "{sql}");
+    }
 }

@@ -26,6 +26,7 @@
 //! Differences from C++, for now: the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
+pub mod connect;
 mod grants;
 mod log;
 mod url_credentials;

@@ -38,6 +38,7 @@ pub(crate) mod run_states;
 #[allow(dead_code)]
 pub(crate) mod slot_rows;
 mod std_heap;
+mod strftime;
 mod string_nested;
 mod strings;
 pub(crate) mod strptime;

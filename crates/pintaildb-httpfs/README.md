@@ -82,6 +82,7 @@ Every source file, with what it holds.
 | `src/lib.rs` | `SETTINGS`, `DATABASE_SETTINGS` and `HttpFileSystem`: opens a URL with HEAD (or a ranged GET), uses the metadata and download caches, reads with range GETs and an ETag check (`HttpFile`, `ReadCheck`); `params` / `params_for` build `HttpParams` from settings and secrets |
 | `src/grants.rs` | `GrantedFiles`: files read with URLs that a client of another process signed (`FileSystem::read_grants`), for workers, which have no credentials |
 | `src/client.rs` | the HTTP client: `HttpParams`, `Proxy`, `Method`, `Response`, `RequestError`, `request` / `request_with_body` over hyper and `tokio-rustls`, with connection reuse, redirects, retries and the proxy |
+| `src/connect.rs` | `connect`: a TCP connection to a host by the first of its addresses that answers |
 | `src/log.rs` | `Attempt`, `message`, `log_url`: the `HTTP` log entry of each request attempt, with headers and query strings redacted |
 | `src/status.rs` | `status_message`: the name of each HTTP status code, for error messages |
 | `src/url_credentials.rs` | Finds credentials in the URL of a web file (a user name, a pre-signed URL's signature), for a client that may not give any |

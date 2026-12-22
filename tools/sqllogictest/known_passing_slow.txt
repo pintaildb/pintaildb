@@ -6,9 +6,8 @@
 # They pass too, but take a minute or more, or 2 GB of memory, so they are left out:
 #   test/sql/parallelism/interquery/concurrent_checkpoint_wal_optimistic_index.test_slow
 #   test/sql/storage/checkpoint/concurrent_load_delete.test_slow
-# This one fails now and then, as a file can be attached again while its DETACH still writes it; add it once that is fixed:
-#   test/sql/attach/attach_concurrent_detach_mix.test_slow
 test/sql/attach/attach_concurrent_checkpoint.test_slow
+test/sql/attach/attach_concurrent_detach_mix.test_slow
 test/sql/catalog/dependencies/test_concurrent_rename.test_slow
 test/sql/catalog/table/test_concurrent_constraints.test_slow
 test/sql/catalog/table/test_table_drop_concurrent.test_slow
