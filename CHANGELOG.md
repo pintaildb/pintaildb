@@ -301,6 +301,8 @@
 - `min` and `max` of texts keep those of up to 30 bytes without an allocation for each group in each thread, and the
   first longer one of each group in an allocation for many: with many groups on several threads, these took most of the
   time (phase 817).
+- `min` and `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL columns go to the tables that threads share when the groups are
+  many, as those of integers do (phase 821).
 - Joins that spill to disk copy the strings of the build rows they keep once instead of twice, and the rows a join gives
   are listed without growing the lists for each vector. `strlen` and `octet_length` read the lengths of a whole column
   from its strings' headers (phase 826).
