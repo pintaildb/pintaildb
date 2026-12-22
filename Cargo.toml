@@ -11,19 +11,19 @@ repository = "https://github.com/pintaildb/pintaildb"
 
 [workspace.dependencies]
 # the native format of plan fragments (`docs/DISTRIBUTED.md` §3)
-serde = { version = "1", features = ["derive", "rc"] }
-postcard = { version = "1", default-features = false, features = ["use-std"] }
-libm = "0.2"
-libc = "0.2"
-rustix = { version = "1.1", features = ["process"] }
-libloading = "0.9"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+libm = "0.2.16"
+libc = "0.2.192"
+rustix = { version = "1.1.6", features = ["process"] }
+libloading = "0.9.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
-sha1 = "0.10"
-sha2 = "0.10"
-ring = "0.17"
-arrow = { version = "60", default-features = false }
-parquet = { version = "60", features = ["arrow_canonical_extension_types"] }
-bytes = "1"
+sha1 = "0.10.7"
+sha2 = "0.10.9"
+ring = "0.17.14"
+arrow = { version = "60.2.0", default-features = false }
+parquet = { version = "60.2.0", features = ["arrow_canonical_extension_types"] }
+bytes = "1.12.2"
 pintaildb = { path = "crates/pintaildb", version = "=0.1.4" }
 pintaildb-aws = { path = "crates/pintaildb-aws", version = "=0.1.4" }
 pintaildb-azure = { path = "crates/pintaildb-azure", version = "=0.1.4" }
@@ -45,32 +45,32 @@ pintaildb-notebook = { path = "crates/pintaildb-notebook", version = "=0.1.4" }
 pintaildb-parser = { path = "crates/pintaildb-parser", version = "=0.1.4" }
 pintaildb-tpch = { path = "crates/pintaildb-tpch", version = "=0.1.4" }
 pintaildb-tpcds = { path = "crates/pintaildb-tpcds", version = "=0.1.4" }
-parking_lot = "0.13"
-rayon = "1.12"
-proptest = "1.12"
-criterion = "0.8"
-clap = { version = "4.6", features = ["derive"] }
-flate2 = "1.1"
+parking_lot = "0.13.0"
+rayon = "1.12.0"
+proptest = "1.12.0"
+criterion = "0.8.2"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
 # the deflate of the gzip files the C++ baseline writes (its miniz, ported)
 miniz_oxide = "0.9.1"
-snap = "1.1"
-simdutf8 = "0.1"
-brotli = "9.1"
-lz4_flex = "0.14"
-zstd = "0.14"
-twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
-md-5 = "0.11"
-regex = "1.13"
-regex-syntax = "0.8"
-memchr = "2.8"
-hashbrown = "0.17"
-unicode-normalization = "0.1"
-unicode-segmentation = "1.13"
-walkdir = "2.5"
+snap = "1.1.2"
+simdutf8 = "0.1.5"
+brotli = "9.1.6"
+lz4_flex = "0.14.2"
+zstd = "0.14.5"
+twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash64"] }
+md-5 = "0.11.0"
+regex = "1.13.2"
+regex-syntax = "0.8.12"
+memchr = "2.8.4"
+hashbrown = "0.17.2"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.14.0"
+walkdir = "3.1.1"
 # the IANA time zone database, bundled (the time zones of ICU)
-rustyline = { version = "19", default-features = false, features = ["with-file-history", "custom-bindings"] }
+rustyline = { version = "19.0.0", default-features = false, features = ["with-file-history", "custom-bindings"] }
 # Without default features: the `reference` features of tools/sqllogictest add `bundled`, `parquet` and `json`.
-libduckdb-sys = { version = "1.20000.1", default-features = false, features = ["capi-v1"] }
+libduckdb-sys = { version = "1.20001.0", default-features = false, features = ["capi-v1"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
