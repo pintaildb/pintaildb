@@ -587,9 +587,15 @@ fn parallel_window(window: &BoundWindow) -> bool {
 /// The rows a loop has worked on since it last checked the query's interrupt: for loops whose work per step varies
 /// (each step a frame, of one row or of all of them), checked every [`CHECK_EVERY`] rows of work.
 #[derive(Default)]
-struct Work(usize);
+pub(super) struct Work(usize);
 
 impl Work {
+    /// The work of the result of `state`, which may be far more than that of the rows the state took since the one
+    /// before. That of a user-defined aggregate may be any, so it is checked each time.
+    pub(super) fn add_result(&mut self, state: &AggregateState) -> Result<()> {
+        self.add(state.values_per_result().unwrap_or(CHECK_EVERY))
+    }
+
     fn add(&mut self, rows: usize) -> Result<()> {
         self.0 += rows + 1;
         if self.0 >= CHECK_EVERY {
@@ -2350,7 +2356,10 @@ impl<'a> Evaluation<'a> {
             result.flush(window)?;
             let value = match last.take().filter(|_| same) {
                 Some(value) => value,
-                None => function.finalize(&states[0], &window.return_type, input_type)?,
+                None => {
+                    work.add_result(&states[0])?;
+                    function.finalize(&states[0], &window.return_type, input_type)?
+                }
             };
             result.push(&value)?;
             last = Some(value);

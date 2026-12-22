@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `time_bucket` with an origin of another type gives the type that both cast to, as in DuckDB: a DATE with a TIMESTAMP as
+  its origin gives a TIMESTAMP, and either with a TIMESTAMPTZ a TIMESTAMPTZ. Before, a DATE stayed a DATE and lost the
+  origin's time
+  ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+- `time_bucket` no longer ignores a text as its third argument. After a DATE or TIMESTAMP, a constant text is an error, so
+  write `DATE '2024-01-01'` for an origin; a column of texts names time zones, which need `LOAD icu`
+  ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+- `time_bucket` of an infinite date or timestamp with an infinite origin gives NULL, as in DuckDB. Before, it gave the
+  infinity ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
+
 ### New features
 
 - Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, where the
@@ -20,6 +32,9 @@
 - `COPY ... TO` could overwrite a database file, or its log, that another database of the same process had open, and with
   Parquet or Avro even the connection's own. Such a `COPY` is an error now, and so is one with `OVERWRITE` into a folder
   that has an open database file in it ([#10](https://github.com/pintaildb/pintaildb/pull/10)).
+- Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
+  wide frames at once. Before, it could go on for several seconds
+  ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
 
 ### Performance
 
