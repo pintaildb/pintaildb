@@ -1,18 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Attached databases and storage
-
-- `pintaildb_damaged_rows()` and the `SKIP_DAMAGED_ROWS` option of `ATTACH` help with tables that a `CHECKPOINT` of
-  0.1.0 to 0.1.3 made unreadable ("Corrupt database file: block ... is past the end of the file", see 0.1.4). The
-  function lists the row groups with lost values, their row ids and the columns that are lost. The other columns of
-  those rows can still be read by naming them. `ATTACH 'old.db' AS old (READ_ONLY, SKIP_DAMAGED_ROWS)` leaves those row
-  groups out, so that `COPY FROM DATABASE old TO new` saves the rest, and gives the rows left out as its result, with
-  how many of them the write-ahead log changes. It also opens a file whose log has an `UPDATE` of such a table. The lost
-  values can't be recovered: they were not written to the file, or nothing in it says for certain where. The damaged
-  file stays as it is, and without the option reading the table is an error as before (phase 876).
-
 ## 0.1.4
 
 ### Changes that may need attention
@@ -35,6 +22,17 @@
   or credentials on one thread. See Server.
 - **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more. See
   Server.
+
+### Attached databases and storage
+
+- `pintaildb_damaged_rows()` and the `SKIP_DAMAGED_ROWS` option of `ATTACH` help with tables that a `CHECKPOINT` of
+  0.1.0 to 0.1.3 made unreadable ("Corrupt database file: block ... is past the end of the file", see Fixes). The
+  function lists the row groups with lost values, their row ids and the columns that are lost. The other columns of
+  those rows can still be read by naming them. `ATTACH 'old.db' AS old (READ_ONLY, SKIP_DAMAGED_ROWS)` leaves those row
+  groups out, so that `COPY FROM DATABASE old TO new` saves the rest, and gives the rows left out as its result, with
+  how many of them the write-ahead log changes. It also opens a file whose log has an `UPDATE` of such a table. The lost
+  values can't be recovered: they were not written to the file, or nothing in it says for certain where. The damaged
+  file stays as it is, and without the option reading the table is an error as before (phase 876).
 
 ### Server
 
@@ -786,8 +784,7 @@
 - A commit whose write to the log (`.wal`) fails now stops the database until it is opened again (or detached and
   attached; a server has to be restarted), and the log is cut back to the last confirmed commit. Before, the database
   went on behind an entry that was only partly written, so that later commits were missing from the file when it was
-  opened again, or it did not open ("computed checksum ... does not match"). Tried
-  with 0.1.0 and 0.1.3 (phase 879).
+  opened again, or it did not open ("computed checksum ... does not match"). Tried with 0.1.0 and 0.1.3 (phase 879).
 - After a checkpoint fails, nothing more goes to the file or its log, also not from connections that were waiting for
   the checkpoint. Before, their commits could leave a database that did not open: "WAL checkpoint marker must be at the
   end of the WAL" or "WAL file does not match the database file". This was seen only with the test setting
@@ -840,10 +837,10 @@
   checkpoints out until the log has it. This release can't repair such a file, and neither can another `CHECKPOINT`.
   While the database is still open, the table reads correctly: copy it to another file before closing. Afterwards, the
   other tables can still be read and copied one by one; of the damaged table, only the rows in undamaged parts, for
-  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table. If the log beside
-  such a file (`.wal`) has an `UPDATE` of the damaged table, the database does not open at all, also not read-only: on a
-  copy of the database file without its log, the other tables can be read, as they were at the last checkpoint. Keep the
-  log, as it has the changes since then. Load that table again from its source or a backup (phase 872).
+  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table, and if the log
+  beside such a file (`.wal`) has an `UPDATE` of that table, the database does not open at all. `ATTACH` with the new
+  option `SKIP_DAMAGED_ROWS` opens it and leaves the damaged rows out (see Attached databases and storage). Keep the file
+  and its log until you have what you need, and load the lost rows again from their source or a backup (phase 872).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
