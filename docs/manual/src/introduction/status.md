@@ -5,8 +5,8 @@ PintailDB is at version **0.1.5**.
 ## How it is tested
 
 PintailDB runs a SQL test suite of more than 6,000 files, each a script of statements with their expected
-results. In the latest run, **93.4%** of the files that ran passed in full (5,905 of 6,322), and 136,307 of
-136,729 statements gave the expected result.
+results. In the latest run, **95.8%** of the files that ran passed in full (6,019 of 6,286), and 138,054 of
+138,323 statements gave the expected result.
 
 The results for each part of the suite are in
 [`docs/STATUS.md`](https://github.com/pintaildb/pintaildb/blob/main/docs/STATUS.md), which is regenerated with
