@@ -752,7 +752,11 @@ fn buckets_of_every_precision() {
     // a text is a time zone, which needs ICU, and not an origin
     let zoned = "SELECT concat_ws('|', typeof(b), b) FROM
         (SELECT time_bucket(INTERVAL 1 DAY, CAST('2024-02-29 13:00:01' AS TIMESTAMP_S), 'Asia/Tokyo') AS b)";
-    let error = conn.query(zoned).err().expect("no zones without ICU").to_string();
+    let error = conn
+        .query(zoned)
+        .err()
+        .unwrap_or_else(|| panic!("{zoned} gave a result"))
+        .to_string();
     assert!(error.contains("No function matches"), "{error}");
     conn.query("LOAD icu").unwrap();
     conn.query("SET TimeZone = 'UTC'").unwrap();
