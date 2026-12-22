@@ -1227,3 +1227,10 @@ So the second read of the rows costs about 40% over a million groups, and the li
 SQL test of `min` and `max` must run on the GPU, and give the CPU's results. The kernel tests fail if a raised high word keeps the old low one, and
 with a limit of 2^63. The corpus with the GPU forced has 297 files that fail and 1 error, as many as before this phase. 31 of those pass with the GPU
 off: in each one statement fails, which looks at the plan (30) or at the rows scanned (1), and no query's result differs.
+
+### 12.20 Main at v0.1.4 (2026-12-22, phase 878)
+
+Main at 23297b9e is merged in. It has the fix for checkpoints beside writers (phase 872), and phase 824 is out of it again: a query's tables no longer
+change while its result is streamed, so there are no snapshots to read by. The GPU scan holds the table itself, as before §12.17, and the test of a
+stream beside a writer is gone with them. When phase 824's work comes back to main (as phase 875), `ScannedTable` and that test
+(`gpu_reads_what_its_query_does_beside_others`, in d1821112) have to come back here too: without them the GPU would read rows changed since the query began.
