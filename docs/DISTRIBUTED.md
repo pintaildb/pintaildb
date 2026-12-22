@@ -621,14 +621,15 @@ which nobody else reads.
     died.
   - **A worker that is lost** (its process ends, or it does not answer for 15 s) ends the run of its cut at once.
     `PhysicalFragmentGather` then opens the cut's exchanges anew and runs all of its fragments again, on the workers
-    left that see its files, or that have joined since (`Cluster::members_for`). It does so only if it has handed on no
-    row: nothing above it knows of the first run, so it is safe under `INSERT` and `COPY` too, and other cuts keep what
-    they have. The statement never runs again, only the cut, which has no effects: the fragment
-    format has no writes and no sequences, which run once, in the coordinator's process. A function that gives something
-    else each time (`uuid()`) may do so in the second run, as nobody saw what it gave in the first. An interrupt or the deadline ends the second run as it does the first. An aggregate, a sort or a Top-N on the workers gives its first row late; a query that only filters gives it at
-    once, and fails, as its rows would come again in another order. Once per cut, as a query that brings down each
-    worker it runs on must not go through the whole cluster. With no worker left the query fails: the coordinator
-    has planned only the fragments it shows. The next query runs on those left.
+    left that see its files, or that have joined since (`Cluster::members_for`). It does so only if it has handed on
+    no row: nothing above it knows of the first run, so it is safe under `INSERT` and `COPY` too, and other cuts keep
+    what they have. The statement never runs again, only the cut, which has no effects: the fragment format has no
+    writes and no sequences, which run once, in the coordinator's process. A function that gives something else each
+    time (`uuid()`) may do so in the second run, as nobody saw what it gave in the first. An interrupt or the deadline
+    ends the second run as it does the first. An aggregate, a sort or a Top-N on the workers gives its first row late;
+    a query that only filters gives it at once, and fails, as its rows would come again in another order. Once per
+    cut, as a query that brings down each worker it runs on must not go through the whole cluster. With no worker left
+    the query fails: the coordinator has planned only the fragments it shows. The next query runs on those left.
   - **What goes to workers**: cuts that read no tables, and only files the workers see as the coordinator does:
     objects of a store (next point), and regular files, by an absolute path or from the same working directory.
     Everything else runs in the coordinator's process.
