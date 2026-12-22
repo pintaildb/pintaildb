@@ -1234,3 +1234,7 @@ Main at 23297b9e is merged in. It has the fix for checkpoints beside writers (ph
 change while its result is streamed, so there are no snapshots to read by. The GPU scan holds the table itself, as before §12.17, and the test of a
 stream beside a writer is gone with them. When phase 824's work comes back to main (as phase 875), `ScannedTable` and that test
 (`gpu_reads_what_its_query_does_beside_others`, in d1821112) have to come back here too: without them the GPU would read rows changed since the query began.
+
+**Checks.** Clippy is clean on the laptop (the workspace) and the box, the Metal and Vulkan tests pass, the latter on all three devices, and so do core's
+and main's unit tests and the tests of checkpoints beside writers. The corpus with the GPU forced fails in the same files as before the merge, and the
+timings of §12.19 are the same.
