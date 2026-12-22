@@ -1,0 +1,98 @@
+# Slow test files (`.test_slow`, relative to the C++ baseline checkout) that must pass: those in which several
+# connections work at once, also while a checkpoint runs, fails or is cut short. A plain run leaves out every slow file,
+# so CI and tools/ci_local.sh run these in a step of their own:
+#   ./target/release/sqllogictest -j 2 --isolate --known-passing tools/sqllogictest/known_passing_slow.txt \
+#       $(grep -v '^#' tools/sqllogictest/known_passing_slow.txt)
+# They pass too, but take a minute or more, or 2 GB of memory, so they are left out:
+#   test/sql/parallelism/interquery/concurrent_checkpoint_wal_optimistic_index.test_slow
+#   test/sql/storage/checkpoint/concurrent_load_delete.test_slow
+# This one fails now and then, as a file can be attached again while its DETACH still writes it; add it once that is fixed:
+#   test/sql/attach/attach_concurrent_detach_mix.test_slow
+test/sql/attach/attach_concurrent_checkpoint.test_slow
+test/sql/catalog/dependencies/test_concurrent_rename.test_slow
+test/sql/catalog/table/test_concurrent_constraints.test_slow
+test/sql/catalog/table/test_table_drop_concurrent.test_slow
+test/sql/index/art/constraints/test_art_concurrent_loop.test_slow
+test/sql/parallelism/interquery/concurrent_append_index_join.test_slow
+test/sql/parallelism/interquery/concurrent_append_metadata_queries.test_slow
+test/sql/parallelism/interquery/concurrent_append_scan_blob.test_slow
+test/sql/parallelism/interquery/concurrent_append_transactional.test_slow
+test/sql/parallelism/interquery/concurrent_append_transactions.test_slow
+test/sql/parallelism/interquery/concurrent_append_transactions_indexes.test_slow
+test/sql/parallelism/interquery/concurrent_batch_append.test_slow
+test/sql/parallelism/interquery/concurrent_batch_append_pk.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_deletes.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_deletes_index.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_deletes_insert.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_deletes_mix_fk.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_deletes_mix_index.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_index_single_inserter.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_lazy_load.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_multiple_updater.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_single_updater.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_wal.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_wal_fk.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_wal_index.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_wal_optimistic.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoint_writes_stress.test_slow
+test/sql/parallelism/interquery/concurrent_checkpoints_long_reads.test_slow
+test/sql/parallelism/interquery/concurrent_commit_failures_in_memory.test_slow
+test/sql/parallelism/interquery/concurrent_delete.test_slow
+test/sql/parallelism/interquery/concurrent_drop_schema_macro_table.test_slow
+test/sql/parallelism/interquery/concurrent_force_checkpoint_unbound_index.test_slow
+test/sql/parallelism/interquery/concurrent_index_deletions_lookups.test_slow
+test/sql/parallelism/interquery/concurrent_index_reads_while_updating.test_slow
+test/sql/parallelism/interquery/concurrent_insert_pk.test_slow
+test/sql/parallelism/interquery/concurrent_mix_operations.test_slow
+test/sql/parallelism/interquery/concurrent_pk_mix_updates_inserts.test_slow
+test/sql/parallelism/interquery/concurrent_pk_transactional_appends.test_slow
+test/sql/parallelism/interquery/concurrent_reads_append_list.test_slow
+test/sql/parallelism/interquery/concurrent_reads_during_bulk_replace.test_slow
+test/sql/parallelism/interquery/concurrent_reads_during_dbgen.test_slow
+test/sql/parallelism/interquery/concurrent_reads_during_index_creation.test_slow
+test/sql/parallelism/interquery/concurrent_reads_while_appending.test_slow
+test/sql/parallelism/interquery/concurrent_reads_while_appending_nulls.test_slow
+test/sql/parallelism/interquery/concurrent_reads_while_updating.test_slow
+test/sql/parallelism/interquery/concurrent_set_async_threads_read_ahead.test_slow
+test/sql/parallelism/interquery/concurrent_settings.test_slow
+test/sql/parallelism/interquery/concurrent_update_delete_conflicts.test_slow
+test/sql/parallelism/interquery/concurrent_update_drop.test_slow
+test/sql/parallelism/interquery/concurrent_update_multiple_updaters.test_slow
+test/sql/parallelism/interquery/concurrent_update_pk.test_slow
+test/sql/parallelism/interquery/concurrent_update_single_updater.test_slow
+test/sql/parallelism/interquery/concurrent_writes_during_index_creation.test_slow
+test/sql/parallelism/interquery/parallel_dependencies_catalog_operations.test_slow
+test/sql/parallelism/interquery/parallel_dependencies_prepared_statement.test_slow
+test/sql/parallelism/interquery/repeated_concurrent_checkpoint_wal.test_slow
+test/sql/parallelism/interquery/rollback_update_race.test_slow
+test/sql/parallelism/interquery/scan_default_catalog.test_slow
+test/sql/parallelism/interquery/scan_default_macros.test_slow
+test/sql/parallelism/interquery/scan_default_system_tables.test_slow
+test/sql/parallelism/interquery/test_concurrent_sequence.test_slow
+test/sql/parallelism/interquery/tpch_concurrent_checkpoints.test_slow
+test/sql/storage/concurrent_analyze_checkpoint.test_slow
+test/sql/storage/concurrent_attach.test_slow
+test/sql/storage/concurrent_attach_if_not_exists.test_slow
+test/sql/storage/concurrent_checkpoint_delete_before_and_during.test_slow
+test/sql/storage/concurrent_checkpoint_unchanged_table_delete_blocks.test_slow
+test/sql/storage/concurrent_checkpoint_unique_check.test_slow
+test/sql/storage/concurrent_list_skip_scan.test_slow
+test/sql/storage/concurrent_wal/concurrent_checkpoint_abort.test_slow
+test/sql/storage/concurrent_wal/concurrent_checkpoint_abort_autocheckpoint.test_slow
+test/sql/storage/concurrent_wal/concurrent_checkpoint_abort_recovery.test_slow
+test/sql/storage/concurrent_wal/concurrent_checkpoint_empty_checkpoint.test_slow
+test/sql/storage/concurrent_wal/concurrent_checkpoint_pending_commits.test_slow
+test/sql/storage/concurrent_wal/concurrent_conflicting_updates.test_slow
+test/sql/storage/concurrent_wal/concurrent_ddl_replay.test_slow
+test/sql/storage/concurrent_wal/concurrent_fsync_failure.test_slow
+test/sql/storage/concurrent_wal/concurrent_primary_key_race.test_slow
+test/sql/storage/concurrent_wal/concurrent_updates_cleanup_order.test_slow
+test/sql/storage/lazy_load/concurrent_lazy_append.test_slow
+test/sql/storage/lazy_load/concurrent_lazy_index.test_slow
+test/sql/storage/lazy_load/concurrent_lazy_load.test_slow
+test/sql/storage/lazy_load/concurrent_lazy_zonemaps.test_slow
+test/sql/storage/optimistic_write/concurrent_bulk_append_commits.test_slow
+test/sql/storage/optimistic_write/optimistic_write_concurrent_checkpoint_drop.test_slow
+test/sql/storage/read_duckdb/concurrent_duckdb_read.test_slow
+test/sql/topn/concurrent_topn_insert.test_slow
+test/sql/update/test_update_string_heap_concurrent.test_slow
