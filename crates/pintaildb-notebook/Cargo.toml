@@ -41,6 +41,8 @@ bytes = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-pki-types = { version = "1.10", features = ["std"] }
 webpki-roots = "1"
+# its connections, which pass over an address that does not answer
+pintaildb-httpfs.workspace = true
 
 [lints]
 workspace = true

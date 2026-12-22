@@ -61,7 +61,7 @@ async fn send(url: &str, body: String) -> Result<(), String> {
     let port = parsed.port_u16().unwrap_or(if https { 443 } else { 80 });
     let authority = parsed.authority().ok_or("no host")?.to_string();
     let path = parsed.path_and_query().map_or("/", |p| p.as_str()).to_string();
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+    let tcp = pintaildb_httpfs::connect::connect(&host, port)
         .await
         .map_err(|e| format!("connecting to {authority}: {e}"))?;
     let request = hyper::Request::post(path)

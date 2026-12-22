@@ -43,6 +43,8 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 webpki-roots = "1"
+# its connections, which pass over an address that does not answer
+pintaildb-httpfs.workspace = true
 
 [dev-dependencies]
 # the chunk codec, which the chunk_codec example times against Arrow IPC, and a stream's choice of LZ4
