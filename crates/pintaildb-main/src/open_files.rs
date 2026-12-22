@@ -12,7 +12,7 @@ use crate::DatabaseInstance;
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 /// Who has a file open (`DatabasePathInfo`).
@@ -79,6 +79,62 @@ pub fn file_key(path: &Path) -> PathBuf {
     } else {
         absolute
     }
+}
+
+/// `DatabaseManager::IsAttachedDatabaseFile`, for all databases of the process: whose file `path` is, as the end of an
+/// error message, when it is a database file that is open here, or one of its logs. `home` is the database of the
+/// connection that asks. Remote files are not looked for, as none is open to be written.
+pub(crate) fn owner(path: &Path, home: &Arc<DatabaseInstance>) -> Option<String> {
+    if pintaildb_common::file_system::is_remote(&path.to_string_lossy()) {
+        return None;
+    }
+    let key = file_key(path);
+    let mut keys = vec![key.clone()];
+    // a log is next to the path its database was opened by, which can be a link to the file; and it can be a link itself
+    for log in [path, &key] {
+        let name = log.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        for suffix in [".wal", ".wal.checkpoint", ".wal.recovery"] {
+            if let Some(database) = name.strip_suffix(suffix).filter(|database| !database.is_empty()) {
+                keys.push(file_key(&log.with_file_name(database)));
+            }
+        }
+    }
+    let open = files();
+    #[cfg(unix)]
+    {
+        // another name of the same file (a hard link)
+        use std::os::unix::fs::MetadataExt;
+        let id = |path: &Path| std::fs::metadata(path).ok().map(|file| (file.dev(), file.ino()));
+        if let Some(asked) = id(path).filter(|_| !open.files.contains_key(&key)) {
+            keys.extend(open.files.keys().filter(|open| id(open) == Some(asked)).cloned());
+        }
+    }
+    let holders = || keys.iter().filter_map(|key| open.files.get(key)).flatten();
+    let is_own = |holder: &&Holder| holder.home == Some(home.number) || holder.instance.as_ptr() == Arc::as_ptr(home);
+    let holder = holders().find(is_own).or_else(|| holders().next())?;
+    Some(if holder.is_closing() || holder.state == State::Detached {
+        format!(
+            "the file belongs to database \"{}\", which is still being closed. Try again once the statements and \
+             transactions that use it have ended.",
+            holder.name
+        )
+    } else if is_own(&holder) {
+        "the file belongs to an attached database".to_string()
+    } else {
+        format!(
+            "the file belongs to database \"{}\", which this process has open",
+            holder.name
+        )
+    })
+}
+
+/// A database file in `folder`, or in a folder below it, that this process has open.
+pub(crate) fn open_below(folder: &Path) -> Option<PathBuf> {
+    if pintaildb_common::file_system::is_remote(&folder.to_string_lossy()) {
+        return None;
+    }
+    let folder = file_key(folder);
+    files().files.keys().find(|file| file.starts_with(&folder)).cloned()
 }
 
 /// A file this process has open, or is opening: nobody else can open it until this goes away.
@@ -231,4 +287,32 @@ pub(crate) fn take_to_open(path: &Path, name: &str, read_only: bool) -> Result<O
             "only ATTACH IF NOT EXISTS waits for another ATTACH",
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owners_of_files() {
+        let home = DatabaseInstance::new();
+        let path = std::env::temp_dir().join(format!("pintail-owner-{}.db", std::process::id()));
+        let log = path.with_extension("db.wal");
+        assert_eq!(owner(&path, &home), None);
+        let file = take_to_open(&path, "a", false).unwrap();
+        assert!(owner(&path, &home).unwrap().contains("this process has open"));
+        file.opened(Arc::downgrade(&home));
+        assert_eq!(owner(&log, &home).unwrap(), "the file belongs to an attached database");
+        // its last checkpoint is being written
+        file.closing();
+        assert!(owner(&path, &home).unwrap().contains("is still being closed"));
+        assert!(owner(&log, &home).unwrap().contains("is still being closed"));
+        drop(file);
+        assert_eq!(owner(&path, &home), None);
+        // a remote file is only read
+        let remote = Path::new("s3://bucket/a.db");
+        let file = take_to_open(remote, "a", true).unwrap();
+        assert_eq!(owner(remote, &home), None);
+        drop(file);
+    }
 }
