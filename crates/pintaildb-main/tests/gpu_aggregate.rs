@@ -315,17 +315,23 @@ fn auto_picks_the_gpu_where_it_is_faster() {
         assert!(rows(&mut context, many) == on_gpu);
         gpu(&mut context, "auto");
     }
-    // the same of the rows a filter leaves, which is known only when the scan is done: the next one is the CPU's
-    let many = "SELECT count(*), sum(x) FROM (SELECT i, v, sum(d) AS x FROM big WHERE n < 450 GROUP BY i, v)";
-    let mut tries = 0;
-    while !planned(&mut context, many) {
-        tries += 1;
-        assert!(tries < 1000, "the kernel is never ready");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    // the same of the rows a filter leaves, which may be known only when the scan is done: the next one is the CPU's, unless
+    // those rows are few
+    for (most, stays) in [(830, false), (450, true)] {
+        let many =
+            format!("SELECT count(*), sum(x) FROM (SELECT i, v, sum(d) AS x FROM big WHERE n < {most} GROUP BY i, v)");
+        let mut tries = 0;
+        while !planned(&mut context, &many) {
+            tries += 1;
+            assert!(tries < 1000, "the kernel is never ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let first = rows(&mut context, &many);
+        assert_eq!(planned(&mut context, &many), stays, "{many}");
+        gpu(&mut context, "off");
+        assert_eq!(rows(&mut context, &many), first);
+        gpu(&mut context, "auto");
     }
-    let on_gpu = rows(&mut context, many);
-    assert!(!planned(&mut context, many));
-    assert_eq!(rows(&mut context, many), on_gpu);
     // these stay on the CPU however often they run: few rows, few rows the zone maps leave, strings of too many
     // values for their dictionary, and one integer column of few values
     for sql in [

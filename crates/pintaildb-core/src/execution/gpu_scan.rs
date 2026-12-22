@@ -93,6 +93,8 @@ const AUTO_MAX_PASSING: f64 = 0.75;
 const AUTO_MAX_PASSING_CACHED: f64 = 0.4;
 const AUTO_CACHED_GROUPS: usize = 1 << 15;
 const AUTO_MANY_THREADS: usize = 5;
+/// Where nearly each row is a group of its own, the fewest rows, of those a filter leaves, that the CPU is faster with.
+const AUTO_MIN_OWN_GROUPS: usize = 5_000_000;
 /// The least share of the rows a filter leaves for the sample to say how many those are.
 const AUTO_MIN_PASSING_TOLD: f64 = 0.1;
 /// How many row groups are looked at to tell whether the GPU can read them, and of how many of their columns the CPU may have
@@ -2023,14 +2025,15 @@ impl Filling {
         Ok(())
     }
 
-    /// Whether most rows, of which a filter leaves `passing`, are groups of their own, as far as the second batch tells (in
-    /// the first, they are with any large number of groups). Then the CPU is about as fast: the groups are the work, and
+    /// Whether most rows, of which a filter leaves `passing`, are groups of their own, as far as a batch's worth of
+    /// them tells (among fewer, they are with any large number of groups). Then the CPU is about as fast: the groups are the work, and
     /// reading them out takes it either way.
     fn mostly_groups(&self, passing: f64) -> bool {
+        let left = self.rows as f64 * passing;
         self.places > 0
-            && self.rows >= STANDARD_VECTOR_SIZE * 60 * BATCH_GROUPS
+            && left >= (STANDARD_VECTOR_SIZE * 60 * BATCH_GROUPS) as f64
             && passing >= AUTO_MIN_PASSING_TOLD
-            && self.groups as f64 >= self.rows as f64 * passing * 0.9
+            && self.groups as f64 >= left * 0.9
     }
 }
 
@@ -2186,7 +2189,10 @@ impl GpuScanPlan {
     fn met_mostly_groups(&self, progress: &Progress) -> bool {
         let passing = self.start.passing;
         let table = progress.table.as_ref();
-        if !self.auto || !table.is_some_and(|table| table.mostly_groups(passing)) {
+        if !self.auto
+            || !table.is_some_and(|table| table.mostly_groups(passing))
+            || (self.scan.table.row_count() as f64) * passing < AUTO_MIN_OWN_GROUPS as f64
+        {
             return false;
         }
         let mut met = MOSTLY_GROUPS_BY.lock();
