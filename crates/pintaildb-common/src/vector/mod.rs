@@ -880,7 +880,8 @@ impl Vector {
 
     /// [`Self::write_strs`] of strings of at most `N` bytes, which `produce` writes at the start of the array it is
     /// given, giving their length (or `None` for a NULL): no bytes in a buffer between, and the string buffer only for
-    /// those longer than an inlined string.
+    /// those longer than an inlined string. The array is zeroed at first, and then has what `produce` left there for
+    /// the row before.
     pub fn write_short_strs<const N: usize>(
         &mut self,
         rows: usize,
