@@ -32,6 +32,10 @@ pub(crate) struct Service<T> {
     pub security: Security,
 }
 
+/// How often each side of a connection looks whether the other is there, and how long it waits for the answer.
+const LOOKS_FOR_PEER: Duration = Duration::from_secs(5);
+const PEER_ANSWERS: Duration = Duration::from_secs(10);
+
 /// Whether the two are the same, in a time that tells only whether their lengths are.
 fn same_secret(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0, |different, (a, b)| different | (a ^ b))) == 0
@@ -61,6 +65,9 @@ impl<T: Answers> Service<T> {
         server
             // one request for each stream of each running query: one that waited for another to end could wait for ever
             .max_concurrent_streams(Some(u32::MAX))
+            // a worker that was cut off must not go on with what its coordinator gave up, and may have run elsewhere
+            .http2_keepalive_interval(Some(LOOKS_FOR_PEER))
+            .http2_keepalive_timeout(Some(PEER_ANSWERS))
             .add_service(service)
             .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true)))
             .await
@@ -143,8 +150,8 @@ impl Peer {
             .initial_stream_window_size(Some(2 << 20))
             .initial_connection_window_size(Some(i32::MAX as u32))
             // a peer that is gone without a word is noticed
-            .http2_keep_alive_interval(Duration::from_secs(5))
-            .keep_alive_timeout(Duration::from_secs(10));
+            .http2_keep_alive_interval(LOOKS_FOR_PEER)
+            .keep_alive_timeout(PEER_ANSWERS);
         if let Some(tls) = security.client() {
             endpoint = endpoint
                 .tls_config(tls)

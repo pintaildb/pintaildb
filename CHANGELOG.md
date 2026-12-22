@@ -14,6 +14,12 @@
 - `time_bucket` of an infinite date or timestamp with an infinite origin gives NULL, as in DuckDB. Before, it gave the
   infinity ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
 
+### New features
+
+- Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, where the
+  query failed before. It still fails if rows of that part were already passed on, or if no worker is left
+  ([#16](https://github.com/pintaildb/pintaildb/pull/16)).
+
 ### Fixes
 
 - Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
