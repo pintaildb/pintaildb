@@ -119,9 +119,11 @@ Every source file, by module.
 | `src/external_resources.rs` | External resources: `ExternalResourceType` registry, the managed `ExternalResource`s, their lifecycle callbacks and table functions. |
 | `src/html_template.html` | The HTML page that `explain.rs` fills with a plan's JSON. |
 | `src/logging.rs` | Per-statement loggers, the query log, logging settings, and `enable_logging`, `disable_logging` and `truncate_pintaildb_logs`. |
+| `src/open_files.rs` | The database files this process has open: a file is taken before it is opened and let go once its database has closed, so that none is open twice. |
 | `src/session.rs` | `SessionState`: a connection's open transaction and temporary tables, which a client reads from another thread through a `SessionWatch`. |
 | `src/settings.rs` | Configuration options (`SET`, `RESET`, `PRAGMA x = y`): `SettingDefinition`, global and session `SettingValues`, `find_setting`, `lookup_setting`, `set_variable` and extension options. |
 | `src/settings_table.rs` | The generated `SETTINGS` table: name, aliases, input type, scope and default of every setting. |
+| `src/statement_lock.rs` | `StatementLock`: who may run a statement on a database, any number that read or one that writes, and how a streamed result gives it up. |
 | `src/statement_type.rs` | `StatementType`, `StatementReturnType` and `StatementProperties`: what kind of statement a result or prepared statement came from and what it returns. |
 | `src/text_tree_renderer.rs` | `TextTreeRenderer`: draws EXPLAIN plans as boxes, children stacked below and to the right. |
 | `src/tpc.rs` | `CALL dbgen(...)` / `CALL dsdgen(...)`, which create and fill the TPC-H and TPC-DS tables, and `PRAGMA tpch(n)` / `PRAGMA tpcds(n)`. |

@@ -6,6 +6,7 @@
 use crate::Database;
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_main::DatabaseInstance;
+use pintaildb_main::open_files::file_key;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
@@ -19,39 +20,16 @@ struct Entry {
     read_only: bool,
 }
 
-/// The databases, by [`cache_key`].
+/// The databases, by [`file_key`].
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cache() -> MutexGuard<'static, HashMap<PathBuf, Entry>> {
     CACHE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// `GetCacheKey`: the file's absolute path with links resolved (as far as it exists), in lower case where file names
-/// ignore case; a remote path as it is.
-fn cache_key(path: &Path) -> PathBuf {
-    if pintaildb_common::file_system::is_remote(&path.to_string_lossy()) {
-        return path.to_path_buf();
-    }
-    let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        // a file that isn't there yet: its folder's path, which is, and its name
-        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        match (absolute.parent(), absolute.file_name()) {
-            (Some(parent), Some(name)) => std::fs::canonicalize(parent)
-                .map(|parent| parent.join(name))
-                .unwrap_or(absolute),
-            _ => absolute,
-        }
-    });
-    if cfg!(any(windows, target_os = "macos")) {
-        PathBuf::from(absolute.to_string_lossy().to_lowercase())
-    } else {
-        absolute
-    }
-}
-
 /// `DBInstanceCache::GetOrCreateInstance`: the database open on `path` in this process, or one opened now.
 pub(crate) fn open_shared(path: &Path, read_only: bool) -> Result<Database> {
-    let key = cache_key(path);
+    let key = file_key(path);
     loop {
         let mut databases = cache();
         if let Some(entry) = databases.get(&key) {

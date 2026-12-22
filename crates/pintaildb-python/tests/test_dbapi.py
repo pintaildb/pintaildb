@@ -199,6 +199,51 @@ def test_connect_other_read_only_while_open(tmp_path):
     assert con is not None
 
 
+def test_connect_again_with_other_settings(tmp_path):
+    path = str(tmp_path / "settings.db")
+    with pintaildb.connect(path) as a, pintaildb.connect(path, config={"default_order": "desc"}) as b:
+        a.execute("CREATE TABLE t AS SELECT * FROM range(3) r(x)")
+        assert b.execute("FROM t ORDER BY x").fetchall() == [(2,), (1,), (0,)]
+
+
+def test_attach_a_file_that_is_open(tmp_path):
+    path = str(tmp_path / "open.db")
+    with pintaildb.connect(path) as a, pintaildb.connect() as b:
+        a.execute("CREATE TABLE t AS SELECT 1 AS x")
+        for con in (a, b):
+            with pytest.raises(pintaildb.Error, match="already attached by database \"open\""):
+                con.execute(f"ATTACH '{path}' AS again")
+        a.close()
+        b.execute(f"ATTACH '{path}' AS again")
+        assert b.execute("FROM again.t").fetchall() == [(1,)]
+        # and the other way round
+        with pytest.raises(pintaildb.Error, match="Make another connection"):
+            pintaildb.connect(path)
+        b.execute("DETACH again")
+        with pintaildb.connect(path) as c:
+            assert c.execute("FROM t").fetchall() == [(1,)]
+
+
+def test_connect_again_while_a_result_is_alive(tmp_path):
+    # the database stays open for whoever still reads from it, and connect() gives that one
+    path = str(tmp_path / "alive.db")
+    con = pintaildb.connect(path)
+    con.execute("CREATE TABLE t AS SELECT * FROM range(100000) r(x)")
+    cursor = con.cursor()
+    cursor.execute("FROM t")
+    assert cursor.fetchone() == (0,)
+    relation = con.table("t")
+    con.close()
+    with pintaildb.connect(path) as again:
+        again.execute("INSERT INTO t VALUES (-1)")
+        assert again.execute("SELECT count(*) FROM t").fetchone() == (100001,)
+    assert cursor.fetchone() == (1,)
+    cursor.close()
+    with pintaildb.connect(path) as again:
+        assert again.execute("SELECT count(*) FROM t").fetchone() == (100001,)
+    assert relation is not None
+
+
 def test_closed_connection_cursor_and_relation(tmp_path):
     path = str(tmp_path / "closed.db")
     con = pintaildb.connect(path)
