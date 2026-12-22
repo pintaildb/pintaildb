@@ -1,17 +1,9 @@
 # GPUs that share memory with the CPU: design draft
 
-Status, 2026-12-19: a draft (phase 729). Step G0 is done (phase 731): Metal on the laptop and Vulkan on the box are
-built and measured (§12), and both gates are met. Step G1 is done (phase 739): the scan, filter and grouped sums of
-§5.5 run on both backends and match the CPU on every device at hand (§12.2). Step G2 is done (phase 746): the engine
-runs whole aggregates on the GPU with the CPU's results, and is slower than the CPU while the CPU still decodes
-(§12.3). Step G3 is done (phase 752): on the laptop the GPU decodes the storage's blocks itself with kernels generated
-for the query, and runs Q1 at SF10 4.8 times and Q6 1.8 times as fast as the CPU's 8 threads, which meets its gate
-(§12.5). `gpu = 'auto'` sends queries there where it is expected to be faster (phase 757, §12.6), and
-the GPU adds up columns stored as differences itself (phase 761, §12.7) and reads columns with NULLs (phase 768, §12.8)
-and columns stored as runs (phase 781, §12.9), and finds `MIN` and `MAX` (phase 783, §12.10).
-Step G4 is done (phase 794, §12.11): the same scan runs on Vulkan, with the CPU's results on every device of the box.
-Of G5, groups by many values are built (phase 803, §12.12), a hash table for keys of wide ranges (phase 810, §12.13),
-and conditions on strings, booleans, times and groups by a day or an hour (phase 820, §12.14).
+Status, 2026-12-22: the steps G0 to G4 of §6 are done, and of G5 what §12.12 to §12.21 describe. On Apple silicon (Metal) the GPU decodes
+the storage's blocks itself, with kernels generated for the query, and `gpu = 'auto'`, the default, sends a query there where it is expected to be
+faster (§12.6, §12.21). TPC-H Q1 at scale 10 runs 4.8 times and Q6 1.8 times as fast as on the CPU's 8 threads (§12.5). The same scan runs on Vulkan,
+with the CPU's results on every device at hand, for `gpu = 'force'` only (§12.11). §12 has the results of each step, in the order they were made.
 The design covers
 Apple silicon (Metal) first, then Intel and AMD integrated GPUs (Vulkan). Discrete GPUs (an NVIDIA or AMD card with its
 own memory) are out of scope: §10 says what the design leaves open for them. Figures marked *(unverified)* come from
@@ -162,7 +154,7 @@ The engine's data has to be in page-aligned regions the backend has registered o
   copy.
 - **Linux, storage blocks.** There the allocator does not map them: blocks come from glibc's heap, not page-aligned.
   Instead, once a GPU is in use, the allocator takes storage blocks from large regions of 64 MiB, each registered with
-  Vulkan once (`alloc::regions`, phase 794, §12.11). It is the allocator and not a provider trait of the buffer
+  Vulkan once (`alloc::regions`, §12.11). It is the allocator and not a provider trait of the buffer
   manager, as the draft had it: every block comes from there anyway, and storage needs no change. Storage still does not
   import the GPU crate.
 - **Results and scratch.** Partial aggregate states, selection bitmaps and per-batch parameters live in a small pool of
@@ -181,7 +173,7 @@ A pipeline whose every operator the GPU can run is replaced, when the physical p
 - Projections: `+ - *` on those types, `CAST` between them, `CASE` with such conditions.
 - Sink: `PhysicalAggregate` with no groups, or with `perfect_hash` set (groups of small integer ranges, which the
   planner already finds: `PerfectHashGroup`), and only `SUM`, `COUNT`, `COUNT(*)`, `MIN`, `MAX`, `AVG` on those types.
-- Columns with no NULLs, by the row group's statistics; on Metal, with NULLs too since phase 768 (§12.8).
+- Columns with no NULLs, by the row group's statistics; on Metal, with NULLs too since §12.8.
 
 Everything else stays on the CPU, and a query the GPU cannot fully run in this pipeline runs as today. The choice is
 made per pipeline, so a query can mix: Q1's aggregate on the GPU, its `ORDER BY` on the CPU.
@@ -224,7 +216,7 @@ How it runs:
 
 ## 6. Steps
 
-Each step is a phase on its own branch, with a measurement at the end that decides whether the next one starts.
+Each step has a measurement at the end that decides whether the next one starts.
 
 | Step | What | Where | Gate to go on |
 |---|---|---|---|
@@ -238,7 +230,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 
 ## 7. Settings and how a user sees it
 
-- `SET gpu = 'auto' | 'off' | 'force'`, built in phase 757. `auto`, the default, uses the GPU for a scan and its
+- `SET gpu = 'auto' | 'off' | 'force'`, built in §12.6. `auto`, the default, uses the GPU for a scan and its
   aggregate by the rule of §12.6. `force` uses it wherever it can, for tests. The environment variable `PINTAILDB_GPU`,
   of the same values, stands in for `auto`.
 - Not built: `pintaildb_gpus()` lists the devices found: name, API, shared memory or not, and whether PintailDB would use it.
@@ -261,7 +253,7 @@ Each step is a phase on its own branch, with a measurement at the end that decid
 ## 9. Measuring
 
 - Laptop: TPC-H Q1 and Q6 at SF1 and SF10 against the CPU path of the same build (`SET gpu = 'off'`), at 1, 4 and 8
-  threads, with `tpch-timing` as for other phases.
+  threads, with `tpch-timing` as for other changes.
 - Box: the same with `box.sh`, as its own set of numbers. Expected: the iGPU loses to the CPU. If it does not, that is
   worth knowing.
 - Laptops with large iGPUs (AMD Ryzen AI, Intel Lunar Lake): no machine at hand. When G4 is done, a cloud instance or a
@@ -281,11 +273,11 @@ VRAM. That is a cache design of its own, and a measurement on the box would come
    `DOUBLE` sums stay on the CPU, so that the `gpu` setting never changes a result.
 3. Whether the gate of G3 (1.5x on Q1 and Q6 at SF10) is the right bar to go on with G4 onwards.
 
-## 12. G0 results: Metal from Rust (2026-12-18, phase 731)
+## 12. G0 results: Metal from Rust (2026-12-18)
 
 `crates/pintaildb-gpu` (Metal backend, `bitpack.rs`, the kernels), measured with
 `cargo run --release -p pintaildb-gpu --example g0` on the M1 Pro (Apple family 7, 32 KiB of threadgroup memory).
-**The laptop was loaded throughout** (load 20–27 from other sessions' builds; it did not drop below 2 in 40 minutes),
+**The laptop was loaded throughout** (load 20–27 from other builds; it did not drop below 2 in 40 minutes),
 so CPU times and latencies are pessimistic; GPU times were close to the quiet Swift run of 2026-12-17. Best of 5 after
 a warm-up.
 
@@ -322,11 +314,11 @@ decoding, not by memory (47 GB/s); a kernel that decodes from 64-bit loads shoul
 | Wrapping a 64 MiB / 1 GiB region | 20 / 57 µs | — |
 | The GPU's first read of memory new to it | 6–10 ms per 251 MB, the same for blocks wrapped one by one, a region wrapped once, or memory Metal allocated (which also costs 21–25 ms to copy into) | a cost per page (about 0.5 µs per 16 KiB), not per buffer: the GPU maps the pages. A cold scan pays it once per block; the wrapped buffer has to stay with the block while it stays in memory |
 
-### 12.1 Vulkan on the box (2026-12-18, phase 731)
+### 12.1 Vulkan on the box (2026-12-18)
 
 `src/vulkan.rs` (`ash`; memory imported with `VK_EXT_external_memory_host`) and the same kernels in WGSL, measured with
 `cargo run --release -p pintaildb-gpu --example g0_vulkan` on the box (Ryzen 7 9700X, 16 threads, DDR5) at load 2–3
-(another session's build), right after a reboot. **Every answer matched the CPU's on all three devices**
+(another build), right after a reboot. **Every answer matched the CPU's on all three devices**
 (`tests/vulkan.rs`). Unlike Metal, the bit-packed kernel reads one imported region of blocks, with group offsets
 counted from its start: plain Vulkan has no table of buffer addresses (that needs `VK_KHR_buffer_device_address`), and
 on Linux the design registers large regions anyway (§5.2).
@@ -366,7 +358,7 @@ What it shows:
 - **Submissions are cheap**: 22 µs on the iGPU against Metal's 145–220 µs on the loaded laptop. The laptop number needs
   its quiet rerun before the batch size of §7 is set.
 
-### 12.2 G1: the scan, filter and grouped sums (2026-12-18, phase 739)
+### 12.2 G1: the scan, filter and grouped sums (2026-12-18)
 
 `src/query.rs` describes a query as a plan of `u32` words that both backends' kernels read: the columns of a batch
 of rows and where they are (flat, constant, or the storage's bit-packed groups, in up to four registered regions),
@@ -419,10 +411,10 @@ Still open:
 
 - A quiet laptop rerun of the numbers above (`tpch-timing` rules: load below 2).
 
-### 12.3 G2: the operator, fed by the CPU scan (2026-12-18, phase 746)
+### 12.3 G2: the operator, fed by the CPU scan (2026-12-18)
 
 `PhysicalGpuAggregate` (`pintaildb-core/src/execution/gpu_aggregate.rs`, `GPU_AGGREGATE` in plans) takes the place of
-an aggregate when `PINTAILDB_GPU=force` and the GPU can run all of it. `SET gpu` (§7) came in phase 757. The pipeline
+an aggregate when `PINTAILDB_GPU=force` and the GPU can run all of it. `SET gpu` (§7) came in §12.6. The pipeline
 below is the CPU's; each thread copies the columns the aggregates read into a region it keeps for the query, and
 sends 2^18 rows at a time.
 
@@ -446,7 +438,7 @@ had left open:
 
 `pintaildb-main/tests/gpu_aggregate.rs` runs the same queries both ways and checks from the plan which ran on the GPU.
 Q1 and Q6 give the CPU's results at SF1 and SF10. Times on the M1 Pro in ms, the median of the queries after the first
-in a shell, the same build both ways (one-minute load 18 falling to 12, as other sessions' builds had
+in a shell, the same build both ways (one-minute load 18 falling to 12, as other builds had
 just ended, so not yet a quiet laptop; the rounds agreed closely at SF1, less so at SF10):
 
 | Query | Threads | CPU | GPU | GPU / CPU |
@@ -478,7 +470,7 @@ Not checked: Linux. The operator's Vulkan side type-checks, but the box did not 
 operator nor the new workgroup rule has run there. `pintaildb-core` now depends on `pintaildb-gpu`, which is not
 published; that has to be settled (published, or behind a feature) before this branch can merge.
 
-### 12.4 Before G3: kernels compiled for the query (2026-12-18, phase 746)
+### 12.4 Before G3: kernels compiled for the query (2026-12-18)
 
 A prototype outside this repository (`../gpu-experiment/q1_kernels.swift`) generates Metal source for Q1 and compares
 it with the crate's interpreted kernel, in one process, taking turns on the same made-up rows (Q1's value ranges and
@@ -512,7 +504,7 @@ So G3 starts from generated kernels (MSL from a `Query`'s programs and column so
 to check them against. Generating the same for Vulkan needs WGSL compiled at run time, which puts naga in the
 shipped library rather than only in `build.rs`; G4 did so, everywhere but on macOS (§12.11).
 
-### 12.5 G3: the GPU reads the blocks (2026-12-18, phase 752)
+### 12.5 G3: the GPU reads the blocks (2026-12-18)
 
 `PhysicalGpuScan` (`execution/gpu_scan.rs`, `GPU_SCAN_AGGREGATE` in a plan) takes the place of a scan, its filter,
 projections and aggregate. With `PINTAILDB_GPU=force`, on macOS, over `pt_sf10.db` (59,986,052 rows, written by the C++
@@ -524,8 +516,8 @@ runs of each left out; the results were the same in every run:
 | Q1 | 121.5 (110) | 25 (25) | **4.8** | 4.6–5.0 |
 | Q6 | 19 (16) | 11 (10) | **1.8** | 1.6–2.1 |
 
-The gate is 1.5, so it is met, for Q6 by little. The machine was not quiet (load 9 to 15, from other sessions). In an
-earlier run in which another session's builds started, Q6 fell to 1.2 in one round and 1.6 over all, Q1 stayed above 4.
+The gate is 1.5, so it is met, for Q6 by little. The machine was not quiet (load 9 to 15, from other builds). In an
+earlier run in which other builds started, Q6 fell to 1.2 in one round and 1.6 over all, Q1 stayed above 4.
 The shell shows whole milliseconds. At 1 thread the GPU takes about 26 ms for Q1 (CPU 650) and 18 for Q6 (CPU 97).
 
 The first run of a query in a shell is another matter: Q1 132 ms (CPU 180), Q6 115 ms (CPU 54). It has the device to
@@ -536,7 +528,7 @@ How it works:
 - The storage says where values are and decodes nothing (`TableSource::packed_column`): per vector of 2048 rows a block,
   a byte, a width, a base and a delta. Constant, constant-delta, frame-of-reference and uncompressed integers, and the
   codes of `DICT_FSST` strings, are all `base + row * delta + packed[row]`, so the kernel has no branch on the mode.
-  Columns in other forms (deltas until phase 761, §12.7; RLE until phase 781, §12.9) and rows in memory are decoded by the CPU into shared
+  Columns in other forms (deltas until §12.7; RLE until §12.9) and rows in memory are decoded by the CPU into shared
   memory.
 - A string group, or an expression of one string column, is worked out by the CPU once per dictionary entry; the kernel
   looks codes up in that table. Zone maps skip row groups as they do for the CPU.
@@ -544,7 +536,7 @@ How it works:
 - Blocks stay wrapped for as long as they are in memory. The scanner holds weak references, so it keeps none there, and
   a batch holds its blocks until the GPU is done. Up to three batches of 32 row groups are with the GPU at a time.
 - The kernel counts rows that pass the filter apart from those it put in a group. Where the two differ, or a column has
-  a NULL (until phase 768, §12.8), or there are too many groups or dictionary entries, nothing has been given out yet and the CPU's plan runs.
+  a NULL (until §12.8), or there are too many groups or dictionary entries, nothing has been given out yet and the CPU's plan runs.
 
 What was learned on the way:
 
@@ -560,12 +552,12 @@ What was learned on the way:
 Not done or not known:
 
 - Only macOS.
-- NULLs send the whole query back to the CPU, after what the GPU did by then (until phase 768, §12.8). So do strings
+- NULLs send the whole query back to the CPU, after what the GPU did by then (until §12.8). So do strings
   outside group keys.
-- `MIN` and `MAX` are not taken (until phase 783, §12.10), nor sums the optimizer has not proven to fit 64 bits.
+- `MIN` and `MAX` are not taken (until §12.10), nor sums the optimizer has not proven to fit 64 bits.
 - The blocks of a batch are pinned; nothing was measured with a file larger than memory, or on battery.
 
-### 12.6 `gpu = 'auto'` (2026-12-18, phase 757)
+### 12.6 `gpu = 'auto'` (2026-12-18)
 
 Eight shapes of query were timed on the CPU and on the GPU over tables of 0.25 to 16 million rows of `lineitem` (stored by
 PintailDB; warm, 8 threads and 1; load about 7). Milliseconds, CPU / GPU, 8 threads:
@@ -588,7 +580,7 @@ CPU, instead of 11 and 19. At one thread the picture is the same, with more to w
 
 So there is no model of costs. `auto` takes the GPU where all of this holds (`Scan::where_faster`):
 
-1. At least 4 million rows are left to scan after the zone maps. (Until phase 768 no column read could
+1. At least 4 million rows are left to scan after the zone maps. (Until §12.8 no column read could
    have a NULL, either.)
 2. Eight row groups, spread over those, are looked at: the GPU can read their columns as stored (the CPU may decode one
    in 16), and their blocks are in memory. Blocks on disk go to the CPU, those on a network are not even looked at.
@@ -598,7 +590,7 @@ So there is no model of costs. `auto` takes the GPU where all of this holds (`Sc
 
 Where a check on the way still rules the GPU out (a dictionary grown too large, say), the CPU's plan runs, as in §12.5.
 
-At SF10, 8 threads, 6 shells each way in turn, with other sessions at work (load 24 to 30). The runs of a shell, medians:
+At SF10, 8 threads, 6 shells each way in turn, with other builds at work (load 24 to 30). The runs of a shell, medians:
 
 | | 1st run | 2nd | 3rd | 4th | 5th | from the 13th on |
 |---|---|---|---|---|---|---|
@@ -617,7 +609,7 @@ At SF10, 8 threads, 6 shells each way in turn, with other sessions at work (load
 Not done: a query that runs once never gets the GPU, however large it is. Nothing says why a query stayed on the CPU. The
 4 million rows were measured on one machine, an M1 Pro.
 
-### 12.7 Columns stored as differences (2026-12-18, phase 761)
+### 12.7 Columns stored as differences (2026-12-18)
 
 In the mode `DELTA_FOR` a value is the one before it, a frame, and its packed bits: rising columns such as `l_orderkey`
 are stored so, and `l_linenumber`. Counted from the first value, value `row` of a vector is `base + row * frame` and the sum
@@ -635,12 +627,12 @@ has one more field that says which (`PackedVector::running`, `Running` in `pinta
   Q6's 20% slower.
 - Storage gives the base in 64 bits, so that types without a sign, whose differences do have one, come out right at any
   width. `CONSTANT_DELTA` lacked that: a `UINTEGER` column falling by a constant step was read wrongly with `force` or
-  `auto` in phases 752 to 757, which were never merged. A unit test now rebuilds every value of every integer type from
+  `auto` in the steps of §12.5 and §12.6. A unit test now rebuilds every value of every integer type from
   what storage says.
 - A small integer group column whose values start at 0 is narrowed by the optimizer with a cast, which kept such
   aggregates off the GPU. It is read through now, where no value the narrower type lacks could land in a group.
 
-`lineitem` at SF10, milliseconds, medians of 4 shells each in turn (load 7 to 10). "Before" is phase 757 with `force`, where
+`lineitem` at SF10, milliseconds, medians of 4 shells each in turn (load 7 to 10). "Before" is §12.6 with `force`, where
 the CPU decoded the differences:
 
 | Query | CPU, 8 threads | before | now | CPU, 1 thread | before | now |
@@ -656,7 +648,7 @@ the CPU decoded the differences:
 it still takes only Q1 and Q6, the others being joins. Over tables of 1 to 16 million rows the GPU was level or faster in
 all eight shapes of §12.6: by `l_linenumber`, 3 / 1 ms at 4 million and 10 / 2 at 16. So `AUTO_MIN_ROWS` could be lower,
 for a gain of a few milliseconds. What the CPU still has to decode: RLE, and columns with NULLs, which `auto` left to it
-until phase 768 (§12.8).
+until §12.8.
 
 The whole corpus ran with `PINTAILDB_GPU=force` and with `off` (M1 Pro). 26 files failed only with `force`. 22 of them check the
 text of a plan or what the CPU's scan counts. Three read damaged files on purpose and got another error: storage now checks
@@ -664,7 +656,7 @@ the segments it describes and gives the CPU's errors, and a block that is not as
 CPU, where it had counted as a failure of the GPU, after which `auto` would have left the GPU alone for the process. One
 (`recursive_cte_key_finalized_values`) passed in all 33 runs after that; §12.9 has why.
 
-### 12.8 Columns with NULLs (2026-12-19, phase 768)
+### 12.8 Columns with NULLs (2026-12-19)
 
 Until here one NULL in a column kept a query on the CPU. Now a column that can have NULLs, by the table's statistics,
 comes with a second one, of 1 where it has a value and 0 where not, which is a bit-packed column of one bit. The kernels
@@ -685,8 +677,8 @@ did not change: what NULLs mean is written into the query (`execution/gpu_scan.r
 
 The 60 million rows of `lineitem` at SF10, where a tenth of `l_quantity`,
 `l_discount` and `l_returnflag` was made NULL (bitmaps, dictionary) and 0.2% of `l_extendedprice` and `l_shipdate`
-(`Roaring`). Milliseconds, medians of 3 shells each in turn (one thread: one shell), with other sessions at work (load 14
-to 21). Phase 761 left the rows with NULLs to the CPU:
+(`Roaring`). Milliseconds, medians of 3 shells each in turn (one thread: one shell), with other builds at work (load 14
+to 21). §12.7 left the rows with NULLs to the CPU:
 
 | Query | CPU, 8 threads | GPU | CPU, 1 thread | GPU |
 |---|---|---|---|---|
@@ -705,15 +697,13 @@ CPU as much. `auto`'s rule no longer asks about NULLs, and is as it was otherwis
 
 With `PINTAILDB_GPU=force`, the corpus fails in 24 files more than with `off`: the 22 of §12.7 that check plans and counts, and
 two that read from the network and failed for that. It found one mistake on the way: `avg(x) EXPORT_STATE`, whose result is
-the state, was taken for an average. Still the CPU's to decode: RLE (until phase 781,
-§12.9). Still the CPU's whole: `MIN`, `MAX` (until phase 783, §12.10), averages of expressions,
-sums of a column the statistics know no bounds of (nothing but NULLs, say), strings outside group keys (until phase 820,
-§12.14).
+the state, was taken for an average. Still the CPU's to decode: RLE (until §12.9). Still the CPU's whole: `MIN`, `MAX` (until §12.10), averages of expressions,
+sums of a column the statistics know no bounds of (nothing but NULLs, say), strings outside group keys (until §12.14).
 
 The test of this compares the GPU with the CPU after inserts, updates, deletes and a checkpoint, and found a bug of the
 CPU's: after some checkpoints its filtered scan lost rows. The fix is work of its own, on `main`.
 
-### 12.9 Columns stored as runs (2026-12-19, phase 781)
+### 12.9 Columns stored as runs (2026-12-19)
 
 An `RLE` segment has the value of each run of equal rows once, and after them how many rows each run has, in 16 bits. The
 GPU's threads each take rows 256 apart, so none can walk the runs. What tells a thread its row's run is made by the CPU:
@@ -727,7 +717,7 @@ GPU's threads each take rows 256 apart, so none can walk the runs. What tells a 
 
 A table of the 60 million rows of `lineitem` at SF10, sorted by `l_shipdate`, `l_discount`, `l_linenumber` and `l_quantity`.
 All four are `RLE`, `l_quantity` with short runs, and `neg` is a small integer made of `l_discount` with values below 0.
-Milliseconds, medians of 3 shells each in turn (one thread: one shell), load 7 to 10. "Before" is phase 768 with `force`:
+Milliseconds, medians of 3 shells each in turn (one thread: one shell), load 7 to 10. "Before" is §12.8 with `force`:
 
 | Query | CPU, 8 threads | before | now | CPU, 1 thread | before | now |
 |---|---|---|---|---|---|---|
@@ -752,7 +742,7 @@ busy with other builds, which pass alone. One of them is `recursive_cte_key_fina
 seconds: a recursive query of thousands of steps has an aggregate of a few rows in each, and `force` sends every one to the
 GPU, at about 2 ms (a thousand of them: 2 s, instead of 15 ms). `auto` leaves them to the CPU.
 
-### 12.10 `MIN` and `MAX` (2026-12-19, phase 783)
+### 12.10 `MIN` and `MAX` (2026-12-19)
 
 A thread that keeps its own sums can keep a smallest or largest value as well, but a threadgroup's shared table needs an
 atomic maximum, and an M1 has none of 64 bits. So what is kept has 32 (`Largest` in `pintaildb-gpu/src/scan.rs`):
@@ -765,7 +755,7 @@ atomic maximum, and an M1 has none of 64 bits. So what is kept has 32 (`Largest`
   does a row whose key is outside its range; the counts then differ, and the CPU's plan runs.
 - It takes columns of integers, decimals and dates. Expressions, strings and floating-point numbers are the CPU's.
 
-`lineitem` at SF10, milliseconds, medians of 3 shells each in turn (one thread: one shell). Other sessions were building
+`lineitem` at SF10, milliseconds, medians of 3 shells each in turn (one thread: one shell). Other builds were running
 (load 31 to 54), so the 8-thread numbers of the CPU are worse than on a quiet machine; those of one thread suffer less:
 
 | Query | CPU, 8 threads | GPU (`auto`) | CPU, 1 thread | GPU (`auto`) |
@@ -781,7 +771,7 @@ With no filter or group the optimizer answers from the statistics, as before. Wi
 23 files more than with `off`, all of which check plans or what the CPU's scan counts: the 22 of §12.7, and
 `partition_stats_exactness`, which wants to see the CPU's scan for a `min` and `max`.
 
-### 12.11 G4: the same scan on Vulkan (2026-12-19, phase 794)
+### 12.11 G4: the same scan on Vulkan (2026-12-19)
 
 `SET gpu = 'force'` runs the aggregates of §12.5 to §12.10 on a Vulkan GPU that shares memory with the CPU, from the
 storage's blocks and with the same operator and plan. Only the scanner differs (`vulkan_scan.rs` beside
@@ -822,7 +812,7 @@ would need its own numbers first.
 from the network failed only with `off`.
 
 `lineitem` on the box, milliseconds, medians of 6 runs in 2 shells each in turn, every result equal to the CPU's. Other
-sessions were building (load 7 to 11), which slows the CPU's 16 threads more than the GPU:
+builds were running (load 7 to 11), which slows the CPU's 16 threads more than the GPU:
 
 | SF10 | CPU, 16 threads | CPU, 1 thread | AMD iGPU | RTX 5060 Ti | lavapipe, 16 threads |
 |---|---|---|---|---|---|
@@ -846,10 +836,10 @@ sessions were building (load 7 to 11), which slows the CPU's 16 threads more tha
   The very first ones on this box took 6.5 s (iGPU) and 13.5 s (RTX); why was not looked into.
 
 **Metal is unchanged.** On the laptop with `main` merged in, the 22 TPC-H queries at SF10 give the same results with
-`auto` and `off`, and Q6 takes the same time as in phase 783's build, run in turn (12–13 ms on the GPU, 18 ms on the
+`auto` and `off`, and Q6 takes the same time as in §12.10's build, run in turn (12–13 ms on the GPU, 18 ms on the
 CPU's 8 threads, load 8). The corpus with `force` fails in the same 23 files more than with `off` as in §12.10.
 
-### 12.12 Groups by many values (2026-12-19, phase 803)
+### 12.12 Groups by many values (2026-12-19)
 
 A threadgroup has memory for 2,048 sums, so groups by a date, a supplier or a part were the CPU's. Now, where the groups
 do not fit, **all batches add into one table in the memory the CPU shares** (`Shape::shared`, `GroupTable`), on Metal and on
@@ -870,7 +860,7 @@ takes 16 MB, in the same command buffer. The last of those took 120 ms then, and
 get it: the bits of the first key's tiles say how far apart the values of a vector can be. Only Metal does this so far.
 
 **`auto`** takes such a table for groups by two or more columns, or by one of at least 65,536 values (131,072 since §12.18), and where there are at
-least two rows for every place. With fewer values of one column, the CPU's threads keep their own sums by slot (phase 789),
+least two rows for every place. With fewer values of one column, the CPU's threads keep their own sums by slot,
 which is faster than atomics in shared memory.
 
 `lineitem` at SF10, milliseconds, medians of 6 runs with 8 threads and of 1 with 1, results the same in both modes, on a fairly quiet
@@ -894,7 +884,7 @@ For the orders the GPU needs 35 ms, and the CPU the rest, to read 60 million pla
 Two wide keys together (`l_partkey, l_suppkey`) have a range of 2 * 10^11 and need a hash table: §12.13. **Left:** with one thread,
 `auto` leaves dates to the CPU though the GPU is faster there.
 
-### 12.13 A hash table for wide keys (2026-12-19, phase 810)
+### 12.13 A hash table for wide keys (2026-12-19)
 
 Where the keys' ranges have more than twice as many combinations as the table has rows, the shared table of §12.12 becomes a
 hash table (`Shape::hashed`), on Metal and on Vulkan. A group's *number* is its place among all combinations, of up to 46 bits.
@@ -958,7 +948,7 @@ for 2,526 dates, 1.2 s for 2 million parts. It would need its table in its own m
 - Growing the table on the GPU.
 - More passes than one on Vulkan, and a table in the memory of a GPU that has its own.
 
-### 12.14 More types (2026-12-19, phase 820)
+### 12.14 More types (2026-12-19)
 
 - **Conditions on a string column.** Any expression of one string column that is true or false (`=`, `IN`, `LIKE`, `length(s) = 2`,
   `s IS NULL OR s > 'x'`) is worked out by the CPU once per entry of the dictionary, as a group key was already, and the kernel looks
@@ -1003,7 +993,7 @@ Milliseconds with 8 threads, medians of 9 runs, results the same in all modes (l
 `auto` takes the GPU for all of them once the kernel is compiled. Measured apart, it was level with the CPU for the boolean that few rows
 have (6 to 7 ms) and little faster for the range of timestamps (8 to 9).
 
-**Checks.** The corpus with the GPU off fails in the same files as before this phase. With `PINTAILDB_GPU=force` seven more fail, all of
+**Checks.** The corpus with the GPU off fails in the same files as before. With `PINTAILDB_GPU=force` seven more fail, all of
 which look for the row groups scanned in the plan, which the GPU's operator does not print; without those checks they pass. On the box the
 GPU tests pass on all three devices; nothing was timed there.
 
@@ -1013,9 +1003,9 @@ GPU tests pass on all three devices; nothing was timed there.
   does not decode.
 - `HUGEINT`, `UBIGINT` and decimals of more than 18 digits, whose values do not fit a signed 64-bit integer.
 - ~~`min` and `max` of timestamps more than 71 minutes apart, which need more than 32 bits.~~ Done in §12.19.
-- ~~`year(d)`, `date_trunc('month', d)` and other expressions of a date.~~ Done in phase 846 (§12.16).
+- ~~`year(d)`, `date_trunc('month', d)` and other expressions of a date.~~ Done in §12.16.
 
-### 12.15 FILTER and CASE (2026-12-19, phase 842)
+### 12.15 FILTER and CASE (2026-12-19)
 
 - **`FILTER (WHERE ...)`** of `count`, `sum`, `avg`, `min` and `max`: the condition becomes part of whether the row has a value, as
   validity is (§12.8). A group no row of which passes has a count of 0, and so NULL or 0 as the CPU gives.
@@ -1047,14 +1037,14 @@ four rows are `lineitem` at SF10 (60M rows), the others a table of 30M rows:
 
 `auto` takes the GPU for all of them once the kernel is compiled. Sums of columns with NULLs take as long as before.
 
-**Checks.** On the laptop all GPU tests pass, and the corpus, with the GPU forced and off, fails in the files it failed in before this
-phase, and in some that read from the internet, which did not answer in time. On the box the GPU tests pass on all three
+**Checks.** On the laptop all GPU tests pass, and the corpus, with the GPU forced and off, fails in the files it failed in before,
+and in some that read from the internet, which did not answer in time. On the box the GPU tests pass on all three
 devices; nothing was timed there.
 
 **Left:** a `CASE` of strings, `x IS NOT DISTINCT FROM y` and a condition that is itself added up (`sum((x > 3)::INTEGER)`), arithmetic in
 conditions, and all that §12.14 lists.
 
-### 12.16 Groups by the calendar (2026-12-20, phase 846)
+### 12.16 Groups by the calendar (2026-12-20)
 
 Groups of a `DATE` or `TIMESTAMP` column whose bounds the statistics know:
 
@@ -1089,21 +1079,21 @@ SF10 (60M rows), the others a table of 30M rows:
 
 **Two of these say more about the CPU than about the GPU:** its `date_trunc` of a `DATE` column goes one `Value` at a time, as only
 timestamps have a typed kernel. In brackets is the CPU with the column cast to `TIMESTAMP` first, which takes that kernel.
-Phase 847, on a branch of its own, gives dates a typed kernel too: about 240 ms by month and 170 by week, measured apart.
+Main has since given dates a typed kernel too: about 240 ms by month and 170 by week, measured apart.
 
 `auto` takes the GPU for all of them once the kernel is compiled.
 
-**Checks.** On the laptop all GPU tests and clippy pass, and the corpus, with the GPU forced and off, fails in the files it failed in before this
-phase, and in files that read from the internet, which did not answer in time.
+**Checks.** On the laptop all GPU tests and clippy pass, and the corpus, with the GPU forced and off, fails in the files it failed in before,
+and in files that read from the internet, which did not answer in time.
 On the box clippy is clean and the GPU tests pass on all three devices; nothing was timed there.
 
 **Left:** `day`, `dayofyear`, `week` and `decade`, and conditions on parts that the optimizer does not turn into ranges.
 
-### 12.17 With main's faster CPU code (2026-12-20, phase 849)
+### 12.17 With main's faster CPU code (2026-12-20)
 
-Main at 7a7e465d is merged in: 13 phases, among them 783, 800 to 812 and 834 (GROUP BY), 824 (streams) and 847 (`date_trunc` of dates).
+Main at 7a7e465d is merged in: 13 changes, among them faster GROUP BY, open streams that others can write beside, and a faster `date_trunc` of dates.
 
-**Snapshots.** Since phase 824 others can change a table while a SELECT streams its result, and the query reads on from a copy of the catalog.
+**Snapshots.** Others can now change a table while a SELECT streams its result, and the query reads on from a copy of the catalog.
 The GPU scan held the database's table. That gave wrong sums in one case: a correlated subquery that stays an expression plans and runs again
 while rows are read, and added up rows changed since. The scan now has a `ScannedTable`, as the CPU's has.
 `gpu_reads_what_its_query_does_beside_others` has 32 such subqueries run on the GPU, and fails without this.
@@ -1146,15 +1136,15 @@ so the GPU gains less there: 2 to 3.4 times for millions of groups, and nothing 
 by the calendar and few groups.
 
 **`auto` took the slower one in four rows,** three of which §12.18 put right: 100,000 suppliers with 1 sum (52 ms for 31) and with 4 (125 for 100), part and supplier with
-4 sums (959 for 780) and of a year (172 for 148). Its limits are from before the CPU's new GROUP BY. They stay for now, as phase 841, which is not
+4 sums (959 for 780) and of a year (172 for 148). Its limits are from before the CPU's new GROUP BY. They stay for now, as main's next change to GROUP BY, which is not
 in main yet, changes that code again: the rows with many groups are to be timed again after it, and the limits set by that.
 
 **Checks.** On the laptop clippy and the Metal tests pass, and the corpus, with the GPU forced and off, has no file that fails and did not before this merge.
 On the box clippy is clean and the Vulkan tests pass on all three devices, with a first form of the new test that did not reach the GPU late; its final form ran on the laptop only.
 
-### 12.18 `auto` after phase 841 (2026-12-20, phase 849)
+### 12.18 `auto` after main's faster GROUP BY (2026-12-20)
 
-Main at 208698c9 is merged in too, with phase 841's GROUP BY. Milliseconds, CPU / GPU, with 8 threads, 30M rows with random integer keys and sums of
+Main at 208698c9 is merged in too, with its faster GROUP BY. Milliseconds, CPU / GPU, with 8 threads, 30M rows with random integer keys and sums of
 small decimals (medians of 6 runs, load 4 to 7):
 
 | Groups | 1 sum | 2 sums | 4 sums |
@@ -1190,7 +1180,7 @@ suppliers with three `FILTER`s, which the GPU does in 70 ms and the CPU in 104, 
 On the laptop clippy and the Metal tests pass, and the corpus with the GPU forced has no new failure (5,988 files pass). With the new limits `auto`
 leaves both groupings by 100,000 suppliers, and part and supplier with 4 sums, to the CPU; its other choices in the table of §12.17 are the same.
 
-### 12.19 `MIN` and `MAX` over more than 32 bits (2026-12-20, phase 870)
+### 12.19 `MIN` and `MAX` over more than 32 bits (2026-12-20)
 
 The GPU kept 32 bits of a largest value (§12.10), so `min` and `max` of microsecond timestamps more than 71 minutes apart were the CPU's. Now
 a largest value is `wide` where the column's range needs it, and has 64 bits. An M1 has atomic maxima of 32 bits only, so how depends on who
@@ -1225,21 +1215,21 @@ So the second read of the rows costs about 40% over a million groups, and the li
 
 **Checks.** Clippy is clean on the laptop and the box. The Metal tests pass, and the Vulkan tests on all three devices of the box. 17 queries of the
 SQL test of `min` and `max` must run on the GPU, and give the CPU's results. The kernel tests fail if a raised high word keeps the old low one, and
-with a limit of 2^63. The corpus with the GPU forced has 297 files that fail and 1 error, as many as before this phase. 31 of those pass with the GPU
+with a limit of 2^63. The corpus with the GPU forced has 297 files that fail and 1 error, as many as before. 31 of those pass with the GPU
 off: in each one statement fails, which looks at the plan (30) or at the rows scanned (1), and no query's result differs.
 
-### 12.20 Main at v0.1.4 (2026-12-22, phase 878)
+### 12.20 Main at v0.1.4 (2026-12-22)
 
-Main at 23297b9e is merged in. It has the fix for checkpoints beside writers (phase 872), and phase 824 is out of it again: a query's tables no longer
+Main at 23297b9e is merged in. It has the fix for checkpoints beside writers, and the open streams that others can write beside are out of it again: a query's tables no longer
 change while its result is streamed, so there are no snapshots to read by. The GPU scan holds the table itself, as before §12.17, and the test of a
-stream beside a writer is gone with them. When phase 824's work comes back to main (as phase 875), `ScannedTable` and that test
+stream beside a writer is gone with them. When they come back to main, `ScannedTable` and that test
 (`gpu_reads_what_its_query_does_beside_others`, in d1821112) have to come back here too: without them the GPU would read rows changed since the query began.
 
 **Checks.** Clippy is clean on the laptop (the workspace) and the box, the Metal and Vulkan tests pass, the latter on all three devices, and so do core's
 and main's unit tests and the tests of checkpoints beside writers. The corpus with the GPU forced fails in the same files as before the merge, and the
 timings of §12.19 are the same.
 
-### 12.21 `auto` looks at filters and threads (2026-12-22, phase 880)
+### 12.21 `auto` looks at filters and threads (2026-12-22)
 
 `auto` knew the rows of the table, the groups and the sums, but neither how many rows a filter leaves nor how many threads the CPU has.
 
@@ -1285,13 +1275,13 @@ two keys at 2 threads with 5% of the rows left (CPU 105, GPU 127); and tables of
 
 **Checks.** Clippy is clean on the laptop (the workspace) and the box; the unit tests of core and main, the Metal tests, and the Vulkan tests on all
 three devices pass. `packed_values.rs` compares what the sample reads with a scan, for 10 kinds of column. The corpus with the GPU forced has no new
-failure. Four files gave an error, where in phase 878 one of them had failed and three had passed: `human_eval` and `http_request_log_redaction` read
-from a web server that did not answer, with the build of phase 878 neither; `read_json` passed when run again, and `parquet_long_string_stats` failed
+failure. Four files gave an error, where in §12.20 one of them had failed and three had passed: `human_eval` and `http_request_log_redaction` read
+from a web server that did not answer, with the build of §12.20 neither; `read_json` passed when run again, and `parquet_long_string_stats` failed
 as before.
 
-### 12.22 Main after v0.1.4 (2026-12-22, phase 884)
+### 12.22 Main after v0.1.4 (2026-12-22)
 
-Main at 6429cad8 is merged in: v0.1.4 and ten phases after it. Phase 875 brings back what §12.20 had to leave out: a query's tables can change while
+Main at 6429cad8 is merged in: v0.1.4 and ten changes after it. One brings back what §12.20 had to leave out: a query's tables can change while
 its result is streamed, and it goes on reading the rows there were when it started. So the GPU scan holds a `ScannedTable` again, and
 `gpu_reads_what_its_query_does_beside_others` is back, now also with rows inserted and a checkpoint beside the open result.
 
@@ -1299,6 +1289,6 @@ its result is streamed, and it goes on reading the rows there were when it start
 threads, 3367 and 3249 with 2 (load 11 to 33, so only large differences would count).
 
 **Checks.** Clippy is clean on the laptop (the workspace) and the box; the unit tests of core and main, the Metal tests, the tests of checkpoints beside
-writers, and the Vulkan tests on all three devices pass. The corpus with the GPU forced fails in the same files as in phase 878. Four more ran out of
+writers, and the Vulkan tests on all three devices pass. The corpus with the GPU forced fails in the same files as in §12.20. Four more ran out of
 time, as one of the four addresses of GitHub's file server did not answer from the laptop: through a proxy that skips it, three of them pass, and
 `parquet_long_string_stats` fails as before, also with the GPU off.

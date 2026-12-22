@@ -3,15 +3,14 @@ name: Python
 # Builds the pintaildb wheels (abi3: one wheel per platform serves Python 3.9 and later) and the sdist, installs each wheel in a
 # fresh environment and runs the package's tests against it. A tag like v0.1.0 also publishes them to PyPI, through PyPI's trusted
 # publishing (no token in the repository: the project on PyPI names this repository, this workflow and the `pypi` environment).
-# Runs for a release tag, a pull request or by hand; a push to main runs nothing (Actions minutes).
+# Runs for a release tag, by hand, and for a pull request that changes the package or this file; other changes to the engine
+# are built into wheels at the next release, so run it by hand on main before a tag.
 on:
   push:
     tags: ["v*"]
   pull_request:
     paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
+      - "crates/pintaildb-python/**"
       - ".github/workflows/python.yml"
   workflow_dispatch:
 

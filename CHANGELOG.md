@@ -2,75 +2,38 @@
 
 ## Unreleased
 
+### New features
+
+- On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
+  TPC-H Q1 at scale 10 takes 24 instead of 105 ms. `SET gpu = 'off'` turns it off; on Linux and Windows, `'force'` tries
+  a GPU that shares the processor's memory (experimental) ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
+- `pintaildb notebook --listen ADDRESS` lets other computers open the notebook without an ssh tunnel. The link's token is
+  still needed, but nothing is encrypted, so use it only on networks you trust. In Python: `pintaildb.notebook(listen=...)`.
+- `pintaildb notebook --stop-after 2h` stops the server when nobody has used the notebook for that long. A running cell
+  or changes that wait to be committed keep it going. In Python: `pintaildb.notebook(stop_after="2h")`.
+- The notebook shows an open transaction in its header, with **Commit** and **Roll back**, and warns before a restart
+  loses changes. Its **Tables** panel and completion list temporary tables and views too.
+- Started over ssh, `pintaildb notebook` prints the `ssh` command that opens it on the computer you connected from.
+
 ### Fixes
 
-- Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
-  `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
-  every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
-  were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
-  C++ (phase 824).
-- A damaged database file, in which the lengths of a compressed text column add up to more than its stored text, is now
-  always reported as corrupt. Before, a filter that keeps few rows, or a read of single rows by row id, gave a result
-  without an error when the rows it read came before the damage (phase 856).
+- Statements on other connections, such as `INSERT`, `CREATE` or `COMMIT`, no longer wait while a streamed result is open
+  and not read to its end. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused.
+- A damaged compressed text column is always reported as corrupt. Before, a query that read only rows before the damage
+  gave a result without an error.
 
 ### Performance
 
-- On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
-  sums, averages, counts, `min` and `max` of integers, decimals and dates, with filters on them, for all rows or by groups,
-  also where the columns are stored as differences (ids that rise, for example) or as runs of equal values (sorted
-  ones), or have NULLs. It
-  starts with the second run or so of a query, once its GPU code is compiled in the background. TPC-H at scale 10 with
-  8 threads: Q1 105 ms to 24, Q6 16 ms to 12. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
-  'off'` turns it off. Groups can be of many values: sums by 2 million parts are about 3 times as fast, by a date and
-  a line number 4 times. Keys of wide ranges, such as sparse `BIGINT` ids or two ids together, go into a hash table on the
-  GPU: sums by part and supplier (8 million groups) are about 1.8 times as fast. Filters can be on strings of few different
-  values (`=`, `IN`, `LIKE` and others), booleans, enums and times. Groups can be by a part of the calendar or the clock:
-  `date_trunc` from the year to the second, and `year`, `quarter`, `month`, weekday, `hour` and `minute`.
-  Aggregates can have a `FILTER`, or a `CASE` in what they add up.
-  `min` and `max` of timestamps and other integers can be of any range up to 2^62: over 30 million timestamps they take 32 ms
-  without the GPU and 6 with it, by a million groups 130 and 60.
-  Whether the GPU is expected to be faster depends on the rows that a filter leaves, which a sample of about 4,000 rows tells,
-  on the groups, and on the threads: with one or two, it is used for more queries, and from a million rows on.
-- On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
-  as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
-  processor there.
-- `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP column, also as `date_part`, work on whole
-  vectors with a division less per row. The average fare by hour of 31 million taxi rides, with a filter on the hour,
-  from GZIP Parquet files on a Ryzen 7 9700X: 838 to 676 ms at 1 thread, 196 to 167 ms at 8 (phase 874).
-- With workers (experimental), a table filtered by an `IN` list of five or more constants is read by all of them, each a
-  share. Before, one worker read all of it (phase 871).
-- Threads that read a table of few row groups take less memory also where its strings are short, or where a filter
-  keeps most of the rows: each thread reads its own part of a row group, and of a part of a segment of strings decodes
-  those of its rows, where one thread decoded the group for the others. On TPC-H SF1 at 8 threads, reading the
-  strings of `customer` peaks at 58 MiB instead of 70 and takes 4.7 ms instead of 13.0, and a filter of `partsupp` that
-  keeps half its rows peaks at 75 MiB instead of 161 (phase 856).
-- A GROUP BY on several threads copies its counts and sums less while its groups grow: a thread takes room for all the
-  groups it keeps once it has more than 2,048, not 8,192. TPC-DS Q78 at SF1 takes about 3% less time on 8 threads.
-- The rows of a `UNION ALL` below a `GROUP BY` or another aggregate go into it as each branch gives them, where they were
-  all kept first. Such a query takes the memory of its groups rather than of its rows, and no longer fails with "keeping
-  more than 2 GiB of rows, which needs spilling to disk, is not yet ported" (phase 865).
-- Queries over a `UNION ALL` read and compute only the columns the query uses, where every branch read all of its own. Its
-  branches run side by side below an aggregate, so files of one row group no longer wait for one another (phase 867).
-- A text column of a Parquet file that a filter casts, and the query casts again, such as
-  `WHERE ts::TIMESTAMP >= ... AND ts::TIMESTAMP < ...`, is converted once for each row rather than each time (phase 867).
-- `min` and `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL columns go to the tables that threads share when the groups are
-  many, as those of integers do (phase 821).
-
-### Notebook
-
-- `pintaildb notebook --listen ADDRESS` lets other computers open the notebook, with no ssh tunnel: an address of this
-  computer, or `0.0.0.0` for all of them. The link's token is still needed, but nothing is encrypted, so it is for
-  networks you trust. In Python, `pintaildb.notebook(listen="10.0.0.2")` and `con.notebook(listen="10.0.0.2")`. Without
-  it, only this computer reaches the notebook, as before.
-- Started over ssh, `pintaildb notebook` prints the `ssh` command that opens it in the browser of the computer you
-  connected from. The manual explains it under **Open a notebook that runs on another computer**.
-- The notebook's header says **Transaction open** while a transaction a cell began hasn't ended, with **Commit** and
-  **Roll back**, and **Transaction failed** when only a rollback is left. The dialogs that restart the session and stop
-  the server warn of changes not committed.
-- The notebook's **Tables** panel and completion list temporary tables and views.
-- `pintaildb notebook --stop-after 2h` stops the server when nobody has used the notebook for that long, but not while a
-  cell runs or changes wait to be committed. In Python, `pintaildb.notebook(stop_after="2h")` and
-  `con.notebook(stop_after="2h")`.
+- `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP are faster: a filter and average by hour over
+  31 million taxi rides takes 15% to 19% less time.
+- Queries over `UNION ALL` read only the columns they use, and run its branches side by side below an aggregate. Below a
+  `GROUP BY`, they no longer keep all rows in memory, nor fail above 2 GiB of them.
+- Reading and filtering text columns with several threads takes less time and memory: for the strings of TPC-H's
+  `customer` table, 4.7 instead of 13.0 ms at 8 threads.
+- A Parquet text column that a filter and the query both cast, such as `ts::TIMESTAMP`, is converted once for each row.
+- A `GROUP BY` with many groups copies its counts and sums less, and shares its tables between threads also for `min` and
+  `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL.
+- With workers (experimental), all of them read a table filtered by an `IN` list of five or more constants, not just one.
 
 ## 0.1.4
 
@@ -104,7 +67,7 @@
   groups out, so that `COPY FROM DATABASE old TO new` saves the rest, and gives the rows left out as its result, with
   how many of them the write-ahead log changes. It also opens a file whose log has an `UPDATE` of such a table. The lost
   values can't be recovered: they were not written to the file, or nothing in it says for certain where. The damaged
-  file stays as it is, and without the option reading the table is an error as before (phase 876).
+  file stays as it is, and without the option reading the table is an error as before.
 
 ### Server
 
@@ -291,35 +254,34 @@
   `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
   they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of
   `l_shipdate`, at 8 threads on an M1 Pro: `week` 450 to 148 ms, `dayofweek` 374 to 69 ms, `epoch` 472 to 205 ms,
-  `last_day` 370 to 104 ms, `monthname` 743 to 81 ms, `date_diff` in days 1189 to 179 ms (phase 858).
+  `last_day` 370 to 104 ms, `monthname` 743 to 81 ms, `date_diff` in days 1189 to 179 ms.
 - Queries clear less memory that they then write over: the results of arithmetic, number casts and packed text keys, the
   rows of a GROUP BY's table and long texts go into memory as it is. TPC-DS Q4 at SF1 takes about 3% less time on
   8 threads, Q78 about 2%.
 - Comparing, grouping and joining on `INTERVAL` and `TIMETZ` values works on whole vectors instead of one value at a time,
   for example `WHERE dropoff - pickup < INTERVAL 3 HOUR`, and `date_diff` in hours, minutes, seconds and milliseconds
-  takes less time (phase 857).
+  takes less time.
 - `date_trunc` of a DATE column works on the days of a whole vector, as it did on timestamps, where it made a general
   value of each row. Revenue and count of TPC-H SF10 `lineitem` by `date_trunc('month', l_shipdate)`, at 8 threads on an
-  M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms (phase 847).
+  M1 Pro: 1383 to 239 ms; by week 1150 to 169 ms, by year 1227 to 261 ms.
 - Casts to `VARCHAR` of numbers, `BOOLEAN`, dates, times, timestamps, `INTERVAL`, `UUID`, `ENUM`, `BLOB` and `BIT`, and
-  `||`, `concat` and `concat_ws`, work on whole columns instead of one value at a time (phase 817).
+  `||`, `concat` and `concat_ws`, work on whole columns instead of one value at a time.
 - Adding intervals to dates, times and timestamps, or taking them away, arithmetic of intervals, `to_days` and the like,
-  and dates with days work on whole columns too, and `min` and `max` of `INTERVAL`s no longer make a key of each row
-  (phase 817).
+  and dates with days work on whole columns too, and `min` and `max` of `INTERVAL`s no longer make a key of each row.
 - `min` and `max` of `DOUBLE`, `FLOAT`, `BOOLEAN`, `INTERVAL` and `VARCHAR` with many groups keep the values themselves
-  rather than a key and a value apart for each group (phase 817).
+  rather than a key and a value apart for each group.
 - An inner join on a text key that is unique on a build side of up to 65,536 keys looks each probe row up as it
-  is read, as one on an integer key does (phase 817).
+  is read, as one on an integer key does.
 - Dates become years, months and days, and these dates, without a branch that depends on the date, so that adding
-  months to timestamps in no order is faster (phase 817).
+  months to timestamps in no order is faster.
 - Intervals are compared by their length in microseconds, without the divisions that normalize them: comparing,
-  `min` and `max` of intervals are faster (phase 817).
+  `min` and `max` of intervals are faster.
 - `min` and `max` of texts keep those of up to 30 bytes without an allocation for each group in each thread, and the
   first longer one of each group in an allocation for many: with many groups on several threads, these took most of the
-  time (phase 817).
+  time.
 - Joins that spill to disk copy the strings of the build rows they keep once instead of twice, and the rows a join gives
   are listed without growing the lists for each vector. `strlen` and `octet_length` read the lengths of a whole column
-  from its strings' headers (phase 826).
+  from its strings' headers.
 - A join on several threads takes less time to build from many rows: each thread keeps its rows in blocks, rather than
   in columns that are copied each time they grow.
 - A GROUP BY with many groups on several threads takes less time: the threads that put the groups together read what
@@ -329,129 +291,128 @@
   its own part of a row group, where one decoded the whole group and kept it for the others. The parts start where the
   segments of the longest strings do, so that their dictionaries are not decoded twice. Reading `ps_comment` of TPC-H
   SF1 at 8 threads peaks at 67 MiB instead of 201, and `DISTINCT ON (ps_partkey) *` of `partsupp` at 137 MiB instead of
-  240 (the C++ baseline: 132), as fast or faster (phase 784).
+  240 (the C++ baseline: 132), as fast or faster.
 - `epoch_ms`, `epoch_us` and `epoch_ns` of dates and timestamps work on whole vectors instead of one value at a time, and
-  text of the form `YYYY-MM-DD HH:MM:SS` casts to a timestamp without going through the parser of all forms (phase 851).
+  text of the form `YYYY-MM-DD HH:MM:SS` casts to a timestamp without going through the parser of all forms.
 - Workers (experimental) run more of a query: where rows are gathered in one place in the middle of it, as for a
   scalar subquery or an input of a join that can't be split, that part goes to the workers too, which the server
   ran itself before. Parts that read the rows of a materialized CTE or of a correlated subquery's outer side go to
-  workers with those rows, up to 32 MiB of them (phase 852).
+  workers with those rows, up to 32 MiB of them.
 - Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
   both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
   again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
-  on 8, and about 6% less time on one thread, on x86-64 Linux (phase 783).
+  on 8, and about 6% less time on one thread, on x86-64 Linux.
 - `UNNEST` gives out its rows a vector at a time and copies the elements in their own type, where it made all rows of
   an input chunk at once as general values. Unnesting 4096 lists into 8.6 million rows and adding them up takes 35 MB
-  and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux (phase 816).
+  and 0.04 s instead of 302 MB and 0.40 s, on x86-64 Linux.
 - `CREATE TABLE ... AS` whose rows come from one thread, which includes tables of fewer than about 120,000 rows, moves
   them into the table instead of copying them while it still holds them: 200 MB of strings of 8 kB take a peak of
-  231 MB instead of 422 MB (phase 816).
+  231 MB instead of 422 MB.
 - Consecutive rows that repeat one long string, as after an `UNNEST` or a join, share one copy of it where a query or a
   table stores them, rather than a copy each. On x86-64 Linux, a table made of 400 MB of such rows peaks at 36 MB
   instead of 793 MB, a query that joins and counts them at 39 MB instead of 989 MB, and a join with a
-  `count(DISTINCT ...)` of a struct beside another aggregate at 37 MB instead of 416 MB (phase 816).
+  `count(DISTINCT ...)` of a struct beside another aggregate at 37 MB instead of 416 MB.
 - `count(DISTINCT ...)` beside other aggregates, of an argument that can differ from one evaluation to the next
   (`random()`), makes the keys of long strings 128 rows at a time, not those of a whole chunk: 245 to 139 MB for 2000
-  strings of 60 to 100 kB (phase 816).
+  strings of 60 to 100 kB.
 - Operators that gather rows into new vectors (small chunks put together, the build side of a hash join, collected
   rows) no longer zero the vectors first, and a grouped aggregate sizes its partitions without looking at each row.
-  TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles (phase 732).
+  TPC-DS at 8 threads on x86: Q78 5% fewer cycles and 5% less time, Q4 3% fewer cycles.
 - TIMESTAMP and TIMESTAMPTZ columns stored in microseconds are read from Parquet files by PintailDB's own decoder.
   One such column in a query sent the whole scan to the slower Arrow reader. And where a filter keeps no row of a
   batch, the other columns' pages are now passed over without decompressing them, in every codec. A `SELECT *` that
   keeps a few rows of a year of New York taxi trips takes about half the time it took.
 - `INSERT INTO ... SELECT` reads only the fields it needs of STRUCT and VARIANT columns, as a SELECT does and as C++
   does: `INSERT INTO t SELECT v.a::BIGINT FROM s` scans `v.a`. Before, it read the whole column of a table or
-  Parquet file and took the field out of it (phase 764).
-- `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM` (phase 766).
+  Parquet file and took the field out of it.
+- `UPDATE` does too: `UPDATE t SET i = v.a::BIGINT` scans `v.a`, also of the tables in its `FROM`.
 - So do `DELETE ... USING` and `MERGE INTO`. A `MERGE INTO` also reads only the columns its condition and actions
-  use; before, it read and joined every column of both tables (phase 767).
+  use; before, it read and joined every column of both tables.
 - A `DELETE` no longer passes on columns that only its filters read: `DELETE FROM t WHERE k = 5` read `k` again for the
-  rows it deletes, and `DELETE ... USING` joined such columns (phase 819).
+  rows it deletes, and `DELETE ... USING` joined such columns.
 - `GROUP BY` of one integer column whose values fill most of a range of up to about 4 million (ids, codes) is about
   twice as fast for many groups: once a thread has seen enough of the range, it keeps a state for every value of it
   instead of looking groups up. 100 million rows in 1 million groups take about 0.4 of DuckDB 2.0.1's time on an M1 Pro.
   Sums that statistics prove to fit in 64 bits take half the memory, in every `GROUP BY`.
 - Such a `GROUP BY` with several aggregates (`sum`, `avg`, `count`, `min` and `max` of numbers, dates and times) keeps
   the states of a group side by side, so that a row finds them in one place: with five aggregates and 1 million groups
-  it takes about 0.4 of the time it took (phase 800).
+  it takes about 0.4 of the time it took.
 - `GROUP BY` of up to four integer, text, date or time columns with hundreds of thousands of groups or more takes about half
   the time it took, and less memory: threads put their rows into tables they share, a part of the groups each, rather
-  than have a table of all groups each and then put those together (phases 801 and 804), from some 8,000 groups a
-  thread on where it is clear by then how many there are (phases 835 and 837). For text,
-  from about 85,000 groups on (phase 811), and where one group has many of the rows, a thread adds
-  those to a table of its own (phase 812), and tells them by their entry in a stored dictionary or by their number,
-  without reading or looking up each (phase 827), also where it has nearly all rows (phases 828, 832 and 840). With some ten
+  than have a table of all groups each and then put those together, from some 8,000 groups a
+  thread on where it is clear by then how many there are. For text,
+  from about 85,000 groups on, and where one group has many of the rows, a thread adds
+  those to a table of its own, and tells them by their entry in a stored dictionary or by their number,
+  without reading or looking up each, also where it has nearly all rows. With some ten
   million groups, the places of the next rows are asked for ahead of time, and threads don't wait for each other's
-  tables (phases 813 and 815); long texts are compared in place and go into the result without another copy (phase
-  814).
+  tables; long texts are compared in place and go into the result without another copy.
 - `GROUP BY` where nearly every row is a group of its own, in no order: the rows wait, by partition and as they are, until
   the last has come, and each partition's groups are then put together and given out at once, which takes less memory
-  than a group with its states for every row on each thread (phase 823).
+  than a group with its states for every row on each thread.
   The groups are then kept one after another, with a small index to find them, and go into the result a chunk at a
-  time, which matters most with several aggregates (phase 833). Sums and averages are written from where the groups
-  have them, not from a copy of each state (phase 838).
+  time, which matters most with several aggregates. Sums and averages are written from where the groups
+  have them, not from a copy of each state.
 - `GROUP BY` with several aggregates of the same column and many groups: the column's value is kept once for each row on
-  its way to its group, not once for each aggregate, and `sum` and `avg` of it share their sum (phase 839). `min` and
-  `max` of numbers no longer look at the type for each group they give (phase 841).
+  its way to its group, not once for each aggregate, and `sum` and `avg` of it share their sum. `min` and
+  `max` of numbers no longer look at the type for each group they give.
 - `GROUP BY` of a table in the order of the key takes less memory where there are many groups: what the groups of a
   thread have for their aggregates waits for the end in a fraction of the room, 8 bytes rather than 32 for a sum of one
-  row (phase 825).
+  row.
 - Casts of integers to `DOUBLE` convert a vector at a time, and those of a `HUGEINT`, as a `sum` is, without a call for
-  each value that fits 64 bits (phase 843).
+  each value that fits 64 bits.
 - `GROUP BY` of text columns of a table with thousands of groups: a thread looks up each entry of a column's dictionary
-  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen (phase 808). With
-  one such column, the rows add up by entry first, and then the entries by group (phase 829).
+  once for all the rows it reads with it, not again in every chunk that has an entry it has not seen. With
+  one such column, the rows add up by entry first, and then the entries by group.
 - `ORDER BY` on numbers, dates and other fixed-width keys sorts entries of 64 bits rather than 128 where the keys fit:
   each column takes only the bits its values span, and the row only the bits it needs. Those entries are sorted by a
   radix sort, which on several threads first splits them by their top byte. TPC-H SF10 `lineitem` at 8 threads on
   x86-64 Linux: sorting by `l_partkey` 1080 to 650 ms, by `l_shipdate` 1448 to 578 ms, five sorts together 38% less
-  time (phases 728, 730).
+  time.
 - `ORDER BY` fetches the values of the sorted rows ahead of reading them. On x86-64 Linux, sorts of TPC-H `lineitem` at
-  SF1 take 23 to 38% less time on one thread and 6 to 9% less on 8; at SF10 on 8 threads, 2 to 5% less (phase 745).
+  SF1 take 23 to 38% less time on one thread and 6 to 9% less on 8; at SF10 on 8 threads, 2 to 5% less.
 - `ORDER BY` of many rows takes less time to put the sorted rows together: it looks up where the values of each chunk are
   once, not again for each part of the result, and no longer copies the NULL flags of columns without NULLs, which text
   columns stored with a dictionary were given. On an M1 Pro at 8 threads, sorts of TPC-H SF10 `lineitem` and `orders`
-  take 9 to 33% less time, and at SF1 3 to 8% less (phase 831).
+  take 9 to 33% less time, and at SF1 3 to 8% less.
 - Window functions over frames that slide no longer go through the rows of every frame. Counts, sums, averages,
   variances, `min`, `max`, `first`, `last`, `any_value`, `median`, `quantile_cont`, `quantile_disc`, `mad`,
   `first_value`, `last_value` and `nth_value`, counts and sums of DISTINCT integers, and `rank`, `row_number`,
   `percent_rank`, `cume_dist` and `ntile` with an ORDER BY of their own look each frame up in an index over the rows,
-  also with EXCLUDE and FILTER. `SET debug_window_mode = 'separate'` goes through the rows as before (phase 785).
+  also with EXCLUDE and FILTER. `SET debug_window_mode = 'separate'` goes through the rows as before.
 - All threads work on a window partition that has more rows than a thread's share, such as that of a window without
-  PARTITION BY. One thread did before (phase 793).
+  PARTITION BY. One thread did before.
 - Windows sort faster, and find the partitions and equal rows in the numbers they sorted by, where the keys are short.
-  Rows that arrive in the order of the window are not sorted, and pass through it as they came (phase 796).
+  Rows that arrive in the order of the window are not sorted, and pass through it as they came.
 - Window frames with a constant offset, such as `ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING`, no longer write it out for
-  each row, which one thread did (phase 798).
+  each row, which one thread did.
 - The sort of a window's rows keeps all threads busy from its start, where the keys are short, and `count` of a column
-  without NULLs no longer copies the column (phase 798).
+  without NULLs no longer copies the column.
 - Rows that arrive in the opposite order of a window, as with `ORDER BY id DESC` over a table filled by `id`, are not
-  sorted: the window reads them from the last to the first (phase 798).
+  sorted: the window reads them from the last to the first.
 - `PARTITION BY` and `ORDER BY` of windows over columns of integers, decimals, dates or times sort one number for each
-  row, made from the values themselves, and those over short texts one made from the bytes they differ in (phase 798).
+  row, made from the values themselves, and those over short texts one made from the bytes they differ in.
 - Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
-  by their places among the different texts (phase 802).
+  by their places among the different texts.
 - All threads work on running sums and averages of integers and decimals, and on running `min` and `max` of numbers,
-  dates and times, within one partition (phase 805).
+  dates and times, within one partition.
 - Windows over DISTINCT values: `sum`, `avg` and the deviations of `DOUBLE`s, and sums of 128-bit numbers, no longer go
-  through all rows of every frame; counts and sums of other values use all threads (phase 807).
+  through all rows of every frame; counts and sums of other values use all threads.
 - Windows of `mode`, `product`, `bool_and`, `bool_or`, `bit_and`, `bit_or`, `bit_xor`, `arg_min`, `arg_max` and
   `approx_count_distinct`, and of counts and sums of DISTINCT values with EXCLUDE, no longer go through all rows of
-  every frame; `list` and `string_agg` copy them directly (phase 809).
-- `length` of a list reads only how long it is, not its values (phase 809).
+  every frame; `list` and `string_agg` copy them directly.
+- `length` of a list reads only how long it is, not its values.
 - Windows no longer make sort keys for columns of texts: those that differ in few bytes are sorted by these, and others
-  by their places among the different texts (phase 802).
+  by their places among the different texts.
 - On x86-64 processors with AVX2, a join whose build side has integer keys close together drops the rows of the other
   side without a match faster: the scan tests four keys at a time (at 8 threads, TPC-H Q3 is 6% faster, Q21 12% and
   Q17 20%).
 - ASOF joins run on all threads and compare typed keys. They kept the right side as single values, and looked up and
   wrote one row at a time behind a lock: they now sort the right side by key on all threads and look up a chunk of
   left rows at once. 5 million trades against 5 million quotes took 37 times as long as the C++ baseline on an x86
-  machine; on an M1 Pro with 8 threads it now takes 0.33 s against the baseline's 0.93 s (phase 747).
+  machine; on an M1 Pro with 8 threads it now takes 0.33 s against the baseline's 0.93 s.
 - Joins on two inequalities (`p.t >= i.start AND p.t < i.stop`) compare integers instead of byte strings in their
   index. 1 million points in 1 million intervals: 7.7 times the C++ baseline's time before, on the x86 machine;
-  1.2 times now, on the M1 Pro with 8 threads (phase 747).
+  1.2 times now, on the M1 Pro with 8 threads.
 - Three joins that ran far behind the C++ baseline now plan as it does. A LATERAL subquery that reads columns of the
   left side runs once for all their distinct values, as a duplicate eliminated join, instead of once per combination
   (a top-3 per outer row over 20M rows: 109 s to under 0.2 s). A subquery in an aggregate's argument, its FILTER or
@@ -471,58 +432,57 @@
   found on all threads without a sort key per row, and the join's hash table is fetched ahead of its lookups.
 - A join under an aggregate or a projection no longer copies the VARCHAR columns of its build side that nothing above
   it reads, such as a string key that is only joined on, and VARCHAR keys go into the join's hash table without
-  copies on the way. 20 million rows joined to 5 million on an 18-byte key take 10-20% fewer CPU cycles (phase 790).
+  copies on the way. 20 million rows joined to 5 million on an 18-byte key take 10-20% fewer CPU cycles.
 - A GROUP BY whose groups are nearly all different (ids, URLs) skips looking rows up in each thread's table once
   a fill of it put together fewer than 5% of its rows, as the C++ baseline does: the rows go to the merge as they
   are, which puts them together anyway, and lookups are tried again after another million rows. With 3 threads or
-  more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged
-  (phase 734). Rows that come in the order of their group are left alone: they were never looked up, and stay in runs
-  that are put together without a hash (phase 834).
+  more. 100 million distinct ids on an M1 Pro: 4.4 s → 3.3 s; 20 million: 0.27 s → 0.23 s; TPC-H unchanged. Rows that come in the order of their group are left alone: they were never looked up, and stay in runs
+  that are put together without a hash.
 - A GROUP BY with more groups than a thread's table holds, whose groups come back after they left it, grows the
   table, as the C++ baseline does: a rough count of the distinct groups it gave out shows when a larger table, within
   the thread's part of the memory limit, saves more than it costs. With 3 threads or more. 100 million rows in a
-  million groups on an M1 Pro: 1.05 s → 0.37 s, and system time 1.7 s → 0.2 s, as fewer rows reach the merge (phase 724).
+  million groups on an M1 Pro: 1.05 s → 0.37 s, and system time 1.7 s → 0.2 s, as fewer rows reach the merge.
 - A grouped aggregate on several threads copies its sums less. A thread's table whose groups pass 8,192 gives
   each list of states room for all the groups the table holds before it goes out, where the lists grew by
   doubling and were copied each time. TPC-DS Q78 at 8 threads: 10% less time, 7% fewer cycles and 60% fewer page
-  faults; Q4 unchanged (phase 715).
+  faults; Q4 unchanged.
 - A grouped aggregate copies its sums less as they grow. Past a megabyte, the list of a thread's sums or counts moves
   to a block of its own of 32 MiB, which Linux grows in place rather than copying, and whose pages take memory only
-  once written. TPC-DS SF1 Q78 at 1 thread: 11% fewer cycles; all 99 queries within 1% (phase 714).
+  once written. TPC-DS SF1 Q78 at 1 thread: 11% fewer cycles; all 99 queries within 1%.
 - A hash join builds faster on keys that are mostly distinct, as those of a key column. A build on one thread of keys
   other than one integer column puts its keys in the 64 partitions of their hash, as a parallel build does, so that
   each partition's table fits in the caches; a partition whose keys all differ takes its rows in the order they came,
   without counting and placing them again; and each key is hashed once, when it is made, and keeps its hash to the
   partition's table. A join of 600,000 rows on 300,000 unique pairs of integers: 108 -> 64 M cycles at 1 thread;
-  TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer (phase 696).
+  TPC-DS SF1 at 1 thread: 2.3% fewer cycles over all 99 queries, Q40 35%, Q80 26% and Q78 16% fewer.
 - A scan of strings stored with DICT_FSST compression finds where each row's dictionary entry goes among the strings
   of its vector with one read per row rather than two, and no test of each row for a NULL. TPC-H SF1 on x86-64 Linux:
-  ~1% less time over the string-heavy queries, Q13 at 8 threads 26.5 to 25.0 ms (phase 718).
+  ~1% less time over the string-heavy queries, Q13 at 8 threads 26.5 to 25.0 ms.
 - On x86-64 processors with AVX-512 VBMI (Intel since Ice Lake, AMD since Zen 4), compressed columns are unpacked by
   hand-written kernels that place each value's bytes with one `vpermb`: bit-packed values and selected rows of them,
   FOR and DELTA_FOR runs (with their running sums), and the doubles and floats of ALP. The AVX2 copies of the hot loops
   are now built for all of x86-64-v3 (BMI2, POPCNT and the rest), and the join filter's selection has one. TPC-H SF1 on
   x86-64 Linux (Zen 5): 6% less time at one thread (676 to 636 ms, all 22 queries), about 1% at eight.
-  `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` keeps to that level, for timing (phases 703, 705).
+  `PINTAILDB_SIMD=v3` or `PINTAILDB_SIMD=any` keeps to that level, for timing.
 - A scan that reads most of a segment of strings stored with dictionary and FSST compression decodes the segment's
   dictionary as streams of a few thousand codes, with room for its text made once, rather than one call per string.
-  TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU (phase 697).
+  TPC-H SF1 Q9 at 8 threads on Linux, which filters every `p_name`: about 1.5% less time and CPU.
 - A join on one integer key whose build keys are each unique (a foreign key probing its primary key) takes less
   time again. A vector of a scan's chunk reads its part's values where they are, not a copy of them, until something
   writes to it. The join filter's bits for keys in order are set a word at a time, not a key at a time. The probe
   looks up a block of keys at once and no longer writes the probe rows where every row matches. SF1, one thread:
   `orders` with `customer` 5.5 to 4.4 ms, level with DuckDB 2.0.1 (4.4); `partsupp` with `part` 3.9 to 3.3 ms
-  (4.4); `lineitem` with `orders` 48 to 43 ms (152); TPC-H unchanged (phase 712).
+  (4.4); `lineitem` with `orders` 48 to 43 ms (152); TPC-H unchanged.
 - The build side of a join on one integer key takes less time. Its keys go straight into a list of integers, with
   no key or partition made for each row. A build whose keys are all different (a primary key) skips the step that
   puts the rows of each key together. The join filter finds the smallest and largest key in one pass, not three. A
   probe on such a key reads flat keys without NULLs with no per-row checks. SF1, one thread: `partsupp` with `part`
   6.9 to 4.3 ms (DuckDB 2.0.1: 4.4), `orders` with `customer` 8.1 to 5.5 ms (4.5), `lineitem` with `orders` 70 to
-  47 ms (152); TPC-H Q14 −19%, Q3 −8%, all 22 queries −2% (phase 711).
+  47 ms (152); TPC-H Q14 −19%, Q3 −8%, all 22 queries −2%.
 - An INNER join on one integer key whose build rows each have their own key (a primary key) finds each row's match
   with one read of an array however large the build side is, where only builds of up to 65,536 keys did before.
   SF1, one thread: `lineitem` with `orders` 114 to 60 ms (DuckDB 2.0.1: 124), `partsupp` with `part` 13.4 to 6.6 ms,
-  `orders` with `customer` 21.4 to 7.5 ms (phase 708).
+  `orders` with `customer` 21.4 to 7.5 ms.
 - Linux x86_64 releases have a second archive, `x86_64-v3-unknown-linux-gnu`, built for x86-64-v3 processors (AVX2,
   BMI2, FMA: Intel since 2013, AMD since 2015), so that every loop, not only those with an AVX2 copy, uses them. The
   install script takes it where `/proc/cpuinfo` lists all of v3 (`PINTAILDB_X86_64_V3=0` for the plain one) and the
@@ -531,7 +491,7 @@
   v3 one where the processor runs it; the `linux/amd64` image of `pintaildb-server` carries both builds of the server,
   and its entry point runs the v3 one there. `PINTAILDB_X86_64_V3=0` picks the plain build in all three. TPC-H SF1
   on x86-64 Linux (Zen 5): 7.8% less time at one thread (all 22 queries, 634 to 585 ms; 0.77× DuckDB 2.0.1), 4.2% less
-  time and 4.9% less CPU at eight (phase 700).
+  time and 4.9% less CPU at eight.
 - The parts of a TIMESTAMP's date (`year`, `month`, `dayofweek`, `week`, …) and its truncation to a year, month,
   week or day keep the last result with the days it holds for, so the rows of the same year, month or day take it
   without working out their date again. Over 26 M taxi trips at one thread, `year(ts)` went from 472 ms to 246 ms,
@@ -539,11 +499,11 @@
 - On x86-64 the bit-unpacking of compressed columns, the largest index of a dictionary vector and the arithmetic of two
   vectors run a copy compiled for AVX2 where the processor has it; the build itself still runs on any x86-64. TPC-H
   Q1 (SF1, x86-64 Linux) takes 13% less time at one thread and 10% less CPU at eight, ahead of DuckDB 2.0.1 at one
-  thread (0.94×) where it was behind (1.08×) (phase 693).
+  thread (0.94×) where it was behind (1.08×).
 - A filtered scan that reads strings stored with dictionary and FSST compression over several segments at once makes
   room for their text once, sized from the first segment's codes, rather than growing the buffer and copying what it
   decoded as it goes. TPC-H SF1 Q13 at 8 threads on Linux: 26.9 to 25.6 ms and 4% less CPU (DuckDB 2.0.1: 25.2 ms); on
-  macOS the threads also stop waiting on the allocator's lock for large blocks (phase 680).
+  macOS the threads also stop waiting on the allocator's lock for large blocks.
 - The Parquet reader passes over a run of NULL rows in one step, as it does a run of rows that all have values, and
   marks NULL rows 64 at a time. A column that is NULL in every row of 26 M (`SR_Flag` of the NYC FHV trips) reads
   in 32 ms rather than 224, and one that is NULL in three rows of four in 86 ms rather than 236.
@@ -551,12 +511,12 @@
   asks whether a key is there. A thread stops looking once a sample of its rows is mostly distinct keys, or it has
   seen 65,536 keys; rows with a NULL key are all kept, as a multi-column MARK join compares them column by column.
   TPC-DS Q14, whose INTERSECT builds from 860,000 rows of about 3,800 keys: 257 -> 220 ms at 1 thread, 103 -> 97 at 8
-  (cycles 0.91); its semi join takes 19 ms of the threads' time instead of 63 (phase 690).
+  (cycles 0.91); its semi join takes 19 ms of the threads' time instead of 63.
 - `length` of strings counts the bytes that begin a character, eight at a time, as C++'s `Length` does, without
   checking each string for UTF-8 again; and the Parquet scan checks PLAIN strings for UTF-8 in runs that end only at
   a string of 128 bytes or more, where a page with one such string was checked a string at a time. On a Parquet file
   of ClickBench's `SearchPhrase` (8 threads), CPU: `sum(length(...))` 2.15 → 1.4 s (the C++ baseline: 2.0 s),
-  `count(*) WHERE SearchPhrase = 'zzz'` 0.82 → 0.56 s (0.86 s) (phase 687).
+  `count(*) WHERE SearchPhrase = 'zzz'` 0.82 → 0.56 s (0.86 s).
 - `round`, `floor`, `ceil` and `trunc` of a DOUBLE, and `round_even` and `trunc` to a number of digits, work on the
   column's numbers rather than a value at a time. A sum of `round(trip_distance)` over 47 M taxi trips went from
   219 ms to 49 ms.
@@ -566,18 +526,18 @@
 - A `strlen` or `octet_length` the Parquet scan reads in place of a column's strings reads only the lengths before
   each value and of each dictionary entry, as C++'s `ByteArrayLengthColumnReader` does, without copying the strings
   or checking them for UTF-8. ClickBench's `sum(strlen(SearchPhrase))` (16 threads): 2.0 → 0.95 s of CPU, as the
-  C++ baseline takes (phase 683).
+  C++ baseline takes.
 - On Linux, the shell sets glibc's malloc to grow and trim each thread's heap 32 MiB at a time, and to map blocks of
   their own from 32 MiB. With glibc's defaults, a query gave the free tops of its threads' heaps back to the system
   and the next one faulted their pages in again: TPC-H SF1 Q18 at 8 threads took about 20,000 page faults per run,
   now 1,600 (DuckDB 2.0.1: 1,700), and 23.2 to 20.1 ms (2.0.1: 19.0), with 21% less CPU; ClickBench Q14 10% less
   time and Q18 20% less. Peak memory is 2-10% more, and TPC-H SF10 under a 400 MB `memory_limit` up to a fifth more
-  (Q18 510 to 610 MB). A `GLIBC_TUNABLES` in the environment stays in place of these settings (phase 672).
+  (Q18 510 to 610 MB). A `GLIBC_TUNABLES` in the environment stays in place of these settings.
 - Strings read from Parquet are checked for UTF-8 a page at a time, many bytes at once, rather than one string at a
   time; `length`, `strlen` and `octet_length` read the strings as they lie, rather than as a value for each row; and
   a `strlen` the scan reads in place of the strings no longer makes a value for each row. On ClickBench's
   `SearchPhrase` (100 million rows, 16 threads), CPU per query: `sum(length(...))` 6.3 → 3.0 s, `sum(strlen(...))`
-  7.5 → 2.0 s, and `count(*) WHERE SearchPhrase = 'zzz'` 2.4 → 2.0 s, as the C++ baseline takes (phase 677).
+  7.5 → 2.0 s, and `count(*) WHERE SearchPhrase = 'zzz'` 2.4 → 2.0 s, as the C++ baseline takes.
 - The parts of a TIMESTAMP (`year`, `month`, `hour`, `dayofweek`, `date_part('…', ts)`, `extract`, …) and
   `date_trunc('…', ts)` with a constant part are worked out on the column's numbers, the part's name read once per
   chunk, rather than a value at a time. A GROUP BY of `date_trunc('month', ts)` over 189 M rows went from 3.1 s to
@@ -586,14 +546,14 @@
   straight into its output, rather than into chunks first and then into the output; finds the groups that other
   threads may have too as it builds its table of their hashes, rather than looking each up again; and gives a new
   group the next state as it is, without a record of which groups have one. ClickBench Q18 (24 million groups,
-  16 threads): the merge takes about a tenth less, the query about 8% less CPU (phase 667).
+  16 threads): the merge takes about a tenth less, the query about 8% less CPU.
 - The merge of a grouped aggregate keeps to the query's threads (`SET threads`). It used one thread for each hardware
   thread, and started all its tasks at once: 16 threads on an 8-core machine with two threads a core, even at
-  `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less (phase 654).
+  `SET threads=2`. TPC-H Q18 at 8 threads on such a machine uses 8% less CPU, and Q13 11% less.
 - A hash join on several integer columns, or on one with `IS NOT DISTINCT FROM`, packs each row's values (and a bit
   for each null-safe NULL) into two or four words for its key, rather than encoding them as bytes, where they fit
   in 256 bits; and only RIGHT, FULL, RIGHT SEMI and RIGHT ANTI joins mark the build rows that matched. TPC-DS Q14
-  (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8 (phase 653).
+  (whose INTERSECT is a join on three BIGINTs) 272 to 244 ms at 1 thread, 94 to 88 ms at 8.
 - A GROUP BY whose keys are constant in a chunk, such as `filename`, a function of it or a hive partition column,
   finds the group once per chunk, and its counts, sums, minimums and maximums take the whole chunk at once rather
   than row by row. A count of each of 9 Parquet files' 189 M rows by `parse_filename(filename)` went from 0.7 s to
@@ -601,7 +561,7 @@
 - A GROUP BY whose threads' tables fill up again and again puts their groups in 256 partitions rather than 64 on
   a machine of 16 threads, from the second time each table fills, so that each partition the merge puts together is
   a quarter the size; tables that fill once keep 64. ClickBench Q18 (24 million groups, 16 threads): about 10%
-  faster, with a tenth less CPU (phase 655).
+  faster, with a tenth less CPU.
 - A function whose arguments are all constant in a chunk, such as `parse_filename(filename)` on a file scan, runs
   once per chunk and gives a constant, instead of once per row (not for `random`, `uuid` and other volatile ones).
   Counting the rows of each of 50 NYC taxi files by `parse_filename(filename)` took 9.4 s and now takes 1.8 s (the C++
@@ -611,25 +571,24 @@
   group out of the table each time it fills; memory accounting no longer sums every block of a growing table with
   each chunk; and a Top-N over many rows compares an integer first key as numbers against its boundary, making a
   sort key only for ties. ClickBench Q18 (24 million groups, 16 threads): about 6% faster, the Top-N after it about
-  three times faster (phase 649).
+  three times faster.
 - A grouped `min` or `max` of integers, DECIMALs, dates, times or timestamps keeps each group's value as a number
   that orders as the values do, compared once a row, rather than a sort key of bytes and a value behind a pointer:
   a grouped `max` over 3 million rows at 1 thread 52 to 20 ms with 10,000 groups and 37 to 12 ms with 100 (2.0.1:
-  22 and 10 ms); TPC-DS Q23 390 to 340 ms at 1 thread and 114 to 102 ms at 8 (phase 650).
+  22 and 10 ms); TPC-DS Q23 390 to 340 ms at 1 thread and 114 to 102 ms at 8.
 - Projections compute their columns from the chunk they are given instead of a copy of it, and a projection's casts
   write into the buffer they gave last once nothing holds it, rather than a new zeroed one each chunk. A perfect
   hash aggregate keeps its slot numbers from chunk to chunk instead of zeroing them. A grouped sum and average over
   30 million rows of a file, 8 threads: about 4% faster (16.1 to 15.4 ms).
 - A materialized CTE that puts its threads' rows together keeps their long strings where they are, rather than
-  copying their bytes again: TPC-DS Q67 at 8 threads 150 to 140 ms (7% fewer cycles), Q70 16% fewer cycles
-  (phase 647).
+  copying their bytes again: TPC-DS Q67 at 8 threads 150 to 140 ms (7% fewer cycles), Q70 16% fewer cycles.
 - A join filter of many keys over a wide range of values is set by each thread in words of its own, joined after,
   rather than by atomic writes into shared words, where there are at most 2 words a key for all threads; sparser
   filters still share their words but skip the write for a bit already set. TPC-DS Q14 at 8 threads: 120 to 110 ms,
-  9% fewer cycles (phase 646).
+  9% fewer cycles.
 - A GROUP BY of several small integer columns whose first rows have at most 16 groups keeps its groups in tables
   again, which add each group's values together, rather than a state for every possible combination: TPC-H Q1 back
-  from 145 to 64 ms on one thread and from 26 to 13 ms on 8, as before the states by slot of phase 599 (phase 644).
+  from 145 to 64 ms on one thread and from 26 to 13 ms on 8.
 - On ARM, bit-packed DELTA_FOR integers whose frame is small (within 2^25 either way) add it to each value before
   the running sum, in 32 bits, and ALP doubles whose factor is 1 skip that product. A grouped sum and average over
   30 million rows of a file: about 2% less CPU at 1 and at 8 threads.
@@ -643,7 +602,7 @@
   the process's file descriptors. ClickBench Q34 and Q35 at a 6 GB limit on 16 threads: 7.9 to 4.9 s and 8.2 to
   4.9 s.
 - A window over partitions of strings, ordered by a key of a few bytes, sorts its rows as pairs of numbers, as one
-  over keys of integers does since phase 613: the place of a row's partition among the partitions and its order key
+  over keys of integers does: the place of a row's partition among the partitions and its order key
   make its whole key. TPC-DS SF1 at 8 threads: Q67 144 to 137 ms, with 8% fewer cycles.
 - Each ALP and ALP_RD vector a scan reads no longer allocates for its exceptions or the text of an error it might
   raise. A grouped sum and average over 30 million rows of a file, 1 thread: about 1% faster.
@@ -834,75 +793,72 @@
   `arg_min` over lineitem in 4 groups 1.55 s and 1.3 GB to 30 ms and 66 MB; `arg_max` of a string 4.5 s and 2.6 GB
   to 80 ms and 180 MB; with no GROUP BY 3.0 s and 2.5 GB to 190 ms and 65 MB; `first(x ORDER BY y)` 2.8 s and 1.7 GB
   to 110 ms and 68 MB; over 100,000 groups 1.5 s to 330 ms. Of rows that tie for the least or greatest value, a
-  grouped one may now give any, as 2.0.1 does (phase 662).
+  grouped one may now give any, as 2.0.1 does.
 - `arg_min` and `arg_max` (and their `_null` and `_nulls_last` forms) of integers, DECIMALs, dates, times and
   timestamps by such a value keep each group's row as two numbers, as the C++ baseline does, rather than as a value
   and a sort key behind a pointer. TPC-H SF1, 8 threads: two of them over orders in 100,000 groups 310 ms and 541 MB
-  to 50 ms and 210 MB; over lineitem in 1.5 million groups 460 ms and 467 MB to 30 ms and 214 MB (phase 674).
+  to 50 ms and 210 MB; over lineitem in 1.5 million groups 460 ms and 467 MB to 30 ms and 214 MB.
 - `arg_min` and `arg_max` (and their `_null` and `_nulls_last` forms) of a VARCHAR or BLOB by an integer, DECIMAL,
   date, time or timestamp keep each group's row as the key's number and a copy of the string, made only when a row
-  wins. Their states also stay so where a merge combines the groups of its parts, which had undone most of phase 674's
+  wins. Their states also stay so where a merge combines the groups of its parts, which had undone most of the
   gain. TPC-H SF1, 8 threads: `arg_min(o_comment, o_totalprice)` and an `arg_max` over orders in 100,000 groups 320 ms
   and 486 MB to 80 ms and 336 MB; two string ones 470 ms and 657 MB to 120 ms and 362 MB; `arg_max(l_comment, ...)`
   over lineitem in 1.5 million groups 580 ms and 606 MB to 120 ms and 353 MB; two of integers in 100,000 groups
-  210 ms to 50 ms (phase 678).
+  210 ms to 50 ms.
 - `SELECT DISTINCT ON (keys) ... ORDER BY keys, ...` runs as a grouped aggregate that keeps each group's best row,
   as C++ does, rather than sorting every row first. Rows of numbers, dates, strings and the like are kept as bytes,
   and an ORDER BY of several columns as one sort key. TPC-H SF1, 8 threads: the last line of each order of lineitem
   1.17 s and 922 MB to 180 ms and 406 MB; the latest order of each customer 340 ms to 170 ms; the cheapest supplier
-  of each part 220 ms to 70 ms; four groups of lineitem 400 ms and 220 MB to 90 ms and 61 MB (phase 709).
+  of each part 220 ms to 70 ms; four groups of lineitem 400 ms and 220 MB to 90 ms and 61 MB.
 
 ### Fixes
 
 - A commit whose write to the log (`.wal`) fails now stops the database until it is opened again (or detached and
   attached; a server has to be restarted), and the log is cut back to the last confirmed commit. Before, the database
   went on behind an entry that was only partly written, so that later commits were missing from the file when it was
-  opened again, or it did not open ("computed checksum ... does not match"). Tried with 0.1.0 and 0.1.3 (phase 879).
+  opened again, or it did not open ("computed checksum ... does not match"). Tried with 0.1.0 and 0.1.3.
 - After a checkpoint fails, nothing more goes to the file or its log, also not from connections that were waiting for
   the checkpoint. Before, their commits could leave a database that did not open: "WAL checkpoint marker must be at the
   end of the WAL" or "WAL file does not match the database file". This was seen only with the test setting
   `debug_checkpoint_abort`, which stops a checkpoint as a crash would. Files left like that open now, with those
   commits, unless the checkpoint had finished writing the file and an `UPDATE` or `DELETE` follows: such a file is still
-  refused, and not changed (phase 879).
+  refused, and not changed.
 - Opening a database whose log is in two parts (`.wal` and `.wal.checkpoint`, as a crash during a checkpoint of DuckDB
-  leaves it) puts them together first. Before, a second crash at the wrong moment could have made changes count twice
-  (phase 879).
+  leaves it) puts them together first. Before, a second crash at the wrong moment could have made changes count twice.
 - A database that can't be written while it is opened, as on a full disk with changes left in its log, says so when it
-  is changed, rather than that writing the file is not ported. It can be read as before (phase 879).
+  is changed, rather than that writing the file is not ported. It can be read as before.
 - **Wrong results in 0.1.0 to 0.1.3:** after an `UPDATE` gave a column values beyond its earlier least or greatest one,
   a query for those values could find no rows when another connection of the same process queried the table at the same
   moment. The same query was right afterwards, but a transaction that began at that moment could keep the mistake until
   its end. `max` and `min` of the column could be wrong in the same way. Until you update,
-  `SET disabled_optimizers = 'statistics_propagation'` avoids it (phase 872).
+  `SET disabled_optimizers = 'statistics_propagation'` avoids it.
 - **Wrong results in 0.1.0 to 0.1.3:** a query of a table in a database file could count rows twice or miss rows, or fail
   with "index out of bounds", while another connection of the same process added many rows to that table, as an `INSERT`
   of 200,000 rows does. A transaction that began just then could see the same. Each query now sees all rows of such a
-  statement or none. The files are not affected, unless what such a query gave was written to them (phase 872).
+  statement or none. The files are not affected, unless what such a query gave was written to them.
 - **Wrong results:** in database files that were written with a storage version before 2.0, such as those of the C++
   baseline's 1.x releases, filters missed the rows with the smallest text of a column: `WHERE day = 'Friday'` found
   nothing where `Friday` is the first of the names. `<=`, `<>`, `>`, `IN`, joins and `CASE WHEN` with that text were
   wrong too. **`DELETE` and `UPDATE` with such filters left out rows**, so they may have to be run again. `min` and
   `max` of texts longer than 8 bytes gave a cut-off text. Releases 0.1.0 to 0.1.3 are affected, once a file is opened
   again or after a `CHECKPOINT`; tables in memory, and those written with storage version 2.0 from the start, are not
-  affected. Until you update, `SET disabled_optimizers = 'statistics_propagation'` avoids the wrong results (phase 869).
+  affected. Until you update, `SET disabled_optimizers = 'statistics_propagation'` avoids the wrong results.
 - **Wrong statistics in files:** a file can be raised from such an older storage version to 2.0 or newer by attaching it
   with `STORAGE_VERSION`, in PintailDB or the C++ baseline. When releases 0.1.0 to 0.1.3 then added rows to a table from
   before that and wrote a checkpoint, they could write a wrong smallest text into its statistics, with which the C++
   baseline misses the same rows. The rows themselves are intact, and files that were never raised are not affected. To
   put such a file right: update to this release, which reads it correctly; open it and run `CHECKPOINT`, which writes
   the statistics again; then run again any `DELETE` or `UPDATE` that may have missed rows. Don't write to it with an
-  older release after that. Without updating, `COPY FROM DATABASE` into a new file gives one with the right statistics
-  (phase 869).
+  older release after that. Without updating, `COPY FROM DATABASE` into a new file gives one with the right statistics.
 - **Wrong results:** `min` and `max` of a text column, without `GROUP BY`, gave a cut-off text when the table was in a
   database file and had texts longer than 12 bytes: `max` of `Clerk#000001000` gave `Clerk#000002`. This happened after a
   checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
-  affected, nor `min` and `max` with `GROUP BY`. The texts in the files are right, and the same query gives them now (phase
-  864).
+  affected, nor `min` and `max` with `GROUP BY`. The texts in the files are right, and the same query gives them now.
 - `epoch`, `date_sub` and `date_diff` of dates beyond the range of timestamps (about the years 290309 BC to 294247)
   gave wrong numbers. `epoch` and `date_diff` in hours, minutes and seconds are now exact, and the rest is an error, as in
-  C++ (phase 858).
+  C++.
 - With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
-  that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
+  that could not go to the workers. What worker processes read is still not in the server's log.
 - **Unreadable tables, in 0.1.0 to 0.1.3:** a `CHECKPOINT`, also an automatic one, could come between an `INSERT` or
   `CREATE TABLE AS` of another connection and its entry in the log. When more than 614,400 rows were on their way to one
   table then, from one statement or from several connections at once, some of them could not be read after the file was
@@ -913,12 +869,12 @@
   example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table, and if the log
   beside such a file (`.wal`) has an `UPDATE` of that table, the database does not open at all. `ATTACH` with the new
   option `SKIP_DAMAGED_ROWS` opens it and leaves the damaged rows out (see Attached databases and storage). Keep the file
-  and its log until you have what you need, and load the lost rows again from their source or a backup (phase 872).
+  and its log until you have what you need, and load the lost rows again from their source or a backup.
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
-  the window is the one it ranks by (phase 796).
+  the window is the one it ranks by.
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
-  leaves most rows out, `lag` and `lead` of far rows, and the sorts of one thread (phase 809).
-- `list(DISTINCT x)` over the rows of a window frame keeps a NULL among the values, as it does elsewhere (phase 809).
+  leaves most rows out, `lag` and `lead` of far rows, and the sorts of one thread.
+- `list(DISTINCT x)` over the rows of a window frame keeps a NULL among the values, as it does elsewhere.
 - `SET`, `RESET` and `PRAGMA name = value` on a connection no longer wait while another connection's streamed result is
   open. A program that read two results in turn, with `SET threads` on the second connection, could wait forever: the
   `SET` waited for the first result to be read to its end.
@@ -942,36 +898,34 @@
   failing at about 2 GiB.
 - `INSERT INTO t SELECT ... FROM t WHERE ...` no longer fails with `INTERNAL Error: index out of bounds` when the
   rows of `t` are still in the database file. The filtered scan looked up the table's row groups again for each one it
-  read, and found those the INSERT had added meanwhile; it now reads the rows the table had when the scan started
-  (phase 756).
+  read, and found those the INSERT had added meanwhile; it now reads the rows the table had when the scan started.
 - A chain of joins whose build sides each have a million rows or more no longer fails with `INTERNAL Error: a column
   of the child` when a column from below the chain is read above it, as in a row of LEFT joins under an aggregate.
-  Each join puts its columns under new names when it compresses them; the operators above now read the last join's
-  (phase 741).
+  Each join puts its columns under new names when it compresses them; the operators above now read the last join's.
 - A hash join, aggregate or sort gives the memory it holds back when it is done with, not only at the end of the
   query. The recursive part of a recursive CTE is planned again each round, so a recursive CTE with joins in it kept
   the builds of every round counted against `memory_limit`: a query of a few hundred rows (issue 15483's) ran out of
-  8 MiB, and now runs in 1 MiB (phase 686).
+  8 MiB, and now runs in 1 MiB.
 - A deep query plan overflowed the stack of a thread with Rust's default 2 MiB when its physical operators were made:
   each level of the plan took 8 KB there, and a chain of 48 EXCEPTs (237 levels) crashed the process, as the corpus
   file `join_order_deep_setop_chain.test` did. A level now takes about a third of that: 64 EXCEPTs plan on 2 MiB, and
-  200 on the 8 MiB of a main thread (phase 684).
+  200 on the 8 MiB of a main thread.
 - `dynamic_or_filter_threshold` and `join_filter_pushdown` in `disabled_optimizers` were kept for the whole process,
   whichever connection had planned last: a connection's setting could change the join filters of another
   connection, or of another database, planning at the same time. Each connection now plans with its own threshold, and
   each database with its own `disabled_optimizers`. `null_safe_runtime_filter_plan.test` failed 3 to 7 runs in 10 of
-  test/sql/join (phase 673).
+  test/sql/join.
 - Spill files of a process that was killed (by the system when it ran out of memory, say) stayed in the temporary
   directory for good: one folder had 13 GB of them. The first query of a process that uses a temporary directory now
   deletes the spill files there (`pintail_temp_storage_<pid>_<n>.tmp`) of processes that have ended. Files of running
-  processes are kept. Not on Windows yet (phase 661).
+  processes are kept. Not on Windows yet.
 - A hash join that spilled to disk read each spilled partition back whole, and failed with an out-of-memory error
   when the pool had no room for one, as when several joins of a query read theirs at once. A partition that doesn't
   fit is now split into parts by more bits of its keys' hash, its probe rows too, and each part joins on its own
-  (up to four times; a key that many rows share can still be too large) (phase 663).
+  (up to four times; a key that many rows share can still be too large).
 - A hash join with a small build side (under about 32,000 rows) failed with an out-of-memory error when the pool had
   no room left for it, as when in-memory tables fill most of `memory_limit`, though it could have spilled. It now
-  spills its rows to the temporary directory instead (phase 657).
+  spills its rows to the temporary directory instead.
 - A join without equality conditions, which can't spill, failed with an out-of-memory error (`could not allocate block
   of size ...`) when hash joins of the same query filled `memory_limit` first, as happened now and then on a busy
   machine. It now takes the room those joins hold, and they spill the rows that come next. What can't spill still has
@@ -979,14 +933,14 @@
   most what they hold.
 - A correlated subquery whose join spilled to disk lost the rows of the partitions it spilled: under a tight
   `memory_limit`, `SELECT a.i, (SELECT b.x FROM b WHERE b.x = a.i) FROM a` could return half of `a`'s rows. The join
-  inside a DELIM join now gives them after its input, as other joins do (phase 651).
+  inside a DELIM join now gives them after its input, as other joins do.
 - `SET debug_force_external = true` makes the operators that can spill (hash joins, aggregates, sorts, results) keep
   at most 64 KiB in memory and spill the rest, as its description says; before, it was accepted and did nothing. It
-  doesn't force anything when there is no temporary directory or `max_temp_directory_size` is 0 (phase 651).
+  doesn't force anything when there is no temporary directory or `max_temp_directory_size` is 0.
 
 - A query that runs past `max_execution_time` fails even when the time runs out while its threads' rows are put
   together into the result, after the last chunk: a `SELECT DISTINCT` of 50 million rows could return them at 57 ms
-  with a limit of 50 ms (phase 648).
+  with a limit of 50 ms.
 
 - A GROUP BY of many groups stays within `memory_limit`. The groups that threads' tables put into partitions
   weren't counted against the limit, and once some spilled, every thread's groups went into one more table, which
