@@ -3000,8 +3000,13 @@ pub fn bind_date_function(name: &str, children: Vec<BoundExpr>) -> Result<BoundE
     } else {
         None
     };
+    let truncates = lower == "date_trunc" || lower == "datetrunc";
     let id = value.return_type.id();
     let value = match id {
+        // `date_trunc` has no overloads for these: they are cast, which rounds a TIMESTAMP_NS
+        LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs | LogicalTypeId::TimestampNs if truncates => {
+            value.clone().cast_to(&LogicalType::TIMESTAMP, false)
+        }
         LogicalTypeId::Date
         | LogicalTypeId::Timestamp
         | LogicalTypeId::TimestampTz

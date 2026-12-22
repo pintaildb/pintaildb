@@ -880,6 +880,14 @@ fn temporal_values(row: &[Value], child: &LogicalType, inclusive: bool) -> Resul
     Value::list(child.clone(), items)
 }
 
+/// Whether `ty` is a TIMESTAMP_S, TIMESTAMP_MS or TIMESTAMP_NS, which the functions of a TIMESTAMP take by a cast.
+fn is_timestamp_of_other_unit(ty: &LogicalType) -> bool {
+    matches!(
+        ty.id(),
+        LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs | LogicalTypeId::TimestampNs
+    )
+}
+
 /// `range(start, stop, interval)`, or `None` if these are other arguments.
 pub fn bind_temporal_range(
     name: &str,
@@ -889,7 +897,7 @@ pub fn bind_temporal_range(
         matches!(
             ty.id(),
             LogicalTypeId::Date | LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz
-        )
+        ) || is_timestamp_of_other_unit(ty)
     };
     // a NULL bound takes the type of the other (`NULL` casts to any overload)
     let bounds = &children.get(..2).unwrap_or_default();
@@ -911,7 +919,7 @@ pub fn bind_temporal_range(
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            if i < 2 && is_null(&c.return_type) {
+            if i < 2 && (is_null(&c.return_type) || is_timestamp_of_other_unit(&c.return_type)) {
                 c.cast_to(&child, false)
             } else {
                 c
@@ -1972,6 +1980,33 @@ pub fn bind_function(name: &str, names: &[String], mut children: Vec<BoundExpr>)
         }
         "time_bucket" => {
             count_args(&lower, &children, 2, 3)?;
+            // the overloads are those of DATE, TIMESTAMP and TIMESTAMPTZ
+            if children[1..].iter().any(|c| is_timestamp_of_other_unit(&c.return_type)) {
+                // a text names a time zone, which only the overload of ICU takes
+                let zone = children
+                    .get(2)
+                    .is_some_and(|c| c.return_type.id() == LogicalTypeId::Varchar);
+                if zone && super::icu::current().is_none() {
+                    return Err(binder_error(format!(
+                        "No function matches the given name and argument types 'time_bucket(INTERVAL, {}, VARCHAR)'.",
+                        children[1].return_type
+                    )));
+                }
+                let zoned = zone
+                    || children[1..]
+                        .iter()
+                        .any(|c| c.return_type.id() == LogicalTypeId::TimestampTz);
+                let common = if zoned {
+                    LogicalType::new(LogicalTypeId::TimestampTz)
+                } else {
+                    LogicalType::TIMESTAMP
+                };
+                for child in &mut children[1..] {
+                    if child.return_type.id() == LogicalTypeId::Date || is_timestamp_of_other_unit(&child.return_type) {
+                        *child = child.clone().cast_to(&common, false);
+                    }
+                }
+            }
             let mut ty = children[1].return_type.clone();
             if ty.id() == LogicalTypeId::TimestampTzNs && super::icu::current().is_some() {
                 ty = LogicalType::new(LogicalTypeId::TimestampTz);
