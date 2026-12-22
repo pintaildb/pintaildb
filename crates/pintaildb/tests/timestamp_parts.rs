@@ -724,10 +724,6 @@ fn buckets_of_every_precision() {
                 ["2024-02-28 13:00:01", "NULL", "NULL", "NULL", "2024-02-28 23:59:59"],
             ),
         ] {
-            // a DATE with a TIMESTAMP as its origin is another matter
-            if ty == "TIMESTAMP" && call.contains("DATE") {
-                continue;
-            }
             for (i, expected) in (1..).zip(expected) {
                 let column = format!("SELECT coalesce(CAST({call} AS VARCHAR), 'NULL') FROM t WHERE i = {i}");
                 assert_eq!(one(&mut conn, &column), expected, "{ty}: {column}");
@@ -757,7 +753,7 @@ fn buckets_of_every_precision() {
         .err()
         .unwrap_or_else(|| panic!("{zoned} gave a result"))
         .to_string();
-    assert!(error.contains("No function matches"), "{error}");
+    assert!(error.contains("Could not choose a best candidate function"), "{error}");
     conn.query("LOAD icu").unwrap();
     conn.query("SET TimeZone = 'UTC'").unwrap();
     assert_eq!(one(&mut conn, zoned), "TIMESTAMP WITH TIME ZONE|2024-02-28 15:00:00+00");
@@ -766,6 +762,93 @@ fn buckets_of_every_precision() {
         let sql = format!(
             "SELECT CAST(time_bucket(INTERVAL 1 DAY, CAST('2024-02-29 23:59:59.{nanos}' AS TIMESTAMP_NS)) AS VARCHAR)"
         );
+        assert_eq!(one(&mut conn, &sql), expected, "{sql}");
+    }
+}
+
+/// `time_bucket` of a mix of types is of the type that both cast to, and a text is a time zone or refused; the expected
+/// results are DuckDB 2.0.1's, which always has ICU.
+#[test]
+fn buckets_of_mixed_types() {
+    const DAY: &str = "DATE '2024-02-29'";
+    const TS: &str = "TIMESTAMP '2024-01-01 05:00:00'";
+    const NS: &str = "TIMESTAMP_NS '2024-01-01 05:00:00'";
+    const TZ: &str = "TIMESTAMPTZ '2024-01-01 05:00:00+00'";
+    const AMBIGUOUS: &str = "Could not choose a best candidate function";
+    const NONE: &str = "No function matches";
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    // the calls with constants and with columns
+    let check = |conn: &mut Connection, value: &str, third: &str, constant: &str, column: &str| {
+        let calls = [
+            (
+                format!("SELECT time_bucket(INTERVAL 1 DAY, {value}, {third}) AS b"),
+                constant,
+            ),
+            (
+                format!(
+                    "SELECT time_bucket(INTERVAL 1 DAY, x, y) AS b FROM (SELECT {value} AS x, {third} AS y FROM range(1))"
+                ),
+                column,
+            ),
+        ];
+        for (call, expected) in calls {
+            let sql = format!("SELECT concat_ws('|', typeof(b), b) FROM ({call})");
+            if expected == AMBIGUOUS || expected == NONE {
+                let error = conn
+                    .query(&sql)
+                    .err()
+                    .unwrap_or_else(|| panic!("{sql} runs"))
+                    .to_string();
+                assert!(error.contains(expected), "{sql}: {error}");
+            } else {
+                assert_eq!(one(conn, &sql), expected, "{sql}");
+            }
+        }
+    };
+    for icu in [false, true] {
+        if icu {
+            conn.query("LOAD icu").unwrap();
+            conn.query("SET TimeZone = 'UTC'").unwrap();
+        }
+        for (value, origin, expected) in [
+            (DAY, DAY, "DATE|2024-02-29"),
+            (DAY, TS, "TIMESTAMP|2024-02-28 05:00:00"),
+            (DAY, NS, "TIMESTAMP|2024-02-28 05:00:00"),
+            (DAY, TZ, "TIMESTAMP WITH TIME ZONE|2024-02-28 05:00:00+00"),
+            (DAY, "INTERVAL 1 HOUR", "DATE|2024-02-28"),
+            (TS, DAY, "TIMESTAMP|2024-01-01 00:00:00"),
+            (TS, TS, "TIMESTAMP|2024-01-01 05:00:00"),
+            (TS, TZ, "TIMESTAMP WITH TIME ZONE|2024-01-01 05:00:00+00"),
+            (TZ, DAY, "TIMESTAMP WITH TIME ZONE|2024-01-01 00:00:00+00"),
+            (TZ, TS, "TIMESTAMP WITH TIME ZONE|2024-01-01 05:00:00+00"),
+            (TZ, TZ, "TIMESTAMP WITH TIME ZONE|2024-01-01 05:00:00+00"),
+            (TZ, NS, NONE),
+            (NS, TZ, NONE),
+        ] {
+            check(&mut conn, value, origin, expected, expected);
+        }
+        // a column of texts is one of time zones, which need ICU
+        let zoned = |bucket| if icu { bucket } else { NONE };
+        let day = zoned("TIMESTAMP WITH TIME ZONE|2024-02-29 00:00:00+00");
+        let first = zoned("TIMESTAMP WITH TIME ZONE|2024-01-01 00:00:00+00");
+        check(&mut conn, DAY, "'UTC'", AMBIGUOUS, day);
+        check(&mut conn, TS, "'UTC'", AMBIGUOUS, first);
+        check(&mut conn, NS, "'UTC'", AMBIGUOUS, NONE);
+        check(&mut conn, TZ, "'UTC'", if icu { first } else { AMBIGUOUS }, first);
+    }
+    // a DATE is midnight in the session's zone
+    conn.query("SET TimeZone = 'Asia/Tokyo'").unwrap();
+    let expected = "TIMESTAMP WITH TIME ZONE|2024-02-28 14:00:00+09";
+    check(&mut conn, DAY, TZ, expected, expected);
+    // infinities, a text as the width, and a NULL
+    for (call, expected) in [
+        ("DATE 'infinity', TIMESTAMP '2024-01-01'", "TIMESTAMP|infinity"),
+        ("DATE '2024-02-29', TIMESTAMP 'infinity'", "TIMESTAMP"),
+        ("DATE 'infinity', TIMESTAMP 'infinity'", "TIMESTAMP"),
+        ("TIMESTAMP '2024-02-29', NULL", "TIMESTAMP"),
+        ("NULL, DATE '2024-02-29'", "DATE"),
+    ] {
+        let sql = format!("SELECT concat_ws('|', typeof(b), b) FROM (SELECT time_bucket('1 day', {call}) AS b)");
         assert_eq!(one(&mut conn, &sql), expected, "{sql}");
     }
 }
