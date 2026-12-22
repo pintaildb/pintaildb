@@ -113,7 +113,7 @@ pub async fn serve(server: Arc<Server>, listener: TcpListener) -> std::io::Resul
     let state = config
         .state_dir(server.config().data_dir.as_deref())
         .ok_or_else(|| std::io::Error::other("[notebook] has no state_dir"))?;
-    let tls = server.tls.as_ref().map(|(acceptor, _)| acceptor.clone());
+    let tls = server.tls.as_ref().map(|tls| tls.notebook.clone());
     let hub = Hub::new(
         Arc::new(Users { server: server.clone() }),
         Settings {

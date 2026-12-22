@@ -129,7 +129,7 @@ The sources, the configuration examples and the tests.
 | `src/compat.rs` | What Postgres clients query that the engine lacks: `setup` makes per-session TEMP macros for `pg_catalog` functions and tables, and `translate` rewrites statements and handles `SET` / `SHOW` of client settings. |
 | `src/encode.rs` | Types, rows and errors on the Postgres wire: `pg_type`, `fields`, `rows` (from typed vectors), `parameters`, and `error` with its SQLSTATE (`sqlstate`). |
 | `src/pgtypes.rs` | Values in Postgres text and binary formats: dates, times, timestamps, intervals, numerics and UUIDs (`Cell`, `numeric_text`). |
-| `src/tls.rs` | `acceptor`: a rustls acceptor from the `[tls]` certificate chain and key. |
+| `src/tls.rs` | `load`: the rustls acceptors of the Postgres and notebook listeners, from the `[tls]` certificate chain and key. |
 
 ### Logins and limits
 

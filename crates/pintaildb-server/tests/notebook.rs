@@ -2,14 +2,15 @@
 //! server shares with its Postgres clients (and its sandbox), failed logins count towards the lockout, and logins go
 //! to the audit log.
 
-use pintaildb_server::config::{Audit, Config, Limits, User, to_hex};
+use pintaildb_server::config::{Audit, Config, Limits, Tls, User, to_hex};
 use pintaildb_server::{Server, hash_password};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_postgres::NoTls;
+use tokio_rustls::{TlsConnector, rustls};
 
 fn user(name: &str, password: &str, databases: &[&str]) -> User {
     let (salt, salted) = hash_password(password);
@@ -21,8 +22,8 @@ fn user(name: &str, password: &str, databases: &[&str]) -> User {
     }
 }
 
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("pintail-server-notebook-{}", std::process::id()));
+fn temp_dir(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("pintail-server-notebook-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -66,7 +67,18 @@ impl Answer {
 }
 
 async fn send(address: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Answer {
-    let mut stream = TcpStream::connect(address).await.unwrap();
+    let stream = TcpStream::connect(address).await.unwrap();
+    send_on(stream, method, path, headers, body).await
+}
+
+/// Sends a request on `stream`, a TCP or TLS connection, and reads its answer.
+async fn send_on(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Answer {
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: notebook\r\nConnection: close\r\n");
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -117,7 +129,7 @@ async fn run(address: SocketAddr, cookie: &str, sql: &str) -> Answer {
 
 #[tokio::test]
 async fn the_servers_users_log_in_to_the_notebook() {
-    let dir = temp_dir();
+    let dir = temp_dir("users");
     let config = config(&dir);
     config.check().unwrap();
     let postgres = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -210,5 +222,94 @@ async fn the_servers_users_log_in_to_the_notebook() {
         audit.lines().any(|l| l.contains("\"notebook\"") && l.contains("alice")),
         "{audit}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tls").join(name)
+}
+
+/// A TLS client that trusts the test CA and offers the ALPN protocols `alpn`.
+fn tls_client(alpn: &[&str]) -> TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in rustls_pki_types::pem::PemObject::pem_file_iter(fixture("ca.crt")).unwrap() {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    #[allow(
+        deprecated,
+        reason = "ring is the provider the build has; rustls advises against it for lack of post-quantum keys"
+    )]
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.as_bytes().to_vec()).collect();
+    TlsConnector::from(Arc::new(config))
+}
+
+/// Connects with TLS to `address`; gives the stream and the ALPN protocol the server chose.
+async fn connect_tls(
+    address: SocketAddr,
+    alpn: &[&str],
+) -> std::io::Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<String>)> {
+    let socket = TcpStream::connect(address).await?;
+    let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let stream = tls_client(alpn).connect(name, socket).await?;
+    let protocol = stream.get_ref().1.alpn_protocol();
+    let protocol = protocol.map(|protocol| String::from_utf8_lossy(protocol).into_owned());
+    Ok((stream, protocol))
+}
+
+/// Browsers offer `h2` and `http/1.1` in the TLS handshake, which the notebook's listener refused while it had the
+/// ALPN protocol of the Postgres listener.
+#[tokio::test]
+async fn a_browser_opens_the_notebook_over_tls() {
+    const BROWSER: &[&str] = &["h2", "http/1.1"];
+    let dir = temp_dir("tls");
+    let mut config = config(&dir);
+    config.plaintext = false;
+    config.tls = Some(Tls {
+        cert: fixture("server.crt"),
+        key: fixture("server.key"),
+    });
+    config.check().unwrap();
+    let postgres = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let postgres_address = postgres.local_addr().unwrap();
+    let notebook = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = notebook.local_addr().unwrap();
+    let server: Arc<Server> = Server::new(config).unwrap();
+    tokio::spawn(server.clone().serve(postgres));
+    tokio::spawn(pintaildb_server::notebook::serve(server.clone(), notebook));
+
+    let (stream, protocol) = connect_tls(address, BROWSER).await.unwrap();
+    assert_eq!(protocol.as_deref(), Some("http/1.1"));
+    let form = "user=alice&password=wonderland";
+    let alice = send_on(stream, "POST", "/login", &[FORM], form).await;
+    assert_eq!(alice.status, 303, "{}", alice.body);
+    assert!(alice.header("set-cookie").contains("Secure"), "{:?}", alice.headers);
+    let cookie = alice.cookie();
+
+    let (stream, _) = connect_tls(address, BROWSER).await.unwrap();
+    let headers = [
+        ("Cookie", cookie.as_str()),
+        ("Origin", "https://notebook"),
+        ("Content-Type", "application/json"),
+    ];
+    let query = serde_json::json!({ "sql": "SELECT concat('read ', 'over TLS') AS answer", "rows": 10 }).to_string();
+    let answer = send_on(stream, "POST", "/api/run", &headers, &query).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    // the rows come as Arrow, which keeps the text as it is
+    assert!(answer.body.contains("read over TLS"), "{}", answer.body);
+
+    // a client that offers no protocol still connects
+    let (stream, protocol) = connect_tls(address, &[]).await.unwrap();
+    assert_eq!(protocol, None);
+    assert_eq!(send_on(stream, "GET", "/", &[], "").await.status, 303);
+
+    // the Postgres listener keeps its own protocol (`sslnegotiation=direct`), and takes no browser
+    let (_, protocol) = connect_tls(postgres_address, &["postgresql"]).await.unwrap();
+    assert_eq!(protocol.as_deref(), Some("postgresql"));
+    assert!(connect_tls(postgres_address, BROWSER).await.is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

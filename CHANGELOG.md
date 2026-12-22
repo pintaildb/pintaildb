@@ -35,6 +35,8 @@
 - Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
   wide frames at once. Before, it could go on for several seconds
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
+- With `[tls]` on, browsers can open the server's notebook. In 0.1.5 and earlier, the TLS handshake failed
+  ([#NN](https://github.com/pintaildb/pintaildb/pull/NN)).
 
 ### Performance
 

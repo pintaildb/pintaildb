@@ -53,14 +53,13 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
 
 /// What every session of a server shares: its configuration, its open databases, the runs that cancel
 /// requests and shutdown interrupt, and the limits on sessions and running queries.
 pub struct Server {
     config: Config,
-    /// the TLS of `config.tls`, and its certificates as PEM for SCRAM channel binding
-    tls: Option<(TlsAcceptor, Vec<u8>)>,
+    /// the TLS of `config.tls`
+    tls: Option<tls::ServerTls>,
     databases: Mutex<HashMap<String, Arc<Database>>>,
     /// the queries taken and the backup being written, which cancel requests and shutdown interrupt
     runs: Arc<runs::Runs>,
@@ -158,7 +157,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Server {
     /// A server of `config`; fails when its TLS certificate or key can't be read, or its audit file opened.
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
-        let tls = config.tls.as_ref().map(tls::acceptor).transpose()?;
+        let tls = config.tls.as_ref().map(tls::load).transpose()?;
         let audit = config
             .audit
             .as_ref()
@@ -431,7 +430,7 @@ impl Server {
             };
             self.metrics.connection();
             let handlers = Handlers::new(self.clone());
-            let tls = self.tls.as_ref().map(|(acceptor, _)| acceptor.clone());
+            let tls = self.tls.as_ref().map(|tls| tls.postgres.clone());
             let mut clients = lock(&self.clients);
             // forget the tasks of clients that have gone
             while clients.try_join_next().is_some() {}
@@ -1008,7 +1007,7 @@ impl PgWireServerHandlers for Handlers {
         parameters.scram_iterations = config::SCRAM_ITERATIONS;
         let mut scram = ScramAuth::new(Arc::new(Users(self.server.clone())));
         scram.set_iterations(config::SCRAM_ITERATIONS);
-        if let Some((_, certificates)) = &self.server.tls {
+        if let Some(tls::ServerTls { certificates, .. }) = &self.server.tls {
             // SCRAM-SHA-256-PLUS: the password exchange is bound to this TLS session. The certificate was read
             // once already, so this can't fail on it; without binding, plain SCRAM still works.
             let _ = scram.configure_certificate(certificates);
