@@ -18,6 +18,8 @@
   and not read to its end. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused.
 - A damaged compressed text column is always reported as corrupt. Before, a query that read only rows before the damage
   gave a result without an error.
+- Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
+  tried after a quarter of a second. The notebook's webhook and the server's OIDC key requests do the same.
 
 ### Performance
 

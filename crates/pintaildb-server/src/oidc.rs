@@ -212,7 +212,7 @@ async fn fetch(uri: &str, tls: Arc<ClientConfig>) -> Result<String, String> {
         .to_string();
     let port = parsed.port_u16().unwrap_or(443);
     let authority = parsed.authority().ok_or("no host")?.to_string();
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+    let tcp = pintaildb_httpfs::connect::connect(&host, port)
         .await
         .map_err(|error| format!("connecting: {error}"))?;
     let name = rustls_pki_types::ServerName::try_from(host).map_err(|error| error.to_string())?;

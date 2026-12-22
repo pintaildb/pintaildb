@@ -2398,6 +2398,7 @@ dependencies = [
  "markdown",
  "pintaildb",
  "pintaildb-common",
+ "pintaildb-httpfs",
  "pintaildb-parser",
  "ring",
  "rustls-pki-types",
