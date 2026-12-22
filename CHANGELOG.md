@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP column, also as `date_part`, work on whole
+  vectors with a division less per row (phase 874).
+
 ## 0.1.4
 
 ### Changes that may need attention
@@ -215,8 +222,6 @@
 
 ### Performance
 
-- `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP column, also as `date_part`, work on whole
-  vectors with a division less per row (phase 874).
 - Every part of a DATE column (`week`, `dayofweek`, `epoch`, `date_part('isoyear', d)`, ...), `last_day`, `monthname` and
   `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
   they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of
