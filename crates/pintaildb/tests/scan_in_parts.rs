@@ -26,13 +26,13 @@ fn parts_of_row_groups_give_the_rows_of_the_groups() {
     {
         let db = Database::open(&path, false).unwrap();
         let mut connection = db.connect().unwrap();
-        // strings of many segments a group (one with NULLs), of one segment, bit-packed numbers with NULLs, floats,
+        // strings of many segments a group (one with NULLs), of a few and of one segment, bit-packed numbers with NULLs, floats,
         // runs and a constant
         connection
             .query(&format!(
                 "CREATE TABLE t AS SELECT i, repeat(md5(i::VARCHAR), 1 + (i % 5)::INTEGER) AS text, \
                  CASE WHEN i % 11 = 0 THEN NULL ELSE sha256(i::VARCHAR) END AS maybe_text, \
-                 'group ' || (i % 7) AS label, CASE WHEN i % 13 = 0 THEN NULL ELSE i * 3 END AS maybe, \
+                 'group ' || (i % 7) AS label, 'name ' || i AS name, 'word ' || (i % 9000) AS word, CASE WHEN i % 13 = 0 THEN NULL ELSE i * 3 END AS maybe, \
                  ((i * 7919) % 100000)::DOUBLE / 100 AS float, i // 5000 AS run, 42 AS same FROM range({ROWS}) r(i)"
             ))
             .unwrap();
@@ -55,6 +55,12 @@ fn parts_of_row_groups_give_the_rows_of_the_groups() {
         "SELECT text, i FROM t",
         "SELECT i, maybe, float, run FROM t",
         "SELECT label, same FROM t",
+        // strings of fewer segments than a group has parts, mostly distinct and not
+        "SELECT name, i FROM t",
+        "SELECT word, name, label FROM t",
+        "SELECT max(name), min(word), count(DISTINCT name), count(DISTINCT word) FROM t",
+        "SELECT name, word FROM t WHERE i % 3 > 0",
+        "SELECT name, i FROM t WHERE word < 'word 5' AND maybe IS NOT NULL",
         "SELECT rowid, maybe_text FROM t",
         // filters, that keep most rows and few
         "SELECT i, text, maybe FROM t WHERE maybe_text > '2'",
@@ -69,7 +75,7 @@ fn parts_of_row_groups_give_the_rows_of_the_groups() {
     one.query("SET threads=1").unwrap();
     let expected: Vec<_> = queries.iter().map(|sql| rows(&mut one, sql)).collect();
     assert_eq!(expected[0].len(), ROWS);
-    for threads in [3, 8] {
+    for threads in [2, 3, 8] {
         one.query(&format!("SET threads={threads}")).unwrap();
         for (sql, expected) in queries.iter().zip(&expected) {
             let found = rows(&mut one, sql);

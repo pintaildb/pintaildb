@@ -18,6 +18,19 @@
 
 - With workers (experimental), a table filtered by an `IN` list of five or more constants is read by all of them, each a
   share. Before, one worker read all of it (phase 871).
+### Performance
+
+- Threads that read a table of few row groups take less memory also where its strings are short, or where a filter
+  keeps most of the rows: each thread reads its own part of a row group, and of a part of a segment of strings decodes
+  those of its rows, where one thread decoded the group for the others. On TPC-H SF1 at 8 threads, reading the
+  strings of `customer` peaks at 58 MiB instead of 70 and takes 4.7 ms instead of 13.0, and a filter of `partsupp` that
+  keeps half its rows peaks at 75 MiB instead of 161 (phase 856).
+
+### Fixes
+
+- A damaged database file, in which the lengths of a compressed text column add up to more than its stored text, is now
+  always reported as corrupt. Before, a filter that keeps few rows, or a read of single rows by row id, gave a result
+  without an error when the rows it read came before the damage (phase 856).
 
 ## 0.1.4
 

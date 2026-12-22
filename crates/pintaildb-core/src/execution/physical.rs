@@ -950,8 +950,7 @@ impl PhysicalTableScan {
     }
 
     /// The chunks of row group `index` of a file, as its morsel gives them: read whole, then by vector, or for a
-    /// filter its rows that pass. Without a filter, of only the rows `part` of the group, if given, which are those of a
-    /// part of [`TableSource::part_starts`].
+    /// filter its rows that pass. Of only the rows `part` of the group, if given ([`Self::part_starts`]).
     fn scan_file_group(
         &self,
         state: &ParallelFileScan,
@@ -966,7 +965,8 @@ impl PhysicalTableScan {
         if self.filter.is_some() {
             let group_rows = state.source.group_rows(index);
             let rows = group_rows.min(state.rows.saturating_sub(group_start));
-            return self.scan_group_filtered(&*state.source, index, group_start, rows, 0..rows, &state.ids, emit);
+            let part = part.map_or(0..rows, |part| part.start.min(rows)..part.end.min(rows));
+            return self.scan_group_filtered(&*state.source, index, group_start, rows, part, &state.ids, emit);
         }
         // the vectors that stand for columns nothing reads, made here rather than cloned from those the threads share:
         // a vector's clone counts in its buffer, which all threads would count in at once, chunk after chunk
@@ -1005,7 +1005,7 @@ impl PhysicalTableScan {
             None => 0..usize::MAX,
         };
         if let (Some(part), Some(vectors)) = (&part, &mut vectors) {
-            vectors.skip_to(part.start)?;
+            vectors.read_part(part.clone())?;
         }
         let mut rows_read = 0;
         let mut chunks = group.chunks().skip(wanted.start);
@@ -1066,13 +1066,22 @@ impl PhysicalTableScan {
     }
 
     /// Where the parts of group `group` start, and its end, if each is read on its own
-    /// ([`TableSource::part_starts`]). Not with a filter: what its chunks keep of a group is less, and the filters'
-    /// windows would be cut short at each part, for 1-2% more work on TPC-H's queries of orders, part and customer.
+    /// ([`TableSource::part_starts`]). With a filter each part is some of the filter's windows, whole ones.
     fn part_starts(&self, state: &ParallelFileScan, group: usize) -> Result<Option<Vec<usize>>> {
-        if self.filter.is_some() || !state.fields.is_empty() {
+        if !state.fields.is_empty() {
             return Ok(None);
         }
-        state.source.part_starts(group, &state.read, state.parts)
+        let starts = state.source.part_starts(group, &state.read, state.parts)?;
+        if self.filter.is_none() || starts.is_none() {
+            return Ok(starts);
+        }
+        let rows = state.source.group_rows(group);
+        let windows = rows.div_ceil(FILTER_WINDOW);
+        Ok(Some(
+            (0..=state.parts)
+                .map(|part| (part * windows / state.parts * FILTER_WINDOW).min(rows))
+                .collect(),
+        ))
     }
 
     /// The chunks of group `group` of a file that its morsels share, read by the first of them to ask.
@@ -1227,6 +1236,9 @@ impl PhysicalTableScan {
             Some(column) if self.variant_fields().is_empty() => {
                 let position = self.column_ids.iter().position(|&c| c == column).expect("found above");
                 readers[position] = source.column_vectors(group, column)?;
+                if let Some(reader) = &mut readers[position] {
+                    reader.read_part(part.clone());
+                }
                 readers[position].is_some()
             }
             _ => false,
@@ -1274,6 +1286,9 @@ impl PhysicalTableScan {
                     column => {
                         if readers[position].is_none() {
                             readers[position] = source.column_vectors(group, column)?;
+                            if let Some(reader) = &mut readers[position] {
+                                reader.read_part(part.clone());
+                            }
                         }
                         match &mut readers[position] {
                             // the vectors of the window that `selection` has rows of: the output's columns are read

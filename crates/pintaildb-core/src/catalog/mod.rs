@@ -206,14 +206,17 @@ pub trait GroupVectors: Send + Sync {
     fn next_chunk(&mut self) -> Result<Option<DataChunk>>;
     /// The rows of the group.
     fn rows(&self) -> usize;
-    /// Moves on to row `row`, one of those [`TableSource::part_starts`] gave, without decoding the rows before it
-    /// (`ColumnScanState::Skip`).
-    fn skip_to(&mut self, row: usize) -> Result<()>;
+    /// Before the first chunk: only rows `rows` are read, a part of those [`TableSource::part_starts`] gave, and the
+    /// rows before them not decoded (`ColumnScanState::Skip`).
+    fn read_part(&mut self, rows: std::ops::Range<usize>) -> Result<()>;
 }
 
 /// A column of a row group read a vector at a time (`ColumnData::Select` with a `ColumnScanState`): what a filtered
 /// scan reads, a vector after another.
 pub trait ColumnVectors: Send {
+    /// Before the first read: only rows of `rows` are read, others by readers of their own, so that what is decoded for
+    /// all rows of a segment may not be worth it.
+    fn read_part(&mut self, rows: std::ops::Range<usize>);
     /// Rows `rows` (ascending, of the group) of the rows `window` of the group, which come after those read before.
     fn select(&mut self, window: std::ops::Range<usize>, rows: &[u32]) -> Result<Vector>;
 }
