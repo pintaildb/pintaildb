@@ -35,6 +35,8 @@
 - Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
   wide frames at once. Before, it could go on for several seconds
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
+- The server's Docker image, started without a configuration, says how to make one and start with it. Before, it only said
+  "No such file or directory" (PRLINK).
 
 ### Performance
 
