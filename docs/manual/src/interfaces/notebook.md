@@ -105,7 +105,8 @@ networks; the links printed are then the ones most likely to work. Use this only
 - Nothing is encrypted: someone who watches the network sees the link, the queries, their results, and credentials you
   type in the Connections section.
 
-If the page doesn't open, a firewall on the server may block the port. The link must have the address in it: the
+If the page doesn't open, a firewall on the server may block the port. On a Mac, allow `pintaildb` to receive
+connections, under **System Settings → Network → Firewall → Options**. The link must have the address in it: the
 notebook refuses a computer's name, such as `http://server.example:8765`, which keeps other sites out.
 
 #### For several people

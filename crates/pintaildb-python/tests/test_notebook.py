@@ -103,8 +103,15 @@ def test_stop_after_is_read_and_passed_on(con):
 def test_listen_takes_an_address_of_this_computer(con):
     options = {"port": 0, "open_browser": False}
     with con.notebook(listen="0.0.0.0", **options) as notebook:
-        assert "0.0.0.0" not in notebook.url
-        assert info(notebook)["database"] == ":memory:"
+        link = urlsplit(notebook.url)
+        assert link.hostname != "0.0.0.0"
+        # at the loopback address, as a firewall may keep this computer from its others
+        token = parse_qs(link.query)["token"][0]
+        asked = urllib.request.Request(
+            f"http://127.0.0.1:{link.port}/api/info", headers={"Authorization": f"Bearer {token}"}
+        )
+        with urllib.request.urlopen(asked, timeout=30) as answer:
+            assert json.load(answer)["database"] == ":memory:"
     with pytest.raises(pintaildb.InvalidInputException, match="not an IP address"):
         con.notebook(listen="server.example", **options)
     with pytest.raises(pintaildb.Error, match="isn't an address of this computer"):
