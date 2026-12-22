@@ -114,7 +114,9 @@ jobs:
           python -m wheel unpack "$wheel" -d plain
           python -m wheel unpack dist-v3/*.whl -d v3
           module=$(cd v3/* && ls pintaildb/_pintaildb*.so)
-          cp "v3/"*/"$module" "plain/"*/pintaildb/_pintaildb_x86_64_v3.abi3.so
+          # the target doesn't exist yet, so a * in its path would stay a *: the folder is found first
+          package=$(echo plain/*/pintaildb)
+          cp v3/*/"$module" "$package/_pintaildb_x86_64_v3.abi3.so"
           rm "$wheel"
           # wheel pack writes the RECORD again, with the new file in it
           python -m wheel pack plain/* -d dist

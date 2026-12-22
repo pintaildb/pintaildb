@@ -14,6 +14,10 @@
 
 ### Changes that may need attention
 
+- **Confirmed commits could be lost after a failed write to the log, in 0.1.0 to 0.1.3:** if writing the log (`.wal`)
+  failed partway, for example on a full disk, and the program went on, later commits were reported as done but could be
+  missing after the database was opened again, or it did not open at all. Killing the process does not cause this. Now
+  the database takes no more statements after such a failure until it is opened again. See Fixes.
 - **Wrong results in 0.1.0 to 0.1.3, with database files of a storage version before 2.0:** filters on a text column
   could miss rows, also in `DELETE` and `UPDATE`, which may have to be run again. If such a file was raised to 2.0 and
   written to, its statistics may be wrong until you run `CHECKPOINT` on it once with this release. See Fixes.
@@ -28,6 +32,17 @@
   or credentials on one thread. See Server.
 - **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more. See
   Server.
+
+### Attached databases and storage
+
+- `pintaildb_damaged_rows()` and the `SKIP_DAMAGED_ROWS` option of `ATTACH` help with tables that a `CHECKPOINT` of
+  0.1.0 to 0.1.3 made unreadable ("Corrupt database file: block ... is past the end of the file", see Fixes). The
+  function lists the row groups with lost values, their row ids and the columns that are lost. The other columns of
+  those rows can still be read by naming them. `ATTACH 'old.db' AS old (READ_ONLY, SKIP_DAMAGED_ROWS)` leaves those row
+  groups out, so that `COPY FROM DATABASE old TO new` saves the rest, and gives the rows left out as its result, with
+  how many of them the write-ahead log changes. It also opens a file whose log has an `UPDATE` of such a table. The lost
+  values can't be recovered: they were not written to the file, or nothing in it says for certain where. The damaged
+  file stays as it is, and without the option reading the table is an error as before (phase 876).
 
 ### Server
 
@@ -777,6 +792,21 @@
 
 ### Fixes
 
+- A commit whose write to the log (`.wal`) fails now stops the database until it is opened again (or detached and
+  attached; a server has to be restarted), and the log is cut back to the last confirmed commit. Before, the database
+  went on behind an entry that was only partly written, so that later commits were missing from the file when it was
+  opened again, or it did not open ("computed checksum ... does not match"). Tried with 0.1.0 and 0.1.3 (phase 879).
+- After a checkpoint fails, nothing more goes to the file or its log, also not from connections that were waiting for
+  the checkpoint. Before, their commits could leave a database that did not open: "WAL checkpoint marker must be at the
+  end of the WAL" or "WAL file does not match the database file". This was seen only with the test setting
+  `debug_checkpoint_abort`, which stops a checkpoint as a crash would. Files left like that open now, with those
+  commits, unless the checkpoint had finished writing the file and an `UPDATE` or `DELETE` follows: such a file is still
+  refused, and not changed (phase 879).
+- Opening a database whose log is in two parts (`.wal` and `.wal.checkpoint`, as a crash during a checkpoint of DuckDB
+  leaves it) puts them together first. Before, a second crash at the wrong moment could have made changes count twice
+  (phase 879).
+- A database that can't be written while it is opened, as on a full disk with changes left in its log, says so when it
+  is changed, rather than that writing the file is not ported. It can be read as before (phase 879).
 - **Wrong results in 0.1.0 to 0.1.3:** after an `UPDATE` gave a column values beyond its earlier least or greatest one,
   a query for those values could find no rows when another connection of the same process queried the table at the same
   moment. The same query was right afterwards, but a transaction that began at that moment could keep the mistake until
@@ -818,10 +848,10 @@
   checkpoints out until the log has it. This release can't repair such a file, and neither can another `CHECKPOINT`.
   While the database is still open, the table reads correctly: copy it to another file before closing. Afterwards, the
   other tables can still be read and copied one by one; of the damaged table, only the rows in undamaged parts, for
-  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table. If the log beside
-  such a file (`.wal`) has an `UPDATE` of the damaged table, the database does not open at all, also not read-only: on a
-  copy of the database file without its log, the other tables can be read, as they were at the last checkpoint. Keep the
-  log, as it has the changes since then. Load that table again from its source or a backup (phase 872).
+  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table, and if the log
+  beside such a file (`.wal`) has an `UPDATE` of that table, the database does not open at all. `ATTACH` with the new
+  option `SKIP_DAMAGED_ROWS` opens it and leaves the damaged rows out (see Attached databases and storage). Keep the file
+  and its log until you have what you need, and load the lost rows again from their source or a backup (phase 872).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that
