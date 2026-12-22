@@ -411,6 +411,27 @@ async fn clients_cannot_reach_the_servers_files() {
     assert!(client.simple_query("SET threads = 1").await.is_err());
 }
 
+/// With `external_access`, a client may attach files, but not one that the server has open: two databases on one file
+/// would undo each other's commits.
+#[tokio::test]
+async fn a_served_file_is_not_attached_again() {
+    let data = TempDir::new("attach-served");
+    let mut config = test_config();
+    config.data_dir = Some(data.0.clone());
+    config.external_access = true;
+    let (_server, address) = start_server(config).await;
+    let sales = connect(address).await;
+    simple_rows(&sales, "CREATE TABLE t AS SELECT 1 AS i").await;
+    let file = data.0.join("sales.db");
+    let error = sales
+        .simple_query(&format!("ATTACH '{}' AS again", file.display()))
+        .await
+        .unwrap_err();
+    let message = error.as_db_error().unwrap().message();
+    assert!(message.contains("already attached by database \"sales\""), "{message}");
+    assert_eq!(simple_rows(&sales, "SELECT i FROM t").await, [[Some("1".to_string())]]);
+}
+
 /// Asserts that `error` refuses credentials, as Postgres clients see it.
 fn assert_no_credentials(what: &str, error: &tokio_postgres::Error) {
     assert_eq!(sqlstate(error), "42501", "{what}: {error:?}");
