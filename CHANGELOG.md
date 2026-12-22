@@ -20,6 +20,9 @@
   gave a result without an error.
 - Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
   tried after a quarter of a second. The notebook's webhook and the server's OIDC key requests do the same.
+- Date functions such as `hour`, `date_part`, `date_trunc`, `date_diff` and `strftime`, and adding an INTERVAL, gave wrong
+  results or an error for `infinity` and `-infinity` of the types TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS. They now
+  give NULL or keep the infinity, as for TIMESTAMP ([#3](https://github.com/pintaildb/pintaildb/pull/3)).
 
 ### Performance
 
