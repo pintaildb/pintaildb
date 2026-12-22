@@ -5,7 +5,8 @@
 ### Performance
 
 - `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP column, also as `date_part`, work on whole
-  vectors with a division less per row (phase 874).
+  vectors with a division less per row. The average fare by hour of 31 million taxi rides, with a filter on the hour,
+  from GZIP Parquet files on a Ryzen 7 9700X: 838 to 676 ms at 1 thread, 196 to 167 ms at 8 (phase 874).
 
 ## 0.1.4
 
