@@ -43,7 +43,7 @@ ATTACH 'sales.db' AS sales_again;
 ```
 
 ```text
-Resource In Use Error: Unique file handle conflict: Cannot attach sales_again - the database file "sales.db" is already attached by database "sales"
+Resource In Use Error: Unique file handle conflict: Cannot attach sales_again - the database file "sales.db" is already attached by database "sales". Use that database, or close or detach it first.
 ```
 
 `IF NOT EXISTS` does nothing, without an error, when a database with that name is already attached:
