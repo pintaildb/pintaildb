@@ -1,6 +1,14 @@
 # pintaildb-server in Docker
 
-Build the image, for `linux/amd64` or `linux/arm64`, from the repository root:
+Each release is on Docker Hub as `pintaildb/pintaildb-server`, for `linux/amd64` and `linux/arm64`:
+
+```bash
+docker pull pintaildb/pintaildb-server
+```
+
+The commands below call the image `pintaildb-server`; with the one from Docker Hub, write
+`pintaildb/pintaildb-server` (or `pintaildb/pintaildb-server:<version>`) instead. To build it yourself, from the
+repository root:
 
 ```bash
 docker build -t pintaildb-server .

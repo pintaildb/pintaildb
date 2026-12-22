@@ -79,7 +79,13 @@ cargo add pintaildb
 
 ## Server with Docker
 
-Build an image of `pintaildb-server`, with the notebook, from the repository root with its `Dockerfile`:
+Each release publishes an image of `pintaildb-server`, with the notebook, to Docker Hub:
+
+```bash
+docker pull pintaildb/pintaildb-server
+```
+
+Or build it from the repository root with its `Dockerfile`:
 
 ```bash
 docker build -t pintaildb-server .

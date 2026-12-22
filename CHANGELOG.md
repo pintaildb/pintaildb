@@ -74,9 +74,10 @@
   need no keys: they read S3 with URLs that the server makes for each object. On a
   server these are the folders of `[[remote_files]]`, and objects that everyone may read.
   `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
-- An image of `pintaildb-server` built from the `Dockerfile` now has the notebook's web app in it, opens the notebook on
-  port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the data
-  volume. Before, it served only the page that says how to build the web app.
+- Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
+  `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
+  on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
+  data volume. Before, an image built from the `Dockerfile` served only the page that says how to build the web app.
 
 ### Notebook
 
