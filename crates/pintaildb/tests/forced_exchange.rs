@@ -400,6 +400,106 @@ fn sums_proven_to_fit_run_in_two_phases() {
     });
 }
 
+/// An IN list of enough constants to become a MARK join filters each split of a scan where it is, whatever way joins
+/// run, and gives the rows it gives without exchanges; with more constants than a vector holds they are broadcast.
+#[test]
+fn in_lists_filter_each_split_of_a_scan() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query(FILL).unwrap();
+    let many: Vec<String> = (0..3000).map(|i| (i * 3).to_string()).collect();
+    let many = many.join(", ");
+    let list = "size % 40 IN (3, 1, 4, 15, 9, 26)";
+    let brands = "brand IN ('Brand#3', 'Brand#1', 'Brand#4', 'Brand#15', 'Brand#9', 'Brand#26')";
+    // how often the plan has a broadcast: for a query's other joins, or for a long list
+    for (sql, broadcasts) in [
+        (format!("SELECT count(*), sum(id) FROM t WHERE {list}"), 0),
+        (format!("SELECT count(*), sum(id) FROM t WHERE {brands} AND {list}"), 0),
+        // NULL where the brand is, and everywhere but at a match where the list has a NULL
+        (format!("SELECT {brands} AS m, count(*) FROM t GROUP BY m"), 0),
+        // a list whose result is a value, NULL too
+        (
+            "SELECT nullif(a.size + b.size, 4) IN (3, 1, 15, 9, 26, 7) AS m, count(*) \
+             FROM t a JOIN t b ON a.supplier = b.id GROUP BY m"
+                .to_string(),
+            1,
+        ),
+        (
+            "SELECT nullif(size % 40, 4) IN (3, 1, 15, 9, 26, 7) AS m, count(*) FROM t GROUP BY m".to_string(),
+            0,
+        ),
+        (
+            "SELECT brand NOT IN ('Brand#3', 'Brand#1', NULL, 'Brand#15', 'Brand#9', 'x') AS m, count(*) \
+             FROM t GROUP BY m"
+                .to_string(),
+            0,
+        ),
+        // NOT IN as a filter; with a NULL in the list no row passes
+        (
+            "SELECT count(*), sum(id) FROM t WHERE size % 40 NOT IN (3, 1, 4, 15, 9, 26)".to_string(),
+            0,
+        ),
+        (
+            "SELECT count(*), sum(id) FROM t WHERE size % 40 NOT IN (3, 1, NULL, 15, 9, 26)".to_string(),
+            0,
+        ),
+        // a NULL and duplicates in the list: a row passes once
+        (
+            "SELECT count(*), sum(id) FROM t WHERE size % 40 IN (3, 3, NULL, 15, 15, 3, 26)".to_string(),
+            0,
+        ),
+        // the marker below an OR, a NOT and IS NULL, and two lists at once
+        (
+            format!("SELECT count(*), sum(id) FROM t WHERE {brands} OR size = 7 OR {list}"),
+            0,
+        ),
+        (
+            format!("SELECT count(*), sum(id) FROM t WHERE NOT ({brands}) OR ({brands}) IS NULL"),
+            0,
+        ),
+        (
+            format!("SELECT {brands} AS a, {list} AS b, count(*), min(id) FROM t GROUP BY a, b"),
+            0,
+        ),
+        // a split with no rows left
+        (format!("SELECT count(*), sum(id) FROM t WHERE id < 10 AND {list}"), 0),
+        (format!("SELECT count(*) FROM t WHERE supplier * 2 IN ({many})"), 1),
+        (
+            format!("SELECT a.size, count(*) FROM t a JOIN t b ON a.supplier = b.id WHERE a.{list} GROUP BY a.size"),
+            1,
+        ),
+    ] {
+        let expected = sorted(rows(&mut connection, &sql));
+        for partitions in [1, 3, 4] {
+            for strategy in [
+                JoinStrategy::Broadcast,
+                JoinStrategy::Cap(1 << 30),
+                JoinStrategy::Partitioned,
+            ] {
+                let split = with_forced_join_strategy(strategy, || {
+                    with_forced_partitions(Some(partitions), || rows(&mut connection, &sql))
+                });
+                assert!(
+                    sorted(split) == expected,
+                    "{sql}: other rows on {partitions}, {strategy:?}"
+                );
+            }
+        }
+        let plan = with_forced_join_strategy(JoinStrategy::Broadcast, || {
+            with_forced_partitions(Some(3), || rows(&mut connection, &format!("EXPLAIN ANALYZE {sql}")))
+        });
+        let plan = plan.concat().join("\n");
+        assert!(plan.contains("Splits: 3"), "{sql}:\n{plan}");
+        // a list in a SELECT list stays an expression
+        assert!(plan.contains("MARK") || !sql.contains("WHERE"), "{sql}:\n{plan}");
+        assert_eq!(plan.matches("Broadcast").count(), broadcasts, "{sql}:\n{plan}");
+    }
+    // where the rows are needed in one place the scan is read whole, in its order, as under any other filter
+    let sql = format!("SELECT id FROM t WHERE {list}");
+    let expected = rows(&mut connection, &sql);
+    assert!(with_forced_partitions(Some(3), || rows(&mut connection, &sql)) == expected);
+}
+
 /// Every copy of a scan of a Parquet file reads a share of its row groups, with and without read-ahead, on one thread
 /// and on several: each then sends a partial row for each of the 7 groups. One copy that read them all would send 7.
 #[test]

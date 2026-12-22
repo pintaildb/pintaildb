@@ -14,6 +14,10 @@
 - `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP column, also as `date_part`, work on whole
   vectors with a division less per row. The average fare by hour of 31 million taxi rides, with a filter on the hour,
   from GZIP Parquet files on a Ryzen 7 9700X: 838 to 676 ms at 1 thread, 196 to 167 ms at 8 (phase 874).
+### Performance
+
+- With workers (experimental), a table filtered by an `IN` list of five or more constants is read by all of them, each a
+  share. Before, one worker read all of it (phase 871).
 
 ## 0.1.4
 
