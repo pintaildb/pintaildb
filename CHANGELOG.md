@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Attached databases and storage
+
+- `pintaildb_damaged_rows()` and the `SKIP_DAMAGED_ROWS` option of `ATTACH` help with tables that a `CHECKPOINT` of
+  0.1.0 to 0.1.3 made unreadable ("Corrupt database file: block ... is past the end of the file", see 0.1.4). The
+  function lists the row groups with lost values, their row ids and the columns that are lost. The other columns of
+  those rows can still be read by naming them. `ATTACH 'old.db' AS old (READ_ONLY, SKIP_DAMAGED_ROWS)` leaves those row
+  groups out, so that `COPY FROM DATABASE old TO new` saves the rest, and gives the rows left out as its result, with
+  how many of them the write-ahead log changes. It also opens a file whose log has an `UPDATE` of such a table. The lost
+  values can't be recovered: they were not written to the file, or nothing in it says for certain where. The damaged
+  file stays as it is, and without the option reading the table is an error as before (phase 876).
+
 ## 0.1.4
 
 ### Changes that may need attention

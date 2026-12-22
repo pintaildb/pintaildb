@@ -923,6 +923,10 @@ pub(super) fn replayed_end(path: &Path, buffer: &BufferManager) -> Result<Replay
 struct LiveTable {
     row_ids: Vec<u64>,
     next_row_id: u64,
+    /// rows that were left out as they can't be read, which a log may still delete or update
+    skipped: Vec<super::damaged::SkippedRows>,
+    /// The ids of those that it did, with the entry of `skipped` they are in.
+    changed_skipped: HashSet<(usize, u64)>,
     deleted: HashSet<usize>,
     /// By position, then column.
     updates: HashMap<usize, HashMap<usize, UpdatedCell>>,
@@ -936,11 +940,17 @@ struct UpdatedCell {
 }
 
 impl LiveTable {
-    fn position(&self, row_id: i64) -> Result<usize> {
-        u64::try_from(row_id)
-            .ok()
-            .and_then(|row_id| self.row_ids.binary_search(&row_id).ok())
-            .ok_or_else(|| corrupt("a log names a row that does not exist"))
+    /// Where the row of this id is that the log changes; `None` for one that was left out, whose change is counted.
+    fn position(&mut self, row_id: i64) -> Result<Option<usize>> {
+        let missing = || corrupt("a log names a row that does not exist");
+        let row_id = u64::try_from(row_id).map_err(|_| missing())?;
+        if let Ok(position) = self.row_ids.binary_search(&row_id) {
+            return Ok(Some(position));
+        }
+        let skipped = self.skipped.iter().find(|skipped| skipped.ids.contains(&row_id));
+        self.changed_skipped
+            .insert((skipped.ok_or_else(missing)?.entry, row_id));
+        Ok(None)
     }
 
     fn add_rows(&mut self, count: usize) {
@@ -1052,6 +1062,7 @@ impl<'a> Replay<'a> {
             let live = LiveTable {
                 row_ids: (0..ids.len()).map(|position| ids.id(position)).collect(),
                 next_row_id: disk.next_row_id(),
+                skipped: disk.skipped_rows().to_vec(),
                 ..LiveTable::default()
             };
             self.tables.insert(table_key.clone(), live);
@@ -1333,8 +1344,9 @@ impl<'a> Replay<'a> {
             Record::Delete(chunk) => {
                 let table = self.current_table()?;
                 for row in 0..chunk.len() {
-                    let position = table.position(chunk.column(0).data::<i64>()[row])?;
-                    table.deleted.insert(position);
+                    if let Some(position) = table.position(chunk.column(0).data::<i64>()[row])? {
+                        table.deleted.insert(position);
+                    }
                 }
                 Ok(())
             }
@@ -1346,7 +1358,9 @@ impl<'a> Replay<'a> {
             } => {
                 let table = self.current_table()?;
                 for row in 0..chunk.len() {
-                    let position = table.position(chunk.column(1).data::<i64>()[row])?;
+                    let Some(position) = table.position(chunk.column(1).data::<i64>()[row])? else {
+                        continue;
+                    };
                     let value = chunk.get_value(0, row);
                     let cell = table.updates.entry(position).or_default().entry(column).or_default();
                     if validity {
@@ -1365,6 +1379,11 @@ impl<'a> Replay<'a> {
         for ((schema, name), live) in self.tables {
             let table = self.catalog.get_table(Some(&schema), &name)?;
             settle(&table, &live)?;
+            if let Some(skipped) = &mut *self.catalog.skipped_rows.lock() {
+                for &(entry, _) in &live.changed_skipped {
+                    skipped[entry].log_changes += 1;
+                }
+            }
         }
         Ok(())
     }

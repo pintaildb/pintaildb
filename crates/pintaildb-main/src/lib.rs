@@ -170,6 +170,9 @@ pub struct DatabaseInstance {
     cache_entry: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
+/// The file stays as it is, so that nothing more is lost, and no checkpoint writes the tables without the rows.
+const SKIP_NEEDS_READ_ONLY: &str = "SKIP_DAMAGED_ROWS leaves out rows that can't be read, so it needs READ_ONLY";
+
 /// What `ATTACH` can say of a file.
 #[derive(Debug, Default)]
 pub struct AttachOptions {
@@ -190,6 +193,8 @@ pub struct AttachOptions {
     no_write_ahead: bool,
     /// `DEFAULT_TABLE`, by its schema (if given) and name
     pub default_table: Option<(Option<String>, String)>,
+    /// `SKIP_DAMAGED_ROWS`: the rows that can't be read are left out of the tables, of a file that is only read
+    pub skip_damaged_rows: bool,
     /// `HIDDEN`
     pub hidden: bool,
     /// `StorageOptions`: the options that go to the storage, by name, as given (`AttachOptions::options`)
@@ -1183,6 +1188,12 @@ impl DatabaseInstance {
             current("remote_block_cache_directory"),
             current("remote_block_cache_max_size"),
         );
+        if options.skip_damaged_rows {
+            if !read_only {
+                return Err(Error::new(ErrorKind::InvalidInput, SKIP_NEEDS_READ_ONLY));
+            }
+            *db.catalog.skipped_rows.lock() = Some(Vec::new());
+        }
         let buffer = storage::load_database(
             path,
             &db.catalog,
@@ -6260,7 +6271,7 @@ impl ClientContext {
                     .parsed_options
                     .push((name, Expr::constant(pintaildb_parser::ast::Literal::string(text))));
             }
-            self.attach(&attach)
+            self.attach(&attach).map(|_| ())
         })();
         if let Err(error) = attached {
             if let Some(owned) = &attachment.owned {
@@ -6272,7 +6283,59 @@ impl ClientContext {
         Ok(())
     }
 
-    fn attach(&mut self, info: &pintaildb_parser::ast::AttachInfo) -> Result<()> {
+    /// Says which rows `SKIP_DAMAGED_ROWS` left out of the tables of `database`, attached as `name`.
+    fn warn_of_skipped_rows(&self, name: &str, database: &DatabaseInstance) -> Result<()> {
+        let skipped = database.catalog.skipped_rows.lock().clone().unwrap_or_default();
+        for groups in skipped.chunk_by(|a, b| (&a.schema, &a.table) == (&b.schema, &b.table)) {
+            // row groups next to each other as one range
+            let ids: Vec<String> = groups
+                .chunk_by(|a, b| a.end_row_id == b.first_row_id)
+                .map(|run| format!("{} to {}", run[0].first_row_id, run[run.len() - 1].end_row_id - 1))
+                .collect();
+            let rows: usize = groups.iter().map(|group| group.rows).sum();
+            let changes: usize = groups.iter().map(|group| group.log_changes).sum();
+            let unapplied = match changes {
+                0 => String::new(),
+                _ => format!(", with what the write-ahead log changes in {changes} of them"),
+            };
+            let message = format!(
+                "{rows} rows of table \"{}.{}\" in database \"{name}\" can't be read and are left out: those with row \
+                 ids {}{unapplied}. See pintaildb_damaged_rows('{}').",
+                groups[0].schema,
+                groups[0].table,
+                ids.join(", "),
+                name.replace('\'', "''")
+            );
+            self.log("", pintaildb_core::logging::LogLevel::Warning, &message)?;
+        }
+        Ok(())
+    }
+
+    /// The result of an `ATTACH` with `SKIP_DAMAGED_ROWS`: the rows it left out, as the log is off unless asked for.
+    fn skipped_rows(&self, name: &str) -> Result<MaterializedQueryResult> {
+        let (names, types) = storage::damaged::listing_columns();
+        let mut collection = ColumnDataCollection::new(types.clone());
+        let skipped = self
+            .find_database(name)
+            .and_then(|database| database.catalog.skipped_rows.lock().clone())
+            .unwrap_or_default();
+        for groups in skipped.chunks(pintaildb_common::STANDARD_VECTOR_SIZE) {
+            let mut chunk = pintaildb_common::vector::DataChunk::new(&types);
+            for group in groups {
+                chunk.append_row(&group.clone().listing_row(name, true)?)?;
+            }
+            collection.append(&chunk);
+        }
+        Ok(MaterializedQueryResult {
+            memory: None,
+            names,
+            types,
+            collection: collection.into(),
+        })
+    }
+
+    /// Returns the name the database is attached under.
+    fn attach(&mut self, info: &pintaildb_parser::ast::AttachInfo) -> Result<String> {
         use pintaildb_parser::ast::OnCreateConflict as Conflict;
         if info.external_resource.is_some() {
             return Err(pintaildb_core::unported("ATTACH TO EXTERNAL RESOURCE"));
@@ -6423,6 +6486,7 @@ impl ClientContext {
                     };
                 }
                 "hidden" => options.hidden = attach_bool(value)?,
+                "skip_damaged_rows" => options.skip_damaged_rows = attach_bool(value)?,
                 // `CompressInMemory`: what a database in memory does with its blocks; pintail keeps those of a
                 // database in memory as rows either way, so it only checks the value
                 "compress" => {
@@ -6491,6 +6555,9 @@ impl ClientContext {
         if remote && !mode_given {
             options.read_only = true;
         }
+        if options.skip_damaged_rows && !options.read_only {
+            return Err(Error::new(ErrorKind::InvalidInput, SKIP_NEEDS_READ_ONLY));
+        }
         // `StorageManager::Initialize`
         if compress_given && !in_memory {
             return Err(Error::new(
@@ -6549,6 +6616,19 @@ impl ClientContext {
                     ),
                 ));
             }
+            // nor is one with rows left out the one asked for, or the other way round
+            let existing_skips = existing.catalog.skipped_rows.lock().is_some();
+            if info.on_conflict != Conflict::Error && existing_skips != options.skip_damaged_rows {
+                let mode = |skips: bool| if skips { "with" } else { "without" };
+                return Err(Error::new(
+                    ErrorKind::Binder,
+                    format!(
+                        "Database {name} is already attached {} SKIP_DAMAGED_ROWS, cannot re-attach {} it",
+                        mode(existing_skips),
+                        mode(options.skip_damaged_rows)
+                    ),
+                ));
+            }
             // `DatabaseManager::AttachDatabase`: the attachment that stays takes the default table given
             if let Some((schema, table)) = options.default_table.clone()
                 && info.on_conflict != Conflict::Error
@@ -6556,7 +6636,7 @@ impl ClientContext {
                 existing.catalog.set_default_table(schema, table);
             }
             if info.on_conflict == Conflict::Ignore {
-                return Ok(());
+                return Ok(name);
             }
             // `HasConflictingAttachOptions`: the same file stays; another one takes its place
             if info.on_conflict == Conflict::Replace {
@@ -6568,7 +6648,7 @@ impl ClientContext {
                     None => in_memory,
                 };
                 if same {
-                    return Ok(());
+                    return Ok(name);
                 }
                 self.detach(&name, false)?;
                 return self.attach(&pintaildb_parser::ast::AttachInfo {
@@ -6703,6 +6783,7 @@ impl ClientContext {
             opened
         };
         database.catalog.set_database_list(self.database_list());
+        self.warn_of_skipped_rows(&name, &database)?;
         if let Some((schema, table)) = options.default_table.clone() {
             database.catalog.set_default_table(schema, table);
         }
@@ -6715,7 +6796,7 @@ impl ClientContext {
             transaction.attached.push(database.clone());
         }
         self.home.attached.write().insert(name.to_lowercase(), database);
-        Ok(())
+        Ok(name)
     }
 
     /// Whether an encrypted database is attached that takes writes.
@@ -7687,7 +7768,10 @@ impl ClientContext {
                 return Ok(Self::success());
             }
             Statement::Attach(info) => {
-                self.attach(info)?;
+                let name = self.attach(info)?;
+                if statement_type::skips_damaged_rows(info) {
+                    return self.skipped_rows(&name);
+                }
                 return Ok(Self::success());
             }
             Statement::Detach { name, if_exists } => {

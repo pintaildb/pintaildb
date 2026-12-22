@@ -3132,6 +3132,9 @@ pub struct Catalog {
     /// `CSVRejectsTable` in the `ObjectCache`: the (scan, error) names of the rejects tables made so far, which
     /// tables of those names may be reused as (shared with the transactions' copies)
     pub rejects_pairs: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Of a database whose damaged rows are left out (`SKIP_DAMAGED_ROWS`), which those are; `None` of any other,
+    /// where reading them is an error.
+    pub skipped_rows: Mutex<Option<Vec<crate::storage::damaged::DamagedRows>>>,
 }
 
 thread_local! {
@@ -3190,6 +3193,27 @@ struct SchemaEntries {
 }
 
 impl Catalog {
+    /// The damaged rows of its tables ([`crate::storage::damaged`]), with whether they are left out of them.
+    pub fn damaged_rows(&self) -> Result<(Vec<crate::storage::damaged::DamagedRows>, bool)> {
+        if let Some(skipped) = &*self.skipped_rows.lock() {
+            return Ok((skipped.clone(), true));
+        }
+        let mut damaged = Vec::new();
+        for schema in self.schemas() {
+            for entry in schema.tables_and_views() {
+                let TableOrView::Table(table) = entry else { continue };
+                let source = table.checkpointed();
+                let disk = source
+                    .as_ref()
+                    .and_then(|source| source.as_any().downcast_ref::<crate::storage::table_data::DiskTable>());
+                if let Some(disk) = disk {
+                    damaged.extend(disk.damaged_rows()?);
+                }
+            }
+        }
+        Ok((damaged, false))
+    }
+
     /// `StorageManager::GetStorageVersion`, of a catalog in a file.
     pub fn storage_version(&self) -> Option<pintaildb_common::serializer::StorageVersion> {
         *self.storage_version.read()
@@ -3384,6 +3408,7 @@ impl Catalog {
             ahead: AheadSlot::default(),
             default_table: RwLock::new(None),
             rejects_pairs: Arc::default(),
+            skipped_rows: Mutex::new(None),
         };
         for name in [DEFAULT_SCHEMA, TEMP_SCHEMA] {
             // temporary tables aren't in the file

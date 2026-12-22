@@ -10,6 +10,7 @@ pub mod checkpoint;
 pub mod checksum;
 mod column_scan;
 pub mod compression;
+pub mod damaged;
 mod dict_fsst_analyze;
 mod dict_fsst_compress;
 pub mod encode;
@@ -92,9 +93,12 @@ pub fn load_database(
     let records = time_metric("storage.attach_replay_wal_latency", || {
         wal::read_records(path, &buffer, abort_on_wal_failure)
     })?;
-    let stored = time_metric("storage.attach_load_storage_latency", || {
+    let mut stored = time_metric("storage.attach_load_storage_latency", || {
         checkpoint::read_catalog(&buffer)
     })?;
+    if let Some(skipped) = &mut *catalog.skipped_rows.lock() {
+        *skipped = damaged::skip_damaged_rows(&buffer, &mut stored.entries)?;
+    }
     let mut replay = wal::Replay::new(buffer.clone(), catalog);
     for entry in stored.entries {
         replay.add_entry(entry)?;

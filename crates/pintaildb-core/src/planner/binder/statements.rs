@@ -3819,6 +3819,11 @@ impl Binder<'_> {
                 .bind_metadata_info(call, table_ref)
                 .map(|op| table_function_rows(op, &name));
         }
+        if name == "pintaildb_damaged_rows" && call.name.qualification.iter().all(String::is_empty) {
+            return self
+                .bind_damaged_rows(call, table_ref)
+                .map(|op| table_function_rows(op, &name));
+        }
         if name == "pragma_storage_info" {
             return self
                 .bind_storage_info(call, table_ref)
@@ -5074,6 +5079,7 @@ pub(super) const CPP_TABLE_FUNCTIONS: &[&str] = &[
     "pintaildb_connection_count",
     "pintaildb_constraints",
     "pintaildb_coordinate_systems",
+    "pintaildb_damaged_rows",
     "pintaildb_databases",
     "pintaildb_dependencies",
     "pintaildb_dialects",
