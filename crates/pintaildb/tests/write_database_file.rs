@@ -696,7 +696,11 @@ fn commits_survive_kill_9() {
     let file = path("crash.db");
     let mut delay = 37u64;
     let mut acknowledged = 0u64;
-    for round in 0..30 {
+    for round in 0..300 {
+        // a slow machine commits little in a round, and needs more of them
+        if round >= 30 && acknowledged > 30 {
+            break;
+        }
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash_child", "--ignored", "--nocapture"])
             .env(CRASH_FILE, &file)
