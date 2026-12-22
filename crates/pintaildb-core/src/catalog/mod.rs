@@ -716,6 +716,8 @@ pub struct ColumnZone {
     pub has_null: bool,
     /// the bounds could not be worked out
     pub unknown: bool,
+    /// of strings, the bounds may not be values: those of a file are cut to 8 or 12 bytes (`TRUNCATED_STATS`)
+    pub cut: bool,
     /// of strings, the fewest and most bytes of the values that are not NULL, if known
     pub lengths: Option<(u64, u64)>,
     /// of strings, whether a value has a character beyond ASCII (then its length in characters is
@@ -1108,11 +1110,30 @@ impl TableCatalogEntry {
         }
     }
 
+    /// What it has in a file and, after that, in memory. Both are from one moment: a query that needs all rows in memory
+    /// moves them there ([`Self::load_rows`]) while others read the table.
+    fn parts(
+        &self,
+    ) -> (
+        Option<Arc<dyn TableSource>>,
+        parking_lot::RwLockReadGuard<'_, ColumnDataCollection>,
+    ) {
+        let source = self.source.read();
+        let storage = self.storage.read();
+        (source.clone(), storage)
+    }
+
+    /// [`Self::parts`], with no lock left.
+    fn copied_parts(&self) -> (Option<Arc<dyn TableSource>>, ColumnDataCollection) {
+        let (source, storage) = self.parts();
+        (source, storage.clone())
+    }
+
     /// Where the rows are, if they are still in a file: then `storage` holds those appended after them, if any,
     /// which are the last part of the source this gives.
     pub fn source(&self) -> Option<Arc<dyn TableSource>> {
-        let source = self.source.read().clone()?;
-        let storage = self.storage.read();
+        let (source, storage) = self.parts();
+        let source = source?;
         if storage.is_empty() {
             return Some(source);
         }
@@ -1191,8 +1212,8 @@ impl TableCatalogEntry {
 
     /// The rows in memory, and the position in the table of the first of them: those before are in `source`.
     pub fn rows_in_memory_from(&self) -> (parking_lot::RwLockReadGuard<'_, ColumnDataCollection>, usize) {
-        let in_source = self.source.read().as_ref().map_or(0, |source| source.row_count());
-        (self.storage.read(), in_source)
+        let (source, storage) = self.parts();
+        (storage, source.map_or(0, |source| source.row_count()))
     }
 
     /// Roughly what its rows in memory take, for `memory_limit` (C++ counts the blocks of an in-memory table as
@@ -1447,9 +1468,13 @@ impl TableCatalogEntry {
 
     /// The rows of the table are now `source`, which a commit made of them, writing those it appended to blocks.
     pub fn set_appended(&self, source: Arc<dyn TableSource>) {
-        self.set_row_ids(source.row_ids());
-        *self.storage.write() = ColumnDataCollection::new(self.types());
-        *self.source.write() = Some(source);
+        let ids = source.row_ids();
+        // both at once, in the order of `load_rows`: in between, the rows would be nowhere
+        let mut current = self.source.write();
+        let mut storage = self.storage.write();
+        *storage = ColumnDataCollection::new(self.types());
+        *current = Some(source);
+        self.set_row_ids(ids);
     }
 
     /// [`Self::write_full_row_groups`] of `WRITE_BUFFER_ROW_GROUP_COUNT` row groups, with the writer of the table's database.
@@ -3284,8 +3309,7 @@ impl Catalog {
                 if let TableOrView::Table(table) = entry {
                     // a table that is still in a file comes back as it is, without reading it
                     // the source as it is, and the rows appended after it in memory
-                    let rows = table.storage.read().clone();
-                    let source = table.source.read().clone();
+                    let (source, rows) = table.copied_parts();
                     let indexes = table.indexes.read().clone();
                     table_rows.push(TableRows {
                         table: table.clone(),

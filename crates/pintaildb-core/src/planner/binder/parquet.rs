@@ -1465,6 +1465,7 @@ fn file_zones(
                     max: Some(max),
                     has_null,
                     unknown: false,
+                    cut: false,
                     lengths: None,
                     has_unicode: true,
                     elements: None,

@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.1.4
+
+### Changes that may need attention
+
+- **Wrong results in 0.1.0 to 0.1.3, with database files of a storage version before 2.0:** filters on a text column
+  could miss rows, also in `DELETE` and `UPDATE`, which may have to be run again. If such a file was raised to 2.0 and
+  written to, its statistics may be wrong until you run `CHECKPOINT` on it once with this release. See Fixes.
+- **Several connections of one process, in 0.1.0 to 0.1.3:** queries beside a large `INSERT` could count rows twice or
+  miss some, and queries just after an `UPDATE` could miss the changed rows. In rare cases, a `CHECKPOINT` beside
+  statements that added more than 614,400 rows to a table, together or alone, made part of that table unreadable. See
+  Fixes.
+- **Wrong results in 0.1.0 to 0.1.3:** `min` and `max` of a text column in a database file could give a cut-off text. See
+  Fixes.
+- **Security, in 0.1.0 to 0.1.3:** preparing a statement could show the columns of a file that only another database's
+  credentials may read. Servers with `external_access = true` are affected, and applications that use several databases
+  or credentials on one thread. See Server.
+- **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more. See
+  Server.
 
 ### Server
 
@@ -750,21 +767,51 @@
 
 ### Fixes
 
+- **Wrong results in 0.1.0 to 0.1.3:** after an `UPDATE` gave a column values beyond its earlier least or greatest one,
+  a query for those values could find no rows when another connection of the same process queried the table at the same
+  moment. The same query was right afterwards, but a transaction that began at that moment could keep the mistake until
+  its end. `max` and `min` of the column could be wrong in the same way. Until you update,
+  `SET disabled_optimizers = 'statistics_propagation'` avoids it (phase 872).
+- **Wrong results in 0.1.0 to 0.1.3:** a query of a table in a database file could count rows twice or miss rows, or fail
+  with "index out of bounds", while another connection of the same process added many rows to that table, as an `INSERT`
+  of 200,000 rows does. A transaction that began just then could see the same. Each query now sees all rows of such a
+  statement or none. The files are not affected, unless what such a query gave was written to them (phase 872).
+- **Wrong results:** in database files that were written with a storage version before 2.0, such as those of the C++
+  baseline's 1.x releases, filters missed the rows with the smallest text of a column: `WHERE day = 'Friday'` found
+  nothing where `Friday` is the first of the names. `<=`, `<>`, `>`, `IN`, joins and `CASE WHEN` with that text were
+  wrong too. **`DELETE` and `UPDATE` with such filters left out rows**, so they may have to be run again. `min` and
+  `max` of texts longer than 8 bytes gave a cut-off text. Releases 0.1.0 to 0.1.3 are affected, once a file is opened
+  again or after a `CHECKPOINT`; tables in memory, and those written with storage version 2.0 from the start, are not
+  affected. Until you update, `SET disabled_optimizers = 'statistics_propagation'` avoids the wrong results (phase 869).
+- **Wrong statistics in files:** a file can be raised from such an older storage version to 2.0 or newer by attaching it
+  with `STORAGE_VERSION`, in PintailDB or the C++ baseline. When releases 0.1.0 to 0.1.3 then added rows to a table from
+  before that and wrote a checkpoint, they could write a wrong smallest text into its statistics, with which the C++
+  baseline misses the same rows. The rows themselves are intact, and files that were never raised are not affected. To
+  put such a file right: update to this release, which reads it correctly; open it and run `CHECKPOINT`, which writes
+  the statistics again; then run again any `DELETE` or `UPDATE` that may have missed rows. Don't write to it with an
+  older release after that. Without updating, `COPY FROM DATABASE` into a new file gives one with the right statistics
+  (phase 869).
 - **Wrong results:** `min` and `max` of a text column, without `GROUP BY`, gave a cut-off text when the table was in a
   database file and had texts longer than 12 bytes: `max` of `Clerk#000001000` gave `Clerk#000002`. This happened after a
   checkpoint or once the file was opened again, in every release so far (0.1.0 to 0.1.3). Tables in memory were not
-  affected, nor `min` and `max` with `GROUP BY`, and the files are not damaged: the same query gives the right text now
-  (phase 864).
+  affected, nor `min` and `max` with `GROUP BY`. The texts in the files are right, and the same query gives them now (phase
+  864).
 - `epoch`, `date_sub` and `date_diff` of dates beyond the range of timestamps (about the years 290309 BC to 294247)
   gave wrong numbers. `epoch` and `date_diff` in hours, minutes and seconds are now exact, and the rest is an error, as in
   C++ (phase 858).
 - With workers (experimental), the `FileSystem` log now has what the server itself reads of a file for a part of a query
   that could not go to the workers. What worker processes read is still not in the server's log (phase 860).
-- Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
-  `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
-  every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
-  were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
-  C++ (phase 824).
+- **Unreadable tables, in 0.1.0 to 0.1.3:** a `CHECKPOINT`, also an automatic one, could come between an `INSERT` or
+  `CREATE TABLE AS` of another connection and its entry in the log. When more than 614,400 rows were on their way to one
+  table then, from one statement or from several connections at once, some of them could not be read after the file was
+  opened again ("Corrupt database file: block ... is past the end of the file"). This was rare. A commit now keeps
+  checkpoints out until the log has it. This release can't repair such a file, and neither can another `CHECKPOINT`.
+  While the database is still open, the table reads correctly: copy it to another file before closing. Afterwards, the
+  other tables can still be read and copied one by one; of the damaged table, only the rows in undamaged parts, for
+  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table. If the log beside
+  such a file (`.wal`) has an `UPDATE` of the damaged table, the database does not open at all, also not read-only: on a
+  copy of the database file without its log, the other tables can be read, as they were at the last checkpoint. Keep the
+  log, as it has the changes since then. Load that table again from its source or a backup (phase 872).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that

@@ -169,6 +169,9 @@ struct Stats {
 #[derive(Debug, Clone)]
 struct StringStatsOut {
     bounds: Option<(Vec<u8>, Vec<u8>)>,
+    /// whether the lower and the upper bound may be a prefix of the string (`TRUNCATED_STATS`), as those read from the
+    /// file are, of 8 or 12 bytes
+    cut: (bool, bool),
     has_unicode: bool,
     max_length: u32,
     min_length: u32,
@@ -179,6 +182,7 @@ impl StringStatsOut {
     fn of(strings: impl Iterator<Item = Vec<u8>>, varchar: bool) -> Self {
         let mut result = Self {
             bounds: None,
+            cut: (false, false),
             has_unicode: false,
             max_length: 0,
             min_length: u32::MAX,
@@ -204,8 +208,30 @@ impl StringStatsOut {
     /// `StringStats::Merge`
     fn merge(&mut self, other: &Self) {
         self.bounds = match (self.bounds.take(), &other.bounds) {
-            (Some((a_min, a_max)), Some((b_min, b_max))) => Some((a_min.min(b_min.clone()), a_max.max(b_max.clone()))),
-            (a, b) => a.or_else(|| b.clone()),
+            (Some((a_min, a_max)), Some((b_min, b_max))) => {
+                let (min, min_cut) = match a_min.cmp(b_min) {
+                    Ordering::Less => (a_min, self.cut.0),
+                    Ordering::Equal => (a_min, self.cut.0 || other.cut.0),
+                    Ordering::Greater => (b_min.clone(), other.cut.0),
+                };
+                // a cut maximum stands for strings that go on after it, so it is above those that start with it
+                let (max, max_cut) = if a_max == *b_max {
+                    (a_max, self.cut.1 || other.cut.1)
+                } else if (self.cut.1 && b_max.starts_with(&a_max))
+                    || (a_max > *b_max && !(other.cut.1 && a_max.starts_with(b_max)))
+                {
+                    (a_max, self.cut.1)
+                } else {
+                    (b_max.clone(), other.cut.1)
+                };
+                self.cut = (min_cut, max_cut);
+                Some((min, max))
+            }
+            (None, Some(bounds)) => {
+                self.cut = other.cut;
+                Some(bounds.clone())
+            }
+            (a, None) => a,
         };
         self.has_unicode |= other.has_unicode;
         self.max_length = self.max_length.max(other.max_length);
@@ -671,10 +697,10 @@ fn write_string_stats(s: &mut BinarySerializer, strings: Option<&StringStatsOut>
             s.write_varint_unsigned(blob.len() as u64);
             s.write_raw(&blob);
             // exact where nothing was cut off
-            if min.len() <= CURRENT_SIZE {
+            if min.len() <= CURRENT_SIZE && !strings.cut.0 {
                 packed |= 1 << 1;
             }
-            if max.len() <= CURRENT_SIZE {
+            if max.len() <= CURRENT_SIZE && !strings.cut.1 {
                 packed |= 1 << 2;
             }
             packed |= (min_size as u32) << 3;
@@ -1670,23 +1696,11 @@ fn identical(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// `StringStatsData` as the file has it: a bound that was cut off is made one that sorts past it (above for
-/// the maximum, as a byte below the rest does for the minimum), so that it is not taken to be exact.
+/// `StringStatsData` as the file has it.
 fn stored_strings(strings: &super::statistics::StringBounds) -> StringStatsOut {
-    let bound = |bytes: &[u8], exact: bool, pad: u8| {
-        let mut bound = bytes.to_vec();
-        if !exact {
-            bound.push(pad);
-        }
-        bound
-    };
     StringStatsOut {
-        bounds: strings.has_bounds.then(|| {
-            (
-                bound(&strings.min, strings.min_exact, 0x00),
-                bound(&strings.max, strings.max_exact, 0xFF),
-            )
-        }),
+        bounds: strings.has_bounds.then(|| (strings.min.clone(), strings.max.clone())),
+        cut: (!strings.min_exact, !strings.max_exact),
         has_unicode: strings.has_unicode,
         max_length: strings
             .max_length
@@ -3356,6 +3370,8 @@ impl<'a> Writer<'a> {
                 .written
                 .iter()
                 .find(|written| written.row_start == group.row_start && written.rows == group.rows)
+                // with a block that is still open, its rows are written like those in memory
+                .filter(|written| written.is_in_file())
                 .cloned();
             if let Some(written) = written {
                 // the rows a DELETE took are deletes of the row group (`RowVersionManager::Checkpoint`)
@@ -3592,7 +3608,8 @@ impl<'a> Writer<'a> {
         // `WriteUnchangedTable`: of a table whose row groups all stay as they were, the statistics and the list of
         // row groups stay too
         let existing = disk
-            .filter(|_| self.metadata_reuse)
+            // statistics with a bound that had to be repaired are written again, as other programs read it as it is
+            .filter(|disk| self.metadata_reuse && !disk.repaired_statistics())
             .map(|disk| {
                 let (pointer, blocks) = disk.table_data();
                 (pointer, blocks.to_vec(), crate::catalog::TableSource::group_count(disk))
@@ -4027,6 +4044,19 @@ impl WrittenGroup {
         self.buffer.clone()
     }
 
+    /// Whether all its blocks have a place in the file, which those an append left open get at its commit.
+    fn is_in_file(&self) -> bool {
+        fn placed(column: &ColumnOut, buffer: &BufferManager) -> bool {
+            column
+                .segments
+                .iter()
+                .all(|segment| segment.block_id < 0 || buffer.resolve(segment.block_id as u64) < PROVISIONAL_BLOCK)
+                && column.validity.as_ref().is_none_or(|validity| placed(validity, buffer))
+                && column.children.iter().all(|child| placed(child, buffer))
+        }
+        self.columns.iter().all(|column| placed(column, &self.buffer))
+    }
+
     /// `pragma_storage_info` of its columns, as row group `group`.
     pub(super) fn segments(
         &self,
@@ -4327,6 +4357,21 @@ pub fn write_row_group_data(s: &mut BinarySerializer, types: &[LogicalType], gro
             });
         });
     });
+}
+
+/// Whether a table of the file has statistics that a checkpoint should write again, as they were wrong and only made
+/// safe on reading them.
+pub fn has_repaired_statistics(catalog: &Catalog) -> bool {
+    use crate::catalog::TableOrView;
+    catalog.schemas().iter().any(|schema| {
+        schema.tables_and_views().iter().any(|entry| match entry {
+            TableOrView::Table(table) => table.checkpointed().is_some_and(|source| {
+                let disk = source.as_any().downcast_ref::<super::table_data::DiskTable>();
+                disk.is_some_and(super::table_data::DiskTable::repaired_statistics)
+            }),
+            TableOrView::View(_) => false,
+        })
+    })
 }
 
 pub fn write_checkpoint(
