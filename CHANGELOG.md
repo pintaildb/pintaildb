@@ -5,7 +5,8 @@
 ### New features
 
 - Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, where the
-  query failed before. It still fails if rows of that part were already passed on, or if no worker is left.
+  query failed before. It still fails if rows of that part were already passed on, or if no worker is left
+  ([#16](https://github.com/pintaildb/pintaildb/pull/16)).
 
 ### Fixes
 
