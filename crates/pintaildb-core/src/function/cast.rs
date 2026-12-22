@@ -11,9 +11,9 @@
 use super::{bit_casts, nested_casts, nested_text, time_casts, variant};
 use pintaildb_common::executor;
 use pintaildb_common::string_cast::{
-    append_blob, append_decimal, append_double, append_float, append_hugeint, append_interval, append_uhugeint,
-    format_double, format_float, write_date, write_decimal, write_integer, write_time, write_time_tz, write_timestamp,
-    write_timestamp_ns, write_timestamp_tz, write_unsigned, write_uuid,
+    append_blob, append_decimal, append_double, append_float, append_hugeint, append_uhugeint, format_double,
+    format_float, uuid_text, write_date, write_decimal, write_integer, write_interval, write_time, write_time_tz,
+    write_timestamp, write_timestamp_ns, write_timestamp_tz, write_unsigned,
 };
 use pintaildb_common::types::bit::{bit_length, get_bit};
 use pintaildb_common::types::{
@@ -991,10 +991,7 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
         (LogicalTypeId::Float, _) => {
             executor::unary_to_str(source, result, count, |value: f32, out| append_float(out, value));
         }
-        (LogicalTypeId::Uuid, _) => executor::unary_to_short_str(source, result, count, |value: i128, out| {
-            write_uuid(out, value);
-            out.len()
-        }),
+        (LogicalTypeId::Uuid, _) => executor::unary_to_fixed_str(source, result, count, uuid_text),
         (LogicalTypeId::Time, _) => {
             executor::unary_to_short_str(source, result, count, |time: Time, out| write_time(out, 0, time, 0));
         }
@@ -1037,9 +1034,7 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
             return !too_far;
         }
         (LogicalTypeId::Interval, _) => {
-            executor::unary_to_str(source, result, count, |value: Interval, out| {
-                append_interval(out, value)
-            });
+            executor::unary_to_short_str(source, result, count, |value: Interval, out| write_interval(out, value));
         }
         (LogicalTypeId::Enum, physical) => {
             let names = ty.enum_values();

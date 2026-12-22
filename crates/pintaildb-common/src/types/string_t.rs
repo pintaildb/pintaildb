@@ -274,7 +274,8 @@ impl Chunk {
         Self { ptr, len }
     }
 
-    /// Copies `bytes` to `at` and gives where they now are.
+    /// Copies `bytes` to `at` and gives where they now are. (Always inlined, as a length known there makes it a move.)
+    #[inline(always)]
     fn write(&mut self, at: usize, bytes: &[u8]) -> *const u8 {
         assert!(at + bytes.len() <= self.len, "a write past the end of the chunk");
         // SAFETY: `at..at + bytes.len()` is within the block (checked above), which this chunk owns and which no
@@ -351,6 +352,23 @@ struct Arena {
     allocated: usize,
 }
 
+impl Arena {
+    /// Takes `len` bytes of the last chunk, or of a new one where they don't fit, and gives where they start.
+    #[inline]
+    fn reserve(&mut self, len: usize) -> usize {
+        let fits = self.chunks.last().is_some_and(|c| c.len - self.used >= len);
+        if !fits {
+            let size = len.max(CHUNK_SIZE);
+            self.chunks.push(Chunk::new(size));
+            self.allocated += size;
+            self.used = 0;
+        }
+        let start = self.used;
+        self.used += len;
+        start
+    }
+}
+
 /// An append-only arena for string bytes (`StringHeap`). Bytes never move once added, so
 /// strings that point into the heap stay valid until it is dropped.
 #[derive(Default)]
@@ -378,6 +396,26 @@ impl StringHeapWriter<'_> {
             return StringT::inlined(bytes);
         }
         StringHeap::add_to(&mut self.arena, bytes)
+    }
+
+    /// [`Self::add`] of the `N` bytes of `bytes`, more than an inlined string has. They are copied eight at a time, which
+    /// the compiler makes into stores of the registers that `bytes` was made in: a wider copy would first wait for
+    /// `bytes` to be in memory.
+    #[inline]
+    pub fn add_array<const N: usize>(&mut self, bytes: [u8; N]) -> StringT {
+        const { assert!(N > StringT::INLINE_LENGTH, "a string to inline") };
+        let arena = &mut *self.arena;
+        let start = arena.reserve(N);
+        let chunk = arena.chunks.last_mut().expect("chunk was just ensured");
+        let (words, rest) = bytes.as_chunks::<8>();
+        for (i, word) in words.iter().enumerate() {
+            chunk.write(start + i * 8, word);
+        }
+        chunk.write(start + words.len() * 8, rest);
+        let ptr = chunk.write(start, &[]);
+        // SAFETY: the `N` bytes from `ptr` on were just written, in a boxed chunk that is never moved or freed before the
+        // heap.
+        unsafe { StringT::with_prefix(ptr, N, [bytes[0], bytes[1], bytes[2], bytes[3]]) }
     }
 
     /// [`Self::add`] of `first` with `second` after it.
@@ -442,18 +480,12 @@ impl StringHeap {
     #[inline]
     fn add_parts<const N: usize>(arena: &mut Arena, parts: [&[u8]; N]) -> StringT {
         let len = parts.iter().map(|part| part.len()).sum::<usize>();
-        let fits = arena.chunks.last().is_some_and(|c| c.len - arena.used >= len);
-        if !fits {
-            let size = len.max(CHUNK_SIZE);
-            arena.chunks.push(Chunk::new(size));
-            arena.allocated += size;
-            arena.used = 0;
-        }
+        let mut at = arena.reserve(len);
         let chunk = arena.chunks.last_mut().expect("chunk was just ensured");
-        let ptr = chunk.write(arena.used, &[]);
+        let ptr = chunk.write(at, &[]);
         for part in parts {
-            chunk.write(arena.used, part);
-            arena.used += part.len();
+            chunk.write(at, part);
+            at += part.len();
         }
         // SAFETY: `ptr` is where the first part went and the others follow it without a gap, `len` bytes in all, in a
         // boxed chunk that is never moved or freed before the heap.

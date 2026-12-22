@@ -238,6 +238,8 @@ fn files_have_the_texts_of_the_values() {
             ("csv", None, None),
             ("csv, NULLSTR 'NULL', FORCE_QUOTE *", None, None),
             ("csv, DELIMITER '-', QUOTE '''', ESCAPE '^'", None, None),
+            // letters of intervals and UUIDs
+            ("csv, DELIMITER 'd', NULLSTR 'mon'", None, None),
             ("csv, DATEFORMAT '%d/%m/%Y'", Some("%d/%m/%Y"), None),
             ("csv, TIMESTAMPFORMAT '%d/%m/%Y %H:%M'", None, Some("%d/%m/%Y %H:%M")),
             (

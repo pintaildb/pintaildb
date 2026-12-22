@@ -15,8 +15,8 @@ use super::csv::CsvWriteOptions;
 use crate::function::cast::{CastMode, cast_vector};
 use crate::function::dates::strftime_column;
 
-/// What the text of numbers, booleans, dates and timestamps is made of.
-const PLAIN_BYTES: &[u8] = b"0123456789+-.: ()BCaefilnrstuy";
+/// What the text of numbers, booleans, dates, timestamps, times, intervals and UUIDs is made of.
+const PLAIN_BYTES: &[u8] = b"0123456789+-.: ()BCabcdefhilmnorstuy";
 
 /// What a value is written by.
 enum Cells<'a> {
@@ -88,6 +88,8 @@ struct Column<'a> {
     data: &'a UnifiedFormat,
     /// Whether the data is of the written rows alone, in their order.
     gathered: bool,
+    /// Whether these are texts of [`PLAIN_BYTES`] alone.
+    plain: bool,
     /// `FORCE_QUOTE`
     force: bool,
 }
@@ -120,6 +122,24 @@ impl CsvWriteOptions {
         Ok(texts.to_unified(rows.len()))
     }
 
+    /// Whether [`Self::texts`] of a column of type `ty` have [`PLAIN_BYTES`] alone.
+    fn has_plain_texts(&self, ty: &LogicalType) -> bool {
+        let plain = match ty.id() {
+            LogicalTypeId::HugeInt
+            | LogicalTypeId::UHugeInt
+            | LogicalTypeId::Uuid
+            | LogicalTypeId::Interval
+            | LogicalTypeId::Time
+            | LogicalTypeId::TimeNs
+            | LogicalTypeId::TimeTz
+            | LogicalTypeId::TimestampSec
+            | LogicalTypeId::TimestampMs => true,
+            LogicalTypeId::TimestampNs => self.timestamp_format.is_none(),
+            _ => false,
+        };
+        plain && extension_type_text(ty).is_none()
+    }
+
     /// Appends `columns` of `rows` of `chunk` as lines of CSV.
     pub(super) fn write_csv_rows(
         &self,
@@ -146,6 +166,7 @@ impl CsvWriteOptions {
             .zip(data.iter().zip(&texts))
             .zip(columns)
             .map(|((typed, (data, texts)), &column)| Column {
+                plain: texts.is_some() && self.has_plain_texts(chunk.column(column).logical_type()),
                 cells: typed.unwrap_or(Cells::Text),
                 data: texts.as_ref().unwrap_or(data),
                 gathered: texts.is_some(),
@@ -179,6 +200,10 @@ impl CsvWriteOptions {
                 }
                 let start = out.len();
                 match &column.cells {
+                    Cells::Text if column.plain && !check_plain && !column.force => {
+                        out.extend_from_slice(column.data.str_at(row));
+                        continue;
+                    }
                     Cells::Text => {
                         self.write_text(out, column.data.str_at(row), column.force, &special);
                         continue;
