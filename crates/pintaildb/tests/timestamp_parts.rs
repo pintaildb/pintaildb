@@ -378,11 +378,11 @@ fn times_of_day_at_the_ends_of_the_range_filtered_and_of_other_types() {
         "TIMESTAMP_NS",
         "TIMESTAMPTZ",
     ] {
-        // nanoseconds reach about 292 years from 1970, a time zone needs room at the ends, and the last timestamp
-        // rounded up to a second or a millisecond is out of range
+        // only microseconds are taken as they are at the ends of the range: `hour` takes the other types by way of
+        // nanoseconds, which reach about 292 years from 1970, and a time zone needs room
         let of_type = match ty {
+            "TIMESTAMP_S" | "TIMESTAMP_MS" => "ts BETWEEN '1900-01-01' AND '2100-01-01' OR NOT isfinite(ts)",
             "TIMESTAMP_NS" | "TIMESTAMPTZ" => "ts BETWEEN '1900-01-01' AND '2100-01-01'",
-            "TIMESTAMP_S" | "TIMESTAMP_MS" => "ts < '294247-01-10' OR ts = 'infinity'",
             _ => "true",
         };
         conn.query(&format!(
