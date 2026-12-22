@@ -1288,3 +1288,17 @@ three devices pass. `packed_values.rs` compares what the sample reads with a sca
 failure. Four files gave an error, where in phase 878 one of them had failed and three had passed: `human_eval` and `http_request_log_redaction` read
 from a web server that did not answer, with the build of phase 878 neither; `read_json` passed when run again, and `parquet_long_string_stats` failed
 as before.
+
+### 12.22 Main after v0.1.4 (2026-12-22, phase 884)
+
+Main at 6429cad8 is merged in: v0.1.4 and ten phases after it. Phase 875 brings back what §12.20 had to leave out: a query's tables can change while
+its result is streamed, and it goes on reading the rows there were when it started. So the GPU scan holds a `ScannedTable` again, and
+`gpu_reads_what_its_query_does_beside_others` is back, now also with rows inserted and a checkpoint beside the open result.
+
+**The limits of `auto` stay.** The 24 queries of §12.21, before and after the merge: `auto` takes the same side in each, in 1711 and 1705 ms with 8
+threads, 3367 and 3249 with 2 (load 11 to 33, so only large differences would count).
+
+**Checks.** Clippy is clean on the laptop (the workspace) and the box; the unit tests of core and main, the Metal tests, the tests of checkpoints beside
+writers, and the Vulkan tests on all three devices pass. The corpus with the GPU forced fails in the same files as in phase 878. Four more ran out of
+time, as one of the four addresses of GitHub's file server did not answer from the laptop: through a proxy that skips it, three of them pass, and
+`parquet_long_string_stats` fails as before, also with the GPU off.
