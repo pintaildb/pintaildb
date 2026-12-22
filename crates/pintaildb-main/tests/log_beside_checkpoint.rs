@@ -236,7 +236,7 @@ fn parts(name: &str, sql: &str) -> Parts {
     }
 }
 
-/// A file as versions up to 0.1.4 left it when commits waited for a checkpoint that failed, and as the baseline leaves
+/// A file as versions up to 0.1.3 left it when commits waited for a checkpoint that failed, and as the baseline leaves
 /// it, whose commits during a checkpoint go to a second log.
 #[test]
 fn logs_with_commits_behind_a_marker() {
