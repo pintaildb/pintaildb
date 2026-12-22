@@ -35,6 +35,11 @@
 - `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
   0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
 
+### Documentation
+
+- The server's image has a description on [Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server): how to start it,
+  connect to it, turn on TLS and upgrade it. Every release updates it (PRLINK).
+
 ## 0.1.5
 
 ### Changes that may need attention
