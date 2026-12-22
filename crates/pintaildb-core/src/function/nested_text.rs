@@ -17,12 +17,16 @@ struct Texts {
 impl Texts {
     fn of(child: &Vector, rows: Vec<u32>) -> Result<Self> {
         let count = rows.len();
-        let nested = child.logical_type().is_nested();
+        let ty = child.logical_type();
+        let nested = ty.is_nested();
         let mut texts = Vector::new(LogicalType::VARCHAR, 0);
         if count > 0 {
             let mut child = child.clone();
             child.slice(&SelectionVector::from_vec(rows), count);
-            to_varchar(&child, &mut texts, count)?;
+            match ty.id() == LogicalTypeId::Varchar && extension_type_text(ty).is_none() {
+                true => texts = child,
+                false => to_varchar(&child, &mut texts, count)?,
+            }
         }
         Ok(Self {
             texts: texts.to_unified(count),
@@ -34,10 +38,15 @@ impl Texts {
     fn append(&self, out: &mut Vec<u8>, at: usize) {
         if !self.texts.is_valid(at) {
             out.extend_from_slice(b"NULL");
-        } else if self.nested {
-            out.extend_from_slice(self.texts.str_at(at));
+            return;
+        }
+        let text = self.texts.str_at(at);
+        if self.nested {
+            out.extend_from_slice(text);
+        } else if text.is_ascii() {
+            append_nested_string(out, text, false);
         } else {
-            append_nested_string(out, &String::from_utf8_lossy(self.texts.str_at(at)), false);
+            append_nested_string(out, String::from_utf8_lossy(text).as_bytes(), false);
         }
     }
 }

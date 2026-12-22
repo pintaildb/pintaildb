@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use pintaildb_common::Result;
 use pintaildb_common::string_cast::{
-    append_date, append_decimal, append_double, append_float, append_integer, append_timestamp, append_unsigned,
+    append_date, append_decimal, append_double, append_integer, append_timestamp, append_unsigned, format_float,
 };
 use pintaildb_common::types::{Date, LogicalType, LogicalTypeId, PhysicalType, Timestamp, extension_type_text};
 use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector};
@@ -214,7 +214,7 @@ impl CsvWriteOptions {
                     Cells::UInt16(values) => append_unsigned(out, values[index].into()),
                     Cells::UInt32(values) => append_unsigned(out, values[index].into()),
                     Cells::UInt64(values) => append_unsigned(out, values[index]),
-                    Cells::Float(values) => append_float(out, values[index]),
+                    Cells::Float(values) => out.extend_from_slice(format_float(values[index]).as_bytes()),
                     Cells::Double(values) => append_double(out, values[index]),
                     Cells::Date(values) => append_date(out, Date(values[index])),
                     Cells::Timestamp(values) => append_timestamp(out, Timestamp(values[index])),

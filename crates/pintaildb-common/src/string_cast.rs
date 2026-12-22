@@ -449,25 +449,28 @@ pub fn write_uuid(out: &mut [u8; 36], stored: i128) {
 /// with `'` where it would not read back as itself. STRUCT keys are always quoted.
 pub fn escape_nested_string(text: &str, struct_key: bool) -> String {
     let mut out = Vec::with_capacity(text.len() + 2);
-    append_nested_string(&mut out, text, struct_key);
+    append_nested_string(&mut out, text.as_bytes(), struct_key);
     String::from_utf8(out).expect("text with ASCII added")
 }
 
-/// Appends what [`escape_nested_string`] gives.
-pub fn append_nested_string(out: &mut Vec<u8>, text: &str, struct_key: bool) {
-    let bytes = text.as_bytes();
-    let is_special = |c: &u8| {
-        matches!(
-            c,
-            b'"' | b'\'' | b'(' | b')' | b',' | b':' | b'=' | b'[' | b'\\' | b']' | b'{' | b'}'
-        )
+/// Appends what [`escape_nested_string`] gives of the text that `bytes` are.
+pub fn append_nested_string(out: &mut Vec<u8>, bytes: &[u8], struct_key: bool) {
+    const SPECIAL: [bool; 256] = {
+        let bytes = b"\"'(),:=[\\]{}";
+        let mut special = [false; 256];
+        let mut i = 0;
+        while i < bytes.len() {
+            special[bytes[i] as usize] = true;
+            i += 1;
+        }
+        special
     };
     let needs_quotes = bytes.is_empty()
         || struct_key
         || crate::string_util::is_space(bytes[0])
         || (bytes.len() >= 2 && crate::string_util::is_space(bytes[bytes.len() - 1]))
-        || text.eq_ignore_ascii_case("null")
-        || bytes.iter().any(is_special);
+        || bytes.eq_ignore_ascii_case(b"null")
+        || bytes.iter().any(|&c| SPECIAL[usize::from(c)]);
     if !needs_quotes {
         out.extend_from_slice(bytes);
         return;
