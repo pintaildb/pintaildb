@@ -466,6 +466,19 @@ pub enum AggregateState {
     User(Option<super::udf::UserAggregateState>),
 }
 
+impl AggregateState {
+    /// How many values its result is worked out from, each time it is asked for: of a state that keeps its values, all
+    /// of them. `None` for a user-defined aggregate, whose function alone knows.
+    pub fn values_per_result(&self) -> Option<usize> {
+        match self {
+            Self::Rows(values) | Self::List(Some(values)) => Some(values.len()),
+            Self::Integers(values) => Some(values.len()),
+            Self::User(_) => None,
+            _ => Some(1),
+        }
+    }
+}
+
 /// The states of one aggregate in the groups of a hash aggregate, in the order of the groups: the counts of `count`
 /// and `count(*)` as numbers, as C++ keeps them (an `int64_t` per group in its rows), so that a group's count takes
 /// 8 bytes rather than an [`AggregateState`]'s 32; the sums of `sum` and `avg` as sums, without the tag of a state

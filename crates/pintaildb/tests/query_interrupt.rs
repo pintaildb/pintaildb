@@ -1,7 +1,9 @@
 //! `Connection::Interrupt`: another thread stops the query a connection runs, through its interrupt handle.
 
-use pintaildb::{Database, ErrorKind, InterruptHandle};
-use std::sync::mpsc;
+use pintaildb::udf::*;
+use pintaildb::{DataChunk, Database, ErrorKind, InterruptHandle, LogicalType, Result, Value};
+use pintaildb_common::vector::Vector;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 /// A query that runs for minutes unless something stops it. The engine's own deadline stops it after 30 seconds, so a
@@ -172,8 +174,10 @@ fn a_window_stops_while_it_works_out_its_frames() {
     // a wide frame after each of one row
     const JUMPS: &str = "ORDER BY i ROWS BETWEEN CASE WHEN i % 2 = 0 THEN 100000 ELSE 0 END PRECEDING AND CURRENT ROW";
     let windows = [
-        // row by row
+        // row by row; the first two go through all rows of a frame again for its result, though it has one more than
+        // the frame before
         format!("skewness(i) OVER ({WIDE})"),
+        format!("kurtosis(i) OVER ({WIDE})"),
         format!("sum(DISTINCT i::DOUBLE) OVER ({WIDE} EXCLUDE CURRENT ROW)"),
         // rows that enter and leave
         format!("mode(i % 10) OVER ({JUMPS})"),
@@ -198,8 +202,57 @@ fn a_window_stops_while_it_works_out_its_frames() {
             let elapsed = started.elapsed();
             eprintln!("{window} on {threads} threads: stopped after {elapsed:?}");
             assert_eq!(error.kind, ErrorKind::Interrupt, "{window}: {error}");
-            assert!(elapsed < Duration::from_secs(5), "{window} stopped after {elapsed:?}");
+            assert!(elapsed < Duration::from_secs(2), "{window} stopped after {elapsed:?}");
         }
         connection.query("RESET max_execution_time").unwrap();
+    }
+}
+
+/// An aggregate that takes 2 ms for each result, whatever it is of.
+struct SlowResult;
+
+impl AggregateUdf for SlowResult {
+    fn new_state(&self) -> Result<UdfState> {
+        Ok(Box::new(()))
+    }
+    fn update(&self, _: &DataChunk, _: &mut [&mut UdfState], _: &[usize]) -> Result<()> {
+        Ok(())
+    }
+    fn combine(&self, _: &mut [&mut UdfState], _: &mut [&mut UdfState]) -> Result<()> {
+        Ok(())
+    }
+    fn finalize(&self, states: &mut [&mut UdfState], result: &mut Vector) -> Result<()> {
+        for row in 0..states.len() {
+            std::thread::sleep(Duration::from_millis(2));
+            result.set_value(row, &Value::bigint(0))?;
+        }
+        Ok(())
+    }
+}
+
+/// How long the result of a user-defined aggregate takes is not known, so a window stops between any two of them:
+/// 2,048, a vector's, take 4 seconds here.
+#[test]
+fn a_window_stops_between_the_results_of_a_user_defined_aggregate() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let of = vec![LogicalType::BIGINT];
+    let function = user_aggregate_function("slow_result", of, LogicalType::BIGINT, Arc::new(SlowResult));
+    connection
+        .register_aggregate_functions(user_aggregate_set("slow_result", vec![function]))
+        .unwrap();
+    connection.query("SET max_execution_time = 300").unwrap();
+    // the window operator, and the one that streams
+    for order in ["ORDER BY i", "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"] {
+        let started = std::time::Instant::now();
+        let error = connection
+            .query(&format!(
+                "SELECT max(x) FROM (SELECT slow_result(i) OVER ({order}) AS x FROM range(10000) t(i))"
+            ))
+            .expect_err(order);
+        let elapsed = started.elapsed();
+        eprintln!("{order}: stopped after {elapsed:?}");
+        assert_eq!(error.kind, ErrorKind::Interrupt, "{order}: {error}");
+        assert!(elapsed < Duration::from_secs(2), "{order} stopped after {elapsed:?}");
     }
 }

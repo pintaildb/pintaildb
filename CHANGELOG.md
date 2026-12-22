@@ -14,6 +14,9 @@
 - `COPY ... TO` could overwrite a database file, or its log, that another database of the same process had open, and with
   Parquet or Avro even the connection's own. Such a `COPY` is an error now, and so is one with `OVERWRITE` into a folder
   that has an open database file in it ([#10](https://github.com/pintaildb/pintaildb/pull/10)).
+- Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
+  wide frames at once. Before, it could go on for several seconds
+  ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
 
 ### Performance
 
