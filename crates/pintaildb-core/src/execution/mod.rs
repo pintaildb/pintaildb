@@ -637,10 +637,11 @@ fn aggregate_in_scan(op: &mut LogicalOperator) {
     }));
 }
 
-/// A cast from text that a projection or an aggregate makes of a column of the Parquet scan below it, and that a filter
-/// of the scan on that column makes too: the scan puts it out, as it has it for the rows its filter kept, so that each
-/// text is converted once. (C++ converts it for each comparison of the filter, and again above the scan.)
-fn share_filter_casts(op: &mut LogicalOperator) {
+/// A value that a projection or an aggregate makes of a column of the Parquet scan below it, a cast from text or a
+/// function of it, and that a filter of the scan on that column makes too: the scan puts it out, as it has it for the
+/// rows its filter kept, so that it is worked out once for each row. (C++ does so for each comparison of the filter, and
+/// again above the scan.)
+fn share_filter_values(op: &mut LogicalOperator) {
     if !matches!(
         op.kind,
         LogicalOperatorKind::Projection { .. } | LogicalOperatorKind::Aggregate { .. }
@@ -654,7 +655,7 @@ fn share_filter_casts(op: &mut LogicalOperator) {
     if !scan.native_decoder || scan.filters.is_empty() || scan.aggregate.is_some() {
         return;
     }
-    // the casts of the filters that read one column, of the scan's own columns
+    // the values of the filters that read one column, of the scan's own columns
     let mut filtered = Vec::new();
     for filter in &scan.filters {
         let mut columns = Vec::new();
@@ -663,7 +664,7 @@ fn share_filter_casts(op: &mut LogicalOperator) {
             && column < scan.types.len()
             && !scan.byte_lengths.contains(&column)
         {
-            parquet::text_casts(filter, &mut filtered);
+            parquet::values_of_kept_rows(filter, &mut filtered);
         }
     }
     if filtered.is_empty() {
@@ -672,42 +673,36 @@ fn share_filter_casts(op: &mut LogicalOperator) {
     let output = scan.output.clone();
     let mut wanted = Vec::new();
     for expr in op.expressions_mut() {
-        parquet::text_casts(expr, &mut wanted);
+        parquet::shared_values(expr, &mut wanted);
     }
-    for cast in wanted {
-        let at = parquet::text_cast(&cast).expect("a cast from text").0;
+    for value in wanted {
+        let at = parquet::shared_value(&value).expect("a shared value");
         let Some(own) = output.as_ref().map_or(Some(at), |output| output.get(at).copied()) else {
             continue;
         };
-        let mut of_scan = cast.clone();
-        of_scan.children_mut()[0].kind = BoundExprKind::Reference(own);
-        if !filtered
-            .iter()
-            .any(|other| parquet::same_cast_of_column(other, &of_scan))
-        {
+        let of_scan = parquet::of_column(&value, own);
+        if !filtered.iter().any(|other| parquet::same_value(other, &of_scan)) {
+            continue;
+        }
+        // the same value in two places, or within another one: the first put it in the scan, and replaced them all
+        let mut left = Vec::new();
+        for expr in op.expressions_mut() {
+            parquet::shared_values(expr, &mut left);
+        }
+        if !left.iter().any(|other| parquet::same_value(other, &value)) {
             continue;
         }
         let LogicalOperatorKind::ParquetScan { scan, .. } = &mut op.children[0].kind else {
             unreachable!("checked above");
         };
         let scan = Arc::make_mut(scan);
-        let mut expression = cast.clone();
-        expression.children_mut()[0].kind = BoundExprKind::Reference(0);
-        let known = scan
-            .extracts
-            .iter()
-            .position(|(base, extract)| *base == own && parquet::same_cast_of_column(&extract.expression, &expression));
-        // the same cast made in two places: the first put it in the scan, and replaced them all
-        if known.is_some() {
-            continue;
-        }
         let column = scan.output_types().len();
         let name = scan.names.get(own).cloned().unwrap_or_default();
         scan.extracts.push((
             own,
             Arc::new(crate::planner::logical::PushedExtract {
                 names: vec![name],
-                expression,
+                expression: parquet::of_column(&value, 0),
                 variant_path: None,
             }),
         ));
@@ -719,7 +714,7 @@ fn share_filter_casts(op: &mut LogicalOperator) {
             None => column,
         };
         for expr in op.expressions_mut() {
-            parquet::replace_text_cast(expr, &cast, to);
+            parquet::replace_value(expr, &value, to);
         }
     }
 }
@@ -864,7 +859,7 @@ fn prepare(mut op: LogicalOperator) -> Prepared {
     if exchange::forced::forced_partitions().is_none() {
         aggregate_in_scan(&mut op);
     }
-    share_filter_casts(&mut op);
+    share_filter_values(&mut op);
     // `CreatePlan(LogicalSample)`: a SYSTEM sample of rows keeps them at the rate of their number
     // to the child's estimated rows
     let child_cardinality = match &op.kind {
