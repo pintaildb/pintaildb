@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
+  `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
+  every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
+  were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
+  C++ (phase 824).
+
 ## 0.1.4
 
 ### Changes that may need attention
