@@ -3843,15 +3843,8 @@ impl ClientContext {
                 log: Some(self.log_target.clone()),
                 search_path: SearchEntry::list_text(&self.search_path),
             })),
-            database_files: Box::new(move || {
-                let mut databases = vec![files_db.clone()];
-                databases.extend(files_db.attached.read().values().cloned());
-                databases
-                    .iter()
-                    .filter_map(|database| database.file.as_ref())
-                    .map(|file| std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone()))
-                    .collect()
-            }),
+            database_file_owner: Box::new(move |path| open_files::owner(path, &files_db)),
+            open_database_below: Box::new(open_files::open_below),
             attached_catalog: Box::new(move |name: &str| {
                 let catalog = if name.eq_ignore_ascii_case(&attached_db.name) && !attached_db.is_detached() {
                     attached_db.catalog.clone()

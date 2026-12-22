@@ -16,6 +16,14 @@
   give TIMESTAMPs. Before, they failed ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
 - `date_trunc` of a TIMESTAMP_NS rounds to microseconds first, as in DuckDB: a value less than half a microsecond before
   midnight now truncates to the next day ([#7](https://github.com/pintaildb/pintaildb/pull/7)).
+- `COPY ... TO` could overwrite a database file, or its log, that another database of the same process had open, and with
+  Parquet or Avro even the connection's own. Such a `COPY` is an error now, and so is one with `OVERWRITE` into a folder
+  that has an open database file in it ([#10](https://github.com/pintaildb/pintaildb/pull/10)).
+
+### Performance
+
+- `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
+  0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
 
 ## 0.1.5
 
