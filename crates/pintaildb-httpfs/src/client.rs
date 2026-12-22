@@ -350,6 +350,10 @@ fn tls_config(ca_cert_file: &str, verify_ssl: bool) -> Result<Arc<ClientConfig>,
     if let Some(config) = client().tls.lock().get(&key) {
         return Ok(config.clone());
     }
+    #[allow(
+        deprecated,
+        reason = "ring is the provider the build has; rustls advises against it for lack of post-quantum keys"
+    )]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
