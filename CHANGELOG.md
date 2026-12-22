@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Notebook
+
+- `pintaildb notebook --listen ADDRESS` lets other computers open the notebook, with no ssh tunnel: an address of this
+  computer, or `0.0.0.0` for all of them. The link's token is still needed, but nothing is encrypted, so it is for
+  networks you trust. In Python, `pintaildb.notebook(listen="10.0.0.2")` and `con.notebook(listen="10.0.0.2")`. Without
+  it, only this computer reaches the notebook, as before.
+- Started over ssh, `pintaildb notebook` prints the `ssh` command that opens it in the browser of the computer you
+  connected from. The manual explains it under **Open a notebook that runs on another computer**.
+- The notebook's header says **Transaction open** while a transaction a cell began hasn't ended, with **Commit** and
+  **Roll back**, and **Transaction failed** when only a rollback is left. The dialogs that restart the session and stop
+  the server warn of changes not committed.
+- The notebook's **Tables** panel and completion list temporary tables and views.
+- `pintaildb notebook --stop-after 2h` stops the server when nobody has used the notebook for that long, but not while a
+  cell runs or changes wait to be committed. In Python, `pintaildb.notebook(stop_after="2h")` and
+  `con.notebook(stop_after="2h")`.
+
 ## 0.1.4
 
 ### Changes that may need attention
@@ -81,16 +99,6 @@
 
 ### Notebook
 
-- `pintaildb notebook --listen ADDRESS` lets other computers open the notebook, with no ssh tunnel: an address of this
-  computer, or `0.0.0.0` for all of them. The link's token is still needed, but nothing is encrypted, so it is for
-  networks you trust. In Python, `pintaildb.notebook(listen="10.0.0.2")` and `con.notebook(listen="10.0.0.2")`. Without
-  it, only this computer reaches the notebook, as before.
-- Started over ssh, `pintaildb notebook` prints the `ssh` command that opens it in the browser of the computer you
-  connected from. The manual explains it under **Open a notebook that runs on another computer**.
-- The notebook's header says **Transaction open** while a transaction a cell began hasn't ended, with **Commit** and
-  **Roll back**, and **Transaction failed** when only a rollback is left. The dialogs that restart the session and stop
-  the server warn of changes not committed.
-- The notebook's **Tables** panel and completion list temporary tables and views.
 - **Restart the session…** in the notebook's **⋯** menu gives the cells a new connection without stopping the server:
   settings, temporary tables and an open transaction are gone, the database stays. **Restart and run all** then runs
   every cell from the top.
@@ -109,9 +117,6 @@
   with no Ctrl+C in the terminal. It asks first and saves the open notebook. `--no-stop` turns it off for a server that
   others use too (in Python, `pintaildb.notebook(no_stop=True)` and `con.notebook(no_stop=True)`), and the notebook of
   `pintaildb-server` never has it.
-- `pintaildb notebook --stop-after 2h` stops the server when nobody has used the notebook for that long, but not while a
-  cell runs or changes wait to be committed. In Python, `pintaildb.notebook(stop_after="2h")` and
-  `con.notebook(stop_after="2h")`.
 - Stopping the notebook, with Ctrl+C too, waits at most about 10 seconds for a request that can't be interrupted, and
   ends the runs still queued.
 
