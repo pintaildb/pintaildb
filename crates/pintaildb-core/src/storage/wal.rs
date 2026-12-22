@@ -704,7 +704,7 @@ struct Scan {
 }
 
 impl Scan {
-    /// Records committed behind the marker of a checkpoint: versions up to 0.1.4 let those go on that waited for a
+    /// Records committed behind the marker of a checkpoint: versions up to 0.1.3 let those go on that waited for a
     /// checkpoint which failed.
     fn behind_marker(&self) -> bool {
         self.checkpoint.is_some() && self.records.len() > self.before_marker
