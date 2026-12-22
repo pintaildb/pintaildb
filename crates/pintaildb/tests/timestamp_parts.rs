@@ -354,3 +354,57 @@ fn texts_cast_to_the_timestamps_they_were_written_from() {
         .expect_err("no such day");
     assert!(error.to_string().contains("\"2009-02-29 00:00:00\""), "{error}");
 }
+
+/// The time of day at the ends of the range, of filtered rows and of the other timestamp types: again what one row at a
+/// time gives.
+#[test]
+fn times_of_day_at_the_ends_of_the_range_filtered_and_of_other_types() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    conn.query("LOAD icu").unwrap();
+    conn.query("SET TimeZone = 'Asia/Kolkata'").unwrap();
+    conn.query(
+        "CREATE TABLE t AS
+         SELECT i, make_timestamp(-9223372022400000000 + i * 1800000001) AS ts FROM range(1000) r(i)
+         UNION ALL SELECT i, make_timestamp(9223372036854775806 - i * 1800000001) FROM range(1000) r(i)
+         UNION ALL SELECT i, make_timestamp(i * 900000001) FROM range(-3000, 3000) r(i)
+         UNION ALL SELECT i, CASE i % 3 WHEN 0 THEN 'infinity'::TIMESTAMP WHEN 1 THEN '-infinity'::TIMESTAMP END
+         FROM range(300) r(i)",
+    )
+    .unwrap();
+    for ty in [
+        "TIMESTAMP",
+        "TIMESTAMP_S",
+        "TIMESTAMP_MS",
+        "TIMESTAMP_NS",
+        "TIMESTAMPTZ",
+    ] {
+        // only microseconds are taken as they are at the ends of the range: `hour` takes the other types by way of
+        // nanoseconds, which reach about 292 years from 1970, and a time zone needs room
+        let of_type = if ty == "TIMESTAMP" {
+            "true"
+        } else {
+            "ts BETWEEN '1900-01-01' AND '2100-01-01'"
+        };
+        conn.query(&format!(
+            "CREATE OR REPLACE TABLE x AS SELECT i, CAST(ts AS {ty}) AS ts FROM t WHERE ({of_type}) OR ts IS NULL"
+        ))
+        .unwrap();
+        for part in ["hour", "minute", "second", "milliseconds", "microseconds"] {
+            // all rows, and every third one by a filter
+            for filter in ["true", "i % 3 = 1"] {
+                let sql = format!(
+                    "SELECT count(*) FILTER (WHERE CAST(date_part('{part}', ts) AS DOUBLE) IS DISTINCT FROM \
+                     date_part(['{part}'][1 + i % 1], ts)) FROM x WHERE {filter}"
+                );
+                assert_eq!(one(&mut conn, &sql), "0", "'{part}' of {ty} where {filter}");
+            }
+        }
+        // whole seconds are on the quarters of an hour
+        let sql =
+            "SELECT min(hour(ts)) || ' ' || max(hour(ts)) || ' ' || min(minute(ts)) || ' ' || max(minute(ts)) FROM x";
+        let expected = if ty == "TIMESTAMP_S" { "0 23 0 45" } else { "0 23 0 59" };
+        assert_eq!(one(&mut conn, sql), expected, "{ty}");
+    }
+    let sql = "SELECT count(hour(ts)) FROM t WHERE NOT isfinite(ts) OR ts IS NULL";
+    assert_eq!(one(&mut conn, sql), "0");
+}

@@ -34,7 +34,15 @@ The binary has five commands:
 
 ### Docker
 
-Build the image, with the notebook's web app in it, with the repository's
+Each release is on Docker Hub as `pintaildb/pintaildb-server`, for `linux/amd64` and `linux/arm64`, with the
+notebook's web app in it:
+
+```bash
+docker pull pintaildb/pintaildb-server
+```
+
+The commands below call the image `pintaildb-server`; with the one from Docker Hub, write `pintaildb/pintaildb-server`
+instead. Or build it yourself with the repository's
 [`Dockerfile`](https://github.com/pintaildb/pintaildb/blob/main/Dockerfile), from the repository root:
 
 ```bash
@@ -470,6 +478,13 @@ keep = 24
 Every `interval_minutes`, each database file changed since its last backup is copied, consistently, to
 `<dir>/<name>/<name>-<UTC time>.db`. A backup is a database file of its own. To restore one, stop the server, copy
 the backup over `<data_dir>/<name>.db`, remove `<name>.db.wal` beside it if there is one, and start the server.
+
+### When the disk is full
+
+If a commit can't be written, as on a full disk, that statement fails, and so does every later statement of every client
+on that database ("database has been invalidated"). Other databases of the server go on. Everything confirmed before
+that is safe. Make room on the disk, then restart the server: it opens the database again as it was after the last
+confirmed commit.
 
 ### Token logins (OpenID Connect)
 

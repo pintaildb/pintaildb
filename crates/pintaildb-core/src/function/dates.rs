@@ -572,15 +572,19 @@ fn parts_of_timestamps(input: &Vector, count: usize, part: DatePart, result: &mu
         LogicalTypeId::BigInt => false,
         _ => return Ok(false),
     };
+    // the parts of the time of day alone need no date
+    let written = if double {
+        time_parts_of_timestamps(input, count, part, result, |part| part as f64)
+    } else {
+        time_parts_of_timestamps(input, count, part, result, |part| part)
+    };
+    if written {
+        return Ok(true);
+    }
     let constant = input.vector_type() == pintaildb_common::vector::VectorType::Constant;
     let rows = if constant { 1 } else { count };
     let data = input.to_unified(rows);
     let micros = data.data::<i64>();
-    // the parts of the time of day alone need no date
-    let time_only = matches!(
-        part,
-        DatePart::Hour | DatePart::Minute | DatePart::Second | DatePart::Milliseconds | DatePart::Microseconds
-    );
     // a part of the date alone, with the days over which it holds: the rows of a year, a month or a day take it from
     // there without working out their date (`Date::ExtractYear`'s last year)
     let ranged = days_of_same(part, 0).is_some();
@@ -590,9 +594,6 @@ fn parts_of_timestamps(input: &Vector, count: usize, part: DatePart, result: &mu
             micros.div_euclid(MICROS_PER_DAY) as i32,
             micros.rem_euclid(MICROS_PER_DAY),
         );
-        if time_only {
-            return time_part_of(part, time);
-        }
         if !ranged {
             return date_part_of(part, days, time);
         }
@@ -643,6 +644,59 @@ fn parts_of_timestamps(input: &Vector, count: usize, part: DatePart, result: &mu
         result.set_constant();
     }
     Ok(true)
+}
+
+/// The parts of the time of day of a whole vector of timestamps, as `to` makes them of an integer: a loop of its own
+/// for each part, straight from the microseconds since the epoch, as every day has the same length. NULL for NULL and
+/// infinite rows. `false` (nothing written) for the parts that need the date.
+fn time_parts_of_timestamps<R: NativeType>(
+    input: &Vector,
+    count: usize,
+    part: DatePart,
+    result: &mut Vector,
+    to: impl Fn(i64) -> R,
+) -> bool {
+    match part {
+        DatePart::Hour => integers_of_timestamps(input, count, result, to, unit_of_time::<MICROS_PER_HOUR, 24>),
+        DatePart::Minute => integers_of_timestamps(input, count, result, to, unit_of_time::<MICROS_PER_MINUTE, 60>),
+        DatePart::Second => integers_of_timestamps(input, count, result, to, unit_of_time::<MICROS_PER_SEC, 60>),
+        // these two count the seconds of the minute in
+        DatePart::Milliseconds => integers_of_timestamps(input, count, result, to, |micros| {
+            micros.rem_euclid(MICROS_PER_MINUTE) / 1000
+        }),
+        DatePart::Microseconds => {
+            integers_of_timestamps(input, count, result, to, |micros| micros.rem_euclid(MICROS_PER_MINUTE))
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The whole `UNIT`s of `micros` since the epoch, rounded down, modulo `PER`: the hour of the day for an hour and 24.
+/// `micros.div_euclid(UNIT).rem_euclid(PER)`, in half the time: without the zero bits a unit ends in, a bias of whole
+/// `PER`s of units makes every number positive with no overflow, and dividing unsigned numbers needs no corrections.
+#[inline(always)]
+fn unit_of_time<const UNIT: i64, const PER: i64>(micros: i64) -> i64 {
+    let shift = const { UNIT.trailing_zeros() };
+    let unit = const { UNIT >> UNIT.trailing_zeros() };
+    let bias = const {
+        assert!(UNIT.trailing_zeros() >= 2 && PER > 0);
+        let period = (UNIT >> UNIT.trailing_zeros()) * PER;
+        ((1 << (63 - UNIT.trailing_zeros())) / period + 1) * period
+    };
+    ((((micros >> shift) + bias) as u64 / unit as u64) % PER as u64) as i64
+}
+
+fn integers_of_timestamps<R: NativeType>(
+    input: &Vector,
+    count: usize,
+    result: &mut Vector,
+    to: impl Fn(i64) -> R,
+    part: impl Fn(i64) -> i64,
+) {
+    executor::unary_nullable::<i64, R>(input, result, count, |micros| {
+        Timestamp(micros).is_finite().then(|| to(part(micros)))
+    });
 }
 
 /// The days `start..end` around `days` over which `part`, a part of the date alone, holds one value: those of its year,
@@ -3348,4 +3402,43 @@ pub fn date_functions() -> Vec<ScalarFunctionSet> {
         )],
     );
     sets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_of_time_are_the_rounded_down_ones() {
+        fn check<const UNIT: i64, const PER: i64>(micros: i64) {
+            let expected = micros.div_euclid(UNIT).rem_euclid(PER);
+            assert_eq!(unit_of_time::<UNIT, PER>(micros), expected, "{micros}");
+        }
+        let all = |micros| {
+            check::<MICROS_PER_HOUR, 24>(micros);
+            check::<MICROS_PER_MINUTE, 60>(micros);
+            check::<MICROS_PER_SEC, 60>(micros);
+        };
+        for edge in [
+            i64::MIN,
+            -MICROS_PER_DAY,
+            -MICROS_PER_HOUR,
+            0,
+            MICROS_PER_HOUR,
+            MICROS_PER_DAY,
+            i64::MAX,
+        ] {
+            (-2..=2).for_each(|by| all(edge.saturating_add(by)));
+        }
+        let mut random = 7u64;
+        for _ in 0..20_000 {
+            random = random.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            let micros = random as i64;
+            // anywhere, near the epoch, and at and just before the start of an hour
+            let hour = micros / MICROS_PER_HOUR * MICROS_PER_HOUR;
+            [micros, micros >> 12, hour, hour.saturating_sub(1)]
+                .into_iter()
+                .for_each(all);
+        }
+    }
 }

@@ -57,6 +57,8 @@ const AGGREGATES: &[&str] = &[
     "a: sum(v)",
     "a: count(*), b: count(v), c: sum(v), d: avg(v), e: min(v), f: max(v)",
     "a: sum(big), b: sum(d), c: avg(d), d: sum(m), e: max(big), f: min(d)",
+    "a: max(d - 30), b: min(v::FLOAT / 7), c: min(v > 600), d: max(big % 3 = 0), e: count(v)",
+    "a: min(to_days(v) + to_microseconds(big)), b: max(to_months(v) - to_days((big % 99)::INTEGER)), c: sum(v)",
     // every width of integer, with the values at the ends of its range, and types stored as one
     "a: min((v % 100)::TINYINT), b: max((big % 256)::UTINYINT), c: min((big % 65536)::USMALLINT), \
      d: sum((big % 30000)::SMALLINT), e: max((big % 65536 - 32768)::SMALLINT), f: avg((big % 30000)::SMALLINT)",

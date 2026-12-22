@@ -140,6 +140,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn share_source(&self, _share: usize, _shares: usize) -> Result<Option<(SharedSourceState, usize)>> {
         Ok(None)
     }
+    /// What [`Self::parallel_source`] gives, of a source of a single morsel that is worth a thread of its own: such a
+    /// source runs on one thread, but beside others (the branches of a UNION ALL).
+    fn lone_source(&self) -> Option<(SharedSourceState, usize)> {
+        None
+    }
     /// Morsel `index` of [`Self::parallel_source`]; `None` if it has no rows left.
     fn parallel_chunk(&self, _state: &SharedSourceState, _index: usize) -> Result<Option<DataChunk>> {
         unreachable!("{} is not a parallel source", self.name())
@@ -345,6 +350,11 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
         ExternalInput::Unsupported
     }
 
+    /// Whether it is a UNION ALL, whose branches can be pipelines of their own.
+    fn is_union(&self) -> bool {
+        false
+    }
+
     /// The materialized CTE this operator is, if it is one.
     fn as_materialized_cte(&self) -> Option<&PhysicalMaterializedCte> {
         None
@@ -414,7 +424,7 @@ struct FileScan {
 /// `PhysicalTableScan` over a table's in-memory rows.
 #[derive(Debug)]
 pub struct PhysicalTableScan {
-    pub table: Arc<TableCatalogEntry>,
+    pub table: super::snapshot::ScannedTable,
     pub column_ids: Vec<usize>,
     /// the positions in `column_ids` that it outputs, without one all of them
     pub projection: Option<Vec<usize>>,
@@ -950,8 +960,7 @@ impl PhysicalTableScan {
     }
 
     /// The chunks of row group `index` of a file, as its morsel gives them: read whole, then by vector, or for a
-    /// filter its rows that pass. Without a filter, of only the rows `part` of the group, if given, which are those of a
-    /// part of [`TableSource::part_starts`].
+    /// filter its rows that pass. Of only the rows `part` of the group, if given ([`Self::part_starts`]).
     fn scan_file_group(
         &self,
         state: &ParallelFileScan,
@@ -966,7 +975,8 @@ impl PhysicalTableScan {
         if self.filter.is_some() {
             let group_rows = state.source.group_rows(index);
             let rows = group_rows.min(state.rows.saturating_sub(group_start));
-            return self.scan_group_filtered(&*state.source, index, group_start, rows, 0..rows, &state.ids, emit);
+            let part = part.map_or(0..rows, |part| part.start.min(rows)..part.end.min(rows));
+            return self.scan_group_filtered(&*state.source, index, group_start, rows, part, &state.ids, emit);
         }
         // the vectors that stand for columns nothing reads, made here rather than cloned from those the threads share:
         // a vector's clone counts in its buffer, which all threads would count in at once, chunk after chunk
@@ -1005,7 +1015,7 @@ impl PhysicalTableScan {
             None => 0..usize::MAX,
         };
         if let (Some(part), Some(vectors)) = (&part, &mut vectors) {
-            vectors.skip_to(part.start)?;
+            vectors.read_part(part.clone())?;
         }
         let mut rows_read = 0;
         let mut chunks = group.chunks().skip(wanted.start);
@@ -1066,13 +1076,22 @@ impl PhysicalTableScan {
     }
 
     /// Where the parts of group `group` start, and its end, if each is read on its own
-    /// ([`TableSource::part_starts`]). Not with a filter: what its chunks keep of a group is less, and the filters'
-    /// windows would be cut short at each part, for 1-2% more work on TPC-H's queries of orders, part and customer.
+    /// ([`TableSource::part_starts`]). With a filter each part is some of the filter's windows, whole ones.
     fn part_starts(&self, state: &ParallelFileScan, group: usize) -> Result<Option<Vec<usize>>> {
-        if self.filter.is_some() || !state.fields.is_empty() {
+        if !state.fields.is_empty() {
             return Ok(None);
         }
-        state.source.part_starts(group, &state.read, state.parts)
+        let starts = state.source.part_starts(group, &state.read, state.parts)?;
+        if self.filter.is_none() || starts.is_none() {
+            return Ok(starts);
+        }
+        let rows = state.source.group_rows(group);
+        let windows = rows.div_ceil(FILTER_WINDOW);
+        Ok(Some(
+            (0..=state.parts)
+                .map(|part| (part * windows / state.parts * FILTER_WINDOW).min(rows))
+                .collect(),
+        ))
     }
 
     /// The chunks of group `group` of a file that its morsels share, read by the first of them to ask.
@@ -1227,6 +1246,9 @@ impl PhysicalTableScan {
             Some(column) if self.variant_fields().is_empty() => {
                 let position = self.column_ids.iter().position(|&c| c == column).expect("found above");
                 readers[position] = source.column_vectors(group, column)?;
+                if let Some(reader) = &mut readers[position] {
+                    reader.read_part(part.clone());
+                }
                 readers[position].is_some()
             }
             _ => false,
@@ -1274,6 +1296,9 @@ impl PhysicalTableScan {
                     column => {
                         if readers[position].is_none() {
                             readers[position] = source.column_vectors(group, column)?;
+                            if let Some(reader) = &mut readers[position] {
+                                reader.read_part(part.clone());
+                            }
                         }
                         match &mut readers[position] {
                             // the vectors of the window that `selection` has rows of: the output's columns are read
@@ -3684,7 +3709,8 @@ impl PhysicalOperator for PhysicalLateralJoin {
     }
 }
 
-/// `PhysicalUnion`: collects the rows of its children, and emits them in that order.
+/// `PhysicalUnion`: collects the rows of its children, and emits them in that order. Below an aggregate it keeps no
+/// rows: its children's pipelines push them through it into the aggregate (`streams_union`).
 #[derive(Debug)]
 pub struct PhysicalUnion {
     pub types: Vec<LogicalType>,
@@ -3711,6 +3737,18 @@ impl PhysicalOperator for PhysicalUnion {
     }
     fn children(&self) -> &[Box<dyn PhysicalOperator>] {
         &self.children
+    }
+    fn is_union(&self) -> bool {
+        true
+    }
+    fn external_input(&self) -> ExternalInput {
+        ExternalInput::Pipelined
+    }
+    fn parallel_operator(&self) -> bool {
+        true
+    }
+    fn execute(&self, input: DataChunk) -> Result<DataChunk> {
+        Ok(input)
     }
     fn is_sink(&self) -> bool {
         true
@@ -4883,10 +4921,16 @@ const DENSE_MERGE_SLOTS: usize = 1 << 15;
 /// How far the count of a [`HyperLogLog`] of [`crate::function::hyperloglog::PRECISION`] may be under the truth.
 const SEEN_GROUPS_ERROR_RATE: f64 = 1.04 / 32.0;
 
-/// From how many groups a thread's table that may flush gives its state lists room for all it holds before it goes
-/// out (`AggregateSinkState::sink_groups`) at once, rather than growing them by doubling: a table of a few thousand
-/// groups keeps lists of its own size.
-const SIZED_LIST_FROM: usize = 8192;
+/// Past how many groups a thread's table that may flush gives its state lists room for all it holds before it goes
+/// out (`AggregateSinkState::sink_groups`) at once, rather than growing them by doubling: the first where that room is
+/// a small part of the memory the thread may have ([`SIZED_LIST_PART`]), else the second. A table with more than a
+/// chunk of groups mostly fills up, and few states are copied then: from 8192 groups on, TPC-DS Q78 took 4% more cycles.
+const SIZED_LIST_FROM: [usize; 2] = [STANDARD_VECTOR_SIZE, 8192];
+
+/// The part of a thread's share of the memory limit that the room of its state lists may take for them to have it
+/// early ([`SIZED_LIST_FROM`]). The room counts against the limit whether it is used or not: without this, 6321 groups
+/// spilled on 8 threads at 60 MB and took 1.5 times as long.
+const SIZED_LIST_PART: usize = 8;
 
 /// How many partitions the groups of a thread's table go into when they leave it, a power of two: many, so that
 /// a partition's table in the merge stays small enough for the caches and threads that are slower (efficiency cores)
@@ -6795,11 +6839,16 @@ impl PhysicalAggregate {
             // sums say what they take; for the others, an estimate per group
             let size = table.size_in_bytes();
             let listed_before: usize = state.states.iter().filter_map(StateList::listed_bytes).sum();
-            // a thread's table that got this far fills up, as most do once they pass a few thousand groups: its lists
+            // a thread's table that got this far fills up, as most do once they pass a chunk of groups: its lists
             // take room for all the groups it holds before it goes out now, where doubling them up to there copied
             // each one five times more (TPC-DS Q78 at 8 threads: 118 MB of sums copied per run). After a flush the
             // fresh lists have that room already
-            if state.may_flush && !state.full && state.group_count > SIZED_LIST_FROM {
+            let [early, late] = SIZED_LIST_FROM;
+            if state.may_flush
+                && !state.full
+                && state.group_count > early
+                && (state.group_count > late || Self::lists_take_little(state))
+            {
                 for states in &mut state.states {
                     if states.capacity() < state.sink_groups {
                         states.reserve_exact(state.sink_groups + STANDARD_VECTOR_SIZE - states.len());
@@ -8210,6 +8259,15 @@ impl PhysicalAggregate {
                     .iter()
                     .map(|states| states.state_size() + rows)
                     .sum::<usize>())
+    }
+
+    /// Whether the state lists of a thread, with room for all the groups its table holds before it goes out, take a
+    /// small part of what the thread may have of the memory limit ([`SIZED_LIST_PART`]).
+    fn lists_take_little(state: &AggregateSinkState) -> bool {
+        let memory = super::temporary::current();
+        let group: usize = state.states.iter().map(StateList::state_size).sum();
+        let room = group * (state.sink_groups + STANDARD_VECTOR_SIZE);
+        room <= memory.limit() / memory.threads().max(1) / SIZED_LIST_PART
     }
 
     /// Whether a thread that looked its groups up so far is to have its states by slot of the range of its group

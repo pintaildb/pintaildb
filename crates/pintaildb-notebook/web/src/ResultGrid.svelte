@@ -8,7 +8,7 @@
   import { columnOf, real, type Column } from './format';
   import ColumnProfile from './ColumnProfile.svelte';
   import { profile } from './profile';
-  import { markdownTable, tsv } from './copy';
+  import { markdownTable, toClipboard, tsv } from './copy';
   import type { RefineSpec } from './api.svelte';
 
   interface Props {
@@ -352,7 +352,7 @@
   let copyMenu = $state<HTMLDetailsElement>();
   async function copyText(text: string, note: string) {
     try {
-      await navigator.clipboard.writeText(text);
+      await toClipboard(text);
       copyNote = note;
     } catch {
       copyNote = "The browser didn't allow the copy";
@@ -431,7 +431,7 @@
       return;
     }
     try {
-      await navigator.clipboard.writeText(valueOf(picked.column, rowAt(picked.at)) ?? '');
+      await toClipboard(valueOf(picked.column, rowAt(picked.at)) ?? '');
       copied = true;
       setTimeout(() => (copied = false), 1500);
     } catch {

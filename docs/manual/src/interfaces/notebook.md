@@ -44,6 +44,90 @@ it read-only (`--read-only`) in both.
 Relative paths in SQL (`FROM 'data.csv'`) are read from the notebook's folder, so a notebook finds its files
 wherever you start it from.
 
+### Open a notebook that runs on another computer
+
+The notebook answers only on the computer it runs on. If you start it on a server, the link doesn't open on your
+laptop: there, `127.0.0.1` is the laptop itself. There are two ways in.
+
+#### Through an ssh tunnel
+
+The tunnel brings the server's port to your laptop. It is encrypted, and nobody else on the network can reach the
+notebook:
+
+1. On the server, start the notebook and leave it running:
+
+   ```bash
+   pintaildb notebook sales.db --no-browser
+   ```
+
+   Over ssh, it prints the command for the next step, with your name and the server's address in it.
+2. On your laptop, run that command in a terminal, and leave it running. It prints nothing:
+
+   ```bash
+   ssh -N -L 8765:127.0.0.1:8765 ana@server.example
+   ```
+
+3. Open the link that the server printed, with its `?token=...`, in your laptop's browser.
+
+If it doesn't open:
+
+- **"this server answers only on …"**: the port must be the same on both sides of the tunnel. Take the one in the link;
+  it isn't 8765 if that was taken on the server.
+- **"Address already in use"** from `ssh`: something on your laptop has that port, often another notebook. Start the one
+  on the server with another, such as `--port 8770`.
+- **The page asks for the new link**: the notebook was started again since, and has a new token. Paste the link it
+  printed last.
+
+To have the tunnel whenever you log in, and no command to type, add it to `~/.ssh/config` on your laptop. Then start
+the notebook from `ssh notebook`, and the link opens:
+
+```text
+Host notebook
+  HostName server.example
+  User ana
+  LocalForward 8765 127.0.0.1:8765
+```
+
+#### On an address of the server
+
+With `--listen`, the notebook answers on an address that other computers reach, and you open the printed link there
+with no tunnel:
+
+```bash
+pintaildb notebook sales.db --listen 10.0.0.2
+```
+
+Give the server's address on the network your laptop is on. `--listen 0.0.0.0` is every address it has, on all its
+networks; the links printed are then the ones most likely to work. Use this only on a network you trust:
+
+- Anyone who can reach the address and has the link can run any SQL, and so read and change the database, and read and
+  write files as you can.
+- Nothing is encrypted: someone who watches the network sees the link, the queries, their results, and credentials you
+  type in the Connections section.
+
+If the page doesn't open, a firewall on the server may block the port. On a Mac, allow `pintaildb` to receive
+connections, under **System Settings → Network → Firewall → Options**. The link must have the address in it: the
+notebook refuses a computer's name, such as `http://server.example:8765`, which keeps other sites out.
+
+#### For several people
+
+Whoever has the link can read and change the database, so share it with care. A notebook for several people, each
+with a login, is [part of the server](server.md#the-notebook).
+
+### Stop when nobody uses it
+
+A server you forget goes on, and keeps the database file locked. With `--stop-after` it stops by itself:
+
+```bash
+pintaildb notebook sales.db --stop-after 2h
+```
+
+The time is a whole number and `s`, `m`, `h` or `d`, at least `1m`. It starts again whenever someone uses the notebook:
+runs a cell, edits, or moves the mouse or types in the page. A tab that is only open doesn't count. The server never
+stops while a cell runs, nor while a transaction has changes that aren't committed
+([An open transaction](#an-open-transaction)). Like any stop, it ends the session: its temporary tables go, and so does
+a database in memory.
+
 ### From Python
 
 The Python package has the notebook in it, so it needs no shell. `python -m pintaildb notebook` takes the same files
@@ -63,10 +147,12 @@ In a program, `pintaildb.notebook("sales.db")` or `con.notebook()` starts it in 
 | Option | What it does |
 |---|---|
 | `--dir DIR` | the folder of notebooks to list and save to (default: the notebook's folder, else the database file's, else the current one) |
-| `--port N` | the port to listen on, on 127.0.0.1 (default 8765; a free one when that is taken) |
+| `--listen ADDRESS` | the address to listen on (default `127.0.0.1`, this computer only; see [Open a notebook that runs on another computer](#open-a-notebook-that-runs-on-another-computer)) |
+| `--port N` | the port to listen on (default 8765; a free one when that is taken) |
 | `--no-browser` | print the link, but don't open a browser |
 | `--read-only` | open the database read-only |
 | `--no-stop` | don't let the page stop the server: only Ctrl+C in the terminal does |
+| `--stop-after TIME` | stop the server when nobody has used the notebook for TIME, as `45m`, `2h` or `1d` (see [Stop when nobody uses it](#stop-when-nobody-uses-it)) |
 | `--run` | run the notebook's cells here, with no browser, and stop (see [Run a notebook from the command line](#run-a-notebook-from-the-command-line)) |
 | `--set NAME=VALUE` | with `--run`: the value of input `$NAME` |
 | `--set-file FILE` | with `--run`: the inputs' values from a JSON object; `--set` overrides it |
@@ -131,6 +217,15 @@ its queries.
 
 A Markdown cell that is shown, not being edited, has no border or tint, so it reads as part of the page. It gets them
 back while it is selected or being edited.
+
+### An open transaction
+
+When a cell runs `BEGIN` and no cell has ended the transaction, the header says **Transaction open**. Until it is
+committed, only the notebook's session sees its changes, and they are lost if the server stops or the session restarts.
+Click it for **Commit**, which keeps the changes, and **Roll back**, which undoes them; both are in Commands too.
+
+It says **Transaction failed** when a statement failed in the transaction. The database then refuses every query until
+the transaction is rolled back, and **Roll back** does that.
 
 ### Restart the session
 
@@ -460,7 +555,11 @@ column** to filter by name.
   **Drop** drops it, **Cancel** or Escape keeps it. If the database refuses (another table's foreign key points at
   it, or the database is read-only), the panel says why and keeps the table. A view that reads a dropped table stays,
   and fails when it is read. The views of named cells have no bin: the cell makes them again when it runs.
-- The list is read again after each run, or with **Refresh**. Temporary tables don't show.
+- Temporary tables and views are at the end, under **temporary · this session**. They are the notebook's own, so they
+  have no eye and no profile, which are read outside its session; a temporary view is listed without its columns,
+  unless it is a named cell's.
+- The list is read again after each run, or with **Refresh**. A table made in a
+  [transaction that is still open](#an-open-transaction) shows once it is committed.
 
 Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser remembers which are folded.
 
@@ -852,10 +951,10 @@ red what failed. Every text colour has a contrast of at least 4.5:1 with its bac
 
 ## Security
 
-- The notebook listens on 127.0.0.1 only: other computers can't reach it.
+- The notebook listens on 127.0.0.1 only, so other computers can't reach it, unless you start it with `--listen`.
 - Every request needs the token from the printed link. The page keeps it for the browser tab and removes it from the
   address bar.
-- Requests from other web sites are refused, including through DNS rebinding (the `Host` must be this machine).
+- Requests from other web sites are refused, including through DNS rebinding (the `Host` must be this machine, or an address with `--listen`).
 - Markdown is shown with HTML turned off, so HTML in a notebook someone sent you is shown as text and never runs.
 - An export is downloaded once, within two minutes, from a one-time link, and then deleted.
 - Credentials given in the Connections section go to the database, which keeps them readable by you alone; the

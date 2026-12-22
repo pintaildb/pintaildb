@@ -94,6 +94,11 @@ makes more files pass, regenerate the list with `--passing-out` (the command is 
 `known_passing.txt`). A file whose result depends on the speed of the network is left out of the list: name it in
 `NETWORK_DEPENDENT` in `src/report.rs`. It still runs and is counted.
 
+**Some slow files are checked in a step of their own.** A run leaves out `.test_slow` files unless they are named or
+`--slow` is given. [`known_passing_slow.txt`](known_passing_slow.txt) lists those in which several connections work at
+once, also while a checkpoint runs or fails; CI and `tools/ci_local.sh` run them by name, and every one must pass. The
+command is in the header of the list.
+
 ## Where to add things
 
 | To add | Start in |
@@ -123,4 +128,5 @@ Every source and test file.
 | `src/reference_ffi.rs` | the C++ baseline's C API names the `reference` engine calls in `libduckdb-sys`, under the `pintaildb_*` names `engine.rs` uses |
 | `tests/mock_engine.rs` | drives the runner end to end with a scripted engine |
 | `known_passing.txt` | the sorted list of test files that must pass in CI |
+| `known_passing_slow.txt` | the sorted list of `.test_slow` files with several connections at once that must pass in CI |
 | `names.tsv` | every name the rename of 2026-12-08 changed (the baseline's, PintailDB's, occurrences); `src/baseline_names.rs` and `tools/function_docs.py` read it |

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixes
+
+- Other connections no longer wait while a connection's streamed result is open and its reader is behind. `INSERT`,
+  `UPDATE`, `CREATE`, `DROP`, `EXPLAIN`, `COMMIT` and `CHECKPOINT` waited until the result had been read to its end, and
+  every query that came after them waited too. They now run, as in C++, and the open result still gives the rows there
+  were when its query started. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused, also as in
+  C++ (phase 824).
+- A damaged database file, in which the lengths of a compressed text column add up to more than its stored text, is now
+  always reported as corrupt. Before, a filter that keeps few rows, or a read of single rows by row id, gave a result
+  without an error when the rows it read came before the damage (phase 856).
+
 ### Performance
 
 - On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
@@ -23,11 +34,52 @@
 - On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
   as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
   processor there.
+- `hour`, `minute`, `second`, `millisecond` and `microsecond` of a TIMESTAMP column, also as `date_part`, work on whole
+  vectors with a division less per row. The average fare by hour of 31 million taxi rides, with a filter on the hour,
+  from GZIP Parquet files on a Ryzen 7 9700X: 838 to 676 ms at 1 thread, 196 to 167 ms at 8 (phase 874).
+- With workers (experimental), a table filtered by an `IN` list of five or more constants is read by all of them, each a
+  share. Before, one worker read all of it (phase 871).
+- Threads that read a table of few row groups take less memory also where its strings are short, or where a filter
+  keeps most of the rows: each thread reads its own part of a row group, and of a part of a segment of strings decodes
+  those of its rows, where one thread decoded the group for the others. On TPC-H SF1 at 8 threads, reading the
+  strings of `customer` peaks at 58 MiB instead of 70 and takes 4.7 ms instead of 13.0, and a filter of `partsupp` that
+  keeps half its rows peaks at 75 MiB instead of 161 (phase 856).
+- A GROUP BY on several threads copies its counts and sums less while its groups grow: a thread takes room for all the
+  groups it keeps once it has more than 2,048, not 8,192. TPC-DS Q78 at SF1 takes about 3% less time on 8 threads.
+- The rows of a `UNION ALL` below a `GROUP BY` or another aggregate go into it as each branch gives them, where they were
+  all kept first. Such a query takes the memory of its groups rather than of its rows, and no longer fails with "keeping
+  more than 2 GiB of rows, which needs spilling to disk, is not yet ported" (phase 865).
+- Queries over a `UNION ALL` read and compute only the columns the query uses, where every branch read all of its own. Its
+  branches run side by side below an aggregate, so files of one row group no longer wait for one another (phase 867).
+- A text column of a Parquet file that a filter casts, and the query casts again, such as
+  `WHERE ts::TIMESTAMP >= ... AND ts::TIMESTAMP < ...`, is converted once for each row rather than each time (phase 867).
+- `min` and `max` of FLOAT, DOUBLE, BOOLEAN and INTERVAL columns go to the tables that threads share when the groups are
+  many, as those of integers do (phase 821).
+
+### Notebook
+
+- `pintaildb notebook --listen ADDRESS` lets other computers open the notebook, with no ssh tunnel: an address of this
+  computer, or `0.0.0.0` for all of them. The link's token is still needed, but nothing is encrypted, so it is for
+  networks you trust. In Python, `pintaildb.notebook(listen="10.0.0.2")` and `con.notebook(listen="10.0.0.2")`. Without
+  it, only this computer reaches the notebook, as before.
+- Started over ssh, `pintaildb notebook` prints the `ssh` command that opens it in the browser of the computer you
+  connected from. The manual explains it under **Open a notebook that runs on another computer**.
+- The notebook's header says **Transaction open** while a transaction a cell began hasn't ended, with **Commit** and
+  **Roll back**, and **Transaction failed** when only a rollback is left. The dialogs that restart the session and stop
+  the server warn of changes not committed.
+- The notebook's **Tables** panel and completion list temporary tables and views.
+- `pintaildb notebook --stop-after 2h` stops the server when nobody has used the notebook for that long, but not while a
+  cell runs or changes wait to be committed. In Python, `pintaildb.notebook(stop_after="2h")` and
+  `con.notebook(stop_after="2h")`.
 
 ## 0.1.4
 
 ### Changes that may need attention
 
+- **Confirmed commits could be lost after a failed write to the log, in 0.1.0 to 0.1.3:** if writing the log (`.wal`)
+  failed partway, for example on a full disk, and the program went on, later commits were reported as done but could be
+  missing after the database was opened again, or it did not open at all. Killing the process does not cause this. Now
+  the database takes no more statements after such a failure until it is opened again. See Fixes.
 - **Wrong results in 0.1.0 to 0.1.3, with database files of a storage version before 2.0:** filters on a text column
   could miss rows, also in `DELETE` and `UPDATE`, which may have to be run again. If such a file was raised to 2.0 and
   written to, its statistics may be wrong until you run `CHECKPOINT` on it once with this release. See Fixes.
@@ -42,6 +94,17 @@
   or credentials on one thread. See Server.
 - **Breaking, for servers with `external_access = true`:** clients can't give credentials for remote files any more. See
   Server.
+
+### Attached databases and storage
+
+- `pintaildb_damaged_rows()` and the `SKIP_DAMAGED_ROWS` option of `ATTACH` help with tables that a `CHECKPOINT` of
+  0.1.0 to 0.1.3 made unreadable ("Corrupt database file: block ... is past the end of the file", see Fixes). The
+  function lists the row groups with lost values, their row ids and the columns that are lost. The other columns of
+  those rows can still be read by naming them. `ATTACH 'old.db' AS old (READ_ONLY, SKIP_DAMAGED_ROWS)` leaves those row
+  groups out, so that `COPY FROM DATABASE old TO new` saves the rest, and gives the rows left out as its result, with
+  how many of them the write-ahead log changes. It also opens a file whose log has an `UPDATE` of such a table. The lost
+  values can't be recovered: they were not written to the file, or nothing in it says for certain where. The damaged
+  file stays as it is, and without the option reading the table is an error as before (phase 876).
 
 ### Server
 
@@ -83,9 +146,10 @@
   need no keys: they read S3 with URLs that the server makes for each object. On a
   server these are the folders of `[[remote_files]]`, and objects that everyone may read.
   `EXPLAIN` shows how many workers a query runs on, and why, and `/metrics` counts them.
-- An image of `pintaildb-server` built from the `Dockerfile` now has the notebook's web app in it, opens the notebook on
-  port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the data
-  volume. Before, it served only the page that says how to build the web app.
+- Each release publishes the image of `pintaildb-server` to Docker Hub as `pintaildb/pintaildb-server:<version>` (and
+  `:latest`), for `linux/amd64` and `linux/arm64`. The image now has the notebook's web app in it, opens the notebook
+  on port 8766 (`[notebook]` in its configuration), and keeps the notebooks in `/var/lib/pintaildb/notebooks`, in the
+  data volume. Before, an image built from the `Dockerfile` served only the page that says how to build the web app.
 
 ### Notebook
 
@@ -790,6 +854,21 @@
 
 ### Fixes
 
+- A commit whose write to the log (`.wal`) fails now stops the database until it is opened again (or detached and
+  attached; a server has to be restarted), and the log is cut back to the last confirmed commit. Before, the database
+  went on behind an entry that was only partly written, so that later commits were missing from the file when it was
+  opened again, or it did not open ("computed checksum ... does not match"). Tried with 0.1.0 and 0.1.3 (phase 879).
+- After a checkpoint fails, nothing more goes to the file or its log, also not from connections that were waiting for
+  the checkpoint. Before, their commits could leave a database that did not open: "WAL checkpoint marker must be at the
+  end of the WAL" or "WAL file does not match the database file". This was seen only with the test setting
+  `debug_checkpoint_abort`, which stops a checkpoint as a crash would. Files left like that open now, with those
+  commits, unless the checkpoint had finished writing the file and an `UPDATE` or `DELETE` follows: such a file is still
+  refused, and not changed (phase 879).
+- Opening a database whose log is in two parts (`.wal` and `.wal.checkpoint`, as a crash during a checkpoint of DuckDB
+  leaves it) puts them together first. Before, a second crash at the wrong moment could have made changes count twice
+  (phase 879).
+- A database that can't be written while it is opened, as on a full disk with changes left in its log, says so when it
+  is changed, rather than that writing the file is not ported. It can be read as before (phase 879).
 - **Wrong results in 0.1.0 to 0.1.3:** after an `UPDATE` gave a column values beyond its earlier least or greatest one,
   a query for those values could find no rows when another connection of the same process queried the table at the same
   moment. The same query was right afterwards, but a transaction that began at that moment could keep the mistake until
@@ -831,10 +910,10 @@
   checkpoints out until the log has it. This release can't repair such a file, and neither can another `CHECKPOINT`.
   While the database is still open, the table reads correctly: copy it to another file before closing. Afterwards, the
   other tables can still be read and copied one by one; of the damaged table, only the rows in undamaged parts, for
-  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table. If the log beside
-  such a file (`.wal`) has an `UPDATE` of the damaged table, the database does not open at all, also not read-only: on a
-  copy of the database file without its log, the other tables can be read, as they were at the last checkpoint. Keep the
-  log, as it has the changes since then. Load that table again from its source or a backup (phase 872).
+  example those before them with `WHERE rowid < ...`. `COPY FROM DATABASE` stops at the damaged table, and if the log
+  beside such a file (`.wal`) has an `UPDATE` of that table, the database does not open at all. `ATTACH` with the new
+  option `SKIP_DAMAGED_ROWS` opens it and leaves the damaged rows out (see Attached databases and storage). Keep the file
+  and its log until you have what you need, and load the lost rows again from their source or a backup (phase 872).
 - `dense_rank` with an ORDER BY among its arguments, as in `dense_rank(ORDER BY x) OVER ()`, is now an error. The order of
   the window is the one it ranks by (phase 796).
 - A window over many rows stops soon after an interrupt or its deadline in more cases: frames that jump, `FILTER` that

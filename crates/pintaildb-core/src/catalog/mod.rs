@@ -206,9 +206,9 @@ pub trait GroupVectors: Send + Sync {
     fn next_chunk(&mut self) -> Result<Option<DataChunk>>;
     /// The rows of the group.
     fn rows(&self) -> usize;
-    /// Moves on to row `row`, one of those [`TableSource::part_starts`] gave, without decoding the rows before it
-    /// (`ColumnScanState::Skip`).
-    fn skip_to(&mut self, row: usize) -> Result<()>;
+    /// Before the first chunk: only rows `rows` are read, a part of those [`TableSource::part_starts`] gave, and the
+    /// rows before them not decoded (`ColumnScanState::Skip`).
+    fn read_part(&mut self, rows: std::ops::Range<usize>) -> Result<()>;
 }
 
 /// A column of a row group as it is in its blocks, for what decodes it itself (a GPU, `execution/gpu_scan.rs`): the
@@ -316,6 +316,9 @@ impl PackedColumn {
 /// A column of a row group read a vector at a time (`ColumnData::Select` with a `ColumnScanState`): what a filtered
 /// scan reads, a vector after another.
 pub trait ColumnVectors: Send {
+    /// Before the first read: only rows of `rows` are read, others by readers of their own, so that what is decoded for
+    /// all rows of a segment may not be worth it.
+    fn read_part(&mut self, rows: std::ops::Range<usize>);
     /// Rows `rows` (ascending, of the group) of the rows `window` of the group, which come after those read before.
     fn select(&mut self, window: std::ops::Range<usize>, rows: &[u32]) -> Result<Vector>;
 }
@@ -3249,6 +3252,9 @@ pub struct Catalog {
     /// `CSVRejectsTable` in the `ObjectCache`: the (scan, error) names of the rejects tables made so far, which
     /// tables of those names may be reused as (shared with the transactions' copies)
     pub rejects_pairs: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Of a database whose damaged rows are left out (`SKIP_DAMAGED_ROWS`), which those are; `None` of any other,
+    /// where reading them is an error.
+    pub skipped_rows: Mutex<Option<Vec<crate::storage::damaged::DamagedRows>>>,
 }
 
 thread_local! {
@@ -3307,6 +3313,27 @@ struct SchemaEntries {
 }
 
 impl Catalog {
+    /// The damaged rows of its tables ([`crate::storage::damaged`]), with whether they are left out of them.
+    pub fn damaged_rows(&self) -> Result<(Vec<crate::storage::damaged::DamagedRows>, bool)> {
+        if let Some(skipped) = &*self.skipped_rows.lock() {
+            return Ok((skipped.clone(), true));
+        }
+        let mut damaged = Vec::new();
+        for schema in self.schemas() {
+            for entry in schema.tables_and_views() {
+                let TableOrView::Table(table) = entry else { continue };
+                let source = table.checkpointed();
+                let disk = source
+                    .as_ref()
+                    .and_then(|source| source.as_any().downcast_ref::<crate::storage::table_data::DiskTable>());
+                if let Some(disk) = disk {
+                    damaged.extend(disk.damaged_rows()?);
+                }
+            }
+        }
+        Ok((damaged, false))
+    }
+
     /// `StorageManager::GetStorageVersion`, of a catalog in a file.
     pub fn storage_version(&self) -> Option<pintaildb_common::serializer::StorageVersion> {
         *self.storage_version.read()
@@ -3501,6 +3528,7 @@ impl Catalog {
             ahead: AheadSlot::default(),
             default_table: RwLock::new(None),
             rejects_pairs: Arc::default(),
+            skipped_rows: Mutex::new(None),
         };
         for name in [DEFAULT_SCHEMA, TEMP_SCHEMA] {
             // temporary tables aren't in the file

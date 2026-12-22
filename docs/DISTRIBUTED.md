@@ -242,6 +242,9 @@ scheduling (phase 4). An operator whose expressions the engine never runs on sev
 correlated subqueries, which run a plan for each row and would share the working tables of their recursive CTEs) runs
 in one place, as a scan with such a filter is read whole; and a plan that writes (an insert, `CREATE TABLE AS`, a
 `COPY TO`) neither splits scans nor broadcasts joins, as dealing rows out would change the order they are written in.
+The MARK join that an IN list of five or more constants becomes ran in one place, with the scan below it, until phase 871:
+now each copy has the constants (up to a vector of them, a longer list is broadcast), so that it is a filter like any
+other, as in queries 16 and 22 of TPC-H; other MARK joins of this form (an OR of joins) are broadcast under the cap.
 Broadcast also found a leak that single mode had: an operator's memory (`OperatorMemory`) went back only when the query
 ended, so the joins planned again in each round of a recursive CTE kept every round's build counted; it goes back when
 the operator is dropped now. Phase 691 runs a Top-N over split rows in each partition, keeping

@@ -51,11 +51,10 @@ use super::gpu_aggregate::{
     arithmetic, compile, copy_i64s, integer_of, magnitude, readable, scale, vector_of, widening,
 };
 use super::physical::{PhysicalOperator, PhysicalResultCollector, SharedSourceState, SourceState};
+use super::snapshot::ScannedTable;
 use super::temporary::{GpuMode, Held};
 use super::{execute_plan_with, profiler, temporary, workers, zone_map};
-use crate::catalog::{
-    ColumnPlace, ColumnStatistics, PackedColumn, PackedVector, TableCatalogEntry, TableCursor, TableSource,
-};
+use crate::catalog::{ColumnPlace, ColumnStatistics, PackedColumn, PackedVector, TableCursor, TableSource};
 use crate::function::aggregates::AggregateKind;
 use crate::function::cast::int_to_double;
 use crate::optimizer::rewriter::expressions_equal;
@@ -209,7 +208,7 @@ impl Distance {
 /// What the GPU has to do in place of an aggregate and all below it.
 struct Scan {
     types: Vec<LogicalType>,
-    table: Arc<TableCatalogEntry>,
+    table: ScannedTable,
     column_ids: Vec<usize>,
     prune: Option<BoundExpr>,
     inputs: Vec<Input>,
@@ -1168,6 +1167,8 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
     else {
         return None;
     };
+    // what the query reads of it, also where others changed it since: a subquery can be planned while its query runs
+    let table = ScannedTable::new(table.clone());
     // rows in memory are the CPU's to scan, for `gpu_aggregate.rs` to add up
     if extracts.iter().any(Option::is_some) || table.source().is_none() {
         return None;
@@ -1389,7 +1390,7 @@ fn scan_of(op: &LogicalOperator) -> Option<Scan> {
         .collect();
     Some(Scan {
         types: op.types(),
-        table: table.clone(),
+        table,
         column_ids: column_ids.clone(),
         prune: (!skips.is_empty()).then(|| crate::optimizer::conjunction_of(skips)),
         inputs: all,

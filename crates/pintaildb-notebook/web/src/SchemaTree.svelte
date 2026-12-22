@@ -101,7 +101,7 @@
     [...catalog.schema.tables].sort((a, b) => byName.compare(place(a), place(b)) || byName.compare(a.name, b.name)),
   );
   /** where a table is, for a heading: its schema in the main database, else database.schema */
-  const where = (t: SchemaTable) => (t.database === main ? t.schema : `${t.database}.${t.schema}`);
+  const where = (t: SchemaTable) => (t.database === 'temp' ? 'temporary · this session' : t.database === main ? t.schema : `${t.database}.${t.schema}`);
 
   // a table shows when its name matches, with all its columns, or when columns match, with just those, opened
   const shown = $derived.by(() => {
@@ -173,7 +173,7 @@
                 ><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" fill="none" stroke="currentColor" stroke-width="1.4" /><circle cx="8" cy="8" r="2" fill="currentColor" /></svg></button>
             {/if}
             <button class="query" type="button" onclick={() => onquery(selectFrom(table))} aria-label="Add a cell that selects from {table.name}" title="Add a cell that selects from {table.name}">Query</button>
-            {#if table.database !== 'temp'}
+            {#if table.database !== 'temp' || !table.view}
               <button
                 class="query dropb"
                 class:on={dropping?.id === id}
@@ -181,7 +181,7 @@
                 type="button"
                 aria-label="Drop {table.name}"
                 aria-expanded={dropping?.id === id}
-                title="Drop the {table.view ? 'view' : 'table'} {table.name} from the database"
+                title="Drop the {table.database === 'temp' ? 'temporary table' : table.view ? 'view' : 'table'} {table.name}"
                 onclick={() => askDrop(id, table)}
                 ><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2.5 4.25h11M6.25 4.25V2.75h3.5v1.5M4 4.25l.75 9h6.5l.75-9M6.75 6.75v4.5M9.25 6.75v4.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
             {/if}

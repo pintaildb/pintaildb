@@ -83,7 +83,7 @@ when no database is named). A CSV, Parquet or JSON file opens as views over it i
 3. Runs `SET file_search_path = '<notebook folder>'` on the kernel's connection, so cells find data files beside the
    notebook.
 4. Builds a tokio runtime with 2 worker threads named `pintaildb-notebook`.
-5. Binds **127.0.0.1:port**; if the port is taken, a free one instead (`port=0` always picks a free one).
+5. Binds **127.0.0.1:port** (or `listen`'s address); if the port is taken, a free one instead (`port=0` always picks a free one).
 6. Spawns a thread `pintaildb-notebook-server` that serves until told to stop.
 
 None of these are Python threads: `threading.enumerate()` shows nothing new. Some requests that are not cell runs
@@ -127,7 +127,7 @@ The page is open to anyone who can reach 127.0.0.1 and has the token. Every `/ap
 GET /                     -> 200, the page ("PintailDB Notebook")
 GET /api/info             -> 200 {"database":":memory:","keeps_state":true,"notebook":null,"notebook_dir":"…","read_only":false,"version":"v0.1.2"}
 GET /api/info, wrong token -> 401 {"error":"open the link printed in the terminal; it carries the token"}
-GET /api/info, Host: evil.example:80 -> 403 {"error":"this server answers only on 127.0.0.1 and localhost"}
+GET /api/info, Host: evil.example:80 -> 403 {"error":"this server answers only on 127.0.0.1:8765 and localhost:8765; over an ssh tunnel, use the same port on both sides"}
 ```
 
 ## Step 5: what the notebook can and cannot see
@@ -221,7 +221,7 @@ on 8765) gets a random free port. Always read `nb.url`.
 
 | Question | Answer |
 |---|---|
-| What server? | the `pintaildb-notebook` web app (axum on tokio), on 127.0.0.1 only, token in the URL |
+| What server? | the `pintaildb-notebook` web app (axum on tokio), on 127.0.0.1 unless `listen` says otherwise, token in the URL |
 | On which threads? | Rust threads: `pintaildb-notebook-server`, 2 tokio workers, `pintail-notebook-kernel`, blocking helpers; not Python threads, and they take the GIL only to call a Python function a cell uses |
 | Which database? | the connection's (`con.notebook`, or the default connection with no files), else one opened from the files |
 | Which connection? | its own kernel connection for cells, plus short-lived ones for info and schema requests |

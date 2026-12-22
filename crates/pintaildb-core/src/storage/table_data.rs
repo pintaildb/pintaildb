@@ -969,6 +969,16 @@ impl DiskTable {
         scan_table_column(&self.buffer, &stored, &self.table.columns[column].ty, rows)
     }
 
+    /// The damaged row groups of the table in the file ([`super::damaged`]).
+    pub fn damaged_rows(&self) -> Result<Vec<super::damaged::DamagedRows>> {
+        super::damaged::damaged_rows(&self.buffer, &self.table, self)
+    }
+
+    /// The rows that were left out because they can't be read.
+    pub(super) fn skipped_rows(&self) -> &[super::damaged::SkippedRows] {
+        &self.table.skipped_rows
+    }
+
     pub fn next_row_id(&self) -> u64 {
         self.table.next_row_id
     }

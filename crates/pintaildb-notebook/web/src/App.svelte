@@ -16,6 +16,8 @@
     restartSession,
     restoreTrashed,
     restoreVersion,
+    run,
+    closeResult,
     saveNotebook,
     setInputs,
     stopServer,
@@ -29,7 +31,7 @@
   import type { RunMode } from './Editor.svelte';
   import { flushUntitled, keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { SAVED_TOTAL_BYTES, cellName, cleanInput, cleanPath, guessKind, newCell, outlineOf, paramsOf, readersOf, runOrder, scheduleError, sourcesOf, store, toFile, usersOf } from './notebook';
+  import { SAVED_TOTAL_BYTES, cellName, cleanInput, cleanPath, guessKind, newCell, newId, outlineOf, paramsOf, readersOf, runOrder, scheduleError, sourcesOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
   import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
@@ -40,7 +42,8 @@
   import SchemaTree from './SchemaTree.svelte';
   import InputsPanel, { type InputDraft, type PanelInput } from './InputsPanel.svelte';
   import Sidebar from './Sidebar.svelte';
-  import { forgetCellViews, refreshCatalog } from './catalog.svelte';
+  import { catalog, forgetCellViews, refreshCatalog } from './catalog.svelte';
+  import { inTurn } from './turns';
   import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
   import SqlCell from './SqlCell.svelte';
 
@@ -102,6 +105,10 @@
   let themeOpen = $state(false);
   // the file changed or went on disk: the header's save state opens the choices
   let diskOpen = $state(false);
+  // a cell began a transaction and none has ended it: the header says so, and opens its ends
+  let transactionOpen = $state(false);
+  let transactionBusy = $state(false);
+  let transactionError = $state('');
   // how the cells here and the file's differ: cells only here, cells only in the file
   let diskDiff = $state<{ mine: number; theirs: number } | null>(null);
   // the title being edited in place (the name without .pnb), and what was wrong with it
@@ -260,8 +267,8 @@
       } else if (e.key === 'Escape' && dialog) {
         e.preventDefault();
         closeDialog();
-      } else if (e.key === 'Escape' && (menuOpen || themeOpen || diskOpen)) {
-        menuOpen = themeOpen = diskOpen = false;
+      } else if (e.key === 'Escape' && (menuOpen || themeOpen || diskOpen || transactionOpen)) {
+        menuOpen = themeOpen = diskOpen = transactionOpen = false;
       } else if (e.key === 'Escape' && cellMenu) {
         const id = cellMenu;
         cellMenu = null;
@@ -295,6 +302,7 @@
       if (menuOpen && !inside('.menu-wrap.notebook')) menuOpen = false;
       if (themeOpen && !inside('.menu-wrap.theme')) themeOpen = false;
       if (diskOpen && !inside('.menu-wrap.disk')) diskOpen = false;
+      if (transactionOpen && !inside('.menu-wrap.transaction')) transactionOpen = false;
       if (cellMenu && !(e.target as Element).closest?.('.more')) cellMenu = null;
     };
     window.addEventListener('keydown', keys, true);
@@ -312,17 +320,27 @@
     dockQuery.addEventListener('change', docking);
     // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and every
     // half minute while it is in view
-    const relist = () => {
+    const relist = (unattended = false) => {
       if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused && !connection.stopped) {
-        refreshList();
+        refreshList(unattended);
       }
     };
-    window.addEventListener('focus', relist);
-    document.addEventListener('visibilitychange', relist);
-    const relistTimer = setInterval(relist, 30_000);
+    const back = () => relist();
+    window.addEventListener('focus', back);
+    document.addEventListener('visibilitychange', back);
+    // a page that is only open doesn't keep a server going that stops when nobody uses it (--stop-after)
+    let used = true;
+    const uses = ['pointermove', 'pointerdown', 'wheel', 'keydown'];
+    const using = () => (used = true);
+    for (const use of uses) window.addEventListener(use, using, { capture: true, passive: true });
+    const relistTimer = setInterval(() => {
+      relist(!used);
+      used = false;
+    }, 30_000);
     return () => {
-      window.removeEventListener('focus', relist);
-      document.removeEventListener('visibilitychange', relist);
+      window.removeEventListener('focus', back);
+      for (const use of uses) window.removeEventListener(use, using, { capture: true });
+      document.removeEventListener('visibilitychange', back);
       clearInterval(relistTimer);
       window.removeEventListener('keydown', keys, true);
       window.removeEventListener('beforeunload', leaving);
@@ -397,6 +415,27 @@
     }
   }
 
+  const transaction = $derived(catalog.schema.transaction);
+
+  /** Ends the open transaction: its changes are kept, or undone. */
+  async function endTransaction(how: 'COMMIT' | 'ROLLBACK') {
+    transactionBusy = true;
+    transactionError = '';
+    try {
+      const out = await inTurn(() => run(how, newId()));
+      if (out.ok) {
+        closeResult(out.page.id).catch(() => {});
+        transactionOpen = false;
+        showToast(how === 'COMMIT' ? 'Committed the transaction.' : 'Rolled the transaction back.');
+      } else transactionError = out.error.message;
+    } catch (e) {
+      transactionError = (e as Error).message;
+    }
+    // a COMMIT that fails ends the transaction too
+    await refreshCatalog();
+    transactionBusy = false;
+  }
+
   function restartDialog() {
     menuOpen = false;
     dialog = { kind: 'restart', busy: false, error: '' };
@@ -447,9 +486,9 @@
     }
   }
 
-  async function refreshList() {
+  async function refreshList(unattended = false) {
     try {
-      notebooks = await listNotebooks();
+      notebooks = await listNotebooks(unattended);
     } catch {
       // the list stays as it was
     }
@@ -1273,6 +1312,8 @@
     const list: Command[] = [
       { id: 'run-all', label: 'Run all cells', group: 'Notebook', keys: 'Ctrl/⌘+Shift+Enter', run: () => runCells(0) },
       { id: 'restart', label: 'Restart the session, or restart and run all…', group: 'Notebook', run: restartDialog },
+      ...(transaction && !transaction.aborted ? [{ id: 'commit', label: 'Commit the open transaction', group: 'Notebook', run: () => endTransaction('COMMIT') }] : []),
+      ...(transaction ? [{ id: 'rollback', label: 'Roll back the open transaction', group: 'Notebook', run: () => endTransaction('ROLLBACK') }] : []),
       { id: 'save', label: 'Save', group: 'Notebook', keys: 'Ctrl/⌘+S', run: () => save() },
       { id: 'find', label: 'Find and replace', group: 'Notebook', keys: 'Ctrl/⌘+Shift+F', run: openFind },
       { id: 'new', label: 'New notebook…', group: 'Notebook', run: () => nameDialog('new') },
@@ -1590,6 +1631,34 @@
     {:else}
       <span class="save" class:warn={saveState === 'error'} title={saveError}>{saveLabel}</span>
     {/if}
+    {#if transaction && !runAll && online}
+      <div class="menu-wrap transaction">
+        <button
+          class="save warn disk-btn"
+          type="button"
+          onclick={() => ((transactionOpen = !transactionOpen), (transactionError = ''))}
+          aria-haspopup="true"
+          aria-expanded={transactionOpen}
+          aria-controls={transactionOpen ? 'transaction-choices' : undefined}
+          ><span class="txn">{transaction.aborted ? 'Transaction failed' : 'Transaction open'}</span><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
+        {#if transactionOpen}
+          <div class="menu pop" id="transaction-choices" role="group" aria-label={transaction.aborted ? 'A transaction failed' : 'A transaction is open'}>
+            {#if transaction.aborted}
+              <p>A statement failed in the transaction a cell began. No query runs until it is rolled back.</p>
+            {:else if transaction.changed}
+              <p>A cell began a transaction that changed the database. Only this session sees the changes, and they are lost unless it is committed.</p>
+            {:else}
+              <p>A cell began a transaction. It has changed nothing in the database so far.</p>
+            {/if}
+            {#if !transaction.aborted}
+              <button type="button" onclick={() => endTransaction('COMMIT')} disabled={transactionBusy}><b>Commit</b><span>keep its changes</span></button>
+            {/if}
+            <button type="button" onclick={() => endTransaction('ROLLBACK')} disabled={transactionBusy}><b>Roll back</b><span>undo its changes</span></button>
+            {#if transactionError}<p class="formerr" role="alert">{transactionError}</p>{/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
     <span class="sp"></span>
     {#if runAll}
       <span class="progress">Running {runAll.at} of {runAll.total}</span>
@@ -1738,7 +1807,7 @@
       </div>
     {:else if conn.kind === 'ready' && !connection.online}
       <div class="banner" role="alert">
-        <span><b>The notebook server isn't answering.</b> Is <code>pintaildb notebook</code> still running?{path && saveState !== 'saved' ? ' Your edits are kept in this browser until they are saved.' : ''}</span>
+        <span><b>The notebook server isn't answering.</b> {conn.info.stop_after ? `It stops by itself after ${conn.info.stop_after} with nobody using it; start it again to go on.` : 'Is it still running?'}{path && saveState !== 'saved' ? ' Your edits are kept in this browser until they are saved.' : ''}</span>
         <button class="btn" type="button" onclick={reconnect}>Retry</button>
       </div>
     {:else if saveState === 'error'}
@@ -2043,6 +2112,7 @@
           committed yet{Object.values(runningCells).some(Boolean) ? '. The query running here ends' : ''}. The tables in the
           database stay, and so do your cells.
         </p>
+        {#if transaction?.changed && !transaction.aborted}<p><b>A transaction is open, and its changes are lost.</b> To keep them, cancel and commit it first.</p>{/if}
         <p>Your other notebooks and tabs on this server use the same session, so it restarts for them too.</p>
         {#if dialog.error}<p class="formerr" role="alert">{dialog.error}</p>{/if}
         <div class="actions">
@@ -2057,6 +2127,7 @@
           To use the notebook again, you start the server again.
         </p>
         {#if inMemory}<p>The database is in memory: the tables made in it are lost when it closes.</p>{/if}
+        {#if transaction?.changed && !transaction.aborted}<p><b>A transaction is open, and its changes are lost.</b> To keep them, cancel and commit it first.</p>{/if}
         {#if dialog.error}<p class="formerr">{dialog.error}</p>{/if}
         <div class="actions">
           <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
@@ -2305,6 +2376,11 @@
   @media (max-width: 480px) {
     /* a file changed on disk still shows: its choices are there */
     .save:not(.disk-btn) { display: none; }
+    .menu.pop { position: fixed; left: 8px; right: 8px; width: auto; top: 52px; }
+    /* an open transaction is a "!" here, so the buttons after it stay on the screen; its name is still read out */
+    .disk-btn:has(.txn) { border-color: currentColor; font-weight: 700; }
+    .disk-btn:has(.txn)::before { content: '!' / ''; }
+    .txn { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   }
   @media (prefers-reduced-motion: reduce) { .tools, .add { transition: none; } }
 </style>

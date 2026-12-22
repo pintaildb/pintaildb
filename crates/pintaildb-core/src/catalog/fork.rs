@@ -612,6 +612,7 @@ impl Catalog {
         let mut catalog = Catalog::new(&self.name);
         catalog.row_group_rows = self.row_group_rows.clone();
         catalog.rejects_pairs = self.rejects_pairs.clone();
+        catalog.skipped_rows = Mutex::new(self.skipped_rows.lock().clone());
         catalog.forked = true;
         let catalog = Arc::new(catalog);
         *catalog.database_list.write() = self.database_list.read().clone();
@@ -736,6 +737,13 @@ impl Fork {
         if stops_checkpoints && !std::mem::replace(&mut self.stops_checkpoints, true) {
             self.database.versions.lock().writers += 1;
         }
+    }
+
+    /// The tables it started with: those of the database, and its copies of them.
+    pub fn copies(&self) -> impl Iterator<Item = (&Arc<TableCatalogEntry>, &Arc<TableCatalogEntry>)> {
+        self.tables
+            .iter()
+            .filter_map(|copy| copy.origin.as_ref().map(|origin| (&origin.table, copy)))
     }
 
     pub fn is_of(&self, database: &Arc<Catalog>) -> bool {

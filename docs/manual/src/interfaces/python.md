@@ -325,14 +325,16 @@ pintaildb.notebook()                            # the default connection's datab
 | Argument | What it does |
 |---|---|
 | `dir` | the folder of notebooks to list and save to |
-| `port` | the port to listen on, on 127.0.0.1 (default 8765; a free one when that is taken) |
+| `listen` | the address to listen on, as `"10.0.0.2"`, for other computers to open the notebook; only this one can without it. Nothing is encrypted: see [On an address of the server](notebook.md#on-an-address-of-the-server) |
+| `port` | the port to listen on (default 8765; a free one when that is taken) |
 | `open_browser` | `False`: don't open a browser; use `nb.url` |
 | `read_only` | open the database file read-only (`pintaildb.notebook` only) |
 | `no_stop` | `True`: the page can't stop the notebook, for one that others use too; your program still can |
+| `stop_after` | stop the notebook when nobody has used it for this long, as `"45m"`, `"2h"` or `"1d"`; a query that runs, and changes not committed, keep it going |
 | `connection` | the connection whose database to use (`pintaildb.notebook` only) |
 
 The notebook stops with `nb.stop()`, with **Stop the notebook server…** in the page's **⋯** menu, at the end of a `with`
-block, or when the program ends. Stopping it from the page leaves the program running. A script that should stay open
+block, after the time given as `stop_after`, or when the program ends. Stopping it from the page leaves the program running. A script that should stay open
 ends with `nb.wait()`, which returns when the notebook is stopped from the page or with Ctrl+C:
 
 ```python

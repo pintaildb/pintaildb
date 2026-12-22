@@ -7,7 +7,7 @@ export default defineConfig({
   plugins: [svelte()],
   server: {
     proxy: {
-      '/api': { target: `http://127.0.0.1:${process.env.PINTAILDB_NOTEBOOK_PORT ?? 8765}`, changeOrigin: true },
+      '/api': { target: `http://127.0.0.1:${process.env.PINTAILDB_NOTEBOOK_PORT ?? 8765}`, changeOrigin: true, configure: (proxy) => proxy.on('proxyReq', (request) => request.removeHeader('origin')) }, // the server refuses other origins
     },
   },
   // Svelte, CodeMirror and Arrow make the page's chunk of about 830 kB (265 kB gzipped), loaded once from this machine;

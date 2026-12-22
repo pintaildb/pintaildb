@@ -1029,7 +1029,7 @@ pub(crate) fn gather_appended_statistics(
     let zoned: Vec<bool> = types.iter().map(gathers_zones).collect();
     let counted: Vec<bool> = types.iter().map(type_is_supported).collect();
     let (rows, in_source) = table.rows_in_memory_from();
-    if in_source != 0 || rows.len() != table.row_count() || rows.is_empty() {
+    if in_source != 0 || rows.is_empty() {
         return;
     }
     let chunks = rows.chunk_count();

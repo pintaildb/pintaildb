@@ -1,8 +1,8 @@
 //! What the page needs around a cell's result: the catalog for the schema tree and autocomplete, a cell's plan, and
 //! its whole result written to a file to download.
 //!
-//! The catalog is read on a connection of its own, so reading it never closes the result a cell has open; it shows
-//! what every connection sees (not the kernel's temporary tables). The plan and the export run on the kernel, in the
+//! The catalog is read on a connection of its own, so reading it never closes the result a cell has open; the
+//! kernel's temporary tables and open transaction are added to it from what the kernel says of its session. The plan and the export run on the kernel, in the
 //! notebook's session, and take the cell's last statement: the cell has run, so the statements before it have done
 //! their work.
 
@@ -21,6 +21,17 @@ pub struct Schema {
     /// the names of the functions, for autocomplete
     pub functions: Vec<String>,
     pub keywords: Keywords,
+    /// the notebook's open transaction, if it has one
+    pub transaction: Option<Transaction>,
+}
+
+/// The transaction a cell began and none has ended.
+#[derive(Serialize, Debug)]
+pub struct Transaction {
+    /// a statement failed in it: it can only be rolled back
+    pub aborted: bool,
+    /// it wrote to a database
+    pub changed: bool,
 }
 
 /// The SQL keywords, for autocomplete and for quoting a name the page puts in a cell.
@@ -179,7 +190,35 @@ pub fn schema(database: &Database) -> pintaildb::Result<Schema> {
         tables,
         functions,
         keywords: words,
+        transaction: None,
     })
+}
+
+impl Schema {
+    /// The schema with what only the notebook's connection sees: its open transaction, and its temporary tables and
+    /// views (a view without its columns, which the page knows of the named cells it ran).
+    pub fn with_session(mut self, session: pintaildb::SessionState) -> Self {
+        self.transaction = session.transaction.map(|t| Transaction {
+            aborted: t.aborted,
+            changed: t.changed,
+        });
+        self.tables.extend(session.temporary.into_iter().map(|entry| {
+            Table {
+                database: "temp".to_string(),
+                schema: "main".to_string(),
+                view: entry.rows.is_none(),
+                name: entry.name,
+                columns: entry
+                    .columns
+                    .into_iter()
+                    .map(|c| Column::named(c.name, c.ty.to_string()))
+                    .collect(),
+                rows: entry.rows,
+                comment: None,
+            }
+        }));
+        self
+    }
 }
 
 /// The first rows of a table or view, for the page to show without a cell; its row count when it is a table (a view

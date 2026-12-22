@@ -63,6 +63,9 @@ if [ "$corpus" = 1 ]; then
     step corpus sh -c "cargo build --release -p sqllogictest && target/release/sqllogictest -j 2 \
         --baseline-root '$baseline' --allow-failures --isolate --timeout 60 \
         --known-passing tools/sqllogictest/known_passing.txt --status-out '$out/STATUS.md'"
+    step slow-files sh -c "target/release/sqllogictest -j 2 --baseline-root '$baseline' --isolate \
+        --known-passing tools/sqllogictest/known_passing_slow.txt \
+        \$(grep -v '^#' tools/sqllogictest/known_passing_slow.txt)"
     step parser-corpus cargo run --release -q -p pintaildb-parser --example corpus -- "$baseline" \
         --min-parse 99.9 --min-transform 99.99 --min-reject 88
 fi

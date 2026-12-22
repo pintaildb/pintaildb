@@ -1,4 +1,4 @@
-//! Statements that write while other connections run CHECKPOINT, with and without streamed results: the database
+//! Statements that write while other connections run CHECKPOINT, with and without a streamed result open: the database
 //! ends as it would with one statement after the other, and so it does once its file is opened again.
 
 use pintaildb_common::ErrorKind;
@@ -80,24 +80,27 @@ fn check(name: &str, settings: &str, setup: &str, writers: &[Vec<String>], check
     run_all(&db, &[settings.to_string(), setup.to_string(), streamed.to_string()]);
     db.pause_before_log(PAUSE);
     let (done, checkpoints) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let (started, has_started) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
         if stream {
-            // one after the other, each with a reader that takes its time: writers wait for a stream that is open
-            scope.spawn(|| {
-                let mut connection = ClientContext::new(db.clone());
-                while !done.load(Ordering::SeqCst) {
-                    let mut rows = 0;
-                    let result = connection.query_stream("SELECT i FROM streamed", &mut |item| {
-                        if let StreamItem::Chunk(chunk) = item {
-                            rows += chunk.len();
-                            std::thread::sleep(Duration::from_micros(500));
-                        }
-                        Ok(())
-                    });
-                    result.unwrap();
-                    assert_eq!(rows, 300_000);
-                }
+            let db = db.clone();
+            scope.spawn(move || {
+                let mut rows = 0;
+                let result = ClientContext::new(db).query_stream("SELECT i FROM streamed", &mut |item| {
+                    let StreamItem::Chunk(chunk) = item else { return Ok(()) };
+                    if rows == 0 {
+                        started.send(()).unwrap();
+                        // (gone once the writers are done)
+                        let _ = released.recv();
+                    }
+                    rows += chunk.len();
+                    Ok(())
+                });
+                result.unwrap();
+                assert_eq!(rows, 300_000);
             });
+            has_started.recv().expect("the stream starts");
         }
         for _ in 0..2 {
             scope.spawn(|| {
@@ -120,6 +123,7 @@ fn check(name: &str, settings: &str, setup: &str, writers: &[Vec<String>], check
             .collect();
         let results: Vec<_> = running.into_iter().map(|writer| writer.join()).collect();
         done.store(true, Ordering::SeqCst);
+        drop(release);
         assert!(results.iter().all(Result::is_ok), "{name}: a writer failed");
     });
     assert!(checkpoints.into_inner() > 0, "{name}: no checkpoint ran");
@@ -393,7 +397,8 @@ fn queries_beside_inserts_find_whole_inserts() {
 }
 
 /// What is known of a column's values takes in those of an UPDATE when a query first needs it: the queries that run at
-/// once then all have to find the new values, as has a transaction that begins just then.
+/// once then all have to find the new values, as has a transaction that begins just then. (The rounds with an ALTER
+/// passed before phase 872 too.)
 #[test]
 fn queries_at_once_after_a_change() {
     const THREADS: usize = 6;
@@ -466,7 +471,7 @@ fn queries_at_once_after_a_change() {
 }
 
 /// A query that is interrupted while it works out what is known of the rows an UPDATE changed leaves nothing behind
-/// that hides them from the next.
+/// that hides them from the next. (This passed before phase 872 too.)
 #[test]
 fn interrupted_after_a_change() {
     let in_file = DatabaseInstance::open_file(&file("interrupted"), false).unwrap();
@@ -512,7 +517,7 @@ fn interrupted_after_a_change() {
 }
 
 /// One CHECKPOINT that waits while a commit still has to write its log, and the file opened again with no other
-/// checkpoint after it, which would put right what the first got wrong: the rows of an append left a block open, whose
+/// checkpoint after it: the rows of an append left a block open, whose
 /// place in the file is not known before the log is written.
 #[test]
 fn one_checkpoint_between_a_change_and_its_log() {

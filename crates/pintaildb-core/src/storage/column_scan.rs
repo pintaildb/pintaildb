@@ -34,6 +34,8 @@ pub(super) struct ColumnReader {
     column: Arc<PersistentColumn>,
     ty: LogicalType,
     rows: usize,
+    /// the rows of the group that are read, all or those of a part of it
+    part: Range<usize>,
     /// the next row of the group to read
     next: usize,
     /// per row whether it has a value; `None` when the statistics say no row is NULL
@@ -268,11 +270,11 @@ impl Reading {
     }
 }
 
-/// [`crate::catalog::TableSource::part_starts`] of a group of `rows` rows with these columns. A part that starts within
-/// a segment of strings decodes the segment's dictionary, as the part before does; so the parts start at the vectors
-/// where segments of the column of strings with the most segments do. With fewer segments than parts the parts would
-/// decode most dictionaries several times, and one thread reads the group for all. Numbers are decoded from any vector
-/// on.
+/// [`crate::catalog::TableSource::part_starts`] of a group of `rows` rows with these columns. Where the column of
+/// strings with the most segments has enough of them, the parts start at the vectors where its segments do, so that each
+/// part decodes the dictionaries of its segments whole, as a reader of the group does. With fewer segments the parts are
+/// as long as each other, and a part of a segment decodes the strings of its rows ([`ColumnReader::read_part`]). Numbers
+/// are decoded from any vector on.
 pub(super) fn part_starts(
     columns: &[(Arc<PersistentColumn>, &LogicalType)],
     rows: usize,
@@ -290,10 +292,7 @@ pub(super) fn part_starts(
     }
     let vectors = rows.div_ceil(STANDARD_VECTOR_SIZE);
     let mut starts: Vec<usize> = (0..parts).map(|part| part * vectors / parts).collect();
-    if let Some(column) = strings {
-        if column.pointers.len() < parts {
-            return None;
-        }
+    if let Some(column) = strings.filter(|column| column.pointers.len() >= parts) {
         // the vector each segment starts in
         let mut row = 0;
         let segments: Vec<usize> = column
@@ -328,6 +327,7 @@ impl ColumnReader {
                     column,
                     ty: ty.clone(),
                     rows,
+                    part: 0..rows,
                     next: 0,
                     validity: None,
                     data: Data::Whole(None),
@@ -369,6 +369,7 @@ impl ColumnReader {
             column,
             ty: ty.clone(),
             rows,
+            part: 0..rows,
             next: 0,
             validity,
             data,
@@ -521,6 +522,9 @@ impl ColumnReader {
                 // dictionary, decoded once for all its rows, as C++ scans it, rather than a dictionary of their own
                 if count <= at.left(&self.column, first) {
                     let local = first - at.start;
+                    let segment_rows = at.start..at.start + self.column.pointers[at.segment].tuple_count;
+                    let part_rows =
+                        (self.part.end.min(segment_rows.end)).saturating_sub(self.part.start.max(segment_rows.start));
                     let reader = match current {
                         Some(reader) => reader,
                         None => {
@@ -532,7 +536,10 @@ impl ColumnReader {
                             )?))
                         }
                     };
-                    if kept * 2 >= count || reader.entry_count() <= SMALL_DICTIONARY {
+                    // of a part of the segment, only if the part has a row for each string (entry 0 is the NULL's):
+                    // the threads that read the other parts decode the dictionary too
+                    let shared = part_rows + 1 < reader.entry_count();
+                    if reader.entry_count() <= SMALL_DICTIONARY || kept * 2 >= count && !shared {
                         let (dictionary, cache) = match whole {
                             Some(dictionary) => dictionary,
                             None => {
@@ -716,6 +723,10 @@ impl ColumnReader {
 }
 
 impl ColumnVectors for ColumnReader {
+    fn read_part(&mut self, rows: Range<usize>) {
+        self.part = rows;
+    }
+
     fn select(&mut self, window: Range<usize>, rows: &[u32]) -> Result<Vector> {
         if window.start < self.next {
             return Err(corrupt("a column read backwards"));
@@ -762,14 +773,15 @@ impl GroupVectors for GroupReader {
         self.rows
     }
 
-    fn skip_to(&mut self, row: usize) -> Result<()> {
-        if row < self.next || row > self.rows {
+    fn read_part(&mut self, rows: Range<usize>) -> Result<()> {
+        if rows.start < self.next || rows.end > self.rows {
             return Err(corrupt("a row group read backwards, or past its rows"));
         }
         for reader in &mut self.readers {
-            reader.next = row;
+            reader.next = rows.start;
+            reader.part = rows.clone();
         }
-        self.next = row;
+        self.next = rows.start;
         Ok(())
     }
 }

@@ -5,6 +5,7 @@
 //! its groups, or a join of two inputs split on its keys, takes them as they are.
 //!
 //! - Filters, projections and column selections run where their input is, once for each partition.
+//!   So does the MARK join that an IN list of constants becomes ([`in_list`]): each copy has the constants.
 //! - An aggregate runs in two phases where its aggregates allow ([`two_phase`]): partial aggregates over a split of its
 //!   input, then a shuffle by the groups and one final aggregate for each partition (or a gather and one final
 //!   aggregate, without groups). Otherwise, when it groups by columns, one aggregate for each partition of a shuffle
@@ -39,6 +40,7 @@ use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, Colum
 use crate::planner::logical::{
     ExchangePartitioning, JoinAlgorithm, JoinCondition, LogicalOperator, LogicalOperatorKind as K,
 };
+use pintaildb_common::STANDARD_VECTOR_SIZE;
 use pintaildb_common::types::LogicalType;
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
 use std::cell::Cell;
@@ -153,6 +155,23 @@ pub fn broadcastable(op: &LogicalOperator) -> bool {
                 JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti | JoinType::Mark | JoinType::Single
             ) && conditions.iter().all(|c| c.filter.is_none() && c.bound.is_none())
         }
+        K::MarkJoin { conditions, .. } => conditions.iter().all(|c| c.filter.is_none() && c.bound.is_none()),
+        _ => false,
+    }
+}
+
+/// Whether `op` is a MARK join with a few constants, as an IN list becomes (`optimizer/in_clause_rewriter.rs`): a filter
+/// in all but its form, which every copy of the plan around it can run with the constants of its own.
+fn in_list(op: &LogicalOperator) -> bool {
+    matches!(op.kind, K::MarkJoin { .. }) && broadcastable(op) && few_constants(&op.children[1])
+}
+
+/// Whether `op` gives constants, at most a vector of them: so few that each copy of a fragment holds them rather than
+/// read them from an exchange.
+fn few_constants(op: &LogicalOperator) -> bool {
+    match &op.kind {
+        K::ChunkGet { chunks, .. } => chunks.iter().map(|chunk| chunk.len()).sum::<usize>() <= STANDARD_VECTOR_SIZE,
+        K::Projection { .. } | K::ColumnSelect { .. } => parallel(op) && op.children.iter().all(few_constants),
         _ => false,
     }
 }
@@ -476,11 +495,12 @@ fn writes(plan: &LogicalOperator) -> bool {
     ) || plan.children.iter().any(writes)
 }
 
-/// Whether `op` is split scans with nothing but filters, projections and column selections above them.
+/// Whether `op` is split scans with nothing but filters (IN lists too), projections and column selections above them.
 fn only_scans(op: &LogicalOperator) -> bool {
     match op.kind {
         K::ScanSplit { .. } => true,
         K::Filter { .. } | K::Projection { .. } | K::ColumnSelect { .. } => op.children.iter().all(only_scans),
+        K::MarkJoin { .. } => in_list(op) && only_scans(&op.children[0]),
         _ => false,
     }
 }
@@ -595,6 +615,7 @@ impl Distribute {
 
     fn visit(&mut self, mut op: LogicalOperator) -> (LogicalOperator, Distribution, Replacements) {
         let broadcast = broadcastable(&op);
+        let in_list = in_list(&op);
         let partition_keys = match &op.kind {
             K::Join {
                 join_type,
@@ -663,6 +684,14 @@ impl Distribute {
             K::Aggregate { .. } => {
                 let (child, distribution) = children.pop().expect("an aggregate has a child");
                 self.aggregate(op, child, distribution, &mut replaced)
+            }
+            // each copy of its left side with the constants
+            _ if in_list => {
+                let (constants, _) = children.pop().expect("a join has two children");
+                let (left, distribution) = children.pop().expect("a join has two children");
+                op.children = vec![left, constants];
+                // the left side's columns come first, and its rows stay where they are
+                (op, distribution)
             }
             _ if broadcast || partition_keys.is_some() => {
                 let (right, right_distribution) = children.pop().expect("a join has two children");
