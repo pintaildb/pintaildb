@@ -21,6 +21,8 @@ env:
   WEB_DIST: crates/pintaildb-notebook/web/dist
   # the notebook's web app must be in the wheels: build.rs fails without it rather than serve the fallback page
   PINTAILDB_NOTEBOOK_REQUIRE_WEB: "1"
+  # sccache's server ends after 10 minutes without a request, and pintaildb-core alone compiles for longer on Windows
+  SCCACHE_IDLE_TIMEOUT: "0"
 
 permissions:
   contents: read
@@ -110,6 +112,8 @@ jobs:
         working-directory: ${{ env.PACKAGE }}
         run: |
           python -m pip install --quiet wheel
+          # the container that built them runs as root
+          sudo chown -R "$(id -u)" dist dist-v3
           wheel=$(ls dist/*.whl)
           python -m wheel unpack "$wheel" -d plain
           python -m wheel unpack dist-v3/*.whl -d v3

@@ -140,6 +140,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          # the archives only, not the image's digests
+          pattern: "{aarch64,x86_64}-*"
           merge-multiple: true
       - name: Release notes from CHANGELOG.md
         env:
@@ -203,6 +205,8 @@ jobs:
     # without a login for Docker Hub the images are built and tested, and not published
     env:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      # a .dockerbuild artifact is not a zip, and download-artifact fails on it
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     outputs:
       login: ${{ steps.login.outputs.login }}
     steps:
