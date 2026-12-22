@@ -269,6 +269,50 @@ impl PackedVector {
     pub const MADE: usize = usize::MAX;
 }
 
+impl PackedColumn {
+    /// The first `rows` values of vector `vector`, as what the column is made for reads them; `None` where they are not in its
+    /// blocks. For a sample: it reads a value at a time.
+    pub fn values(&self, vector: usize, rows: usize) -> Option<Vec<i64>> {
+        let at = self.vectors.get(vector)?;
+        let word = |byte: usize| Some(*self.made.get(byte / 8)? as u64);
+        let byte = |byte: usize| match at.block {
+            PackedVector::MADE => Some((word(byte)? >> (8 * (byte % 8))) as u8),
+            block => self.blocks.get(block)?.get(byte).copied(),
+        };
+        let packed = |place: usize| {
+            let first = place * at.bits as usize;
+            let last = first + at.bits as usize;
+            // up to 64 bits from any bit on are in 9 bytes
+            let bytes = (first / 8..last.div_ceil(8)).enumerate();
+            let bits = bytes.fold(Some(0u128), |bits, (i, b)| {
+                Some(bits? | u128::from(byte(at.byte + b)?) << (8 * i))
+            })?;
+            Some((bits >> (first % 8)) as u64 & u64::MAX.checked_shr(64 - at.bits).unwrap_or(0))
+        };
+        let mut sum = 0u64;
+        let value = |row: usize| {
+            let place = match at.runs {
+                None => row,
+                Some(runs) => {
+                    let word = word(runs.byte + row / 32 * 8)?;
+                    let starts = ((word as u32) << (31 - row % 32)).count_ones() as usize;
+                    ((word >> 32) as usize + starts)
+                        .checked_sub(1)?
+                        .min((runs.values as usize).saturating_sub(1))
+                }
+            };
+            let mut value = packed(place)?;
+            if at.running {
+                sum = sum.wrapping_add(value);
+                value = sum;
+            }
+            let line = at.base.wrapping_add(at.delta.wrapping_mul(row as i64));
+            Some(line.wrapping_add(value as i64))
+        };
+        (0..rows).map(value).collect()
+    }
+}
+
 /// A column of a row group read a vector at a time (`ColumnData::Select` with a `ColumnScanState`): what a filtered
 /// scan reads, a vector after another.
 pub trait ColumnVectors: Send {

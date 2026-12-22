@@ -85,6 +85,8 @@ const AUTO_MIN_ROWS: usize = 4_000_000;
 const AUTO_MIN_GROUPS: usize = 1 << 17;
 const AUTO_MAX_HASHED_SUMS: usize = 2;
 const SAMPLE_GROUPS: usize = 8;
+/// Of each of those, the rows the filter is tried on.
+const SAMPLE_ROWS: usize = 512;
 /// And how many queries it remembers to leave to the CPU.
 const MAX_REMEMBERED: usize = 1000;
 const MAX_UNREADABLE: usize = 16;
@@ -216,6 +218,40 @@ struct Start {
     /// the values of string groups met so far, per input
     entries: Vec<Entries>,
     shape: Shape,
+}
+
+/// What a few of the row groups tell of a scan.
+struct Sample {
+    start: Start,
+    /// where their blocks are
+    place: ColumnPlace,
+    /// the share of their rows that the filter leaves, if it could be tried
+    passing: Option<f64>,
+}
+
+/// Rows a filter was tried on.
+#[derive(Default)]
+struct Tried {
+    rows: usize,
+    passed: usize,
+}
+
+impl Tried {
+    /// Tries `filter` on `rows` rows of `columns`, of which those it does not read are empty.
+    fn add(&mut self, filter: &Program, columns: &[Vec<i64>], rows: usize) {
+        let mut row = vec![0; columns.len()];
+        for at in 0..rows {
+            for (value, column) in row.iter_mut().zip(columns) {
+                *value = column.get(at).copied().unwrap_or(0);
+            }
+            self.passed += usize::from(filter.eval(&row) != 0);
+        }
+        self.rows += rows;
+    }
+
+    fn passing(&self) -> Option<f64> {
+        (self.rows > 0).then(|| self.passed as f64 / self.rows as f64)
+    }
 }
 
 /// `expr`, an expression of the columns `op` gives, as one of the table's columns that `op` scans.
@@ -1395,7 +1431,7 @@ impl Scan {
             return None;
         }
         // an error is the query's to find
-        let (start, place) = self.sample(&*source, &groups).ok()??;
+        let Sample { start, place, passing } = self.sample(&*source, &groups).ok()??;
         let faster = match start.shape.hashed {
             // the CPU has a hash table to fill too, and adds more to a group it found for less
             Some(_) => {
@@ -1438,13 +1474,20 @@ impl Scan {
 
     /// What a few of the row groups `groups`, spread over them, need, and where they are, if the GPU can read nearly
     /// all their columns as they are.
-    fn sample(&self, source: &dyn TableSource, groups: &[usize]) -> Result<Option<(Start, ColumnPlace)>> {
+    fn sample(&self, source: &dyn TableSource, groups: &[usize]) -> Result<Option<Sample>> {
         let mut start = self.start();
+        let mut tried = Tried::default();
+        let filter = self.query.filter.as_ref();
+        let reads = |c: usize| filter.is_some_and(|f| f.0.iter().any(|op| *op == Op::Column(c as u8)));
         let mut place = ColumnPlace::Memory;
         let sampled = SAMPLE_GROUPS.min(groups.len());
         let mut unreadable = 0;
         for at in 0..sampled {
             let group = groups[at * groups.len() / sampled];
+            // the vector in the middle: the first of a row group is where a value starts, if they are sorted
+            let vector = source.group_rows(group) / STANDARD_VECTOR_SIZE / 2;
+            let rows = SAMPLE_ROWS.min(source.group_rows(group) - vector * STANDARD_VECTOR_SIZE);
+            let mut columns: Vec<Option<Vec<i64>>> = vec![Some(Vec::new()); self.inputs.len()];
             for (c, input) in self.inputs.iter().enumerate() {
                 place = place.max(source.column_place(group, input.column)?);
                 if place == ColumnPlace::Remote {
@@ -1461,18 +1504,38 @@ impl Scan {
                         return Ok(None);
                     }
                     start.shape.add_tile(c, 64, 0, false);
+                    if reads(c) {
+                        columns[c] = None;
+                    }
                     continue;
                 };
                 for vector in &column.vectors {
                     start.shape.add_tile(c, vector.bits, vector.delta, vector.running);
                 }
+                let mut tables = Vec::new();
                 for dictionary in &column.dictionaries {
-                    lookup_table(dictionary, input, column.nulls, &mut start.entries[c])?;
+                    tables.push(lookup_table(dictionary, input, column.nulls, &mut start.entries[c])?);
                 }
+                if reads(c) {
+                    columns[c] = column.values(vector, rows);
+                    if input.of_entry.is_some() {
+                        let table = column.vectors.get(vector).and_then(|v| tables.get(v.dictionary));
+                        let look_up = |code: i64| table?.get(usize::try_from(code).ok()?).map(|&v| i64::from(v));
+                        columns[c] = columns[c]
+                            .take()
+                            .and_then(|codes| codes.into_iter().map(look_up).collect());
+                    }
+                }
+            }
+            if let Some(filter) = filter
+                && let Some(columns) = columns.into_iter().collect::<Option<Vec<_>>>()
+            {
+                tried.add(filter, &columns, rows);
             }
         }
         self.lay_out(&start.entries, &mut start.shape);
-        Ok(fits(&self.query, start.shape.groups(), self.table.row_count()).then_some((start, place)))
+        let passing = if filter.is_some() { tried.passing() } else { Some(1.0) };
+        Ok(fits(&self.query, start.shape.groups(), self.table.row_count()).then_some(Sample { start, place, passing }))
     }
 
     /// Opens the GPU and compiles the kernel for batches of `shape` on a thread of its own, one at a time.
