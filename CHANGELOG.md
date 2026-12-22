@@ -14,11 +14,16 @@
 - `COPY ... TO` could overwrite a database file, or its log, that another database of the same process had open, and with
   Parquet or Avro even the connection's own. Such a `COPY` is an error now, and so is one with `OVERWRITE` into a folder
   that has an open database file in it ([#10](https://github.com/pintaildb/pintaildb/pull/10)).
+- `COPY ... TO` a CSV file with `DATEFORMAT` or `TIMESTAMPFORMAT` writes infinite dates and timestamps as `infinity` and
+  `-infinity`. Before, it wrote a date such as `11/07/5881580`.
 
 ### Performance
 
 - `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
   0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
+- `COPY ... TO` a CSV file is 1.5 to 6 times as fast for dates and timestamps with a format, and for TIMESTAMPTZ, TIME,
+  INTERVAL, UUID, HUGEINT, lists, structs and maps. Casts of lists, structs, maps, intervals and UUIDs to VARCHAR are
+  faster too.
 
 ## 0.1.5
 
