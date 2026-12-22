@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Changes that may need attention
+
+- **Confirmed changes could be lost after a failed write, in 0.1.4 and before:** if writing the log (`.wal`) failed
+  partway, for example on a full disk, and the program went on, later commits were confirmed but could be missing after
+  the database was opened again, or it could not be opened at all. See Fixes.
+
+### Fixes
+
+- A commit whose write to the log (`.wal`) fails now stops the database until it is opened (or detached and attached)
+  again, and the log is cut back to the last commit that was confirmed. Before, the database went on behind an entry that
+  was only partly written: commits after it were reported as done, but on opening the file again they were missing, or
+  the file did not open ("computed checksum ... does not match"). This needed a failed write, such as a full disk or a
+  file size limit; killing the process does not cause it. Found in 0.1.3 and 0.1.4.
+- After a checkpoint fails, nothing more is written to the file or its log, also not by connections that were waiting for
+  that checkpoint. Before, their commits could leave a database that did not open: "WAL checkpoint marker must be at the
+  end of the WAL", or "WAL file does not match the database file".
+- Files with commits behind the marker of a failed checkpoint in their log open now, with those commits. Only if that
+  checkpoint had got as far as the file's header and an `UPDATE` or `DELETE` follows is the file still refused, as its
+  rows can't be told for certain; nothing in it is changed then.
+- Opening a database whose log is in two parts (`.wal` and `.wal.checkpoint`, as a crash during a checkpoint of DuckDB
+  leaves it) puts them together first, so that another crash can't make changes count twice.
+
 ## 0.1.4
 
 ### Changes that may need attention

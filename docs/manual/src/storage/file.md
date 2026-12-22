@@ -146,6 +146,13 @@ groups straight into the database file rather than into the log. See
 [Checkpoints and the write-ahead log](../sql/databases.md#checkpoints-and-the-write-ahead-log) for `CHECKPOINT`,
 `FORCE CHECKPOINT` and when a checkpoint can't run.
 
+### When a write to the log or a checkpoint fails
+
+If a commit can't be written to the log, for example because the disk is full, the statement fails and the database takes
+no more statements: "Database ... has been invalidated because writing its write-ahead log failed". The same happens
+after a checkpoint that failed. Everything confirmed before that is safe. Make room, then open the database again, or
+`DETACH` it and `ATTACH` it again if it was attached.
+
 ## Inspect a database
 
 `pintaildb_databases()` lists the attached databases: the file of each, whether it is read-only or
