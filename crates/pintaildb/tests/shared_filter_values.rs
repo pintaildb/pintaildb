@@ -36,7 +36,10 @@ fn rows(conn: &mut Connection, sql: &str) -> std::result::Result<Vec<String>, St
     Ok((0..result.row_count())
         .map(|row| {
             (0..result.column_count())
-                .map(|column| result.value(column, row).to_string())
+                .map(|column| {
+                    let value = result.value(column, row);
+                    value.try_to_string().unwrap_or_else(|_| "NULL".to_string())
+                })
                 .collect::<Vec<_>>()
                 .join("|")
         })
