@@ -68,6 +68,8 @@ class Connection:
         port: int = 8765,
         open_browser: bool = True,
         no_stop: bool = False,
+        stop_after: Optional[str] = None,
+        listen: Optional[str] = None,
     ) -> Notebook: ...
     def begin(self) -> None: ...
     def commit(self) -> None: ...
@@ -216,6 +218,8 @@ def open_notebook(
     open_browser: bool,
     read_only: bool,
     no_stop: bool,
+    stop_after: Optional[str],
+    listen: Optional[str],
 ) -> Notebook: ...
 def notebook_main(args: Sequence[str]) -> int: ...
 def connect(

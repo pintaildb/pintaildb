@@ -4,13 +4,13 @@
 import { schema as fetchSchema, type Schema, type SchemaColumn, type SchemaTable } from './api.svelte';
 
 export const catalog = $state<{ schema: Schema; loading: boolean; error: string | null }>({
-  schema: { tables: [], functions: [], keywords: { all: [], reserved: [] } },
+  schema: { tables: [], functions: [], keywords: { all: [], reserved: [] }, transaction: null },
   loading: false,
   error: null,
 });
 
-// The views of named cells, made on the notebook's connection: the server's catalog (read on a connection of its
-// own) can't see them, so the page adds them as the cells run.
+// The views of named cells, with the columns the page knows from running them: the server lists a temporary view
+// without its columns.
 const cellViews = new Map<string, SchemaColumn[]>();
 let served: Schema = catalog.schema;
 

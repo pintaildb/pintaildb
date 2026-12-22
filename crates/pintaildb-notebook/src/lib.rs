@@ -1,9 +1,9 @@
 //! PintailDB Notebook: a local web app in which SQL is written in cells and each cell's result is shown under it.
 //!
 //! `pintaildb notebook [FILE]` opens the database, serves the web app (built into the binary, see `build.rs`) on
-//! 127.0.0.1, and opens the browser at a URL that carries a random token. The page keeps the token and sends it as
+//! 127.0.0.1 (or the address given with `--listen`), and opens the browser at a URL that carries a random token. The page keeps the token and sends it as
 //! `Authorization: Bearer` on every `/api` request; a request without it is refused, and so is one whose `Host` is
-//! not this machine's loopback address, which stops other sites from reaching the API through DNS rebinding.
+//! a name other than this machine's ([`remote::answers`]), which stops other sites from reaching the API through DNS rebinding.
 //!
 //! The engine is blocking and the server async: a request runs its SQL on a blocking thread
 //! ([`tokio::task::spawn_blocking`]), as `pintaildb-server` does.
@@ -20,9 +20,10 @@ use kernel::{Failure, Kernel, Page};
 use pintaildb::Database;
 use serde::Deserialize;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -35,11 +36,13 @@ pub mod explore;
 mod format;
 pub mod headless;
 pub mod history;
+pub mod idle;
 pub mod kernel;
 mod location;
 mod named;
 pub mod notebooks;
 mod params;
+mod remote;
 pub mod schedule;
 pub mod server;
 pub mod shared;
@@ -54,6 +57,9 @@ mod assets {
 
 /// The port tried first; when it is taken, the system picks a free one.
 pub const DEFAULT_PORT: u16 = 8765;
+
+/// The address listened on unless told otherwise: only this computer reaches it.
+pub const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// The command line of `pintaildb notebook`.
 #[derive(Parser, Debug)]
@@ -72,9 +78,13 @@ pub struct Options {
     /// file's, else the current one.
     #[arg(long)]
     pub dir: Option<PathBuf>,
-    /// The port to listen on, on 127.0.0.1.
+    /// The port to listen on.
     #[arg(long, default_value_t = DEFAULT_PORT)]
     pub port: u16,
+    /// The address of this computer to listen on; 0.0.0.0 is all of them. With one other than 127.0.0.1, whoever can
+    /// reach it and has the link can run any SQL, and so read and write files as you can. Nothing is encrypted.
+    #[arg(long, value_name = "ADDRESS", default_value_t = LOCAL)]
+    pub listen: IpAddr,
     /// Print the URL but don't open a browser.
     #[arg(long)]
     pub no_browser: bool,
@@ -84,6 +94,10 @@ pub struct Options {
     /// Don't let the page stop the server, for one that others use too: only Ctrl+C here does.
     #[arg(long)]
     pub no_stop: bool,
+    /// Stop the server when nobody has used the notebook for TIME, as 45m, 2h or 1d. A query that runs, and changes
+    /// not yet committed, keep it going.
+    #[arg(long, value_name = "TIME", value_parser = idle::parse, conflicts_with = "run")]
+    pub stop_after: Option<Duration>,
     /// Run the notebook's cells here, in order, with no browser, and stop; the exit code is 1 when a cell fails.
     #[arg(long)]
     pub run: bool,
@@ -259,6 +273,10 @@ pub struct App {
     shared: Option<shared::Owner>,
     /// what stops the server when the page asks (`/api/stop`); `None`: the page may not
     stop: Option<Arc<Notify>>,
+    /// when it was last used
+    activity: Arc<idle::Activity>,
+    /// the server stops when nobody has used it for this long; `None`: it goes on
+    stop_after: Option<Duration>,
 }
 
 impl App {
@@ -288,12 +306,17 @@ impl App {
             state: None,
             shared: None,
             stop: None,
+            activity: Arc::default(),
+            stop_after: None,
         })
     }
 
-    /// The address to open in a browser when the app is served at `address`: it carries the token.
-    fn url(&self, address: SocketAddr) -> String {
-        format!("http://{address}/?token={}", self.token)
+    /// The links to open in a browser when the app is served at `address`, at least one: each carries the token.
+    fn urls(&self, address: SocketAddr) -> Vec<String> {
+        remote::addresses(address.ip())
+            .into_iter()
+            .map(|ip| format!("http://{}/?token={}", SocketAddr::new(ip, address.port()), self.token))
+            .collect()
     }
 
     /// Keeps the Untitled notebook in `dir` (see [`state`]); without it the page keeps it.
@@ -305,6 +328,12 @@ impl App {
     /// Lets the page stop the server: `/api/stop` rings `stop`, which whoever serves the app waits for.
     fn with_stop(mut self, stop: Arc<Notify>) -> Self {
         self.stop = Some(stop);
+        self
+    }
+
+    /// Stops the server when nobody has used it for `time`; whoever serves the app waits for [`idle::unused`].
+    fn with_stop_after(mut self, time: Option<Duration>) -> Self {
+        self.stop_after = time;
         self
     }
 
@@ -344,12 +373,14 @@ fn shown_name(database: &Database) -> String {
     }
 }
 
-/// Listens on `port` of 127.0.0.1, or on a free one when it is taken.
-async fn listen(port: u16) -> std::io::Result<TcpListener> {
-    match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
-        }
+/// Listens on `port` of `ip`, or on a free one when it is taken.
+async fn listen(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    match TcpListener::bind((ip, port)).await {
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => TcpListener::bind((ip, 0)).await,
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => Err(std::io::Error::new(
+            error.kind(),
+            format!("cannot listen on {ip}: it isn't an address of this computer"),
+        )),
         bound => bound,
     }
 }
@@ -453,7 +484,7 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
     let app = match app {
         // the Untitled notebook outlives this run and this port
         Ok(app) => {
-            let app = app.with_state(state::default_dir());
+            let app = app.with_state(state::default_dir()).with_stop_after(options.stop_after);
             Arc::new(if options.no_stop {
                 app
             } else {
@@ -481,27 +512,44 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
 
 /// Serves `app` until a signal, or the page by ringing `stop`, ends it.
 async fn run(app: Arc<App>, options: &Options, stop: Arc<Notify>) -> std::io::Result<()> {
-    let listener = listen(options.port).await?;
+    let listener = listen(options.listen, options.port).await?;
     let address = listener.local_addr()?;
     if options.port != 0 && address.port() != options.port {
         eprintln!("Port {} is in use; using a free one.", options.port);
     }
-    let url = app.url(address);
+    let urls = app.urls(address);
+    let links = urls.iter().map(|url| format!("    {url}\n")).collect::<String>();
     if !assets::BUILT {
         eprintln!("The web app isn't built into this binary; see crates/pintaildb-notebook/README.md.");
     }
-    println!(
-        "PintailDB Notebook on {}\n\n    {url}\n\nPress Ctrl+C to stop.",
-        app.name
-    );
-    if !options.no_browser && open_browser(&url).is_err() {
+    println!("PintailDB Notebook on {}\n\n{links}\nPress Ctrl+C to stop.", app.name);
+    if !address.ip().is_loopback() {
+        eprintln!(
+            "\nWarning: whoever can reach {} and has the link can run any SQL, and so read and change the database and \
+             read and\nwrite files as you can. The link, the queries and their results cross the network unencrypted: \
+             use this only on a\nnetwork you trust.",
+            if address.ip().is_unspecified() {
+                "this computer".to_string()
+            } else {
+                address.ip().to_string()
+            }
+        );
+    } else if let Some(command) = remote::tunnel(address.port()) {
+        println!(
+            "\nYou are connected over ssh. To open the notebook on your own computer, run this there, leave it running, \
+             and open\nthe link above in its browser:\n\n    {command}"
+        );
+    }
+    if !options.no_browser && open_browser(&urls[0]).is_err() {
         eprintln!("Couldn't open a browser; open the URL above.");
     }
     let exports = app.exports.dir().to_path_buf();
+    let unused = idle::unused(app.clone());
     server::serve_until(app, listener, async move {
         tokio::select! {
             _ = stop_signal() => eprintln!("Stopping…"),
             _ = stop.notified() => eprintln!("Stopping, as asked in the notebook page…"),
+            after = unused => eprintln!("Stopping, as nobody used the notebook for {}…", idle::words(after)),
         }
         tokio::spawn(async move {
             // a second signal stops at once
@@ -554,16 +602,15 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
             api_routes()
                 // not of a shared server: there it would end everyone's work
                 .route("/stop", post(stop_server))
+                // inside the token's check: a request without it is no use of the notebook
+                .route_layer(middleware::from_fn_with_state(app.clone(), idle::count))
                 .route_layer(middleware::from_fn_with_state(app.clone(), require_token)),
         )
         // a link the browser follows to save a file can't send the token: the ticket, made for one export and good
         // once, is the secret instead
         .route("/download/{ticket}", get(download))
         .fallback(asset)
-        .layer(middleware::from_fn_with_state(
-            Arc::new(allowed_hosts(address)),
-            check_host,
-        ))
+        .layer(middleware::from_fn_with_state(address, check_host))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_NOTEBOOK_BYTES))
         .with_state(app)
 }
@@ -939,27 +986,31 @@ fn refused(refusal: notebooks::Refusal) -> Response {
     }
 }
 
-/// The `Host` values a browser on this machine sends for `address`.
-fn allowed_hosts(address: SocketAddr) -> Vec<String> {
-    let port = address.port();
-    vec![
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-    ]
-}
-
-async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, next: Next) -> Response {
+/// Refuses a request for a host that isn't this server ([`remote::answers`]), and one that a page of another site sent
+/// ([`remote::foreign`]); gives every answer its headers.
+async fn check_host(State(address): State<SocketAddr>, request: Request, next: Next) -> Response {
     let host = request
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    if !allowed.iter().any(|a| a.eq_ignore_ascii_case(host)) {
+    if !remote::answers(address, host) {
+        let port = address.port();
         return error(
             StatusCode::FORBIDDEN,
-            "this server answers only on 127.0.0.1 and localhost",
+            &if address.ip().is_loopback() {
+                format!(
+                    "this server answers only on 127.0.0.1:{port} and localhost:{port}; over an ssh tunnel, use the \
+                     same port on both sides"
+                )
+            } else {
+                "this server answers only to its address: open the link it printed".to_string()
+            },
         );
+    }
+    let origin = request.headers().get(header::ORIGIN).map(|o| o.to_str().unwrap_or(""));
+    if origin.is_some_and(|origin| remote::foreign(origin, host)) {
+        return error(StatusCode::FORBIDDEN, "this server takes no requests from other sites");
     }
     let mut response = next.run(request).await;
     secure(&mut response);
@@ -1030,6 +1081,8 @@ async fn info(State(app): State<Arc<App>>) -> Response {
             "keeps_state": app.state.is_some(),
             // the page may stop the server (`/api/stop`)
             "can_stop": app.stop.is_some(),
+            // how long the server goes on with nobody using it, in words; null: until it is stopped
+            "stop_after": app.stop_after.map(idle::words),
             // a shared server's user, the databases they may open, and where they log out and pick another
             "shared": app.shared.as_ref().map(|owner| serde_json::json!({
                 "user": owner.user,
@@ -1114,11 +1167,12 @@ async fn keep_untitled(State(app): State<Arc<App>>, Json(request): Json<KeepUnti
     }
 }
 
-/// `GET /api/schema`: the tables and views with their columns, and the function names.
+/// `GET /api/schema`: the tables and views with their columns, the notebook's temporary ones too, its open transaction,
+/// and the function names.
 async fn schema(State(app): State<Arc<App>>) -> Response {
     let database = app.database.clone();
     match tokio::task::spawn_blocking(move || explore::schema(&database)).await {
-        Ok(Ok(schema)) => Json(schema).into_response(),
+        Ok(Ok(schema)) => Json(schema.with_session(app.kernel.session())).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
     }
@@ -1402,7 +1456,10 @@ async fn download(State(app): State<Arc<App>>, Path(ticket): Path<String>) -> Re
     let length = file.metadata().await.map(|m| m.len()).ok();
     // the open file keeps its bytes; where a file in use can't be removed, the folder goes when the server stops
     let _ = std::fs::remove_file(&found.path);
-    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(idle::Sending {
+        file,
+        _in_use: app.activity.begin(),
+    }));
     let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(found.format.mime()));

@@ -28,6 +28,7 @@ pub use pintaildb_parser::ast;
 pub fn is_data_file(path: &std::path::Path) -> bool {
     pintaildb_core::storage::is_open_file(path)
 }
+pub use pintaildb_main::{OpenTransaction, SessionState, SessionWatch, TemporaryEntry};
 pub use pintaildb_main::{RemoteAccess, RemoteSecretRefresh};
 pub use pintaildb_main::{StatementProperties, StatementReturnType, StatementType};
 pub use pintaildb_main::{TableDescription, TableDescriptionColumn};
@@ -623,6 +624,13 @@ impl Connection {
     /// statement inside an open transaction; a statement that starts a transaction of its own clears it first.
     pub fn interrupt_handle(&self) -> InterruptHandle {
         self.context.interrupt_handle()
+    }
+
+    /// A watch on what the connection holds that no other one sees, its open transaction and its temporary tables,
+    /// which another thread can read while a [`Self::query_stream`] has the connection. The streamed calls keep it up
+    /// to date.
+    pub fn watch_session(&mut self) -> SessionWatch {
+        self.context.watch_session()
     }
 
     /// Runs `body`, whose statements `handle` interrupts in place of the connection's own handle. An interrupt that

@@ -15,9 +15,11 @@ mod external_resources;
 mod logging;
 mod remote_grants;
 mod secret;
+mod session;
 pub mod settings;
 mod statement_lock;
 mod statement_type;
+pub use session::{OpenTransaction, SessionState, SessionWatch, TemporaryEntry};
 pub use statement_type::{StatementProperties, StatementReturnType, StatementType};
 mod settings_table;
 mod tpc;
@@ -2659,6 +2661,8 @@ pub struct ClientContext {
     snapshot: Option<Arc<pintaildb_core::execution::snapshot::QuerySnapshot>>,
     /// its temporary objects, which the `temp` catalog holds in C++
     temp: Arc<SchemaCatalogEntry>,
+    /// where a client reads what the connection holds, if it asked to
+    session_watch: Option<session::SessionWatch>,
     /// the connection's logger (`ClientContext::logger`), which `write_log` finds by its id
     log_target: Arc<pintaildb_core::logging::LogTarget>,
     log_target_id: u64,
@@ -3018,6 +3022,7 @@ impl ClientContext {
             result_target: None,
             snapshot: None,
             temp: SessionTemp::new_schema(),
+            session_watch: None,
             log_target,
             log_target_id,
             http_states: HttpStates::default(),
@@ -4078,7 +4083,9 @@ impl ClientContext {
         std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
                 let end = EndStream(self);
-                run(&mut *end.0)
+                let result = run(&mut *end.0);
+                end.0.publish_session();
+                result
             });
             let mut streamed = false;
             let mut stopped = None;
@@ -4129,6 +4136,10 @@ impl ClientContext {
     fn arm_result_request(&mut self, statement: &Statement) {
         let request = self.result_request.take();
         self.result_target = request.filter(|_| matches!(statement, Statement::Select(_)));
+        // its rows may be read long after it began, and it changes nothing a watch tells
+        if self.result_target.is_some() {
+            self.publish_session();
+        }
     }
 
     /// `ClientContext::Interrupt`, from another thread: a handle that stops the query the connection runs.

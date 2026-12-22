@@ -15,7 +15,9 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use pintaildb::arrow::array::{Array, RecordBatch, RecordBatchOptions, UInt64Array};
 use pintaildb::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use pintaildb::{Connection, Database, Error, ErrorKind, InterruptHandle, LogicalTypeId, StreamItem};
+use pintaildb::{
+    Connection, Database, Error, ErrorKind, InterruptHandle, LogicalTypeId, SessionState, SessionWatch, StreamItem,
+};
 use pintaildb_common::types::TimeTz;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -241,6 +243,8 @@ pub struct Kernel {
     jobs: Mutex<std::sync::mpsc::Sender<Job>>,
     /// of the connection the kernel thread has now
     interrupt: Mutex<InterruptHandle>,
+    /// what that connection holds: its transaction and temporary tables
+    session: Mutex<SessionWatch>,
     turns: Mutex<Turns>,
     /// rings when a turn ends or a waiting run is stopped
     turn_ended: Condvar,
@@ -264,7 +268,8 @@ impl Kernel {
 
     /// [`Kernel::start`], keeping results within `limits`.
     pub fn start_with(database: &Database, limits: Limits) -> pintaildb::Result<Self> {
-        let connection = database.connect()?;
+        let mut connection = database.connect()?;
+        let session = connection.watch_session();
         let interrupt = connection.interrupt_handle();
         let (jobs, receiver) = std::sync::mpsc::channel::<Job>();
         let thread = std::thread::Builder::new()
@@ -277,6 +282,7 @@ impl Kernel {
         Ok(Kernel {
             jobs: Mutex::new(jobs),
             interrupt: Mutex::new(interrupt),
+            session: Mutex::new(session),
             turns: Mutex::new(Turns::default()),
             turn_ended: Condvar::new(),
             results: Mutex::new(Results::default()),
@@ -420,6 +426,17 @@ impl Kernel {
         drop((live, kept));
     }
 
+    /// What the connection holds, as the run that has it left it: its open transaction and its temporary tables. Never
+    /// waits for a query, nor closes a result.
+    pub fn session(&self) -> SessionState {
+        lock(&self.session).state()
+    }
+
+    /// Whether a run or a restart has the connection.
+    pub(crate) fn busy(&self) -> bool {
+        lock(&self.turns).busy
+    }
+
     /// Stops the query that is running, with an `INTERRUPT` error.
     pub fn cancel(&self) {
         lock(&self.interrupt).interrupt();
@@ -497,6 +514,7 @@ impl Kernel {
             connection.query(setup).map_err(Failure::Sql)?;
         }
         let interrupt = connection.interrupt_handle();
+        let session = connection.watch_session();
         let mut turns = lock(&self.turns);
         while turns.restarting && !turns.closing {
             turns = self.turn_ended.wait(turns).unwrap_or_else(|p| p.into_inner());
@@ -533,6 +551,7 @@ impl Kernel {
             match done.recv_timeout(AGAIN) {
                 Ok(()) => {
                     *lock(&self.interrupt) = interrupt;
+                    *lock(&self.session) = session;
                     break Ok(());
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1165,6 +1184,53 @@ mod tests {
         ok(kernel.run("SET VARIABLE v = 1::BIGINT", 10));
         assert!(kernel.restart(&db, Some("no SQL")).is_err());
         assert_eq!(values(&ok(kernel.run("SELECT getvariable('v')", 10))), [1]);
+    }
+
+    #[test]
+    fn the_session_is_told_while_a_result_is_open() {
+        let (db, kernel) = kernel(Limits::default());
+        assert!(kernel.session().transaction.is_none() && kernel.session().temporary.is_empty());
+        // the query after them still has the connection
+        let page = ok(kernel.run(
+            "CREATE TABLE a (x BIGINT); BEGIN; CREATE TEMP TABLE t AS SELECT 1 AS x, 'b' AS y; \
+             SELECT range FROM range(1000000)",
+            10,
+        ));
+        assert!(!page.done);
+        let session = kernel.session();
+        assert!(session.transaction.is_some_and(|t| !t.aborted));
+        assert_eq!(session.temporary.len(), 1);
+        assert_eq!(
+            (session.temporary[0].name.as_str(), session.temporary[0].rows),
+            ("t", Some(1))
+        );
+        let columns = session.temporary[0]
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.ty.to_string()));
+        assert_eq!(
+            columns.collect::<Vec<_>>(),
+            [("x", "INTEGER".to_string()), ("y", "VARCHAR".to_string())]
+        );
+        ok(kernel.run("INSERT INTO a VALUES (1)", 10));
+        assert!(kernel.session().transaction.is_some_and(|t| t.changed && !t.aborted));
+        // a statement that fails leaves only the rollback
+        assert!(kernel.run("SELECT 'x'::INTEGER", 10).is_err());
+        assert!(kernel.session().transaction.is_some_and(|t| t.aborted));
+        ok(kernel.run("ROLLBACK", 10));
+        // and takes the temporary table made in it along
+        assert!(kernel.session().transaction.is_none() && kernel.session().temporary.is_empty());
+        ok(kernel.run("CREATE TEMP VIEW v AS SELECT 1; BEGIN", 10));
+        assert!(kernel.session().transaction.is_some_and(|t| !t.changed));
+        assert!(
+            kernel
+                .session()
+                .temporary
+                .iter()
+                .any(|t| t.name == "v" && t.rows.is_none())
+        );
+        assert!(kernel.restart(&db, None).is_ok());
+        assert!(kernel.session().transaction.is_none() && kernel.session().temporary.is_empty());
     }
 
     #[test]

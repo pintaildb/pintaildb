@@ -138,6 +138,8 @@ export interface Info {
   keeps_state?: boolean;
   /** the page may stop the server; not a shared one, nor one started with --no-stop */
   can_stop?: boolean;
+  /** the server stops by itself when nobody has used it for this long, in words ("2 hours") */
+  stop_after?: string | null;
   /** on a shared server: who is logged in, and the databases they may open */
   shared?: { user: string; databases: string[] } | null;
 }
@@ -458,8 +460,10 @@ export interface Listed {
   size: number;
 }
 
-export async function listNotebooks(): Promise<Listed[]> {
-  const response = await send('/notebooks');
+/** `unattended`: the page asks by itself, and nobody used it since it last did; the server doesn't count it as use
+ * (`--stop-after`). */
+export async function listNotebooks(unattended = false): Promise<Listed[]> {
+  const response = await send('/notebooks', unattended ? { headers: { 'X-PintailDB-Unattended': '1' } } : {});
   if (!response.ok) throw await failure(response);
   return (await response.json()).notebooks;
 }
@@ -607,6 +611,9 @@ export interface Schema {
   functions: string[];
   /** the SQL keywords; `reserved` are those a name must be quoted to be */
   keywords: { all: string[]; reserved: string[] };
+  /** the transaction a cell began and none has ended: `aborted`, it can only be rolled back; `changed`, it wrote to a
+   * database */
+  transaction: { aborted: boolean; changed: boolean } | null;
 }
 
 /** The first rows of a table or view, and a table's row count. */
@@ -645,7 +652,8 @@ export async function peekTable(t: SchemaTable): Promise<Peek> {
   return response.json();
 }
 
-/** The tables and views every connection sees, with their columns, and the function names. */
+/** The tables and views with their columns, the notebook's temporary ones too, its open transaction, and the function
+ * names. */
 export async function schema(): Promise<Schema> {
   const response = await send('/schema');
   if (!response.ok) throw await failure(response);
