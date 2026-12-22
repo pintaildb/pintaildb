@@ -109,6 +109,32 @@ impl WorkerProcess {
         assert!(found, "not {what:?}, but: {said}");
     }
 
+    #[cfg(unix)]
+    fn signal(&self, signal: &str) {
+        let id = self.0.id().to_string();
+        assert!(Command::new("kill").args([signal, &id]).status().unwrap().success());
+    }
+
+    /// Waits until the worker computes nothing any more.
+    #[cfg(target_os = "linux")]
+    fn rests(&self) {
+        // the ticks (10 ms) it ran in user and system mode, the 12th and 13th field after its name
+        let ticks = || -> u64 {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.0.id())).unwrap();
+            let fields = stat.rsplit(')').next().unwrap().split_whitespace().skip(11);
+            fields.take(2).map(|ticks| ticks.parse::<u64>().unwrap()).sum()
+        };
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let before = ticks();
+            std::thread::sleep(Duration::from_millis(500));
+            if ticks() - before < 10 {
+                return;
+            }
+            assert!(Instant::now() < until, "the worker still computes");
+        }
+    }
+
     /// What the worker, which has ended, said.
     fn said(&mut self) -> String {
         let mut said = String::new();
@@ -305,11 +331,7 @@ fn an_interrupted_query_stops_on_the_workers() {
 /// fragments therefore can't end without it, and killed once they were sent.
 #[cfg(unix)]
 fn with_a_worker_lost<T>(cluster: &Cluster, dies: WorkerProcess, run: impl FnOnce() -> T) -> T {
-    let stopped = Command::new("kill")
-        .args(["-STOP", &dies.0.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(stopped.success());
+    dies.signal("-STOP");
     let sent = cluster.fragments_sent();
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -405,9 +427,48 @@ fn a_query_that_runs_again_can_be_stopped() {
         assert!(again(), "it ran again before it was stopped");
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(!file.exists(), "a statement that was stopped leaves no file");
+        // the one left stopped both runs
+        #[cfg(target_os = "linux")]
+        processes[0].rests();
         processes.push(WorkerProcess::start(cluster.address(), &plain(&secret()), &[]));
         assert!(cluster.wait_for_workers(2, Duration::from_secs(60)));
     }
+}
+
+/// A worker that does not answer is given up, though its process lives. When it goes on, in the middle of the second
+/// run or after it, what it still has of the first reaches nobody, and it is a worker again.
+#[cfg(unix)]
+#[test]
+fn a_worker_that_was_given_up_comes_back() {
+    let (cluster, processes) = cluster(2);
+    let mut connection = connection(&cluster);
+    let sql = "SELECT i % 7 AS g, count(*), sum(i) FROM range(20000000) t(i) GROUP BY g";
+    let expected = run(&mut connection, sql).unwrap();
+    let sent = cluster.fragments_sent();
+    assert_eq!(distributed(&mut connection, sql).unwrap(), expected);
+    let once = cluster.fragments_sent() - sent;
+    processes[1].signal("-STOP");
+    let started = Instant::now();
+    let sent = cluster.fragments_sent();
+    let rows = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while cluster.fragments_sent() - sent < 2 * once && started.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            processes[1].signal("-CONT");
+        });
+        distributed(&mut connection, sql).unwrap()
+    });
+    assert_eq!(rows, expected);
+    assert_eq!(cluster.fragments_sent() - sent, 2 * once);
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert!(
+        cluster.wait_for_workers(2, Duration::from_secs(60)),
+        "it registered again"
+    );
+    #[cfg(target_os = "linux")]
+    processes.iter().for_each(WorkerProcess::rests);
+    assert_eq!(distributed(&mut connection, sql).unwrap(), expected);
 }
 
 #[cfg(unix)]

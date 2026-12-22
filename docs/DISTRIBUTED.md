@@ -625,11 +625,17 @@ which nobody else reads.
     no row: nothing above it knows of the first run, so it is safe under `INSERT` and `COPY` too, and other cuts keep
     what they have. The statement never runs again, only the cut, which has no effects: the fragment format has no
     writes and no sequences, which run once, in the coordinator's process. A function that gives something else each
-    time (`uuid()`) may do so in the second run, as nobody saw what it gave in the first. An interrupt or the deadline
-    ends the second run as it does the first. An aggregate, a sort or a Top-N on the workers gives its first row late;
-    a query that only filters gives it at once, and fails, as its rows would come again in another order. Once per
-    cut, as a query that brings down each worker it runs on must not go through the whole cluster. With no worker left
-    the query fails: the coordinator has planned only the fragments it shows. The next query runs on those left.
+    time (`uuid()`) may do so in the second run, as nobody saw what it gave in the first. `random()` is not sent to
+    workers, so `setseed` holds. An interrupt or the deadline ends the second run as it does the first. An aggregate,
+    a sort or a Top-N on the workers gives its first row late; a query that only filters gives it at once, and fails,
+    as its rows would come again in another order. Once per cut, as a query that brings down each worker it runs on
+    must not go through the whole cluster. With no worker left the query fails: the coordinator has planned only the
+    fragments it shows. The next query runs on those left. Each run has a number of its own, which its requests,
+    streams and exchanges on the workers go by, so nothing left of the first run reaches the second; a worker that is
+    cut off gives up its share once its coordinator does not answer for 15 s, and registers again when it can. The
+    second run signs the URLs of remote files anew and reads every file from its start; as with a first run, a file
+    replaced since the query was planned is read as it is then, which is an error only if it changes while it is read.
+    `pintaildb_cluster_fragments_total` counts the fragments of both runs.
   - **What goes to workers**: cuts that read no tables, and only files the workers see as the coordinator does:
     objects of a store (next point), and regular files, by an absolute path or from the same working directory.
     Everything else runs in the coordinator's process.
