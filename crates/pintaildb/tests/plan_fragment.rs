@@ -4,9 +4,9 @@
 
 use pintaildb::{Connection, Database, Error, ErrorKind};
 use pintaildb_common::interrupt::InterruptState;
-use pintaildb_core::execution::exchange::ExchangeTransport;
 use pintaildb_core::execution::exchange::forced::{JoinStrategy, with_forced_join_strategy, with_forced_partitions};
 use pintaildb_core::execution::exchange::workers::{LocalWorkers, Work, Workers};
+use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport};
 use pintaildb_core::planner::fragment::{take_counts, with_verification};
 use pintaildb_core::planner::logical::{ExchangePartitioning, LogicalOperator};
 use std::collections::HashMap;
@@ -340,6 +340,8 @@ struct Losing {
     times: usize,
     /// whether one is lost only once the cut gave its rows, rather than before
     late: bool,
+    /// whether rows of the gather had been read each time one was lost
+    read: Mutex<Vec<bool>>,
     /// how often each cut lost one
     lost: Mutex<HashMap<u64, usize>>,
 }
@@ -350,11 +352,19 @@ impl Losing {
             workers: Arc::clone(workers),
             times,
             late: false,
+            read: Mutex::default(),
             lost: Mutex::default(),
         })
     }
 
     fn lose(&self, work: &Work) -> pintaildb::Result<()> {
+        let gather = ExchangeId {
+            query: work.query,
+            exchange: work.gather,
+        };
+        // its first frame can't be fetched any more once it was read
+        let read = self.transport().fetch(gather, 0, 0).is_err();
+        self.read.lock().unwrap().push(read);
         for (id, _) in &work.exchanges {
             self.transport().fail(*id, "a worker was lost");
         }
@@ -429,21 +439,30 @@ fn a_cut_that_gave_rows_does_not_run_again() {
     let sql = "SELECT i, count(*), 'a text of some length ' || i AS s FROM range(200000) r(i) GROUP BY i";
     let run = |connection: &mut Connection, losing: Losing| {
         let sent = workers.envelopes_sent();
-        connection.set_workers(Some(Arc::new(losing) as Arc<dyn Workers>));
+        let losing = Arc::new(losing);
+        connection.set_workers(Some(Arc::clone(&losing) as Arc<dyn Workers>));
         let result = with_forced_partitions(Some(2), || connection.query(sql));
-        (result.map(|result| result.row_count()), workers.envelopes_sent() - sent)
+        let read = losing.read.lock().unwrap().clone();
+        (
+            result.map(|result| result.row_count()),
+            workers.envelopes_sent() - sent,
+            read,
+        )
     };
     let losing = |times: usize| Losing {
         workers: Arc::clone(&workers),
         times,
         late: true,
+        read: Mutex::default(),
         lost: Mutex::default(),
     };
-    let (rows, once) = run(&mut connection, losing(0));
-    assert!(rows.unwrap() == 200_000 && once > 0);
-    let (result, sent) = run(&mut connection, losing(1));
+    let (rows, once, read) = run(&mut connection, losing(0));
+    assert_eq!(rows.unwrap(), 200_000);
+    assert!(once > 0 && read.is_empty(), "the workers ran it, and none was lost");
+    let (result, sent, read) = run(&mut connection, losing(1));
+    assert_eq!(read, [true], "one was lost, after rows were read");
     assert_eq!(result.unwrap_err().kind, ErrorKind::Connection);
-    assert_eq!(sent, once);
+    assert_eq!(sent, once, "it did not run again");
 }
 
 /// Only the cut runs again, not its statement: what others of the statement's cuts gave, what it wrote and what a
