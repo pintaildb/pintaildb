@@ -27,7 +27,7 @@
   ([#5](https://github.com/pintaildb/pintaildb/pull/5)).
 - `COPY ... TO` could overwrite a database file, or its log, that another database of the same process had open, and with
   Parquet or Avro even the connection's own. Such a `COPY` is an error now, and so is one with `OVERWRITE` into a folder
-  that has an open database file in it.
+  that has an open database file in it ([#10](https://github.com/pintaildb/pintaildb/pull/10)).
 - Statements on other connections, such as `INSERT`, `CREATE` or `COMMIT`, no longer wait while a streamed result is open
   and not read to its end. A `CHECKPOINT` after an `UPDATE` that such a result doesn't see is refused.
 - A damaged compressed text column is always reported as corrupt. Before, a query that read only rows before the damage
