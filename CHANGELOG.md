@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
+  sums, averages, counts, `min` and `max` of integers, decimals and dates, with filters on them, for all rows or by groups,
+  also where the columns are stored as differences (ids that rise, for example) or as runs of equal values (sorted
+  ones), or have NULLs. It
+  starts with the second run or so of a query, once its GPU code is compiled in the background. TPC-H at scale 10 with
+  8 threads: Q1 105 ms to 24, Q6 16 ms to 12. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
+  'off'` turns it off. Groups can be of many values: sums by 2 million parts are about 3 times as fast, by a date and
+  a line number 4 times. Keys of wide ranges, such as sparse `BIGINT` ids or two ids together, go into a hash table on the
+  GPU: sums by part and supplier (8 million groups) are about 1.8 times as fast. Filters can be on strings of few different
+  values (`=`, `IN`, `LIKE` and others), booleans, enums and times. Groups can be by a part of the calendar or the clock:
+  `date_trunc` from the year to the second, and `year`, `quarter`, `month`, weekday, `hour` and `minute`.
+  Aggregates can have a `FILTER`, or a `CASE` in what they add up.
+  `min` and `max` of timestamps and other integers can be of any range up to 2^62: over 30 million timestamps they take 32 ms
+  without the GPU and 6 with it, by a million groups 130 and 60.
+  Whether the GPU is expected to be faster depends on the rows that a filter leaves, which a sample of about 4,000 rows tells,
+  on the groups, and on the threads: with one or two, it is used for more queries, and from a million rows on.
+- On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
+  as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
+  processor there.
+
 ## 0.1.4
 
 ### Changes that may need attention
@@ -199,23 +223,6 @@
 
 ### Performance
 
-- On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
-  sums, averages, counts, `min` and `max` of integers, decimals and dates, with filters on them, for all rows or by groups,
-  also where the columns are stored as differences (ids that rise, for example) or as runs of equal values (sorted
-  ones), or have NULLs. It
-  starts with the second run or so of a query, once its GPU code is compiled in the background. TPC-H at scale 10 with
-  8 threads: Q1 105 ms to 24, Q6 16 ms to 12. `EXPLAIN` shows `Gpu Scan Aggregate` where it does. `SET gpu =
-  'off'` turns it off. Groups can be of many values: sums by 2 million parts are about 3 times as fast, by a date and
-  a line number 4 times. Keys of wide ranges, such as sparse `BIGINT` ids or two ids together, go into a hash table on the
-  GPU: sums by part and supplier (8 million groups) are about 1.8 times as fast. Filters can be on strings of few different
-  values (`=`, `IN`, `LIKE` and others), booleans, enums and times. Groups can be by a part of the calendar or the clock:
-  `date_trunc` from the year to the second, and `year`, `quarter`, `month`, weekday, `hour` and `minute`.
-  Aggregates can have a `FILTER`, or a `CASE` in what they add up.
-  `min` and `max` of timestamps and other integers can be of any range up to 2^62: over 30 million timestamps they take 32 ms
-  without the GPU and 6 with it, by a million groups 130 and 60.
-- On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
-  as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
-  processor there.
 - Every part of a DATE column (`week`, `dayofweek`, `epoch`, `date_part('isoyear', d)`, ...), `last_day`, `monthname` and
   `dayname`, also of timestamps, `date_diff` of dates and `date_sub` of dates and timestamps work on whole vectors, where
   they made a general value of each row. Revenue and count of TPC-H SF10 `lineitem` by a function of

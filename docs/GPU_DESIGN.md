@@ -1238,3 +1238,53 @@ stream beside a writer is gone with them. When phase 824's work comes back to ma
 **Checks.** Clippy is clean on the laptop (the workspace) and the box, the Metal and Vulkan tests pass, the latter on all three devices, and so do core's
 and main's unit tests and the tests of checkpoints beside writers. The corpus with the GPU forced fails in the same files as before the merge, and the
 timings of §12.19 are the same.
+
+### 12.21 `auto` looks at filters and threads (2026-12-22, phase 880)
+
+`auto` knew the rows of the table, the groups and the sums, but neither how many rows a filter leaves nor how many threads the CPU has.
+
+**What was measured.** Milliseconds, 30M rows with random integer keys (medians of 3 runs), the CPU with 1, 2 and 8 threads, the GPU with 8:
+
+| Query | Rows left | CPU 1 | CPU 2 | CPU 8 | GPU |
+|---|---|---|---|---|---|
+| 1,000 groups, 1 sum | 20% | 52 | 26 | 9 | 7 |
+| 1,000 groups, 1 sum | 50% | 77 | 38 | 13 | 13 |
+| 1,000 groups, 1 sum | all | 67 | 31 | 11 | 23 |
+| 100K groups, 4 sums | 20% | 169 | 55 | 32 | 19 |
+| 100K groups, 4 sums | 70% | 429 | 115 | 53 | 44 |
+| 100K groups, 4 sums | all | 473 | 94 | 49 | 62 |
+| two keys, nearly a group a row, 1 sum | 15% | 332 | 217 | 84 | 82 |
+| two keys, nearly a group a row, 1 sum | 40% | 800 | 266 | 111 | 268 |
+
+**The sample.** `auto` read the packed columns of 8 row groups already, to tell whether the GPU can. It now also runs the query's filter, as the
+kernel would, on 512 rows in the middle of each (`PackedColumn::values`, `Program::eval`). A share of one half is known to about 1.6% that way.
+Where a column of the filter can't be read, all rows count as left.
+
+**The rules** (constants `AUTO_…` in `gpu_scan.rs`):
+
+- Few groups: the GPU from 4M rows on, as before; from 1M where the CPU has at most 2 threads.
+- A table of all groups: from 1M rows on where the groups are at least 131,072, or with at most 2 threads. Below 131,072 groups of one column, also
+  if the filter leaves at most 75% of the rows; at most 40% with 5 threads or more and under 32,768 groups, which the CPU's caches hold. With at
+  most 2 threads, however many it leaves. The groups still have to be at most half the table's rows.
+- A hash table: up to 2 sums as before; any number with at most 2 threads.
+- Nearly a group a row is the CPU's where the filter leaves 5M rows or more. It is found while the query runs, or at its end, and remembered for the
+  next query by those keys that leaves about as many rows.
+
+**What it gives.** 24 queries, each with 3 runs after two that compile its kernel; sums of their medians in milliseconds:
+
+| Threads | CPU only | GPU only | `auto` before | `auto` now |
+|---|---|---|---|---|
+| 8 | 2079 | 3247 | 1940 | 1657 |
+| 2 | 4069 | 4528 | 3483 | 3115 |
+
+The largest changes: 2M rows by 1M groups with 4 sums, 110 to 17 at 8 threads and 81 to 29 at 2; nearly a group a row with 40% left, 280 to 114 and
+431 to 257; 100K groups with 4 sums and 20% left, 55 to 22 at 2 threads. The load was high as these ran (14 to 24, falling, after a build).
+
+**Where it still chooses the slower one:** 1M rows of 1M groups (CPU 13, GPU 5 at 8 threads), as the groups are more than half the rows; four sums by
+two keys at 2 threads with 5% of the rows left (CPU 105, GPU 127); and tables of 1M to 4M rows with few groups at 8 threads (5 against 3).
+
+**Checks.** Clippy is clean on the laptop (the workspace) and the box; the unit tests of core and main, the Metal tests, and the Vulkan tests on all
+three devices pass. `packed_values.rs` compares what the sample reads with a scan, for 10 kinds of column. The corpus with the GPU forced has no new
+failure. Four files gave an error, where in phase 878 one of them had failed and three had passed: `human_eval` and `http_request_log_redaction` read
+from a web server that did not answer, with the build of phase 878 neither; `read_json` passed when run again, and `parquet_long_string_stats` failed
+as before.
