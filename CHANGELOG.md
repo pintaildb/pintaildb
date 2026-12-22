@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- With workers (experimental), a table filtered by an `IN` list of five or more constants is read by all of them, each a
+  share. Before, one worker read all of it (phase 871).
+
 ## 0.1.4
 
 ### Changes that may need attention
@@ -264,8 +271,6 @@
   scalar subquery or an input of a join that can't be split, that part goes to the workers too, which the server
   ran itself before. Parts that read the rows of a materialized CTE or of a correlated subquery's outer side go to
   workers with those rows, up to 32 MiB of them (phase 852).
-- With workers (experimental), a table filtered by an `IN` list of five or more constants is read by all of them, each a
-  share. Before, one worker read all of it (phase 871).
 - Where one `GROUP BY` reads the result of another (`count(DISTINCT x)` with other groups, for example), the columns that
   both group by stay compressed between them. Before, the inner one restored them and the outer one compressed them
   again, as C++ does. TPC-H Q16 at SF1 takes 5% fewer instructions on one thread and 4% fewer
