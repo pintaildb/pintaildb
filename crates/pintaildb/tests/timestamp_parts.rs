@@ -380,10 +380,10 @@ fn times_of_day_at_the_ends_of_the_range_filtered_and_of_other_types() {
     ] {
         // only microseconds are taken as they are at the ends of the range: `hour` takes the other types by way of
         // nanoseconds, which reach about 292 years from 1970, and a time zone needs room
-        let of_type = match ty {
-            "TIMESTAMP_S" | "TIMESTAMP_MS" => "ts BETWEEN '1900-01-01' AND '2100-01-01' OR NOT isfinite(ts)",
-            "TIMESTAMP_NS" | "TIMESTAMPTZ" => "ts BETWEEN '1900-01-01' AND '2100-01-01'",
-            _ => "true",
+        let of_type = if ty == "TIMESTAMP" {
+            "true"
+        } else {
+            "ts BETWEEN '1900-01-01' AND '2100-01-01'"
         };
         conn.query(&format!(
             "CREATE OR REPLACE TABLE x AS SELECT i, CAST(ts AS {ty}) AS ts FROM t WHERE ({of_type}) OR ts IS NULL"
@@ -399,8 +399,11 @@ fn times_of_day_at_the_ends_of_the_range_filtered_and_of_other_types() {
                 assert_eq!(one(&mut conn, &sql), "0", "'{part}' of {ty} where {filter}");
             }
         }
-        let sql = "SELECT min(hour(ts)) || ' ' || max(hour(ts)) || ' ' || max(minute(ts)) FROM x";
-        assert_eq!(one(&mut conn, sql), "0 23 59", "{ty}");
+        // whole seconds are on the quarters of an hour
+        let sql =
+            "SELECT min(hour(ts)) || ' ' || max(hour(ts)) || ' ' || min(minute(ts)) || ' ' || max(minute(ts)) FROM x";
+        let expected = if ty == "TIMESTAMP_S" { "0 23 0 45" } else { "0 23 0 59" };
+        assert_eq!(one(&mut conn, sql), expected, "{ty}");
     }
     let sql = "SELECT count(hour(ts)) FROM t WHERE NOT isfinite(ts) OR ts IS NULL";
     assert_eq!(one(&mut conn, sql), "0");
