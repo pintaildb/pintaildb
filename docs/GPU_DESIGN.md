@@ -1208,6 +1208,22 @@ shares a value:
 `-infinity`, less a timestamp after 1970 comes out just below 2^63 and would pass for a large value. Below 2^62 it cannot, for columns whose
 bounds are within 2^62 of 0; others are the CPU's.
 
-**Checks so far.** On the laptop clippy and the Metal tests pass: 17 queries of the SQL test run on the GPU and give the CPU's results, also after
-changes, with `infinity`, columns of NULLs only and no rows. The kernel tests fail if a raised high word keeps the old low one, and with a limit of
-2^63. Still to do: timings, the corpus, and the Vulkan tests on the box.
+Milliseconds with 8 threads, 30M rows of random timestamps over three years (medians of 6 runs in two rounds, 2026-12-22, load 3 to 6):
+
+| `min` and `max` | CPU | GPU | `auto` takes |
+|---|---|---|---|
+| no groups, a filter | 32 | 6 | GPU |
+| 5 groups | 32 | 10 | GPU |
+| 5 groups, rising timestamps | 30 | 8 | GPU |
+| 1,000 groups | 25 | 42 | CPU |
+| 1M groups | 130 | 60 | GPU |
+| 1M groups, `max` and a sum | 121 | 53 | GPU |
+| 1M groups, of dates (32 bits, for comparison) | 128 | 42 | GPU |
+| 5M groups by two columns | 192 | 70 | GPU |
+
+So the second read of the rows costs about 40% over a million groups, and the limits of `auto` stay as they are.
+
+**Checks.** Clippy is clean on the laptop and the box. The Metal tests pass, and the Vulkan tests on all three devices of the box. 17 queries of the
+SQL test of `min` and `max` must run on the GPU, and give the CPU's results. The kernel tests fail if a raised high word keeps the old low one, and
+with a limit of 2^63. The corpus with the GPU forced has 297 files that fail and 1 error, as many as before this phase. 31 of those pass with the GPU
+off: in each one statement fails, which looks at the plan (30) or at the rows scanned (1), and no query's result differs.

@@ -181,6 +181,8 @@
   values (`=`, `IN`, `LIKE` and others), booleans, enums and times. Groups can be by a part of the calendar or the clock:
   `date_trunc` from the year to the second, and `year`, `quarter`, `month`, weekday, `hour` and `minute`.
   Aggregates can have a `FILTER`, or a `CASE` in what they add up.
+  `min` and `max` of timestamps and other integers can be of any range up to 2^62: over 30 million timestamps they take 32 ms
+  without the GPU and 6 with it, by a million groups 130 and 60.
 - On Linux and Windows, `SET gpu = 'force'` runs the same aggregates on a GPU that shares memory with the processor, such
   as the one built into an AMD or Intel chip, through Vulkan (experimental; not yet run on Windows). The default stays the
   processor there.
