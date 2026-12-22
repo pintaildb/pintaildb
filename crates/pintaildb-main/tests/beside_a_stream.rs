@@ -149,28 +149,46 @@ fn a_stream_of_a_file_keeps_its_rows_past_checkpoints() {
 
 #[test]
 fn an_update_the_stream_does_not_see_keeps_checkpoints_away() {
-    let db = DatabaseInstance::new();
-    ClientContext::new(db.clone()).query(SETUP).unwrap();
-    let (mut first, mut rows) = (true, 0);
-    ClientContext::new(db.clone())
-        .query_stream("SELECT i FROM t", &mut |item| {
-            let StreamItem::Chunk(chunk) = item else { return Ok(()) };
-            rows += chunk.len();
-            if std::mem::take(&mut first) {
-                let mut other = ClientContext::new(db.clone());
-                other.query("UPDATE t SET i = i + 1")?;
-                // as in C++, which says the same beside an open result
-                let error = other.query("CHECKPOINT").unwrap_err().to_string();
-                assert!(
-                    error.contains("Cannot CHECKPOINT: there are other write transactions active"),
-                    "{error}"
-                );
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(rows, 200_000);
-    ClientContext::new(db).query("CHECKPOINT").unwrap();
+    let path = std::env::temp_dir().join(format!("update_beside_a_stream_{}.db", std::process::id()));
+    let remove = || {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db.wal"));
+    };
+    remove();
+    for db in [
+        DatabaseInstance::new(),
+        DatabaseInstance::open_file(&path, false).unwrap(),
+    ] {
+        ClientContext::new(db.clone()).query(SETUP).unwrap();
+        let (mut first, mut rows) = (true, 0);
+        ClientContext::new(db.clone())
+            .query_stream("SELECT i FROM t", &mut |item| {
+                let StreamItem::Chunk(chunk) = item else { return Ok(()) };
+                rows += chunk.len();
+                if std::mem::take(&mut first) {
+                    let mut other = ClientContext::new(db.clone());
+                    other.query("UPDATE t SET i = i + 1")?;
+                    // as in C++, which says the same beside an open result
+                    let error = other.query("CHECKPOINT").unwrap_err().to_string();
+                    assert!(
+                        error.contains("Cannot CHECKPOINT: there are other write transactions active"),
+                        "{error}"
+                    );
+                    // one that is refused is none that failed: the database goes on
+                    other.query("INSERT INTO d VALUES (1)")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rows, 200_000);
+        ClientContext::new(db.clone()).query("CHECKPOINT").unwrap();
+        assert_eq!(value(&db, "SELECT count(*) FROM d"), "101");
+    }
+    let db = DatabaseInstance::open_file(&path, false).unwrap();
+    assert_eq!(value(&db, "SELECT sum(i) FROM t"), "20000100000");
+    assert_eq!(value(&db, "SELECT count(*) FROM d"), "101");
+    drop(db);
+    remove();
 }
 
 #[test]
