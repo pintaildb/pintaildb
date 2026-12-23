@@ -734,9 +734,12 @@ fn commits_survive_kill_9() {
         }
         let db = Database::open(&file, true).unwrap_or_else(|error| panic!("round {round}: {error}"));
         let mut connection = db.connect().unwrap();
-        if connection.query("SELECT 1 FROM log LIMIT 0").is_err() {
-            // killed before the first table
-            assert_eq!(acknowledged, 0, "round {round}");
+        if ["log", "state"]
+            .iter()
+            .any(|table| connection.query(&format!("SELECT 1 FROM {table} LIMIT 0")).is_err())
+        {
+            // killed before it made both tables
+            assert_eq!(acknowledged, 0, "round {round}: a table is gone");
             continue;
         }
         let Some(state) = rows(&mut connection, "SELECT n FROM state")
