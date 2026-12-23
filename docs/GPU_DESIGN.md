@@ -1363,4 +1363,4 @@ A filter alone gains nothing on 8 threads, as the CPU's own ALP decoder is fast.
 **Checks.** A kernel test has 60 turns of random numbers in every stored form, with NaN, infinities, both zeros, subnormals and exceptions,
 and compares keys bit for bit. `gpu_compares_doubles_as_the_cpu` runs about 130 queries over ten columns, before and after changes to the
 table, and compares them with the CPU's results. All tests pass on Metal, and the corpus with the GPU forced has 297 files that fail and
-1 error, the same files as in §12.23. Main at 4f48c8eb is merged in.
+1 error, the same files as in §12.23 (baseline d4eea3f208d). Main at 4f48c8eb is merged in.
