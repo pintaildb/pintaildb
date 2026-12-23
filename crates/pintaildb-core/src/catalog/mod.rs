@@ -1902,9 +1902,16 @@ pub struct ViewCatalogEntry {
     pub column_comments: Vec<(String, String)>,
     /// `ViewSecurityType::SECURE_VIEW`: the optimizer pushes nothing into it
     pub secure: bool,
+    /// how long the text of `query` is, once something asked ([`Self::text_length`])
+    pub text_length: std::sync::OnceLock<usize>,
 }
 
 impl ViewCatalogEntry {
+    /// How long the text of its query is, for the stack that binding it takes ([`crate::stack::with_text`]).
+    pub fn text_length(&self) -> usize {
+        *self.text_length.get_or_init(|| self.query.to_string().len())
+    }
+
     /// Whether it reads the table or view `name` of `schema`.
     pub fn depends_on(&self, schema: &str, name: &str) -> bool {
         self.dependencies
@@ -2525,6 +2532,7 @@ impl SchemaCatalogEntry {
             comment: view.comment.clone(),
             column_comments: view.column_comments.clone(),
             secure: view.secure,
+            text_length: Default::default(),
         };
         tables.insert(key(new_name), TableOrView::View(Arc::new(view)));
         drop(tables);
@@ -2607,6 +2615,7 @@ impl SchemaCatalogEntry {
                 comment: None,
                 column_comments: Vec::new(),
                 secure,
+                text_length: Default::default(),
             };
             tables.insert(key(name), TableOrView::View(Arc::new(view)));
         }

@@ -2735,6 +2735,9 @@ pub struct ClientContext {
     )>,
     /// EXPLAIN ANALYZE asks the statement it runs to keep the tree of its plan, with what each operator did
     capture_analyzed: bool,
+    /// the most levels a plan of the statement EXPLAIN shows has, to make room for on the stack
+    /// ([`stack::with_levels`])
+    plan_levels: usize,
     analyzed: Option<explain::ExplainNode>,
     /// the workers that the fragments of this connection's queries run on (`docs/DISTRIBUTED.md` §7); none runs
     /// them in this connection's process
@@ -2958,8 +2961,8 @@ fn statement_type_name(statement: &Statement) -> &'static str {
 #[derive(Debug)]
 pub struct PreparedStatementData {
     statement: Statement,
-    /// how many levels to make room for on the stack to run it ([`stack::with_levels`])
-    levels: usize,
+    /// how long the text of the statement is, to make room for on the stack to run it ([`stack::with_text`])
+    text_length: usize,
     /// the parameters, lowercase, in order of appearance
     parameters: Vec<String>,
     /// the type of each parameter that binding found (`value_map` with `TryGetType`), by name; one that has no
@@ -3087,6 +3090,7 @@ impl ClientContext {
             analyzed_profile: None,
             trigger_tables: Vec::new(),
             capture_analyzed: false,
+            plan_levels: 0,
             workers,
             analyzed: None,
         };
@@ -4364,8 +4368,8 @@ impl ClientContext {
 
     /// Runs `work` with room on the stack for the syntax tree of `sql`, which it makes and drops.
     fn with_room_for<R>(&mut self, sql: &str, work: impl FnOnce(&mut Self) -> R) -> R {
-        let levels = stack::levels_of_text(sql, self.parser_options().max_expression_depth);
-        stack::with_levels(levels, || work(self))
+        let max_depth = self.parser_options().max_expression_depth;
+        stack::with_text(sql.len(), max_depth, || work(self))
     }
 
     /// `ClientContext::ProcessError`: the error as JSON with `errors_as_json`, or else with the line it is at.
@@ -4794,7 +4798,6 @@ impl ClientContext {
             return Err(error);
         }
         let text = statement.to_string();
-        let levels = stack::levels_of_text(&text, self.parser_options().max_expression_depth);
         let declared = parameter_names(&text);
         // `BindingMode::PREPARE`: parameters bind as `BoundParameterExpression`s, which take the types their uses
         // give them
@@ -4887,7 +4890,7 @@ impl ClientContext {
         }
         Ok(Arc::new(PreparedStatementData {
             statement,
-            levels,
+            text_length: text.len(),
             parameters: seen,
             parameter_types,
             result_types,
@@ -5081,8 +5084,11 @@ impl ClientContext {
         self.last_profile = None;
         let profiler = profiled.map(|_| Arc::new(pintaildb_core::execution::profiler::OperatorProfiler::default()));
         self.arm_result_request(&prepared.statement);
+        let max_depth = self.parser_options().max_expression_depth;
         let result = pintaildb_core::execution::profiler::with_profiler(profiler.clone(), || {
-            stack::with_levels(prepared.levels, || self.run_statement(&prepared.statement))
+            stack::with_text(prepared.text_length, max_depth, || {
+                self.run_statement(&prepared.statement)
+            })
         });
         self.result_target = None;
         self.prepared_collation = collation;
@@ -7404,12 +7410,6 @@ impl ClientContext {
     /// The SQL of the optimized plan of `statement` (`LogicalPlanSQLExporter::Export`), or `None` for a
     /// plan without one when `allow_unsupported`.
     fn export_sql(&mut self, statement: &Statement, allow_unsupported: bool) -> Result<Option<String>> {
-        stack::with_levels(stack::MAX_LEVELS, || {
-            self.export_sql_inner(statement, allow_unsupported)
-        })
-    }
-
-    fn export_sql_inner(&mut self, statement: &Statement, allow_unsupported: bool) -> Result<Option<String>> {
         if let Some((database, routed)) = self.route_to_database(statement)? {
             let previous = std::mem::replace(&mut self.db, database);
             let result = self.export_sql(&routed, allow_unsupported);
@@ -7436,6 +7436,19 @@ impl ClientContext {
             _ => statement,
         };
         let bound = binder.bind(bind_target)?;
+        stack::with_levels(binder.levels_below(), || {
+            self.export_bound(statement, bound, &catalog, allow_unsupported)
+        })
+    }
+
+    /// The SQL of what `statement` bound to, once it is optimized.
+    fn export_bound(
+        &self,
+        statement: &Statement,
+        bound: pintaildb_core::planner::binder::BoundStatement,
+        catalog: &Arc<pintaildb_core::catalog::Catalog>,
+        allow_unsupported: bool,
+    ) -> Result<Option<String>> {
         let modifies = !matches!(statement, Statement::Select(_));
         let options = OptimizerOptions {
             delete_keeps_columns: true,
@@ -7614,6 +7627,17 @@ impl ClientContext {
             }
             Err(error) => return Err(error),
         };
+        let levels = binder.levels_below();
+        self.plan_levels = self.plan_levels.max(levels);
+        stack::with_levels(levels, || self.explain_bound(bound, analyze))
+    }
+
+    /// [`Self::explain_trees`] of what a statement bound to.
+    fn explain_bound(
+        &mut self,
+        bound: pintaildb_core::planner::binder::BoundStatement,
+        analyze: bool,
+    ) -> Result<([explain::ExplainNode; 3], Vec<String>, Vec<LogicalType>)> {
         let (names, types) = (bound.names.clone(), bound.types.clone());
         let logical = explain::logical_tree(&bound.plan, None, false);
         let mut plan = optimize(bound.plan, self.optimizer_options());
@@ -7660,18 +7684,6 @@ impl ClientContext {
         explain_type: ExplainType,
         format: &str,
     ) -> Result<MaterializedQueryResult> {
-        // the plan, its trees and what draws them recurse for each level, and how many there are shows only on the way
-        stack::with_levels(stack::MAX_LEVELS, || {
-            self.explain_inner(statement, explain_type, format)
-        })
-    }
-
-    fn explain_inner(
-        &mut self,
-        statement: &Statement,
-        explain_type: ExplainType,
-        format: &str,
-    ) -> Result<MaterializedQueryResult> {
         if explain_type == ExplainType::Sql {
             return self.explain_sql(statement);
         }
@@ -7682,12 +7694,13 @@ impl ClientContext {
             .replace(['\'', ' '], "")
             .contains("operator_casing=upper");
         let analyze = explain_type == ExplainType::Analyze;
+        self.plan_levels = 0;
         // a query that runs keeps the plan it ran, so that it is planned, and its files are opened, once
         let mut planned = match statement {
             Statement::Select(_) if analyze && dml_cte::split(statement).is_none() => None,
             _ => Some(self.explain_trees(statement, analyze)?.0),
         };
-        let physical = if explain_type == ExplainType::Analyze {
+        let rows = if analyze {
             // what the joins gave the scans is known once the statement ran
             pintaildb_core::execution::join_filter::start_recording();
             self.capture_analyzed = true;
@@ -7697,7 +7710,7 @@ impl ClientContext {
             let recorded = pintaildb_core::execution::join_filter::take_recorded();
             ran?;
             // the plan that ran, where the statement planned one; else the one planned to show
-            let mut physical = match (self.analyzed.take(), planned.take()) {
+            let physical = match (self.analyzed.take(), planned.take()) {
                 (Some(analyzed), _) => analyzed,
                 (None, Some([_, _, physical])) => physical,
                 (None, None) => {
@@ -7705,57 +7718,13 @@ impl ClientContext {
                     physical
                 }
             };
-            explain::add_dynamic_filters(&mut physical, &mut recorded.into_iter());
-            // without a FORMAT of its own, EXPLAIN ANALYZE prints the profile as `enable_profiling` would
-            let profiling = self.setting_text("enable_profiling").to_ascii_lowercase();
-            let shown = if format == "default"
-                && matches!(
-                    profiling.as_str(),
-                    "json" | "html" | "graphviz" | "mermaid" | "yaml" | "compact"
-                ) {
-                profiling
-            } else {
-                format.to_ascii_lowercase()
-            };
-            match self.analyzed_profile.take() {
-                // `EXPLAIN (ANALYZE, FORMAT JSON)`: the profile of the run, as `QueryProfiler::ToJSON` gives it
-                Some((root, profiler, time)) if shown == "json" => {
-                    let sql = self.current_query.clone();
-                    self.profile_json(&sql, time, &profiler, Vec::new(), root)
-                }
-                // the other formats render the profiling tree (`RenderProfilingNodeTree`)
-                Some((root, _, time))
-                    if matches!(shown.as_str(), "html" | "graphviz" | "mermaid" | "yaml" | "compact") =>
-                {
-                    let tree = explain::profile_tree(root);
-                    let sql = self.current_query.clone();
-                    explain::render_with_query(&tree, &shown, upper, Some((time, sql.as_str())))
-                }
-                Some(..) if shown == "no_output" => String::new(),
-                // the text profile: the summary box, then the tree (`RenderQueryTree`)
-                Some((_, _, time)) => {
-                    self.state_profile() + &explain::summary_box(time) + &explain::render(&physical, format, upper)
-                }
-                None => explain::render(&physical, format, upper),
-            }
+            // drawing a plan and dropping it recurses for each level
+            stack::with_levels(self.plan_levels, || {
+                vec![("analyzed_plan", self.draw_analyzed(physical, recorded, format, upper))]
+            })
         } else {
-            String::new()
-        };
-        let rows: Vec<(&str, String)> = if analyze {
-            vec![("analyzed_plan", physical)]
-        } else {
-            let [logical, logical_optimized, physical] = planned
-                .expect("only what is analyzed is planned later")
-                .map(|tree| explain::render(&tree, format, upper));
-            match self.setting_text("explain_output").to_uppercase().as_str() {
-                "ALL" => vec![
-                    ("logical_plan", logical),
-                    ("logical_opt", logical_optimized),
-                    ("physical_plan", physical),
-                ],
-                "OPTIMIZED_ONLY" => vec![("logical_opt", logical_optimized)],
-                _ => vec![("physical_plan", physical)],
-            }
+            let trees = planned.expect("only what is analyzed is planned later");
+            stack::with_levels(self.plan_levels, || self.draw_plans(trees, format, upper))
         };
         let names = vec!["explain_key".to_string(), "explain_value".to_string()];
         let types = vec![LogicalType::VARCHAR, LogicalType::VARCHAR];
@@ -7771,6 +7740,61 @@ impl ClientContext {
             types,
             collection: collection.into(),
         })
+    }
+
+    /// The plan EXPLAIN ANALYZE ran, with the filters that joins gave its scans, as `format` has it.
+    fn draw_analyzed(
+        &mut self,
+        mut physical: explain::ExplainNode,
+        recorded: Vec<Option<String>>,
+        format: &str,
+        upper: bool,
+    ) -> String {
+        explain::add_dynamic_filters(&mut physical, &mut recorded.into_iter());
+        // without a FORMAT of its own, EXPLAIN ANALYZE prints the profile as `enable_profiling` would
+        let profiling = self.setting_text("enable_profiling").to_ascii_lowercase();
+        let shown = if format == "default"
+            && matches!(
+                profiling.as_str(),
+                "json" | "html" | "graphviz" | "mermaid" | "yaml" | "compact"
+            ) {
+            profiling
+        } else {
+            format.to_ascii_lowercase()
+        };
+        match self.analyzed_profile.take() {
+            // `EXPLAIN (ANALYZE, FORMAT JSON)`: the profile of the run, as `QueryProfiler::ToJSON` gives it
+            Some((root, profiler, time)) if shown == "json" => {
+                let sql = self.current_query.clone();
+                self.profile_json(&sql, time, &profiler, Vec::new(), root)
+            }
+            // the other formats render the profiling tree (`RenderProfilingNodeTree`)
+            Some((root, _, time)) if matches!(shown.as_str(), "html" | "graphviz" | "mermaid" | "yaml" | "compact") => {
+                let tree = explain::profile_tree(root);
+                let sql = self.current_query.clone();
+                explain::render_with_query(&tree, &shown, upper, Some((time, sql.as_str())))
+            }
+            Some(..) if shown == "no_output" => String::new(),
+            // the text profile: the summary box, then the tree (`RenderQueryTree`)
+            Some((_, _, time)) => {
+                self.state_profile() + &explain::summary_box(time) + &explain::render(&physical, format, upper)
+            }
+            None => explain::render(&physical, format, upper),
+        }
+    }
+
+    /// The plans that `explain_output` asks for, of the logical, the optimized and the physical one.
+    fn draw_plans(&self, trees: [explain::ExplainNode; 3], format: &str, upper: bool) -> Vec<(&'static str, String)> {
+        let [logical, logical_optimized, physical] = trees.map(|tree| explain::render(&tree, format, upper));
+        match self.setting_text("explain_output").to_uppercase().as_str() {
+            "ALL" => vec![
+                ("logical_plan", logical),
+                ("logical_opt", logical_optimized),
+                ("physical_plan", physical),
+            ],
+            "OPTIMIZED_ONLY" => vec![("logical_opt", logical_optimized)],
+            _ => vec![("physical_plan", physical)],
+        }
     }
 
     /// `CheckpointFunction`. In memory there is nothing to write, so only its errors are left.
@@ -8849,8 +8873,10 @@ impl ClientContext {
         binder.parameters = self.parameters.clone();
         binder.session = Some(self.session_values());
         let bound = binder.bind(statement)?;
+        let levels = binder.levels_below();
+        self.plan_levels = self.plan_levels.max(levels);
         // all that is left recurses over the plan: optimizing it, planning and running it, and dropping it
-        stack::with_levels(binder.levels_below(), || self.run_bound(statement, bound, profiling))
+        stack::with_levels(levels, || self.run_bound(statement, bound, profiling))
     }
 
     /// Optimizes, plans and runs what `statement` bound to.

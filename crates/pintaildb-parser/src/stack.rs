@@ -10,18 +10,17 @@ const LEFT: usize = if cfg!(debug_assertions) { 4 << 20 } else { 1 << 20 };
 /// What [`ensure`] adds when less is left.
 const SEGMENT: usize = if cfg!(debug_assertions) { 64 << 20 } else { 16 << 20 };
 
-/// The stack a level of nesting takes at most, in the passes that recurse over a whole plan.
+/// The stack a level of nesting takes at most, in the passes that recurse over a whole plan. A release build took 33 KiB
+/// for a subquery in FROM, which the binder counts as three levels, and 74 KiB for one with an operator for each clause
+/// a SELECT can have.
 const PER_LEVEL: usize = if cfg!(debug_assertions) { 512 << 10 } else { 64 << 10 };
+
+/// The stack that a character of a statement can take in what recurses over its syntax tree alone: copying, comparing
+/// or dropping it. A release build took 1.4 KiB for a level of the tree, which is written in two characters or more.
+const PER_CHARACTER: usize = if cfg!(debug_assertions) { 16 << 10 } else { 1 << 10 };
 
 /// The most levels a query can nest: what [`with_levels`] makes room for.
 pub const MAX_LEVELS: usize = 10_000;
-
-/// How many levels to make room for ([`with_levels`]) for what recurses over the syntax tree of `sql` alone: copying,
-/// comparing or dropping it takes a small part of what a level of a plan does, so one is enough for 16 characters. No
-/// more than `max_expression_depth` nest, which queries and the expressions in them count apart.
-pub fn levels_of_text(sql: &str, max_expression_depth: usize) -> usize {
-    (sql.len() / 16).min(max_expression_depth.saturating_mul(2))
-}
 
 /// Runs `work`, on a new part of stack if little is left. For the functions that recurse.
 #[inline]
@@ -31,9 +30,22 @@ pub fn ensure<R>(work: impl FnOnce() -> R) -> R {
 
 /// Runs `work`, which recurses over something that nests `levels` deep, with room for all of them.
 pub fn with_levels<R>(levels: usize, work: impl FnOnce() -> R) -> R {
-    let needed = LEFT + levels.min(MAX_LEVELS) * PER_LEVEL;
+    with_room(levels.min(MAX_LEVELS) * PER_LEVEL, work)
+}
+
+/// Runs `work`, which recurses over the syntax tree of a statement of `length` characters, with room for it. The parser
+/// lets no more than `max_expression_depth` levels nest.
+pub fn with_text<R>(length: usize, max_expression_depth: usize, work: impl FnOnce() -> R) -> R {
+    let characters = length.min(max_expression_depth.saturating_mul(4));
+    with_room(
+        characters.saturating_mul(PER_CHARACTER).min(MAX_LEVELS * PER_LEVEL),
+        work,
+    )
+}
+
+fn with_room<R>(room: usize, work: impl FnOnce() -> R) -> R {
     // the system gives the memory of a stack as it is used, so a large one costs little
-    stacker::maybe_grow(needed, needed + SEGMENT, work)
+    stacker::maybe_grow(LEFT + room, LEFT + room + SEGMENT, work)
 }
 
 #[cfg(test)]

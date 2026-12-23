@@ -92,6 +92,56 @@ fn subqueries_in_from() {
     });
 }
 
+/// An operator for each clause of a SELECT, at each level.
+#[test]
+fn subqueries_with_many_operators() {
+    on_a_small_stack(|connection| {
+        let sql = nest(
+            200,
+            "SELECT DISTINCT max(a) + 1 AS a FROM (",
+            "SELECT i AS a FROM range(3) r(i)",
+            ") t WHERE a >= 0 GROUP BY a % 7 HAVING count(*) > 0 QUALIFY row_number() OVER (ORDER BY max(a)) < 9 \
+             ORDER BY 1 LIMIT 5",
+        );
+        let count = format!("SELECT count(*) > 0 FROM ({sql})");
+        assert_eq!(value(connection, &count), "true");
+    });
+}
+
+/// Levels written in few characters, as the room for what goes over a syntax tree comes from the length of the text: in
+/// a query, prepared, and in a view, which a short query reads.
+#[test]
+fn levels_of_few_characters() {
+    on_a_small_stack(|connection| {
+        for (depth, before, inner, after, of_value) in [
+            (DEEP_EXPRESSION, "(", "1", ")", "a"),
+            (DEEP_EXPRESSION, "[", "1", "]", "len(a)"),
+            // two levels each
+            (DEEP_EXPRESSION * 4 / 9, "-(", "1", ")", "abs(a)"),
+            (DEEP_EXPRESSION, "- ", "1", "", "abs(a)"),
+            (DEEP_EXPRESSION, "NOT ", "a", "", "a IS NOT NULL"),
+            (DEEP_EXPRESSION, "", "1", "+1", "a > 0"),
+        ] {
+            let expression = nest(depth, before, inner, after);
+            let sql = format!("SELECT {of_value} FROM (SELECT {expression} AS a FROM (SELECT true AS a))");
+            let expected = if of_value.contains("NULL") || of_value.contains('>') {
+                "true"
+            } else {
+                "1"
+            };
+            assert_eq!(value(connection, &sql), expected, "{before}{after}");
+            connection.query(&format!("PREPARE deep AS {sql}")).unwrap();
+            assert_eq!(value(connection, "EXECUTE deep"), expected, "{before}{after}");
+            connection.query("DEALLOCATE deep").unwrap();
+            connection.query(&format!("CREATE VIEW deep AS {sql}")).unwrap();
+            assert_eq!(value(connection, "SELECT * FROM deep"), expected, "{before}{after}");
+            connection.query("ALTER VIEW deep RENAME TO renamed").unwrap();
+            assert_eq!(value(connection, "SELECT * FROM renamed"), expected, "{before}{after}");
+            connection.query("DROP VIEW renamed").unwrap();
+        }
+    });
+}
+
 #[test]
 fn scalar_subqueries_in_each_other() {
     on_a_small_stack(|connection| {

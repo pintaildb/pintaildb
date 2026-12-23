@@ -1584,7 +1584,10 @@ impl<'a> Binder<'a> {
             )));
         }
         self.query_depth += 1;
+        // two levels, as a query can become an operator for each of its clauses
+        self.levels += 1;
         let result = self.nested(bind);
+        self.levels -= 1;
         self.query_depth -= 1;
         result
     }

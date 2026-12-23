@@ -3754,9 +3754,9 @@ impl Binder<'_> {
         binder.outer_contexts.clear();
         binder.bound_views.push(view.clone());
         binder.search_schema = Some(view.schema.clone());
-        // how deep the query of a view nests is not known here: what a query can
-        let levels = self.options.parser.max_expression_depth;
-        let mut bound = stack::with_levels(levels, || binder.bind_select_statement(&view.query))?;
+        let mut bound = stack::with_text(view.text_length(), self.options.parser.max_expression_depth, || {
+            binder.bind_select_statement(&view.query)
+        })?;
         self.next_table_index = binder.next_table_index;
         if view.secure {
             // the boundary that keeps the optimizer out of the view
