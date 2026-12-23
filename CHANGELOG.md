@@ -5,11 +5,18 @@
 ### Fixes
 
 - A process that is killed, or a power cut, in the middle of a checkpoint no longer can leave a database file that doesn't open
-  ("computed checksum ... does not match stored checksum"). Such a file now opens with everything that was committed.
+  ("computed checksum ... does not match stored checksum"). Such a file now opens with everything that was committed. A
+  file that an earlier version left damaged still does not open
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
 - After a crash, opening a database whose log has a large insert behind smaller ones could write over the rows of that insert:
-  a second crash during that opening then lost them, or gave an error.
+  a second crash during that opening then lost them, or gave an error
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
 - A power cut right after a large `INSERT`, `COPY` or `CREATE TABLE AS` was confirmed could lose its rows or leave a file with
-  damaged blocks. Such a commit now waits until its rows are on the disk.
+  damaged blocks. Such a commit now waits until its rows are on the disk
+  ([#52](https://github.com/pintaildb/pintaildb/pull/52)).
+- A filter such as `kind = 3 OR text::INTEGER = 4`, whose first part keeps the cast away from texts that are no numbers, no longer
+  gives a conversion error. It did when every part was `= constant`
+  ([#48](https://github.com/pintaildb/pintaildb/pull/48)).
 
 ### Performance
 
