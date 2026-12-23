@@ -1,5 +1,13 @@
 # PintailDB Server
 
+**[Website](https://pintaildb.github.io/pintaildb/)** |
+**[GitHub](https://github.com/pintaildb/pintaildb)** |
+**[crates.io](https://crates.io/crates/pintaildb)** |
+**[PyPI](https://pypi.org/project/pintaildb/)** |
+**[Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server)** |
+**[Rust API docs](https://docs.rs/pintaildb)** |
+**[Release notes](https://pintaildb.github.io/pintaildb/more/release-notes.html)**
+
 PintailDB is a fast analytical SQL database written in Rust. This image runs it as a server: connect with `psql`, any
 Postgres driver or a BI tool, or write SQL in the notebook in your browser.
 
