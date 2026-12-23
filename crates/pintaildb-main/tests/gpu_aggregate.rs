@@ -1030,12 +1030,24 @@ fn gpu_groups_by_the_calendar() {
     let mut context = ClientContext::new(DatabaseInstance::open_file(&path, false).unwrap());
     let mut queries: Vec<String> = Vec::new();
     for column in ["d", "nd", "ts", "nts"] {
-        for part in ["year", "quarter", "month", "week", "day"] {
+        for part in ["decade", "year", "quarter", "month", "week", "day"] {
             queries.push(format!(
                 "SELECT date_trunc('{part}', {column}) AS k, sum(v), count(*) FROM t GROUP BY k"
             ));
         }
-        for part in ["year", "quarter", "month", "dayofweek", "isodow"] {
+        for part in [
+            "decade",
+            "year",
+            "quarter",
+            "month",
+            "dayofweek",
+            "isodow",
+            "day",
+            "dayofyear",
+            "week",
+            "yearweek",
+            "isoyear",
+        ] {
             queries.push(format!(
                 "SELECT {part}({column}) AS k, sum(v), count(*) FROM t GROUP BY k"
             ));
@@ -1063,7 +1075,17 @@ fn gpu_groups_by_the_calendar() {
             "SELECT date_trunc('month', every) AS k, sum(v), count(*) FROM t GROUP BY k",
             "SELECT year(every) AS k, sum(v), count(*) FROM t GROUP BY k",
             "SELECT month(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT day(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT dayofyear(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT week(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT yearweek(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT isoyear(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT decade(every) AS k, sum(v), count(*) FROM t GROUP BY k",
+            "SELECT date_trunc('decade', every) AS k, sum(v), count(*) FROM t GROUP BY k",
             "SELECT year(d) AS y, month(d) AS m, sum(v), avg(v) FROM t GROUP BY y, m",
+            "SELECT day(d) AS h, dayofyear(d) AS y, sum(v) FROM t GROUP BY h, y",
+            "SELECT decade(d) AS h, weekofyear(d) AS w, date_trunc('decade', d) AS c, sum(v) FROM t GROUP BY ALL",
+            "SELECT extract(day FROM ts) AS a, date_part('week', nd) AS w, sum(v) FROM t WHERE b GROUP BY a, w",
             "SELECT extract(year FROM d) AS y, date_part('quarter', ts) AS q, b, min(v), max(v) FROM t WHERE v > -900 GROUP BY ALL",
             "SELECT weekday(ts) AS w, hour(ts) AS h, sum(v) FILTER (WHERE b) FROM t GROUP BY w, h",
             "SELECT date_trunc('month', nd) AS a, year(nts) AS y, count(*) FROM t GROUP BY a, y",
@@ -1084,8 +1106,10 @@ fn gpu_groups_by_the_calendar() {
             "SELECT date_trunc('month', tz) AS y, sum(v) FROM t GROUP BY y",
             "SELECT hour(tm) AS h, sum(v) FROM t GROUP BY h",
             "SELECT hour(d) AS h, date_trunc('hour', d) AS t, sum(v) FROM t GROUP BY h, t",
-            "SELECT day(d) AS h, dayofyear(d) AS y, sum(v) FROM t GROUP BY h, y",
-            "SELECT decade(d) AS h, week(d) AS w, date_trunc('decade', d) AS c, sum(v) FROM t GROUP BY ALL",
+            "SELECT day(old) AS y, sum(v) FROM t GROUP BY y",
+            "SELECT week(endless) AS y, dayofyear(old) AS o, sum(v) FROM t GROUP BY y, o",
+            "SELECT week(tz) AS y, sum(v) FROM t GROUP BY y",
+            "SELECT century(d) AS c, sum(v) FROM t GROUP BY c",
             "SELECT date_trunc('hour', ts)::DATE AS h, sum(v) FROM t GROUP BY h",
             "SELECT year(d) + 1 AS y, sum(v) FROM t GROUP BY y",
         ]

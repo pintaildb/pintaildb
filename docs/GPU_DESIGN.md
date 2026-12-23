@@ -1087,7 +1087,7 @@ Main has since given dates a typed kernel too: about 240 ms by month and 170 by 
 and in files that read from the internet, which did not answer in time.
 On the box clippy is clean and the GPU tests pass on all three devices; nothing was timed there.
 
-**Left:** `day`, `dayofyear`, `week` and `decade`, and conditions on parts that the optimizer does not turn into ranges.
+**Left:** ~~`day`, `dayofyear`, `week` and `decade`~~ (done in §12.23), and conditions on parts that the optimizer does not turn into ranges.
 
 ### 12.17 With main's faster CPU code (2026-12-20)
 
@@ -1292,3 +1292,31 @@ threads, 3367 and 3249 with 2 (load 11 to 33, so only large differences would co
 writers, and the Vulkan tests on all three devices pass. The corpus with the GPU forced fails in the same files as in §12.20. Four more ran out of
 time, as one of the four addresses of GitHub's file server did not answer from the laptop: through a proxy that skips it, three of them pass, and
 `parquet_long_string_stats` fails as before, also with the GPU off.
+
+### 12.23 Groups by day, week and decade (2026-12-23)
+
+More parts of a `DATE` or `TIMESTAMP` column, as in §12.16: `day`, `dayofyear`, `week`, `yearweek`, `isoyear` and `decade`, also through
+`extract` and `date_part`, and `date_trunc` to the decade.
+
+**Two new ops,** `DayOfMonth` and `DayOfYear`, use the years that start in March which `Month` already computes. An ISO week needs none of its
+own: it is the week of its Thursday, so it comes from that day's place in its year, and the ISO year is that day's year. A decade is 120 months.
+`day`, `dayofyear` and `week` start over again, so they have 31, 366 and 53 groups whatever the column's range.
+
+**The CPU keeps** what §12.16 says, and centuries and millennia.
+
+Milliseconds on an M1 Pro with 8 threads, medians of 5 runs over a table of 30M rows, `sum` and `count` by the part (load 5 to 8, so
+small differences do not count). The results are the same, and `auto` takes the GPU for all of them:
+
+| Part | CPU, `DATE` | GPU | CPU / GPU | CPU, `TIMESTAMP` | GPU | CPU / GPU |
+|---|---|---|---|---|---|---|
+| `day` | 75 | 7 | 10.7 | 52 | 9 | 5.8 |
+| `dayofyear` | 44 | 12 | 3.7 | 64 | 14 | 4.6 |
+| `week` | 70 | 7 | 10.0 | 85 | 11 | 7.7 |
+| `yearweek` | 68 | 16 | 4.2 | 81 | 19 | 4.3 |
+| `isoyear` | 67 | 8 | 8.4 | | | |
+| `decade` | 50 | 8 | 6.2 | | | |
+
+**Checks.** A unit test compares the ops with the CPU's calendar for every day of the years 1 to 9999, and a kernel test runs them on the GPU.
+`gpu_groups_by_the_calendar` has the new parts of columns with and without NULLs, before and after changes to the table. All GPU tests pass on
+Metal and on Vulkan with the three devices of the box, clippy is clean on both machines, and main at f74256eb is merged in. The
+corpus with the GPU forced has 297 files that fail and 1 error, as in §12.19, and no new ones.

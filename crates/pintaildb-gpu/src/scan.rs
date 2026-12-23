@@ -422,6 +422,8 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                 format!("divided({of}, k[{}], k[{}])", *constants - 2, *constants - 1)
             }
             Op::Month => format!("month_of({})", stack.pop().ok_or("an op without operands")?),
+            Op::DayOfMonth => format!("day_of_month({})", stack.pop().ok_or("an op without operands")?),
+            Op::DayOfYear => format!("day_of_year({})", stack.pop().ok_or("an op without operands")?),
             Op::Select => {
                 let mut pop = || stack.pop().ok_or("an op without operands");
                 let (chosen, then, otherwise) = (pop()?, pop()?, pop()?);
@@ -443,7 +445,15 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Ne => format!("ulong({a} != {b})"),
                     Op::And => format!("ulong(({a} != 0) & ({b} != 0))"),
                     Op::Or => format!("ulong(({a} != 0) | ({b} != 0))"),
-                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) | Op::Month | Op::Select => {
+                    Op::Column(_)
+                    | Op::Constant(_)
+                    | Op::Neg
+                    | Op::Not
+                    | Op::DivBy(_)
+                    | Op::Month
+                    | Op::DayOfMonth
+                    | Op::DayOfYear
+                    | Op::Select => {
                         unreachable!("handled above")
                     }
                 }
@@ -466,12 +476,25 @@ static inline ulong divided(ulong x, ulong by, ulong inverse) {
     ulong sign = as_type<ulong>(as_type<long>(x) >> 63), n = x ^ sign, q = mulhi(n, inverse);
     return (q + ulong(n - q * by >= by)) ^ sign;
 }
-// as `query::month_of`
-static inline ulong month_of(ulong days) {
+// as `query::from_march` and what uses it
+static inline uint2 from_march(ulong days) {
     uint z = uint(days) + 719468, era = z / 146097, day = z - era * 146097;
     uint year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
     uint of_year = day - (365 * year + year / 4 - year / 100);
-    return ulong((era * 400 + year) * 12 + (5 * of_year + 2) / 153 + 2);
+    return uint2(era * 400 + year, of_year);
+}
+static inline ulong month_of(ulong days) {
+    uint2 at = from_march(days);
+    return ulong(at.x * 12 + (5 * at.y + 2) / 153 + 2);
+}
+static inline ulong day_of_month(ulong days) {
+    uint of_year = from_march(days).y;
+    return ulong(of_year - (153 * ((5 * of_year + 2) / 153) + 2) / 5 + 1);
+}
+static inline ulong day_of_year(ulong days) {
+    uint2 at = from_march(days);
+    bool leap = at.x % 4 == 0 && (at.x % 100 != 0 || at.x % 400 == 0);
+    return ulong(at.y >= 306 ? at.y - 305 : at.y + 60 + uint(leap));
 }
 static inline ulong narrow(Tile t, uint i) {
     uint at = t.first + i * t.bits, shift = at & 31;

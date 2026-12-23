@@ -797,13 +797,14 @@ fn select_takes_one_of_two() {
     }
 }
 
-/// The month of a day, over the whole calendar and beyond, as the CPU computes it.
+/// The month of a day, and which day of its month and year it is, over the whole calendar and beyond, as the CPU computes
+/// them.
 #[test]
 fn months_of_days() {
     let Some(gpu) = Gpu::get() else { return };
     let scanner = gpu.scanner();
     let mut random = Random(0xCA1E_DA12);
-    use Op::{Column, Constant, DivBy, Month, Mul};
+    use Op::{Column, Constant, DayOfMonth, DayOfYear, DivBy, Month, Mul};
     for (base, bits) in [(-719_162i64, 22), (0, 15), (-40_000, 17), (i64::from(i32::MIN), 32)] {
         let mut batch = Batch::new(1);
         let mask = (1u64 << bits) - 1;
@@ -827,6 +828,8 @@ fn months_of_days() {
                 // a sum that differs if two rows have each other's months
                 Program(vec![Column(0), Month, Column(0), Mul]),
                 Program(vec![Column(0), Month, DivBy(12), Column(0), Mul, Constant(1), Mul]),
+                Program(vec![Column(0), DayOfMonth, Column(0), Mul]),
+                Program(vec![Column(0), DayOfYear, Column(0), Mul]),
             ],
             largest: Vec::new(),
         };

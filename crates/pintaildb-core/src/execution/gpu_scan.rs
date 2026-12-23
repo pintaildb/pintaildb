@@ -928,8 +928,13 @@ struct OfTime<'a> {
     shown: Shown,
 }
 
-/// The days of the years 1 to 9999, which [`Op::Month`] takes.
+/// The days of the years 1 to 9999, which [`Op::Month`] and its like take.
 const CALENDAR_DAYS: std::ops::RangeInclusive<i64> = -719_162..=2_932_896;
+
+/// Whether `op` takes a day of the calendar.
+fn of_calendar(op: &Op) -> bool {
+    matches!(op, Op::Month | Op::DayOfMonth | Op::DayOfYear)
+}
 
 /// `expr` as [`OfTime`], if it is a part of a `DATE` or `TIMESTAMP` column whose bounds `statistics` know: `date_trunc`
 /// down to the second, a cast to `DATE` of that or of the column, or a function such as `year` or `hour`.
@@ -963,6 +968,12 @@ fn of_time<'a>(expr: &'a BoundExpr, statistics: Option<&[ColumnStatistics]>) -> 
                     "month" => DatePart::Month,
                     "dayofweek" | "weekday" => DatePart::Dow,
                     "isodow" => DatePart::IsoDow,
+                    "day" | "dayofmonth" => DatePart::Day,
+                    "dayofyear" => DatePart::Doy,
+                    "week" | "weekofyear" => DatePart::Week,
+                    "yearweek" => DatePart::YearWeek,
+                    "isoyear" => DatePart::IsoYear,
+                    "decade" => DatePart::Decade,
                     "hour" => DatePart::Hour,
                     "minute" => DatePart::Minute,
                     _ => return None,
@@ -1020,6 +1031,7 @@ fn of_time<'a>(expr: &'a BoundExpr, statistics: Option<&[ColumnStatistics]>) -> 
             (ops, Shown::Months { months: size, unit }, None)
         };
         match part {
+            DatePart::Decade => calendar(120),
             DatePart::Year => calendar(12),
             DatePart::Quarter => calendar(3),
             DatePart::Month => calendar(1),
@@ -1040,7 +1052,23 @@ fn of_time<'a>(expr: &'a BoundExpr, statistics: Option<&[ColumnStatistics]>) -> 
         }
     } else {
         let of_clock = |every: i64| (!is_date).then(|| [&column[..], &by(every)].concat());
+        // an ISO week is the one of its Thursday, and the year's first is that of its first Thursday
+        let thursday = [&plus(&days, 3)[..], &[Op::DivBy(7), Op::Constant(7), Op::Mul]].concat();
+        let iso_year = [&thursday[..], &[Op::Month, Op::DivBy(12)]].concat();
+        let week = plus(
+            &[&plus(&[&thursday[..], &[Op::DayOfYear]].concat(), -1)[..], &by(7)].concat(),
+            1,
+        );
         let (ops, starts_over) = match part {
+            DatePart::Decade => ([&months[..], &by(120)].concat(), None),
+            DatePart::IsoYear => (iso_year, None),
+            DatePart::YearWeek => {
+                let hundreds = [&iso_year[..], &[Op::Constant(100), Op::Mul]].concat();
+                ([&hundreds[..], &week, &[Op::Add]].concat(), None)
+            }
+            DatePart::Week => (week, Some((1, 53))),
+            DatePart::Day => ([&days[..], &[Op::DayOfMonth]].concat(), Some((1, 31))),
+            DatePart::Doy => ([&days[..], &[Op::DayOfYear]].concat(), Some((1, 366))),
             DatePart::Year => ([&months[..], &by(12)].concat(), None),
             DatePart::Quarter => (within([&months[..], &by(3)].concat(), 4, 1), Some((1, 4))),
             DatePart::Month => (within(months, 12, 1), Some((1, 12))),
@@ -1052,7 +1080,7 @@ fn of_time<'a>(expr: &'a BoundExpr, statistics: Option<&[ColumnStatistics]>) -> 
         };
         (ops, Shown::NUMBER, starts_over)
     };
-    if ops.contains(&Op::Month) || part == DatePart::Week {
+    if ops.iter().any(of_calendar) || part == DatePart::Week {
         let day = |value: i64| {
             if is_date {
                 value
@@ -1489,7 +1517,7 @@ impl Scan {
             AUTO_MAX_PASSING
         };
         // which it has to compute where it is of a time
-        let computed = |key: &Program| key.0.iter().any(|op| matches!(op, Op::DivBy(_) | Op::Month));
+        let computed = |key: &Program| key.0.iter().any(|op| matches!(op, Op::DivBy(_)) || of_calendar(op));
         (threads <= AUTO_FEW_THREADS
             || passing <= most
             || self.keys.len() > 1
@@ -2496,16 +2524,20 @@ struct Reading {
 
 #[cfg(test)]
 mod tests {
-    use pintaildb_gpu::query::month_of;
+    use pintaildb_gpu::query::{day_of_month, day_of_year, month_of};
 
     use super::*;
 
     #[test]
-    fn months_are_those_of_the_calendar() {
+    fn months_and_days_are_those_of_the_calendar() {
+        let mut of_year = 0;
         for days in CALENDAR_DAYS {
             let (year, month, day) = Date(days as i32).to_ymd();
             let number = month_of(days);
             assert_eq!(number, i64::from(year) * 12 + i64::from(month) - 1, "day {days}");
+            assert_eq!(day_of_month(days), i64::from(day), "day {days}");
+            of_year = if (month, day) == (1, 1) { 1 } else { of_year + 1 };
+            assert_eq!(day_of_year(days), of_year, "day {days}");
             if day == 1 {
                 let shown = Shown::Months { months: 1, unit: 1 };
                 assert_eq!(shown.value(number.into()), Some(days.into()), "day {days}");

@@ -47,13 +47,26 @@ fn divided(x: u64, by: u64, inverse: u64) -> u64 {
     let q = less + select(0lu, 1lu, n - less * by >= by);
     return select(q, ~q, below);
 }
-fn month_of(days: u64) -> u64 {
+fn from_march(days: u64) -> vec2<u32> {
     let z = u32(days & 0xfffffffflu) + 719468u;
     let era = z / 146097u;
     let day = z - era * 146097u;
     let year = (day - day / 1460u + day / 36524u - day / 146096u) / 365u;
     let of_year = day - (365u * year + year / 4u - year / 100u);
-    return u64((era * 400u + year) * 12u + (5u * of_year + 2u) / 153u + 2u);
+    return vec2<u32>(era * 400u + year, of_year);
+}
+fn month_of(days: u64) -> u64 {
+    let at = from_march(days);
+    return u64(at.x * 12u + (5u * at.y + 2u) / 153u + 2u);
+}
+fn day_of_month(days: u64) -> u64 {
+    let of_year = from_march(days).y;
+    return u64(of_year - (153u * ((5u * of_year + 2u) / 153u) + 2u) / 5u + 1u);
+}
+fn day_of_year(days: u64) -> u64 {
+    let at = from_march(days);
+    let leap = at.x % 4u == 0u && (at.x % 100u != 0u || at.x % 400u == 0u);
+    return u64(select(at.y + 60u + select(0u, 1u, leap), at.y - 305u, at.y >= 306u));
 }
 fn narrow(t: Tile, i: u32) -> u64 {
     let at = t.first + i * t.bits; let shift = at & 31u; let p = (t.at >> 2u) + (at >> 5u);
@@ -106,6 +119,8 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                 format!("divided({}, k[{}], k[{}])", pop()?, *constants - 2, *constants - 1)
             }
             Op::Month => format!("month_of({})", pop()?),
+            Op::DayOfMonth => format!("day_of_month({})", pop()?),
+            Op::DayOfYear => format!("day_of_year({})", pop()?),
             Op::Select => {
                 let (chosen, then, otherwise) = (pop()?, pop()?, pop()?);
                 format!("select({otherwise}, {then}, {chosen} != 0lu)")
@@ -125,7 +140,15 @@ fn expression(program: &Program, constants: &mut usize) -> Result<String, String
                     Op::Ne => truth(format!("{a} != {b}")),
                     Op::And => truth(format!("({a} != 0lu) & ({b} != 0lu)")),
                     Op::Or => truth(format!("({a} != 0lu) | ({b} != 0lu)")),
-                    Op::Column(_) | Op::Constant(_) | Op::Neg | Op::Not | Op::DivBy(_) | Op::Month | Op::Select => {
+                    Op::Column(_)
+                    | Op::Constant(_)
+                    | Op::Neg
+                    | Op::Not
+                    | Op::DivBy(_)
+                    | Op::Month
+                    | Op::DayOfMonth
+                    | Op::DayOfYear
+                    | Op::Select => {
                         unreachable!("handled above")
                     }
                 }

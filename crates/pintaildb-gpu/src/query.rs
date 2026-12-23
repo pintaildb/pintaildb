@@ -108,15 +108,40 @@ pub struct Column {
     pub source: Source,
 }
 
-/// The month of the day `days` after 1970-01-01, counted from January of the year 0, as the kernels compute it: in 32 bits,
-/// which wrap for days far outside the years 1 to 9999. Years start in March here, so that the leap day is their last.
-pub fn month_of(days: i64) -> i64 {
+/// The year of the day `days` after 1970-01-01, and which day of it that is, from 0, as the kernels compute them: in 32
+/// bits, which wrap for days far outside the years 1 to 9999. Years start in March here, so that the leap day is their
+/// last: January and February are in the year before.
+fn from_march(days: i64) -> (u32, u32) {
     let z = (days as u32).wrapping_add(719_468);
     let era = z / 146_097;
     let day = z - era * 146_097;
     let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
     let of_year = day - (365 * year + year / 4 - year / 100);
-    i64::from((era * 400 + year) * 12 + (5 * of_year + 2) / 153 + 2)
+    (era * 400 + year, of_year)
+}
+
+/// The month of the day `days` after 1970-01-01, counted from January of the year 0.
+pub fn month_of(days: i64) -> i64 {
+    let (year, of_year) = from_march(days);
+    i64::from(year * 12 + (5 * of_year + 2) / 153 + 2)
+}
+
+/// Which day of its month the day `days` after 1970-01-01 is, from 1.
+pub fn day_of_month(days: i64) -> i64 {
+    let (_, of_year) = from_march(days);
+    i64::from(of_year - (153 * ((5 * of_year + 2) / 153) + 2) / 5 + 1)
+}
+
+/// Which day of its year, which starts in January, the day `days` after 1970-01-01 is, from 1.
+pub fn day_of_year(days: i64) -> i64 {
+    let (year, of_year) = from_march(days);
+    // January and February are the last 59 or 60 days from March on
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    i64::from(if of_year >= 306 {
+        of_year - 305
+    } else {
+        of_year + 60 + u32::from(leap)
+    })
 }
 
 /// A step of a program: it pops its operands and pushes its result. Comparisons push 0 or 1; `And`, `Or` and `Not`
@@ -145,6 +170,10 @@ pub enum Op {
     /// of a day, counted from 1970-01-01, its month, counted from January of the year 0 ([`month_of`]); only in a
     /// [`crate::scan::ScanQuery`], and only right for the days the calendar's years 1 to 9999 have
     Month,
+    /// of a day, as [`Op::Month`] takes it, which one of its month it is, from 1 ([`day_of_month`])
+    DayOfMonth,
+    /// of a day, as [`Op::Month`] takes it, which one of its year it is, from 1 ([`day_of_year`])
+    DayOfYear,
 }
 
 impl Op {
@@ -168,6 +197,8 @@ impl Op {
             Op::DivBy(_) => 16,
             Op::Select => 17,
             Op::Month => 18,
+            Op::DayOfMonth => 19,
+            Op::DayOfYear => 20,
         }
     }
 
@@ -175,7 +206,7 @@ impl Op {
     fn pops(self) -> usize {
         match self {
             Op::Column(_) | Op::Constant(_) => 0,
-            Op::Neg | Op::Not | Op::DivBy(_) | Op::Month => 1,
+            Op::Neg | Op::Not | Op::DivBy(_) | Op::Month | Op::DayOfMonth | Op::DayOfYear => 1,
             Op::Select => 3,
             _ => 2,
         }
@@ -226,6 +257,8 @@ impl Program {
                 Op::Not => i64::from(stack.pop().unwrap_or(0) == 0),
                 Op::DivBy(by) => stack.pop().unwrap_or(0).checked_div_euclid(by).unwrap_or(0),
                 Op::Month => month_of(stack.pop().unwrap_or(0)),
+                Op::DayOfMonth => day_of_month(stack.pop().unwrap_or(0)),
+                Op::DayOfYear => day_of_year(stack.pop().unwrap_or(0)),
                 Op::Select => {
                     let mut pop = || stack.pop().unwrap_or(0);
                     let (chosen, then, otherwise) = (pop(), pop(), pop());
