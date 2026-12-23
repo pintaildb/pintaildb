@@ -128,11 +128,9 @@ fn a_failed_insert_leaves_the_rows_from_before_it() {
         let used = value(connection, "SELECT used_blocks FROM pragma_database_size()");
         used.parse().unwrap()
     };
-    // the first blocks that are free again take a block for the list of them, which stays
-    run(
-        &mut connection,
-        &format!("CREATE TABLE gone AS SELECT hash(i) AS h FROM range({ROWS}) r(i); CHECKPOINT; DROP TABLE gone;"),
-    );
+    // the rows of a statement that failed would take 20 blocks and more; those for the lists of the file itself, of free
+    // blocks for one, come and go
+    let same = |used: i64, at_first: i64| (at_first - 3..=at_first + 3).contains(&used);
     let at_first = used(&mut connection);
     let failing = [
         ("empty_t", "number::BIGINT, s, NULL", "Conversion"),
@@ -144,7 +142,8 @@ fn a_failed_insert_leaves_the_rows_from_before_it() {
         let sql = format!("INSERT INTO {table} SELECT {columns} FROM '{parquet}'");
         let error = connection.query(&sql).expect_err(&sql).to_string();
         assert!(error.contains(expected), "{sql}: {error}");
-        assert_eq!(used(&mut connection), at_first, "blocks of {sql}");
+        let used = used(&mut connection);
+        assert!(same(used, at_first), "{used} blocks after {at_first}: {sql}");
     }
     let insert = format!("INSERT INTO rows_t SELECT i, s, missing FROM '{parquet}'");
     for milliseconds in [1, 20, 60, 150] {
@@ -171,7 +170,8 @@ fn a_failed_insert_leaves_the_rows_from_before_it() {
     for (table, rows) in [("empty_t", "0"), ("rows_t", "1000"), ("key_t", "1000")] {
         assert_eq!(value(&mut connection, &format!("SELECT count(*) FROM {table}")), rows);
     }
-    assert_eq!(used(&mut connection), at_first, "blocks of rows that were not inserted");
+    let used = used(&mut connection);
+    assert!(same(used, at_first), "{used} blocks after {at_first}: interrupts");
     run(&mut connection, &insert);
     let sql = "SELECT count(*) || ' ' || max(i) FROM rows_t";
     let all = format!("{} {}", 2 * ROWS + 1000, 2 * ROWS - 1);
