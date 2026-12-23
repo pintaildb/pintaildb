@@ -10925,10 +10925,25 @@ fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
     matches!(op.name(), "READ_CSV" | "READ_PARQUET")
 }
 
+/// What the rows may take that threads have claimed to write and not placed yet: more doesn't keep more threads busy,
+/// as each claim is encoded on threads too.
+const MAX_CLAIMED_BYTES: usize = 512 << 20;
+
 /// The row groups that threads appended to `table` in full, each claimed by one thread, encoded on it, and placed in
 /// order.
 fn write_claimed(table: &TableCatalogEntry) -> Result<()> {
-    while table.write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT)? {}
+    let budget = MAX_CLAIMED_BYTES.min(temporary::current().limit() / 4);
+    while table.write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT, budget)? {}
+    Ok(())
+}
+
+/// Before threads append more to `table`: with many rows in memory, those of full row groups go to blocks first, so
+/// that wide rows keep within `MAX_BUFFERED_BYTES` whatever the number of threads.
+fn make_room(table: &TableCatalogEntry) -> Result<()> {
+    if table.row_bytes_in_memory() > MAX_BUFFERED_BYTES / 2 {
+        write_claimed(table)?;
+        table.wait_for_claims();
+    }
     Ok(())
 }
 
@@ -11007,8 +11022,10 @@ impl PhysicalOperator for PhysicalInsert {
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
-        self.batches
-            .finish(batch, std::mem::take(local), &|chunk| self.append(chunk, false))?;
+        self.batches.finish(batch, std::mem::take(local), &|chunk| {
+            make_room(&self.table)?;
+            self.append(chunk, false)
+        })?;
         self.write_claimed()
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
@@ -11308,8 +11325,10 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         if let Some(chunks) = local.downcast_mut::<Vec<DataChunk>>() {
-            self.batches
-                .finish(batch, std::mem::take(chunks), &|chunk| self.append_unlisted(chunk))?;
+            self.batches.finish(batch, std::mem::take(chunks), &|chunk| {
+                make_room(self.unlisted())?;
+                self.append_unlisted(chunk)
+            })?;
             return write_claimed(self.unlisted());
         }
         let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");

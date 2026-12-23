@@ -1556,8 +1556,9 @@ impl TableCatalogEntry {
 
     /// [`Self::write_full_row_groups`] of `count` row groups, for threads that append at once: the rows are claimed,
     /// encoded with no lock held, and placed in the order of their rows, so that the blocks are those one thread
-    /// writes. Whether there were rows to claim.
-    pub fn write_claimed_row_groups(&self, count: usize) -> Result<bool> {
+    /// writes. Whether there were rows to claim. Where the claims not placed yet hold `budget` bytes of rows, roughly,
+    /// it waits for one of them first.
+    pub fn write_claimed_row_groups(&self, count: usize, budget: usize) -> Result<bool> {
         use crate::storage::appended::{AppendedPart, AppendedTable, collection_between};
         let slot = self.ahead.read().clone();
         let Some(writer) = slot.and_then(|slot| slot.read().clone()) else {
@@ -1567,18 +1568,25 @@ impl TableCatalogEntry {
             return Ok(false);
         }
         let flushed = count * self.row_group_size();
+        let allowed = (budget / (flushed * self.row_bytes()).max(1)).max(1) as u64;
         let (turn, first, rows) = {
             let mut claims = self.ahead_claims.state.lock();
-            let total = self.row_count();
-            let logged = self.log.lock().logged.len();
-            // a statement that failed may have left its claims past the rows that stayed
-            if claims.claimed > total {
-                claims.claimed = 0;
-            }
-            let first = self.source_rows().max(logged).max(claims.claimed);
-            if total <= first + flushed || (self.source.read().is_none() && logged > 0) {
-                return Ok(false);
-            }
+            let (total, first) = loop {
+                let total = self.row_count();
+                let logged = self.log.lock().logged.len();
+                // a statement that failed may have left its claims past the rows that stayed
+                if claims.claimed > total {
+                    claims.claimed = 0;
+                }
+                let first = self.source_rows().max(logged).max(claims.claimed);
+                if total <= first + flushed || (self.source.read().is_none() && logged > 0) {
+                    return Ok(false);
+                }
+                if claims.next_turn - claims.placing < allowed {
+                    break (total, first);
+                }
+                self.ahead_claims.placed.wait(&mut claims);
+            };
             let ids = self.row_ids(total);
             if ids.id(first + flushed - 1) - ids.id(first) != (flushed - 1) as u64 {
                 return Ok(false);
@@ -1643,13 +1651,32 @@ impl TableCatalogEntry {
         placed.map(|()| true)
     }
 
-    /// The end of an append whose threads claimed row groups: all are placed, and the next starts over.
-    pub fn end_claims(&self) {
+    /// Waits until the row groups claimed so far are placed, and out of memory.
+    pub fn wait_for_claims(&self) {
         let mut claims = self.ahead_claims.state.lock();
-        while claims.placing != claims.next_turn {
+        let turns = claims.next_turn;
+        while claims.placing < turns {
             self.ahead_claims.placed.wait(&mut claims);
         }
-        claims.claimed = 0;
+    }
+
+    /// The end of an append whose threads claimed row groups: all are placed, and the next starts over.
+    pub fn end_claims(&self) {
+        self.wait_for_claims();
+        self.ahead_claims.state.lock().claimed = 0;
+    }
+
+    /// Roughly what a row takes in memory, without the texts and lists that are stored apart.
+    fn row_bytes(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|column| column.ty.physical_type().size().max(8))
+            .sum()
+    }
+
+    /// Roughly what the rows in memory take, as `row_bytes`.
+    pub fn row_bytes_in_memory(&self) -> usize {
+        self.rows_in_memory().saturating_mul(self.row_bytes())
     }
 
     /// All rows are durable as they are, in a file or in a log that was replayed.
