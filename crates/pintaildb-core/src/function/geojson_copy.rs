@@ -5,7 +5,8 @@
 //! "geometry", the id column as its "id" and the other columns as its "properties". The JSON of a value is that
 //! of `to_json`, which works a value at a time; a geometry is written as GeoJSON, also inside the properties.
 
-use super::json::{Json, json_type, value_to_json};
+use super::dates::formatted_temporal;
+use super::json::{Json, json_type, value_to_json_with};
 use super::nested::{bound_function, row_wise};
 use crate::planner::expression::BoundExpr;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
@@ -115,40 +116,10 @@ fn geometry_json(wkb: &[u8]) -> Result<Json> {
 /// The JSON of a property value: as `to_json` makes it, but a geometry as GeoJSON (the writer overrides
 /// `json_geometry_format`), and a date or timestamp in the formats of the COPY.
 fn property_json(value: &Value, layout: &FeatureLayout) -> Result<Json> {
-    const MICROS_PER_DAY: i64 = 86_400_000_000;
-    if value.is_null() {
-        return Ok(Json::Null);
-    }
-    let ty = value.logical_type();
-    Ok(match (ty.id(), value.data()) {
-        (LogicalTypeId::Geometry, ValueData::Bytes(wkb)) => geometry_json(wkb)?,
-        (LogicalTypeId::Date, ValueData::Int32(days)) if layout.date_format.is_some() => Json::Str(
-            super::dates::strftime_text(layout.date_format.as_deref().unwrap_or_default(), *days, 0, false)?,
-        ),
-        (LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz, ValueData::Int64(micros))
-            if layout.timestamp_format.is_some() =>
-        {
-            Json::Str(super::dates::strftime_text(
-                layout.timestamp_format.as_deref().unwrap_or_default(),
-                micros.div_euclid(MICROS_PER_DAY) as i32,
-                micros.rem_euclid(MICROS_PER_DAY),
-                ty.id() == LogicalTypeId::TimestampTz,
-            )?)
-        }
-        (LogicalTypeId::Struct, ValueData::Struct(fields)) => Json::Object(
-            ty.struct_children()
-                .iter()
-                .zip(fields)
-                .map(|((name, _), field)| Ok((name.clone(), property_json(field, layout)?)))
-                .collect::<Result<_>>()?,
-        ),
-        (LogicalTypeId::List | LogicalTypeId::Array, ValueData::List(items)) => Json::Array(
-            items
-                .iter()
-                .map(|item| property_json(item, layout))
-                .collect::<Result<_>>()?,
-        ),
-        _ => value_to_json(value)?,
+    let (date, timestamp) = (layout.date_format.as_deref(), layout.timestamp_format.as_deref());
+    value_to_json_with(value, &|value| match (value.logical_type().id(), value.data()) {
+        (LogicalTypeId::Geometry, ValueData::Bytes(wkb)) => geometry_json(wkb).map(Some),
+        _ => Ok(formatted_temporal(value, date, timestamp)?.map(Json::Str)),
     })
 }
 

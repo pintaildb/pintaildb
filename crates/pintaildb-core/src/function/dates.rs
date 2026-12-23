@@ -2579,24 +2579,61 @@ fn interval_divided(args: &DataChunk, result: &mut Vector) -> Result<()> {
     )
 }
 
-/// `StrfTimeFormat`.
-pub(crate) fn strftime_text(format: &str, days: i32, time: i64, zoned: bool) -> Result<String> {
-    strftime_text_nanos(format, days, time, 0, zoned)
-}
-
-/// `StrfTimeFormat` with the nanoseconds past the microsecond of a TIMESTAMP_NS.
-pub(crate) fn strftime_text_nanos(format: &str, days: i32, time: i64, nanos: i64, zoned: bool) -> Result<String> {
-    strftime_in_zone(format, days, time, nanos, zoned.then_some((0, "UTC")))
+/// A date or timestamp in the format that a `COPY` gave for its type. `None` if it gave none, and for an infinite one, which
+/// has no fields to format and is written as it is without a format.
+pub(crate) fn formatted_temporal(
+    value: &Value,
+    date_format: Option<&str>,
+    timestamp_format: Option<&str>,
+) -> Result<Option<String>> {
+    const NANOS_PER_DAY: i64 = MICROS_PER_DAY * 1000;
+    let ty = value.logical_type().id();
+    let stamp = match (ty, value.data()) {
+        (LogicalTypeId::Date, ValueData::Int32(days)) => {
+            return date_format
+                .filter(|_| Date(*days).is_finite())
+                .map(|format| strftime_in_zone(format, *days, 0, 0, None))
+                .transpose();
+        }
+        // (the infinities are the same numbers in every unit)
+        (_, ValueData::Int64(stamp)) if Timestamp(*stamp).is_finite() => *stamp,
+        _ => return Ok(None),
+    };
+    let Some(format) = timestamp_format else {
+        return Ok(None);
+    };
+    let in_micros = |per_unit: i64| {
+        stamp
+            .checked_mul(per_unit)
+            .ok_or_else(|| conversion("Could not convert Timestamp to higher precision."))
+    };
+    let micros = match ty {
+        LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz => stamp,
+        LogicalTypeId::TimestampMs => in_micros(1000)?,
+        LogicalTypeId::TimestampSec => in_micros(MICROS_PER_SEC)?,
+        LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => stamp.div_euclid(1000),
+        _ => return Ok(None),
+    };
+    // ICU's `ICUStrftime`: one with a time zone in the session's, with its offset and name
+    let zoned = matches!(ty, LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs);
+    let zone = zoned.then(crate::function::icu::current).flatten();
+    let offset = zone.as_ref().map_or(0, |zone| zone.offset_at(micros));
+    let name = zone.as_ref().map_or("UTC", |zone| zone.name.as_str());
+    let zone = zoned.then_some((offset, name));
+    // the nanoseconds past the microsecond go to `%n`
+    let (days, time, nanos) = if matches!(ty, LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs) {
+        let local = stamp.saturating_add(i64::from(offset) * 1_000_000_000);
+        let time = local.rem_euclid(NANOS_PER_DAY);
+        (local.div_euclid(NANOS_PER_DAY), time / 1000, time % 1000)
+    } else {
+        let local = micros.saturating_add(i64::from(offset) * MICROS_PER_SEC);
+        (local.div_euclid(MICROS_PER_DAY), local.rem_euclid(MICROS_PER_DAY), 0)
+    };
+    strftime_in_zone(format, days as i32, time, nanos, zone).map(Some)
 }
 
 /// `StrfTimeFormat` of a local time, with the offset and the name of its zone for `%z` and `%Z`, if it has one.
-pub(crate) fn strftime_in_zone(
-    format: &str,
-    days: i32,
-    time: i64,
-    nanos: i64,
-    zone: Option<(i32, &str)>,
-) -> Result<String> {
+fn strftime_in_zone(format: &str, days: i32, time: i64, nanos: i64, zone: Option<(i32, &str)>) -> Result<String> {
     let (offset, name) = zone.unwrap_or((0, ""));
     format_one(format, days, time, nanos, offset, name)
 }

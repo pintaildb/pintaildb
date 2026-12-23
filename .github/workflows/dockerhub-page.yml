@@ -11,6 +11,7 @@ on:
   pull_request:
     paths:
       - crates/pintaildb-server/docker/DOCKERHUB.md
+      - crates/pintaildb-server/docker/default.toml
       - crates/pintaildb-server/docker/publish-page.sh
       - .github/workflows/dockerhub-page.yml
 

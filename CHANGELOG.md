@@ -19,6 +19,13 @@
 - Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, where the
   query failed before. It still fails if rows of that part were already passed on, or if no worker is left
   ([#16](https://github.com/pintaildb/pintaildb/pull/16)).
+- Workers (experimental): `network_gbps` in `[cluster]` tells the server how fast the network between its workers is. On one
+  slower than the default of 10 Gbit/s, it then keeps queries that the workers would only make slower, as far as it can
+  estimate that
+  ([#27](https://github.com/pintaildb/pintaildb/pull/27)).
+- The server's Docker image starts without a configuration file: `docker run` gives a server with the notebook and the user
+  `pintaildb`, whose password is `PINTAILDB_PASSWORD` or a random one that the log shows
+  ([#25](https://github.com/pintaildb/pintaildb/pull/25)).
 
 ### Fixes
 
@@ -35,14 +42,19 @@
 - `COPY ... TO` a CSV file with `DATEFORMAT` or `TIMESTAMPFORMAT` writes infinite dates and timestamps as `infinity` and
   `-infinity`. Before, it wrote a date such as `11/07/5881580`
   ([#15](https://github.com/pintaildb/pintaildb/pull/15)).
+- `COPY ... TO` a JSON or GeoJSON file with `DATEFORMAT` or `TIMESTAMPFORMAT` writes infinite dates and timestamps as
+  `infinity` and `-infinity` too. Before, it wrote a date such as `11/07/5881580`
+  ([#26](https://github.com/pintaildb/pintaildb/pull/26)).
+- GeoJSON files have TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS values, and those inside maps and unions, in the format given,
+  and a geometry inside a map as GeoJSON. JSON files have the format inside unions, and for all timestamps in maps
+  ([#26](https://github.com/pintaildb/pintaildb/pull/26)).
+- With `icu` loaded, GeoJSON files have a TIMESTAMPTZ with a format in the session's time zone, as JSON files do. Before, it was
+  in UTC ([#26](https://github.com/pintaildb/pintaildb/pull/26)).
 - Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
   wide frames at once. Before, it could go on for several seconds
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
 - With `[tls]` on, browsers can open the server's notebook. In 0.1.5 and earlier, the TLS handshake failed
   ([#23](https://github.com/pintaildb/pintaildb/pull/23)).
-- The server's Docker image, started without a configuration, says how to make one and start with it. Before, it only said
-  "No such file or directory"
-  ([#21](https://github.com/pintaildb/pintaildb/pull/21)).
 - `dbgen` and `dsdgen` leave nothing behind when they fail or are stopped outside a transaction: new tables go, and tables
   that were there keep their old rows. Before, the tables and part of the rows stayed
   ([#29](https://github.com/pintaildb/pintaildb/pull/29)).
