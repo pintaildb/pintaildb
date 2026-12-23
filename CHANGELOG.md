@@ -21,7 +21,7 @@
   ([#16](https://github.com/pintaildb/pintaildb/pull/16)).
 - The server's Docker image starts without a configuration file: `docker run` gives a server with the notebook and the user
   `pintaildb`, whose password is `PINTAILDB_PASSWORD` or a random one that the log shows
-  (PRLINK).
+  ([#25](https://github.com/pintaildb/pintaildb/pull/25)).
 
 ### Fixes
 
