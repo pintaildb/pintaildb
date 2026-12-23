@@ -701,7 +701,12 @@ pub fn request_with_body(
     });
     loop {
         match receive.recv_timeout(STOP_CHECK) {
-            Ok(result) => return result,
+            Ok(result) => {
+                if matches!(&result, Ok(response) if response.throttled_retries > 0 || is_throttled(response)) {
+                    pintaildb_common::file_system::note_throttled();
+                }
+                return result;
+            }
             Err(RecvTimeoutError::Disconnected) => return Err(RequestError("the HTTP runtime stopped".into())),
             Err(RecvTimeoutError::Timeout) => {}
         }

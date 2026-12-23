@@ -24,6 +24,20 @@ pub use virtual_fs::VirtualFileSystem;
 use crate::value::Value;
 use crate::{Error, ErrorKind, Result};
 
+thread_local! {
+    static THROTTLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Notes that a server asked for fewer requests while this thread waited for its answer.
+pub fn note_throttled() {
+    THROTTLED.with(|count| count.set(count.get().wrapping_add(1)));
+}
+
+/// How often [`note_throttled`] was called on this thread: who reads ahead compares it before and after a read.
+pub fn times_throttled() -> u64 {
+    THROTTLED.with(std::cell::Cell::get)
+}
+
 /// `FileOpenFlags`: what an open is for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenFlags {

@@ -532,6 +532,7 @@ parameters. One S3 GET delivers about 25–95 MiB/s (median 55–60), with about
   requests (the paper measured 200–250), about 65 at 25 Gbit. Done in part, by measuring instead of the formula, which
   needs the throughput: a scan of remote files doubles the row groups it reads ahead while threads wait for reads and each
   read keeps at least 70% of its rate (`Pace` in `scan_read_ahead.rs`), within the memory for reading ahead.
+  When the store asks for fewer requests, it halves them, and adds one at a time again.
 - **Hedge slow requests:** re-issue a request past about the p95 first-byte latency; it adds no
   significant cost, and some requests are lost silently.
 - Many requests per thread on the async I/O runtime; morsel workers take the downloaded ranges when their

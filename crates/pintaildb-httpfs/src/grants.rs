@@ -346,3 +346,74 @@ impl FileInfo {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pintaildb_common::file_system::NoOpener;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn grant(name: &str, port: u16) -> ReadGrant {
+        let url = format!("http://127.0.0.1:{port}/{name}");
+        ReadGrant {
+            path: "s3://bucket/f".to_string(),
+            get: url.clone(),
+            head: url,
+            seen: None,
+        }
+    }
+
+    /// Reads a file whose URL (`/old`) the store refuses, after the right was renewed (`/new`) if `renewed`: what the
+    /// read gave, and the GETs of the two URLs.
+    fn read(renewed: bool) -> (Result<String>, usize, usize) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let files = Arc::new(GrantedFiles::new([grant("old", port)]));
+        let gets = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        std::thread::spawn({
+            let (files, gets) = (Arc::clone(&files), Arc::clone(&gets));
+            move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut request = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    while reader.read_line(&mut request).unwrap() > 2 {}
+                    let answer = if request.starts_with("HEAD") {
+                        "200 OK\r\nContent-Length: 5\r\nAccept-Ranges: bytes\r\n\r\n"
+                    } else if request.starts_with("GET /new") {
+                        gets[1].fetch_add(1, Ordering::SeqCst);
+                        "206 Partial Content\r\nContent-Range: bytes 0-4/5\r\nContent-Length: 5\r\n\r\nhello"
+                    } else {
+                        gets[0].fetch_add(1, Ordering::SeqCst);
+                        if renewed {
+                            files.grant([grant("new", port)]);
+                        }
+                        "403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+                    };
+                    let answer = answer.replacen("\r\n", "\r\nConnection: close\r\n", 1);
+                    stream.write_all(format!("HTTP/1.1 {answer}").as_bytes()).unwrap();
+                }
+            }
+        });
+        let file = files.open("s3://bucket/f", OpenFlags::READ, &NoOpener).unwrap();
+        let mut data = [0; 5];
+        let read = file
+            .read_at(&mut data, 0)
+            .map(|count| String::from_utf8_lossy(&data[..count]).into_owned());
+        (read, gets[0].load(Ordering::SeqCst), gets[1].load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_refused_read_is_tried_with_a_right_renewed_meanwhile() {
+        let (read_, old, new) = read(true);
+        assert_eq!((read_.unwrap().as_str(), old, new), ("hello", 1, 1));
+        let (read_, old, new) = read(false);
+        let error = read_.unwrap_err().to_string();
+        assert!(
+            error.contains("403") && error.contains("s3://bucket/f") && !error.contains("127.0.0.1"),
+            "{error}"
+        );
+        assert_eq!((old, new), (1, 0));
+    }
+}
