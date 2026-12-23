@@ -30,11 +30,7 @@ docker run -d --name pintaildb \
 
 If port 5432 is taken, write `-p 127.0.0.1:5433:5432` and connect to port 5433.
 
-Open the notebook at <http://localhost:8766> and log in as `pintaildb` with that password, or connect with `psql`:
-
-```bash
-psql "host=localhost port=5432 user=pintaildb dbname=sales"
-```
+Open the notebook at <http://localhost:8766>, log in as `pintaildb` with that password, and run some SQL:
 
 ```sql
 CREATE TABLE orders (city VARCHAR, amount INTEGER);
@@ -42,8 +38,46 @@ INSERT INTO orders VALUES ('Pune', 10), ('Delhi', 20), ('Pune', 30);
 SELECT city, sum(amount) AS total FROM orders GROUP BY city ORDER BY city;
 ```
 
-The server makes the database `sales` the first time someone connects to it. The volume `pintaildb-data` keeps your
-databases. If the container stops at once, `docker logs pintaildb` says why.
+The volume `pintaildb-data` keeps your databases. If the container stops at once, `docker logs pintaildb` says why.
+
+## Ways to connect
+
+The notebook needs only a browser. The server also speaks the Postgres protocol, so other clients work too. You need no
+PostgreSQL server for them: PintailDB runs the queries.
+
+| Client | Good for |
+|---|---|
+| The notebook, <http://localhost:8766> | writing SQL, seeing results as tables and charts |
+| A Postgres driver | your own program |
+| `psql`, PostgreSQL's command line | SQL in a terminal, scripts |
+| A database app or BI tool, with a PostgreSQL connection | browsing tables, dashboards |
+| An Arrow Flight SQL client | large results in data tools; needs `[flight]` in a configuration of your own |
+
+From Python, after `pip install "psycopg[binary]"`:
+
+```python
+import psycopg
+
+with psycopg.connect("host=localhost port=5432 user=pintaildb password=choose-a-password dbname=shop") as con:
+    con.execute("CREATE OR REPLACE TABLE orders (city VARCHAR, amount INTEGER)")
+    con.execute("INSERT INTO orders VALUES (%s, %s), (%s, %s)", ["Pune", 10, "Delhi", 20])
+    for city, total in con.execute("SELECT city, sum(amount) FROM orders GROUP BY city ORDER BY city"):
+        print(city, total)
+# Delhi 20
+# Pune 10
+```
+
+With `psql`:
+
+```bash
+psql "host=localhost port=5432 user=pintaildb dbname=shop"
+```
+
+`dbname` is the database. The server makes it the first time someone connects to it; `pintaildb` is there from the start.
+Once there are several, the notebook asks which one to open.
+
+If only one program uses the data, you may not need a server: `pip install pintaildb` opens a database file directly
+([PyPI](https://pypi.org/project/pintaildb/)).
 
 ## User and password
 
@@ -76,6 +110,11 @@ listen = "0.0.0.0:9187"
 [notebook]
 listen = "0.0.0.0:8766"
 dir = "/var/lib/pintaildb/notebooks"
+
+# the first database. Connecting to another name makes that one too
+[[databases]]
+name = "pintaildb"
+path = "/var/lib/pintaildb/pintaildb.db"
 ```
 
 It has no TLS: publish its ports only to your own machine (`127.0.0.1:`), as above, or to a network you trust.
@@ -179,6 +218,6 @@ The server runs as uid 10001, not as root. A folder of the host that you mount f
 - [Server manual](https://pintaildb.github.io/pintaildb/interfaces/server.html): every setting, access rules, backups, metrics
 - [PintailDB manual](https://pintaildb.github.io/pintaildb/)
 - [Source code](https://github.com/pintaildb/pintaildb) and [issues](https://github.com/pintaildb/pintaildb/issues)
-- For Python programs: `pip install pintaildb` ([PyPI](https://pypi.org/project/pintaildb/))
+- [PintailDB for Python](https://pypi.org/project/pintaildb/), without a server
 
 PintailDB is under the [MIT license](https://github.com/pintaildb/pintaildb/blob/main/LICENSE).

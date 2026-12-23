@@ -11,3 +11,8 @@ listen = "0.0.0.0:9187"
 [notebook]
 listen = "0.0.0.0:8766"
 dir = "/var/lib/pintaildb/notebooks"
+
+# the first database. Connecting to another name makes that one too
+[[databases]]
+name = "pintaildb"
+path = "/var/lib/pintaildb/pintaildb.db"
