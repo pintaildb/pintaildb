@@ -46,6 +46,7 @@ enum Lookup {
 /// A hash table of distinct keys with linear probing, at most half full.
 #[derive(Debug)]
 struct Table<K> {
+    /// at most half of them in use, and few for a short list, so that most rows end at a free slot at once
     slots: Vec<K>,
     /// what a free slot holds: a key that is not in the table
     empty: K,
@@ -78,12 +79,14 @@ impl TableKey for u128 {
 }
 
 impl<K: TableKey> Table<K> {
+    const MIN_SLOTS: usize = 1024;
+
     fn new(keys: &HashSet<K>) -> Self {
         let empty = (0..=keys.len())
             .map(K::from_index)
             .find(|key| !keys.contains(key))
             .expect("one more candidate than keys");
-        let mut slots = vec![empty; (keys.len() * 2).max(8).next_power_of_two()];
+        let mut slots = vec![empty; (keys.len() * 2).max(Self::MIN_SLOTS).next_power_of_two()];
         let mask = slots.len() - 1;
         for &key in keys {
             let mut at = key.hash() as usize & mask;
