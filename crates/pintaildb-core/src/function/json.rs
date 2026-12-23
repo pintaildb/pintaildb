@@ -474,7 +474,7 @@ where
                     return Err(invalid("A MAP entry is not a key and a value"));
                 };
                 let key = match special(&parts[0])? {
-                    Some(Json::Str(text)) => text,
+                    Some(Json::Str(ref mut text)) => std::mem::take(text),
                     _ => parts[0].try_to_string()?,
                 };
                 items.push((key, value_to_json_with(&parts[1], special)?));

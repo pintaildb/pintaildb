@@ -126,3 +126,35 @@ fn formats_of_dates_and_timestamps() {
     assert_eq!(lines(&query, "geojsonl, GEOMETRY_COLUMN 'geom'"), geojson);
     std::fs::remove_file(path).unwrap();
 }
+
+/// With `icu`, a TIMESTAMPTZ is formatted in the session's time zone, in JSON and in GeoJSON.
+#[test]
+fn formats_are_in_the_time_zone_of_the_session() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    run(&mut connection, "LOAD icu");
+    run(&mut connection, "SET TimeZone = 'America/New_York'");
+    let query = "SELECT TIMESTAMPTZ '2024-02-03 04:05:06+00' AS tz, MAP {TIMESTAMPTZ '2024-07-03 04:05:06+00': 1} AS m,
+         'infinity'::TIMESTAMPTZ AS i";
+    let row =
+        r#"{"tz":"02.02. 23:05 -05 America/New_York","m":{"03.07. 00:05 -04 America/New_York":1},"i":"infinity"}"#;
+    let path = std::env::temp_dir().join(format!("pintail-json-zone-{}.json", std::process::id()));
+    let mut written = |query: &str, format: &str| {
+        run(
+            &mut connection,
+            &format!(
+                "COPY ({query}) TO '{}' (FORMAT {format}, TIMESTAMPFORMAT '%d.%m. %H:%M %z %Z')",
+                path.display()
+            ),
+        );
+        std::fs::read_to_string(&path).unwrap()
+    };
+    assert_eq!(written(query, "json"), format!("{row}\n"));
+    let feature =
+        format!(r#"{{"type":"Feature","geometry":{{"type":"Point","coordinates":[1.0,2.0]}},"properties":{row}}}"#);
+    let query = format!("{query}, 'POINT(1 2)'::GEOMETRY AS geom");
+    assert_eq!(
+        written(&query, "geojsonl, GEOMETRY_COLUMN 'geom'"),
+        format!("{feature}\n")
+    );
+    std::fs::remove_file(path).unwrap();
+}
