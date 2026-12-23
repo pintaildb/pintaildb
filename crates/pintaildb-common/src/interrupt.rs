@@ -58,6 +58,8 @@ impl InterruptState {
 
 thread_local! {
     static STATE: RefCell<InterruptState> = RefCell::new(InterruptState::default());
+    /// what stops the work this thread does for others, who may no longer want it
+    static WORK: RefCell<Option<InterruptHandle>> = const { RefCell::new(None) };
 }
 
 /// The deadline of the query running on this thread, if it has one.
@@ -85,6 +87,19 @@ pub fn with_state<T>(state: InterruptState, body: impl FnOnce() -> T) -> T {
     body()
 }
 
+/// Runs `body`, work that others wait for, such as a read ahead of a scan: besides `state`, that of the query it is
+/// for, `unwanted` stops it, which is set when no one waits for it any more.
+pub fn with_work<T>(state: InterruptState, unwanted: &InterruptHandle, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<InterruptHandle>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORK.with(|work| *work.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(WORK.with(|work| work.replace(Some(unwanted.clone()))));
+    with_state(state, body)
+}
+
 /// Runs `body` with `deadline` the deadline of what runs on this thread, keeping its interrupt flag.
 pub fn with_deadline<T>(deadline: Option<Instant>, body: impl FnOnce() -> T) -> T {
     let handle = STATE.with(|state| state.borrow().handle.clone());
@@ -93,6 +108,9 @@ pub fn with_deadline<T>(deadline: Option<Instant>, body: impl FnOnce() -> T) -> 
 
 /// `ClientContext::InterruptCheck`: an error once the query was interrupted or its deadline has passed.
 pub fn check() -> Result<()> {
+    if WORK.with(|work| work.borrow().as_ref().is_some_and(InterruptHandle::is_interrupted)) {
+        return Err(Error::new(ErrorKind::Interrupt, INTERRUPT_MESSAGE));
+    }
     STATE.with(|state| {
         let state = state.borrow();
         if state.handle.as_ref().is_some_and(InterruptHandle::is_interrupted) {
@@ -162,6 +180,24 @@ mod tests {
                 assert!(check().unwrap_err().to_string().contains(INTERRUPT_MESSAGE));
             });
         });
+    }
+
+    #[test]
+    fn work_stops_when_unwanted_or_with_its_query() {
+        let (unwanted, query) = (InterruptHandle::new(), InterruptHandle::new());
+        let state = InterruptState {
+            deadline: None,
+            handle: Some(query.clone()),
+        };
+        with_work(state.clone(), &unwanted, || {
+            assert!(check().is_ok());
+            unwanted.interrupt();
+            assert!(check().is_err());
+        });
+        assert!(check().is_ok());
+        unwanted.clear();
+        query.interrupt();
+        with_work(state, &unwanted, || assert!(check().is_err()));
     }
 
     #[test]

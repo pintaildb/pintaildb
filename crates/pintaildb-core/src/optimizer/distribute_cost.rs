@@ -15,13 +15,16 @@
 //! it adds nodes, one or several at once, while they still speed it up by at least `alpha` each.
 //!
 //! The default rates were fitted to TPC-H at scale factors 0.3 and 1 on up to 5 worker processes of 2 threads, on one
-//! machine (phase 779, `tools/cluster_rates.py`); the network's is an assumption, as is that a scan from an object
-//! store is as fast. The model is on where a connection's workers come with a profile (`Workers::profile`), as those of
+//! machine (phase 779, `tools/cluster_rates.py`); the network's is an assumption. Files of a remote store are scanned at a
+//! rate of their own, up to what the store sends one node; it was measured on a store with the delays of S3
+//! (`docs/DISTRIBUTED.md` §14). The model is on where a connection's workers come with a profile (`Workers::profile`), as those of
 //! a server's cluster do, and where a test or `PINTAILDB_COST_MODEL` asks for it: there "nodes" are the copies of each
 //! fragment in one process.
 
 use super::distribute::{BROADCAST_CAP_BYTES, JoinStrategy, distribute_with, estimated_bytes};
+use crate::planner::envelope::scanned_paths;
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator, LogicalOperatorKind as K};
+use pintaildb_common::file_system::is_remote;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
@@ -32,6 +35,10 @@ pub const COST_MODEL_VARIABLE: &str = "PINTAILDB_COST_MODEL";
 /// The share of what runs split that more nodes don't make faster (Amdahl's losses, §1.1): split plans go without the
 /// filters that joins give their probe sides, their rows are encoded and decoded, and shares are uneven.
 const SERIAL_SHARE: f64 = 0.2;
+
+/// The bytes the model counts for a scan, the widths of its columns' types times its rows, for each byte that a
+/// Parquet file has of them: about 2 to 4 with TPC-H's tables.
+const WIDTH_OF_A_BYTE_READ: f64 = 3.0;
 
 /// What the nodes a query may run on are like.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,6 +52,10 @@ pub struct ClusterProfile {
     pub threads_here: usize,
     /// the bytes a thread scans in a second (`scan_mbps`, in MB/s)
     pub scan_bytes_per_second: f64,
+    /// the bytes a thread scans in a second of files of a remote store (`remote_mbps`, in MB/s)
+    pub remote_scan_bytes_per_second: f64,
+    /// the bytes a node gets from a remote store in a second, as the files have them (`storage_mbps`, in MB/s)
+    pub storage_bytes_per_second: f64,
     /// the rows a thread's operators take in, in a second (`cpu_mrows`, in millions)
     pub rows_per_second: f64,
     /// the bytes a node sends or receives in a second (`net_mbps`, in MB/s)
@@ -68,6 +79,10 @@ impl Default for ClusterProfile {
             threads: 8,
             threads_here: 8,
             scan_bytes_per_second: 1e9,
+            // 100 to 260 MB/s with 8 threads on a store with the delays of S3; a single thread gets 350 to 600
+            remote_scan_bytes_per_second: 200e6,
+            // 10 Gbit/s
+            storage_bytes_per_second: 1.25e9,
             rows_per_second: 40e6,
             // 10 Gbit/s
             network_bytes_per_second: 1.25e9,
@@ -93,6 +108,8 @@ impl ClusterProfile {
                 "threads" if value >= 1.0 => profile.threads = value as usize,
                 "threads_here" if value >= 1.0 => profile.threads_here = value as usize,
                 "scan_mbps" if value > 0.0 => profile.scan_bytes_per_second = value * 1e6,
+                "remote_mbps" if value > 0.0 => profile.remote_scan_bytes_per_second = value * 1e6,
+                "storage_mbps" if value > 0.0 => profile.storage_bytes_per_second = value * 1e6,
                 "cpu_mrows" if value > 0.0 => profile.rows_per_second = value * 1e6,
                 "net_mbps" if value > 0.0 => profile.network_bytes_per_second = value * 1e6,
                 "memory_mb" => profile.memory_bytes = value * 1e6,
@@ -267,9 +284,12 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
         profile.scan_bytes_per_second * threads,
         profile.rows_per_second * threads,
     );
+    let remote =
+        (profile.remote_scan_bytes_per_second * threads).min(profile.storage_bytes_per_second * WIDTH_OF_A_BYTE_READ);
     let split = SERIAL_SHARE + (1.0 - SERIAL_SHARE) / n;
     let mut seconds =
         (work.serial_scan + split * work.split_scan) / scan + (work.serial_rows + split * work.split_rows) / cpu;
+    seconds += (work.serial_remote + split * work.split_remote) / remote;
     if nodes > 1 {
         seconds += work.exchanged / (n * profile.network_bytes_per_second) + profile.overhead_seconds;
     }
@@ -289,6 +309,9 @@ pub fn estimate(plan: &LogicalOperator, nodes: usize, profile: &ClusterProfile) 
 pub struct Work {
     pub serial_scan: f64,
     pub split_scan: f64,
+    /// of files of a remote store, which are not in the two above
+    pub serial_remote: f64,
+    pub split_remote: f64,
     pub serial_rows: f64,
     pub split_rows: f64,
     pub exchanged: f64,
@@ -327,11 +350,13 @@ fn walk(op: &LogicalOperator, nodes: f64, split_scan: bool, work: &mut Work) -> 
         }
         _ if op.children.is_empty() => {
             let bytes = estimated_bytes(op) as f64;
-            if split_scan {
-                work.split_scan += bytes;
-            } else {
-                work.serial_scan += bytes;
-            }
+            let remote = scanned_paths(op).first().is_some_and(|path| is_remote(path));
+            *match (split_scan, remote) {
+                (true, true) => &mut work.split_remote,
+                (true, false) => &mut work.split_scan,
+                (false, true) => &mut work.serial_remote,
+                (false, false) => &mut work.serial_scan,
+            } += bytes;
             split_scan
         }
         _ => children.iter().any(|&split| split),
@@ -393,6 +418,13 @@ mod tests {
         assert_eq!(profile.target_seconds, 0.25);
         assert_eq!(profile.network_bytes_per_second, 3e9);
         assert_eq!(profile.rows_per_second, ClusterProfile::default().rows_per_second);
+        let far = ClusterProfile::parse("remote_mbps=150,storage_mbps=500").unwrap();
+        assert_eq!(far.remote_scan_bytes_per_second, 150e6);
+        assert_eq!(far.storage_bytes_per_second, 500e6);
+        assert_eq!(
+            far.scan_bytes_per_second,
+            ClusterProfile::default().scan_bytes_per_second
+        );
         assert_eq!(ClusterProfile::parse(""), Some(ClusterProfile::default()));
         assert_eq!(ClusterProfile::parse("nodes=0"), None);
         assert_eq!(ClusterProfile::parse("speed=3"), None);

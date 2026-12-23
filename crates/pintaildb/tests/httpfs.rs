@@ -779,3 +779,109 @@ fn parts_of_a_parquet_file_are_asked_for_once() {
         assert!(sent <= 8, "cached: {cached}: {sent} requests, {pages} pages");
     }
 }
+
+/// Parquet over HTTP whose first row group is served, while the store throttles reads of the others (`Retry-After` of
+/// 20 seconds): its server, its URL, and a database
+/// with a connection.
+fn throttled_after_the_first_row_group(
+    times: usize,
+    retry_after: &'static str,
+) -> (TestServer, String, Database, pintaildb::Connection) {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let path = std::env::temp_dir().join(format!("pintaildb-throttled-{}-{times}.parquet", std::process::id()));
+    let name = path.display().to_string();
+    connection
+        .query(&format!(
+            "COPY (SELECT i, hash(i) AS h FROM range(400000) r(i)) TO '{name}' (FORMAT parquet, ROW_GROUP_SIZE 40000)"
+        ))
+        .unwrap();
+    let first: usize = text(
+        &mut connection,
+        &format!("SELECT min(data_page_offset) FROM parquet_metadata('{name}') WHERE row_group_id = 1"),
+    )
+    .parse()
+    .unwrap();
+    let data = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let footer = data.len() * 9 / 10;
+    let server = TestServer::start();
+    server.put("t.parquet", data);
+    *server.behaviour.throttle_range.lock().unwrap() = Some((first - 64..footer, retry_after, times));
+    connection.query("LOAD httpfs; SET threads = 2").unwrap();
+    let url = server.url("t.parquet");
+    (server, url, database, connection)
+}
+
+#[test]
+fn a_throttled_scan_goes_on() {
+    let (server, url, _database, mut connection) = throttled_after_the_first_row_group(6, "0");
+    connection
+        .query("SET http_retry_wait_ms = 1; SET http_retry_backoff = 1")
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i + h % 2 - h % 2) FROM '{url}'")),
+        "79999800000"
+    );
+    assert_eq!(server.behaviour.throttled.load(Ordering::SeqCst), 6);
+}
+
+/// What waits for a store that asked for time ends with its query: at its deadline, when it is interrupted, and when a
+/// LIMIT has its rows.
+#[test]
+fn a_query_does_not_wait_for_a_throttled_store_once_it_ends() {
+    let (server, url, _database, mut connection) = throttled_after_the_first_row_group(usize::MAX, "20");
+    let throttled = || server.behaviour.throttled.load(Ordering::SeqCst);
+    let all = format!("SELECT sum(i + h % 2 - h % 2) FROM '{url}'");
+    let soon = std::time::Duration::from_secs(8);
+
+    connection.query("SET max_execution_time = 1000").unwrap();
+    let start = std::time::Instant::now();
+    let error = error(&mut connection, &all);
+    assert!(error.contains("maximum execution time"), "{error}");
+    assert!(throttled() > 0 && start.elapsed() < soon, "{:?}", start.elapsed());
+
+    connection.query("SET max_execution_time = 60000").unwrap();
+    let (handle, before) = (connection.interrupt_handle(), throttled());
+    let start = std::time::Instant::now();
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while throttled() == before && start.elapsed() < soon {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            handle.interrupt();
+        });
+        connection.query(&all).err().unwrap().to_string()
+    });
+    assert!(error.contains("Interrupted"), "{error}");
+    assert!(throttled() > before && start.elapsed() < soon, "{:?}", start.elapsed());
+
+    let start = std::time::Instant::now();
+    let limited = format!("SELECT count(*) FROM (SELECT h FROM '{url}' LIMIT 5)");
+    assert_eq!(text(&mut connection, &limited), "5");
+    assert!(start.elapsed() < soon, "{:?}", start.elapsed());
+}
+
+/// Two connections of a database scan the same throttled file: what ends one does not end the other's reads.
+#[test]
+fn a_scan_goes_on_when_another_of_the_same_file_ends() {
+    let (server, url, database, mut connection) = throttled_after_the_first_row_group(40, "1");
+    let mut other = database.connect().unwrap();
+    let all = format!("SELECT sum(i + h % 2 - h % 2) FROM '{url}'");
+    let handle = other.interrupt_handle();
+    std::thread::scope(|scope| {
+        let whole = scope.spawn(|| text(&mut connection, &all));
+        while server.behaviour.throttled.load(Ordering::SeqCst) == 0 && !whole.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let limited = format!("SELECT count(*) FROM (SELECT h FROM '{url}' LIMIT 5)");
+        assert_eq!(text(&mut other, &limited), "5");
+        let stopped = scope.spawn(|| other.query(&all).map(|_| ()));
+        while !stopped.is_finished() {
+            handle.interrupt();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(stopped.join().unwrap().is_err());
+        assert_eq!(whole.join().unwrap(), "79999800000");
+    });
+}

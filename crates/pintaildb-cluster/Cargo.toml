@@ -12,7 +12,7 @@ pintaildb-common.workspace = true
 pintaildb-core.workspace = true
 pintaildb-httpfs.workspace = true
 # a worker's database; the binary it is built into says which other extensions are linked in
-pintaildb-main = { path = "../pintaildb-main", version = "=0.1.5", default-features = false, features = ["httpfs"] }
+pintaildb-main = { path = "../pintaildb-main", version = "=0.2.0", default-features = false, features = ["httpfs"] }
 parking_lot.workspace = true
 postcard.workspace = true
 arrow-flight = { version = "60", default-features = false }

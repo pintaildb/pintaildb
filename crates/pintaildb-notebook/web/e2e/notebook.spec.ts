@@ -255,6 +255,8 @@ test('an error that names candidates puts one in with a click; an edited cell sa
 
   // edited since it ran: one short line with a link that runs it
   await write(first, 'SELECT 5 AS five');
+  // the list of suggestions, open or about to, would lie over the link
+  await first.locator('.cm-content').press('Escape');
   await expect(first.locator('.outdated')).toHaveText('Out of date: edited since it ran');
   await first.getByRole('button', { name: 'Run again' }).click();
   await expect(first.getByRole('cell', { name: '5', exact: true })).toBeVisible();
