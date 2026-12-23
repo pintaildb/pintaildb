@@ -228,6 +228,7 @@ fn one_group_past_the_memory_limit_fails() {
         let query = format!("SELECT {aggregate} FROM range(10000000) r(i) {group}");
         let error = c.query(&query).expect_err(&query).to_string();
         assert!(error.contains("Out of Memory"), "{query}: {error}");
+        assert!(error.contains("SET memory_limit="), "{query}: {error}");
         assert_eq!(one(c, "SELECT median(i) FROM range(1001) r(i)"), ["500.0"]);
     }
 }
