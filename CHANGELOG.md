@@ -6,6 +6,8 @@
 
 - A process that is killed, or a power cut, in the middle of a checkpoint no longer can leave a database file that doesn't open
   ("computed checksum ... does not match stored checksum"). Such a file now opens with everything that was committed.
+- After a crash, opening a database whose log has a large insert behind smaller ones could write over the rows of that insert:
+  a second crash during that opening then lost them, or gave an error.
 
 ### Performance
 

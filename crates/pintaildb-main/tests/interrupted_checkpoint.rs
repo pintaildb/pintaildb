@@ -444,3 +444,45 @@ fn a_damaged_block_without_its_copy_is_an_error() {
         refused("no crash", &closed);
     }
 }
+
+/// Rows written ahead of a checkpoint are in blocks that only the log names. The checkpoint that opening the file makes
+/// of them leaves those alone, also where it writes the rows again, as the log is all there is until its header is written.
+#[test]
+fn a_crash_while_a_log_is_recovered_loses_nothing() {
+    for kind in KINDS {
+        let path = file(&format!(
+            "recovery_{}_{:?}",
+            kind.block_size,
+            kind.cipher.unwrap_or("plain")
+        ));
+        let db = kind.attach(&path, false).unwrap();
+        let rows = "SELECT i, repeat('x', i % 300) AS s, i / 3 AS d FROM range";
+        run(
+            &db,
+            &format!("CREATE TABLE m.gone AS {rows}(20000) r(i); CREATE TABLE m.t AS {rows}(10) r(i)"),
+        );
+        run(&db, "CHECKPOINT m");
+        run(&db, "DROP TABLE m.gone; CHECKPOINT m");
+        // rows in the log itself, and then rows in the blocks that are free now
+        run(&db, "INSERT INTO m.t VALUES (-1, 'in the log', 0.5)");
+        run(&db, &format!("INSERT INTO m.t {rows}(6000) r(i)"));
+        let expected = contents(&db).unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        let log = std::fs::read(with(&path, ".wal")).unwrap();
+        drop(kind.attach(&path, false).unwrap());
+        assert!(!with(&path, ".wal").exists(), "{kind:?}: the log is recovered");
+        // all of that checkpoint but its header
+        let mut stopped = before.clone();
+        let after = std::fs::read(&path).unwrap();
+        apply(&mut stopped, HEADERS, &after[HEADERS..]);
+        std::fs::write(&path, &stopped).unwrap();
+        std::fs::write(with(&path, ".wal"), &log).unwrap();
+        for read_only in [true, false, true] {
+            let db = kind
+                .attach(&path, read_only)
+                .unwrap_or_else(|error| panic!("{kind:?}: {error}"));
+            assert_eq!(contents(&db).unwrap(), expected, "{kind:?}, read-only: {read_only}");
+        }
+    }
+}
