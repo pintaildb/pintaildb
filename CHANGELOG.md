@@ -37,11 +37,20 @@
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
 - With `[tls]` on, browsers can open the server's notebook. In 0.1.5 and earlier, the TLS handshake failed
   ([#23](https://github.com/pintaildb/pintaildb/pull/23)).
+- The server's Docker image, started without a configuration, says how to make one and start with it. Before, it only said
+  "No such file or directory"
+  ([#21](https://github.com/pintaildb/pintaildb/pull/21)).
 
 ### Performance
 
 - `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
   0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
+
+### Documentation
+
+- The server's image has a description on [Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server): how to start it,
+  connect to it, turn on TLS and upgrade it. Every release updates it
+  ([#19](https://github.com/pintaildb/pintaildb/pull/19)).
 
 ## 0.1.5
 

@@ -1,8 +1,11 @@
 # Distributed queries: design draft ("Level 3")
 
-Status, 2026-12-09: a draft; the first part of phase 2 is built (§5.5): exchanges between plan fragments
-over an in-memory transport, pausable pipelines, and a forced-exchange test mode that the corpus runs in CI.
-Everything else is planned. **Paused on 2026-12-09** in favour of single-node speed and resumed on 2026-12-16; §14 says where it stands. Revised twice on 2026-12-08 the same day: after a survey of about 25
+Status, 2026-12-22: PintailDB runs queries on worker processes (experimental): `pintaildb-server` is the coordinator, and
+workers run the parts of a query over Parquet, CSV and JSON files that the cost model expects to be worth it. §10 says how
+far each phase is, §7 how the cluster works, and §14 what was done and measured, in order. What no section calls built is
+still a plan. All measurements so far ran on one machine, so what a real network costs is not known yet.
+
+The design was written on 2026-12-08, before any of it was built. It was revised twice the same day: after a survey of about 25
 distributed engines (Spark, Flink, Daft, Ray Data, Trino, Prestissimo/Velox, Impala, Greenplum, StarRocks,
 Doris, ClickHouse, CockroachDB, Ballista, datafusion-distributed, Databend, Polars Cloud, Sail, Snowflake,
 BigQuery/Dremel, Redshift, Polaris, MotherDuck, smallpond), and after a survey of research papers on
@@ -251,9 +254,8 @@ the operator is dropped now. Phase 691 runs a Top-N over split rows in each part
 `limit + offset` rows, and again over their gather; a LIMIT of a constant number of rows the same way (where only
 filters and projections lie between it and its scans, it still reads them whole and gives the scan's first rows).
 Splits handed out in min/max order, so that later ones are skipped, need the coordinator (§4.1). A full ORDER BY still
-sorts in one place: range repartitioning from a sample is phase 5. Only forced-exchange mode turns the pass on so far;
-the cost model and the other rows of the table come next. Splits are fixed per copy for now: lazy enumeration and
-handing splits out as workers ask (§7.1) need the coordinator.
+sorts in one place: range repartitioning from a sample is phase 5. The cost model turns the pass on, or forced-exchange
+mode. Splits are fixed per copy for now: lazy enumeration and handing splits out as workers ask (§7.1) are not built.
 
 Phase 694 made the plans show what the pass did. The pass plans after the column bindings are resolved, where the
 optimizer's estimates no longer find their statistics (a join came out as a cross product, ~18 billion rows), so each
@@ -504,8 +506,8 @@ In `crates/pintaildb-core/src/execution/exchange/`:
 - Frames and the chunk codec (phase 642, §14): a transport that asks for encoding gets frames of encoded chunks,
   counted against the byte cap at their exact size.
 
-Not built yet: the replay window (frames are acknowledged as soon as they are read) and the distributed planner of
-§4, which will place exchanges itself. The per-stream choice of LZ4 (§5.4) is phase 652.
+Not built yet: the replay window (frames are acknowledged as soon as they are read). The per-stream choice of LZ4 (§5.4)
+is phase 652. The distributed planner of §4 places the exchanges, and between processes the frames go over Flight (§7).
 
 ## 6. Storage and catalog
 
@@ -629,7 +631,9 @@ which nobody else reads.
     workers, so `setseed` holds. An interrupt or the deadline ends the second run as it does the first. An aggregate,
     a sort or a Top-N on the workers gives its first row late; a query that only filters gives it at once, and fails,
     as its rows would come again in another order. Once per cut, as a query that brings down each worker it runs on
-    must not go through the whole cluster. With no worker left the query fails: the coordinator has planned only the
+    must not go through the whole cluster. A file server that is down is not a lost worker: its errors have kinds of their
+    own, never `Connection`, and end the query at once. (An extension can give an error of that kind; its cut would run
+    twice.) With no worker left the query fails: the coordinator has planned only the
     fragments it shows. The next query runs on those left. Each run has a number of its own, which its requests,
     streams and exchanges on the workers go by, so nothing left of the first run reaches the second; a worker that is
     cut off gives up its share once its coordinator does not answer for 15 s, and registers again when it can. The
@@ -678,7 +682,8 @@ which nobody else reads.
   - **On other machines**: the coordinator calls a worker back before it takes it, as one that cannot be called (a
     firewall) would fail every query; the worker says so and tries again. A worker called at an address that is not
     loopback may be on another machine (`--listen`, and `--advertise` where the two differ), so from then on cuts that
-    read files of the local file system stay in the coordinator's process.
+    read files of the local file system stay in the coordinator's process, even if both have the same folder. All workers
+    must be of the coordinator's platform, as the build's name has the processor and the system in it.
 
 ### 7.1 Scheduling
 
@@ -803,8 +808,8 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   the rows of a query without a top-level ORDER BY in any order. `tools/sqllogictest/forced_exchange_differences.txt`
   lists the files that differ for a reason that isn't a bug (an overflow that depends on row order, a row lost
   to pruning by design). The corpus has no regressions at N = 1, 3 and 4, and CI runs it at N = 3 and in
-  mode 3 (the matrix job `sqllogictest-forced`, phase 659). Mode 2 needs the planner of phase 3; since phase 671 the forced modes split scans as mode 2 will (§4, "Built so
-  far"), so a round-robin exchange is left only over inputs that can't be split.
+  mode 3 (the matrix job `sqllogictest-forced`, phase 659). `--workers N` runs it with workers in one process (§7).
+  Since phase 671 the forced modes split scans too (§4, "Built so far"), so a round-robin exchange is left only over inputs that can't be split.
 - **Random strategy forcing:** broadcast vs partitioned join chosen at random gives identical results. Built in phase
   686: forced mode chooses each join's way at random (`PINTAILDB_FORCE_JOIN=random:SEED`, seed 0 by default), and
   `sqllogictest --force-join` runs the corpus with `partitioned`, `broadcast`, `random:SEED` or `cap:BYTES`.
@@ -828,14 +833,31 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
 ## 10. Phases
 
 Phases 0–3 run on one laptop and bring most of the design risk into the open. Phase 4 is the first version
-that runs real queries on several nodes. Track A runs before phase 4 and pays in single mode too.
+that runs real queries on several nodes. Track A pays in single mode too; it was to run before phase 4, which started
+without it.
+
+Where each phase stands, 2026-12-22. "Done when" in the table after this one is the goal, and no phase but 1 meets all of
+its own yet:
+
+| Phase | Status | Built | Left |
+|---|---|---|---|
+| A | in part | fewer requests for remote Parquet files; join filters on scans in single mode | the goals were not measured; hedged requests, adaptive pre-aggregation, the stride scheduler |
+| 0 | started | the client is a crate of its own, `pintaildb-main` | the other crates, whose cycles need a design first; process-wide state (`RANDOM_STATE`) |
+| 1 | done | fragment format, envelope, round-trip check, capability check | a few plans have no form and run in the coordinator's process (§14, item 7) |
+| 2 | built | exchanges, pausable pipelines, codec, LZ4 per stream, forced modes in CI | the replay window |
+| 3 | mostly built | the planner's pass, scan splits, two-phase aggregates, broadcast joins, Top-N, `EXPLAIN`, cost model | LIMIT pushdown into scans, co-partition awareness, estimated against actual rows by fingerprint; the chosen N is within 1.25× of the best on average only |
+| 4 | **in progress** | worker processes, TLS, reads from object stores, `[cluster]` in the server, a retry when a worker is lost | file assignment by consistent hashing, stealing, cache by owner, runtime filters, the switch to a broadcast at run time, cloning of slow tasks, OpenTelemetry, the simulation suite; a run on several machines, and one on S3 past a node's memory |
+| 5 | in part | partitioned hash joins; 19 of the 22 queries of TPC-H run whole on workers (17, 20 and 21 in part) | distributed sort (range partitioning is built, but no plan uses it), windows, set operations, holistic aggregates, skew, a memory pool per node |
+| 6 | not started | nothing | all of it: a lost worker repeats all fragments of a cut, not only the lost tasks |
+| 7 | not started | nothing distributed; Iceberg tables are read on one node | the catalog, writes, distributed `COPY TO` |
+| 8 | not started | nothing | all of it (optional) |
 
 | Phase | Work | Done when | Study |
 |---|---|---|---|
 | A (before 4) | Object-store reader (§6.1); decode improvements (§6.2); join filters pruning splits, row groups and pages, sized from actual counts, LIP order (§4.1); top-k and LIMIT pruning; adaptive pre-aggregation (§4.2); stride scheduler (§7.1) | Single-node TPC-H on S3 at SF100 within 2.5× of the in-memory run (Durner: 2.42×); average GET ≥ 8 MiB; pruning measured on a skewed workload; single-mode TPC-H not slower | Durner et al., BtrBlocks, Snowflake pruning, LIP, Umbra scheduler |
 | 0 | Crate split of `pintaildb-core`. Move process-wide and thread-local state (`RANDOM_STATE`, optimizer thread-locals, others found) onto the database instance | Clippy gate clean; two engine instances in one process with different settings and extensions give independent results; TPC-H timings unchanged | Doris (per-task local state) |
 | 1 (phases 698, 719, 726, 733, §3) | Native fragment format and its gaps; fragment envelope; round-trip verification; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
-| 2 (in progress: §5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintaildb-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
+| 2 (§5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintaildb-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
 | 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; cost model for distribute-or-not and N; co-partition awareness; estimated-vs-actual logging; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode; on TPC-H and TPC-DS the chosen N is within 1.25× of the best N found by sweeping, in node-seconds | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB, Leis & Kuschewski, AutoExecutor |
 | 4 (in progress: phases 737, 748, 751, 758, 763, 765, §7) | `pintaildb-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
 | 5 | Partitioned hash join; distributed sort; window; DISTINCT and set operations; holistic aggregates; partitioned-join runtime filters merged at the coordinator; predicate transfer over the join graph; heavy-hitter sketch at shuffle write; local rebalancing after shuffles; per-node memory pool with exchange budget; differential runner in CI | All 22 TPC-H queries and a TPC-DS subset distributed; bytes shuffled per query lower than in phase 4; a one-hot-key skew test completes without OOM | Greenplum Motions, Doris runtime filters and Local Exchange, Predicate Transfer, Flow-Join, Ray range sampling |
@@ -868,13 +890,15 @@ Decided:
 - Persisting every exchange: **rejected as a default**; chosen per query by cost (§7.2).
 - Deferred: RDMA, learned optimizers, GPUs (gains appear only at tens of TB or need SCOPE-scale telemetry).
 
+Settled by measuring, or by building it:
+
+- Our own codec against Arrow IPC: ours sends 15% fewer bytes and decodes 3.6 times as fast (§14, phase 642).
+- Wire compression: each stream measures and chooses. LZ4 pays at 1 Gbit/s, not from 10 Gbit/s up (§14, phase 652).
+- Pull or push between processes: pull, one Flight `DoGet` stream for each process that writes the exchange (§7).
+
 Still open, to be measured by us (no paper settles them):
 
-- Cost of converting our vectors to Arrow IPC against our own codec (phase 2).
-- The adaptive wire-compression policy and its thresholds (phase 2).
 - Round-robin send scheduling on cloud TCP.
-- Pull (Flight `DoGet` with tokens) or credit-based push (`DoExchange`) for the network transport; both fit
-  §5.1, and per-receiver rings (DFI, SIGMOD 2021) favour credit-based push for bandwidth.
 - The adaptive pre-aggregation threshold (0.8 is a guess).
 - Default broadcast cap and the distribute-or-not threshold: tune on TPC-H and TPC-DS in phases 3–5.
 - Whether persisted shuffle should ever target object storage rather than local NVMe.
@@ -1128,8 +1152,6 @@ parts, but a full pool did it without them too. Such a build now spills when the
   into 64 parts by the next six bits of its keys' hash, build and probe rows alike, up to four times, as C++
   repartitions with more radix bits; forced spill splits every partition past 256 KiB, so the corpus runs it. Both
   files pass again (0 of 30 runs each, on the laptop).
-- The CI job `sqllogictest-forced` (forced exchanges, and mode 3) has never run: CI runs only for `v*` tags, pull
-  requests and manual runs. Mode 3 was checked with its flags (`-j 2 --timeout 60`) on the Ubuntu box.
 
 **To resume.**
 
@@ -1191,9 +1213,19 @@ parts, but a full pool did it without them too. Such a build now spills when the
    751 adds TLS with certificates on both sides, so workers may be on other machines. Phase 758 lets workers read
    object stores, at first with credentials of their own; since phase 763 they have none, and read with URLs signed for
    the query with the session's. Phase 765 makes the server a coordinator (`[cluster]` in its
-   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Next, in no order: the rates of S3 and of a real network in the cost model, and the 3 queries of TPC-H that run only in part on workers (17, 20 and 21, where
-   a delim join is below an exchange: the gathers in it go to workers, the cut around it does not; 2, 11, 15, 16 and
-   22 run whole since phase 852, which cuts gathers in the middle of a region and sends shared rows along); tables of a shared file; SAS URLs for Azure.
+   configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Phase 852 cuts gathers in the middle of a
+   region and sends shared rows along, so queries 2, 11, 15, 16 and 22 of TPC-H run whole on workers.
+8. A query whose worker is lost runs again ([#16](https://github.com/pintaildb/pintaildb/pull/16), §7).
+
+**What comes next**, the first two first:
+
+- Time TPC-H on two machines, for the network's rate in the cost model, which is assumed to be 10 Gbit/s.
+- Let the coordinator run a query itself when no worker is left.
+- The rates of S3 in the cost model.
+- Queries 17, 20 and 21 of TPC-H, where a delim join is below an exchange: the gathers in it go to workers, the cut around
+  it does not.
+- Send workers the version of each file, so that one replaced after the query was planned is an error (§7).
+- Tables of a shared file, files in a folder that several machines share, and SAS URLs for Azure.
 
 **Learned on the way.**
 

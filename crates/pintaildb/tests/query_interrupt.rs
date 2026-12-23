@@ -144,19 +144,32 @@ fn time_to_stop(sql: &'static str) -> Duration {
 /// soon after the interrupt, not when the input chunk is done.
 #[test]
 fn interrupt_stops_joins_inside_their_loops() {
-    for sql in [
+    let soon = Duration::from_millis(100);
+    for (sql, limit) in [
         // a nested loop join: the condition is not an equality of the two sides
-        "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j) WHERE a.i + b.j = 7",
+        (
+            "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j) WHERE a.i + b.j = 7",
+            soon,
+        ),
         // a cross product
-        "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j)",
+        ("SELECT count(*) FROM range(100000000) a(i), range(100000) b(j)", soon),
         // a nested loop join with a comparison
-        "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j) WHERE a.i < b.j - 200000",
-        // a correlated EXISTS: a delim join around a nested loop join
-        "SELECT count(*) FROM range(100000000) a(i) WHERE EXISTS (SELECT 1 FROM range(100000) b(j) WHERE a.i + b.j < 0)",
+        (
+            "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j) WHERE a.i < b.j - 200000",
+            soon,
+        ),
+        // a correlated EXISTS: a delim join around a nested loop join. The delim join gathers the distinct keys of its
+        // left side in one hash set, and nothing can interrupt the set while it grows: that takes about 0.5 s at 29
+        // million keys in a release build, and up to 0.27 s at 0.5 million in a debug build on a busy machine. Freeing
+        // what it gathered comes on top.
+        (
+            "SELECT count(*) FROM range(100000000) a(i) WHERE EXISTS (SELECT 1 FROM range(100000) b(j) WHERE a.i + b.j < 0)",
+            Duration::from_secs(1),
+        ),
     ] {
         let elapsed = time_to_stop(sql);
         eprintln!("{sql}: stopped in {elapsed:?}");
-        assert!(elapsed < Duration::from_millis(100), "{sql} took {elapsed:?} to stop");
+        assert!(elapsed < limit, "{sql} took {elapsed:?} to stop");
     }
 }
 

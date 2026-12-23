@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Smoke test of a pintaildb-server image: starts a container without TLS, waits until it is ready, checks that the
-# notebook serves its web app (not the page that says how to build it), logs in to it and runs a query.
+# Smoke test of a pintaildb-server image: checks what it says without a configuration, starts a container without TLS,
+# waits until it is ready, checks that the notebook serves its web app (not the page that says how to build it), logs in
+# to it and runs a query.
 #
 #   crates/pintaildb-server/docker/smoke-test.sh pintaildb-server
 #
@@ -15,6 +16,20 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
+
+# without a configuration the image says how to make one, also where Docker made a folder of a missing file
+mkdir "$work/folder"
+for mount in "" "$work/folder:/etc/pintaildb/pintaildb-server.toml:ro"; do
+    if help=$(docker run --rm ${mount:+-v "$mount"} "$image" 2>&1); then
+        echo "smoke test failed: the image started without a configuration" >&2
+        exit 1
+    fi
+    if ! grep -q 'hash-password alice' <<<"$help" || { [ -n "$mount" ] && ! grep -q 'is a folder' <<<"$help"; }; then
+        echo "smoke test failed: without a configuration the image said: $help" >&2
+        exit 1
+    fi
+done
+echo "without a configuration: says how to make one"
 
 users=$(echo 'smoke-password' | docker run --rm -i "$image" hash-password smoke --database smoke)
 # linux/amd64 has a second build, for x86-64-v3, which the entry point runs where the processor has it: the plain one
