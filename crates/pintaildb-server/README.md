@@ -166,6 +166,8 @@ The sources, the configuration examples and the tests.
 | `pintaildb-server.example.toml` | A commented example configuration: listen address, data folder, TLS, limits, the HTTP and Flight listeners, logging and users, with backups, the audit log, token logins and remote databases as commented-out sections. |
 | `docker/pintaildb-server.toml` | The configuration of the container image, listening on every address with databases in `/var/lib/pintaildb`. |
 | `docker/README.md` | How to build and run the container image. |
+| `docker/DOCKERHUB.md` | The image's page on Docker Hub: what it is and how to run it. |
+| `docker/publish-page.sh` | Puts that page and the short description on Docker Hub; `--check` only checks them against its limits. |
 
 ### Tests
 
