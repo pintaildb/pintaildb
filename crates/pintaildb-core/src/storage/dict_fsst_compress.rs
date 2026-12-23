@@ -6,9 +6,10 @@
 //! (`ENCODED_ALL_UNIQUE`). Where that is when a segment ends depends on how well FSST encodes, and the FSST of
 //! `fsst.rs` trains as C++ does but not byte for byte the same.
 
-use super::encode::{Encoded, pack};
+use super::bitpacking::pack_words;
+use super::encode::Encoded;
 use super::fsst::SymbolTable;
-use hashbrown::HashMap;
+use super::string_table::StringTable;
 
 /// `sizeof(dict_fsst_compression_header_t)`.
 const HEADER_SIZE: usize = 16;
@@ -84,8 +85,10 @@ struct Segment<'a> {
     to_encode: Vec<&'a [u8]>,
     to_encode_sum: usize,
     /// `current_string_map`: the strings as they came, by their entry less one; it takes no more once full
-    map: HashMap<Vec<u8>, u32>,
+    map: StringTable<'a>,
     map_full: bool,
+    /// `Regular`: the strings of the dictionary
+    originals: Vec<&'a [u8]>,
 }
 
 struct Compressor<'a> {
@@ -95,11 +98,13 @@ struct Compressor<'a> {
     map_size: usize,
     segment: Segment<'a>,
     done: Vec<Encoded>,
+    /// the memory in which a string is encoded
+    encoded: Vec<u8>,
 }
 
 impl<'a> Segment<'a> {
     /// `CreateEmptySegment`.
-    fn new(disable_fsst: bool) -> Self {
+    fn new(disable_fsst: bool, map: StringTable<'a>) -> Self {
         Self {
             mode: if disable_fsst { Mode::NotEncoded } else { Mode::Regular },
             dictionary: Vec::new(),
@@ -115,8 +120,9 @@ impl<'a> Segment<'a> {
             symbol_table: Vec::new(),
             to_encode: Vec::new(),
             to_encode_sum: 0,
-            map: HashMap::new(),
+            map,
             map_full: false,
+            originals: Vec::new(),
         }
     }
 
@@ -125,16 +131,15 @@ impl<'a> Segment<'a> {
     }
 
     /// `PrimitiveDictionary::Insert`: an entry is the index of its insertion.
-    fn remember(&mut self, string: &[u8], map_size: usize) {
-        if self.map_full || self.map.contains_key(string) {
+    fn remember(&mut self, string: &'a [u8], hash: u64, map_size: usize) {
+        if self.map_full || self.map.find(hash, string).is_some() {
             return;
         }
         if self.map.len() + 1 > map_size {
             self.map_full = true;
             return;
         }
-        let index = self.map.len() as u32;
-        self.map.insert(string.to_vec(), index);
+        self.map.insert(hash, string);
     }
 
     fn available(&self, block_size: usize) -> usize {
@@ -174,11 +179,13 @@ impl<'a> Segment<'a> {
     }
 
     /// `AddToDictionary`: `string` as the segment stores it (encoded in `ENCODED_ALL_UNIQUE`), `original` as it
-    /// came.
+    /// came, whose hash is `hash`.
+    #[allow(clippy::too_many_arguments)]
     fn add_to_dictionary(
         &mut self,
         string: &[u8],
         original: &'a [u8],
+        hash: u64,
         recalculate_indices: bool,
         block_size: usize,
         map_size: usize,
@@ -227,10 +234,13 @@ impl<'a> Segment<'a> {
         } else {
             self.lengths.push(length as u32);
             self.dictionary.extend_from_slice(string);
+            if self.mode == Mode::Regular {
+                self.originals.push(original);
+            }
         }
         // all unique strings aren't looked up
         if self.mode != Mode::EncodedAllUnique {
-            self.remember(original, map_size);
+            self.remember(original, hash, map_size);
         }
         if higher_lengths {
             self.lengths_width = lengths_width;
@@ -281,13 +291,7 @@ impl<'a> Segment<'a> {
         } else {
             Mode::Encoded
         };
-        let mut strings = Vec::with_capacity(self.lengths.len() - 1);
-        let mut at = 0;
-        for length in &self.lengths[1..] {
-            let length = *length as usize;
-            strings.push(&self.dictionary[at..at + length]);
-            at += length;
-        }
+        let strings = std::mem::take(&mut self.originals);
         let Some(table) = SymbolTable::train(&strings) else {
             return Mode::NotEncoded;
         };
@@ -320,12 +324,11 @@ impl<'a> Segment<'a> {
             self.indices_space = 0;
         }
         // the map keeps the strings as they came, but for all unique ones, which aren't looked up
-        let originals: Vec<Vec<u8>> = strings.iter().map(|s| s.to_vec()).collect();
         self.map.clear();
         self.map_full = false;
         if mode == Mode::Encoded {
-            for string in &originals {
-                self.remember(string, map_size);
+            for string in strings {
+                self.remember(string, self.map.hash(string), map_size);
             }
         }
         self.lengths[1..].copy_from_slice(&lengths);
@@ -360,12 +363,12 @@ impl<'a> Segment<'a> {
         segment.resize(align(segment.len()), 0);
         segment.extend_from_slice(symbols);
         segment.resize(align(segment.len()), 0);
-        let lengths: Vec<u128> = self.lengths.iter().map(|l| u128::from(*l)).collect();
-        segment.extend_from_slice(&pack(&lengths, self.lengths_width));
+        let lengths = self.lengths.iter().map(|length| u64::from(*length));
+        pack_words(lengths, self.lengths_width as u32, &mut segment);
         if self.indices_width > 0 {
             segment.resize(align(segment.len()), 0);
-            let indices: Vec<u128> = self.indices.iter().map(|i| u128::from(*i)).collect();
-            segment.extend_from_slice(&pack(&indices, self.indices_width));
+            let indices = self.indices.iter().map(|index| u64::from(*index));
+            pack_words(indices, self.indices_width as u32, &mut segment);
         }
         (segment, self.tuple_count)
     }
@@ -377,20 +380,21 @@ impl<'a> Compressor<'a> {
         let (block_size, map_size) = (self.block_size, self.map_size);
         let segment = &mut self.segment;
         let recalculate = segment.mode != Mode::EncodedAllUnique && segment.tuple_count.is_multiple_of(GROUP);
-        let lookup = if segment.mode == Mode::EncodedAllUnique || is_null {
-            Some(0)
+        let (hash, lookup) = if segment.mode == Mode::EncodedAllUnique || is_null {
+            (0, Some(0))
         } else {
-            segment.map.get(string).map(|index| index + 1)
+            let hash = segment.map.hash(string);
+            (hash, segment.map.find(hash, string).map(|index| index + 1))
         };
         match segment.mode {
             Mode::Regular | Mode::NotEncoded => match lookup {
                 Some(lookup) => segment.add_lookup(lookup, recalculate, block_size),
-                None => segment.add_to_dictionary(string, string, recalculate, block_size, map_size),
+                None => segment.add_to_dictionary(string, string, hash, recalculate, block_size, map_size),
             },
             Mode::Encoded => {
                 let add = |segment: &mut Segment<'a>| match lookup {
                     Some(lookup) => segment.add_lookup(lookup, recalculate, block_size),
-                    None => segment.add_to_dictionary(string, string, recalculate, block_size, map_size),
+                    None => segment.add_to_dictionary(string, string, hash, recalculate, block_size, map_size),
                 };
                 if add(segment) {
                     return true;
@@ -402,9 +406,11 @@ impl<'a> Compressor<'a> {
                 add(segment)
             }
             Mode::EncodedAllUnique => {
-                let mut encoded = Vec::new();
+                let mut encoded = std::mem::take(&mut self.encoded);
                 segment.table.as_ref().expect("encoded").compress(string, &mut encoded);
-                segment.add_to_dictionary(&encoded, string, recalculate, block_size, map_size)
+                let fits = segment.add_to_dictionary(&encoded, string, hash, recalculate, block_size, map_size);
+                self.encoded = encoded;
+                fits
             }
         }
     }
@@ -420,7 +426,9 @@ impl<'a> Compressor<'a> {
                 fits = self.compress_row(string, is_null);
             }
             if !fits {
-                let full = std::mem::replace(&mut self.segment, Segment::new(self.disable_fsst));
+                let mut map = std::mem::take(&mut self.segment.map);
+                map.clear();
+                let full = std::mem::replace(&mut self.segment, Segment::new(self.disable_fsst, map));
                 if full.tuple_count > 0 {
                     self.done.push(full.finalize());
                 }
@@ -440,15 +448,20 @@ pub fn compress(strings: &[&[u8]], valid: &[bool], block_size: usize, fsst_limit
         disable_fsst,
         contains_nulls: valid.iter().any(|valid| !*valid),
         map_size: strings.len().min(block_size) / 2,
-        segment: Segment::new(disable_fsst),
+        segment: Segment::new(disable_fsst, StringTable::default()),
         done: Vec::new(),
+        encoded: Vec::new(),
     };
     for (string, valid) in strings.iter().zip(valid) {
         compressor.add(string, !*valid);
     }
-    let last = std::mem::replace(&mut compressor.segment, Segment::new(disable_fsst));
+    let Compressor {
+        segment: last,
+        mut done,
+        ..
+    } = compressor;
     if last.tuple_count > 0 {
-        compressor.done.push(last.finalize());
+        done.push(last.finalize());
     }
-    compressor.done
+    done
 }

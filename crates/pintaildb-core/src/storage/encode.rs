@@ -491,7 +491,7 @@ fn alp_vector<T: AlpFloat>(values: &[T], raw: &[u8], candidates: &[(u8, u8)], fa
     vector.extend_from_slice(&(exceptions.len() as u16).to_le_bytes());
     vector.extend_from_slice(&low.to_le_bytes());
     vector.push(bits as u8);
-    vector.extend_from_slice(&pack_words(differences, bits as u32));
+    pack_words(differences, bits as u32, &mut vector);
     for &row in &exceptions {
         vector.extend_from_slice(&raw[row * T::WIDTH..(row + 1) * T::WIDTH]);
     }
@@ -644,8 +644,8 @@ pub fn encode_alprd(data: &[u8], width: usize, block_size: usize, fallback: bool
                 index => u64::from(index),
             });
             let mut vector = (exceptions.len() as u16).to_le_bytes().to_vec();
-            vector.extend_from_slice(&pack_words(lefts, left_bits as u32));
-            vector.extend_from_slice(&pack_words(values.iter().copied(), right as u32));
+            pack_words(lefts, left_bits as u32, &mut vector);
+            pack_words(values.iter().copied(), right as u32, &mut vector);
             for (_, left) in &exceptions {
                 vector.extend_from_slice(&left.to_le_bytes());
             }

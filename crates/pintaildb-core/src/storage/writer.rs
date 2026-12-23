@@ -179,7 +179,7 @@ struct StringStatsOut {
 }
 
 impl StringStatsOut {
-    fn of(strings: impl Iterator<Item = Vec<u8>>, varchar: bool) -> Self {
+    fn of<'a>(strings: impl Iterator<Item = &'a [u8]>, varchar: bool) -> Self {
         let mut result = Self {
             bounds: None,
             cut: (false, false),
@@ -188,20 +188,16 @@ impl StringStatsOut {
             min_length: u32::MAX,
             total_length: Some(0),
         };
+        let mut bounds: Option<(&[u8], &[u8])> = None;
         for string in strings {
             let length = u32::try_from(string.len()).unwrap_or(u32::MAX);
             result.max_length = result.max_length.max(length);
             result.min_length = result.min_length.min(length);
             result.total_length = result.total_length.and_then(|t| t.checked_add(string.len() as u64));
-            result.has_unicode |= varchar && string.iter().any(|b| *b >= 0x80);
-            result.bounds = Some(match result.bounds.take() {
-                None => (string.clone(), string),
-                Some((min, max)) => (
-                    if string < min { string.clone() } else { min },
-                    if string > max { string } else { max },
-                ),
-            });
+            result.has_unicode |= varchar && !string.is_ascii();
+            bounds = Some(bounds.map_or((string, string), |(min, max)| (min.min(string), max.max(string))));
         }
+        result.bounds = bounds.map(|(min, max)| (min.to_vec(), max.to_vec()));
         result
     }
 
@@ -507,16 +503,26 @@ pub(super) fn compare(physical: PhysicalType, a: &[u8; 16], b: &[u8; 16]) -> Ord
 
 /// The values of a flat vector as a segment has them.
 pub(super) fn raw_bytes(vector: &Vector, count: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    append_raw_bytes(vector, count, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// `raw_bytes`, at the end of `out`.
+fn append_raw_bytes(vector: &Vector, count: usize, out: &mut Vec<u8>) -> Result<()> {
+    let at = out.len();
     macro_rules! plain {
-        ($t:ty) => {
-            vector.data::<$t>()[..count]
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect()
-        };
+        ($t:ty) => {{
+            const WIDTH: usize = size_of::<$t>();
+            out.resize(at + count * WIDTH, 0);
+            let (slots, _) = out[at..].as_chunks_mut::<WIDTH>();
+            for (slot, value) in slots.iter_mut().zip(&vector.data::<$t>()[..count]) {
+                *slot = value.to_le_bytes();
+            }
+        }};
     }
-    Ok(match vector.physical_type() {
-        PhysicalType::Bool => vector.data::<bool>()[..count].iter().map(|&b| u8::from(b)).collect(),
+    match vector.physical_type() {
+        PhysicalType::Bool => out.extend(vector.data::<bool>()[..count].iter().map(|&b| u8::from(b))),
         PhysicalType::Int8 => plain!(i8),
         PhysicalType::UInt8 => plain!(u8),
         PhysicalType::Int16 => plain!(i16),
@@ -529,22 +535,70 @@ pub(super) fn raw_bytes(vector: &Vector, count: usize) -> Result<Vec<u8>> {
         PhysicalType::Double => plain!(f64),
         PhysicalType::Int128 => plain!(i128),
         PhysicalType::UInt128 => plain!(u128),
-        PhysicalType::Interval => vector.data::<Interval>()[..count]
-            .iter()
-            .flat_map(|v| {
-                let mut bytes = [0; 16];
-                bytes[..4].copy_from_slice(&v.months.to_le_bytes());
-                bytes[4..8].copy_from_slice(&v.days.to_le_bytes());
-                bytes[8..].copy_from_slice(&v.micros.to_le_bytes());
-                bytes
-            })
-            .collect(),
+        PhysicalType::Interval => {
+            for value in &vector.data::<Interval>()[..count] {
+                out.extend_from_slice(&value.months.to_le_bytes());
+                out.extend_from_slice(&value.days.to_le_bytes());
+                out.extend_from_slice(&value.micros.to_le_bytes());
+            }
+        }
         other => return Err(internal(&format!("no fixed width for {other:?}"))),
-    })
+    }
+    Ok(())
 }
 
 /// The smallest and largest value of the rows that aren't NULL.
 fn bounds(physical: PhysicalType, data: &[u8], width: usize, valid: &[bool]) -> Option<([u8; 16], [u8; 16])> {
+    /// `less` as `compare` has it, over values of one type; of equal ones the first stays.
+    fn typed<T: Copy>(mut values: impl Iterator<Item = T>, less: impl Fn(T, T) -> bool) -> Option<(T, T)> {
+        let first = values.next()?;
+        Some(values.fold((first, first), |(min, max), value| {
+            (
+                if less(value, min) { value } else { min },
+                if less(max, value) { value } else { max },
+            )
+        }))
+    }
+    macro_rules! typed {
+        ($t:ty, $less:expr) => {{
+            const WIDTH: usize = size_of::<$t>();
+            let values = data
+                .as_chunks::<WIDTH>()
+                .0
+                .iter()
+                .map(|bytes| <$t>::from_le_bytes(*bytes));
+            let bounds = if valid.iter().all(|valid| *valid) {
+                typed(values, $less)
+            } else {
+                typed(
+                    values.zip(valid).filter(|(_, valid)| **valid).map(|(value, _)| value),
+                    $less,
+                )
+            };
+            return bounds.map(|(min, max)| {
+                let mut bytes = ([0; 16], [0; 16]);
+                bytes.0[..WIDTH].copy_from_slice(&min.to_le_bytes());
+                bytes.1[..WIDTH].copy_from_slice(&max.to_le_bytes());
+                bytes
+            });
+        }};
+    }
+    match physical {
+        PhysicalType::Bool | PhysicalType::UInt8 => typed!(u8, |a, b| a < b),
+        PhysicalType::Int8 => typed!(i8, |a, b| a < b),
+        PhysicalType::Int16 => typed!(i16, |a, b| a < b),
+        PhysicalType::UInt16 => typed!(u16, |a, b| a < b),
+        PhysicalType::Int32 => typed!(i32, |a, b| a < b),
+        PhysicalType::UInt32 => typed!(u32, |a, b| a < b),
+        PhysicalType::Int64 => typed!(i64, |a, b| a < b),
+        PhysicalType::UInt64 => typed!(u64, |a, b| a < b),
+        PhysicalType::Int128 => typed!(i128, |a, b| a < b),
+        PhysicalType::UInt128 => typed!(u128, |a, b| a < b),
+        // NaN is above everything else, as in `compare_floats`
+        PhysicalType::Float => typed!(f32, |a: f32, b: f32| a < b || (b.is_nan() && !a.is_nan())),
+        PhysicalType::Double => typed!(f64, |a: f64, b: f64| a < b || (b.is_nan() && !a.is_nan())),
+        _ => {}
+    }
     let mut result: Option<([u8; 16], [u8; 16])> = None;
     for (value, _) in data.chunks_exact(width).zip(valid).filter(|(_, valid)| **valid) {
         let mut bytes = [0; 16];
@@ -2277,7 +2331,7 @@ impl<'a> Writer<'a> {
         let width = fixed_width(physical).ok_or_else(|| write_not_ported(&format!("a column of type {ty}")))?;
         let mut data = Vec::with_capacity(valid.len() * width);
         for part in parts {
-            data.extend_from_slice(&raw_bytes(&part.vector, part.count)?);
+            append_raw_bytes(&part.vector, part.count, &mut data)?;
         }
         let stored = if valid.iter().all(|v| *v) {
             data
@@ -2826,7 +2880,11 @@ impl<'a> Writer<'a> {
         let rows = parts.iter().map(|part| part.count).sum();
         let mut valid = Vec::with_capacity(rows);
         for part in parts {
-            valid.extend((0..part.count).map(|row| part.vector.is_valid(row)));
+            if part.vector.validity().all_valid() {
+                valid.resize(valid.len() + part.count, true);
+            } else {
+                valid.extend((0..part.count).map(|row| part.vector.is_valid(row)));
+            }
         }
         let physical = ty.physical_type();
         // the data of a column is analyzed before its validity, which DICT_FSST covers
@@ -2938,14 +2996,12 @@ impl<'a> Writer<'a> {
                 let data = part.vector.data::<StringT>();
                 (0..part.count).map(move |row| {
                     // SAFETY: the row is valid, so its string lives in the heap of the vector
-                    part.vector
-                        .is_valid(row)
-                        .then(|| unsafe { data[row].as_bytes() }.to_vec())
+                    part.vector.is_valid(row).then(|| unsafe { data[row].as_bytes() })
                 })
             });
             for segment in &mut segments {
-                let strings: Vec<Vec<u8>> = values.by_ref().take(segment.tuple_count).flatten().collect();
-                segment.stats.strings = Some(StringStatsOut::of(strings.into_iter(), varchar));
+                let strings = values.by_ref().take(segment.tuple_count).flatten();
+                segment.stats.strings = Some(StringStatsOut::of(strings, varchar));
             }
             if segments.is_empty() {
                 stats.strings = Some(StringStatsOut::of(std::iter::empty(), varchar));
@@ -4459,10 +4515,21 @@ fn encoded_size(segments: &[Encoded]) -> usize {
 /// `RLEFinalAnalyze`: a count and a value for each run; a NULL goes on with the run before it, and a
 /// run ends at the most a count holds.
 fn rle_score(data: &[u8], valid: &[bool], width: usize) -> usize {
+    match width {
+        1 => rle_score_of::<1>(data, valid),
+        2 => rle_score_of::<2>(data, valid),
+        4 => rle_score_of::<4>(data, valid),
+        8 => rle_score_of::<8>(data, valid),
+        16 => rle_score_of::<16>(data, valid),
+        _ => unreachable!("a value of {width} bytes"),
+    }
+}
+
+fn rle_score_of<const WIDTH: usize>(data: &[u8], valid: &[bool]) -> usize {
     let mut seen_count = 0usize;
-    let mut last: Option<&[u8]> = None;
+    let mut last: Option<&[u8; WIDTH]> = None;
     let mut last_seen = 0u32;
-    for (value, valid) in data.chunks_exact(width).zip(valid) {
+    for (value, valid) in data.as_chunks::<WIDTH>().0.iter().zip(valid) {
         if *valid {
             match last {
                 None => {
@@ -4487,7 +4554,7 @@ fn rle_score(data: &[u8], valid: &[bool], width: usize) -> usize {
             seen_count += 1;
         }
     }
-    (2 + width) * seen_count
+    (2 + WIDTH) * seen_count
 }
 
 /// The name `force_compression` gives a method.
