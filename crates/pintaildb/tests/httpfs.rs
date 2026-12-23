@@ -818,8 +818,8 @@ fn a_throttled_scan_goes_on() {
         .query("SET http_retry_wait_ms = 1; SET http_retry_backoff = 1")
         .unwrap();
     assert_eq!(
-        text(&mut connection, &format!("SELECT count(h) FROM '{url}'")),
-        "400000"
+        text(&mut connection, &format!("SELECT sum(i + h % 2 - h % 2) FROM '{url}'")),
+        "79999800000"
     );
     assert_eq!(server.behaviour.throttled.load(Ordering::SeqCst), 6);
 }
@@ -830,7 +830,7 @@ fn a_throttled_scan_goes_on() {
 fn a_query_does_not_wait_for_a_throttled_store_once_it_ends() {
     let (server, url, mut connection) = throttled_after_the_first_row_group(usize::MAX, "20");
     let throttled = || server.behaviour.throttled.load(Ordering::SeqCst);
-    let all = format!("SELECT count(h) FROM '{url}'");
+    let all = format!("SELECT sum(i + h % 2 - h % 2) FROM '{url}'");
     let soon = std::time::Duration::from_secs(8);
 
     connection.query("SET max_execution_time = 1000").unwrap();
