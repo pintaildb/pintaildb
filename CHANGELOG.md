@@ -29,6 +29,10 @@
 
 ### Fixes
 
+- Queries of S3 and other remote files fail less often when the store asks for fewer requests (`SlowDown`, 503 or 429):
+  such a request is sent again up to five times more, after a random wait and no sooner than the store asks for. A query
+  that is stopped, or has its rows, no longer waits for its requests
+  ([#32](https://github.com/pintaildb/pintaildb/pull/32)).
 - Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
   tried after a quarter of a second. The notebook's webhook and the server's OIDC key requests do the same
   ([#6](https://github.com/pintaildb/pintaildb/pull/6)).

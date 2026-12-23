@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::interrupt::{self, InterruptHandle};
 use crate::logging::LogTarget;
 use crate::storage::file_limits;
 use crate::storage::temporary_memory_manager::{TemporaryMemoryContext, TemporaryMemoryState};
@@ -147,6 +148,8 @@ struct ExecutorInner {
     has_error: AtomicBool,
     drained: Condvar,
     drained_lock: Mutex<()>,
+    /// set while the tasks are drained: a request of a running one that waits for its server ends
+    unwanted: InterruptHandle,
 }
 
 impl ExecutorInner {
@@ -180,6 +183,9 @@ impl TaskExecutor {
 
     /// `ScheduleTask`: `work` runs on an async thread, or on a scan that waits; `cancel` instead if it is cancelled.
     pub fn schedule(&self, work: Work, cancel: Option<Work>) {
+        // the task ends with the query it is for, and when the scan drains its tasks
+        let (state, unwanted) = (interrupt::state(), self.inner.unwanted.clone());
+        let work: Work = Box::new(move || interrupt::with_work(state, &unwanted, work));
         let slot = Arc::new(TaskSlot {
             work: Mutex::new(Some((work, cancel))),
             executor: Arc::clone(&self.inner),
@@ -222,8 +228,9 @@ impl TaskExecutor {
         self.inner.error.lock().clone()
     }
 
-    /// `CancelAndDrain`: the tasks not started do not run, and the running ones finish.
+    /// `CancelAndDrain`: the tasks not started do not run, and the running ones finish, or stop waiting for a server.
     pub fn cancel_and_drain(&self) {
+        self.inner.unwanted.interrupt();
         let pending: Vec<_> = self.inner.pending.lock().drain(..).collect();
         for slot in pending {
             slot.cancel();
@@ -232,6 +239,7 @@ impl TaskExecutor {
         while self.inner.running.load(Ordering::Acquire) > 0 {
             self.inner.drained.wait_for(&mut guard, Duration::from_millis(10));
         }
+        self.inner.unwanted.clear();
     }
 }
 

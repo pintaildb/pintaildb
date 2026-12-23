@@ -107,6 +107,11 @@ pub struct Behaviour {
     pub presigned: AtomicUsize,
     /// the next this many requests get 503
     pub fail_next: AtomicUsize,
+    /// GETs of a range that starts within these bytes of a file get 503 `SlowDown`, the next `.2` of them, with this
+    /// `Retry-After`
+    pub throttle_range: Mutex<Option<(std::ops::Range<usize>, &'static str, usize)>>,
+    /// the GETs answered so
+    pub throttled: AtomicUsize,
     /// requests by method
     pub heads: AtomicUsize,
     pub gets: AtomicUsize,
@@ -796,6 +801,17 @@ impl TestServer {
             .is_ok()
         {
             return status_only("503 Service Unavailable");
+        }
+        if !head
+            && let Some((start, _)) = range
+            && let Some((bytes, retry_after, left)) = &mut *b.throttle_range.lock().unwrap()
+            && bytes.contains(&start)
+            && *left > 0
+        {
+            *left -= 1;
+            b.throttled.fetch_add(1, Ordering::SeqCst);
+            let retry_after = format!("Retry-After: {retry_after}\r\n");
+            return Self::s3_error("503 Slow Down", "SlowDown", &retry_after, "");
         }
         if head && b.refuse_head.load(Ordering::SeqCst) {
             return status_only("405 Method Not Allowed");
