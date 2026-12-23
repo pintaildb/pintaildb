@@ -96,6 +96,11 @@ SELECT current_setting('extra_http_headers');
 └───────────────────────────────────────┘
 ```
 
+Each request to a remote store has to wait for its answer, so a Parquet file is read with many requests at once. How many
+PintailDB finds out while it reads: it doubles the row groups it reads ahead for as long as the query waits for data and each
+request stays about as fast, and goes back once the connection is full. `memory_limit` bounds this too: at most an eighth
+of it, and 64 MiB for each thread, are read ahead. To choose the number of row groups yourself, set `read_ahead_depth`.
+
 To see how many requests a query sends, run `EXPLAIN ANALYZE` on it. Once a connection has read or written a file over
 HTTP or S3, a box above the plan gives the number of requests by method and the bytes received and sent. Retries count.
 
