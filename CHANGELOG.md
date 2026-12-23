@@ -34,11 +34,11 @@
 ### Fixes
 
 - `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
-  ([#N](https://github.com/pintaildb/pintaildb/pull/N)).
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`: with GROUP BY
   they write to disk what does not fit, and one group too large for the limit gives an out-of-memory error. Before, they
   could take many times the limit. They also need much less memory and time without a limit
-  ([#N](https://github.com/pintaildb/pintaildb/pull/N)).
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - Queries of S3 and other remote files fail less often when the store asks for fewer requests (`SlowDown`, 503 or 429):
   such a request is sent again up to five times more, after a random wait and no sooner than the store asks for. A query
   that is stopped, or has its rows, no longer waits for its requests
