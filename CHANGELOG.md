@@ -23,6 +23,10 @@
   slower than the default of 10 Gbit/s, it then keeps queries that the workers would only make slower, as far as it can
   estimate that
   ([#27](https://github.com/pintaildb/pintaildb/pull/27)).
+- Workers (experimental): the server expects files on S3 and other remote stores to be read at a speed of their own, measured,
+  and no longer as fast as a local disk, so more of the queries that several machines run faster go to the workers.
+  `storage_gbps` in `[cluster]` tells it how much one machine gets from the store
+  ([#38](https://github.com/pintaildb/pintaildb/pull/38)).
 - The server's Docker image starts without a configuration file: `docker run` gives a server with the notebook and the user
   `pintaildb`, whose password is `PINTAILDB_PASSWORD` or a random one that the log shows
   ([#25](https://github.com/pintaildb/pintaildb/pull/25)).
