@@ -35,6 +35,8 @@
 - Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
   wide frames at once. Before, it could go on for several seconds
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
+- With `[tls]` on, browsers can open the server's notebook. In 0.1.5 and earlier, the TLS handshake failed
+  ([#23](https://github.com/pintaildb/pintaildb/pull/23)).
 - The server's Docker image, started without a configuration, says how to make one and start with it. Before, it only said
   "No such file or directory"
   ([#21](https://github.com/pintaildb/pintaildb/pull/21)).
