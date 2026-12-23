@@ -1158,9 +1158,9 @@ fn gpu_compares_doubles_as_the_cpu() {
         for sql in [
             "CREATE TABLE t AS SELECT i, (hash(i) % 7)::INTEGER AS k, (hash(i, 1) % 4000)::INTEGER AS many, \
                  (hash(i, 2) % 1000000)::DOUBLE / 100 AS price, ((hash(i, 3) % 2000001)::BIGINT - 1000000)::DOUBLE / 1000 AS d, \
-                 CASE WHEN hash(i, 4) % 5 > 0 THEN (hash(i, 5) % 5000)::DOUBLE / 10 - 100 END AS n, \
+                 CASE WHEN hash(i, 4) % 5 > 0 AND k <> 3 THEN (hash(i, 5) % 5000)::DOUBLE / 10 - 100 END AS n, \
                  CASE hash(i, 6) % 3000 WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN 'inf'::DOUBLE WHEN 2 THEN '-inf'::DOUBLE \
-                     WHEN 3 THEN sqrt((hash(i, 7) % 1000)::DOUBLE) ELSE (hash(i, 8) % 100000)::DOUBLE / 100 END AS odd, \
+                     WHEN 3 THEN sqrt((hash(i, 7) % 1000)::DOUBLE) WHEN 4 THEN 5e-324 WHEN 5 THEN -1e-310 ELSE (hash(i, 8) % 100000)::DOUBLE / 100 END AS odd, \
                  (i // 3000)::DOUBLE + 0.25 AS run, 1.5::DOUBLE AS same, i::DOUBLE AS whole, \
                  sqrt((hash(i, 9) % 1000000)::DOUBLE) AS root, NULL::DOUBLE AS none, \
                  CASE WHEN i % 100000 = 7 THEN '-0.0'::DOUBLE ELSE (hash(i, 10) % 100)::DOUBLE / 10 END AS zero \
@@ -1191,6 +1191,12 @@ fn gpu_compares_doubles_as_the_cpu() {
         ] {
             queries.push(aggregates.replace("{c}", column));
         }
+    }
+    // numbers too small for all their digits
+    for condition in ["odd > 0 AND odd < 1e-300", "odd = 5e-324", "odd < 0 AND odd >= -1e-310"] {
+        queries.push(format!(
+            "SELECT k, count(*), min(odd), max(odd) FROM t WHERE {condition} GROUP BY k"
+        ));
     }
     // zeros of both kinds compare as equal
     for value in ["0", "'-0.0'::DOUBLE", "3.3"] {

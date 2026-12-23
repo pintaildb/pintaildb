@@ -197,8 +197,9 @@ How it runs:
   `rows per thread × max |value| < 2^63`. The planner proves that from the row groups' min and max statistics, and
   otherwise does not offer the GPU. Threadgroups add their threads' sums with subgroup adds, as two 32-bit halves with
   a carry, into 64-bit partials, and the CPU adds the partials up in 128 bits. The answer is exact.
-- **DOUBLE.** The CPU adds `DOUBLE`s in morsel order so that a query gives the same answer every time
-  (`PhysicalAggregate::morsel_states`). Atomics on the GPU would add in a different order on each run. So the GPU
+- **DOUBLE.** Without groups, the CPU adds `DOUBLE`s in morsel order so that a query gives the same answer every time
+  (`PhysicalAggregate::morsel_states`); with groups on several threads, its own last digits differ from run to run (seen
+  2026-12-23). Atomics on the GPU would add in a different order on each run. So the GPU
   path adds them in a fixed tree, the same on every run. Its last bits may still differ from the CPU's, which is
   not acceptable (decided 2026-12-20, §11), so `DOUBLE` sums stay on the CPU.
 - **Overflow errors.** Where the CPU raises an error on overflow (a `CAST` that does not fit; not `SUM`, which widens
@@ -999,8 +1000,7 @@ GPU tests pass on all three devices; nothing was timed there.
 
 **Left:**
 
-- `DOUBLE` in comparisons, `count`, `min` and `max`; its sums stay on the CPU (§11). Columns are stored as ALP, which the kernel
-  does not decode.
+- ~~`DOUBLE` in comparisons, `min` and `max`~~ Done in §12.24; its sums stay on the CPU (§11).
 - `HUGEINT`, `UBIGINT` and decimals of more than 18 digits, whose values do not fit a signed 64-bit integer.
 - ~~`min` and `max` of timestamps more than 71 minutes apart, which need more than 32 bits.~~ Done in §12.19.
 - ~~`year(d)`, `date_trunc('month', d)` and other expressions of a date.~~ Done in §12.16.
@@ -1320,3 +1320,47 @@ small differences do not count). The results are the same, and `auto` takes the 
 `gpu_groups_by_the_calendar` has the new parts of columns with and without NULLs, before and after changes to the table. All GPU tests pass on
 Metal and on Vulkan with the three devices of the box, clippy is clean on both machines, and main at f74256eb is merged in. The
 corpus with the GPU forced has 297 files that fail and 1 error, as in §12.19, and no new ones.
+
+### 12.24 DOUBLE in comparisons, MIN and MAX (2026-12-23)
+
+`DOUBLE` columns in filters, `FILTER` and `CASE` conditions, and in `min` and `max`. `count` of such a column and `IS NULL` ran on the GPU
+before, as they only read its validity. `sum` and `avg` stay on the CPU (§11), and so do groups by a `DOUBLE`, and `FLOAT` columns.
+
+**Numbers as integers.** Metal has no `double`, so the kernel uses 64-bit integers throughout. A number becomes its *order key*
+(`double_key`): its bits without the sign, negated if it had one. Keys order as the CPU orders numbers, with NaN the largest and all NaNs
+equal, so comparisons, `min` and `max` are those of integers. The keys of `min` and `max` can take all 64 bits, for which the kernel reads
+the rows twice: for the high halves, then for the low halves of the rows that have the best one.
+
+**Decimals (ALP).** Storage keeps most `DOUBLE`s as an integer, times a power of ten, times a power of a tenth, rounded after each
+multiplication. The kernel does the same rounding in integers and gets the same bits. The product with the power of ten mostly fits 64 bits
+and is then rounded once. Values that are no such decimals are listed apart in storage; the kernel finds them by a bit for each row. Vectors
+have 1024 rows, so each part of 2048 rows has two of them. The other formats read are constants, runs and plain values. The CPU decodes ALPRD
+(for numbers that are no decimals), Chimp and Patas into shared memory.
+
+**Minus zero** has the key of zero. That is right for comparisons, but `min` and `max` can give either. If a column they return may have
+a -0.0, the CPU runs the query. There, which zero comes out depends on the threads.
+
+Milliseconds on an M1 Pro with 8 threads, medians of 9 runs over a table of 30M rows (load about 5, so small differences do not count). All
+results are the same:
+
+| Query | CPU | GPU | CPU / GPU | `auto` takes |
+|---|---|---|---|---|
+| `count(*)`, half of the rows by `price` | 10 | 9 | 1.1 | GPU |
+| `sum` of an integer, 1% of the rows by `price` | 8 | 7 | 1.1 | GPU |
+| the same, by ranges of two columns | 17 | 16 | 1.1 | GPU |
+| `count`, a column with NULLs in the filter | 33 | 9 | 3.7 | GPU |
+| `count(*)` by 8 groups, half of the rows by `price` | 15 | 8 | 1.9 | GPU |
+| `min` and `max`, 90% of the rows by an integer | 40 | 9 | 4.4 | GPU |
+| `min` and `max` by 8 groups | 31 | 15 | 2.1 | GPU |
+| `min` and `max` of two columns by 8 groups | 67 | 35 | 1.9 | GPU |
+| `max` with a `FILTER` by 8 groups | 27 | 16 | 1.7 | GPU |
+| `count(*)` by 100,000 groups, 30% of the rows | 15 | 11 | 1.4 | GPU |
+| `min` and `max` by 100,000 groups | 42 | 53 | 0.8 | CPU |
+| `sum` of an integer, filter on square roots (ALPRD) | 32 | 37 | 0.9 | CPU |
+
+A filter alone gains nothing on 8 threads, as the CPU's own ALP decoder is fast. The CPU's scans take as long as before.
+
+**Checks.** A kernel test has 60 turns of random numbers in every stored form, with NaN, infinities, both zeros, subnormals and exceptions,
+and compares keys bit for bit. `gpu_compares_doubles_as_the_cpu` runs about 130 queries over ten columns, before and after changes to the
+table, and compares them with the CPU's results. All tests pass on Metal, and the corpus with the GPU forced has 297 files that fail and
+1 error, the same files as in §12.23. Main at 4f48c8eb is merged in.
