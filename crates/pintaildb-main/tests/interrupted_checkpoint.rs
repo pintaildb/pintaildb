@@ -1,6 +1,7 @@
 //! A checkpoint that stops at any point, as a killed process and a power cut stop it, leaves a file that opens with all
-//! that was confirmed. What a checkpoint does to the file is recorded, and put together again up to each point: whole
-//! writes, a part of one, and, for a power cut, any of the writes that came after the last sync.
+//! that was confirmed. What is done to the file is recorded, and put
+//! together again up to each point: whole writes, a part of one, and, for a power cut, any of the writes that came after
+//! the last sync.
 
 use pintaildb_core::storage::block_manager::FileChange;
 use pintaildb_main::{ClientContext, DatabaseInstance};
@@ -26,6 +27,9 @@ const KINDS: [Kind; 5] = [
     Kind::new(16384, Some("GCM")),
     Kind::new(262144, Some("CTR")),
 ];
+
+/// Those of the tests that run each time: many small blocks, one large, and both ciphers.
+const FEW_KINDS: [Kind; 3] = [KINDS[0], KINDS[3], KINDS[4]];
 
 impl Kind {
     const fn new(block_size: usize, cipher: Option<&'static str>) -> Self {
@@ -136,6 +140,51 @@ fn apply(file: &mut Vec<u8>, location: usize, bytes: &[u8]) {
     file[location..location + bytes.len()].copy_from_slice(bytes);
 }
 
+struct Random(u64);
+
+impl Random {
+    fn new() -> Self {
+        Self(0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Does `unsynced` to `file` as a power cut leaves it: nothing, all or some pages of each write.
+    fn lose_some(&mut self, file: &mut Vec<u8>, unsynced: &[FileChange]) {
+        for change in unsynced {
+            match change {
+                FileChange::Write { location, bytes } => {
+                    let how = self.next() % 4;
+                    // the disk writes a header, which is one page, whole
+                    for (page, data) in bytes.chunks(PAGE).enumerate() {
+                        if how == 0 || (how > 1 && (bytes.len() == PAGE || self.next() % 2 == 0)) {
+                            apply(file, *location as usize + page * PAGE, data);
+                        }
+                    }
+                }
+                FileChange::SetLength(length) if self.next() % 2 == 0 => file.truncate(*length as usize),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `changes` done to `file`.
+fn apply_all(file: &mut Vec<u8>, changes: &[FileChange]) {
+    for change in changes {
+        match change {
+            FileChange::Write { location, bytes } => apply(file, *location as usize, bytes),
+            FileChange::SetLength(length) => file.truncate(*length as usize),
+            FileChange::Sync => {}
+        }
+    }
+}
+
 impl Checkpoint {
     /// Wide tables and the places others left between them, so that the metadata of new ones goes to several blocks that
     /// the file has already where those are small.
@@ -167,13 +216,7 @@ impl Checkpoint {
 
     fn up_to(&self, count: usize) -> Vec<u8> {
         let mut file = self.before.clone();
-        for change in &self.changes[..count] {
-            match change {
-                FileChange::Write { location, bytes } => apply(&mut file, *location as usize, bytes),
-                FileChange::SetLength(length) => file.truncate(*length as usize),
-                FileChange::Sync => {}
-            }
-        }
+        apply_all(&mut file, &self.changes[..count]);
         file
     }
 
@@ -193,21 +236,33 @@ impl Checkpoint {
         after.take_while(|change| **change != FileChange::Sync).count()
     }
 
-    /// The files a killed process leaves: all that was written until then, and a part of the write it was in.
-    fn killed(&self, see: &mut dyn FnMut(String, Vec<u8>)) {
+    /// The files a killed process leaves: all that was written until then, and a part of the write it was in. Not `all` of
+    /// them are the first and last block of rows, the first and last copy, every block written over, the header, and what
+    /// comes after it.
+    fn killed(&self, all: bool, see: &mut dyn FnMut(String, Vec<u8>)) {
+        let first_sync = self
+            .changes
+            .iter()
+            .position(|change| *change == FileChange::Sync)
+            .unwrap();
+        let over = first_sync + 1..first_sync + 1 + self.written_over();
+        let copies = first_sync - over.len()..first_sync;
+        let few = [0, copies.start - 1, copies.start, copies.end - 1];
         for (at, change) in self.changes.iter().enumerate() {
             let FileChange::Write { location, bytes } = change else {
                 see(format!("killed before {at}"), self.up_to(at));
                 continue;
             };
-            let all = [0, 8, PAGE, 20480, 131072, bytes.len() - 1];
-            // headers and blocks of rows are nothing new here
-            let cuts = if bytes.len() == self.kind.block_size {
-                &all[..]
-            } else {
-                &all[..1]
+            let block = bytes.len() == self.kind.block_size;
+            let cuts = match (all, over.contains(&at)) {
+                // headers and blocks of rows are nothing new here
+                (true, _) if block => vec![0, 8, PAGE, 20480, 131072, bytes.len() - 1],
+                (false, true) => vec![8, bytes.len() / 2],
+                (false, false) if block && few.contains(&at) => vec![PAGE],
+                (false, false) if block => vec![],
+                _ => vec![0],
             };
-            for &cut in cuts.iter().filter(|cut| **cut < bytes.len()) {
+            for cut in cuts.into_iter().filter(|cut| *cut < bytes.len()) {
                 let mut file = self.up_to(at);
                 apply(&mut file, *location as usize, &bytes[..cut]);
                 see(format!("killed {cut} bytes into {at}"), file);
@@ -217,40 +272,18 @@ impl Checkpoint {
     }
 
     /// The files a power cut leaves: all until a sync, and of each write after it nothing, all or some pages.
-    fn power_cut(&self, rounds: u64, see: &mut dyn FnMut(String, Vec<u8>)) {
-        let mut random = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = move || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random
-        };
+    fn power_cut(&self, rounds: usize, see: &mut dyn FnMut(String, Vec<u8>)) {
+        let mut random = Random::new();
         let mut start = 0;
         while start < self.changes.len() {
-            let length = self.changes[start..]
-                .iter()
-                .take_while(|change| **change != FileChange::Sync)
-                .count();
+            let rest = &self.changes[start..];
+            let unsynced = rest.split(|change| *change == FileChange::Sync).next().unwrap();
             for round in 0..rounds {
                 let mut file = self.up_to(start);
-                for change in &self.changes[start..start + length] {
-                    match change {
-                        FileChange::Write { location, bytes } => {
-                            let how = next() % 4;
-                            // the disk writes a header, which is one page, whole
-                            for (page, data) in bytes.chunks(PAGE).enumerate() {
-                                if how == 0 || (how > 1 && (bytes.len() == PAGE || next() % 2 == 0)) {
-                                    apply(&mut file, *location as usize + page * PAGE, data);
-                                }
-                            }
-                        }
-                        FileChange::SetLength(length) if next() % 2 == 0 => file.truncate(*length as usize),
-                        _ => {}
-                    }
-                }
+                random.lose_some(&mut file, unsynced);
                 see(format!("power cut {round} after {start}"), file);
             }
-            start += length + 1;
+            start += unsynced.len() + 1;
         }
     }
 
@@ -303,9 +336,25 @@ impl Checkpoint {
     }
 }
 
+/// Every kind of file, each at many more points. After a change to checkpoints, run it with
+/// `cargo test -p pintaildb-main --test interrupted_checkpoint -- --ignored`.
+#[test]
+#[ignore = "takes minutes in a debug build"]
+fn every_point_of_every_kind() {
+    killed(&KINDS, true);
+    power_cuts(&KINDS, 6);
+    put_right(&KINDS, true);
+    damaged(&KINDS);
+    recovered(&KINDS);
+}
+
 #[test]
 fn a_killed_checkpoint_loses_nothing() {
-    for kind in KINDS {
+    killed(&FEW_KINDS, false);
+}
+
+fn killed(kinds: &[Kind], all: bool) {
+    for &kind in kinds {
         let name = format!("killed_{}_{:?}", kind.block_size, kind.cipher.unwrap_or("plain"));
         let checkpoint = Checkpoint::new(&name, kind);
         assert!(checkpoint.written_over() > 0, "{kind:?}: no block is written over");
@@ -314,17 +363,21 @@ fn a_killed_checkpoint_loses_nothing() {
             "{kind:?}: just one block is"
         );
         let path = file(&format!("{name}_state"));
-        checkpoint.killed(&mut |state, bytes| checkpoint.check(&path, &state, &bytes));
+        checkpoint.killed(all, &mut |state, bytes| checkpoint.check(&path, &state, &bytes));
     }
 }
 
 #[test]
 fn a_power_cut_in_a_checkpoint_loses_nothing() {
-    for kind in KINDS {
+    power_cuts(&FEW_KINDS, 2);
+}
+
+fn power_cuts(kinds: &[Kind], rounds: usize) {
+    for &kind in kinds {
         let name = format!("power_{}_{:?}", kind.block_size, kind.cipher.unwrap_or("plain"));
         let checkpoint = Checkpoint::new(&name, kind);
         let path = file(&format!("{name}_state"));
-        checkpoint.power_cut(5, &mut |state, bytes| checkpoint.check(&path, &state, &bytes));
+        checkpoint.power_cut(rounds, &mut |state, bytes| checkpoint.check(&path, &state, &bytes));
     }
 }
 
@@ -354,7 +407,11 @@ fn error(kind: Kind, path: &Path, read_only: bool) -> String {
 /// A crash in the middle of putting a block right leaves its copy, from which the next open does it again.
 #[test]
 fn a_crash_while_a_block_is_put_right_loses_nothing() {
-    for kind in KINDS {
+    put_right(&FEW_KINDS, false);
+}
+
+fn put_right(kinds: &[Kind], all: bool) {
+    for &kind in kinds {
         let name = format!("repair_{}_{:?}", kind.block_size, kind.cipher.unwrap_or("plain"));
         let checkpoint = Checkpoint::new(&name, kind);
         let (location, at) = last_over(&checkpoint);
@@ -375,7 +432,8 @@ fn a_crash_while_a_block_is_put_right_loses_nothing() {
             whole[block.clone()] != torn[block.clone()],
             "{kind:?}: it wasn't put right"
         );
-        for cut in [0, 8, 40, PAGE, 3 * PAGE, kind.block_size - 1] {
+        let cuts = [40, 0, 8, PAGE, 3 * PAGE, kind.block_size - 1];
+        for &cut in &cuts[..if all { cuts.len() } else { 1 }] {
             let mut again = torn.clone();
             again[location..location + cut].copy_from_slice(&whole[location..location + cut]);
             checkpoint.check(
@@ -390,7 +448,11 @@ fn a_crash_while_a_block_is_put_right_loses_nothing() {
 /// Neither a copy made for another checkpoint nor one that is not whole is used, and no copy hides other damage.
 #[test]
 fn a_damaged_block_without_its_copy_is_an_error() {
-    for kind in KINDS {
+    damaged(&FEW_KINDS);
+}
+
+fn damaged(kinds: &[Kind]) {
+    for &kind in kinds {
         let name = format!("damaged_{}_{:?}", kind.block_size, kind.cipher.unwrap_or("plain"));
         let first = Checkpoint::new(&name, kind);
         let path = file(&format!("{name}_state"));
@@ -449,7 +511,11 @@ fn a_damaged_block_without_its_copy_is_an_error() {
 /// of them leaves those alone, also where it writes the rows again, as the log is all there is until its header is written.
 #[test]
 fn a_crash_while_a_log_is_recovered_loses_nothing() {
-    for kind in KINDS {
+    recovered(&FEW_KINDS);
+}
+
+fn recovered(kinds: &[Kind]) {
+    for &kind in kinds {
         let path = file(&format!(
             "recovery_{}_{:?}",
             kind.block_size,
