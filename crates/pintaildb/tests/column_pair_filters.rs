@@ -101,3 +101,91 @@ fn dates_compare_as_days() {
     let sql = "SELECT count(*) FROM d WHERE commit < receipt AND ship < commit";
     assert_eq!(count(&mut connection, sql), expected, "{sql}");
 }
+
+/// Doubles are not compared by the pair of columns: NaN equals NaN and is above every number, and -0.0 equals 0.0.
+#[test]
+fn doubles_order_nan_last_and_zeros_as_equal() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // every pair of the six values, many times over; 0 and 1 are equal, as -0.0 and 0.0
+    let rank = |v: i64| [Some(1), Some(1), Some(0), Some(2), Some(3), None][v as usize];
+    connection
+        .query(
+            "CREATE TABLE f AS SELECT v.x[(i % 6 + 1)::INTEGER] AS a, v.x[((i // 6) % 6 + 1)::INTEGER] AS b \
+             FROM range(3600) r(i), \
+             (SELECT ['-0.0'::DOUBLE, 0.0::DOUBLE, -1.5::DOUBLE, 2.5::DOUBLE, 'nan'::DOUBLE, NULL::DOUBLE] AS x) v",
+        )
+        .unwrap();
+    let ops: [(&str, fn(i64, i64) -> bool); 6] = [
+        ("=", |x, y| x == y),
+        ("<>", |x, y| x != y),
+        ("<", |x, y| x < y),
+        ("<=", |x, y| x <= y),
+        (">", |x, y| x > y),
+        (">=", |x, y| x >= y),
+    ];
+    for (op, holds) in ops {
+        let expected = (0..3600)
+            .filter(|&i| matches!((rank(i % 6), rank(i / 6 % 6)), (Some(a), Some(b)) if holds(a, b)))
+            .count() as i64;
+        let sql = format!("SELECT count(*) FROM f WHERE a {op} b");
+        assert_eq!(count(&mut connection, &sql), expected, "{sql}");
+    }
+}
+
+/// The rows themselves, not only how many: all kept, none kept, few left by a filter before, a column of one value,
+/// and columns that come out of a join or out of another filter.
+#[test]
+fn the_rows_kept_are_those_that_compare() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE TABLE t AS SELECT i, i + 1 AS above, 50 AS one, (i * 37) % 101 AS a, (i * 53) % 97 AS b \
+             FROM range({ROWS}) r(i)"
+        ))
+        .unwrap();
+    connection
+        .query("CREATE TABLE d AS SELECT i AS k, (i * 7) % 11 AS x, (i * 5) % 13 AS y FROM range(100) r(i)")
+        .unwrap();
+    let b = |i: i64| (i * 53) % 97;
+    let (x, y) = (|k: i64| (k * 7) % 11, |k: i64| (k * 5) % 13);
+    type Keeps<'a> = Box<dyn Fn(i64) -> bool + 'a>;
+    let cases: Vec<(&str, Keeps<'_>)> = vec![
+        ("FROM t WHERE i < above", Box::new(|_| true)),
+        ("FROM t WHERE i > above", Box::new(|_| false)),
+        (
+            "FROM t WHERE i % 1999 = 7 AND a < b",
+            Box::new(|i| i % 1999 == 7 && a(i) < b(i)),
+        ),
+        ("FROM t WHERE i = 4321 AND i < above", Box::new(|i| i == 4321)),
+        ("FROM t WHERE i > above AND a < b", Box::new(|_| false)),
+        ("FROM t WHERE a < one", Box::new(|i| a(i) < 50)),
+        (
+            "FROM t WHERE b >= one AND a < b",
+            Box::new(|i| b(i) >= 50 && a(i) < b(i)),
+        ),
+        (
+            "FROM t JOIN d ON a = k WHERE x < y",
+            Box::new(|i| a(i) < 100 && x(a(i)) < y(a(i))),
+        ),
+        (
+            "FROM (SELECT * FROM t WHERE a % 7 = 3 LIMIT 1000000) WHERE a < b",
+            Box::new(|i| a(i) % 7 == 3 && a(i) < b(i)),
+        ),
+    ];
+    for (from, keeps) in cases {
+        let rows: Vec<i64> = (0..ROWS).filter(|&i| keeps(i)).collect();
+        // the sum of the squares tells apart sets of rows of the same number and sum
+        let sql = format!("SELECT count(*) {from}");
+        assert_eq!(count(&mut connection, &sql), rows.len() as i64, "{sql}");
+        let sql = format!("SELECT coalesce(sum(i), 0)::BIGINT {from}");
+        assert_eq!(count(&mut connection, &sql), rows.iter().sum::<i64>(), "{sql}");
+        let sql = format!("SELECT coalesce(sum(i * i), 0)::BIGINT {from}");
+        assert_eq!(
+            count(&mut connection, &sql),
+            rows.iter().map(|i| i * i).sum::<i64>(),
+            "{sql}"
+        );
+    }
+}
