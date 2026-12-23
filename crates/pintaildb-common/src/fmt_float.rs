@@ -235,56 +235,29 @@ impl DigitHandler for FixedHandler {
     }
 }
 
-/// `grisu_shortest_handler`.
-struct ShortestHandler {
-    buf: Vec<u8>,
-    /// Distance between the scaled value and the upper bound (wp_W in Grisu3).
-    diff: u64,
-}
-
-impl ShortestHandler {
-    /// Decrements the generated number, approaching the value from above.
-    fn round(&mut self, d: u64, divisor: u64, remainder: &mut u64, error: u64) {
-        while *remainder < d
-            && error.wrapping_sub(*remainder) >= divisor
-            && (remainder.wrapping_add(divisor) < d
-                || d - *remainder >= remainder.wrapping_add(divisor).wrapping_sub(d))
-        {
-            let last = self.buf.last_mut().expect("a digit was just written");
-            *last = last.wrapping_sub(1);
-            *remainder = remainder.wrapping_add(divisor);
-        }
+/// Grisu's round_weed, of `grisu_shortest_handler`: moves the last digit of the upper boundary's towards the value, and says
+/// whether the digits are sure to be the shortest ones. `diff` is the distance between the scaled value and the upper
+/// boundary (wp_W in Grisu3).
+#[inline]
+fn round_weed(last: &mut u8, diff: u64, divisor: u64, mut remainder: u64, error: u64, unit: u64) -> bool {
+    let up = diff.wrapping_sub(1).wrapping_mul(unit); // wp_Wup
+    // Decrement the generated number, approaching the value from above.
+    while remainder < up
+        && error.wrapping_sub(remainder) >= divisor
+        && (remainder.wrapping_add(divisor) < up || up - remainder >= remainder.wrapping_add(divisor).wrapping_sub(up))
+    {
+        *last = last.wrapping_sub(1);
+        remainder = remainder.wrapping_add(divisor);
     }
-}
-
-impl DigitHandler for ShortestHandler {
-    fn on_start(&mut self, _: u64, _: u64, _: u64, _: i32) -> Step {
-        Step::More
+    let down = diff.wrapping_add(1).wrapping_mul(unit); // wp_Wdown
+    if remainder < down
+        && error.wrapping_sub(remainder) >= divisor
+        && (remainder.wrapping_add(divisor) < down
+            || down - remainder > remainder.wrapping_add(divisor).wrapping_sub(down))
+    {
+        return false;
     }
-
-    /// Grisu's round_weed.
-    fn on_digit(&mut self, digit: u8, divisor: u64, mut remainder: u64, error: u64, exp: i32, integral: bool) -> Step {
-        self.buf.push(digit);
-        if remainder >= error {
-            return Step::More;
-        }
-        let unit = if integral { 1 } else { 10u64.pow(exp.unsigned_abs()) };
-        let up = self.diff.wrapping_sub(1).wrapping_mul(unit); // wp_Wup
-        self.round(up, divisor, &mut remainder, error);
-        let down = self.diff.wrapping_add(1).wrapping_mul(unit); // wp_Wdown
-        if remainder < down
-            && error.wrapping_sub(remainder) >= divisor
-            && (remainder.wrapping_add(divisor) < down
-                || down - remainder > remainder.wrapping_add(divisor).wrapping_sub(down))
-        {
-            return Step::Error;
-        }
-        if unit.wrapping_mul(2) <= remainder && remainder <= error.wrapping_sub(unit.wrapping_mul(4)) {
-            Step::Done
-        } else {
-            Step::Error
-        }
-    }
+    unit.wrapping_mul(2) <= remainder && remainder <= error.wrapping_sub(unit.wrapping_mul(4))
 }
 
 /// `grisu_gen_digits`. `error` is the size of the region outside of which numbers definitely do
@@ -667,12 +640,28 @@ fn fallback_format(d: f64, exp10: &mut i32) -> Vec<u8> {
     }
 }
 
-/// `format_float` with no precision: the digits, and the exponent of the last one. `value` is
-/// positive or zero.
-fn format_digits(value: f64, binary32: bool) -> (Vec<u8>, i32) {
-    if value <= 0.0 {
-        return (vec![b'0'], 0);
+/// Room for the digits of [`shortest_digits`], of which there are at most 18, and for a block of them that is not kept.
+type Digits = [u8; 32];
+
+/// Writes the lowest `N` digits of `value` from `at` on.
+#[inline(always)]
+fn put_digits<const N: usize>(digits: &mut Digits, at: usize, mut value: u32) {
+    let block: &mut [u8; N] = (&mut digits[at..at + N]).try_into().expect("a slice of N");
+    for i in (0..N).rev() {
+        block[i] = b'0' + (value % 10) as u8;
+        value /= 10;
     }
+}
+
+/// The shortest digits of a positive number and their exponent: `value` is `digits * 10^exp`. How many digits there are, or
+/// `None` if Grisu gave up and [`fallback_format`] is needed from the exponent on.
+///
+/// These are the digits of `grisu_gen_digits` with `grisu_shortest_handler`, several at a time where that can't stop between
+/// them. It stops at the first digit whose remainder is below the error, and both grow by the same factor with a digit,
+/// but for the whole part that the remainder loses. So a remainder that is not below the error after a block of digits was
+/// not below it at any digit of the block.
+#[inline]
+fn shortest_digits(value: f64, binary32: bool, digits: &mut Digits) -> (Option<usize>, i32) {
     const MIN_EXP: i32 = -60; // alpha in Grisu.
     let (fp_value, lower, upper) = if binary32 {
         assign_float_with_boundaries(value)
@@ -688,18 +677,86 @@ fn format_digits(value: f64, binary32: bool) -> (Vec<u8>, i32) {
     let lower = multiply(lower, cached_pow.f).wrapping_sub(1); // \tilde{M}^- - 1 ulp -> M^-_{\downarrow}.
     let upper = multiply(upper, cached_pow.f).wrapping_add(1); // \tilde{M}^+ + 1 ulp -> M^+_{\uparrow}.
     // Numbers outside of (lower, upper) definitely do not round to the value.
-    let mut handler = ShortestHandler {
-        buf: Vec::with_capacity(24),
-        diff: upper.wrapping_sub(scaled),
+    let mut error = upper.wrapping_sub(lower);
+    let diff = upper.wrapping_sub(scaled);
+
+    let shift = (-scaled_e) as u32; // 32 to 60
+    let one = 1u64 << shift;
+    let mut integral = (upper >> shift) as u32;
+    let mut fractional = upper & (one - 1);
+    // What is left of the exponent (kappa in Grisu).
+    let mut exp = integral.checked_ilog10().unwrap_or(0) as i32 + 1;
+    let mut len = 0;
+    let (divisor, remainder, unit) = if error <= fractional {
+        // no digit of the integral part is the last
+        len = exp as usize;
+        for digit in digits[..len].iter_mut().rev() {
+            *digit = b'0' + (integral % 10) as u8;
+            integral /= 10;
+        }
+        exp = 0;
+        // The digits after `power`, and what remains, unless one of them may be the last.
+        let block = |fractional: u64, error: u64, power: u64| {
+            let error = error.checked_mul(power)?;
+            let product = u128::from(fractional) * u128::from(power);
+            let remainder = product as u64 & (one - 1);
+            let block = ((product >> 64) as u64) << (64 - shift) | (product as u64) >> shift;
+            (remainder >= error).then_some((block as u32, remainder, error))
+        };
+        while let Some((next, remainder, grown)) = block(fractional, error, 100_000_000) {
+            put_digits::<8>(digits, len, next);
+            (len, exp, fractional, error) = (len + 8, exp - 8, remainder, grown);
+        }
+        if let Some((next, remainder, grown)) = block(fractional, error, 10_000) {
+            put_digits::<4>(digits, len, next);
+            (len, exp, fractional, error) = (len + 4, exp - 4, remainder, grown);
+        }
+        loop {
+            fractional = fractional.wrapping_mul(10);
+            error = error.wrapping_mul(10);
+            digits[len] = b'0'.wrapping_add((fractional >> shift) as u8);
+            fractional &= one - 1;
+            len += 1;
+            exp -= 1;
+            if fractional < error {
+                break (one, fractional, 10u64.pow(exp.unsigned_abs()));
+            }
+        }
+    } else {
+        loop {
+            let divisor = 10u32.pow((exp - 1) as u32);
+            digits[len] = b'0' + (integral / divisor) as u8;
+            integral %= divisor;
+            len += 1;
+            exp -= 1;
+            // below the error at the last digit of the integral part at the latest, as `fractional` is
+            let remainder = (u64::from(integral) << shift).wrapping_add(fractional);
+            if remainder < error {
+                break (u64::from(divisor) << shift, remainder, 1);
+            }
+        }
     };
-    let mut exp = 0;
-    let upper_fp = Fp { f: upper, e: scaled_e };
-    if grisu_gen_digits(upper_fp, upper.wrapping_sub(lower), &mut exp, &mut handler) == Step::Error {
-        exp += handler.buf.len() as i32 - cached_exp10 - 1;
-        let digits = fallback_format(value, &mut exp);
-        return (digits, exp);
+    if round_weed(&mut digits[len - 1], diff, divisor, remainder, error, unit) {
+        (Some(len), exp - cached_exp10)
+    } else {
+        (None, exp + len as i32 - cached_exp10 - 1)
     }
-    (handler.buf, exp - cached_exp10)
+}
+
+/// `format_float` without a precision, and `sprintf_format` for a non-negative value: the shortest digits, and their
+/// exponent.
+fn format_digits(value: f64, binary32: bool) -> (Vec<u8>, i32) {
+    if value <= 0.0 {
+        return (vec![b'0'], 0);
+    }
+    let mut digits = [0; 32];
+    match shortest_digits(value, binary32, &mut digits) {
+        (Some(len), exp) => (digits[..len].to_vec(), exp),
+        (None, mut exp) => {
+            let digits = fallback_format(value, &mut exp);
+            (digits, exp)
+        }
+    }
 }
 
 /// `write_exponent`: `[+-]d{2,3}`.
@@ -981,13 +1038,31 @@ pub fn format_hex_float(value: f64, precision: Option<usize>, upper: bool, alt: 
     if upper { out.to_uppercase() } else { out }
 }
 
-/// `pintaildb_fmt::format("{}", value)` for a finite `value`. A FLOAT comes promoted to a double, with
-/// `binary32` set.
+/// What `format("{}", value)` prints for a finite number: a FLOAT, promoted to a DOUBLE, if `binary32`.
 pub(crate) fn format_finite(value: f64, binary32: bool) -> String {
-    let (digits, exp) = format_digits(value.abs(), binary32);
-    let mut out = String::with_capacity(digits.len() + 8);
+    let mut out = Vec::with_capacity(24);
+    append_finite(&mut out, value, binary32);
+    String::from_utf8(out).expect("the text of a number is UTF-8")
+}
+
+/// Appends what [`format_finite`] gives. (Not inlined, to keep it out of the code for numbers of few digits.)
+#[inline(never)]
+pub(crate) fn append_finite(out: &mut Vec<u8>, value: f64, binary32: bool) {
+    let mut digits = [0; 32];
+    let magnitude = value.abs();
+    if magnitude > 0.0
+        && let (Some(len), exp) = shortest_digits(magnitude, binary32, &mut digits)
+        && len <= 20
+    {
+        let mut text = [0; 64];
+        let length = put_general(&mut text, value.is_sign_negative(), &digits, len, exp);
+        out.extend_from_slice(&text[..length]);
+        return;
+    }
+    let (digits, exp) = format_digits(magnitude, binary32);
+    let mut text = String::with_capacity(digits.len() + 8);
     if value.is_sign_negative() {
-        out.push('-');
+        text.push('-');
     }
     let spec = FloatSpec {
         format: FloatFormat::General,
@@ -997,8 +1072,69 @@ pub(crate) fn format_finite(value: f64, binary32: bool) -> String {
         thousand_sep: 0,
         decimal_point: b'.',
     };
-    prettify(&digits, exp, spec, &mut out);
-    out
+    prettify(&digits, exp, spec, &mut text);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// [`prettify`] of `len` digits, at most 20, in the format of [`format_finite`], after a sign: gives the length of the text.
+/// The digits are copied 20 at a time, whatever their number, and what comes after them is written over the rest.
+#[inline]
+fn put_general(text: &mut [u8; 64], negative: bool, digits: &Digits, len: usize, exp: i32) -> usize {
+    #[inline(always)]
+    fn copy(text: &mut [u8; 64], at: usize, digits: &[u8]) {
+        let to: &mut [u8; 20] = (&mut text[at..at + 20]).try_into().expect("20 bytes");
+        to.copy_from_slice(&digits[..20]);
+    }
+    text[0] = b'-';
+    let start = usize::from(negative);
+    // pow(10, full_exp - 1) <= v <= pow(10, full_exp).
+    let full_exp = len as i32 + exp;
+    if 0 < full_exp && full_exp <= 16 {
+        let point = full_exp as usize;
+        copy(text, start, digits);
+        if len > point {
+            // 1234e-2 -> 12.34 (what is after the digits is not in the text)
+            let mut fraction = [0; 32];
+            fraction[..32 - point].copy_from_slice(&digits[point..]);
+            copy(text, start + point + 1, &fraction);
+            text[start + point] = b'.';
+            return start + len + 1;
+        }
+        // 1234e3 -> 1234000.0
+        text[start + len..start + point].fill(b'0');
+        text[start + point] = b'.';
+        text[start + point + 1] = b'0';
+        return start + point + 2;
+    }
+    if -4 < full_exp && full_exp <= 0 {
+        // 1234e-6 -> 0.001234
+        let zeros = -full_exp as usize;
+        text[start..start + 5].copy_from_slice(b"0.000");
+        copy(text, start + 2 + zeros, digits);
+        return start + 2 + zeros + len;
+    }
+    // 1234e30 -> 1.234e+33
+    copy(text, start + 1, digits);
+    text[start] = digits[0];
+    let mut at = start + 1;
+    if len > 1 {
+        text[at] = b'.';
+        // (the digits after the first one)
+        copy(text, at + 1, &digits[1..]);
+        at += len;
+    }
+    text[at] = b'e';
+    text[at + 1] = if full_exp <= 0 { b'-' } else { b'+' };
+    at += 2;
+    let mut exponent = (full_exp - 1).unsigned_abs();
+    if exponent >= 100 {
+        text[at] = b'0' + (exponent / 100) as u8;
+        exponent %= 100;
+        at += 1;
+    }
+    text[at] = b'0' + (exponent / 10) as u8;
+    text[at + 1] = b'0' + (exponent % 10) as u8;
+    at + 2
 }
 
 /// Significands of `10^k` for `k = -348, -340, ..., 340` (`data::pow10_significands`).
@@ -1100,3 +1236,186 @@ const POW10_EXPONENTS: [i16; 87] = [
     322, 348, 375, 402, 428, 455, 481, 508, 534, 561, 588, 614, 641, 667, 694, 720, 747, 774, 800, 827, 853, 880, 907,
     933, 960, 986, 1013, 1039, 1066,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `format_digits` as it is in fmt, with a call of `grisu_shortest_handler` for each digit: the reference.
+
+    /// `grisu_shortest_handler`.
+    struct ShortestHandler {
+        buf: Vec<u8>,
+        /// Distance between the scaled value and the upper bound (wp_W in Grisu3).
+        diff: u64,
+    }
+
+    impl ShortestHandler {
+        /// Decrements the generated number, approaching the value from above.
+        fn round(&mut self, d: u64, divisor: u64, remainder: &mut u64, error: u64) {
+            while *remainder < d
+                && error.wrapping_sub(*remainder) >= divisor
+                && (remainder.wrapping_add(divisor) < d
+                    || d - *remainder >= remainder.wrapping_add(divisor).wrapping_sub(d))
+            {
+                let last = self.buf.last_mut().expect("a digit was just written");
+                *last = last.wrapping_sub(1);
+                *remainder = remainder.wrapping_add(divisor);
+            }
+        }
+    }
+
+    impl DigitHandler for ShortestHandler {
+        fn on_start(&mut self, _: u64, _: u64, _: u64, _: i32) -> Step {
+            Step::More
+        }
+
+        /// Grisu's round_weed.
+        fn on_digit(
+            &mut self,
+            digit: u8,
+            divisor: u64,
+            mut remainder: u64,
+            error: u64,
+            exp: i32,
+            integral: bool,
+        ) -> Step {
+            self.buf.push(digit);
+            if remainder >= error {
+                return Step::More;
+            }
+            let unit = if integral { 1 } else { 10u64.pow(exp.unsigned_abs()) };
+            let up = self.diff.wrapping_sub(1).wrapping_mul(unit); // wp_Wup
+            self.round(up, divisor, &mut remainder, error);
+            let down = self.diff.wrapping_add(1).wrapping_mul(unit); // wp_Wdown
+            if remainder < down
+                && error.wrapping_sub(remainder) >= divisor
+                && (remainder.wrapping_add(divisor) < down
+                    || down - remainder > remainder.wrapping_add(divisor).wrapping_sub(down))
+            {
+                return Step::Error;
+            }
+            if unit.wrapping_mul(2) <= remainder && remainder <= error.wrapping_sub(unit.wrapping_mul(4)) {
+                Step::Done
+            } else {
+                Step::Error
+            }
+        }
+    }
+
+    /// `format_float` with no precision: the digits, and the exponent of the last one. `value` is
+    /// positive or zero.
+    fn one_by_one(value: f64, binary32: bool) -> (Vec<u8>, i32) {
+        if value <= 0.0 {
+            return (vec![b'0'], 0);
+        }
+        const MIN_EXP: i32 = -60; // alpha in Grisu.
+        let (fp_value, lower, upper) = if binary32 {
+            assign_float_with_boundaries(value)
+        } else {
+            assign_with_boundaries(value)
+        };
+        let fp_value = normalize(fp_value, 0);
+        // A cached power of 10 such that multiplying the value by it brings the exponent into
+        // MIN_EXP..=-32. Its decimal exponent is K in Grisu.
+        let (cached_pow, cached_exp10) = cached_power(MIN_EXP - (fp_value.e + SIGNIFICAND_SIZE));
+        let scaled = multiply(fp_value.f, cached_pow.f);
+        let scaled_e = fp_value.e + cached_pow.e + SIGNIFICAND_SIZE;
+        let lower = multiply(lower, cached_pow.f).wrapping_sub(1); // \tilde{M}^- - 1 ulp -> M^-_{\downarrow}.
+        let upper = multiply(upper, cached_pow.f).wrapping_add(1); // \tilde{M}^+ + 1 ulp -> M^+_{\uparrow}.
+        // Numbers outside of (lower, upper) definitely do not round to the value.
+        let mut handler = ShortestHandler {
+            buf: Vec::with_capacity(24),
+            diff: upper.wrapping_sub(scaled),
+        };
+        let mut exp = 0;
+        let upper_fp = Fp { f: upper, e: scaled_e };
+        if grisu_gen_digits(upper_fp, upper.wrapping_sub(lower), &mut exp, &mut handler) == Step::Error {
+            exp += handler.buf.len() as i32 - cached_exp10 - 1;
+            let digits = fallback_format(value, &mut exp);
+            return (digits, exp);
+        }
+        (handler.buf, exp - cached_exp10)
+    }
+
+    fn check(value: f64, binary32: bool) {
+        let (digits, exp) = one_by_one(value, binary32);
+        assert_eq!(
+            format_digits(value, binary32),
+            (digits.clone(), exp),
+            "{value:e} {binary32}"
+        );
+        let spec = FloatSpec {
+            format: FloatFormat::General,
+            upper: false,
+            trailing_zeros: true,
+            precision: None,
+            thousand_sep: 0,
+            decimal_point: b'.',
+        };
+        for (sign, value) in [("", value), ("-", -value)] {
+            let mut expected = sign.to_string();
+            prettify(&digits, exp, spec, &mut expected);
+            assert_eq!(format_finite(value, binary32), expected, "{value:e} {binary32}");
+            if binary32 {
+                assert_eq!(expected.parse::<f32>().unwrap(), value as f32, "{expected}");
+            } else {
+                assert_eq!(expected.parse::<f64>().unwrap(), value, "{expected}");
+            }
+        }
+    }
+
+    fn check_both(value: f64) {
+        if value.is_finite() && value > 0.0 {
+            check(value, false);
+        }
+        let float = value as f32;
+        if float.is_finite() && float > 0.0 {
+            check(float.into(), true);
+        }
+    }
+
+    /// The numbers beside each power of two and of ten, which are those with the odd boundaries.
+    #[test]
+    fn digits_beside_powers_are_those_of_fmt() {
+        let step = if cfg!(miri) { 97 } else { 1 };
+        for exponent in (-1074..=1023).step_by(step) {
+            let power = 2f64.powi(exponent);
+            for value in [power, power.next_up(), power.next_down(), power * 1.5, power * 3.0] {
+                check_both(value);
+            }
+        }
+        for exponent in (-323..=308).step_by(step) {
+            let power: f64 = format!("1e{exponent}").parse().unwrap();
+            for value in [power, power.next_up(), power.next_down(), power * 7.0, power * 1.25] {
+                check_both(value);
+            }
+            let float = power as f32;
+            for value in [float.next_up(), float.next_down()] {
+                check_both(value.into());
+            }
+        }
+        check_both(f64::MAX);
+        check_both(f32::MAX.into());
+        check_both(f64::from_bits(1));
+        check_both(f32::from_bits(1).into());
+    }
+
+    /// Numbers of every size, with few and with many digits.
+    #[test]
+    fn digits_of_many_numbers_are_those_of_fmt() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..if cfg!(miri) { 100 } else { 400_000 } {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            check_both(f64::from_bits(seed >> 1));
+            check_both(f32::from_bits(seed as u32 >> 1).into());
+            // an integer of up to 64 bits, one divided by a power of ten, and its root
+            let integer = (seed >> (seed % 64)) as f64;
+            check_both(integer);
+            check_both(integer / 10f64.powi((seed >> 32) as i32 % 20));
+            check_both(integer.sqrt());
+        }
+    }
+}

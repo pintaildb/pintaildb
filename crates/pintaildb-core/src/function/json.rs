@@ -402,8 +402,20 @@ fn variant_node_to_json_at(node: &pintaildb_common::variant::VariantNode, depth:
 }
 
 pub fn value_to_json(value: &Value) -> Result<Json> {
+    value_to_json_with(value, &|_| Ok(None))
+}
+
+/// [`value_to_json`], but `special` gives the JSON of the values it knows, also of those inside others: `COPY` has formats
+/// for dates and timestamps. A text it gives for the key of a MAP is that of the key.
+pub(crate) fn value_to_json_with<F>(value: &Value, special: &F) -> Result<Json>
+where
+    F: Fn(&Value) -> Result<Option<Json>>,
+{
     if value.is_null() {
         return Ok(Json::Null);
+    }
+    if let Some(json) = special(value)? {
+        return Ok(json);
     }
     let ty = value.logical_type();
     if is_json_type(ty) {
@@ -442,14 +454,17 @@ pub fn value_to_json(value: &Value) -> Result<Json> {
             let (_, scale) = ty.decimal_properties().unwrap_or((18, 0));
             Json::Real(value.as_i128().unwrap_or(0) as f64 / 10f64.powi(i32::from(scale)))
         }
-        (LogicalTypeId::List | LogicalTypeId::Array, ValueData::List(items)) => {
-            Json::Array(items.iter().map(value_to_json).collect::<Result<_>>()?)
-        }
+        (LogicalTypeId::List | LogicalTypeId::Array, ValueData::List(items)) => Json::Array(
+            items
+                .iter()
+                .map(|item| value_to_json_with(item, special))
+                .collect::<Result<_>>()?,
+        ),
         (LogicalTypeId::Struct, ValueData::Struct(fields)) => Json::Object(
             ty.struct_children()
                 .iter()
                 .zip(fields)
-                .map(|((name, _), field)| Ok((name.clone(), value_to_json(field)?)))
+                .map(|((name, _), field)| Ok((name.clone(), value_to_json_with(field, special)?)))
                 .collect::<Result<_>>()?,
         ),
         (LogicalTypeId::Map, ValueData::List(entries)) => {
@@ -458,19 +473,28 @@ pub fn value_to_json(value: &Value) -> Result<Json> {
                 let ValueData::Struct(parts) = entry.data() else {
                     return Err(invalid("A MAP entry is not a key and a value"));
                 };
-                items.push((parts[0].try_to_string()?, value_to_json(&parts[1])?));
+                let key = match special(&parts[0])? {
+                    Some(Json::Str(ref mut text)) => std::mem::take(text),
+                    _ => parts[0].try_to_string()?,
+                };
+                items.push((key, value_to_json_with(&parts[1], special)?));
             }
             Json::Object(items)
         }
         // `CreateValuesTuple`: an array of the fields
-        (LogicalTypeId::Tuple, ValueData::Struct(fields)) => {
-            Json::Array(fields.iter().map(value_to_json).collect::<Result<_>>()?)
-        }
+        (LogicalTypeId::Tuple, ValueData::Struct(fields)) => Json::Array(
+            fields
+                .iter()
+                .map(|field| value_to_json_with(field, special))
+                .collect::<Result<_>>()?,
+        ),
         (LogicalTypeId::Union, ValueData::Struct(fields)) => {
             // `CreateValuesUnion`: an object of the member's name and value
             let tag = fields.first().and_then(Value::as_i128).unwrap_or(0) as usize;
             match (fields.get(tag + 1), ty.struct_children().get(tag + 1)) {
-                (Some(member), Some((name, _))) => Json::Object(vec![(name.clone(), value_to_json(member)?)]),
+                (Some(member), Some((name, _))) => {
+                    Json::Object(vec![(name.clone(), value_to_json_with(member, special)?)])
+                }
                 _ => Json::Null,
             }
         }

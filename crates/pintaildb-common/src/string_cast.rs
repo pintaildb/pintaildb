@@ -1,8 +1,8 @@
 // Ported from cpp-baseline/src/common/operator/string_cast.cpp, cast_helpers.hpp (DecimalToString) and
 // types/blob.cpp (Blob::ToString) @ rust-port-baseline
 
-use crate::fmt_float::format_finite;
 pub use crate::fmt_float::{FloatFormat, FloatSpec, format_hex_float, format_with_spec};
+use crate::fmt_float::{append_finite, format_finite};
 use crate::types::{
     Date, Interval, MICROS_PER_HOUR, NANOS_PER_DAY, NANOS_PER_MICRO, Time, TimeTz, Timestamp, time_ns_to_string,
     timestamp_ns_to_string, timestamp_to_string,
@@ -139,21 +139,31 @@ fn write_digits(out: &mut [u8], start: usize, mut value: u64) -> usize {
 }
 
 /// Appends what [`format_double`] gives.
+#[inline]
 pub fn append_double(out: &mut Vec<u8>, value: f64) {
-    if !append_short_double(out, value) {
+    if append_short_double(out, value) {
+    } else if value.is_finite() {
+        append_finite(out, value, false);
+    } else {
         out.extend_from_slice(format_double(value).as_bytes());
     }
 }
 
 /// Appends a number of few digits as the shortest text that reads as it, with at least one decimal; `false`, with
 /// nothing appended, of any other.
+#[inline]
 pub fn append_short_double(out: &mut Vec<u8>, value: f64) -> bool {
     // A number of at most 4 decimals and 15 digits in all: no other decimal of so few digits reads as the same DOUBLE,
     // so its digits are the shortest there are. The product is off by less than a unit of them, which rounding undoes.
     const SCALE: f64 = 10_000.0;
     let magnitude = value.abs();
-    let scaled = (magnitude * SCALE).round();
-    if scaled < 1e15 && scaled / SCALE == magnitude {
+    let scaled = magnitude * SCALE;
+    if scaled >= 1e15 || scaled.is_nan() {
+        return false;
+    }
+    // (rounded by a conversion, as `round` is a call on x86-64)
+    let scaled = (scaled + 0.5) as i64;
+    if scaled as f64 / SCALE == magnitude {
         if value.is_sign_negative() {
             out.push(b'-');
         }
@@ -396,6 +406,7 @@ pub fn append_timestamp(out: &mut Vec<u8>, timestamp: Timestamp) {
 }
 
 /// Appends what [`format_float`] gives.
+#[inline]
 pub fn append_float(out: &mut Vec<u8>, value: f32) {
     // A number of at most 4 decimals and 6 digits in all: no other decimal of so few digits reads as the same FLOAT, so
     // its digits are the shortest there are.
@@ -404,6 +415,8 @@ pub fn append_float(out: &mut Vec<u8>, value: f32) {
     let scaled = (magnitude * SCALE).round();
     if scaled < 1e6 && (scaled / SCALE) as f32 == value.abs() {
         append_short_double(out, (scaled / SCALE).copysign(f64::from(value)));
+    } else if value.is_finite() {
+        append_finite(out, f64::from(value), true);
     } else {
         out.extend_from_slice(format_float(value).as_bytes());
     }

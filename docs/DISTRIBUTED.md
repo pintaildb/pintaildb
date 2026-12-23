@@ -1,9 +1,9 @@
 # Distributed queries: design draft ("Level 3")
 
-Status, 2026-12-22: PintailDB runs queries on worker processes (experimental): `pintaildb-server` is the coordinator, and
+Status, 2026-12-23: PintailDB runs queries on worker processes (experimental): `pintaildb-server` is the coordinator, and
 workers run the parts of a query over Parquet, CSV and JSON files that the cost model expects to be worth it. §10 says how
 far each phase is, §7 how the cluster works, and §14 what was done and measured, in order. What no section calls built is
-still a plan. All measurements so far ran on one machine, so what a real network costs is not known yet.
+still a plan. On two machines with 1 Gbit/s between them, TPC-H at SF5 was slower than on the faster one alone (§14).
 
 The design was written on 2026-12-08, before any of it was built. It was revised twice the same day: after a survey of about 25
 distributed engines (Spark, Flink, Daft, Ray Data, Trino, Prestissimo/Velox, Impala, Greenplum, StarRocks,
@@ -633,8 +633,13 @@ which nobody else reads.
     as its rows would come again in another order. Once per cut, as a query that brings down each worker it runs on
     must not go through the whole cluster. A file server that is down is not a lost worker: its errors have kinds of their
     own, never `Connection`, and end the query at once. (An extension can give an error of that kind; its cut would run
-    twice.) With no worker left the query fails: the coordinator has planned only the
-    fragments it shows. The next query runs on those left. Each run has a number of its own, which its requests,
+    twice.) Workers often go together, as those of one machine do, so once one is lost the coordinator asks the others
+    whether they are there, and gives up those that do not answer. With no worker left that can run the cut
+    (`Ran::Nowhere`, also when all were gone before its first run), the coordinator reads the envelopes itself and runs
+    all of its fragments in its own process (`run_here`): with the query's memory limit, threads, deadline and
+    interrupt, and with the files and credentials of its session rather than signed URLs. A query that brought down
+    two workers in turn fails, and is not tried in the server's process. The next query runs on
+    those left. Each run has a number of its own, which its requests,
     streams and exchanges on the workers go by, so nothing left of the first run reaches the second; a worker that is
     cut off gives up its share once its coordinator does not answer for 15 s, and registers again when it can. The
     second run signs the URLs of remote files anew and reads every file from its start; as with a first run, a file
@@ -674,7 +679,8 @@ which nobody else reads.
     that is not loopback.
   - **The server as the coordinator** (phase 765): with a `[cluster]` section, `pintaildb-server` is one, for every
     session of every database, Postgres, Flight SQL and notebook. The cost model (§1.1) says which queries go to the
-    workers and to how many: those it expects to take longer than `target_ms` (1 s) on one node. A plan the workers
+    workers and to how many: those it expects to take longer than `target_ms` (1 s) on one node, and to gain from more
+    over a network of `network_gbps` (10). A plan the workers
     cannot run (it reads a table, or a file they can't be granted) is planned for one node again, without exchanges,
     and `EXPLAIN` says so; with fewer than two workers every query is. A worker's memory and threads are its own, not
     those of the tenant whose query it runs. Databases with files of their own stay with the server: workers read
@@ -1215,12 +1221,31 @@ parts, but a full pool did it without them too. Such a build now spills when the
    the query with the session's. Phase 765 makes the server a coordinator (`[cluster]` in its
    configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Phase 852 cuts gathers in the middle of a
    region and sends shared rows along, so queries 2, 11, 15, 16 and 22 of TPC-H run whole on workers.
-8. A query whose worker is lost runs again ([#16](https://github.com/pintaildb/pintaildb/pull/16), §7).
+8. A query whose worker is lost runs again ([#16](https://github.com/pintaildb/pintaildb/pull/16), §7), in the
+   coordinator's process when no worker is left ([#31](https://github.com/pintaildb/pintaildb/pull/31)).
+9. TPC-H on two machines, and the network's rate as a setting, `network_gbps` (below).
 
-**What comes next**, the first two first:
+**Two machines, 2026-12-23.** The 22 queries of TPC-H at SF5, from Parquet, on an x86 PC and a slower ARM laptop with
+1 Gbit/s between them (about 100 MB/s, 0.7 ms there and back). Each process had 4 threads. The table has the sums of the
+medians, of 6 rounds with a copy of the files on each machine, and of 5 with the files on a web server on the PC, read for
+the first time. All setups gave the same rows.
 
-- Time TPC-H on two machines, for the network's rate in the cost model, which is assumed to be 10 Gbit/s.
-- Let the coordinator run a query itself when no worker is left.
+| | a copy on each | web server |
+|---|---|---|
+| the PC alone | 5.2 s | 8.6 s |
+| the laptop alone | 7.0 s | 17.1 s |
+| two workers on the PC | 5.0 s | 9.3 s |
+| a worker on each machine | 8.1 s | 14.3 s |
+
+With copies, the two machines beat the PC on queries 5, 6, 8, 11, 17 and 19. What they lose follows the bytes sent (about
+7 ms for each MB, correlation 0.96). Taking the N that the model expects to be fastest, by its rule for an unreachable
+target, gives 7.7 s at the assumed 10 Gbit/s (right for 8 of 22 queries) and 5.4 s at 100 MB/s (17 of 22), against 5.2 s
+for always one node and 5.0 s for the best N of each query. So the rate is now a setting of the server. Not measured:
+a network of 10 Gbit/s, S3, and data that one machine cannot hold. The builds had no LTO and 64 codegen units, so these
+times compare with each other only.
+
+**What comes next**, the first one first:
+
 - The rates of S3 in the cost model.
 - Queries 17, 20 and 21 of TPC-H, where a delim join is below an exchange: the gathers in it go to workers, the cut around
   it does not.

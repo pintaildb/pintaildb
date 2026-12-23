@@ -26,6 +26,8 @@ fail() {
 if grep -nE '\]\(' "$page" | grep -vE '\]\((https://|#)'; then
     fail "the links above are not https:// addresses"
 fi
+# the page shows the default configuration, which must be the image's
+[[ "$(<"$page")" == *"$(<"$(dirname "$0")/default.toml")"* ]] || fail "$page does not show default.toml as it is"
 if [ "$target" = --check ]; then
     echo "Docker Hub page: ok"
     exit 0

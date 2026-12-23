@@ -6,7 +6,8 @@
 //! appends the generated rows to them, and gives no rows itself. (`CALL dbgen(...)` runs in the client.)
 
 use crate::catalog::{
-    ColumnDefinition, OnCreateConflict, SchemaCatalogEntry, TableCatalogEntry, TableConstraint, TableOrView,
+    ColumnDefinition, GeneratedTables, OnCreateConflict, SchemaCatalogEntry, TableCatalogEntry, TableConstraint,
+    TableOrView, TablesBefore,
 };
 use crate::function::udf::{TableUdfRun, TableUdfScan};
 use crate::planner::binder::tpc::{TpcBenchmark, TpcGeneration};
@@ -22,19 +23,35 @@ use std::sync::Arc;
 const APPEND_CHUNKS: usize = 60;
 
 /// The scan of a `dbgen(...)` / `dsdgen(...)` call, which [`crate::planner::binder::tpc::TpcGenerator`] gives the
-/// binder.
-pub fn scan(generation: TpcGeneration) -> Arc<dyn TableUdfScan> {
-    Arc::new(GenerateScan { generation })
+/// binder. When it runs, `generated` gets what its tables were before, for the statement to undo it if it fails.
+pub fn scan(generation: TpcGeneration, generated: GeneratedTables) -> Arc<dyn TableUdfScan> {
+    Arc::new(GenerateScan { generation, generated })
+}
+
+/// The names of the tables that the generator of `benchmark` creates and fills.
+pub fn table_names(benchmark: TpcBenchmark, suffix: &str) -> Vec<String> {
+    match benchmark {
+        TpcBenchmark::Tpch => pintaildb_tpch::TpchTable::ALL
+            .into_iter()
+            .map(|table| format!("{}{suffix}", table.schema().name))
+            .collect(),
+        TpcBenchmark::Tpcds => pintaildb_tpcds::tpcds_schema("", false)
+            .into_iter()
+            .map(|definition| format!("{}{suffix}", definition.table.name()))
+            .collect(),
+    }
 }
 
 struct GenerateScan {
     generation: TpcGeneration,
+    generated: GeneratedTables,
 }
 
 impl TableUdfScan for GenerateScan {
     fn init(&self, _column_ids: &[usize]) -> Result<Box<dyn TableUdfRun>> {
         Ok(Box::new(GenerateRun {
             generation: Some(self.generation.clone()),
+            generated: self.generated.clone(),
         }))
     }
 }
@@ -42,11 +59,15 @@ impl TableUdfScan for GenerateScan {
 /// `DBGenGlobalState`: the data is generated once per run of the scan, with its first chunk.
 struct GenerateRun {
     generation: Option<TpcGeneration>,
+    generated: GeneratedTables,
 }
 
 impl TableUdfRun for GenerateRun {
     fn next(&mut self, _output: &mut DataChunk) -> Result<()> {
         if let Some(generation) = self.generation.take() {
+            let names = table_names(generation.benchmark, &generation.suffix);
+            let before = TablesBefore::of(std::slice::from_ref(&generation.schema), &names);
+            self.generated.lock().push(before);
             generate(&generation)?;
         }
         Ok(())

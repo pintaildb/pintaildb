@@ -14,7 +14,21 @@ repository root:
 docker build -t pintaildb-server .
 ```
 
-Make a user, and put the `[[users]]` entry it prints into your copy of
+To try it, no configuration is needed: the image has a default one, without TLS, with the user `pintaildb` and the
+password you give:
+
+```bash
+docker run -d --name pintaildb \
+  -p 127.0.0.1:5432:5432 -p 127.0.0.1:8766:8766 \
+  -e PINTAILDB_PASSWORD='choose-a-password' \
+  -v pintaildb-data:/var/lib/pintaildb \
+  pintaildb-server
+```
+
+Without `PINTAILDB_PASSWORD`, the first start makes a random password, which `docker logs pintaildb` shows once. The volume
+keeps it. 0.1.5 and earlier always need a configuration.
+
+For anything that others use, write a configuration. Make a user, and put the `[[users]]` entry it prints into your copy of
 [`pintaildb-server.toml`](pintaildb-server.toml):
 
 ```bash

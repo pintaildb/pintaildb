@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke test of a pintaildb-server image: checks what it says without a configuration, starts a container without TLS,
+# Smoke test of a pintaildb-server image: starts it with its default configuration, then with one of its own without TLS,
 # waits until it is ready, checks that the notebook serves its web app (not the page that says how to build it), logs in
 # to it and runs a query.
 #
@@ -13,23 +13,63 @@ name=pintaildb-smoke-$$
 work=$(mktemp -d)
 cleanup() {
     docker rm -f "$name" >/dev/null 2>&1 || true
+    docker volume rm "$name" >/dev/null 2>&1 || true
     rm -rf "$work"
 }
 trap cleanup EXIT
 
-# without a configuration the image says how to make one, also where Docker made a folder of a missing file
+# Without a configuration: the default one, with a random password that the log shows once and the volume keeps, until
+# PINTAILDB_PASSWORD sets another
+default_run() {
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker run -d --name "$name" -p 127.0.0.1::8766 -v "$name:/var/lib/pintaildb" "$@" "$image" >/dev/null
+    for _ in $(seq 60); do
+        docker exec "$name" pintaildb-server healthcheck --config /etc/pintaildb/pintaildb-server.toml \
+            >/dev/null 2>&1 && return
+        [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
+        sleep 0.5
+    done
+    echo "smoke test failed: not ready with the default configuration" >&2
+    docker logs "$name" >&2
+    exit 1
+}
+# default_login <password> <status>
+default_login() {
+    status=$(curl -sS -o /dev/null -w '%{http_code}' -c "$work/default-cookies" --data-urlencode user=pintaildb --data-urlencode "password=$1" \
+        "http://$(docker port "$name" 8766/tcp | head -n1)/login")
+    if [ "$2" = in ] && [ "$status" != 303 ] || [ "$2" = out ] && [ "$status" = 303 ]; then
+        echo "smoke test failed: the default user's login answered $status, expected to be $2" >&2
+        exit 1
+    fi
+}
+default_run
+password=$(docker logs "$name" 2>&1 | sed -n 's/.*with the password \([0-9a-f]\{32\}\) .*/\1/p')
+[ -n "$password" ] || { echo "smoke test failed: the log shows no password" >&2; exit 1; }
+default_login "$password" in
+# a new volume has a database, which the notebook opens without asking
+curl -fsS -b "$work/default-cookies" -H 'content-type: application/json' \
+    -d "{\"sql\": \"SELECT 'default-' || (40 + 2) AS answer\"}" "http://$(docker port "$name" 8766/tcp | head -n1)/api/run" \
+    | grep -aq 'default-42' || { echo "smoke test failed: the default notebook ran no query" >&2; exit 1; }
+default_login wrong out
+default_run
+if docker logs "$name" 2>&1 | grep -q "$password"; then
+    echo "smoke test failed: the password is in the log again" >&2
+    exit 1
+fi
+default_login "$password" in
+default_run -e PINTAILDB_PASSWORD='a "new" $pass\word'
+default_login 'a "new" $pass\word' in
+default_login "$password" out
+docker rm -f "$name" >/dev/null
+echo "without a configuration: starts with the default one, and its passwords work"
+
+# where Docker made a folder of a missing file, the image says so
 mkdir "$work/folder"
-for mount in "" "$work/folder:/etc/pintaildb/pintaildb-server.toml:ro"; do
-    if help=$(docker run --rm ${mount:+-v "$mount"} "$image" 2>&1); then
-        echo "smoke test failed: the image started without a configuration" >&2
-        exit 1
-    fi
-    if ! grep -q 'hash-password alice' <<<"$help" || { [ -n "$mount" ] && ! grep -q 'is a folder' <<<"$help"; }; then
-        echo "smoke test failed: without a configuration the image said: $help" >&2
-        exit 1
-    fi
-done
-echo "without a configuration: says how to make one"
+if said=$(docker run --rm -v "$work/folder:/etc/pintaildb/pintaildb-server.toml:ro" "$image" 2>&1) \
+    || ! grep -q 'is a folder' <<<"$said"; then
+    echo "smoke test failed: with a folder as its configuration the image said: $said" >&2
+    exit 1
+fi
 
 users=$(echo 'smoke-password' | docker run --rm -i "$image" hash-password smoke --database smoke)
 # linux/amd64 has a second build, for x86-64-v3, which the entry point runs where the processor has it: the plain one

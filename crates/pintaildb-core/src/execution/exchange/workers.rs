@@ -21,8 +21,8 @@ use crate::optimizer::distribute_cost::ClusterProfile;
 use crate::planner::envelope::{Capabilities, bind_placeholders, envelope_session, read_envelope};
 use crate::planner::fragment::{TableLookup, without_verification};
 use crate::planner::logical::{ExchangePartitioning, LogicalOperator};
-use pintaildb_common::Result;
 use pintaildb_common::interrupt::{InterruptState, with_state};
+use pintaildb_common::{Error, ErrorKind, Result};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -58,7 +58,19 @@ pub trait Workers: Send + Sync + std::fmt::Debug {
     ///
     /// An error of the kind [`Connection`](pintaildb_common::ErrorKind::Connection) says that a worker was lost, not that
     /// the query is wrong: the same work, whose exchanges are opened anew, may then be run again on those left.
-    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()>;
+    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<Ran>;
+}
+
+/// What became of work given to [`Workers::run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Ran {
+    /// Workers ran it to its end.
+    OnWorkers,
+    /// No worker is left that can run it. None was sent any of it, and its exchanges are as the coordinator opened
+    /// them, so the coordinator can run it in its own process. Only for work that reads no tables, as that process
+    /// finds none for an envelope.
+    Nowhere,
 }
 
 /// The fragments of one cut, for workers to run.
@@ -218,6 +230,65 @@ impl Worker {
     }
 }
 
+/// Runs all fragments of `work` at once in this process, each on the worker `worker` gives for its place, with
+/// `transport` for every exchange. They read files as the calling thread does.
+fn run_in_process<'w>(
+    work: &Work,
+    transport: &Arc<dyn ExchangeTransport>,
+    interrupt: &InterruptState,
+    worker: impl Fn(usize) -> &'w Worker,
+) -> Result<()> {
+    let exchanges: Vec<ExchangeId> = work.exchanges.iter().map(|(id, _)| *id).collect();
+    let files = current_file_system();
+    let logger = current_file_logger();
+    let fragments: Vec<Fragment<'_>> = work
+        .fragments
+        .iter()
+        .enumerate()
+        .map(|(at, fragment)| {
+            let worker = worker(at);
+            let interrupt = interrupt.clone();
+            let files = files.clone();
+            let logger = logger.clone();
+            Box::new(move || {
+                let ran = with_file_system(files, || {
+                    with_file_logger(logger, || {
+                        worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
+                    })
+                });
+                for &(exchange, partition) in &fragment.reads {
+                    let query = work.query;
+                    transport.leave(ExchangeId { query, exchange }, partition);
+                }
+                ran
+            }) as Fragment<'_>
+        })
+        .collect();
+    run_fragments_in(transport.as_ref(), &exchanges, fragments, None)
+}
+
+/// Runs `work`, which no worker is left for ([`Ran::Nowhere`]), in the coordinator's process, with `memory`, the
+/// query's own: its limit and its threads.
+pub(crate) fn run_here(
+    work: &Work,
+    transport: &Arc<dyn ExchangeTransport>,
+    memory: Arc<QueryMemory>,
+    interrupt: &InterruptState,
+) -> Result<()> {
+    let worker = Worker {
+        capabilities: Capabilities::of_this_build(Vec::new()),
+        tables: Arc::new(|_, _, name| {
+            Err(Error::new(
+                ErrorKind::Internal,
+                format!("a fragment for workers reads the table {name}"),
+            ))
+        }),
+        threads: memory.threads(),
+        memory: Arc::new(move || Arc::clone(&memory)),
+    };
+    run_in_process(work, transport, interrupt, |_| &worker)
+}
+
 /// Workers in this process, each on threads of its own, which share one transport with the coordinator. Envelope
 /// `i` of a cut goes to worker `i` modulo their number; a worker runs all of its envelopes at once, as they wait on
 /// each other through the exchanges.
@@ -263,35 +334,11 @@ impl Workers for LocalWorkers {
         })
     }
 
-    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
+    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<Ran> {
         self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
-        let exchanges: Vec<ExchangeId> = work.exchanges.iter().map(|(id, _)| *id).collect();
-        let files = current_file_system();
-        let logger = current_file_logger();
-        let fragments: Vec<Fragment<'_>> = work
-            .fragments
-            .iter()
-            .enumerate()
-            .map(|(at, fragment)| {
-                let worker = &self.workers[at % self.workers.len()];
-                let interrupt = interrupt.clone();
-                let transport = &self.transport;
-                let files = files.clone();
-                let logger = logger.clone();
-                Box::new(move || {
-                    let ran = with_file_system(files, || {
-                        with_file_logger(logger, || {
-                            worker.run_envelope(&fragment.bytes, transport, transport, interrupt)
-                        })
-                    });
-                    for &(exchange, partition) in &fragment.reads {
-                        let query = work.query;
-                        transport.leave(ExchangeId { query, exchange }, partition);
-                    }
-                    ran
-                }) as Fragment<'_>
-            })
-            .collect();
-        run_fragments_in(self.transport.as_ref(), &exchanges, fragments, None)
+        run_in_process(work, &self.transport, &interrupt, |at| {
+            &self.workers[at % self.workers.len()]
+        })?;
+        Ok(Ran::OnWorkers)
     }
 }

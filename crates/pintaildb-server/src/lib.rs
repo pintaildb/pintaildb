@@ -784,10 +784,7 @@ impl Server {
 fn start_cluster(config: &config::Cluster) -> Result<Arc<pintaildb_cluster::Cluster>, String> {
     let cluster = pintaildb_cluster::Cluster::listen(config.listen, &config.security()?)
         .map_err(|error| format!("[cluster]: {}", error.message))?;
-    cluster.set_profile(Some(pintaildb_cluster::ClusterProfile {
-        target_seconds: config.target_ms as f64 / 1e3,
-        ..Default::default()
-    }));
+    cluster.set_profile(Some(config.profile()));
     Ok(cluster)
 }
 

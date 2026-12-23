@@ -11,7 +11,7 @@
 //! each copy reading its share of the scan ([`PhysicalScanSplit`]).
 
 use super::forced::{FORCED_BYTE_CAP, forced_encoding};
-use super::workers::{Work, WorkFragment, Workers, partitioning_of};
+use super::workers::{Ran, Work, WorkFragment, Workers, partitioning_of, run_here};
 use super::{
     ExchangeId, ExchangeLocation, ExchangeSpec, ExchangeTransport, Fragment, FragmentContext, InMemoryTransport,
     PhysicalExchangeSink, PhysicalExchangeSource, run_fragments,
@@ -586,7 +586,7 @@ struct GatherState {
 }
 
 /// How often the fragments of a cut run again when a worker is lost. Once: a query that brings down each worker it runs
-/// on (it takes all of its memory, say) must not go through the whole cluster.
+/// on (it takes all of its memory, say) must not go through the whole cluster, and then this process.
 const LOST_WORKER_RETRIES: usize = 1;
 
 impl GatherState {
@@ -656,7 +656,12 @@ impl PhysicalFragmentGather {
                 if let Some((workers, work)) = remote {
                     // workers in this process read files as the statement does, and log that where it does
                     return with_file_system(context.file_system.clone(), || {
-                        with_file_logger(context.file_logger.clone(), || workers.run(&work, interrupt))
+                        with_file_logger(context.file_logger.clone(), || {
+                            match workers.run(&work, interrupt.clone())? {
+                                Ran::OnWorkers => Ok(()),
+                                Ran::Nowhere => run_here(&work, &transport, Arc::clone(&context.memory), &interrupt),
+                            }
+                        })
                     });
                 }
                 context.enter(|| {

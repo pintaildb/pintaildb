@@ -1982,20 +1982,27 @@ impl TableCatalogEntry {
         self.columns.iter().map(|c| c.ty.clone()).collect()
     }
 
+    /// The blocks still open, that row groups were written to ahead of a checkpoint, go: their rows do too.
+    fn drop_open_blocks(&self) {
+        use crate::storage::appended::{AppendedPart, AppendedTable};
+        let source = self.source.read().clone();
+        let buffer = source.and_then(|source| {
+            AppendedTable::parts_of(&source).iter().find_map(|part| match part {
+                AppendedPart::Written(group) => Some(group.buffer()),
+                _ => None,
+            })
+        });
+        if let Some(buffer) = buffer {
+            self.append_blocks.lock().clear(&buffer);
+        }
+    }
+
     /// Drops the rows from `rows` on, which a statement that failed added.
     pub fn truncate(&self, rows: usize) {
         // rows in a file stay; what the statement wrote to blocks of its own goes, and its rows in memory
+        self.drop_open_blocks();
         let source = self.source.read().clone();
         if let Some(source) = source {
-            if let Some(buffer) = crate::storage::appended::AppendedTable::parts_of(&source)
-                .iter()
-                .find_map(|part| match part {
-                    crate::storage::appended::AppendedPart::Written(group) => Some(group.buffer()),
-                    _ => None,
-                })
-            {
-                self.append_blocks.lock().clear(&buffer);
-            }
             let in_source = source.row_count();
             if rows < in_source {
                 use crate::storage::appended::{AppendedPart, AppendedTable};
@@ -3353,6 +3360,90 @@ struct TableRows {
     ids: Arc<RowIds>,
 }
 
+impl TableRows {
+    fn of(table: &Arc<TableCatalogEntry>) -> Self {
+        // a table that is still in a file comes back as it is, without reading it
+        // the source as it is, and the rows appended after it in memory
+        let (source, rows) = table.copied_parts();
+        Self {
+            table: table.clone(),
+            rows,
+            source,
+            indexes: table.indexes.read().clone(),
+            ids: table.row_ids.lock().clone(),
+        }
+    }
+
+    fn restore(self) {
+        let table = self.table;
+        table.rows_rewritten();
+        *table.write_loaded_storage() = self.rows;
+        *table.source.write() = self.source;
+        *table.indexes.write() = self.indexes;
+        *table.row_ids.lock() = self.ids;
+        *table.unique_keys.lock() = None;
+    }
+}
+
+/// What the tables of some names were before a statement that creates and fills them in several steps (`dbgen`,
+/// `dsdgen`), to go back to when it fails. Nobody else may write to them meanwhile.
+#[derive(Debug)]
+pub struct TablesBefore {
+    entries: Vec<(Arc<SchemaCatalogEntry>, String, Option<TableOrView>)>,
+    /// the rows of those that are tables, and whether none of their blocks was still open
+    rows: Vec<(TableRows, bool)>,
+}
+
+/// Of each generator that a statement runs, what its tables were before.
+pub type GeneratedTables = Arc<Mutex<Vec<TablesBefore>>>;
+
+impl TablesBefore {
+    /// Of the tables called `names` in each of `schemas`.
+    pub fn of(schemas: &[Arc<SchemaCatalogEntry>], names: &[String]) -> Self {
+        let mut before = Self {
+            entries: Vec::new(),
+            rows: Vec::new(),
+        };
+        for schema in schemas {
+            for name in names {
+                let entry = schema.get_entry(name);
+                if let Some(TableOrView::Table(table)) = &entry {
+                    let closed = table.append_blocks.lock().is_empty();
+                    before.rows.push((TableRows::of(table), closed));
+                }
+                before.entries.push((schema.clone(), key(name), entry));
+            }
+        }
+        before
+    }
+
+    /// The tables created since are gone, those replaced are back, and the others have the rows they had.
+    pub fn restore(self) {
+        for (schema, name, entry) in self.entries {
+            let mut tables = schema.tables.write();
+            let now = match entry.clone() {
+                Some(entry) => tables.insert(name, entry),
+                None => tables.remove(&name),
+            };
+            drop(tables);
+            if let Some(TableOrView::Table(now)) = now
+                && !matches!(&entry, Some(TableOrView::Table(table)) if Arc::ptr_eq(table, &now))
+            {
+                now.drop_open_blocks();
+            }
+        }
+        for (rows, closed) in self.rows {
+            let table = rows.table.clone();
+            if closed {
+                table.drop_open_blocks();
+            }
+            rows.restore();
+            // what is known of the rows can be of those that are gone
+            table.statistics.lock().forget();
+        }
+    }
+}
+
 /// The contents of a schema in a [`CatalogSnapshot`].
 #[derive(Debug)]
 struct SchemaEntries {
@@ -3503,17 +3594,7 @@ impl Catalog {
             let tables = schema.tables.read().clone();
             for entry in tables.values() {
                 if let TableOrView::Table(table) = entry {
-                    // a table that is still in a file comes back as it is, without reading it
-                    // the source as it is, and the rows appended after it in memory
-                    let (source, rows) = table.copied_parts();
-                    let indexes = table.indexes.read().clone();
-                    table_rows.push(TableRows {
-                        table: table.clone(),
-                        rows,
-                        source,
-                        indexes,
-                        ids: table.row_ids.lock().clone(),
-                    });
+                    table_rows.push(TableRows::of(table));
                 }
             }
             entries.push(SchemaEntries {
@@ -3550,21 +3631,7 @@ impl Catalog {
             *saved.schema.types.write() = saved.types;
             *saved.schema.triggers.write() = saved.triggers;
         }
-        for TableRows {
-            table,
-            rows,
-            source,
-            indexes,
-            ids,
-        } in snapshot.table_rows
-        {
-            table.rows_rewritten();
-            *table.write_loaded_storage() = rows;
-            *table.source.write() = source;
-            *table.indexes.write() = indexes;
-            *table.row_ids.lock() = ids;
-            *table.unique_keys.lock() = None;
-        }
+        snapshot.table_rows.into_iter().for_each(TableRows::restore);
     }
 
     /// A catalog with the default `main` schema.
