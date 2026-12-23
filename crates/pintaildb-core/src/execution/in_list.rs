@@ -1,4 +1,4 @@
-//! `x NOT IN (c1, c2, ...)` of constants as a filter of a scan ([`BoundExprKind::NotInList`]): the constants are put
+//! `x NOT IN (c1, c2, ...)` of constants as a filter of a scan ([`BoundExprKind::InList`]): the constants are put
 //! into a lookup once, when the scan is made, and each row looks its value up, however long the list is.
 
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator};
@@ -14,7 +14,7 @@ const MAX_BITS: u64 = 1 << 18;
 
 /// The constants of a NOT IN list.
 #[derive(Debug)]
-pub struct NotInList {
+pub struct InList {
     /// the type of the input and of the constants
     ty: LogicalType,
     /// the constants as the query has them, for its text
@@ -266,11 +266,11 @@ fn has_bit(min: u64, words: &[u64], key: u64) -> bool {
 
 /// `filter` with a lookup where it is a NOT IN of constants, whose types have one; as it is otherwise.
 pub(crate) fn with_lookup(filter: BoundExpr) -> BoundExpr {
-    let Some((child, list)) = NotInList::of(&filter) else {
+    let Some((child, list)) = InList::of(&filter) else {
         return filter;
     };
     BoundExpr {
-        kind: BoundExprKind::NotInList {
+        kind: BoundExprKind::InList {
             child: Box::new(child),
             list: Arc::new(list),
         },
@@ -278,7 +278,7 @@ pub(crate) fn with_lookup(filter: BoundExpr) -> BoundExpr {
     }
 }
 
-impl NotInList {
+impl InList {
     /// The input and the list of `expr`, if it is `x NOT IN (...)` or `NOT (x IN (...))` of constants of its type.
     fn of(expr: &BoundExpr) -> Option<(BoundExpr, Self)> {
         let (operands, not_of_in) = match &expr.kind {

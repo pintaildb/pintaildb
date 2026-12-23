@@ -1191,7 +1191,7 @@ fn execute_nested(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
             let values = execute(child, input)?;
             execute(&passes, &DataChunk::from_columns(vec![values], count))
         }
-        BoundExprKind::NotInList { child, list } => Ok(list.execute(&execute(child, input)?, count)),
+        BoundExprKind::InList { child, list } => Ok(list.execute(&execute(child, input)?, count)),
         BoundExprKind::ListLambda {
             kind,
             list,
@@ -1560,7 +1560,7 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
             ),
         });
     }
-    if let BoundExprKind::NotInList { child, list } = &expr.kind {
+    if let BoundExprKind::InList { child, list } = &expr.kind {
         return Ok(list.select(&execute(child, input)?, input.len()));
     }
     if let BoundExprKind::TopNFilter { child, filter } = &expr.kind {

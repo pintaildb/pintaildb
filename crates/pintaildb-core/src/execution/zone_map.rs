@@ -2040,7 +2040,7 @@ impl Group<'_> {
 
     /// Whether every row of the group is NULL or in `list`, or `list` has a NULL, so that none passes
     /// `child NOT IN (list)`.
-    fn all_in_list(&self, child: &BoundExpr, list: &super::not_in_list::NotInList) -> bool {
+    fn all_in_list(&self, child: &BoundExpr, list: &super::in_list::InList) -> bool {
         if list.has_null() {
             return true;
         }
@@ -2066,7 +2066,7 @@ impl Group<'_> {
     /// Whether no row of the group can make `expr` true.
     fn never_true(&self, expr: &BoundExpr) -> bool {
         match &expr.kind {
-            BoundExprKind::NotInList { child, list } => self.all_in_list(child, list),
+            BoundExprKind::InList { child, list } => self.all_in_list(child, list),
             // `BarrierStats`: the statistics of what is in it
             BoundExprKind::Function { function, children, .. }
                 if function.name == "__internal_barrier" && children.len() == 1 =>
