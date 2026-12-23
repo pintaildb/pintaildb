@@ -2601,6 +2601,14 @@ pub(crate) fn strftime_in_zone(
     format_one(format, days, time, nanos, offset, name)
 }
 
+/// The texts of `count` dates or timestamps in `format`, as strftime gives them.
+pub(crate) fn strftime_column(value: &Vector, format: &str, count: usize) -> Result<Vector> {
+    let format = Vector::constant(&Value::varchar(format));
+    let mut result = Vector::new(LogicalType::VARCHAR, 0);
+    strftime_vector(value, &format, count, &mut result)?;
+    Ok(result)
+}
+
 pub(super) fn strftime(args: &DataChunk, result: &mut Vector) -> Result<()> {
     // both orders of the arguments are spelled the same
     let (value, format) = if args.columns()[0].logical_type().id() == LogicalTypeId::Varchar {
@@ -2608,10 +2616,13 @@ pub(super) fn strftime(args: &DataChunk, result: &mut Vector) -> Result<()> {
     } else {
         (&args.columns()[0], &args.columns()[1])
     };
+    strftime_vector(value, format, args.len(), result)
+}
+
+fn strftime_vector(value: &Vector, format: &Vector, count: usize, result: &mut Vector) -> Result<()> {
     if let Some(zone) = icu_zone(value.logical_type()) {
-        return super::icu::functions::strftime(&zone, value, format, result, args.len());
+        return super::icu::functions::strftime(&zone, value, format, result, count);
     }
-    let count = args.len();
     let constant = value.vector_type() == VectorType::Constant;
     let values = value.to_unified(if constant { 1 } else { count });
     let at = |row: usize| values.is_valid(row).then(|| values.sel.get(row));

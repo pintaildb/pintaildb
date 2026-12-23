@@ -4,7 +4,7 @@
 use crate::fmt_float::format_finite;
 pub use crate::fmt_float::{FloatFormat, FloatSpec, format_hex_float, format_with_spec};
 use crate::types::{
-    Date, MICROS_PER_HOUR, NANOS_PER_DAY, NANOS_PER_MICRO, Time, TimeTz, Timestamp, time_ns_to_string,
+    Date, Interval, MICROS_PER_HOUR, NANOS_PER_DAY, NANOS_PER_MICRO, Time, TimeTz, Timestamp, time_ns_to_string,
     timestamp_ns_to_string, timestamp_to_string,
 };
 
@@ -429,51 +429,146 @@ pub fn append_uhugeint(out: &mut Vec<u8>, value: u128) {
     }
 }
 
-/// Writes what [`crate::types::uuid_to_string`] gives.
-pub fn write_uuid(out: &mut [u8; 36], stored: i128) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let bytes = ((stored as u128) ^ (1 << 127)).to_be_bytes();
-    let mut at = 0;
-    for (i, byte) in bytes.into_iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out[at] = b'-';
-            at += 1;
-        }
-        out[at] = HEX[usize::from(byte >> 4)];
-        out[at + 1] = HEX[usize::from(byte & 15)];
-        at += 2;
+/// The bytes of what [`crate::types::uuid_to_string`] gives.
+#[inline]
+pub fn uuid_text(stored: i128) -> [u8; 36] {
+    const DASH: u64 = b'-' as u64;
+    let bits = (stored as u128) ^ (1 << 127);
+    let digits = |shift: u32| hex_digits((bits >> shift) as u32);
+    let (first, second, third, fourth) = (digits(96), digits(64), digits(32), digits(0));
+    // eight bytes at a time, the first of them the highest: the dashes are at 8, 13, 18 and 23
+    let words = [
+        first,
+        DASH << 56 | (second >> 32) << 24 | DASH << 16 | (second >> 16 & 0xFFFF),
+        second << 48 | DASH << 40 | (third >> 32) << 8 | DASH,
+        third << 32 | fourth >> 32,
+    ];
+    let mut text = [0; 36];
+    for (to, word) in text.chunks_exact_mut(8).zip(words) {
+        to.copy_from_slice(&word.to_be_bytes());
     }
+    text[32..].copy_from_slice(&(fourth as u32).to_be_bytes());
+    text
+}
+
+/// The two hexadecimal digits of each byte as text, the first of them the higher byte.
+const HEX_PAIRS: [u16; 256] = {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut pairs = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        pairs[i] = u16::from_be_bytes([DIGITS[i >> 4], DIGITS[i & 15]]);
+        i += 1;
+    }
+    pairs
+};
+
+/// The eight hexadecimal digits of `value` as text in the bytes of an integer: the first is the highest.
+#[inline]
+fn hex_digits(value: u32) -> u64 {
+    let [a, b, c, d] = value.to_be_bytes().map(|byte| u64::from(HEX_PAIRS[usize::from(byte)]));
+    a << 48 | b << 32 | c << 16 | d
 }
 
 /// A string inside of a nested value's rendering (`VectorCastHelpers::WriteEscapedString`): quoted
 /// with `'` where it would not read back as itself. STRUCT keys are always quoted.
 pub fn escape_nested_string(text: &str, struct_key: bool) -> String {
-    let bytes = text.as_bytes();
-    let is_special = |c: &u8| {
-        matches!(
-            c,
-            b'"' | b'\'' | b'(' | b')' | b',' | b':' | b'=' | b'[' | b'\\' | b']' | b'{' | b'}'
-        )
+    let mut out = Vec::with_capacity(text.len() + 2);
+    append_nested_string(&mut out, text.as_bytes(), struct_key);
+    String::from_utf8(out).expect("text with ASCII added")
+}
+
+/// Appends what [`escape_nested_string`] gives of the text that `bytes` are.
+pub fn append_nested_string(out: &mut Vec<u8>, bytes: &[u8], struct_key: bool) {
+    const SPECIAL: [bool; 256] = {
+        let bytes = b"\"'(),:=[\\]{}";
+        let mut special = [false; 256];
+        let mut i = 0;
+        while i < bytes.len() {
+            special[bytes[i] as usize] = true;
+            i += 1;
+        }
+        special
     };
     let needs_quotes = bytes.is_empty()
         || struct_key
         || crate::string_util::is_space(bytes[0])
         || (bytes.len() >= 2 && crate::string_util::is_space(bytes[bytes.len() - 1]))
-        || text.eq_ignore_ascii_case("null")
-        || bytes.iter().any(is_special);
+        || bytes.eq_ignore_ascii_case(b"null")
+        || bytes.iter().any(|&c| SPECIAL[usize::from(c)]);
     if !needs_quotes {
-        return text.to_string();
+        out.extend_from_slice(bytes);
+        return;
     }
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('\'');
-    for c in text.chars() {
-        if c == '\'' || c == '\\' {
-            out.push('\\');
+    out.push(b'\'');
+    for &c in bytes {
+        if c == b'\'' || c == b'\\' {
+            out.push(b'\\');
         }
         out.push(c);
     }
-    out.push('\'');
-    out
+    out.push(b'\'');
+}
+
+/// Room for the text of any INTERVAL, whose date part is at most 46 bytes, and for the [`TimeText`] after it.
+pub type IntervalText = [u8; 104];
+
+/// Writes an INTERVAL, as its `Display` gives it, at the start of `out`, and gives its length.
+#[inline]
+pub fn write_interval(out: &mut IntervalText, value: Interval) -> usize {
+    const HUNDRED_HOURS: u64 = 100 * MICROS_PER_HOUR as u64;
+    let mut at = 0;
+    if value.months != 0 || value.days != 0 {
+        at = write_interval_date(out, value);
+        if value.micros == 0 {
+            return at;
+        }
+        out[at] = b' ';
+        at += 1;
+    }
+    if value.micros < 0 {
+        out[at] = b'-';
+        at += 1;
+    }
+    let mut micros = value.micros.unsigned_abs();
+    if micros >= HUNDRED_HOURS {
+        // the last two digits of the hours are written again with the time
+        at = write_digits(out, at, micros / MICROS_PER_HOUR as u64) - 2;
+        micros %= HUNDRED_HOURS;
+    }
+    let text = out[at..].first_chunk_mut().expect("there is room for a time");
+    at + write_time(text, 0, Time(micros as i64), 0)
+}
+
+/// Writes the years, months and days of an INTERVAL that has some, and gives where they end.
+fn write_interval_date(out: &mut IntervalText, value: Interval) -> usize {
+    let mut at = 0;
+    let years = value.months / 12;
+    for (number, name) in [
+        (years, &b" year"[..]),
+        (value.months - years * 12, b" month"),
+        (value.days, b" day"),
+    ] {
+        if number == 0 {
+            continue;
+        }
+        if at > 0 {
+            out[at] = b' ';
+            at += 1;
+        }
+        if number < 0 {
+            out[at] = b'-';
+            at += 1;
+        }
+        at = write_digits(out, at, number.unsigned_abs().into());
+        out[at..at + name.len()].copy_from_slice(name);
+        at += name.len();
+        if number != 1 && number != -1 {
+            out[at] = b's';
+            at += 1;
+        }
+    }
+    at
 }
 
 /// Renders a BLOB (`Blob::ToString`): printable ASCII as-is, everything else (including `\`,
@@ -500,6 +595,36 @@ pub fn append_blob(out: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_intervals_are_those_of_display() {
+        let numbers = [0, 1, -1, 2, 11, 12, -12, 13, 25, -30, i32::MAX, i32::MIN];
+        let micros = [
+            0,
+            1,
+            -1,
+            1_000_000,
+            90_500_000,
+            -3_600_000_000,
+            86_399_999_990,
+            360_000_000_000,
+            -359_999_999_999,
+            3_723_000_000_000_100,
+            i64::MAX,
+            i64::MIN,
+        ];
+        // has what the interval before left there
+        let mut text = [0; 104];
+        for months in numbers {
+            for days in numbers {
+                for micros in micros {
+                    let value = Interval::new(months, days, micros);
+                    let length = write_interval(&mut text, value);
+                    assert_eq!(text[..length], *value.to_string().as_bytes());
+                }
+            }
+        }
+    }
 
     /// Expected strings come from `SELECT x::VARCHAR` in the C++ baseline.
     #[test]
@@ -693,9 +818,7 @@ mod tests {
                 let signed = value as i128;
                 for value in [signed, signed.wrapping_neg()] {
                     assert_eq!(appended(|out| append_hugeint(out, value)), value.to_string());
-                    let mut uuid = [0; 36];
-                    write_uuid(&mut uuid, value);
-                    assert_eq!(uuid, crate::types::uuid_to_string(value).as_bytes());
+                    assert_eq!(uuid_text(value), crate::types::uuid_to_string(value).as_bytes());
                 }
             }
         }

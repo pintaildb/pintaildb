@@ -19,6 +19,9 @@
 - On Apple silicon, large aggregates over a table in a database file run on the GPU where that is expected to be faster:
   TPC-H Q1 at scale 10 takes 24 instead of 105 ms. `SET gpu = 'off'` turns it off; on Linux and Windows, `'force'` tries
   a GPU that shares the processor's memory (experimental) ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
+- Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, where the
+  query failed before. It still fails if rows of that part were already passed on, or if no worker is left
+  ([#16](https://github.com/pintaildb/pintaildb/pull/16)).
 
 ### Fixes
 
@@ -32,14 +35,31 @@
 - `COPY ... TO` could overwrite a database file, or its log, that another database of the same process had open, and with
   Parquet or Avro even the connection's own. Such a `COPY` is an error now, and so is one with `OVERWRITE` into a folder
   that has an open database file in it ([#10](https://github.com/pintaildb/pintaildb/pull/10)).
+- `COPY ... TO` a CSV file with `DATEFORMAT` or `TIMESTAMPFORMAT` writes infinite dates and timestamps as `infinity` and
+  `-infinity`. Before, it wrote a date such as `11/07/5881580`
+  ([#15](https://github.com/pintaildb/pintaildb/pull/15)).
 - Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
   wide frames at once. Before, it could go on for several seconds
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
+- With `[tls]` on, browsers can open the server's notebook. In 0.1.5 and earlier, the TLS handshake failed
+  ([#23](https://github.com/pintaildb/pintaildb/pull/23)).
+- The server's Docker image, started without a configuration, says how to make one and start with it. Before, it only said
+  "No such file or directory"
+  ([#21](https://github.com/pintaildb/pintaildb/pull/21)).
 
 ### Performance
 
 - `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
   0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
+- `COPY ... TO` a CSV file is 1.5 to 6 times as fast for dates and timestamps with a format, and for TIMESTAMPTZ, TIME,
+  INTERVAL, UUID, HUGEINT, lists, structs and maps. Casts of lists, structs, maps, intervals and UUIDs to VARCHAR are
+  faster too ([#15](https://github.com/pintaildb/pintaildb/pull/15)).
+
+### Documentation
+
+- The server's image has a description on [Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server): how to start it,
+  connect to it, turn on TLS and upgrade it. Every release updates it
+  ([#19](https://github.com/pintaildb/pintaildb/pull/19)).
 
 ## 0.1.5
 

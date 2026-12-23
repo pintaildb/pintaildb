@@ -498,6 +498,24 @@ pub fn unary_to_short_str<A: NativeType, const N: usize>(
     }
 }
 
+/// [`unary_to_str`] of strings that all have `N` bytes, more than an inlined string has (e.g. UUIDs).
+pub fn unary_to_fixed_str<A: NativeType, const N: usize>(
+    input: &Vector,
+    result: &mut Vector,
+    count: usize,
+    mut f: impl FnMut(A) -> [u8; N],
+) {
+    let u = input.to_unified(count);
+    let a = u.data::<A>();
+    let constant = input.vector_type() == VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    result.prepare_flat(rows);
+    result.write_fixed_strs(rows, |i| u.is_valid(i).then(|| f(a[u.sel.get(i)])));
+    if constant {
+        result.set_constant();
+    }
+}
+
 /// The strings of `left` with those of `right` after them (`||`), NULL where either is.
 pub fn concat_str(left: &Vector, right: &Vector, result: &mut Vector, count: usize) {
     let constant = |input: &Vector| input.vector_type() == VectorType::Constant;

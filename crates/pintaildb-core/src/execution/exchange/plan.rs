@@ -542,6 +542,8 @@ struct GatherRun {
     running: Arc<AtomicBool>,
     /// what reads the gather where it is on another transport than that of the plan ([`LateWork`])
     reader: Option<PhysicalExchangeSource>,
+    /// whether workers run the fragments
+    remote: bool,
 }
 
 impl GatherRun {
@@ -577,6 +579,25 @@ struct GatherState {
     done: bool,
     /// the state of [`PhysicalFragmentGather::reader`], or of the run's own
     reader: SourceState,
+    /// whether it handed on any row, after which the fragments can't run again: their rows come in another order
+    given: bool,
+    /// how often the fragments ran again because a worker was lost
+    retries: usize,
+}
+
+/// How often the fragments of a cut run again when a worker is lost. Once: a query that brings down each worker it runs
+/// on (it takes all of its memory, say) must not go through the whole cluster.
+const LOST_WORKER_RETRIES: usize = 1;
+
+impl GatherState {
+    /// Whether the fragments, which failed with `error`, may run again: a worker was lost before any row was handed on,
+    /// so that nothing above knows of the first run.
+    fn may_run_again(&self, run: &GatherRun, error: &pintaildb_common::Error) -> bool {
+        run.remote
+            && error.kind == pintaildb_common::ErrorKind::Connection
+            && !self.given
+            && self.retries < LOST_WORKER_RETRIES
+    }
 }
 
 impl PhysicalFragmentGather {
@@ -594,6 +615,7 @@ impl PhysicalFragmentGather {
             exchanges: Vec::new(),
             running: Arc::clone(&self.running),
             reader: None,
+            remote: false,
         };
         let mut remote = self.remote.clone();
         let mut specs = &self.exchanges;
@@ -610,6 +632,7 @@ impl PhysicalFragmentGather {
             specs = &late.exchanges;
             remote = Some((Arc::clone(&late.workers), work));
         }
+        run.remote = remote.is_some();
         let exchanges: Vec<ExchangeId> = specs.iter().map(|(id, _)| *id).collect();
         if let Some(profiler) = crate::execution::profiler::current()
             && remote.is_none()
@@ -689,6 +712,8 @@ impl PhysicalOperator for PhysicalFragmentGather {
             run: None,
             done: false,
             reader: self.reader.source_state(),
+            given: false,
+            retries: 0,
         })
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
@@ -696,28 +721,37 @@ impl PhysicalOperator for PhysicalFragmentGather {
         if state.done {
             return Ok(None);
         }
-        if state.run.is_none() {
-            let run = self.start()?;
-            if let Some(reader) = &run.reader {
-                state.reader = reader.source_state();
+        loop {
+            if state.run.is_none() {
+                let run = self.start()?;
+                state.reader = run.reader.as_ref().unwrap_or(&self.reader).source_state();
+                state.run = Some(run);
             }
-            state.run = Some(run);
-        }
-        let reader = state.run.as_ref().and_then(|run| run.reader.as_ref());
-        let read = reader.unwrap_or(&self.reader).get_data(&mut state.reader);
-        if let Ok(Some(chunk)) = read {
-            return Ok(Some(chunk));
-        }
-        // every consumer is done, or the gather exchange failed: the fragments end, and the one that failed says why;
-        // the exchanges close as the run goes
-        state.done = true;
-        let mut run = state.run.take().expect("started above");
-        let ended = run.finish();
-        drop(run);
-        match (read, ended) {
-            (_, Err(failed)) => Err(failed),
-            (Err(read), Ok(())) => Err(read),
-            (_, Ok(())) => Ok(None),
+            let reader = state.run.as_ref().and_then(|run| run.reader.as_ref());
+            let read = reader.unwrap_or(&self.reader).get_data(&mut state.reader);
+            if let Ok(Some(chunk)) = read {
+                state.given |= !chunk.is_empty();
+                return Ok(Some(chunk));
+            }
+            // every consumer is done, or the gather exchange failed: the fragments end, and the one that failed says
+            // why; the exchanges close as the run goes
+            let mut run = state.run.take().expect("started above");
+            let ended = run.finish();
+            if let Err(lost) = &ended
+                && state.may_run_again(&run, lost)
+            {
+                drop(run);
+                pintaildb_common::interrupt::check()?;
+                state.retries += 1;
+                continue;
+            }
+            state.done = true;
+            drop(run);
+            return match (read, ended) {
+                (_, Err(failed)) => Err(failed),
+                (Err(read), Ok(())) => Err(read),
+                (_, Ok(())) => Ok(None),
+            };
         }
     }
 }

@@ -129,7 +129,7 @@ The sources, the configuration examples and the tests.
 | `src/compat.rs` | What Postgres clients query that the engine lacks: `setup` makes per-session TEMP macros for `pg_catalog` functions and tables, and `translate` rewrites statements and handles `SET` / `SHOW` of client settings. |
 | `src/encode.rs` | Types, rows and errors on the Postgres wire: `pg_type`, `fields`, `rows` (from typed vectors), `parameters`, and `error` with its SQLSTATE (`sqlstate`). |
 | `src/pgtypes.rs` | Values in Postgres text and binary formats: dates, times, timestamps, intervals, numerics and UUIDs (`Cell`, `numeric_text`). |
-| `src/tls.rs` | `acceptor`: a rustls acceptor from the `[tls]` certificate chain and key. |
+| `src/tls.rs` | `load`: the rustls acceptors of the Postgres and notebook listeners, from the `[tls]` certificate chain and key. |
 
 ### Logins and limits
 
@@ -166,6 +166,8 @@ The sources, the configuration examples and the tests.
 | `pintaildb-server.example.toml` | A commented example configuration: listen address, data folder, TLS, limits, the HTTP and Flight listeners, logging and users, with backups, the audit log, token logins and remote databases as commented-out sections. |
 | `docker/pintaildb-server.toml` | The configuration of the container image, listening on every address with databases in `/var/lib/pintaildb`. |
 | `docker/README.md` | How to build and run the container image. |
+| `docker/DOCKERHUB.md` | The image's page on Docker Hub: what it is and how to run it. |
+| `docker/publish-page.sh` | Puts that page and the short description on Docker Hub; `--check` only checks them against its limits. |
 
 ### Tests
 

@@ -8,12 +8,12 @@
 //! [`super::bit_casts`] has BIT and BIGNUM. The casts of the types that are not ported yet fail
 //! as not ported.
 
-use super::{bit_casts, nested_casts, time_casts, variant};
+use super::{bit_casts, nested_casts, nested_text, time_casts, variant};
 use pintaildb_common::executor;
 use pintaildb_common::string_cast::{
     append_blob, append_decimal, append_double, append_float, append_hugeint, append_uhugeint, format_double,
-    format_float, write_date, write_decimal, write_integer, write_time, write_time_tz, write_timestamp,
-    write_timestamp_ns, write_timestamp_tz, write_unsigned, write_uuid,
+    format_float, uuid_text, write_date, write_decimal, write_integer, write_interval, write_time, write_time_tz,
+    write_timestamp, write_timestamp_ns, write_timestamp_tz, write_unsigned,
 };
 use pintaildb_common::types::bit::{bit_length, get_bit};
 use pintaildb_common::types::{
@@ -23,7 +23,6 @@ use pintaildb_common::types::{
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result};
-use std::io::Write;
 
 /// A number on its way between two numeric types.
 #[derive(Clone, Copy)]
@@ -992,10 +991,7 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
         (LogicalTypeId::Float, _) => {
             executor::unary_to_str(source, result, count, |value: f32, out| append_float(out, value));
         }
-        (LogicalTypeId::Uuid, _) => executor::unary_to_short_str(source, result, count, |value: i128, out| {
-            write_uuid(out, value);
-            out.len()
-        }),
+        (LogicalTypeId::Uuid, _) => executor::unary_to_fixed_str(source, result, count, uuid_text),
         (LogicalTypeId::Time, _) => {
             executor::unary_to_short_str(source, result, count, |time: Time, out| write_time(out, 0, time, 0));
         }
@@ -1037,9 +1033,9 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
             });
             return !too_far;
         }
-        (LogicalTypeId::Interval, _) => executor::unary_to_str(source, result, count, |value: Interval, out| {
-            write!(out, "{value}").expect("writing to memory does not fail");
-        }),
+        (LogicalTypeId::Interval, _) => {
+            executor::unary_to_short_str(source, result, count, |value: Interval, out| write_interval(out, value));
+        }
         (LogicalTypeId::Enum, physical) => {
             let names = ty.enum_values();
             let name = |position: usize, out: &mut Vec<u8>| out.extend_from_slice(names[position].as_bytes());
@@ -1063,9 +1059,10 @@ fn plain_to_varchar(source: &Vector, result: &mut Vector, count: usize) -> bool 
     true
 }
 
-/// Any value to VARCHAR (`StringCast` and friends): the types of [`plain_to_varchar`] typed, the others row by row.
-fn to_varchar(source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
-    if plain_to_varchar(source, result, count) {
+/// Any value to VARCHAR (`StringCast` and friends): the types of [`plain_to_varchar`] typed, most nested ones by the
+/// texts of their children, the others row by row.
+pub(super) fn to_varchar(source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+    if plain_to_varchar(source, result, count) || nested_text::nested_to_varchar(source, result, count)? {
         return Ok(());
     }
     let constant = source.vector_type() == pintaildb_common::vector::VectorType::Constant;

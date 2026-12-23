@@ -696,7 +696,11 @@ fn commits_survive_kill_9() {
     let file = path("crash.db");
     let mut delay = 37u64;
     let mut acknowledged = 0u64;
-    for round in 0..30 {
+    for round in 0..300 {
+        // a slow machine commits little in a round, and needs more of them, and longer ones
+        if round >= 30 && acknowledged > 30 {
+            break;
+        }
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash_child", "--ignored", "--nocapture"])
             .env(CRASH_FILE, &file)
@@ -717,12 +721,17 @@ fn commits_survive_kill_9() {
         });
         delay = (delay * 31 + 17) % 251 + 40;
         let start = Instant::now();
-        std::thread::sleep(Duration::from_millis(delay));
+        std::thread::sleep(Duration::from_millis(delay) * (round / 30 + 1));
         child.kill().unwrap();
         child.wait().unwrap();
         acknowledged = acknowledged.max(reading.join().unwrap());
         let elapsed = start.elapsed();
 
+        if !file.exists() {
+            // killed before it made the file
+            assert_eq!(acknowledged, 0, "round {round}: the file is gone");
+            continue;
+        }
         let db = Database::open(&file, true).unwrap_or_else(|error| panic!("round {round}: {error}"));
         let mut connection = db.connect().unwrap();
         if connection.query("SELECT 1 FROM log LIMIT 0").is_err() {
