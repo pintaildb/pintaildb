@@ -1,0 +1,213 @@
+//! `INSERT` and `COPY` of files into a table of a database file on threads: the rows are those of one thread, in their
+//! order, and of a statement that fails none stay.
+
+use pintaildb::{Connection, Database};
+use std::path::PathBuf;
+
+/// Rows for five row groups and more, the point from which they are written to blocks while the statement runs.
+const ROWS: usize = 700_000;
+
+fn directory(name: &str) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!("pintaildb-insert-on-threads-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+fn run(connection: &mut Connection, sql: &str) {
+    connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// The only value of the result.
+fn value(connection: &mut Connection, sql: &str) -> String {
+    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    result.value(0, 0).try_to_string().unwrap()
+}
+
+/// The number of rows, a sum of their hashes, and one that depends on their order too.
+fn count_and_order(connection: &mut Connection, table: &str) -> String {
+    let sql = format!(
+        "SELECT count(*)::VARCHAR || ' ' || sum(hash(t))::VARCHAR || ' ' || sum(hash(t, rowid))::VARCHAR FROM {table} t"
+    );
+    value(connection, &sql)
+}
+
+/// The tables rows go into: an empty one, one with rows that end within a vector, and one with a key and such rows.
+const TABLES: &str = "
+    CREATE TABLE empty_t (i BIGINT, s VARCHAR, few VARCHAR);
+    CREATE TABLE rows_t (i BIGINT, s VARCHAR, few VARCHAR);
+    INSERT INTO rows_t SELECT -1 - r, 'before', NULL FROM range(1000) t(r);
+    CREATE TABLE key_t (i BIGINT PRIMARY KEY, s VARCHAR NOT NULL, few VARCHAR);
+    INSERT INTO key_t SELECT -1 - r, 'before', NULL FROM range(1000) t(r);";
+
+#[test]
+fn rows_are_those_of_one_thread() {
+    let directory = directory("rows");
+    let source = |name: &str| directory.join(name).display().to_string();
+    let (parquet, small, csv) = (source("large.parquet"), source("small.parquet"), source("rows.csv"));
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    let rows = |to: usize| {
+        format!(
+            "SELECT i, 'text number ' || i AS s, CASE WHEN i % 5 <> 0 THEN 'few ' || (i % 7) END AS few \
+             FROM range({to}) r(i)"
+        )
+    };
+    run(
+        &mut connection,
+        &format!("COPY ({}) TO '{parquet}' (FORMAT parquet)", rows(ROWS)),
+    );
+    run(
+        &mut connection,
+        &format!(
+            "COPY ({}) TO '{small}' (FORMAT parquet, ROW_GROUP_SIZE 30000)",
+            rows(ROWS)
+        ),
+    );
+    run(
+        &mut connection,
+        &format!("COPY ({}) TO '{csv}' (FORMAT csv, HEADER)", rows(ROWS)),
+    );
+    let statements = [
+        ("large", format!("INSERT INTO {{t}} SELECT * FROM '{parquet}'")),
+        ("small", format!("COPY {{t}} FROM '{small}' (FORMAT parquet)")),
+        ("csv", format!("COPY {{t}} FROM '{csv}' (FORMAT csv, HEADER)")),
+        (
+            "filtered",
+            format!("INSERT INTO {{t}} SELECT * FROM '{small}' WHERE i % 11 <> 3"),
+        ),
+        (
+            "ordered",
+            format!("INSERT INTO {{t}} SELECT * FROM '{small}' ORDER BY few, i DESC"),
+        ),
+    ];
+    for (name, statement) in &statements {
+        let mut found = Vec::new();
+        for threads in [1, 8] {
+            let path = directory.join(format!("{name}-{threads}.db"));
+            let mut connection = Database::open(&path, false).unwrap().connect().unwrap();
+            run(&mut connection, &format!("SET threads = {threads}"));
+            run(&mut connection, TABLES);
+            for table in ["empty_t", "rows_t", "key_t"] {
+                run(&mut connection, &statement.replace("{t}", table));
+            }
+            drop(connection);
+            let mut connection = Database::open(&path, false).unwrap().connect().unwrap();
+            found.push(["empty_t", "rows_t", "key_t"].map(|table| count_and_order(&mut connection, table)));
+            // the index finds the rows
+            let sql = "SELECT count(*) || ' ' || min(s) FROM key_t WHERE i = 654321";
+            assert_eq!(value(&mut connection, sql), "1 text number 654321", "{name}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(found[0], found[1], "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A row in the middle that cannot be inserted, and interrupts: the table keeps the rows it had, and the file no blocks.
+#[test]
+fn a_failed_insert_leaves_the_rows_from_before_it() {
+    let directory = directory("failed");
+    let parquet = directory.join("source.parquet");
+    let parquet = parquet.display();
+    let last = 2 * ROWS - 5;
+    let path = directory.join("failed.db");
+    let mut connection = Database::open(&path, false).unwrap().connect().unwrap();
+    run(&mut connection, "SET threads = 8");
+    run(
+        &mut connection,
+        &format!(
+            "COPY (SELECT i, 'text number ' || i AS s, CASE WHEN i = {last} THEN 'x' ELSE i::VARCHAR END AS number, \
+             CASE WHEN i <> {last} THEN 'y' END AS missing, CASE WHEN i = {last} THEN 77 ELSE i END AS twice \
+             FROM range({}) r(i)) TO '{parquet}'",
+            2 * ROWS
+        ),
+    );
+    run(&mut connection, TABLES);
+    let used = |connection: &mut Connection| -> i64 {
+        run(connection, "CHECKPOINT");
+        let used = value(connection, "SELECT used_blocks FROM pragma_database_size()");
+        used.parse().unwrap()
+    };
+    let at_first = used(&mut connection);
+    let failing = [
+        ("empty_t", "number::BIGINT, s, NULL", "Conversion"),
+        ("rows_t", "number::BIGINT, s, NULL", "Conversion"),
+        ("key_t", "i, CASE WHEN missing IS NOT NULL THEN s END, NULL", "NOT NULL"),
+        ("key_t", "twice, s, NULL", "uplicate key"),
+    ];
+    for (table, columns, expected) in failing {
+        let sql = format!("INSERT INTO {table} SELECT {columns} FROM '{parquet}'");
+        let error = connection.query(&sql).expect_err(&sql).to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    let insert = format!("INSERT INTO rows_t SELECT i, s, missing FROM '{parquet}'");
+    for milliseconds in [1, 20, 60, 150] {
+        let handle = connection.interrupt_handle();
+        let (send, done) = std::sync::mpsc::channel();
+        let sql = format!("BEGIN; {insert};");
+        let worker = std::thread::spawn(move || {
+            let result = connection.query(&sql).map(drop);
+            send.send(()).unwrap();
+            (connection, result)
+        });
+        let mut wait = std::time::Duration::from_millis(milliseconds);
+        while done.recv_timeout(wait).is_err() {
+            handle.interrupt();
+            wait = std::time::Duration::from_millis(5);
+        }
+        let result;
+        (connection, result) = worker.join().unwrap();
+        if let Err(error) = result {
+            assert_eq!(error.kind, pintaildb::ErrorKind::Interrupt, "{error}");
+        }
+        run(&mut connection, "ROLLBACK");
+    }
+    for (table, rows) in [("empty_t", "0"), ("rows_t", "1000"), ("key_t", "1000")] {
+        assert_eq!(value(&mut connection, &format!("SELECT count(*) FROM {table}")), rows);
+    }
+    assert_eq!(used(&mut connection), at_first, "blocks of rows that were not inserted");
+    run(&mut connection, &insert);
+    let sql = "SELECT count(*) || ' ' || max(i) FROM rows_t";
+    let all = format!("{} {}", 2 * ROWS + 1000, 2 * ROWS - 1);
+    assert_eq!(value(&mut connection, sql), all);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Another transaction sees the rows from before the statement until it is committed, and the statement needs little
+/// memory.
+#[test]
+fn a_reader_beside_an_insert_sees_none_of_its_rows() {
+    let directory = directory("reader");
+    let parquet = directory.join("source.parquet");
+    let parquet = parquet.display();
+    let database = Database::open(directory.join("reader.db"), false).unwrap();
+    let mut connection = database.connect().unwrap();
+    let mut reader = database.connect().unwrap();
+    run(&mut connection, "SET threads = 8");
+    run(
+        &mut connection,
+        &format!(
+            "COPY (SELECT i, md5(i::VARCHAR) AS s, 'few ' || (i % 7) AS few FROM range({}) r(i)) TO '{parquet}'",
+            4 * ROWS
+        ),
+    );
+    run(&mut connection, TABLES);
+    run(&mut connection, "SET memory_limit = '200MB'");
+    let sql = format!("INSERT INTO rows_t SELECT * FROM '{parquet}'");
+    let worker = std::thread::spawn(move || run(&mut connection, &sql));
+    let all = (4 * ROWS + 1000).to_string();
+    let mut reads = 0;
+    loop {
+        let finished = worker.is_finished();
+        let found = value(&mut reader, "SELECT count(*) FROM rows_t WHERE s IS NOT NULL");
+        assert!(found == "1000" || found == all, "{found} rows");
+        reads += 1;
+        if finished {
+            assert_eq!(found, all);
+            break;
+        }
+    }
+    worker.join().unwrap();
+    assert!(reads > 1);
+    let _ = std::fs::remove_dir_all(&directory);
+}
