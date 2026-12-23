@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.2.1
+
+### Changes that may need attention
+
+- **A crash or power cut at the wrong moment could leave a database file that doesn't open, in 0.2.0 and earlier,** and a power
+  cut right after a large insert could lose its rows. Everyone who keeps data in a database file should update. Each checkpoint
+  and each large insert waits for the disk once more, about 4 ms on a Mac and less on Linux. See Fixes.
+
 ### Fixes
 
 - A process that is killed, or a power cut, in the middle of a checkpoint no longer can leave a database file that doesn't open
