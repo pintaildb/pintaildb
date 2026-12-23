@@ -411,7 +411,8 @@ external_access = true          # queries may read files; not needed for those o
 [cluster]
 listen = "10.0.0.1:31338"       # where the workers register; default 127.0.0.1:31338
 secret_file = "/etc/pintaildb/cluster-secret"  # 16 characters or more, readable by its owner only
-target_ms = 1000                # queries expected to take longer than this go to the workers
+target_ms = 1000                # queries expected to take longer than this may go to the workers
+network_gbps = 10               # the network between the processes, in Gbit/s; default 10
 
 [cluster.tls]                   # needed unless every process is on this machine
 ca = "/etc/pintaildb/cluster-ca.crt"
@@ -430,6 +431,10 @@ PINTAILDB_CLUSTER_SECRET="$(cat cluster-secret)" pintaildb-server worker \
 
 - **What they run.** Queries of Parquet, CSV and JSON files on S3 and web servers, and of local files when every worker
   is on the server's machine. A query that reads a table runs on the server. `EXPLAIN` shows which it is, and why.
+- **When they help.** The server estimates how long a query takes with and without the workers, and what the workers
+  would send each other. Set `network_gbps` to the speed of your network, or of its slowest link: at 1 Gbit/s most
+  queries that one machine can run are faster there. With the default of 10 on such a network, the server can
+  send queries to the workers that they make slower.
 - **What they may read.** Workers have no credentials. The server gives them a URL for each file a query reads, with
   the rights of the user's session and no more. On a server these are the folders of
   [`[[remote_files]]`](#remote-files-in-statements), by URLs signed with the server's keys that are good for one file and
