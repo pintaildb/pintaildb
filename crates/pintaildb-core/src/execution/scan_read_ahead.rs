@@ -374,6 +374,10 @@ const KEPT_RATE: f64 = 0.7;
 /// The fewest reads a rate is taken from.
 const MIN_READS_TIMED: usize = 8;
 
+/// The most jobs a [`Pace`] reads ahead: as many as the budget of 8 threads admits at the least charge. A scan that has
+/// as many already is not widened, as only its next round would show that the line was full before.
+const MOST_JOBS_AHEAD: usize = 32;
+
 /// How many jobs a scan of remote files reads ahead: twice as many as before for as long as threads wait for reads,
 /// and the reads are not much slower for it. Once they are, it goes back to the number before and stays there.
 #[derive(Debug, Default)]
@@ -462,10 +466,14 @@ impl Pace {
         }
         // more jobs bring nothing where decoding is what takes the time, where no thread is left to read on, or where
         // memory, or the end of the files, keeps the scan from the jobs it may have already
-        let more = self.waited.swap(false, Ordering::AcqRel) && running < async_threads && jobs * 2 >= window;
+        let more = self.waited.swap(false, Ordering::AcqRel)
+            && running < async_threads
+            && jobs * 2 >= window
+            && window.max(jobs) < MOST_JOBS_AHEAD;
         let before = more.then_some((rate, window));
         if more {
-            self.window.store(window.max(jobs).max(1) * 2, Ordering::Release);
+            self.window
+                .store((window.max(jobs).max(1) * 2).min(MOST_JOBS_AHEAD), Ordering::Release);
             self.round.fetch_add(1, Ordering::AcqRel);
         }
         *reads = Timed {
@@ -1151,7 +1159,7 @@ mod tests {
     #[test]
     fn remote_scans_read_further_ahead_while_that_is_faster() {
         // every read is served by itself
-        assert_eq!(windows(&[100, 100, 95, 100]), [8, 16, 32, 64]);
+        assert_eq!(windows(&[100, 100, 95, 100, 100]), [8, 16, 32, 32, 32]);
         // the line was full from the start: back to what the budget admits, for good
         assert_eq!(windows(&[100, 50, 100, 100]), [8, 0, 0, 0]);
         // it is full with 16 jobs
@@ -1171,6 +1179,7 @@ mod tests {
         };
         assert_eq!(round(false, 4, 4), 0, "decoding takes the time");
         assert_eq!(round(true, 64, 4), 0, "all threads read");
+        assert_eq!(round(true, 32, 32), 0, "as many as the budget of 8 threads admits");
         assert_eq!(round(true, 4, 4), 8);
         assert_eq!(round(true, 4, 3), 8, "the jobs there may be are not there");
         // reads that started before the last change don't count
