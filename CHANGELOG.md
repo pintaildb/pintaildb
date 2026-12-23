@@ -14,6 +14,8 @@
 - `time_bucket` of an infinite date or timestamp with an infinite origin gives NULL, as in DuckDB. Before, it gave the
   infinity ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
 
+- `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
+  0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
   `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit. Raise
   `memory_limit` for it ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
@@ -42,8 +44,8 @@
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
   could take many times the limit: with GROUP BY they write to disk what does not fit. They also need much less memory and
   time without a limit ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
-- `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. It and `approx_top_k` no longer keep every row
-  in memory ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `count_if` and `approx_top_k` no longer keep every row in memory
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - Queries of S3 and other remote files fail less often when the store asks for fewer requests (`SlowDown`, 503 or 429):
