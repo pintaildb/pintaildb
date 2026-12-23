@@ -11,11 +11,11 @@ use super::csv_state_machine::{Field, Machine, NewLine, Scanned, ScannedInto, Va
 use super::file_system::Compression;
 use crate::catalog::TableCatalogEntry;
 use crate::function::cast::{CastMode, cast_vector, parse_strings};
-use crate::function::dates::{strftime_text, strftime_text_nanos, strptime_micros};
-use crate::function::json::{Json, value_to_json};
+use crate::function::dates::{formatted_temporal, strptime_micros};
+use crate::function::json::{Json, value_to_json_with};
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, Timestamp};
-use pintaildb_common::value::{Value, ValueData};
+use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use std::sync::Arc;
@@ -2928,117 +2928,12 @@ impl CsvWriteOptions {
         out.extend_from_slice(self.new_line.as_bytes());
     }
 
-    /// A date or timestamp in the format the COPY gave for its type, if it gave one.
-    fn formatted_temporal(&self, value: &Value) -> Result<Option<String>> {
-        const MICROS_PER_DAY: i64 = 86_400_000_000;
-        match (value.logical_type().id(), value.data()) {
-            (LogicalTypeId::Date, ValueData::Int32(days)) if self.date_format.is_some() => {
-                strftime_text(self.date_format.as_deref().unwrap_or_default(), *days, 0, false).map(Some)
-            }
-            // ICU's `ICUStrftime`: a TIMESTAMPTZ in the session's zone, with its offset and name
-            (LogicalTypeId::TimestampTz, ValueData::Int64(micros))
-                if self.timestamp_format.is_some()
-                    && *micros != i64::MAX
-                    && *micros != -i64::MAX
-                    && let Some(zone) = crate::function::icu::current() =>
-            {
-                let offset = zone.offset_at(*micros);
-                let local = micros.saturating_add(i64::from(offset) * 1_000_000);
-                crate::function::dates::strftime_in_zone(
-                    self.timestamp_format.as_deref().unwrap_or_default(),
-                    local.div_euclid(MICROS_PER_DAY) as i32,
-                    local.rem_euclid(MICROS_PER_DAY),
-                    0,
-                    Some((offset, &zone.name)),
-                )
-                .map(Some)
-            }
-            (LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz, ValueData::Int64(micros))
-                if self.timestamp_format.is_some() =>
-            {
-                strftime_text(
-                    self.timestamp_format.as_deref().unwrap_or_default(),
-                    micros.div_euclid(MICROS_PER_DAY) as i32,
-                    micros.rem_euclid(MICROS_PER_DAY),
-                    value.logical_type().id() == LogicalTypeId::TimestampTz,
-                )
-                .map(Some)
-            }
-            // `TIMESTAMPTZ_NS`: in the session's zone, as a TIMESTAMPTZ, with the nanoseconds past the microsecond
-            (LogicalTypeId::TimestampTzNs, ValueData::Int64(nanos))
-                if self.timestamp_format.is_some() && *nanos != i64::MAX && *nanos != -i64::MAX =>
-            {
-                const NANOS_PER_DAY: i64 = MICROS_PER_DAY * 1000;
-                let zone = crate::function::icu::current();
-                let offset = zone.as_ref().map_or(0, |zone| zone.offset_at(nanos.div_euclid(1000)));
-                let local = nanos.saturating_add(i64::from(offset) * 1_000_000_000);
-                let time = local.rem_euclid(NANOS_PER_DAY);
-                crate::function::dates::strftime_in_zone(
-                    self.timestamp_format.as_deref().unwrap_or_default(),
-                    local.div_euclid(NANOS_PER_DAY) as i32,
-                    time / 1000,
-                    time % 1000,
-                    Some((offset, zone.as_ref().map_or("UTC", |zone| zone.name.as_str()))),
-                )
-                .map(Some)
-            }
-            // `TIMESTAMP_NS`: the nanoseconds past the microsecond go to `%n`
-            (LogicalTypeId::TimestampNs, ValueData::Int64(nanos)) if self.timestamp_format.is_some() => {
-                const NANOS_PER_DAY: i64 = MICROS_PER_DAY * 1000;
-                let time = nanos.rem_euclid(NANOS_PER_DAY);
-                strftime_text_nanos(
-                    self.timestamp_format.as_deref().unwrap_or_default(),
-                    nanos.div_euclid(NANOS_PER_DAY) as i32,
-                    time / 1000,
-                    time % 1000,
-                    false,
-                )
-                .map(Some)
-            }
-            _ => Ok(None),
-        }
-    }
-
     /// The JSON of a value, with the dates and timestamps in it, also inside structs and lists, in the formats of
     /// the COPY (`JSONCopyToJSONFunctionData`).
     pub(super) fn formatted_json(&self, value: &Value) -> Result<Json> {
-        if let Some(text) = self.formatted_temporal(value)? {
-            return Ok(Json::Str(text));
-        }
-        if self.date_format.is_none() && self.timestamp_format.is_none() {
-            return value_to_json(value);
-        }
-        let ty = value.logical_type();
-        Ok(match (ty.id(), value.data()) {
-            (LogicalTypeId::Struct, ValueData::Struct(fields)) => Json::Object(
-                ty.struct_children()
-                    .iter()
-                    .zip(fields)
-                    .map(|((name, _), field)| Ok((name.clone(), self.formatted_json(field)?)))
-                    .collect::<Result<_>>()?,
-            ),
-            (LogicalTypeId::List | LogicalTypeId::Array, ValueData::List(items)) => Json::Array(
-                items
-                    .iter()
-                    .map(|item| self.formatted_json(item))
-                    .collect::<Result<_>>()?,
-            ),
-            // a MAP's keys are text, formatted as its values are
-            (LogicalTypeId::Map, ValueData::List(entries)) => {
-                let mut items = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    let ValueData::Struct(parts) = entry.data() else {
-                        return value_to_json(value);
-                    };
-                    let key = match self.formatted_temporal(&parts[0])? {
-                        Some(text) => text,
-                        None => parts[0].try_to_string()?,
-                    };
-                    items.push((key, self.formatted_json(&parts[1])?));
-                }
-                Json::Object(items)
-            }
-            _ => value_to_json(value)?,
+        let (date, timestamp) = (self.date_format.as_deref(), self.timestamp_format.as_deref());
+        value_to_json_with(value, &|value| {
+            Ok(formatted_temporal(value, date, timestamp)?.map(Json::Str))
         })
     }
 

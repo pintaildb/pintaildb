@@ -42,6 +42,14 @@
 - `COPY ... TO` a CSV file with `DATEFORMAT` or `TIMESTAMPFORMAT` writes infinite dates and timestamps as `infinity` and
   `-infinity`. Before, it wrote a date such as `11/07/5881580`
   ([#15](https://github.com/pintaildb/pintaildb/pull/15)).
+- `COPY ... TO` a JSON or GeoJSON file with `DATEFORMAT` or `TIMESTAMPFORMAT` writes infinite dates and timestamps as
+  `infinity` and `-infinity` too. Before, it wrote a date such as `11/07/5881580`
+  ([#26](https://github.com/pintaildb/pintaildb/pull/26)).
+- GeoJSON files have TIMESTAMP_S, TIMESTAMP_MS and TIMESTAMP_NS values, and those inside maps and unions, in the format given,
+  and a geometry inside a map as GeoJSON. JSON files have the format inside unions, and for all timestamps in maps
+  ([#26](https://github.com/pintaildb/pintaildb/pull/26)).
+- With `icu` loaded, GeoJSON files have a TIMESTAMPTZ with a format in the session's time zone, as JSON files do. Before, it was
+  in UTC ([#26](https://github.com/pintaildb/pintaildb/pull/26)).
 - Stop and `max_execution_time` end a query with a window such as `skewness`, `kurtosis` or a user-defined aggregate over
   wide frames at once. Before, it could go on for several seconds
   ([#12](https://github.com/pintaildb/pintaildb/pull/12)).
