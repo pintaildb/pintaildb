@@ -2215,7 +2215,10 @@ impl<'a> Writer<'a> {
         }
         let mut packed_groups = None;
         let mut best: Option<(u8, usize)> = None;
+        // what ALP or ALPRD encoded to for its score, as long as it is the best
+        let mut floats = None;
         for method in methods {
+            let mut encoded = None;
             let score = match method {
                 COMPRESSION_UNCOMPRESSED => Some(width * count),
                 COMPRESSION_RLE => Some(rle_score(data, valid, width)),
@@ -2225,8 +2228,14 @@ impl<'a> Writer<'a> {
                     packed_groups = groups;
                     score
                 }
-                COMPRESSION_ALP => Some(encoded_size(&encode_alp(data, width, self.block_size, fallback))),
-                COMPRESSION_ALPRD => Some(encoded_size(&encode_alprd(data, width, self.block_size, fallback))),
+                COMPRESSION_ALP => {
+                    let segments = encoded.insert(encode_alp(data, width, self.block_size, fallback));
+                    Some(encoded_size(segments))
+                }
+                COMPRESSION_ALPRD => {
+                    let segments = encoded.insert(encode_alprd(data, width, self.block_size, fallback));
+                    Some(encoded_size(segments))
+                }
                 _ => {
                     let bits: Vec<bool> = data
                         .iter()
@@ -2240,6 +2249,7 @@ impl<'a> Writer<'a> {
             let is_forced = Some(method) == forced;
             if best.is_none_or(|(_, best)| score < best) || is_forced {
                 best = Some((method, score));
+                floats = encoded;
             }
             if is_forced {
                 break;
@@ -2250,8 +2260,7 @@ impl<'a> Writer<'a> {
         let segments = match method {
             COMPRESSION_RLE => encode_rle(data, width, self.block_size),
             COMPRESSION_BITPACKING => bitpacking::segments(packed_groups.expect("analyzed"), self.block_size),
-            COMPRESSION_ALP => encode_alp(data, width, self.block_size, fallback),
-            COMPRESSION_ALPRD => encode_alprd(data, width, self.block_size, fallback),
+            COMPRESSION_ALP | COMPRESSION_ALPRD => floats.expect("encoded for its score"),
             COMPRESSION_ROARING => roaring(),
             _ => {
                 let rows = self.block_size / width;

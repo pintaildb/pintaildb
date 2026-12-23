@@ -3,6 +3,7 @@
 //! The encoders of the codecs that `compression.rs` decodes. Each takes the fixed-size values of
 //! rows and makes segments that fit in a block, with how many rows each holds.
 
+use super::bitpacking::pack_words;
 use super::compression::{ALP_FRAC_F32, ALP_FRAC_F64};
 use super::fsst::SymbolTable;
 use pintaildb_common::types::PhysicalType;
@@ -75,19 +76,9 @@ pub fn encode_rle(data: &[u8], width: usize, block_size: usize) -> Vec<Encoded> 
     segments
 }
 
+/// Values of `bits` bits each, after one another, as `BitpackingPrimitives::PackBuffer` leaves them.
 pub(super) fn pack(values: &[u128], bits: usize) -> Vec<u8> {
-    let rows = values.len().next_multiple_of(PACKING_ROWS);
-    let mut packed = vec![0u8; (rows * bits).div_ceil(8)];
-    for (row, value) in values.iter().enumerate() {
-        let start = row * bits;
-        for bit in 0..bits {
-            if value >> bit & 1 != 0 {
-                let at = start + bit;
-                packed[at / 8] |= 1 << (at % 8);
-            }
-        }
-    }
-    packed
+    super::bitpacking::pack(values, bits as u32)
 }
 
 /// One Roaring container: arrays of the rows that are the exception, or a bitset. C++ also has
@@ -493,15 +484,14 @@ fn alp_vector<T: AlpFloat>(values: &[T], raw: &[u8], candidates: &[(u8, u8)], fa
         plain.extend_from_slice(raw);
         return plain;
     }
-    let differences: Vec<u128> = encoded
+    let differences = encoded
         .iter()
-        .map(|value| u128::from(value.unwrap_or(filler).wrapping_sub(low) as u64))
-        .collect();
+        .map(|value| value.unwrap_or(filler).wrapping_sub(low) as u64);
     let mut vector = vec![exponent, factor];
     vector.extend_from_slice(&(exceptions.len() as u16).to_le_bytes());
     vector.extend_from_slice(&low.to_le_bytes());
     vector.push(bits as u8);
-    vector.extend_from_slice(&pack(&differences, bits));
+    vector.extend_from_slice(&pack_words(differences, bits as u32));
     for &row in &exceptions {
         vector.extend_from_slice(&raw[row * T::WIDTH..(row + 1) * T::WIDTH]);
     }
@@ -568,15 +558,23 @@ pub fn encode_alp(data: &[u8], width: usize, block_size: usize, fallback: bool) 
     }
 }
 
-/// The left parts that are most common, for this cut of the bits.
-fn alprd_dictionary(values: &[u64], right: usize) -> Vec<u16> {
+/// The left parts that are most common, for this cut of the bits. `counts` has a zero for each `u16`, and gets them back.
+fn alprd_dictionary(values: &[u64], right: usize, counts: &mut [u32]) -> Vec<u16> {
     const DICTIONARY_SIZE: usize = 8;
-    let mut counts: HashMap<u16, usize> = HashMap::new();
+    let mut seen = Vec::new();
     for value in values {
-        *counts.entry((value >> right) as u16).or_default() += 1;
+        let left = (value >> right) as u16;
+        let count = &mut counts[usize::from(left)];
+        if *count == 0 {
+            seen.push(left);
+        }
+        *count += 1;
     }
-    let mut common: Vec<(u16, usize)> = counts.into_iter().collect();
-    common.sort_by_key(|&(left, count)| (std::cmp::Reverse(count), left));
+    let mut common: Vec<(u16, u32)> = seen
+        .into_iter()
+        .map(|left| (left, std::mem::take(&mut counts[usize::from(left)])))
+        .collect();
+    common.sort_unstable_by_key(|&(left, count)| (std::cmp::Reverse(count), left));
     common.truncate(DICTIONARY_SIZE);
     common.into_iter().map(|(left, _)| left).collect()
 }
@@ -587,6 +585,9 @@ pub fn encode_alprd(data: &[u8], width: usize, block_size: usize, fallback: bool
     /// `AlpRDConstants::CUTTING_LIMIT`.
     const CUTTING_LIMIT: usize = 16;
     const UNCOMPRESSED: u16 = u16::MAX;
+    /// In `positions`, for left parts that aren't in the dictionary.
+    const EXCEPTION: u8 = u8::MAX;
+    const LEFTS: usize = 1 << u16::BITS;
     let bits = width * 8;
     let values: Vec<u64> = data
         .chunks_exact(width)
@@ -597,8 +598,9 @@ pub fn encode_alprd(data: &[u8], width: usize, block_size: usize, fallback: bool
         })
         .collect();
     let sample: Vec<u64> = values.iter().copied().step_by((values.len() / 1024).max(1)).collect();
-    let cost = |right: usize| {
-        let dictionary = alprd_dictionary(&sample, right);
+    let mut counts = vec![0; LEFTS];
+    let mut cost = |right: usize| {
+        let dictionary = alprd_dictionary(&sample, right, &mut counts);
         let misses = sample
             .iter()
             .filter(|value| !dictionary.contains(&((*value >> right) as u16)))
@@ -608,50 +610,49 @@ pub fn encode_alprd(data: &[u8], width: usize, block_size: usize, fallback: bool
     let right = ((bits - CUTTING_LIMIT)..bits)
         .min_by_key(|&right| cost(right))
         .expect("a range of cuts");
-    let dictionary = alprd_dictionary(&values, right);
+    let dictionary = alprd_dictionary(&values, right, &mut counts);
     let left_bits = bit_width(dictionary.len() as u64 - 1);
-    let positions: HashMap<u16, usize> = dictionary
-        .iter()
-        .enumerate()
-        .map(|(index, &left)| (left, index))
-        .collect();
+    let mut positions = vec![EXCEPTION; LEFTS];
+    for (index, &left) in dictionary.iter().enumerate() {
+        positions[usize::from(left)] = index as u8;
+    }
     let mut header = vec![0; 4];
     header.extend_from_slice(&[right as u8, left_bits as u8, dictionary.len() as u8]);
     for entry in &dictionary {
         header.extend_from_slice(&entry.to_le_bytes());
     }
-    let right_mask = (1u64 << right) - 1;
     let vectors = values
         .chunks(ALP_VECTOR_ROWS)
         .zip(data.chunks(ALP_VECTOR_ROWS * width))
         .map(|(values, raw)| {
-            let mut lefts = Vec::with_capacity(values.len());
-            let mut rights = Vec::with_capacity(values.len());
+            let left = |value: &u64| (value >> right) as u16;
             let mut exceptions = Vec::new();
             for (row, value) in values.iter().enumerate() {
-                let left = (value >> right) as u16;
-                match positions.get(&left) {
-                    Some(&index) => lefts.push(index as u128),
-                    None => {
-                        lefts.push(0);
-                        exceptions.push((row, left));
-                    }
+                if positions[usize::from(left(value))] == EXCEPTION {
+                    exceptions.push((row as u16, left(value)));
                 }
-                rights.push(u128::from(value & right_mask));
             }
+            let size =
+                2 + packed_bytes(values.len(), left_bits) + packed_bytes(values.len(), right) + exceptions.len() * 4;
+            if fallback && size > raw.len() + 1 {
+                let mut vector = UNCOMPRESSED.to_le_bytes().to_vec();
+                vector.extend_from_slice(raw);
+                return (vector, values.len());
+            }
+            let lefts = values.iter().map(|value| match positions[usize::from(left(value))] {
+                EXCEPTION => 0,
+                index => u64::from(index),
+            });
             let mut vector = (exceptions.len() as u16).to_le_bytes().to_vec();
-            vector.extend_from_slice(&pack(&lefts, left_bits));
-            vector.extend_from_slice(&pack(&rights, right));
+            vector.extend_from_slice(&pack_words(lefts, left_bits as u32));
+            vector.extend_from_slice(&pack_words(values.iter().copied(), right as u32));
             for (_, left) in &exceptions {
                 vector.extend_from_slice(&left.to_le_bytes());
             }
             for (row, _) in &exceptions {
-                vector.extend_from_slice(&(*row as u16).to_le_bytes());
+                vector.extend_from_slice(&row.to_le_bytes());
             }
-            if fallback && vector.len() > raw.len() + 1 {
-                vector = UNCOMPRESSED.to_le_bytes().to_vec();
-                vector.extend_from_slice(raw);
-            }
+            debug_assert_eq!(vector.len(), size);
             (vector, values.len())
         })
         .collect();

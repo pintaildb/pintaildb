@@ -162,12 +162,12 @@ fn required_size(count: usize, width: u32) -> usize {
 
 /// `PackBuffer`: `width` bits of each value, after one another from the lowest bit, in groups of
 /// 32 values (the last one filled up with zeros).
-fn pack(values: &[u128], width: u32) -> Vec<u8> {
+pub(super) fn pack(values: &[u128], width: u32) -> Vec<u8> {
+    if width <= u64::BITS {
+        return pack_words(values.iter().map(|value| *value as u64), width);
+    }
     let size = required_size(values.len(), width);
     let width = width as usize;
-    if width == 0 {
-        return vec![0u8; size];
-    }
     let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
     // the bits of each value in turn from the lowest, a word at a time: a value spans up to three words
     let mut words = vec![0u64; (values.len() * width).div_ceil(64) + 2];
@@ -183,6 +183,29 @@ fn pack(values: &[u128], width: u32) -> Vec<u8> {
     }
     let mut packed: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     packed.truncate(size);
+    packed.resize(size, 0);
+    packed
+}
+
+/// `pack` for widths of up to 64 bits: the bits gather in a buffer of two words, whose lower one is written when full.
+pub(super) fn pack_words(values: impl ExactSizeIterator<Item = u64>, width: u32) -> Vec<u8> {
+    debug_assert!(width <= u64::BITS);
+    let size = required_size(values.len(), width);
+    let mut packed = Vec::with_capacity(size.next_multiple_of(8));
+    if width > 0 {
+        let mask = u64::MAX >> (u64::BITS - width);
+        let (mut buffer, mut filled) = (0u128, 0);
+        for value in values {
+            buffer |= u128::from(value & mask) << filled;
+            filled += width;
+            if filled >= u64::BITS {
+                packed.extend_from_slice(&(buffer as u64).to_le_bytes());
+                buffer >>= u64::BITS;
+                filled -= u64::BITS;
+            }
+        }
+        packed.extend_from_slice(&(buffer as u64).to_le_bytes()[..filled.div_ceil(8) as usize]);
+    }
     packed.resize(size, 0);
     packed
 }
@@ -489,7 +512,7 @@ mod tests {
         assert_eq!(BIGINT.minimum_bit_width(255, true), 9);
     }
 
-    /// The packing a word at a time sets the bits that setting them one at a time does.
+    /// Both ways of packing set the bits that setting them one at a time does, for up to 64 bits and for more.
     #[test]
     fn pack_matches_bit_by_bit() {
         let bit_by_bit = |values: &[u128], width: u32| {
@@ -505,7 +528,7 @@ mod tests {
             packed
         };
         let mut seed = 0x9e37_79b9_7f4a_7c15u128;
-        for width in [0, 1, 3, 7, 8, 13, 31, 32, 33, 63, 64, 65, 100, 127, 128] {
+        for width in 0..=128 {
             for count in [1, 31, 32, 33, 100, 2048] {
                 let values: Vec<u128> = (0..count)
                     .map(|_| {
