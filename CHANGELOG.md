@@ -5,7 +5,8 @@
 ### Fixes
 
 - A filter such as `kind = 3 OR text::INTEGER = 4`, whose first part keeps the cast away from texts that are no numbers, no longer
-  gives a conversion error. It did when every part was `= constant`.
+  gives a conversion error. It did when every part was `= constant`
+  ([#48](https://github.com/pintaildb/pintaildb/pull/48)).
 
 ### Performance
 
