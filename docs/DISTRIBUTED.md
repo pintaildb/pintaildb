@@ -633,8 +633,13 @@ which nobody else reads.
     as its rows would come again in another order. Once per cut, as a query that brings down each worker it runs on
     must not go through the whole cluster. A file server that is down is not a lost worker: its errors have kinds of their
     own, never `Connection`, and end the query at once. (An extension can give an error of that kind; its cut would run
-    twice.) With no worker left the query fails: the coordinator has planned only the
-    fragments it shows. The next query runs on those left. Each run has a number of its own, which its requests,
+    twice.) Workers often go together, as those of one machine do, so once one is lost the coordinator asks the others
+    whether they are there, and gives up those that do not answer. With no worker left that can run the cut
+    (`Ran::Nowhere`, also when all were gone before its first run), the coordinator reads the envelopes itself and runs
+    all of its fragments in its own process (`run_here`): with the query's memory limit, threads, deadline and
+    interrupt, and with the files and credentials of its session rather than signed URLs. A query that brought down
+    two workers in turn fails, and is not tried in the server's process. The next query runs on
+    those left. Each run has a number of its own, which its requests,
     streams and exchanges on the workers go by, so nothing left of the first run reaches the second; a worker that is
     cut off gives up its share once its coordinator does not answer for 15 s, and registers again when it can. The
     second run signs the URLs of remote files anew and reads every file from its start; as with a first run, a file
@@ -1216,7 +1221,8 @@ parts, but a full pool did it without them too. Such a build now spills when the
    the query with the session's. Phase 765 makes the server a coordinator (`[cluster]` in its
    configuration). Phase 772 splits `sum` of integers and decimals (§1.1). Phase 852 cuts gathers in the middle of a
    region and sends shared rows along, so queries 2, 11, 15, 16 and 22 of TPC-H run whole on workers.
-8. A query whose worker is lost runs again ([#16](https://github.com/pintaildb/pintaildb/pull/16), §7).
+8. A query whose worker is lost runs again ([#16](https://github.com/pintaildb/pintaildb/pull/16), §7), in the
+   coordinator's process when no worker is left ([#31](https://github.com/pintaildb/pintaildb/pull/31)).
 9. TPC-H on two machines, and the network's rate as a setting, `network_gbps` (below).
 
 **Two machines, 2026-12-23.** The 22 queries of TPC-H at SF5, from Parquet, on an x86 PC and a slower ARM laptop with
@@ -1240,7 +1246,6 @@ times compare with each other only.
 
 **What comes next**, the first one first:
 
-- Let the coordinator run a query itself when no worker is left.
 - The rates of S3 in the cost model.
 - Queries 17, 20 and 21 of TPC-H, where a delim join is below an exchange: the gathers in it go to workers, the cut around
   it does not.

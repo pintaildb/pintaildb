@@ -16,7 +16,7 @@ use parking_lot::{Condvar, Mutex};
 use pintaildb_common::file_system::{ReadGrant, has_glob, is_remote};
 use pintaildb_common::interrupt::{self, InterruptState};
 use pintaildb_common::{Error, ErrorKind, Result};
-use pintaildb_core::execution::exchange::workers::{Work, Workers};
+use pintaildb_core::execution::exchange::workers::{Ran, Work, Workers};
 use pintaildb_core::execution::exchange::{ExchangeId, ExchangeTransport, InMemoryTransport, is_echo};
 use pintaildb_core::execution::file_system::{StatementFiles, current_file_system, with_file_system};
 use pintaildb_core::optimizer::distribute_cost::ClusterProfile;
@@ -367,11 +367,16 @@ impl Cluster {
 
     /// The workers `work` runs on, with the rights to its remote files: those that see its files as this process does,
     /// as others may have joined since the query was planned (one that takes the place of a worker that was lost, say).
-    fn members_for(&self, work: &Work) -> Result<(BTreeMap<String, Member>, Vec<ReadGrant>)> {
-        let lost = |message| Err(Error::new(ErrorKind::Connection, message));
+    /// None if no worker is left that can run it.
+    #[allow(clippy::type_complexity)]
+    fn members_for(&self, work: &Work) -> Result<Option<(BTreeMap<String, Member>, Vec<ReadGrant>)>> {
+        let nobody = |why| {
+            tracing::warn!("{why}: this process runs a part of a query that was for them");
+            Ok(None)
+        };
         let mut members = self.members.alive();
         if members.is_empty() {
-            return lost("the cluster has no workers left");
+            return nobody("the cluster has no workers left");
         }
         let files = || work.fragments.iter().flat_map(|fragment| &fragment.files);
         let remote = objects::remote(files());
@@ -380,7 +385,7 @@ impl Cluster {
             false => objects::grants(&remote, self.granted_for(), false)?,
         };
         let Some(grants) = grants else {
-            return lost("the workers can no longer be given the rights to the files of the query");
+            return nobody("the workers can no longer be given the rights to the files of a query");
         };
         let of_here = grants.iter().any(|grant| objects::of_this_machine(&grant.get));
         // the copies of a fragment read the same files, each of which is looked at here
@@ -389,9 +394,9 @@ impl Cluster {
             (member.here || !of_here) && self.sees(member, unique.iter().copied()) && self.saw(address, &grants)
         });
         if members.is_empty() {
-            return lost("the cluster has no workers left that see the files of the query");
+            return nobody("the cluster has no workers left that see the files of a query");
         }
-        Ok((members, grants))
+        Ok(Some((members, grants)))
     }
 
     /// The share of `work` of each worker of `members`, by address.
@@ -514,6 +519,40 @@ impl Cluster {
                     .is_err_and(|status| status.code() != tonic::Code::NotFound)
             });
             wait = if failed { granted_for / 12 } else { granted_for / 3 };
+        }
+    }
+
+    /// Gives up the workers that no longer answer, once one was lost: others on its machine often went with it, and
+    /// what is run again should not go to them. One that was heard of since is there, however long it takes to answer.
+    async fn give_up_the_silent(&self, interrupt: &InterruptState) {
+        let mut asked: FuturesUnordered<_> = (self.members.alive().into_iter())
+            .map(|(address, member)| async move {
+                let answer = tokio::time::timeout(GIVEN_UP_AFTER, member.peer.act::<()>(PING, &())).await;
+                let gone = answer.map_or(true, |answer| answer.is_err_and(|status| is_gone(&status)));
+                (address, member.heard, gone)
+            })
+            .collect();
+        let mut tick = tokio::time::interval(WAIT_SLICE);
+        loop {
+            tokio::select! {
+                answer = asked.next() => match answer {
+                    None => return,
+                    Some((_, _, false)) => {}
+                    Some((address, heard, true)) => {
+                        let mut workers = self.members.workers.lock();
+                        if workers.get(&address).is_some_and(|member| member.heard == heard) {
+                            tracing::warn!("the worker at {address} does not answer either: given up");
+                            workers.remove(&address);
+                        }
+                    }
+                },
+                _ = tick.tick() => {
+                    // the query ends, and nothing runs again
+                    if interrupt::with_state(interrupt.clone(), interrupt::check).is_err() {
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -663,17 +702,24 @@ impl Workers for Cluster {
         })
     }
 
-    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<()> {
+    fn run(&self, work: &Work, interrupt: InterruptState) -> Result<Ran> {
         let runtime = self
             .runtime
             .as_ref()
             .expect("a cluster has a runtime until it is dropped");
-        let result = self.members_for(work).and_then(|(members, grants)| {
+        let result = self.members_for(work).and_then(|members| {
+            let Some((members, grants)) = members else {
+                return Ok(Ran::Nowhere);
+            };
             let shares = self.shares(work, &members, &grants)?;
             self.sent.fetch_add(work.fragments.len(), Ordering::Relaxed);
-            runtime.block_on(self.run_shares(work, &members, shares, &interrupt))
+            runtime.block_on(self.run_shares(work, &members, shares, &interrupt))?;
+            Ok(Ran::OnWorkers)
         });
         if let Err(error) = &result {
+            if error.kind == ErrorKind::Connection {
+                runtime.block_on(self.give_up_the_silent(&interrupt));
+            }
             for (id, _) in &work.exchanges {
                 self.transport.fail(*id, &error.message);
             }
