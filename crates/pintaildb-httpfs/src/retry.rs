@@ -41,9 +41,19 @@ pub(crate) struct Retries {
     pub used: u64,
     /// those after an answer that throttled it
     pub throttled: u32,
+    /// how often it was sent again because nothing came of it; not part of `used`, so that a server that is away for
+    /// long is asked as often as before
+    pub stalled: u64,
 }
 
 impl Retries {
+    /// Whether a request nothing came of may be sent again beside the one under way.
+    pub fn again_when_stalled(&mut self, params: &HttpParams) -> bool {
+        let again = self.stalled < params.retries;
+        self.stalled += u64::from(again);
+        again
+    }
+
     /// `ConsumeAndWait`: how long to wait before the request is sent again, after `throttled_by` throttled it or it
     /// failed otherwise; `None` when it was sent often enough.
     pub fn next_wait(&mut self, params: &HttpParams, throttled_by: Option<&Response>) -> Option<Duration> {

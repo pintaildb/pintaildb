@@ -17,6 +17,10 @@
 - A filter such as `kind = 3 OR text::INTEGER = 4`, whose first part keeps the cast away from texts that are no numbers, no longer
   gives a conversion error. It did when every part was `= constant`
   ([#48](https://github.com/pintaildb/pintaildb/pull/48)).
+- **Remote files:** a read from S3 or a web server that gets stuck no longer holds up its query until `http_timeout` (30 seconds): if
+  nothing arrives for 5 seconds, or next to nothing while other reads go on, it is sent again for the part that is missing.
+  `http_retries` limits how often
+  ([#49](https://github.com/pintaildb/pintaildb/pull/49)).
 
 ### Performance
 
