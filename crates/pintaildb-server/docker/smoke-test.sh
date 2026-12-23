@@ -35,7 +35,7 @@ default_run() {
 }
 # default_login <password> <status>
 default_login() {
-    status=$(curl -sS -o /dev/null -w '%{http_code}' --data-urlencode user=pintaildb --data-urlencode "password=$1" \
+    status=$(curl -sS -o /dev/null -w '%{http_code}' -c "$work/default-cookies" --data-urlencode user=pintaildb --data-urlencode "password=$1" \
         "http://$(docker port "$name" 8766/tcp | head -n1)/login")
     if [ "$2" = in ] && [ "$status" != 303 ] || [ "$2" = out ] && [ "$status" = 303 ]; then
         echo "smoke test failed: the default user's login answered $status, expected to be $2" >&2
@@ -46,6 +46,10 @@ default_run
 password=$(docker logs "$name" 2>&1 | sed -n 's/.*with the password \([0-9a-f]\{32\}\) .*/\1/p')
 [ -n "$password" ] || { echo "smoke test failed: the log shows no password" >&2; exit 1; }
 default_login "$password" in
+# a new volume has a database, which the notebook opens without asking
+curl -fsS -b "$work/default-cookies" -H 'content-type: application/json' \
+    -d "{\"sql\": \"SELECT 'default-' || (40 + 2) AS answer\"}" "http://$(docker port "$name" 8766/tcp | head -n1)/api/run" \
+    | grep -aq 'default-42' || { echo "smoke test failed: the default notebook ran no query" >&2; exit 1; }
 default_login wrong out
 default_run
 if docker logs "$name" 2>&1 | grep -q "$password"; then
