@@ -7,8 +7,9 @@
 - `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
   0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
-  `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit. Raise
-  `memory_limit` for it ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+  `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit, or with
+  many threads at a limit of a few MB. Raise `memory_limit` or use fewer `threads` for it
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 
 ### Fixes
 
@@ -21,6 +22,9 @@
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- A filter such as `kind = 3 OR text::INTEGER = 4`, whose first part keeps the cast away from texts that are no numbers, no longer
+  gives a conversion error. It did when every part was `= constant`
+  ([#48](https://github.com/pintaildb/pintaildb/pull/48)).
 
 ### Performance
 
