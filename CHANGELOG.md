@@ -68,6 +68,9 @@
 
 ### Performance
 
+- Parquet files on S3 and other remote stores are read with more requests at once where that is faster: PintailDB finds out
+  while it reads how many the connection can take
+  ([#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
 - `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
   0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
 - `COPY ... TO` a CSV file is 1.5 to 6 times as fast for dates and timestamps with a format, and for TIMESTAMPTZ, TIME,
