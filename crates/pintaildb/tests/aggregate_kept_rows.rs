@@ -67,6 +67,7 @@ const AGGREGATES: &[&str] = &[
     "list([i, NULL])",
     "string_agg(s, '-' ORDER BY v DESC, i), list(i ORDER BY s, i), list('c' ORDER BY v)",
     "median(v), bit_xor(i), first(i), arg_max(s, i)",
+    "approx_top_k(s, 3), approx_top_k([v], 2), count_if(i % 3 = 0)",
     FEW_ONLY,
 ];
 

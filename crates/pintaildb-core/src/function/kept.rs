@@ -616,6 +616,126 @@ fn push(data: &mut KeptData, values: &UnifiedFormat, row: usize, index: usize) {
     each_kept!(data, kept => number(kept, values, index), texts => texts.push(values.str_at(row)));
 }
 
+/// The state of `approx_top_k`: the values that are not NULL in the order they first came, with how many rows had each.
+#[derive(Debug, Clone)]
+pub struct CountedValues {
+    /// how many values to give: the second argument of the first row
+    top: Value,
+    values: Vec<(Value, u64)>,
+    /// where in `values` the value of a sort key is
+    places: hashbrown::HashMap<Box<[u8]>, usize>,
+    /// what the texts and keys take
+    apart: usize,
+}
+
+impl CountedValues {
+    pub fn new(top: Value) -> Self {
+        Self {
+            top,
+            values: Vec::new(),
+            places: hashbrown::HashMap::new(),
+            apart: 0,
+        }
+    }
+
+    /// Counts `count` more rows of the value whose sort key is `key`, which `value` gives if it is new.
+    pub fn add(&mut self, key: &[u8], count: u64, value: impl FnOnce() -> Value) {
+        if let Some(&at) = self.places.get(key) {
+            self.values[at].1 += count;
+            return;
+        }
+        let value = value();
+        self.apart += key.len()
+            + match value.data() {
+                ValueData::Bytes(bytes) => bytes.len(),
+                ValueData::List(values) | ValueData::Struct(values) => std::mem::size_of_val(values.as_slice()),
+                _ => 0,
+            };
+        self.places.insert(key.into(), self.values.len());
+        self.values.push((value, count));
+    }
+
+    /// The values of these rows and then those of `other`.
+    pub fn append(&mut self, other: Self) {
+        let mut keys: Vec<Box<[u8]>> = vec![Box::default(); other.values.len()];
+        for (key, at) in other.places {
+            keys[at] = key;
+        }
+        for ((value, count), key) in other.values.into_iter().zip(keys) {
+            self.add(&key, count, || value);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// About what it takes, room to grow included.
+    pub fn bytes(&self) -> usize {
+        let place = std::mem::size_of::<(Box<[u8]>, usize)>() + 1;
+        self.values.capacity() * std::mem::size_of::<(Value, u64)>() + self.places.capacity() * place + self.apart
+    }
+
+    /// The most frequent values, of those as frequent the one that came first.
+    pub fn finish(&self, ty: &LogicalType) -> Result<Value> {
+        let top = super::holistic::top_k_count(&self.top)?;
+        let mut ranked: Vec<&(Value, u64)> = self.values.iter().collect();
+        ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let items = ranked.into_iter().take(top).map(|(value, _)| value.clone()).collect();
+        Value::new(ty.clone(), ValueData::List(items))
+    }
+
+    /// The state as a value, for [`Self::from_value`].
+    pub fn to_value(&self) -> Result<Value> {
+        let mut keys = vec![Value::sql_null(); self.values.len()];
+        for (key, &at) in &self.places {
+            keys[at] = Value::blob(key.to_vec());
+        }
+        let of = |ty: LogicalType, values| Value::new(LogicalType::list(ty), ValueData::List(values));
+        let ty = self
+            .values
+            .first()
+            .map_or(LogicalType::SQLNULL, |(value, _)| value.logical_type().clone());
+        Ok(Value::struct_value(vec![
+            ("top".into(), self.top.clone()),
+            ("keys".into(), of(LogicalType::BLOB, keys)?),
+            (
+                "values".into(),
+                of(ty, self.values.iter().map(|(value, _)| value.clone()).collect())?,
+            ),
+            (
+                "counts".into(),
+                of(
+                    LogicalType::UBIGINT,
+                    self.values.iter().map(|&(_, count)| Value::ubigint(count)).collect(),
+                )?,
+            ),
+        ]))
+    }
+
+    pub fn from_value(value: &Value) -> Result<Self> {
+        let ValueData::Struct(fields) = value.data() else {
+            return Err(failure());
+        };
+        let [top, keys, values, counts] = fields.as_slice() else {
+            return Err(failure());
+        };
+        let (ValueData::List(keys), ValueData::List(values), ValueData::List(counts)) =
+            (keys.data(), values.data(), counts.data())
+        else {
+            return Err(failure());
+        };
+        let mut state = Self::new(top.clone());
+        for ((key, value), count) in keys.iter().zip(values).zip(counts) {
+            let (ValueData::Bytes(key), ValueData::UInt64(count)) = (key.data(), count.data()) else {
+                return Err(failure());
+            };
+            state.add(key, *count, || value.clone());
+        }
+        Ok(state)
+    }
+}
+
 /// The state of `string_agg`: each text that is not NULL after its row's separator. The first separator is not part of
 /// the result, only of what the states of earlier rows are combined with.
 #[derive(Debug, Clone)]

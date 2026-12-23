@@ -917,74 +917,9 @@ fn extremes_nulls_last(rows: &[Value], ty: &LogicalType, greatest: bool) -> Resu
     Value::new(ty.clone(), ValueData::List(items))
 }
 
-/// The type of the rows a state of `approx_top_k` keeps of arguments of type `ty`: the arguments, and how many rows had
-/// that value.
-pub fn counted_type(ty: &LogicalType) -> LogicalType {
-    let mut children = ty.struct_children().to_vec();
-    children.push(("count".into(), LogicalType::UBIGINT));
-    LogicalType::struct_type(children)
-}
-
-/// Adds a row of the arguments of `approx_top_k` to the rows of type `counted` ([`counted_type`]) that its state keeps.
-/// Rows of the same value become one each time the rows have doubled, so there are at most about twice as many as
-/// values.
-pub fn keep_counted(kept: &mut Vec<Value>, row: &Value, counted: &LogicalType) -> Result<()> {
-    let mut values = fields(row).to_vec();
-    if values[0].is_null() {
-        return Ok(());
-    }
-    if kept.len() == kept.capacity() && kept.len() >= 256 {
-        condense(kept)?;
-        kept.shrink_to(kept.len() * 2);
-        kept.reserve_exact(kept.len().max(256));
-    }
-    values.push(Value::ubigint(1));
-    kept.push(Value::new(counted.clone(), ValueData::Struct(values))?);
-    Ok(())
-}
-
-/// Leaves of the rows [`keep_counted`] kept the first of each value, with the count of all of them.
-fn condense(kept: &mut Vec<Value>) -> Result<()> {
-    let ranked = {
-        let mut counted = counted(kept)?;
-        counted.sort_unstable_by_key(|&(_, at)| at);
-        counted
-    };
-    let condensed = ranked
-        .into_iter()
-        .map(|(count, at)| {
-            let mut values = fields(&kept[at]).to_vec();
-            values[2] = Value::ubigint(count);
-            Value::new(kept[at].logical_type().clone(), ValueData::Struct(values))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    kept.clear();
-    kept.extend(condensed);
-    Ok(())
-}
-
-/// For each value of `rows`, none of them NULL, how many rows have it, by the counts they carry, and the first that does.
-fn counted(rows: &[impl std::borrow::Borrow<Value>]) -> Result<Vec<(u64, usize)>> {
-    let values: Vec<Value> = rows.iter().map(|row| fields(row.borrow())[0].clone()).collect();
-    let Some(first) = values.first() else {
-        return Ok(Vec::new());
-    };
-    let keys = sort_keys(&values, first.logical_type())?;
-    let mut counts: HashMap<&[u8], (u64, usize)> = HashMap::new();
-    for (at, key) in keys.iter().enumerate() {
-        let count = fields(rows[at].borrow()).get(2).and_then(Value::as_i128).unwrap_or(1);
-        counts.entry(key.as_slice()).or_insert((0, at)).0 += count as u64;
-    }
-    Ok(counts.into_values().collect())
-}
-
-/// `approx_top_k`, exactly: the most frequent values.
-fn top_k(rows: &[Value], ty: &LogicalType) -> Result<Value> {
-    let chosen: Vec<&Value> = rows.iter().filter(|row| !fields(row)[0].is_null()).collect();
-    let Some(first) = chosen.first() else {
-        return Ok(Value::null(ty.clone()));
-    };
-    let Some(k) = fields(first)[1].as_i128() else {
+/// How many values `approx_top_k` gives, by its second argument.
+pub fn top_k_count(k: &Value) -> Result<usize> {
+    let Some(k) = k.as_i128() else {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "Invalid input for approx_top_k: k value cannot be NULL",
@@ -1002,13 +937,25 @@ fn top_k(rows: &[Value], ty: &LogicalType) -> Result<Value> {
             "Invalid input for approx_top_k: k value must be < 1000000",
         ));
     }
-    let mut ranked = counted(&chosen)?;
+    Ok(k as usize)
+}
+
+/// `approx_top_k`, exactly: the most frequent values.
+fn top_k(rows: &[Value], ty: &LogicalType) -> Result<Value> {
+    let chosen: Vec<&Value> = rows.iter().filter(|row| !fields(row)[0].is_null()).collect();
+    let Some(first) = chosen.first() else {
+        return Ok(Value::null(ty.clone()));
+    };
+    let k = top_k_count(&fields(first)[1])?;
+    let values: Vec<Value> = chosen.iter().map(|row| fields(row)[0].clone()).collect();
+    let keys = sort_keys(&values, values[0].logical_type())?;
+    let mut counts: HashMap<&[u8], (usize, usize)> = HashMap::new();
+    for (at, key) in keys.iter().enumerate() {
+        counts.entry(key.as_slice()).or_insert((0, at)).0 += 1;
+    }
+    let mut ranked: Vec<(usize, usize)> = counts.into_values().collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let items = ranked
-        .into_iter()
-        .take(k as usize)
-        .map(|(_, at)| fields(chosen[at])[0].clone())
-        .collect();
+    let items = ranked.into_iter().take(k).map(|(_, at)| values[at].clone()).collect();
     Value::new(ty.clone(), ValueData::List(items))
 }
 

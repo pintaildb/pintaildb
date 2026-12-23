@@ -9,7 +9,7 @@
 use super::cast::{int_to_double, uhuge_to_double};
 use super::holistic::{Holistic, finish};
 use super::holistic_states::{Dev, is_deviation};
-use super::kept::{Joined, KeptColumn, KeptQuantile, QuantileArguments};
+use super::kept::{CountedValues, Joined, KeptColumn, KeptQuantile, QuantileArguments};
 use pintaildb_common::alloc::{grow_list, list_bytes};
 use pintaildb_common::comparison::DuckOrd;
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
@@ -467,6 +467,8 @@ pub enum AggregateState {
     Listed(Box<KeptColumn>),
     /// the texts of a `string_agg`, from its first text on ([`Self::Rows`] until then)
     Joined(Joined),
+    /// the values of an `approx_top_k`, from its first value on ([`Self::Rows`] until then)
+    Counted(Box<CountedValues>),
     /// of an aggregate that folds its rows into a state of a fixed size, once it had many ([`Self::Rows`] until then)
     Folding(Box<super::holistic_states::Folding>),
     /// the state of a [`Holistic`] aggregate as C++ keeps it, read from an `AGGREGATE_STATE`
@@ -485,6 +487,7 @@ impl AggregateState {
             Self::Quantile(kept) => Some(kept.len()),
             Self::Listed(column) => Some(column.len()),
             Self::Joined(joined) => Some(joined.len() / 16 + 1),
+            Self::Counted(counted) => Some(counted.len()),
             Self::Folding(_) => Some(256),
             Self::User(_) => None,
             _ => Some(1),
@@ -2893,7 +2896,7 @@ fn state_to_value_of(
         },
         S::Exported(value) => Value::clone(value),
         // (states to export keep their rows)
-        S::Quantile(_) | S::Listed(_) | S::Joined(_) | S::User(_) => return Err(state_failure()),
+        S::Quantile(_) | S::Listed(_) | S::Joined(_) | S::Counted(_) | S::User(_) => return Err(state_failure()),
     };
     if value.is_null() {
         return Ok(Value::null(ty.clone()));
@@ -3491,6 +3494,7 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         | AggregateState::Quantile(_)
         | AggregateState::Listed(_)
         | AggregateState::Joined(_)
+        | AggregateState::Counted(_)
         | AggregateState::Folding(_)
         | AggregateState::Exported(_)
         | AggregateState::User(_) => {
@@ -3634,6 +3638,10 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
         (S::Joined(mut a), S::Joined(b)) => {
             a.append(&b);
             S::Joined(a)
+        }
+        (S::Counted(mut a), S::Counted(b)) => {
+            a.append(*b);
+            S::Counted(a)
         }
         (S::Folding(mut a), S::Folding(b)) => {
             a.combine(*b)?;
@@ -5565,32 +5573,22 @@ impl AggregateFunction {
         Some((row, state + (super::holistic_states::fold_rows(kind, groups) - 1) * row))
     }
 
-    /// Whether its states keep a row per value rather than one per row, so that they take less than
+    /// Whether its states keep each value once rather than once per row, so that they take less than
     /// [`Self::kept_bytes`] says, about as much as [`Self::condensed_bytes`].
     pub fn condenses(&self) -> bool {
         self.kind == AggregateKind::Holistic(super::holistic::Holistic::ApproxTopK) && self.export.is_none()
     }
 
-    /// About what the rows in `states` take, counted as [`Self::kept_bytes`] counts them.
+    /// About what the values in `states` take.
     pub fn condensed_bytes(states: &StateList) -> usize {
         let StateList::States(states) = states else {
             return 0;
         };
-        let row_bytes = |row: &Value| match row.data() {
-            ValueData::Struct(values) => {
-                let text = match values[0].data() {
-                    ValueData::Bytes(bytes) => bytes.len(),
-                    _ => 0,
-                };
-                (1 + values.len()) * std::mem::size_of::<Value>() + text
-            }
-            _ => std::mem::size_of::<Value>(),
-        };
-        let rows = states.iter().filter_map(|state| match state {
-            AggregateState::Rows(rows) => Some(rows.iter().map(row_bytes).sum::<usize>()),
-            _ => None,
+        let bytes = states.iter().map(|state| match state {
+            AggregateState::Counted(counted) => counted.bytes(),
+            _ => 0,
         });
-        2 * rows.sum::<usize>()
+        bytes.sum()
     }
 
     /// About what a state takes that [`SpilledStates`] wrote as `bytes` bytes.
@@ -5865,6 +5863,7 @@ impl SpilledStates {
                 out.extend(bytes);
                 return Ok((out, None));
             }
+            S::Counted(counted) => return Ok((serialize(12, &counted.to_value()?), None)),
             S::Exported(value) => return Ok((serialize(6, value), None)),
             S::Best(best) => {
                 let key = best.0.clone().map_or_else(Value::sql_null, Value::blob);
@@ -5946,6 +5945,7 @@ impl SpilledStates {
                     _ => Folding::from_bytes(kind, bytes)?,
                 }))
             }
+            12 => S::Counted(Box::new(CountedValues::from_value(&value(bytes)?)?)),
             6 => S::Exported(Box::new(value(bytes)?)),
             7 => {
                 let best = fields(value(bytes)?)?;
@@ -6999,12 +6999,24 @@ impl AggregateFunction {
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) if self.update_best_rows(input, count, rows, states)? => {}
             Holistic(super::holistic::Holistic::ApproxTopK) if self.export.is_none() => {
-                let counted = super::holistic::counted_type(input.logical_type());
+                let arguments = packed_arguments(input, count);
+                let [values, top] = arguments.as_slice() else {
+                    return Err(state_failure());
+                };
+                let keys = value_key_buffer(values, count)?;
+                let valid = values.to_unified(count);
                 for &(row, group) in rows {
-                    let AggregateState::Rows(kept) = &mut states[group] else {
-                        unreachable!("the state of approx_top_k");
+                    if !valid.is_valid(row) {
+                        continue;
+                    }
+                    let state = &mut states[group];
+                    if let AggregateState::Rows(_) = state {
+                        *state = AggregateState::Counted(Box::new(CountedValues::new(top.get_value(row))));
+                    }
+                    let AggregateState::Counted(counted) = state else {
+                        return Err(state_failure());
                     };
-                    super::holistic::keep_counted(kept, &input.get_value(row), &counted)?;
+                    counted.add(&keys[row], 1, || values.get_value(row));
                 }
             }
             Holistic(holistic) => {
@@ -7393,6 +7405,7 @@ impl AggregateFunction {
             (Holistic(_), AggregateState::Joined(joined)) => {
                 Value::varchar(String::from_utf8_lossy(joined.text()).into_owned())
             }
+            (Holistic(_), AggregateState::Counted(counted)) => counted.finish(return_type)?,
             (Holistic(_), AggregateState::Folding(folding)) => folding.finish(return_type)?,
             (_, AggregateState::Listed(kept)) => {
                 let mut list = Vector::new(return_type.clone(), 1);
