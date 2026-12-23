@@ -30,6 +30,20 @@ A change that users notice adds an entry to `## Unreleased` in [`CHANGELOG.md`](
 
 A release renames the section to its version and starts it with three to five highlights.
 
+## Version numbers
+
+All crates, the Python package and the Docker image share one version, `first.second.third`. The entries under
+`## Unreleased` decide which number the next release raises; the numbers after it start again at 0.
+
+| Raise | When the release has | Example |
+|---|---|---|
+| first | from 1.0.0 on: a change that breaks users' SQL, code, configuration or database files | 1.4.2 to 2.0.0 |
+| second | new features; before 1.0.0 also breaking changes | 0.1.5 to 0.2.0 |
+| third | only fixes, speedups and documentation | 0.2.0 to 0.2.1 |
+
+1.0.0 is the release from which on we promise not to break these without raising the first number. Before it, a breaking
+change needs an entry under **Breaking changes** that says what users have to do.
+
 ## Before you open a pull request
 
 ```bash
