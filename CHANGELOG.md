@@ -45,10 +45,11 @@
   ([#21](https://github.com/pintaildb/pintaildb/pull/21)).
 
 - `dbgen` and `dsdgen` leave nothing behind when they fail or are stopped outside a transaction: new tables go, and tables
-  that were there keep their old rows. Before, the tables and part of the rows stayed (PRLINK).
+  that were there keep their old rows. Before, the tables and part of the rows stayed
+  ([#29](https://github.com/pintaildb/pintaildb/pull/29)).
 - `CALL dbgen(catalog = 'a')`, and `dsdgen` too, writes to the attached database as other statements do: a `ROLLBACK` undoes
   it, and its rows are in the file's log at once. Before, neither was so
-  (PRLINK).
+  ([#29](https://github.com/pintaildb/pintaildb/pull/29)).
 
 ### Performance
 
