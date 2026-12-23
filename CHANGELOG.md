@@ -6,7 +6,7 @@
 
 - **Remote files:** a read from S3 or a web server that gets stuck no longer holds up its query until `http_timeout` (30 seconds): if
   nothing arrives for 5 seconds, it is sent again for the part that is missing. `http_retries` limits how often
-  ([#0](https://github.com/pintaildb/pintaildb/pull/0)).
+  ([#49](https://github.com/pintaildb/pintaildb/pull/49)).
 
 ### Performance
 
