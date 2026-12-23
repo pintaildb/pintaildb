@@ -1508,10 +1508,7 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
     // guard (`g LIKE 'ke%' OR CAST(s AS ..) = ..`) keeps the others from failing on its rows
     if let BoundExprKind::Conjunction { and: false, children } = &expr.kind
         && children.len() > 1
-        && !children.iter().all(|c| {
-            matches!(&c.kind, BoundExprKind::Comparison { op: pintaildb_parser::ast::ComparisonOp::Equal, right, .. }
-                if matches!(right.kind, BoundExprKind::Constant(_)))
-        })
+        && evaluates_part_by_part(children)
     {
         let mut remaining: Vec<u32> = (0..input.len() as u32).collect();
         let mut chosen = Vec::new();
@@ -1585,6 +1582,29 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
     }
     let result = execute(expr, input)?;
     Ok(executor::select::<bool>(&result, input.len(), |b| b))
+}
+
+/// Whether each part of an OR sees only the rows that those before it did not take. An OR of nothing but
+/// `.. = constant` evaluates its parts for all rows, which costs less than copies of the rows left, unless one after the
+/// first can fail: the parts before it may guard it. Where all compare the same input, that is evaluated once
+/// ([`execute_in_list`]), for all rows as the first part does.
+fn evaluates_part_by_part(children: &[BoundExpr]) -> bool {
+    let mut inputs = Vec::with_capacity(children.len());
+    for child in children {
+        match &child.kind {
+            BoundExprKind::Comparison {
+                op: ComparisonOp::Equal,
+                left,
+                right,
+            } if matches!(right.kind, BoundExprKind::Constant(_)) => inputs.push(left.as_ref()),
+            _ => return true,
+        }
+    }
+    if !inputs[1..].iter().any(|input| crate::optimizer::can_throw(input)) {
+        return false;
+    }
+    let first = format!("{:?}", inputs[0]);
+    inputs[1..].iter().any(|input| format!("{input:?}") != first)
 }
 
 /// The rows for which a column of integers or floats compares as asked with a constant, or is between two:
