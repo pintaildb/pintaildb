@@ -471,7 +471,7 @@ if result.returncode != 0:
 floats = scratch / "floats"
 floats.mkdir()
 subprocess.run(
-    ["cargo", "test", "-q", "-p", "pintaildb", "--test", "write_database_file", "--", "floats_keep_their_bits", "strings_can_go_through_fsst"],
+    ["cargo", "test", "-q", "-p", "pintaildb", "--test", "write_database_file", "--", "floats_keep_their_bits", "strings_can_go_through_fsst", "regular_decimals_take_alp"],
     cwd=root,
     check=True,
     env={**os.environ, "PINTAILDB_KEEP_FLOATS": str(floats)},
@@ -519,6 +519,19 @@ query I
 SELECT count(*) FROM strings.r a JOIN (SELECT i, CASE WHEN i % 7 = 0 THEN NULL WHEN i % 11 = 0 THEN '' ELSE 'customer-segment-' || (i % 3000) || '-ünï' END AS s FROM range(50000) r(i)) b USING (i) WHERE a.s IS NOT DISTINCT FROM b.s
 ----
 50000
+
+statement ok
+ATTACH '{floats}/regular.db' AS regular (READ_ONLY)
+
+query I
+SELECT DISTINCT compression FROM pragma_storage_info('regular.t') WHERE column_name IN ('d0', 'd1', 'd2') AND segment_type <> 'VALIDITY'
+----
+ALP
+
+query I
+SELECT count(*) FROM regular.t WHERE d0 = i / 10 AND f0 = (i / 10)::FLOAT AND d1 = i / 100 AND d2 = i / 4 AND d8 = sqrt(i)
+----
+300123
 
 """
 (scratch / "test/floats.test").write_text(test)
