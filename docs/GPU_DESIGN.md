@@ -1364,3 +1364,47 @@ A filter alone gains nothing on 8 threads, as the CPU's own ALP decoder is fast.
 and compares keys bit for bit. `gpu_compares_doubles_as_the_cpu` runs about 130 queries over ten columns, before and after changes to the
 table, and compares them with the CPU's results. All tests pass on Metal, and the corpus with the GPU forced has 297 files that fail and
 1 error, the same files as in §12.23 (baseline d4eea3f208d). Main at 4f48c8eb is merged in.
+
+### 12.25 Long IN lists (2026-12-23)
+
+An `IN` of five or more constants is looked up in a sorted list, by a binary search without branches. Shorter ones stay comparisons.
+
+**Lists.** They are integers, decimals, dates, timestamps or `DOUBLE`s (as order keys), without NULLs or repeated values, together at most
+16,384 of a query. They come to the kernel after its constants, as arguments, so the same query with lists of other lengths has the same
+kernel. A NULL in the list makes no `IN` true, and no `NOT IN`. A list of up to 100 strings is tested on the CPU, once for each entry of a
+dictionary; with longer ones the CPU runs the query.
+
+**Where they come from.** The optimizer makes a MARK join of a long `IN` in a `WHERE`, a chain of `OR`s of one in a `FILTER` or a `CASE`, and
+may nest conditions in each other. The engine turns the first back into the `IN`, flattens the others, and makes a list of the comparisons of
+the same with constants. A join with the rows of a table stays on the CPU.
+
+**Sums.** The optimizer does not prove that a `sum` above a MARK join, or of narrower integers than `INTEGER`, cannot overflow. The engine now
+proves it from the columns' statistics, as it did for `avg`, so these run on the GPU too.
+
+**Settled conditions.** Where statistics or a NULL settle a comparison, the optimizer leaves a constant or a `constant_or_null` in its place.
+The engine takes these as well.
+
+**Limits of a program.** Metal's compiler takes 256 brackets in each other; a list of 3,000 values in a `FILTER`, as `OR`s, had more, and the
+query failed. The parts of a long `AND` or `OR` are now halved again and again, so they nest little, and a program of more than 64 ops in each
+other or 1,024 ops in all is left to the CPU.
+
+Milliseconds on an M1 Pro with 8 threads, medians of 5 runs over a table of 30M rows (load 6 to 7, so only large differences count).
+All results are the same, and `auto` takes the GPU for each:
+
+| Query | CPU | GPU | CPU / GPU |
+|---|---|---|---|
+| `sum`, `IN` of 5 of 1,000 values | 26 | 4 | 6.5 |
+| `sum`, 6 values | 23 | 4 | 5.8 |
+| `sum`, 100 values | 12 | 6 | 2.0 |
+| `sum`, 1,000 of 100,000 values | 84 | 21 | 4.0 |
+| the same by 8 groups, with `count(*)` | 88 | 19 | 4.6 |
+| `sum`, 16,000 values | 157 | 150 | 1.0 |
+| `sum`, `NOT IN` of 20 values | 265 | 8 | 33 |
+| `count(*)` and `sum`, 1,000 values of a `DOUBLE` | 163 | 22 | 7.4 |
+| `count(*)` by 100,000 groups, 100 values | 21 | 12 | 1.8 |
+
+The CPU is this slow with `NOT IN` because it compares each row with each value. That is a matter of its own code, not of this design.
+
+**Checks.** `gpu_looks_values_up_in_lists` runs 25 conditions, each in four queries, before and after changes to the table, and compares them
+with the CPU's results. Kernel tests look values up in lists of 1 to 16,000 values and run the largest programs the limits allow. All tests
+pass on Metal, and the corpus with the GPU forced has the same 297 files that fail and 1 error as in §12.24.
