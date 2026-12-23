@@ -166,6 +166,15 @@ pub enum BoundExprKind {
         #[serde(deserialize_with = "crate::planner::fragment::never")]
         filter: Arc<crate::execution::join_filter::TopNFilter>,
     },
+    /// `child NOT IN (...)` of constants as a filter of a physical scan, with a lookup of the constants made once
+    /// ([`crate::execution::not_in_list`]). Logical plans have it as a [`BoundExprKind::Operator`].
+    #[serde(skip_serializing)]
+    NotInList {
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
+        child: Box<BoundExpr>,
+        #[serde(deserialize_with = "crate::planner::fragment::never")]
+        list: Arc<crate::execution::not_in_list::NotInList>,
+    },
     /// `BoundCastExpression` to the expression's return type.
     /// `location`: where the cast is in the query, which a cast that fails reports (`CastParameters::query_location`)
     Cast {
@@ -544,7 +553,8 @@ impl BoundExpr {
             | BoundExprKind::Parameter { .. } => Vec::new(),
             BoundExprKind::Cast { child, .. }
             | BoundExprKind::JoinFilter { child, .. }
-            | BoundExprKind::TopNFilter { child, .. } => vec![child],
+            | BoundExprKind::TopNFilter { child, .. }
+            | BoundExprKind::NotInList { child, .. } => vec![child],
             BoundExprKind::Subquery { child, correlated, .. } => child.iter().map(|c| &**c).chain(correlated).collect(),
             BoundExprKind::Comparison { left, right, .. } => vec![left, right],
             BoundExprKind::Between {
@@ -583,7 +593,8 @@ impl BoundExpr {
             | BoundExprKind::Parameter { .. } => Vec::new(),
             BoundExprKind::Cast { child, .. }
             | BoundExprKind::JoinFilter { child, .. }
-            | BoundExprKind::TopNFilter { child, .. } => vec![child],
+            | BoundExprKind::TopNFilter { child, .. }
+            | BoundExprKind::NotInList { child, .. } => vec![child],
             BoundExprKind::Subquery { child, correlated, .. } => {
                 child.iter_mut().map(|c| &mut **c).chain(correlated).collect()
             }
@@ -824,6 +835,7 @@ impl fmt::Display for BoundExpr {
             BoundExprKind::JoinFilter { child, .. } | BoundExprKind::TopNFilter { child, .. } => {
                 write!(f, "optional: Dynamic Filter ({child})")
             }
+            BoundExprKind::NotInList { child, list } => write!(f, "{}", list.expression(child)),
             BoundExprKind::Cast { child, try_cast, .. } => {
                 let name = if *try_cast { "TRY_CAST" } else { "CAST" };
                 write!(f, "{name}({child} AS {})", self.return_type)
