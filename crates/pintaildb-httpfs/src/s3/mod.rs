@@ -35,6 +35,7 @@ mod version;
 pub mod xml;
 
 use crate::client::{self, HttpParams, Method, RequestError, Response};
+use crate::retry::{self, Retries};
 use crate::{
     FileInfo, HttpFileSystem, ReadCheck, file_info_through_cache, open_file_info, opener_flag, status_message,
 };
@@ -45,7 +46,8 @@ use pintaildb_common::file_system::metadata_cache::now_micros;
 use pintaildb_common::file_system::{
     FileHandle, FileOpener, FileStats, FileSystem, FoundFiles, GlobFiles, OpenFlags, ReadGrant,
 };
-use pintaildb_common::{Error, ErrorKind, Result};
+use pintaildb_common::{Error, ErrorKind, Result, interrupt};
+use std::time::Instant;
 use url::ParsedUrl;
 
 /// `S3RequestTarget`: what a request is for.
@@ -127,6 +129,7 @@ fn status_error(params: &AuthParams, response: &Response, operation: Operation, 
     if response.status == 401 || response.status == 403 {
         extra += &params.auth_error();
     }
+    extra += retry::throttled_hint(response);
     if !params.url_parameters && !params.compatibility_mode && display_url.contains('?') {
         extra += auth::legacy_url_hint();
     }
@@ -145,6 +148,10 @@ fn status_error(params: &AuthParams, response: &Response, operation: Operation, 
 
 /// The error of a request that got no response.
 fn request_error(error: RequestError, method: Method, display_url: &str) -> Error {
+    // a query that was stopped says so
+    if let Err(stopped) = pintaildb_common::interrupt::check() {
+        return stopped;
+    }
     Error::new(
         ErrorKind::Io,
         format!("{} error for HTTP {} to '{display_url}'", error.0, method.name()),
@@ -384,21 +391,32 @@ impl Requester {
         extra: &[(String, String)],
         body: Bytes,
     ) -> Result<std::result::Result<Response, RequestError>> {
-        let mut tries = 0u64;
+        let mut retries = Retries::default();
         loop {
             let result = self.try_send_once(url, operation, query, extra, body.clone())?;
             let retry = operation.retries_received_response()
                 && matches!(&result, Ok(response) if is_retryable_received_response(response));
-            if !retry || tries >= self.http.retries {
+            let throttled_by = result.as_ref().ok().filter(|response| retry::is_throttled(response));
+            let wait = if retry && interrupt::check().is_ok() {
+                retries.next_wait(&self.http, throttled_by)
+            } else {
+                None
+            };
+            let Some(wait) = wait else {
                 return Ok(result);
-            }
-            let wait =
-                self.http.retry_wait_ms as f64 * self.http.retry_backoff.powi(i32::try_from(tries).unwrap_or(i32::MAX));
-            tries += 1;
+            };
             if let Some(stats) = &self.http.stats.0 {
                 stats.retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            std::thread::sleep(std::time::Duration::from_millis(wait.min(60_000.0) as u64));
+            let until = Instant::now() + wait;
+            while let Some(left) = until.checked_duration_since(Instant::now())
+                && !left.is_zero()
+            {
+                std::thread::sleep(left.min(client::STOP_CHECK));
+                if interrupt::check().is_err() {
+                    return Ok(result);
+                }
+            }
         }
     }
 

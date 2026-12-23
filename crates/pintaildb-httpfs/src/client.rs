@@ -7,14 +7,18 @@
 //! engine's threads are not async: a request is sent on the runtime and its thread waits for the answer, which works
 //! from any thread, also one inside another runtime (the server's). Requests go through `http_proxy` where one is set.
 //! Connections are kept per host and used again (`http_keep_alive`), redirects are followed, and a request that fails
-//! to connect, or gets a status that may pass, is sent again (`http_retries`, waiting `http_retry_wait_ms` times
-//! `http_retry_backoff` to the power of the attempt).
+//! to connect, or gets a status that may pass, is sent again (`http_retries`, see [`crate::retry`]). The
+//! thread that waits for the answer checks what stops its query meanwhile ([`pintaildb_common::interrupt`]).
 
+use crate::retry::{Retries, is_throttled};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
 use parking_lot::Mutex;
+use pintaildb_common::interrupt;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -688,13 +692,35 @@ pub fn request_with_body(
 ) -> Result<Response, RequestError> {
     let (url, headers, params) = (url.to_string(), headers.to_vec(), params.clone());
     let (send, receive) = std::sync::mpsc::channel();
-    client().runtime.spawn(async move {
-        let _ = send.send(request_with_retries(method, url, headers, body, params).await);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let task = client().runtime.spawn({
+        let stopped = Arc::clone(&stopped);
+        async move {
+            let _ = send.send(request_with_retries(method, url, headers, body, params, &stopped).await);
+        }
     });
-    receive
-        .recv()
-        .unwrap_or_else(|_| Err(RequestError("the HTTP runtime stopped".into())))
+    loop {
+        match receive.recv_timeout(STOP_CHECK) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => return Err(RequestError("the HTTP runtime stopped".into())),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !stopped.load(Ordering::Relaxed)
+            && let Err(error) = interrupt::check()
+        {
+            // what writes is answered, but not sent again: who sent it must know what became of it
+            stopped.store(true, Ordering::Relaxed);
+            if matches!(method, Method::Get | Method::Head) {
+                task.abort();
+                return Err(RequestError(error.message));
+            }
+        }
+    }
 }
+
+/// How often a thread that waits for an answer, or a request that waits to be sent again, checks whether its query
+/// was stopped.
+pub(crate) const STOP_CHECK: Duration = Duration::from_millis(50);
 
 async fn request_with_retries(
     method: Method,
@@ -702,9 +728,9 @@ async fn request_with_retries(
     headers: Vec<(String, String)>,
     body: Bytes,
     params: HttpParams,
+    stopped: &AtomicBool,
 ) -> Result<Response, RequestError> {
-    let mut tries = 0u64;
-    let mut throttled_retries = 0u32;
+    let mut retries = Retries::default();
     let logger = params.logger.0.clone().filter(|logger| logger.should_log());
     loop {
         // `SendRequestOnce`: an attempt is timed and logged where requests are
@@ -730,12 +756,21 @@ async fn request_with_retries(
                 None => crate::log::message(&attempt, logger.redact()),
             });
         }
+        let throttled_by = result.as_ref().ok().filter(|response| is_throttled(response));
         let retry = method.idempotent()
             && match &result {
-                Ok(response) => is_retryable_status(response.status) || is_s3_request_timeout(response),
+                Ok(response) => {
+                    throttled_by.is_some() || is_retryable_status(response.status) || is_s3_request_timeout(response)
+                }
                 Err(_) => true,
             };
-        if !retry || tries >= params.retries {
+        let tries = retries.used;
+        let wait = if retry && !stopped.load(Ordering::Relaxed) {
+            retries.next_wait(&params, throttled_by)
+        } else {
+            None
+        };
+        let Some(wait) = wait else {
             if let Some(stats) = &params.stats.0 {
                 let (status, read) = match &result {
                     Ok(response) => (Some(response.status), response.body.len() as u64),
@@ -744,17 +779,20 @@ async fn request_with_retries(
                 stats.count(status, read, body.len() as u64, tries);
             }
             return result.map(|response| Response {
-                throttled_retries,
+                throttled_retries: retries.throttled,
                 ..response
             });
+        };
+        let until = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < until {
+            tokio::time::sleep_until(until.min(tokio::time::Instant::now() + STOP_CHECK)).await;
+            if stopped.load(Ordering::Relaxed) {
+                return result.map(|response| Response {
+                    throttled_retries: retries.throttled,
+                    ..response
+                });
+            }
         }
-        if matches!(&result, Ok(response) if is_throttled_status(response.status)) {
-            throttled_retries += 1;
-        }
-        // `HTTPUtil::Request`: wait `retry_wait_ms * retry_backoff ^ (tries - 1)` before the next try
-        let wait = params.retry_wait_ms as f64 * params.retry_backoff.powi(i32::try_from(tries).unwrap_or(i32::MAX));
-        tries += 1;
-        tokio::time::sleep(Duration::from_millis(wait.min(60_000.0) as u64)).await;
     }
 }
 

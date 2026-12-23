@@ -164,7 +164,14 @@ impl FileHandle for GrantedFile {
         let urls = self.urls.read().get(&self.path).cloned();
         let urls = urls.ok_or_else(|| Error::new(ErrorKind::Internal, "an open file lost its grant"))?;
         let request_time = now_micros();
-        let response = get(&self.path, &urls, &headers, &self.params)?;
+        let mut response = get(&self.path, &urls, &headers, &self.params)?;
+        // a store that asked to wait may have answered after the grant ran out: once more with a newer one
+        if response.status == 403 {
+            let renewed = self.urls.read().get(&self.path).cloned();
+            if let Some(renewed) = renewed.filter(|renewed| !Arc::ptr_eq(renewed, &urls)) {
+                response = get(&self.path, &renewed, &headers, &self.params)?;
+            }
+        }
         self.check.check(&self.path, &response)?;
         self.freshness.apply(&response, request_time);
         match response.status {

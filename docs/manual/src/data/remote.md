@@ -65,7 +65,7 @@ These settings apply to every remote file: HTTP, S3, GCS and R2.
 | Setting | Type | Default | Meaning |
 |---|---|---|---|
 | `http_timeout` | UBIGINT | `30` | Timeout of a connection, read or write, in seconds |
-| `http_retries` | UBIGINT | `3` | How often a request that fails with an I/O error is retried |
+| `http_retries` | UBIGINT | `3` | How often a request that fails is sent again; five times more if the server asks for fewer requests (`SlowDown`) |
 | `http_retry_wait_ms` | UBIGINT | `100` | Time before the first retry, in milliseconds |
 | `http_retry_backoff` | FLOAT | `4.0` | Factor the wait grows by with each retry |
 | `http_keep_alive` | BOOLEAN | `true` | Keep connections open between requests |

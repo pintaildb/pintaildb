@@ -31,6 +31,7 @@ mod grants;
 mod log;
 mod url_credentials;
 pub use log::NamedRedaction;
+mod retry;
 pub mod s3;
 mod status;
 #[cfg(any(test, feature = "test-server"))]
@@ -413,6 +414,10 @@ fn with_extra_headers(headers: &[(String, String)], params: &HttpParams, ranged:
 
 /// The error of a request that got no response (`HTTPUtil::Request`, its last lines).
 fn request_error(error: RequestError, method: Method, url: &str) -> Error {
+    // a query that was stopped says so
+    if let Err(stopped) = pintaildb_common::interrupt::check() {
+        return stopped;
+    }
     Error::new(
         ErrorKind::Io,
         format!("{} error for HTTP {} to '{url}'", error.0, method.name()),
@@ -425,7 +430,7 @@ fn status_error(response: &Response, method: Method, url: &str) -> Error {
         " This could mean the file was changed. Try disabling the pintaildb http metadata cache if enabled, and confirm \
          the server supports range requests."
     } else {
-        ""
+        retry::throttled_hint(response)
     };
     Error::new(
         ErrorKind::Http,
@@ -2001,14 +2006,19 @@ mod tests {
     fn failures_that_may_pass_are_retried_as_http_retries_says() {
         let server = TestServer::start();
         server.put("f.bin", data());
-        let quick = Settings(vec![("http_retry_wait_ms", "1"), ("http_retries", "3")]);
+        let quick = Settings(vec![
+            ("http_retry_wait_ms", "1"),
+            ("http_retry_backoff", "1"),
+            ("http_retries", "3"),
+        ]);
         server.behaviour.fail_next.store(3, Ordering::SeqCst);
         let file = HttpFileSystem
             .open(&server.url("f.bin"), OpenFlags::READ, &quick)
             .unwrap();
         assert_eq!(file.size().unwrap(), 100_000);
-        // HEAD fails four times (the first try and three retries), then the ranged GET it falls back to, as often
-        server.behaviour.fail_next.store(8, Ordering::SeqCst);
+        // HEAD fails nine times (the first try, three retries and five more, as a 503 asks for fewer requests), then the
+        // ranged GET it falls back to, as often
+        server.behaviour.fail_next.store(18, Ordering::SeqCst);
         let error = HttpFileSystem
             .open(&server.url("f.bin"), OpenFlags::READ, &quick)
             .err()
@@ -2016,7 +2026,8 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "HTTP Error: HTTP GET error on '{}' (HTTP 503 Service Unavailable)",
+                "HTTP Error: HTTP GET error on '{}' (HTTP 503 Service Unavailable) The server asked for fewer requests: \
+                 the setting http_retries says how often they are sent again.",
                 server.url("f.bin")
             )
         );
