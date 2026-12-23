@@ -6181,7 +6181,9 @@ impl PhysicalAggregate {
             return self.charge_states(state, false);
         };
         let (least, most) = MIN_SPILLED_STATES;
-        if state.bytes >= (temporary::current().limit() / 256).clamp(least, most) {
+        let limit = temporary::current().limit();
+        // (under a very tight limit less, or the threads together would leave nothing for the rest of the query)
+        if state.bytes >= (limit / 256).clamp(least.min(limit / 16), most) {
             self.charge_states(state, true)?;
         } else if self.charge_states(state, false).is_err() {
             // a few rows a file, over and over, take far longer than the memory is worth, but the query goes on

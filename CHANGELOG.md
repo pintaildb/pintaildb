@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
+  0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
+  `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit. Raise
+  `memory_limit` for it ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+
+### Fixes
+
+- `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
+  could take many times the limit: with GROUP BY they write to disk what does not fit. They also need much less memory and
+  time without a limit ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- `count_if`, `approx_top_k` and `approx_quantile` no longer keep their rows in memory, and are faster
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+- The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
+  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
+
 ### Performance
 
 - A filter `column NOT IN (...)` with many constants no longer takes longer with each constant
@@ -37,12 +57,6 @@
 - `time_bucket` of an infinite date or timestamp with an infinite origin gives NULL, as in DuckDB. Before, it gave the
   infinity ([#13](https://github.com/pintaildb/pintaildb/pull/13)).
 
-- `count_if` over rows that are all NULL gives NULL, as in DuckDB, not 0. Without any rows it gives NULL, as before; for a
-  0 write `coalesce(count_if(x), 0)` ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
-- A query that went past `memory_limit` unnoticed can now end with an out-of-memory error: one with `median`, `string_agg`,
-  `list` or an aggregate with ORDER BY where a single group, or the whole table without GROUP BY, does not fit. Raise
-  `memory_limit` for it ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
-
 ### New features
 
 - Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, or in the
@@ -62,15 +76,6 @@
 
 ### Fixes
 
-- `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
-  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
-- `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
-  could take many times the limit: with GROUP BY they write to disk what does not fit. They also need much less memory and
-  time without a limit ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
-- `count_if`, `approx_top_k` and `approx_quantile` no longer keep their rows in memory, and are faster
-  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
-- The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
-  ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - Queries of S3 and other remote files fail less often when the store asks for fewer requests (`SlowDown`, 503 or 429):
   such a request is sent again up to five times more, after a random wait and no sooner than the store asks for. A query
   that is stopped, or has its rows, no longer waits for its requests
