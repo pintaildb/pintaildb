@@ -329,26 +329,27 @@ pub(crate) fn equals_with_lookup(filter: BoundExpr) -> BoundExpr {
 /// The parts of an OR, with those that compare the same input with a constant as one lookup in the place of the first
 /// of them. None moves past a part that can fail, as that part sees only the rows that those before it did not take.
 fn join_equals(parts: Vec<BoundExpr>) -> Vec<BoundExpr> {
-    let stays = |part: &BoundExpr| can_throw(part) || part.is_volatile();
-    // an OR of nothing but `.. = constant` evaluates each input for all rows, and must go on doing so
-    if parts.iter().all(is_equal_to_constant) && parts.iter().any(stays) {
-        return parts;
-    }
     let mut joined: Vec<Vec<BoundExpr>> = Vec::with_capacity(parts.len());
-    // the inputs since the last part that stays, and where in `joined` their comparisons are
+    // the inputs that a later comparison can still join, and where in `joined` theirs are
     let mut inputs: Vec<(String, usize)> = Vec::new();
     for part in parts {
-        if stays(&part) {
-            inputs.clear();
-        } else if let BoundExprKind::Comparison { left, .. } = &part.kind
-            && is_equal_to_constant(&part)
-        {
-            let text = format!("{left:?}");
-            if let Some((_, at)) = inputs.iter().find(|(input, _)| *input == text) {
-                joined[*at].push(part);
-                continue;
+        let volatile = part.is_volatile();
+        let input = match &part.kind {
+            BoundExprKind::Comparison { left, .. } if !volatile && is_equal_to_constant(&part) => {
+                Some(format!("{left:?}"))
             }
-            inputs.push((text, joined.len()));
+            _ => None,
+        };
+        // an input that can fail joins too: the first comparison evaluates it for all the rows that a later one sees
+        if let Some((_, at)) = inputs.iter().find(|(text, _)| Some(text) == input.as_ref()) {
+            joined[*at].push(part);
+            continue;
+        }
+        if volatile || can_throw(&part) {
+            inputs.clear();
+        }
+        if let Some(input) = input {
+            inputs.push((input, joined.len()));
         }
         joined.push(vec![part]);
     }

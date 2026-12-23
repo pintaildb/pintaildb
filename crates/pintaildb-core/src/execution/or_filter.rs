@@ -46,16 +46,44 @@ impl Keep for AsMarks {
 }
 
 /// Whether the parts of an AND or OR are evaluated one after the other, each on the rows that those before it left
-/// open. An OR of nothing but `.. = constant` is not, unless it compares columns: its inputs are evaluated for all rows,
-/// so that one that fails does so whatever the others give.
+/// open. An OR that compares one computed input with constants is not: its input is evaluated once, for all rows as its
+/// first part does.
 pub(super) fn part_by_part(and: bool, children: &[BoundExpr]) -> bool {
-    children.len() > 1
-        && (and
-            || !children.iter().all(is_equal_to_constant)
-            || children.iter().all(|child| {
-                matches!(&child.kind, BoundExprKind::Comparison { left, .. }
-                    if matches!(left.kind, BoundExprKind::Reference(_)))
-            }))
+    children.len() > 1 && (and || !compares_one_input(children))
+}
+
+/// Whether each of `children` is `x = constant` with the same `x`, which is not a column itself. The filter operator has
+/// made a lookup of most of those when it was made ([`super::in_list::equals_with_lookup`]). This runs for each chunk, so
+/// that the texts of the inputs, which take longer, are compared only where nothing else tells them apart.
+fn compares_one_input(children: &[BoundExpr]) -> bool {
+    let mut inputs = Vec::with_capacity(children.len());
+    for child in children {
+        match &child.kind {
+            BoundExprKind::Comparison { left, .. }
+                if is_equal_to_constant(child) && !matches!(left.kind, BoundExprKind::Reference(_)) =>
+            {
+                inputs.push(left.as_ref());
+            }
+            _ => return false,
+        }
+    }
+    let (first, others) = inputs.split_first().expect("a part");
+    if !others.iter().all(|other| may_be_same(first, other)) {
+        return false;
+    }
+    let first = format!("{first:?}");
+    others.iter().all(|other| format!("{other:?}") == first)
+}
+
+/// Whether two expressions have the same shape, on the same columns.
+fn may_be_same(a: &BoundExpr, b: &BoundExpr) -> bool {
+    let same = match (&a.kind, &b.kind) {
+        (BoundExprKind::Reference(a), BoundExprKind::Reference(b)) => a == b,
+        (BoundExprKind::Function { function: a, .. }, BoundExprKind::Function { function: b, .. }) => a.name == b.name,
+        (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+    };
+    let (a, b) = (a.children(), b.children());
+    same && a.len() == b.len() && a.into_iter().zip(b).all(|(a, b)| may_be_same(a, b))
 }
 
 /// Whether `expr` is `.. = constant`.

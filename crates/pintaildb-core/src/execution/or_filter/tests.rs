@@ -308,8 +308,10 @@ fn a_part_that_fails_keeps_its_place() {
     assert_eq!(selected(&or(vec![x(1), x(7), cast()]), &input).unwrap(), [0, 1]);
     // after the cast it guards nothing, although `x = 7` is before it
     assert!(selected(&or(vec![x(7), cast(), x(1)]), &input).is_err());
-    // nothing but `.. = constant`: every input is evaluated for all rows
-    let equal = compare(Equal, number(), constant(2));
-    let all = or(vec![x(1), x(7), equal]);
-    assert!(!has_lookup(&all) && selected(&all, &input).is_err());
+    // of equalities too, and those of the cast are one lookup behind the guard
+    let equal = |n| compare(Equal, number(), constant(n));
+    let guarded = or(vec![x(1), equal(2), x(7), equal(5)]);
+    assert!(has_lookup(&guarded));
+    assert_eq!(selected(&guarded, &input).unwrap(), [0, 1]);
+    assert!(selected(&or(vec![equal(2), x(1), equal(5)]), &input).is_err());
 }
