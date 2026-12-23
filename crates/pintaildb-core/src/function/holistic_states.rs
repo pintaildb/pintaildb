@@ -195,7 +195,7 @@ impl Dev {
         ])
     }
 
-    fn read(value: &Value) -> Result<Dev> {
+    pub(super) fn read(value: &Value) -> Result<Dev> {
         let [count, mean, dsquared] = fields(value)? else {
             return Err(failure());
         };
@@ -237,7 +237,7 @@ impl Dev {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Covar {
     count: u64,
     meanx: f64,
@@ -301,7 +301,7 @@ impl Covar {
 }
 
 /// `SkewState` and `KurtosisState`: online central moments; skewness keeps no fourth one.
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Moments {
     n: u64,
     mean: f64,
@@ -445,6 +445,7 @@ fn kahan_finalize(summed: f64, err: f64) -> f64 {
 }
 
 /// A state, in the form of its layout.
+#[derive(Debug, Clone)]
 enum State {
     Bool(Option<bool>),
     /// `BitState`: unset, or the bits so far
@@ -622,8 +623,12 @@ fn may_start(kind: Holistic, arg: &Value, by: &Value) -> bool {
 
 /// The state the rows update an empty state to.
 fn fold(kind: Holistic, rows: &[Value]) -> Result<State> {
+    fold_more(kind, empty(kind), rows)
+}
+
+/// The state the rows update `state` to.
+fn fold_more(kind: Holistic, mut state: State, rows: &[Value]) -> Result<State> {
     use Holistic::*;
-    let mut state = empty(kind);
     // `ApproxQuantileOperation::Operation`: the values that are finite as doubles
     if let State::Digest(count, digest, fractions) = &mut state {
         for row in rows {
@@ -1336,6 +1341,122 @@ pub fn from_rows(kind: Holistic, rows: &[Value], ty: &LogicalType) -> Result<Val
     write(&fold(kind, rows)?, ty)
 }
 
+/// The aggregates whose result is that of their rows folded into C++'s state, which takes the same room however many
+/// rows there were.
+pub(crate) fn folds(kind: Holistic) -> bool {
+    use Holistic::*;
+    matches!(
+        kind,
+        StddevSamp
+            | StddevPop
+            | VarSamp
+            | VarPop
+            | Sem
+            | CovarPop
+            | CovarSamp
+            | Corr
+            | Skewness
+            | Kurtosis
+            | KurtosisPop
+            | Fsum
+            | Favg
+            | Product
+            | RegrSlope
+            | RegrIntercept
+            | RegrR2
+            | RegrSxx
+            | RegrSyy
+            | RegrSxy
+            | RegrAvgX
+            | RegrAvgY
+            | ApproxCountDistinct
+            | ApproxQuantile
+    )
+}
+
+/// How many rows a state that folds them gathers before it does.
+pub(crate) const FOLD_ROWS: usize = 1024;
+
+/// The state of an aggregate that [`folds`] once it had many rows: those before folded, and the last ones as they are.
+/// Folded in their order, they give the state they give when folded all at once, to the last bit.
+#[derive(Debug, Clone)]
+pub struct Folding {
+    kind: Holistic,
+    state: State,
+    /// what the arguments after the first are, which the rows carry (approx_quantile's fractions)
+    constants: Vec<Option<Value>>,
+    rows: Vec<Value>,
+}
+
+impl Folding {
+    pub fn new(kind: Holistic, rows: Vec<Value>) -> Result<Self> {
+        let constants = match rows.first().map(Value::data) {
+            Some(ValueData::Struct(values)) if kind == Holistic::ApproxQuantile => {
+                values.iter().map(|v| Some(v.clone())).collect()
+            }
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            kind,
+            state: fold(kind, &rows)?,
+            constants,
+            rows: Vec::new(),
+        })
+    }
+
+    fn fold(&mut self) -> Result<()> {
+        let state = std::mem::replace(&mut self.state, State::RegrCount(0));
+        self.state = fold_more(self.kind, state, &self.rows)?;
+        self.rows.clear();
+        Ok(())
+    }
+
+    pub fn push(&mut self, row: Value) -> Result<()> {
+        self.rows.push(row);
+        if self.rows.len() >= FOLD_ROWS {
+            self.fold()?;
+        }
+        Ok(())
+    }
+
+    /// The state of these rows and then those of `other`.
+    pub fn combine(&mut self, mut other: Self) -> Result<()> {
+        self.fold()?;
+        other.fold()?;
+        self.state = combine_states(self.kind, self.state.clone(), other.state, &[])?;
+        Ok(())
+    }
+
+    pub fn finish(&self, ty: &LogicalType) -> Result<Value> {
+        let layout = layout(self.kind, &[], ty).ok_or_else(failure)?;
+        let state = write(&fold_more(self.kind, self.state.clone(), &self.rows)?, &layout)?;
+        finalize(self.kind, &state, ty, &self.constants)
+    }
+
+    /// The state as a value, with what [`Self::from_value`] reads it back by.
+    pub fn to_value(&self) -> Result<Value> {
+        let layout = layout(self.kind, &[], &LogicalType::DOUBLE).ok_or_else(failure)?;
+        let mut fields = vec![(
+            "state".to_string(),
+            write(&fold_more(self.kind, self.state.clone(), &self.rows)?, &layout)?,
+        )];
+        for (at, constant) in self.constants.iter().enumerate() {
+            fields.push((format!("a{at}"), constant.clone().unwrap_or_else(Value::sql_null)));
+        }
+        Ok(Value::struct_value(fields))
+    }
+
+    pub fn from_value(kind: Holistic, value: &Value) -> Result<Self> {
+        let (state, constants) = fields(value)?.split_first().ok_or_else(failure)?;
+        Ok(Self {
+            kind,
+            state: read(kind, state)?,
+            constants: constants.iter().map(|constant| Some(constant.clone())).collect(),
+            rows: Vec::new(),
+        })
+    }
+}
+
 /// `Combine`: the state of two states of the layout `ty`, `right` combined into `left`. `constants` are what the
 /// arguments were bound to (string_agg's separator).
 pub fn combine(
@@ -1345,8 +1466,14 @@ pub fn combine(
     ty: &LogicalType,
     constants: &[Option<Value>],
 ) -> Result<Value> {
+    write(
+        &combine_states(kind, read(kind, left)?, read(kind, right)?, constants)?,
+        ty,
+    )
+}
+
+fn combine_states(kind: Holistic, mut target: State, source: State, constants: &[Option<Value>]) -> Result<State> {
     use Holistic::*;
-    let (mut target, source) = (read(kind, left)?, read(kind, right)?);
     match (&mut target, source) {
         (State::Text(target), State::Text(source)) => {
             if let Some(source) = source {
@@ -1475,7 +1602,7 @@ pub fn combine(
         }
         _ => return Err(failure()),
     }
-    write(&target, ty)
+    Ok(target)
 }
 
 /// `Finalize`: the result of the aggregate from a state of its layout; `constants` are what its arguments were bound

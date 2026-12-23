@@ -1,0 +1,163 @@
+//! Aggregates that keep the values of their rows (`median`, the quantiles, `string_agg`, `list`, any with ORDER BY)
+//! count what they keep against the memory limit: with groups they write their states to files when there is no room for
+//! more and give what they give without a limit, and one group that does not fit fails with the out-of-memory error.
+
+use pintaildb::{Connection, Database};
+
+fn one(connection: &mut Connection, sql: &str) -> Vec<String> {
+    let result = connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    (0..result.column_count())
+        .map(|column| result.value(column, 0).try_to_string().unwrap())
+        .collect()
+}
+
+fn run(connection: &mut Connection, sql: &str) {
+    connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// A database that spills to a directory of the test `name`, which goes when it is dropped.
+struct Spilling {
+    connection: Connection,
+    _db: Database,
+    directory: std::path::PathBuf,
+}
+
+impl Spilling {
+    fn new(name: &str) -> Self {
+        let directory = std::env::temp_dir().join(format!("pintail-kept-rows-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let mut connection = db.connect().unwrap();
+        run(
+            &mut connection,
+            &format!("SET temp_directory = '{}'", directory.display()),
+        );
+        Self {
+            connection,
+            _db: db,
+            directory,
+        }
+    }
+}
+
+impl Drop for Spilling {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// `v` in no order, with NULLs; `s` with texts that are inlined and that are not.
+const TABLE: &str = "CREATE TABLE t AS SELECT i, i % 7 AS few, i * 31 % 5000 AS many, \
+     CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 7919 % 400009) / 8.0 END AS v, \
+     CASE WHEN i % 13 = 0 THEN NULL WHEN i % 2 = 0 THEN 'text ' || i ELSE 'a longer text, number ' || i END AS s \
+     FROM range(100000) r(i)";
+
+const AGGREGATES: &[&str] = &[
+    "median(v)",
+    "median(i), count(*), sum(v), max(s)",
+    "quantile_cont(v, [0.1, 0.5, 0.99])",
+    "quantile_disc(s, 0.3)",
+    "quantile_disc(v::DECIMAL(18, 3), 0.7)",
+    "median(DATE '2000-01-01' + (i % 3000)::INTEGER)",
+    "mad(v)",
+    "string_agg(s)",
+    "string_agg(s, ' | ') FILTER (i % 3 = 0)",
+    "list(v), list(s)",
+    "list([i, NULL])",
+    "string_agg(s, '-' ORDER BY v DESC, i), list(i ORDER BY s, i), list('c' ORDER BY v)",
+    "median(v), round(corr(v, i), 9), bit_xor(i), first(i), arg_max(s, i)",
+    FEW_ONLY,
+];
+
+/// States of thousands of bytes, for few groups.
+const FEW_ONLY: &str = "median(v), approx_count_distinct(i), approx_quantile(v, 0.5) > 0";
+
+#[test]
+fn groups_past_the_memory_limit_are_those_without_one() {
+    let mut db = Spilling::new("groups");
+    let c = &mut db.connection;
+    run(c, TABLE);
+    for aggregates in AGGREGATES {
+        for groups in ["few", "many", "'group ' || many, few"] {
+            if *aggregates == FEW_ONLY && groups != "few" {
+                continue;
+            }
+            let query = format!(
+                "SELECT count(*), sum(hash(x)) FROM (SELECT {groups}, {aggregates} FROM t GROUP BY {groups}) x"
+            );
+            run(c, "SET debug_force_external = false");
+            let unlimited = one(c, &query);
+            run(c, "SET debug_force_external = true");
+            assert_eq!(one(c, &query), unlimited, "{query}");
+        }
+    }
+}
+
+/// The same with a limit that is met while rows come in, on one thread and on several.
+#[test]
+fn a_limit_gives_the_same_groups() {
+    let mut db = Spilling::new("limit");
+    let c = &mut db.connection;
+    run(c, TABLE);
+    for aggregates in ["median(v)", "string_agg(s)", "list(s ORDER BY v, i)"] {
+        let query = format!("SELECT count(*), sum(hash(x)) FROM (SELECT many, {aggregates} FROM t GROUP BY many) x");
+        for threads in [1, 4] {
+            run(c, &format!("SET threads = {threads}"));
+            run(c, "RESET memory_limit");
+            let unlimited = one(c, &query);
+            run(c, "SET memory_limit = '30MB'");
+            assert_eq!(one(c, &query), unlimited, "{query} on {threads} threads");
+        }
+    }
+}
+
+/// One group whose values do not fit fails, rather than take memory past the limit; the connection goes on.
+#[test]
+fn one_group_past_the_memory_limit_fails() {
+    let mut db = Spilling::new("one");
+    let c = &mut db.connection;
+    run(c, "SET memory_limit = '30MB'");
+    for (aggregate, group) in [
+        ("median(i / 3.0)", ""),
+        ("string_agg(i::VARCHAR)", ""),
+        ("string_agg(i::VARCHAR, ',' ORDER BY -i)", ""),
+        ("list(i)", ""),
+        ("string_agg(i::VARCHAR)", "GROUP BY i % 2"),
+        ("median(i / 3.0)", "GROUP BY i < 0"),
+    ] {
+        let query = format!("SELECT {aggregate} FROM range(10000000) r(i) {group}");
+        let error = c.query(&query).expect_err(&query).to_string();
+        assert!(error.contains("Out of Memory"), "{query}: {error}");
+        assert_eq!(one(c, "SELECT median(i) FROM range(1001) r(i)"), ["500.0"]);
+    }
+}
+
+/// Values at the edges of what is kept typed: no values, NULLs alone, empty texts, separators per row.
+#[test]
+fn kept_values_give_their_results() {
+    let db = Database::open_in_memory().unwrap();
+    let mut c = db.connect().unwrap();
+    for (sql, expected) in [
+        ("SELECT median(x) FROM (SELECT NULL::DOUBLE AS x)", "NULL"),
+        (
+            "SELECT median(x) FROM (VALUES (1.5::DOUBLE), (NULL), (2.5)) t(x)",
+            "2.0",
+        ),
+        ("SELECT median(x) FROM (VALUES ('b'), ('a'), ('c')) t(x)", "b"),
+        ("SELECT string_agg(x) FROM (VALUES (''), (NULL), ('')) t(x)", ","),
+        (
+            "SELECT string_agg(x) IS NULL FROM (VALUES (NULL::VARCHAR)) t(x)",
+            "true",
+        ),
+        ("SELECT string_agg(x, '') = '' FROM (VALUES ('')) t(x)", "true"),
+        ("SELECT list(x) FROM (VALUES (1), (NULL), (3)) t(x)", "[1, NULL, 3]"),
+        ("SELECT list(x) FROM (SELECT 1 AS x WHERE false)", "NULL"),
+        (
+            "SELECT string_agg(x, ', ' ORDER BY y DESC) FROM (VALUES ('a', 1), ('b', 3), ('c', 2)) t(x, y)",
+            "b, c, a",
+        ),
+    ] {
+        assert_eq!(one(&mut c, sql), [expected], "{sql}");
+    }
+}

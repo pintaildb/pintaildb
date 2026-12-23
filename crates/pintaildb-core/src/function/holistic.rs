@@ -450,6 +450,11 @@ impl Quantile {
         }))
     }
 
+    /// How many quantiles the result has.
+    pub(crate) fn fraction_count(&self) -> usize {
+        self.fractions.len()
+    }
+
     /// The place from the least value on of one at place `at` in the quantile's order.
     fn ascending(&self, count: usize, at: usize) -> usize {
         if self.descending { count - 1 - at } else { at }
@@ -706,24 +711,6 @@ fn median_of(values: &mut [f64]) -> f64 {
     } else {
         (values[middle - 1] + values[middle]) / 2.0
     }
-}
-
-/// `median` of integers: [`quantile`] at a half, continuous, with only the values in the middle put in order.
-/// `None` without values.
-pub(super) fn median_of_integers(values: &[i64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut values = values.to_vec();
-    let middle = values.len() / 2;
-    let odd = values.len() % 2 == 1;
-    let (below, high, _) = values.select_nth_unstable(middle);
-    let high = *high as f64;
-    if odd {
-        return Some(high);
-    }
-    let low = *below.iter().max()? as f64;
-    Some(low * 0.5 + high * 0.5)
 }
 
 /// The count, mean and central moments up to the 4th.
@@ -1257,33 +1244,8 @@ pub fn finish(kind: Holistic, rows: &[Value], ty: &LogicalType) -> Result<Value>
     use Holistic::*;
     // the aggregates whose state is C++'s: the rows folded and finalized as C++ updates and finalizes it, so the
     // result is C++'s to the last bit
-    if matches!(
-        kind,
-        StddevSamp
-            | StddevPop
-            | VarSamp
-            | VarPop
-            | Sem
-            | CovarPop
-            | CovarSamp
-            | Corr
-            | Skewness
-            | Kurtosis
-            | KurtosisPop
-            | Fsum
-            | Favg
-            | Product
-            | RegrSlope
-            | RegrIntercept
-            | RegrR2
-            | RegrSxx
-            | RegrSyy
-            | RegrSxy
-            | RegrAvgX
-            | RegrAvgY
-            | ApproxCountDistinct
-            | ApproxQuantile
-    ) && let Some(layout) = super::holistic_states::layout(kind, &[], ty)
+    if super::holistic_states::folds(kind)
+        && let Some(layout) = super::holistic_states::layout(kind, &[], ty)
     {
         let state = super::holistic_states::from_rows(kind, rows, &layout)?;
         // what the arguments after the first are, which the rows carry (approx_quantile's fractions)
@@ -1684,29 +1646,4 @@ pub fn finish(kind: Holistic, rows: &[Value], ty: &LogicalType) -> Result<Value>
         }
         RegrCount => Value::uinteger(pairs(rows).len() as u32),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The median of integers is the one their rows give ([`finish`]).
-    #[test]
-    fn median_of_integers_is_that_of_their_rows() {
-        let cases: [&[i64]; 7] = [
-            &[],
-            &[7],
-            &[2, 1],
-            &[3, 1, 2],
-            &[5, -5, 5, 0, 1, 1],
-            &[i64::MAX, i64::MIN, i64::MAX, i64::MAX - 1],
-            &[(1 << 53) + 1, (1 << 53) + 3],
-        ];
-        for values in cases {
-            let rows: Vec<Value> = values.iter().map(|&v| Value::bigint(v)).collect();
-            let expected = finish(Holistic::Median, &rows, &LogicalType::DOUBLE).unwrap();
-            let median = median_of_integers(values).map_or_else(|| Value::null(LogicalType::DOUBLE), Value::double);
-            assert_eq!(median, expected, "{values:?}");
-        }
-    }
 }
