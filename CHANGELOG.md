@@ -51,6 +51,8 @@
 - `COPY ... TO` a CSV file is 1.5 to 6 times as fast for dates and timestamps with a format, and for TIMESTAMPTZ, TIME,
   INTERVAL, UUID, HUGEINT, lists, structs and maps. Casts of lists, structs, maps, intervals and UUIDs to VARCHAR are
   faster too ([#15](https://github.com/pintaildb/pintaildb/pull/15)).
+- `COPY ... TO` a CSV file, and casts to VARCHAR, write a DOUBLE with many digits in about half the time and a FLOAT in about two
+  thirds ([#24](https://github.com/pintaildb/pintaildb/pull/24)).
 
 ### Documentation
 
