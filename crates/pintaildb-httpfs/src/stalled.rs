@@ -1,21 +1,25 @@
-//! GETs and HEADs that get stuck: a request is sent, and then nothing comes, or no more of it, while other requests to
-//! the same server go on. Waiting for `http_timeout` would hold up the query for half a minute.
+//! GETs and HEADs that get stuck: a request is sent, and then nothing comes, or no more of it, or next to nothing (a
+//! connection that lost packets may get 16 KB every few seconds, for minutes), while other requests to the same server
+//! go on. Waiting for `http_timeout` would hold up the query for half a minute.
 //!
-//! A request nothing came of for [`HttpParams::stalled_after_ms`] is sent again on a new connection, and the first one
-//! goes on beside it: a server may just be slow to answer, and must not be asked in vain again and again. The one that
-//! something comes of first is waited for, the other is dropped. What arrived already is not asked for again where the
-//! second answer is sure to continue the first: both are of the same strong ETag, and the range that is left fits. A
-//! request that is slow but steady is left alone. A request is sent again so at most `http_retries` times, which are
-//! not taken from the retries of one that fails, and a server gets [`MOST_EXTRA`] such requests at once: where all
-//! requests are stuck, the line is what fails, and more of them don't help.
+//! A request nothing came of for [`HttpParams::stalled_after_ms`], or less than a [`STARVED`]th of what other reads
+//! from the server get in that time, is sent again on a new connection. The first one goes on beside it, as it may just
+//! be slow to answer or to start, until one of the two is done or clearly ahead; the other is dropped then. What arrived
+//! already is not asked for again where the second answer is sure to continue the first: both are of the same strong
+//! ETag, and the range that is left fits.
+//!
+//! A read that is slow is left alone where the others are as slow: it is the line then, or the server, and more requests
+//! don't help. A request is sent again at most `http_retries` times, which are not taken from the retries of one that
+//! fails, and a server gets [`MOST_EXTRA`] such requests at once.
 
 use crate::client::{Head, HttpParams, Method, RequestError, Response, follow_redirects, is_s3_request_timeout};
 use crate::retry::{Retries, is_throttled};
 use bytes::Bytes;
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
@@ -26,35 +30,96 @@ const MOST_EXTRA: usize = 8;
 /// For how many times [`HttpParams::stalled_after_ms`] a server that asked for fewer requests gets no more of them.
 const PAUSE: u32 = 4;
 
-/// The requests beside stuck ones that are on their way, by server.
-static EXTRA: Mutex<BTreeMap<String, Server>> = Mutex::new(BTreeMap::new());
+/// A read gets next to nothing when it gets less than this part of what others get.
+const STARVED: f64 = 10.0;
+
+/// The fewest other reads that say what a read should get.
+const COMPARED: usize = 4;
+
+/// The fewest bytes of a read whose pace says something: a small one takes the time of its answer, not of its bytes.
+const MIN_COMPARED_BYTES: u64 = 64 << 10;
+
+/// The most finished reads a server is remembered by, and for how many times [`HttpParams::stalled_after_ms`].
+const FINISHED: usize = 32;
+const REMEMBERED: u32 = 6;
+
+/// How many bytes one of two requests has to be ahead of the other for that one to be dropped: more than a connection
+/// gets before it can turn out to be stuck as well.
+const AHEAD: u64 = 256 << 10;
+
+/// What is known of the servers requests go to.
+static SERVERS: Mutex<BTreeMap<String, Server>> = Mutex::new(BTreeMap::new());
 
 #[derive(Default)]
 struct Server {
+    /// the requests beside stuck ones that are on their way
     extra: usize,
     /// until when it gets no more of them, as it asked for fewer requests
     pause: Option<Instant>,
+    /// the GETs that are on their way
+    running: Vec<Weak<Progress>>,
+    /// when the last reads were done, and the bytes a second they got
+    finished: VecDeque<(Instant, f64)>,
+}
+
+/// `https://host:port` of a URL.
+fn server_of(url: &str) -> String {
+    url.split('/').take(3).collect::<Vec<_>>().join("/")
+}
+
+impl Server {
+    /// The server of `url`. Others that nothing is left to know of are forgotten.
+    fn with<R>(url: &str, limit: Duration, then: impl FnOnce(&mut Self, Instant) -> R) -> R {
+        let (mut servers, now) = (SERVERS.lock(), Instant::now());
+        let name = server_of(url);
+        servers.retain(|key, server| {
+            server
+                .finished
+                .retain(|(at, _)| now.duration_since(*at) < limit * REMEMBERED);
+            *key == name
+                || server.extra > 0
+                || server.pause.is_some_and(|until| until > now)
+                || !server.finished.is_empty()
+                || server.running.iter().any(|progress| progress.strong_count() > 0)
+        });
+        then(servers.entry(name).or_default(), now)
+    }
+
+    /// The bytes a second that a read other than `than` gets from the server; none where too few are known. The least
+    /// of what those get that are running, and what those got that are done: when all are slow now, none is stuck.
+    fn pace(&self, than: &Progress, limit: Duration, now: Instant) -> Option<f64> {
+        let running: Vec<f64> = (self.running.iter().filter_map(Weak::upgrade))
+            .filter(|progress| Arc::as_ptr(progress) != std::ptr::from_ref(than))
+            .filter_map(|progress| progress.pace(now, limit))
+            .collect();
+        let running = (running.len() >= COMPARED).then(|| running.iter().sum::<f64>() / running.len() as f64);
+        let mut finished: Vec<f64> = self.finished.iter().map(|(_, pace)| *pace).collect();
+        finished.sort_by(f64::total_cmp);
+        let finished = (finished.len() >= COMPARED).then(|| finished[finished.len() / 2]);
+        match (running, finished) {
+            (Some(running), Some(finished)) => Some(running.min(finished)),
+            (one, other) => one.or(other),
+        }
+    }
 }
 
 /// One of the [`MOST_EXTRA`] requests, until it is dropped.
 struct Extra(String);
 
 impl Extra {
-    fn take(url: &str) -> Option<Self> {
-        let server: String = url.split('/').take(3).collect::<Vec<_>>().join("/");
-        let (mut servers, now) = (EXTRA.lock(), Instant::now());
-        servers.retain(|_, server| server.extra > 0 || server.pause.is_some_and(|until| until > now));
-        let known = servers.entry(server.clone()).or_default();
-        if known.extra >= MOST_EXTRA || known.pause.is_some_and(|until| until > now) {
-            return None;
-        }
-        known.extra += 1;
-        Some(Self(server))
+    fn take(url: &str, limit: Duration) -> Option<Self> {
+        Server::with(url, limit, |server, now| {
+            if server.extra >= MOST_EXTRA || server.pause.is_some_and(|until| until > now) {
+                return None;
+            }
+            server.extra += 1;
+            Some(Self(server_of(url)))
+        })
     }
 
     /// The server asked for fewer requests.
     fn pause(&self, wait: Duration) {
-        if let Some(server) = EXTRA.lock().get_mut(&self.0) {
+        if let Some(server) = SERVERS.lock().get_mut(&self.0) {
             server.pause = Some(Instant::now() + wait);
         }
     }
@@ -62,7 +127,7 @@ impl Extra {
 
 impl Drop for Extra {
     fn drop(&mut self) {
-        if let Some(server) = EXTRA.lock().get_mut(&self.0) {
+        if let Some(server) = SERVERS.lock().get_mut(&self.0) {
             server.extra -= 1;
         }
     }
@@ -76,18 +141,39 @@ pub(crate) struct Progress(Mutex<Arrived>);
 struct Arrived {
     head: Option<Head>,
     chunks: Vec<Bytes>,
+    /// the bytes of the answer's body, and those of all answers, redirects included
+    body: u64,
     received: u64,
+    start: Instant,
     last: Instant,
+    /// how much had been received when, for [`Self::since`]
+    history: VecDeque<(Instant, u64)>,
 }
 
 impl Default for Progress {
     fn default() -> Self {
+        let now = Instant::now();
         Self(Mutex::new(Arrived {
             head: None,
             chunks: Vec::new(),
+            body: 0,
             received: 0,
-            last: Instant::now(),
+            start: now,
+            last: now,
+            history: VecDeque::new(),
         }))
+    }
+}
+
+/// How far apart the entries of a [`Arrived::history`] are at least, and how many it has at most: 12 seconds of them.
+const HISTORY_STEP: Duration = Duration::from_millis(20);
+const HISTORY: usize = 600;
+
+impl Arrived {
+    /// The bytes that came since `at`.
+    fn since(&self, at: Instant) -> u64 {
+        let before = self.history.partition_point(|(then, _)| *then <= at);
+        self.received - before.checked_sub(1).map_or(0, |index| self.history[index].1)
     }
 }
 
@@ -97,15 +183,32 @@ impl Progress {
         let mut arrived = self.0.lock();
         arrived.head = Some(head.clone());
         arrived.chunks.clear();
+        arrived.body = 0;
         arrived.last = Instant::now();
     }
 
     /// A part of the body came.
     pub fn chunk(&self, chunk: Bytes) {
         let mut arrived = self.0.lock();
+        arrived.body += chunk.len() as u64;
         arrived.received += chunk.len() as u64;
         arrived.chunks.push(chunk);
-        arrived.last = Instant::now();
+        let (now, received) = (Instant::now(), arrived.received);
+        arrived.last = now;
+        match arrived.history.back_mut() {
+            Some((at, bytes)) if now.duration_since(*at) < HISTORY_STEP => *bytes = received,
+            _ => arrived.history.push_back((now, received)),
+        }
+        if arrived.history.len() > HISTORY {
+            arrived.history.pop_front();
+        }
+    }
+
+    /// The bytes a second that came in the last `limit`; none for a request that just started.
+    fn pace(&self, now: Instant, limit: Duration) -> Option<f64> {
+        let arrived = self.0.lock();
+        let time = now.duration_since(arrived.start).min(limit);
+        (time >= limit / 5).then(|| arrived.since(now - time) as f64 / time.as_secs_f64())
     }
 
     /// The body, all of it having come.
@@ -246,7 +349,7 @@ type Answer<'a> = Pin<Box<dyn Future<Output = Result<Response, RequestError>> + 
 /// A request on its way.
 struct Flight<'a> {
     answer: Answer<'a>,
-    progress: std::sync::Arc<Progress>,
+    progress: Arc<Progress>,
     headers: Vec<(String, String)>,
     /// what came before this request, which asks for the rest
     begun: Option<Begun>,
@@ -274,10 +377,16 @@ pub(crate) struct Watched<'a> {
 
 impl<'a> Watched<'a> {
     fn start(&self, headers: Vec<(String, String)>, begun: Option<Begun>, new_connection: bool) -> Flight<'a> {
-        let progress = std::sync::Arc::new(Progress::default());
+        let progress = Arc::new(Progress::default());
         let (method, url, params) = (self.method, self.url, self.params);
+        if method == Method::Get {
+            Server::with(url, self.limit(), |server, _| {
+                server.running.retain(|progress| progress.strong_count() > 0);
+                server.running.push(Arc::downgrade(&progress));
+            });
+        }
         let answer = {
-            let (headers, progress) = (headers.clone(), std::sync::Arc::clone(&progress));
+            let (headers, progress) = (headers.clone(), Arc::clone(&progress));
             async move { follow_redirects(method, url, &headers, &Bytes::new(), params, new_connection, &progress).await }
         };
         Flight {
@@ -311,10 +420,47 @@ impl<'a> Watched<'a> {
         });
     }
 
+    fn limit(&self) -> Duration {
+        Duration::from_millis(self.params.stalled_after_ms)
+    }
+
+    /// Why `flight`, which is on its way for longer than the limit, is to be sent again, if it is.
+    fn stuck(&self, flight: &Flight<'_>) -> Option<&'static str> {
+        let (limit, now) = (self.limit(), Instant::now());
+        let (last, left) = {
+            let arrived = flight.progress.0.lock();
+            let left = arrived.head.as_ref().and_then(|head| rest(head, arrived.body));
+            (arrived.last, left)
+        };
+        if now.duration_since(last) >= limit {
+            return Some("Nothing came");
+        }
+        if self.method != Method::Get {
+            return None;
+        }
+        let pace = flight.progress.pace(now, limit)?;
+        // what is nearly done is waited for
+        if left.is_some_and(|left| (left.end + 1 - left.start) as f64 <= pace * limit.as_secs_f64()) {
+            return None;
+        }
+        let others = Server::with(self.url, limit, |server, now| server.pace(&flight.progress, limit, now))?;
+        (pace * STARVED < others).then_some("Next to nothing came")
+    }
+
     /// `flight` ended with `result`: the answer to the request, with what came before it.
     fn finish(&self, flight: Flight<'_>, result: Result<Response, RequestError>) -> Result<Response, RequestError> {
         self.report(&flight, result.as_ref());
         let response = result?;
+        let received = flight.progress.0.lock().received;
+        if self.method == Method::Get && response.status < 300 && received >= MIN_COMPARED_BYTES {
+            let pace = received as f64 / flight.tick.elapsed().as_secs_f64().max(1e-6);
+            Server::with(self.url, self.limit(), |server, now| {
+                server.finished.push_back((now, pace));
+                if server.finished.len() > FINISHED {
+                    server.finished.pop_front();
+                }
+            });
+        }
         let Some(begun) = flight.begun else {
             return Ok(response);
         };
@@ -334,29 +480,20 @@ impl<'a> Watched<'a> {
 
     /// The answer to the request, which is sent again when it is stuck, as often as `retries` allows.
     pub async fn send(&self, retries: &mut Retries) -> Result<Response, RequestError> {
-        let limit = Duration::from_millis(self.params.stalled_after_ms);
+        let limit = self.limit();
         let mut flight = self.start(self.headers.to_vec(), None, false);
-        let mut not_before = Instant::now() + limit;
+        let mut look = Instant::now() + limit;
         loop {
-            // the timer is polled last: what has arrived is seen before it says that nothing did
-            let mut timer = Box::pin(tokio::time::sleep_until(not_before));
-            let ended = poll_fn(|cx| {
-                if let Poll::Ready(result) = flight.answer.as_mut().poll(cx) {
-                    return Poll::Ready(Some(result));
-                }
-                let due = (flight.progress.0.lock().last + limit).max(not_before);
-                if timer.deadline() != due {
-                    timer.as_mut().reset(due);
-                }
-                timer.as_mut().poll(cx).map(|()| None)
-            })
-            .await;
-            if let Some(result) = ended {
+            if let Ok(result) = tokio::time::timeout_at(look, flight.answer.as_mut()).await {
                 return self.finish(flight, result);
             }
-            let Some(extra) = Extra::take(self.url) else {
+            let Some(why) = self.stuck(&flight) else {
+                look = Instant::now() + limit / 10;
+                continue;
+            };
+            let Some(extra) = Extra::take(self.url, limit) else {
                 // its turn comes when one of the others ends
-                not_before = Instant::now() + limit / 20;
+                look = Instant::now() + limit / 20;
                 continue;
             };
             if !retries.again_when_stalled(self.params) {
@@ -365,41 +502,63 @@ impl<'a> Watched<'a> {
                 return self.finish(flight, result);
             }
             let again = self.again(&flight);
-            match self.race(flight, again, &extra).await {
+            match self.race(flight, again, &extra, why).await {
                 Raced::Ended(result) => return result,
-                Raced::Goes(winner) => flight = winner,
+                Raced::Stays(first) => {
+                    flight = first;
+                    look = Instant::now() + limit;
+                }
+                Raced::Replaced(again) => {
+                    look = again.tick + limit;
+                    flight = again;
+                }
             }
-            drop(extra);
-            not_before = Instant::now() + limit;
         }
     }
 
-    /// The first of two requests that something comes of: `stuck`, or `again`, which was sent after it.
-    async fn race(&self, mut stuck: Flight<'a>, mut again: Flight<'a>, extra: &Extra) -> Raced<'a> {
+    /// The first of two requests that is done or clearly ahead: `stuck`, or `again`, which was sent after it.
+    async fn race(&self, mut stuck: Flight<'a>, mut again: Flight<'a>, extra: &Extra, why: &str) -> Raced<'a> {
         enum First {
             Stuck(Option<Result<Response, RequestError>>),
             Again(Option<Result<Response, RequestError>>),
         }
-        let before = stuck.progress.0.lock().last;
+        let limit = self.limit();
+        let before = stuck.progress.0.lock().received;
+        let got = |flight: &Flight<'_>, before: u64| flight.progress.0.lock().received - before;
+        let mut timer = Box::pin(tokio::time::sleep(limit));
         let first = poll_fn(|cx| {
             if let Poll::Ready(result) = stuck.answer.as_mut().poll(cx) {
                 return Poll::Ready(First::Stuck(Some(result)));
             }
-            if stuck.progress.0.lock().last != before {
-                return Poll::Ready(First::Stuck(None));
-            }
             if let Poll::Ready(result) = again.answer.as_mut().poll(cx) {
                 return Poll::Ready(First::Again(Some(result)));
             }
-            if again.goes() {
+            let (has, new) = (stuck.has(), again.has());
+            if new >= has + AHEAD {
                 return Poll::Ready(First::Again(None));
+            }
+            if got(&stuck, before) >= got(&again, 0) + AHEAD {
+                return Poll::Ready(First::Stuck(None));
+            }
+            // neither is clearly ahead for long
+            while timer.as_mut().poll(cx).is_ready() {
+                let now = Instant::now();
+                timer.as_mut().reset(now + limit);
+                if new > has {
+                    return Poll::Ready(First::Again(None));
+                }
+                // while neither moves, the server may be slow to answer; and the new one may be catching up
+                let late = |flight: &Flight<'_>| flight.progress.0.lock().since(now - limit);
+                if late(&stuck) > late(&again) {
+                    return Poll::Ready(First::Stuck(None));
+                }
             }
             Poll::Pending
         })
         .await;
         let (stalled, not_needed) = (
             RequestError(format!(
-                "Nothing came for {} ms, the request was sent again",
+                "{why} for {} ms, the request was sent again",
                 self.params.stalled_after_ms
             )),
             RequestError("Not needed, the request before went on".into()),
@@ -412,15 +571,15 @@ impl<'a> Watched<'a> {
             // it failed, but the other is on its way
             First::Stuck(Some(Err(error))) => {
                 self.report(&stuck, Err(&error));
-                Raced::Goes(again)
+                Raced::Replaced(again)
             }
             First::Stuck(None) => {
                 self.report(&again, Err(&not_needed));
-                Raced::Goes(stuck)
+                Raced::Stays(stuck)
             }
             First::Again(None) => {
                 self.report(&stuck, Err(&stalled));
-                Raced::Goes(again)
+                Raced::Replaced(again)
             }
             First::Again(Some(Ok(response)))
                 if again.accepts(&Head::of(&response))
@@ -436,7 +595,7 @@ impl<'a> Watched<'a> {
                     extra.pause(Duration::from_millis(self.params.stalled_after_ms) * PAUSE);
                 }
                 self.report(&again, result.as_ref());
-                Raced::Goes(stuck)
+                Raced::Stays(stuck)
             }
         }
     }
@@ -444,7 +603,10 @@ impl<'a> Watched<'a> {
 
 enum Raced<'a> {
     Ended(Result<Response, RequestError>),
-    Goes(Flight<'a>),
+    /// The first request is waited for on.
+    Stays(Flight<'a>),
+    /// The new one is waited for in its place.
+    Replaced(Flight<'a>),
 }
 
 impl Flight<'_> {
@@ -482,11 +644,17 @@ impl Flight<'_> {
         }
     }
 
-    /// Whether a part of an answer came that can be used. An error is judged when all of it is there.
-    fn goes(&self) -> bool {
+    /// The bytes of the answer that are there, those of the requests before this one included where it continues them.
+    fn has(&self) -> u64 {
+        let before = || (self.begun.iter().flat_map(|begun| &begun.chunks)).map(|chunk| chunk.len() as u64);
         let arrived = self.progress.0.lock();
-        !arrived.chunks.is_empty()
-            && (arrived.head.as_ref()).is_some_and(|head| head.status < 300 && self.accepts(head))
+        match (&arrived.head, &self.begun) {
+            (None, _) => before().sum(),
+            // an error is judged when all of it is there
+            (Some(head), _) if head.status >= 300 || !self.accepts(head) => 0,
+            (Some(head), Some(begun)) if begun.fits(head) == Fits::Continues => before().sum::<u64>() + arrived.body,
+            _ => arrived.body,
+        }
     }
 }
 
@@ -496,7 +664,6 @@ mod tests {
     use crate::client::{Counters, request, request_with_body};
     use crate::test_server::TestServer;
     use pintaildb_common::file_system::HttpCounters;
-    use std::sync::Arc;
     use std::sync::atomic::Ordering::SeqCst;
 
     const STALLED_AFTER: u64 = 300;
@@ -807,7 +974,7 @@ mod tests {
         );
         assert_eq!(asked(&server).len() - before, 2 * COUNT);
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
-        let servers = EXTRA.lock();
+        let servers = SERVERS.lock();
         assert!(
             servers
                 .get(server.url("").trim_end_matches('/'))
@@ -882,6 +1049,202 @@ mod tests {
             // a PUT once more after http_timeout, as ever
             assert_eq!(asked(&server).len(), sent, "{method:?}");
         }
+    }
+
+    /// A server whose answers come at a pace of their own.
+    struct Paced {
+        url: String,
+        /// the path and range of each request
+        asked: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl Paced {
+        /// `pace` says, of the request to a path that came as its `n`th (from 0), what is sent `after` that many
+        /// milliseconds: how many bytes, and how long to wait after them. Files are `size` bytes long.
+        fn start(size: usize, pace: impl Fn(&str, usize, u128) -> (usize, u64) + Send + Sync + 'static) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let asked = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let (pace, seen) = (Arc::new(pace), Arc::clone(&asked));
+            let answer = move |mut stream: std::net::TcpStream| -> std::io::Result<()> {
+                let mut reader = BufReader::new(stream.try_clone()?);
+                loop {
+                    let (mut path, mut range) = (String::new(), None);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line)? == 0 {
+                            return Ok(());
+                        }
+                        let line = line.trim().to_ascii_lowercase();
+                        if path.is_empty() {
+                            path = line.split(' ').nth(1).unwrap().trim_start_matches('/').to_string();
+                        } else if let Some(bytes) = line.strip_prefix("range: bytes=") {
+                            range = Some(bytes.to_string());
+                        } else if line.is_empty() {
+                            break;
+                        }
+                    }
+                    let n = {
+                        let mut seen = seen.lock();
+                        seen.push((path.clone(), range.clone().unwrap_or_default()));
+                        seen.iter().filter(|(other, _)| *other == path).count() - 1
+                    };
+                    let (from, to) = range.as_deref().map_or((0, size), |range| {
+                        let (from, to) = range.split_once('-').unwrap();
+                        (from.parse().unwrap(), to.parse::<usize>().unwrap() + 1)
+                    });
+                    let status = if range.is_some() {
+                        "206 Partial Content"
+                    } else {
+                        "200 OK"
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{size}\r\n\
+                         ETag: \"a\"\r\n\r\n",
+                        to - from,
+                        to - 1
+                    )?;
+                    let (body, start, mut at) = (paced_body(size), std::time::Instant::now(), from);
+                    while at < to {
+                        let (bytes, wait) = pace(&path, n, start.elapsed().as_millis());
+                        let end = (at + bytes).min(to);
+                        stream.write_all(&body[at..end])?;
+                        at = end;
+                        std::thread::sleep(Duration::from_millis(wait));
+                    }
+                }
+            };
+            std::thread::spawn(move || {
+                for stream in listener.incoming().map_while(Result::ok) {
+                    let answer = answer.clone();
+                    std::thread::spawn(move || answer(stream));
+                }
+            });
+            Self { url, asked }
+        }
+
+        /// Reads the files at once; how long each took.
+        fn read(&self, size: usize, paths: &[&str]) -> Vec<Duration> {
+            std::thread::scope(|scope| {
+                let reads: Vec<_> = (paths.iter())
+                    .map(|path| {
+                        scope.spawn(move || {
+                            let start = std::time::Instant::now();
+                            let url = format!("{}/{path}", self.url);
+                            let whole = range(&format!("0-{}", size - 1));
+                            let response = request(Method::Get, &url, &whole, &params()).unwrap();
+                            assert!(response.body[..] == paced_body(size)[..], "the bytes of {path}");
+                            start.elapsed()
+                        })
+                    })
+                    .collect();
+                reads.into_iter().map(|read| read.join().unwrap()).collect()
+            })
+        }
+
+        /// The ranges asked for of a path.
+        fn ranges(&self, path: &str) -> Vec<String> {
+            let asked = self.asked.lock();
+            asked
+                .iter()
+                .filter(|(other, _)| other == path)
+                .map(|(_, range)| range.clone())
+                .collect()
+        }
+    }
+
+    fn paced_body(size: usize) -> Vec<u8> {
+        (0..size).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    const FAST: (usize, u64) = (20_000, 5);
+    const STEADY: (usize, u64) = (20_000, 50);
+    /// It would take 20 seconds for 400 kB.
+    const NEXT_TO_NOTHING: (usize, u64) = (1000, 50);
+    const SIX: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+    #[test]
+    fn a_read_that_gets_next_to_nothing_is_sent_again() {
+        // while the others go on, and when it is the last that is left
+        for others in [STEADY, FAST] {
+            let server = Paced::start(400_000, move |path, n, _| match (path, n) {
+                ("a", 0) => NEXT_TO_NOTHING,
+                _ => others,
+            });
+            let took = server.read(400_000, &SIX);
+            assert!(took[0] < Duration::from_secs(6), "{took:?}");
+            let asked = server.ranges("a");
+            assert_eq!(asked.len(), 2, "{asked:?}");
+            assert!(asked[1] != asked[0] && asked[1].ends_with("-399999"), "{asked:?}");
+            assert_eq!(server.asked.lock().len(), SIX.len() + 1);
+        }
+    }
+
+    #[test]
+    fn reads_that_are_all_slow_are_left_alone() {
+        // a slow line, or a server that gives each connection as little; and a line that gets slow after it was fast
+        for before in [false, true] {
+            let server = Paced::start(100_000, |path, _, _| if path.len() > 1 { FAST } else { (5000, 50) });
+            if before {
+                server.read(100_000, &["aa", "bb", "cc", "dd", "ee", "ff"]);
+            }
+            server.read(100_000, &SIX);
+            for path in SIX {
+                assert_eq!(server.ranges(path).len(), 1, "{path}, fast before: {before}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_start_is_no_reason_to_ask_again() {
+        // all of them start slowly
+        let slow_start = |after: u128| if after < 900 { NEXT_TO_NOTHING } else { FAST };
+        let server = Paced::start(400_000, move |_, _, after| slow_start(after));
+        server.read(400_000, &SIX);
+        assert_eq!(server.asked.lock().len(), SIX.len());
+        // one does, and is asked for once more at most; the first goes on meanwhile
+        let server = Paced::start(400_000, move |path, n, after| match (path, n) {
+            ("a", 0) => slow_start(after),
+            ("a", _) => NEXT_TO_NOTHING,
+            _ => FAST,
+        });
+        let took = server.read(400_000, &SIX);
+        assert!(took[0] < Duration::from_secs(4), "{took:?}");
+        assert!(server.ranges("a").len() <= 2);
+    }
+
+    #[test]
+    fn a_large_read_beside_small_ones_is_left_alone() {
+        let server = Paced::start(100_000, |_, _, _| (5000, 50));
+        std::thread::scope(|scope| {
+            let large = scope.spawn(|| server.read(100_000, &["large"]));
+            while !large.is_finished() {
+                let small = request(
+                    Method::Get,
+                    &format!("{}/small", server.url),
+                    &range("0-999"),
+                    &params(),
+                );
+                assert_eq!(small.unwrap().body.len(), 1000);
+            }
+            large.join().unwrap();
+        });
+        assert_eq!(server.ranges("large").len(), 1);
+    }
+
+    #[test]
+    fn a_repeat_that_starves_too_does_not_end_the_first() {
+        // the first gets a fifteenth of what the others do, and is done in two seconds; its repeats stop at once
+        let server = Paced::start(100_000, |path, n, _| match (path, n) {
+            ("a", 0) => (2500, 50),
+            ("a", _) => (1, 60_000),
+            _ => (40_000, 5),
+        });
+        let took = server.read(100_000, &SIX);
+        assert!(took[0] < Duration::from_secs(6), "{took:?}");
+        assert!((2..=4).contains(&server.ranges("a").len()), "{:?}", server.ranges("a"));
     }
 
     #[test]
