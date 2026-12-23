@@ -2883,6 +2883,7 @@ fn state_to_value_of(
             _ => return Err(state_failure()),
         },
         S::Deviation(dev) => dev.value(),
+        S::Folding(folding) => folding.export(layout)?,
         S::Best(best) => match kind {
             AggregateKind::Holistic(holistic) => {
                 super::holistic_states::from_rows(holistic, std::slice::from_ref(&best.1), layout)?
@@ -2891,7 +2892,7 @@ fn state_to_value_of(
         },
         S::Exported(value) => Value::clone(value),
         // (states to export keep their rows)
-        S::Quantile(_) | S::Listed(_) | S::Joined(_) | S::Folding(_) | S::User(_) => return Err(state_failure()),
+        S::Quantile(_) | S::Listed(_) | S::Joined(_) | S::User(_) => return Err(state_failure()),
     };
     if value.is_null() {
         return Ok(Value::null(ty.clone()));
@@ -5513,10 +5514,6 @@ impl AggregateFunction {
             AggregateKind::Holistic(kind) => kind,
             _ => return None,
         };
-        // (an exported state is made from the rows)
-        if self.export.is_some() {
-            return Some(KeptForm::Values);
-        }
         // (its state is [`AggregateState::Deviation`])
         if is_deviation(kind) && input.physical_type() == PhysicalType::Double {
             return None;
@@ -5526,7 +5523,7 @@ impl AggregateFunction {
             _ => &[],
         };
         let is_text = |ty: &LogicalType| ty.id() == LogicalTypeId::Varchar;
-        Some(match kind {
+        let form = match kind {
             H::Median if KeptQuantile::orders(input) => KeptForm::Quantile,
             H::Mad if *input == LogicalType::DOUBLE => KeptForm::Quantile,
             H::QuantileCont | H::QuantileDisc if arguments.first().is_some_and(|(_, ty)| KeptQuantile::orders(ty)) => {
@@ -5540,7 +5537,10 @@ impl AggregateFunction {
                 KeptForm::Folded
             }
             _ => KeptForm::Values,
-        })
+        };
+        // (the other exported states are made from the rows)
+        let made_from_rows = self.export.is_some() && form != KeptForm::Folded;
+        Some(if made_from_rows { KeptForm::Values } else { form })
     }
 
     /// Whether its states grow with the rows of an `input` of this type, whose values they keep.
@@ -5550,7 +5550,8 @@ impl AggregateFunction {
 
     /// What a row of an `input` of this type takes until its state folds it, and what the state of one of `groups` groups
     /// takes at most, with the rows it has yet to fold. None for the aggregates that fold none.
-    pub fn folding_bytes(&self, input: &LogicalType, groups: usize) -> Option<(usize, usize)> {
+    /// A text of the input (a BIT, say) takes `text` bytes besides.
+    pub fn folding_bytes(&self, input: &LogicalType, groups: usize, text: usize) -> Option<(usize, usize)> {
         let (Some(KeptForm::Folded), AggregateKind::Holistic(kind)) = (self.kept_form(input), self.kind) else {
             return None;
         };
@@ -5558,8 +5559,8 @@ impl AggregateFunction {
             LogicalTypeId::Struct => 1 + input.struct_children().len(),
             _ => 1,
         };
-        let row = values * std::mem::size_of::<Value>();
-        let state = std::mem::size_of::<super::holistic_states::Folding>() + 16;
+        let row = values * std::mem::size_of::<Value>() + text;
+        let state = std::mem::size_of::<super::holistic_states::Folding>() + 16 + if reduces(kind) { text } else { 0 };
         Some((row, state + (super::holistic_states::fold_rows(kind, groups) - 1) * row))
     }
 

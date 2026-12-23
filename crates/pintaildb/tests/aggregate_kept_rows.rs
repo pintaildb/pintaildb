@@ -176,6 +176,31 @@ fn rows_not_yet_folded_count() {
     assert_eq!(one(c, query), ["100000"]);
 }
 
+/// Averages of times and exported states keep no rows, and those of times before 1970 are rounded towards 1970 either way.
+#[test]
+fn averages_of_times_take_no_room() {
+    let mut db = Spilling::new("times");
+    let c = &mut db.connection;
+    run(c, "SET memory_limit = '30MB'");
+    let averages = "SELECT avg(make_timestamp(i)), avg(to_microseconds(i)), avg(TIME '00:00:00' + to_microseconds(i)), \
+         finalize(avg(make_timestamp(i)) EXPORT_STATE), finalize(regr_count(i, i) EXPORT_STATE), bit_or(i) \
+         FROM range(1000001) r(i)";
+    assert_eq!(
+        one(c, averages),
+        [
+            "1970-01-01 00:00:00.5",
+            "00:00:00.5",
+            "00:00:00.5",
+            "1970-01-01 00:00:00.5",
+            "1000001",
+            "1048575"
+        ]
+    );
+    let before = "SELECT epoch_us(avg(make_timestamp(x))), epoch_us(finalize(avg(make_timestamp(x)) EXPORT_STATE)) \
+         FROM (VALUES (-1::BIGINT), (-2), (-4), (-8), (-9)) t(x)";
+    assert_eq!(one(c, before), ["-4", "-4"]);
+}
+
 /// The ordered rows of the one group without GROUP BY need no more than about 40 bytes each for a number.
 #[test]
 fn ordered_rows_of_one_group_are_small() {

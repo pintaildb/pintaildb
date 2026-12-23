@@ -502,6 +502,15 @@ impl Numbers for f64 {
     }
 }
 
+impl Numbers for i128 {
+    fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
+        let (mut low, mut high) = (*self as u64, (*self >> 64) as u64);
+        visit(&mut low);
+        visit(&mut high);
+        *self = (i128::from(high as i64) << 64) | i128::from(low);
+    }
+}
+
 impl Numbers for Dev {
     fn each(&mut self, visit: &mut impl FnMut(&mut u64)) {
         self.count.each(visit);
@@ -548,6 +557,7 @@ impl State {
             Self::RegrR2(a, b, c, d, e) => each!(a, b, c, d, e),
             Self::Moments(a, _) => each!(a),
             Self::KahanAvg(a, b, c) => each!(a, b, c),
+            Self::AvgDiscrete(a, b) => each!(a, b),
             _ => return false,
         }
         true
@@ -1271,11 +1281,11 @@ fn add_intervals(
     left: pintaildb_common::types::Interval,
     right: pintaildb_common::types::Interval,
 ) -> Result<pintaildb_common::types::Interval> {
-    let overflow = || Error::new(ErrorKind::OutOfRange, "Overflow in interval addition");
+    let overflow = |ty: &str| Error::new(ErrorKind::OutOfRange, format!("Overflow in addition of {ty}"));
     Ok(pintaildb_common::types::Interval::new(
-        left.months.checked_add(right.months).ok_or_else(overflow)?,
-        left.days.checked_add(right.days).ok_or_else(overflow)?,
-        left.micros.checked_add(right.micros).ok_or_else(overflow)?,
+        left.months.checked_add(right.months).ok_or_else(|| overflow("INT32"))?,
+        left.days.checked_add(right.days).ok_or_else(|| overflow("INT32"))?,
+        left.micros.checked_add(right.micros).ok_or_else(|| overflow("INT64"))?,
     ))
 }
 
@@ -1456,8 +1466,12 @@ pub(crate) fn folds(kind: Holistic) -> bool {
             | RegrSxy
             | RegrAvgX
             | RegrAvgY
+            | RegrCount
             | ApproxCountDistinct
             | ApproxQuantile
+            | AvgTimestamp
+            | AvgTimeTz
+            | AvgInterval
     )
 }
 
@@ -1532,6 +1546,11 @@ impl Folding {
         let layout = layout(self.kind, &[], ty).ok_or_else(failure)?;
         let state = write(&fold_more(self.kind, self.state.clone(), &self.rows)?, &layout)?;
         finalize(self.kind, &state, ty, &self.constants)
+    }
+
+    /// The state as an exported one, a value of `layout`, as [`from_rows`] gives it.
+    pub fn export(&self, layout: &LogicalType) -> Result<Value> {
+        write(&fold_more(self.kind, self.state.clone(), &self.rows)?, layout)
     }
 
     /// The state as a value, with what [`Self::from_value`] reads it back by.
@@ -1803,7 +1822,7 @@ pub fn finalize(kind: Holistic, value: &Value, result: &LogicalType, constants: 
         State::AvgDiscrete(count, sum) => {
             // `DiscreteAverageOperation::Finalize`: rounded
             let count = i128::from(count);
-            let (quotient, remainder) = (sum.div_euclid(count), sum.rem_euclid(count));
+            let (quotient, remainder) = (sum / count, sum % count);
             let average = quotient + i128::from(remainder > count / 2);
             let average = i64::try_from(average).map_err(|_| overflow())?;
             if kind == AvgTimeTz {

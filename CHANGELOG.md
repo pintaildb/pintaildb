@@ -33,6 +33,8 @@
 
 ### Fixes
 
+- `finalize(avg(x) EXPORT_STATE)` of times before 1970 gives what `avg(x)` gives. Before, it could be a microsecond less
+  ([#N](https://github.com/pintaildb/pintaildb/pull/N)).
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`: with GROUP BY
   they write to disk what does not fit, and one group too large for the limit gives an out-of-memory error. Before, they
   could take many times the limit. They also need much less memory and time without a limit

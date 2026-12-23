@@ -5989,12 +5989,22 @@ impl PhysicalAggregate {
     }
 
     /// What `rows` rows add to those that states of `state` have yet to fold.
-    fn folding_bytes(&self, state: &mut AggregateSinkState, rows: usize) -> usize {
+    fn folding_bytes(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) -> usize {
         let groups = state.states.first().map_or(1, StateList::len);
         let (mut row_bytes, mut group_bytes) = (0, 0);
-        for aggregate in self.aggregates.iter().filter(|a| !a.distinct && a.order_by.is_empty()) {
-            let input = aggregate.children.first().map(|child| &child.return_type);
-            if let Some((row, group)) = input.and_then(|input| aggregate.function.folding_bytes(input, groups)) {
+        for (aggregate, input) in self.aggregates.iter().zip(inputs) {
+            let vector = input
+                .input
+                .as_ref()
+                .filter(|_| !aggregate.distinct && aggregate.order_by.is_empty());
+            let Some(vector) = vector else {
+                continue;
+            };
+            let filtered = input.filtered.as_deref();
+            let taken = filtered.map_or(rows, <[usize]>::len).max(1);
+            let text = crate::function::aggregates::text_bytes(vector, filtered, rows) / taken;
+            let folding = aggregate.function.folding_bytes(vector.logical_type(), groups, text);
+            if let Some((row, group)) = folding {
                 row_bytes += row;
                 group_bytes += group;
             }
@@ -6022,7 +6032,8 @@ impl PhysicalAggregate {
             // each grouping set keeps the rows, counted with the first
             let sets = states.len();
             let state = &mut states[0];
-            state.bytes += sets * (self.bytes_of(&inputs.1, chunk.len()) + self.folding_bytes(state, chunk.len()));
+            state.bytes +=
+                sets * (self.bytes_of(&inputs.1, chunk.len()) + self.folding_bytes(state, &inputs.1, chunk.len()));
             // a scan's totals can't spill, but where it can give rows instead, the state is full once the limit
             // gives no more, and the scan gives the rows of the row groups it starts from then on, whose new groups
             // spill: only those of the row groups already started go past what the state was given
@@ -6038,7 +6049,8 @@ impl PhysicalAggregate {
         if self.spills_states() {
             let inputs = self.sink_inputs(chunk)?;
             self.sink_into(chunk, &inputs, states)?;
-            states[0].bytes += self.bytes_of(&inputs.1, chunk.len()) + self.folding_bytes(&mut states[0], chunk.len());
+            states[0].bytes +=
+                self.bytes_of(&inputs.1, chunk.len()) + self.folding_bytes(&mut states[0], &inputs.1, chunk.len());
             return self.charge_or_spill_states(&mut states[0], Some(target));
         }
         // the chunk, or the rows of it whose groups are known while the others spill: copied only for those
@@ -6093,7 +6105,7 @@ impl PhysicalAggregate {
         let inputs = self.sink_inputs(&known)?;
         self.sink_into(&known, &inputs, states)?;
         let state = &mut states[0];
-        state.bytes += self.bytes_of(&inputs.1, known.len()) + self.folding_bytes(state, known.len());
+        state.bytes += self.bytes_of(&inputs.1, known.len()) + self.folding_bytes(state, &inputs.1, known.len());
         if !state.full {
             self.charge_states(state, true)?;
         } else if self.keeps_values() {
@@ -6106,12 +6118,19 @@ impl PhysicalAggregate {
     /// [`Self::charge_states`] of an aggregate that [`Self::spills_states`], which it does to `target` when the limit
     /// gives no more.
     fn charge_or_spill_states(&self, state: &mut AggregateSinkState, target: Option<&SpillTarget>) -> Result<()> {
-        // a few rows a file, over and over, would take far longer than the memory is worth
-        self.charge_states(state, target.is_some() && state.bytes >= MIN_SPILLED_STATES)?;
-        match target {
-            Some(target) if state.full => self.spill_states(state, target),
-            _ => Ok(()),
+        let Some(target) = target else {
+            return self.charge_states(state, false);
+        };
+        if state.bytes >= MIN_SPILLED_STATES {
+            self.charge_states(state, true)?;
+        } else if self.charge_states(state, false).is_err() {
+            // a few rows a file, over and over, take far longer than the memory is worth, but the query goes on
+            state.full = true;
         }
+        if state.full {
+            self.spill_states(state, target)?;
+        }
+        Ok(())
     }
 
     /// What the groups of `state` grew by is taken from the limit. When the aggregate may spill and gets a no, the
