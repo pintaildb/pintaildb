@@ -133,6 +133,47 @@ fn one_group_past_the_memory_limit_fails() {
     }
 }
 
+/// A query that ends while its aggregate spills, on an error or because it is interrupted, leaves no file and gives its
+/// memory back.
+#[test]
+fn a_query_that_ends_while_it_spills_leaves_nothing() {
+    let mut db = Spilling::new("ends");
+    let directory = db.directory.clone();
+    let c = &mut db.connection;
+    run(c, "SET memory_limit = '30MB'");
+    let check = |c: &mut Connection, end: &str| {
+        let files: Vec<_> = std::fs::read_dir(&directory).into_iter().flatten().flatten().collect();
+        assert!(files.is_empty(), "{end}: {files:?}");
+        let held =
+            "SELECT memory_usage_bytes, temporary_storage_bytes FROM pintaildb_memory() WHERE tag = 'HASH_TABLE'";
+        assert_eq!(one(c, held), ["0", "0"], "{end}");
+    };
+    let query = "SELECT count(m) FROM (SELECT median(i / 3.0) AS m FROM range(20000000) r(i) GROUP BY i % 100000)";
+    run(c, "SET max_temp_directory_size = '20MB'");
+    let error = c.query(query).expect_err("no room in the directory").to_string();
+    assert!(error.contains("max_temp_directory_size"), "{error}");
+    check(c, "an error");
+    run(c, "RESET max_temp_directory_size");
+    let handle = c.interrupt_handle();
+    let watched = directory.clone();
+    let interrupt = std::thread::spawn(move || {
+        // once it has written files, or after a while in any case
+        for _ in 0..3000 {
+            let files = std::fs::read_dir(&watched).map_or(0, |files| files.count());
+            if files > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        handle.interrupt();
+    });
+    let error = c.query(query).expect_err("interrupted").to_string();
+    interrupt.join().unwrap();
+    assert!(error.contains("Interrupt"), "{error}");
+    check(c, "an interrupt");
+    assert_eq!(one(c, "SELECT median(i) FROM range(1001) r(i)"), ["500.0"]);
+}
+
 /// Values at the edges of what is kept typed: no values, NULLs alone, empty texts, separators per row.
 #[test]
 fn kept_values_give_their_results() {

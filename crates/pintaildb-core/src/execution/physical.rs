@@ -6301,6 +6301,7 @@ impl PhysicalAggregate {
         let mut spilled = SpilledStates::default();
         let marker = all_types.len() - 1;
         for (partition, groups) in by_partition.iter().enumerate() {
+            super::interrupt::check()?;
             let mut rows: Vec<u32> = Vec::new();
             let mut parts: Vec<Vec<Option<Vec<u8>>>> = vec![Vec::new(); states.len()];
             let mut bytes = 0;
