@@ -4961,8 +4961,9 @@ const MIN_MERGE_TASK_GROUPS: usize = 8192;
 const AGGREGATE_PARTITIONS: usize = 64;
 
 /// States of fewer bytes are kept rather than written to the files of so many partitions
-/// ([`PhysicalAggregate::spill_states`]), if the limit has any room for them.
-const MIN_SPILLED_STATES: usize = 1 << 20;
+/// ([`PhysicalAggregate::spill_states`]), if the limit has any room for them: the first under a tight memory limit, the
+/// second under one that has room for as much of each thread.
+const MIN_SPILLED_STATES: (usize, usize) = (1 << 20, 4 << 20);
 
 /// The most bytes the state of a thread takes of the memory limit before it needs them.
 const RESERVE_AHEAD: usize = 1 << 20;
@@ -5635,15 +5636,16 @@ struct FoldingRows {
 
 impl FoldingRows {
     /// What they take more once `rows` came, of `row_bytes` each, into a state that has `groups` now, of no more than
-    /// `group_bytes` each.
-    fn add(&mut self, rows: usize, row_bytes: usize, groups: usize, group_bytes: usize) -> usize {
+    /// `group_bytes` each, and `state_bytes` besides from its first row on.
+    fn add(&mut self, rows: usize, row_bytes: usize, groups: usize, group_bytes: usize, state_bytes: usize) -> usize {
         if groups < self.groups {
             // the state gave its groups away
             *self = Self::default();
         }
         self.groups = groups;
         self.rows += rows;
-        let bytes = (self.rows * row_bytes).min(groups * group_bytes).max(self.bytes);
+        let bytes = (self.rows * row_bytes).min(groups * group_bytes) + groups.min(self.rows) * state_bytes;
+        let bytes = bytes.max(self.bytes);
         bytes - std::mem::replace(&mut self.bytes, bytes)
     }
 }
@@ -6046,7 +6048,7 @@ impl PhysicalAggregate {
     fn folding_bytes(&self, state: &mut AggregateSinkState, inputs: &[AggregateInput], rows: usize) -> usize {
         self.recount_condensed(state, inputs, rows);
         let groups = state.states.first().map_or(1, StateList::len);
-        let (mut row_bytes, mut group_bytes) = (0, 0);
+        let (mut row_bytes, mut group_bytes, mut state_bytes) = (0, 0, 0);
         for (aggregate, input) in self.aggregates.iter().zip(inputs) {
             let vector = input
                 .input
@@ -6059,14 +6061,15 @@ impl PhysicalAggregate {
             let taken = filtered.map_or(rows, <[usize]>::len).max(1);
             let text = crate::function::aggregates::text_bytes(vector, filtered, rows) / taken;
             let folding = aggregate.function.folding_bytes(vector.logical_type(), groups, text);
-            if let Some((row, group)) = folding {
+            if let Some((row, group, state)) = folding {
                 row_bytes += row;
                 group_bytes += group;
+                state_bytes += state;
             }
         }
         match row_bytes {
             0 => 0,
-            _ => state.folding.add(rows, row_bytes, groups, group_bytes),
+            _ => state.folding.add(rows, row_bytes, groups, group_bytes, state_bytes),
         }
     }
 
@@ -6176,7 +6179,8 @@ impl PhysicalAggregate {
         let Some(target) = target else {
             return self.charge_states(state, false);
         };
-        if state.bytes >= MIN_SPILLED_STATES {
+        let (least, most) = MIN_SPILLED_STATES;
+        if state.bytes >= (temporary::current().limit() / 256).clamp(least, most) {
             self.charge_states(state, true)?;
         } else if self.charge_states(state, false).is_err() {
             // a few rows a file, over and over, take far longer than the memory is worth, but the query goes on

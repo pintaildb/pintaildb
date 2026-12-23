@@ -11,6 +11,7 @@ use super::holistic::Holistic;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::{Error, ErrorKind, Result};
+use std::sync::Arc;
 
 fn failure() -> Error {
     Error::new(ErrorKind::InvalidInput, "Invalid aggregate state")
@@ -1360,6 +1361,31 @@ fn encode_quantile_input(value: &Value) -> Option<f64> {
     }
 }
 
+/// [`encode_quantile_input`] of the first `count` rows of `input`, which must be flat; anything for a NULL.
+pub(super) fn quantile_inputs(input: &pintaildb_common::vector::Vector, count: usize) -> Vec<f64> {
+    use pintaildb_common::types::PhysicalType as P;
+    macro_rules! numbers {
+        ($ty:ty) => {
+            input.data::<$ty>()[..count].iter().map(|&v| v as f64).collect()
+        };
+    }
+    match input.physical_type() {
+        _ if input.logical_type().id() == LogicalTypeId::TimeTz => (0..count)
+            .map(|row| encode_quantile_input(&input.get_value(row)).unwrap_or(f64::NAN))
+            .collect(),
+        P::Int8 => numbers!(i8),
+        P::Int16 => numbers!(i16),
+        P::Int32 => numbers!(i32),
+        P::Int64 => numbers!(i64),
+        P::Int128 => numbers!(i128),
+        P::Float => numbers!(f32),
+        P::Double => numbers!(f64),
+        _ => (0..count)
+            .map(|row| encode_quantile_input(&input.get_value(row)).unwrap_or(f64::NAN))
+            .collect(),
+    }
+}
+
 /// `ApproxQuantileCoding::Decode`: the double the digest gives, as a value of `ty`, clamped to what the type holds
 /// since the result is approximate.
 fn decode_quantile_output(source: f64, ty: &LogicalType) -> Result<Value> {
@@ -1485,6 +1511,9 @@ pub(crate) fn fold_rows(kind: Holistic, groups: usize) -> usize {
     }
 }
 
+/// What the digest of an `approx_quantile` takes at most, its buffers grown to twice what they hold.
+pub(crate) const DIGEST_BYTES: usize = 2 * 1200 * std::mem::size_of::<super::tdigest::Centroid>();
+
 /// The state of an aggregate that [`folds`] once it had many rows: those before folded, and the last ones as they are.
 /// Folded in their order, they give the state they give when folded all at once, to the last bit.
 #[derive(Debug, Clone)]
@@ -1492,7 +1521,7 @@ pub struct Folding {
     kind: Holistic,
     state: State,
     /// what the arguments after the first are, which the rows carry (approx_quantile's fractions)
-    constants: Vec<Option<Value>>,
+    constants: Arc<Vec<Option<Value>>>,
     rows: Vec<Value>,
 }
 
@@ -1507,12 +1536,77 @@ impl Folding {
         Ok(Self {
             kind,
             state: fold(kind, &rows)?,
+            constants: Arc::new(constants),
+            rows: Vec::new(),
+        })
+    }
+
+    /// The state of an `approx_quantile` before its first value, bound to `constants`, which takes values by
+    /// [`Self::push_number`].
+    pub fn digest(constants: Arc<Vec<Option<Value>>>) -> Self {
+        Self {
+            kind: Holistic::ApproxQuantile,
+            state: empty(Holistic::ApproxQuantile),
+            constants,
+            rows: Vec::new(),
+        }
+    }
+
+    /// `ApproxQuantileOperation::Operation`: adds a value that is finite as a double.
+    pub fn push_number(&mut self, value: f64) {
+        if let State::Digest(count, digest, _) = &mut self.state
+            && value.is_finite()
+        {
+            digest.add_value(value);
+            *count += 1;
+        }
+    }
+
+    /// The state of a digest or sketch as bytes, for [`Self::from_sketch_bytes`]; `None` for the others.
+    pub fn sketch_bytes(&self) -> Option<Vec<u8>> {
+        match &self.state {
+            _ if !self.rows.is_empty() => None,
+            State::Digest(count, digest, None) => {
+                let mut bytes = count.to_le_bytes().to_vec();
+                bytes.extend(digest.clone().write_bytes());
+                Some(bytes)
+            }
+            State::Sketch(sketch) => Some(sketch.registers.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn from_sketch_bytes(kind: Holistic, bytes: &[u8], constants: Arc<Vec<Option<Value>>>) -> Result<Self> {
+        let state = match empty(kind) {
+            State::Digest(..) => {
+                let (count, digest) = bytes.split_first_chunk::<8>().ok_or_else(failure)?;
+                let digest = super::tdigest::TDigest::from_bytes(DIGEST_COMPRESSION, digest).ok_or_else(failure)?;
+                State::Digest(u64::from_le_bytes(*count), digest, None)
+            }
+            State::Sketch(sketch) if sketch.registers.len() == bytes.len() => {
+                State::Sketch(super::hyperloglog::HyperLogLog {
+                    registers: bytes.to_vec(),
+                })
+            }
+            _ => return Err(failure()),
+        };
+        Ok(Self {
+            kind,
+            state,
             constants,
             rows: Vec::new(),
         })
     }
 
+    /// What the arguments were bound to, which the first row gave.
+    pub fn constants(&self) -> &Arc<Vec<Option<Value>>> {
+        &self.constants
+    }
+
     fn fold(&mut self) -> Result<()> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
         let state = std::mem::replace(&mut self.state, State::RegrCount(0));
         self.state = fold_more(self.kind, state, &self.rows)?;
         self.rows.clear();
@@ -1538,11 +1632,21 @@ impl Folding {
     pub fn combine(&mut self, mut other: Self) -> Result<()> {
         self.fold()?;
         other.fold()?;
-        self.state = combine_states(self.kind, self.state.clone(), other.state, &[])?;
+        let state = std::mem::replace(&mut self.state, State::RegrCount(0));
+        self.state = combine_states(self.kind, state, other.state, &[])?;
         Ok(())
     }
 
     pub fn finish(&self, ty: &LogicalType) -> Result<Value> {
+        if let (State::Digest(count, digest, None), []) = (&self.state, self.rows.as_slice()) {
+            // as it would be read back from an exported state
+            let mut digest = digest.clone();
+            digest.compress();
+            let (min, max) = (digest.min(), digest.max());
+            let centroids = digest.processed().to_vec();
+            let digest = super::tdigest::TDigest::from_parts(DIGEST_COMPRESSION, min, max, centroids);
+            return finalize_state(self.kind, State::Digest(*count, digest, None), ty, &self.constants);
+        }
         let layout = layout(self.kind, &[], ty).ok_or_else(failure)?;
         let state = write(&fold_more(self.kind, self.state.clone(), &self.rows)?, &layout)?;
         finalize(self.kind, &state, ty, &self.constants)
@@ -1588,7 +1692,7 @@ impl Folding {
         Ok(Self {
             kind,
             state,
-            constants: Vec::new(),
+            constants: Arc::default(),
             rows: Vec::new(),
         })
     }
@@ -1598,7 +1702,7 @@ impl Folding {
         Ok(Self {
             kind,
             state: read(kind, state)?,
-            constants: constants.iter().map(|constant| Some(constant.clone())).collect(),
+            constants: Arc::new(constants.iter().map(|constant| Some(constant.clone())).collect()),
             rows: Vec::new(),
         })
     }
@@ -1755,9 +1859,13 @@ fn combine_states(kind: Holistic, mut target: State, source: State, constants: &
 /// `Finalize`: the result of the aggregate from a state of its layout; `constants` are what its arguments were bound
 /// to (a quantile's fraction).
 pub fn finalize(kind: Holistic, value: &Value, result: &LogicalType, constants: &[Option<Value>]) -> Result<Value> {
+    finalize_state(kind, read(kind, value)?, result, constants)
+}
+
+fn finalize_state(kind: Holistic, state: State, result: &LogicalType, constants: &[Option<Value>]) -> Result<Value> {
     use Holistic::*;
     let null = || Value::null(result.clone());
-    Ok(match read(kind, value)? {
+    Ok(match state {
         State::Sketch(sketch) => Value::bigint(sketch.count()),
         // `ApproxQuantileScalarOperation::Finalize` and `ApproxQuantileListOperation::Finalize`
         State::Digest(0, ..) => null(),

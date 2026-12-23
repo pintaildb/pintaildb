@@ -44,7 +44,7 @@
 - `median`, the quantiles, `mad`, `string_agg`, `list` and aggregates with ORDER BY keep to `memory_limit`, where they
   could take many times the limit: with GROUP BY they write to disk what does not fit. They also need much less memory and
   time without a limit ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
-- `count_if` and `approx_top_k` no longer keep every row in memory, and are faster
+- `count_if`, `approx_top_k` and `approx_quantile` no longer keep their rows in memory, and are faster
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).
 - The out-of-memory error says what to do about it: raise `memory_limit` or use fewer `threads`
   ([#42](https://github.com/pintaildb/pintaildb/pull/42)).

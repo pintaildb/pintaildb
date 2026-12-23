@@ -5557,20 +5557,30 @@ impl AggregateFunction {
         self.kept_form(input).is_some()
     }
 
-    /// What a row of an `input` of this type takes until its state folds it, and what the state of one of `groups` groups
-    /// takes at most, with the rows it has yet to fold. None for the aggregates that fold none.
+    /// What a row of an `input` of this type takes until its state folds it, what the state of one of `groups` groups
+    /// takes at most, with the rows it has yet to fold, and what it takes from its first row on. None for the aggregates that fold none.
     /// A text of the input (a BIT, say) takes `text` bytes besides.
-    pub fn folding_bytes(&self, input: &LogicalType, groups: usize, text: usize) -> Option<(usize, usize)> {
+    pub fn folding_bytes(&self, input: &LogicalType, groups: usize, text: usize) -> Option<(usize, usize, usize)> {
         let (Some(KeptForm::Folded), AggregateKind::Holistic(kind)) = (self.kept_form(input), self.kind) else {
             return None;
         };
+        if kind == Holistic::ApproxQuantile && self.export.is_none() {
+            // (the values go into the digest as they come)
+            let state = std::mem::size_of::<super::holistic_states::Folding>() + 32;
+            let row = 2 * std::mem::size_of::<super::tdigest::Centroid>();
+            return Some((row, super::holistic_states::DIGEST_BYTES, state));
+        }
         let values = match input.id() {
             LogicalTypeId::Struct => 1 + input.struct_children().len(),
             _ => 1,
         };
         let row = values * std::mem::size_of::<Value>() + text;
         let state = std::mem::size_of::<super::holistic_states::Folding>() + 16 + if reduces(kind) { text } else { 0 };
-        Some((row, state + (super::holistic_states::fold_rows(kind, groups) - 1) * row))
+        Some((
+            row,
+            state + (super::holistic_states::fold_rows(kind, groups) - 1) * row,
+            0,
+        ))
     }
 
     /// Whether its states keep each value once rather than once per row, so that they take less than
@@ -5802,12 +5812,17 @@ fn write_lists(states: &mut [AggregateState], column: &mut Vector) -> Result<()>
     Ok(())
 }
 
+/// What the arguments of an aggregate were bound to, `None` for those that are not constants.
+type Constants = Arc<Vec<Option<Value>>>;
+
 /// The states of an aggregate on their way to spill files and back: what states have in common, the arguments of a
 /// quantile, is made and read once for as long as it stays the same.
 #[derive(Debug, Default)]
 pub struct SpilledStates {
     written: Option<(Arc<QuantileArguments>, Vec<u8>)>,
     read: Option<(Vec<u8>, Arc<QuantileArguments>)>,
+    /// the same of what the arguments of a digest were bound to, read or written last
+    constants: Option<(Constants, Vec<u8>)>,
 }
 
 impl SpilledStates {
@@ -5853,6 +5868,31 @@ impl SpilledStates {
             S::Deviation(dev) => {
                 out.push(4);
                 out.extend(dev.to_bytes());
+                return Ok((out, None));
+            }
+            S::Folding(folding) if let Some(bytes) = folding.sketch_bytes() => {
+                out.push(13);
+                let constants = folding.constants();
+                if self
+                    .constants
+                    .as_ref()
+                    .is_none_or(|(written, _)| !Arc::ptr_eq(written, constants) && written != constants)
+                {
+                    let values = constants
+                        .iter()
+                        .map(|value| value.clone().unwrap_or_else(Value::sql_null));
+                    let fields = values
+                        .enumerate()
+                        .map(|(at, value)| (format!("a{at}"), value))
+                        .collect();
+                    let bytes =
+                        BinarySerializer::serialize(&Value::struct_value(fields), SerializationOptions::default());
+                    self.constants = Some((constants.clone(), bytes));
+                }
+                let constants = self.constants.as_ref().map_or(&[][..], |(_, bytes)| bytes);
+                out.extend_from_slice(&(constants.len() as u64).to_le_bytes());
+                out.extend_from_slice(constants);
+                out.extend(bytes);
                 return Ok((out, None));
             }
             S::Folding(folding) => {
@@ -5944,6 +5984,25 @@ impl SpilledStates {
                     5 => Folding::from_value(kind, &value(bytes)?)?,
                     _ => Folding::from_bytes(kind, bytes)?,
                 }))
+            }
+            13 => {
+                let AggregateKind::Holistic(kind) = kind else {
+                    return Err(state_failure());
+                };
+                let (len, rest) = bytes.split_first_chunk::<8>().ok_or_else(state_failure)?;
+                let (constants, sketch) = rest
+                    .split_at_checked(u64::from_le_bytes(*len) as usize)
+                    .ok_or_else(state_failure)?;
+                if self.constants.as_ref().is_none_or(|(_, read)| read != constants) {
+                    let values = fields(value(constants)?)?.into_iter().map(Some).collect();
+                    self.constants = Some((Arc::new(values), constants.to_vec()));
+                }
+                let constants = self
+                    .constants
+                    .as_ref()
+                    .map_or_else(Arc::default, |(values, _)| values.clone());
+                let folding = super::holistic_states::Folding::from_sketch_bytes(kind, sketch, constants)?;
+                S::Folding(Box::new(folding))
             }
             12 => S::Counted(Box::new(CountedValues::from_value(&value(bytes)?)?)),
             6 => S::Exported(Box::new(value(bytes)?)),
@@ -6998,6 +7057,34 @@ impl AggregateFunction {
             Holistic(_) | List if self.keep_rows(input, count, rows, states)? => {}
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) if self.update_best_rows(input, count, rows, states)? => {}
+            Holistic(super::holistic::Holistic::ApproxQuantile) if self.export.is_none() => {
+                let arguments = packed_arguments(input, count);
+                let [values, fractions] = arguments.as_slice() else {
+                    return Err(state_failure());
+                };
+                let mut values = values.clone();
+                values.flatten(count);
+                let numbers = super::holistic_states::quantile_inputs(&values, count);
+                let valid = values.to_unified(count);
+                // (the fractions are bound to a constant)
+                let mut constants = None;
+                for &(row, group) in rows {
+                    if !valid.is_valid(row) {
+                        continue;
+                    }
+                    let state = &mut states[group];
+                    if let AggregateState::Rows(_) = state {
+                        let constants =
+                            constants.get_or_insert_with(|| Arc::new(vec![None, Some(fractions.get_value(row))]));
+                        let digest = super::holistic_states::Folding::digest(constants.clone());
+                        *state = AggregateState::Folding(Box::new(digest));
+                    }
+                    let AggregateState::Folding(digest) = state else {
+                        return Err(state_failure());
+                    };
+                    digest.push_number(numbers[row]);
+                }
+            }
             Holistic(super::holistic::Holistic::ApproxTopK) if self.export.is_none() => {
                 let arguments = packed_arguments(input, count);
                 let [values, top] = arguments.as_slice() else {
