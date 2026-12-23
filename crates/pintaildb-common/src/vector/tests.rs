@@ -399,6 +399,22 @@ fn short_strings_are_written_inlined_or_into_the_buffer() {
     assert!(!format.is_valid(lengths.len()));
 }
 
+/// Strings of one length, over several chunks of the string buffer, with NULLs between them.
+#[test]
+fn strings_of_one_length_are_written() {
+    let text = |row: usize| -> [u8; 36] { std::array::from_fn(|i| b'a' + ((row + i) % 26) as u8) };
+    let mut v = Vector::new(LogicalType::VARCHAR, 1000);
+    v.prepare_flat(1000);
+    v.write_fixed_strs(1000, |row| (row % 7 != 3).then(|| text(row)));
+    let format = v.to_unified(1000);
+    for row in 0..1000 {
+        assert_eq!(format.is_valid(row), row % 7 != 3);
+        if format.is_valid(row) {
+            assert_eq!(format.str_at(row), text(row));
+        }
+    }
+}
+
 /// Strings in bytes another owner holds, kept alive by the vector and by what shares it, short and long ones.
 #[test]
 fn shared_string_bytes_outlive_their_first_owner() {

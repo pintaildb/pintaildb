@@ -907,6 +907,27 @@ impl Vector {
         }
     }
 
+    /// [`Self::write_strs`] of strings that all have `N` bytes, more than an inlined string has: `produce` gives them, or
+    /// `None` for a NULL.
+    pub fn write_fixed_strs<const N: usize>(&mut self, rows: usize, mut produce: impl FnMut(usize) -> Option<[u8; N]>) {
+        let buffer = self.string_buffer();
+        let mut nulls = Vec::new();
+        {
+            let mut buffer = buffer.writer();
+            // SAFETY: every string written lives in `buffer`, this vector's own string buffer.
+            let strings = unsafe { self.string_data_mut() };
+            for (row, slot) in strings[..rows].iter_mut().enumerate() {
+                match produce(row) {
+                    Some(bytes) => *slot = buffer.add_array(bytes),
+                    None => nulls.push(row),
+                }
+            }
+        }
+        for row in nulls {
+            self.set_null(row, true);
+        }
+    }
+
     /// [`Self::write_strs`] of the string of each row of `left` with that of `right` after it, NULL where either is.
     pub fn write_concat(&mut self, rows: usize, left: &UnifiedFormat, right: &UnifiedFormat) {
         let buffer = self.string_buffer();
