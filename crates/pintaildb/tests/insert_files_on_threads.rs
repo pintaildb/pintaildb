@@ -40,67 +40,67 @@ const TABLES: &str = "
     CREATE TABLE key_t (i BIGINT PRIMARY KEY, s VARCHAR NOT NULL, few VARCHAR);
     INSERT INTO key_t SELECT -1 - r, 'before', NULL FROM range(1000) t(r);";
 
-#[test]
-fn rows_are_those_of_one_thread() {
-    let directory = directory("rows");
-    let source = |name: &str| directory.join(name).display().to_string();
-    let (parquet, small, csv) = (source("large.parquet"), source("small.parquet"), source("rows.csv"));
+/// `statement`, with `{t}` for the table and `{file}` for a file written with `options`, on one thread and on eight.
+fn same_rows_as_one_thread(name: &str, options: &str, statement: &str) {
+    let directory = directory(name);
+    let file = directory.join("source").display().to_string();
     let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
-    let rows = |to: usize| {
-        format!(
-            "SELECT i, 'text number ' || i AS s, CASE WHEN i % 5 <> 0 THEN 'few ' || (i % 7) END AS few \
-             FROM range({to}) r(i)"
-        )
-    };
-    run(
-        &mut connection,
-        &format!("COPY ({}) TO '{parquet}' (FORMAT parquet)", rows(ROWS)),
-    );
     run(
         &mut connection,
         &format!(
-            "COPY ({}) TO '{small}' (FORMAT parquet, ROW_GROUP_SIZE 30000)",
-            rows(ROWS)
+            "COPY (SELECT i, 'text number ' || i AS s, CASE WHEN i % 5 <> 0 THEN 'few ' || (i % 7) END AS few \
+             FROM range({ROWS}) r(i)) TO '{file}' ({options})"
         ),
     );
-    run(
-        &mut connection,
-        &format!("COPY ({}) TO '{csv}' (FORMAT csv, HEADER)", rows(ROWS)),
-    );
-    let statements = [
-        ("large", format!("INSERT INTO {{t}} SELECT * FROM '{parquet}'")),
-        ("small", format!("COPY {{t}} FROM '{small}' (FORMAT parquet)")),
-        ("csv", format!("COPY {{t}} FROM '{csv}' (FORMAT csv, HEADER)")),
-        (
-            "filtered",
-            format!("INSERT INTO {{t}} SELECT * FROM '{small}' WHERE i % 11 <> 3"),
-        ),
-        (
-            "ordered",
-            format!("INSERT INTO {{t}} SELECT * FROM '{small}' ORDER BY few, i DESC"),
-        ),
-    ];
-    for (name, statement) in &statements {
-        let mut found = Vec::new();
-        for threads in [1, 8] {
-            let path = directory.join(format!("{name}-{threads}.db"));
-            let mut connection = Database::open(&path, false).unwrap().connect().unwrap();
-            run(&mut connection, &format!("SET threads = {threads}"));
-            run(&mut connection, TABLES);
-            for table in ["empty_t", "rows_t", "key_t"] {
-                run(&mut connection, &statement.replace("{t}", table));
-            }
-            drop(connection);
-            let mut connection = Database::open(&path, false).unwrap().connect().unwrap();
-            found.push(["empty_t", "rows_t", "key_t"].map(|table| count_and_order(&mut connection, table)));
-            // the index finds the rows
-            let sql = "SELECT count(*) || ' ' || min(s) FROM key_t WHERE i = 654321";
-            assert_eq!(value(&mut connection, sql), "1 text number 654321", "{name}");
-            std::fs::remove_file(&path).unwrap();
+    let tables = ["empty_t", "rows_t", "key_t"];
+    let found = [1, 8].map(|threads| {
+        let path = directory.join(format!("{threads}.db"));
+        let mut connection = Database::open(&path, false).unwrap().connect().unwrap();
+        run(&mut connection, &format!("SET threads = {threads}"));
+        run(&mut connection, TABLES);
+        for table in tables {
+            let sql = statement.replace("{t}", table).replace("{file}", &file);
+            run(&mut connection, &sql);
         }
-        assert_eq!(found[0], found[1], "{name}");
-    }
+        drop(connection);
+        let mut connection = Database::open(&path, false).unwrap().connect().unwrap();
+        // the index finds the rows
+        let sql = "SELECT count(*) || ' ' || min(s) FROM key_t WHERE i = 654321";
+        assert_eq!(value(&mut connection, sql), "1 text number 654321");
+        tables.map(|table| count_and_order(&mut connection, table))
+    });
+    assert_eq!(found[0], found[1]);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn rows_of_full_row_groups() {
+    let sql = "INSERT INTO {t} SELECT * FROM read_parquet('{file}')";
+    same_rows_as_one_thread("large", "FORMAT parquet", sql);
+}
+
+#[test]
+fn rows_of_small_row_groups() {
+    let sql = "COPY {t} FROM '{file}' (FORMAT parquet)";
+    same_rows_as_one_thread("small", "FORMAT parquet, ROW_GROUP_SIZE 30000", sql);
+}
+
+#[test]
+fn rows_of_a_csv_file() {
+    let sql = "COPY {t} FROM '{file}' (FORMAT csv, HEADER)";
+    same_rows_as_one_thread("csv", "FORMAT csv, HEADER", sql);
+}
+
+#[test]
+fn rows_of_a_filter() {
+    let sql = "INSERT INTO {t} SELECT * FROM read_parquet('{file}') WHERE i % 11 <> 3";
+    same_rows_as_one_thread("filtered", "FORMAT parquet, ROW_GROUP_SIZE 30000", sql);
+}
+
+#[test]
+fn rows_in_an_order() {
+    let sql = "INSERT INTO {t} SELECT * FROM read_parquet('{file}') ORDER BY few, i DESC";
+    same_rows_as_one_thread("ordered", "FORMAT parquet, ROW_GROUP_SIZE 30000", sql);
 }
 
 /// A row in the middle that cannot be inserted, and interrupts: the table keeps the rows it had, and the file no blocks.
@@ -128,7 +128,7 @@ fn a_failed_insert_leaves_the_rows_from_before_it() {
         let used = value(connection, "SELECT used_blocks FROM pragma_database_size()");
         used.parse().unwrap()
     };
-    let at_first = used(&mut connection);
+    let mut at_first = None;
     let failing = [
         ("empty_t", "number::BIGINT, s, NULL", "Conversion"),
         ("rows_t", "number::BIGINT, s, NULL", "Conversion"),
@@ -139,6 +139,9 @@ fn a_failed_insert_leaves_the_rows_from_before_it() {
         let sql = format!("INSERT INTO {table} SELECT {columns} FROM '{parquet}'");
         let error = connection.query(&sql).expect_err(&sql).to_string();
         assert!(error.contains(expected), "{sql}: {error}");
+        // the first blocks that are free again take a block for the list of them, which stays
+        let used = used(&mut connection);
+        assert_eq!(used, *at_first.get_or_insert(used), "blocks of {sql}");
     }
     let insert = format!("INSERT INTO rows_t SELECT i, s, missing FROM '{parquet}'");
     for milliseconds in [1, 20, 60, 150] {
@@ -165,7 +168,11 @@ fn a_failed_insert_leaves_the_rows_from_before_it() {
     for (table, rows) in [("empty_t", "0"), ("rows_t", "1000"), ("key_t", "1000")] {
         assert_eq!(value(&mut connection, &format!("SELECT count(*) FROM {table}")), rows);
     }
-    assert_eq!(used(&mut connection), at_first, "blocks of rows that were not inserted");
+    assert_eq!(
+        Some(used(&mut connection)),
+        at_first,
+        "blocks of rows that were not inserted"
+    );
     run(&mut connection, &insert);
     let sql = "SELECT count(*) || ' ' || max(i) FROM rows_t";
     let all = format!("{} {}", 2 * ROWS + 1000, 2 * ROWS - 1);
