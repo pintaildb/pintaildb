@@ -251,6 +251,10 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn batch_done_local(&self, _local: &mut LocalSinkState, _batch: usize) -> Result<()> {
         Ok(())
     }
+    /// How many of the `threads` of a query sink at once, for a sink that keeps the rows of each for a while.
+    fn sink_threads(&self, threads: usize) -> usize {
+        threads
+    }
     /// Whether the thread of `local` should stop at the end of its morsel, until [`Self::wait_resume`] returns: a
     /// sink that can't take more rows for now (an exchange that holds too many). Clears the request.
     fn pause_local(&self, _local: &mut LocalSinkState) -> bool {
@@ -10871,19 +10875,24 @@ impl InsertBatches {
         append: &dyn Fn(&DataChunk) -> Result<()>,
     ) -> Result<()> {
         let most = most_held(table);
-        let to_file = table.written_to_file();
-        self.finish(batch, chunks, &|chunk| {
-            if table.row_bytes_in_memory() > most {
-                write_claimed(table, 1)?;
-                table.wait_for_room(most)?;
-            }
-            append(chunk)
-        })?;
-        if to_file {
+        // the threads that read help to encode; where few of them read, encoding takes threads of its own
+        let threads = temporary::current().threads();
+        let encoding = if readers(table, threads) < threads { threads } else { 1 };
+        let make_room = || {
+            write_claimed(table, encoding)?;
+            table.wait_for_room(most)
+        };
+        self.finish(
+            batch,
+            chunks,
+            append,
+            &|| table.row_bytes_in_memory() <= most,
+            &make_room,
+        )?;
+        if table.written_to_file() {
             self.count(table);
         }
-        write_claimed(table, 1)?;
-        table.wait_for_room(most)
+        make_room()
     }
 
     /// Counts the rows of `table` in memory, for the other operators and queries to see.
@@ -10903,18 +10912,32 @@ impl InsertBatches {
     /// Morsel `batch` of a thread that finished it, and with it those that are next, appended in order by `append`,
     /// each chunk of them. The rows wait for another thread that appends now where many wait already, and are left to
     /// it otherwise.
-    fn finish(&self, batch: usize, chunks: Vec<DataChunk>, append: &dyn Fn(&DataChunk) -> Result<()>) -> Result<()> {
+    fn finish(
+        &self,
+        batch: usize,
+        chunks: Vec<DataChunk>,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+        has_room: &dyn Fn() -> bool,
+        make_room: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let waiting = {
             let mut waiting = self.waiting.lock();
             waiting.1.insert(batch, chunks);
             waiting.1.len()
         };
-        self.append_waiting(waiting > WAITING_BATCHES, append)
+        self.append_waiting(waiting > WAITING_BATCHES, append, has_room, make_room)
     }
 
     /// The morsels that are next, appended in order; `wait` for another thread that appends them now, or leave
-    /// them to it.
-    fn append_waiting(&self, wait: bool, append: &dyn Fn(&DataChunk) -> Result<()>) -> Result<()> {
+    /// them to it. After a morsel that leaves no room, `make_room` comes before the next one, with nothing locked, so
+    /// that the threads that come meanwhile help to encode rather than wait for the lock.
+    fn append_waiting(
+        &self,
+        wait: bool,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+        has_room: &dyn Fn() -> bool,
+        make_room: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         loop {
             let appending = if wait {
                 self.appending.lock()
@@ -10924,7 +10947,7 @@ impl InsertBatches {
                     None => return Ok(()),
                 }
             };
-            loop {
+            let full = loop {
                 let chunks = {
                     let mut waiting = self.waiting.lock();
                     let next = waiting.0;
@@ -10933,14 +10956,20 @@ impl InsertBatches {
                             waiting.0 += 1;
                             chunks
                         }
-                        None => break,
+                        None => break false,
                     }
                 };
                 for chunk in &chunks {
                     append(chunk)?;
                 }
-            }
+                if !has_room() {
+                    break true;
+                }
+            };
             drop(appending);
+            if full {
+                make_room()?;
+            }
             // the next may have come while this thread appended, and its thread left it to this one
             let waiting = self.waiting.lock();
             if !waiting.1.contains_key(&waiting.0) {
@@ -10977,6 +11006,13 @@ fn most_held(table: &TableCatalogEntry) -> usize {
         .saturating_mul(table.row_bytes())
         .min(memory.limit() / 4)
         .min(MAX_BUFFERED_BYTES / 2)
+}
+
+/// How many of `threads` read rows to save in `table`: each holds a row group of its own while it reads, all of them an
+/// eighth of `memory_limit` at most, but two threads always read.
+fn readers(table: &TableCatalogEntry, threads: usize) -> usize {
+    let group = (table.row_group_size() * table.row_bytes()).max(1);
+    (temporary::current().limit() / 8 / group).max(2).min(threads)
 }
 
 /// The row groups that threads appended to `table` in full, each claimed by one thread, encoded on it, and placed in
@@ -11048,6 +11084,12 @@ impl PhysicalOperator for PhysicalInsert {
     fn parallel_sink(&self) -> bool {
         reads_file(self.children[0].as_ref())
     }
+    fn sink_threads(&self, threads: usize) -> usize {
+        if self.table.written_to_file() {
+            return readers(&self.table, threads);
+        }
+        threads
+    }
     fn local_sink_state(&self) -> LocalSinkState {
         Box::new(Vec::<DataChunk>::new())
     }
@@ -11067,7 +11109,8 @@ impl PhysicalOperator for PhysicalInsert {
         self.table.wait_for_room(0)
     }
     fn finalize(&self) -> Result<()> {
-        self.batches.append_waiting(true, &|chunk| self.append(chunk, false))?;
+        self.batches
+            .append_waiting(true, &|chunk| self.append(chunk, false), &|| true, &|| Ok(()))?;
         write_claimed(&self.table, temporary::current().threads())?;
         self.table.end_claims();
         self.batches.count_no_more();
@@ -11317,6 +11360,12 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     fn parallel_sink(&self) -> bool {
         !self.in_file() || !self.reads_cte()
     }
+    fn sink_threads(&self, threads: usize) -> usize {
+        if self.in_file() {
+            return readers(self.unlisted(), threads);
+        }
+        threads
+    }
     fn local_sink_state(&self) -> LocalSinkState {
         if self.in_file() {
             self.ordered.lock().active += 1;
@@ -11399,7 +11448,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         if self.in_file() {
             let unlisted = self.unlisted();
             self.batches
-                .append_waiting(true, &|chunk| self.append_unlisted(chunk))?;
+                .append_waiting(true, &|chunk| self.append_unlisted(chunk), &|| true, &|| Ok(()))?;
             write_claimed(unlisted, temporary::current().threads())?;
             unlisted.end_claims();
             self.batches.count_no_more();
