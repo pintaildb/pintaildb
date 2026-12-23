@@ -11009,10 +11009,10 @@ fn most_held(table: &TableCatalogEntry) -> usize {
 }
 
 /// How many of `threads` read rows to save in `table`: each holds a row group of its own while it reads, all of them an
-/// eighth of `memory_limit` at most, but two threads always read.
+/// eighth of `memory_limit` at most.
 fn readers(table: &TableCatalogEntry, threads: usize) -> usize {
     let group = (table.row_group_size() * table.row_bytes()).max(1);
-    (temporary::current().limit() / 8 / group).max(2).min(threads)
+    (temporary::current().limit() / 8 / group).clamp(1, threads.max(1))
 }
 
 /// The row groups that threads appended to `table` in full, each claimed by one thread, encoded on it, and placed in
