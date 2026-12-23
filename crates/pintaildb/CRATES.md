@@ -1,5 +1,13 @@
 # PintailDB
 
+**[Website](https://pintaildb.github.io/pintaildb/)** |
+**[GitHub](https://github.com/pintaildb/pintaildb)** |
+**[crates.io](https://crates.io/crates/pintaildb)** |
+**[PyPI](https://pypi.org/project/pintaildb/)** |
+**[Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server)** |
+**[API docs](https://docs.rs/pintaildb)** |
+**[Release notes](https://pintaildb.github.io/pintaildb/more/release-notes.html)**
+
 PintailDB is a fast analytical SQL database written in Rust, a port of [DuckDB](https://duckdb.org). It runs inside
 your program, so there is no server to start: add the crate and query your tables and files with SQL. Work fully in
 memory, or save your data to a single file.

@@ -2,6 +2,18 @@
 
 # PintailDB
 
+[![crates.io version](https://img.shields.io/crates/v/pintaildb.svg)](https://crates.io/crates/pintaildb)
+[![PyPI version](https://img.shields.io/pypi/v/pintaildb.svg)](https://pypi.org/project/pintaildb/)
+[![Docker image version](https://img.shields.io/docker/v/pintaildb/pintaildb-server.svg?label=docker)](https://hub.docker.com/r/pintaildb/pintaildb-server)
+
+**[Website](https://pintaildb.github.io/pintaildb/)** |
+**[GitHub](https://github.com/pintaildb/pintaildb)** |
+**[crates.io](https://crates.io/crates/pintaildb)** |
+**[PyPI](https://pypi.org/project/pintaildb/)** |
+**[Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server)** |
+**[API docs](https://docs.rs/pintaildb)** |
+**[Release notes](https://pintaildb.github.io/pintaildb/more/release-notes.html)**
+
 PintailDB is an analytical SQL database engine written in Rust. It runs in your process, like SQLite, but is
 built for analytics: columnar storage, vectorized execution on all cores, and queries that spill to disk when
 they outgrow memory.

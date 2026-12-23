@@ -1,5 +1,13 @@
 # PintailDB for Python
 
+**[Website](https://pintaildb.github.io/pintaildb/)** |
+**[GitHub](https://github.com/pintaildb/pintaildb)** |
+**[crates.io](https://crates.io/crates/pintaildb)** |
+**[PyPI](https://pypi.org/project/pintaildb/)** |
+**[Docker Hub](https://hub.docker.com/r/pintaildb/pintaildb-server)** |
+**[API docs](https://docs.rs/pintaildb)** |
+**[Release notes](https://pintaildb.github.io/pintaildb/more/release-notes.html)**
+
 PintailDB is a fast analytical SQL database written in Rust. It runs inside your Python program, so there is no
 server to start: install the package and query your dataframes and files with SQL. Work fully in memory, or save
 your data to a single file.
