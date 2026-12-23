@@ -185,17 +185,27 @@ fn rest(head: &Head, received: u64) -> Option<Rest> {
     (start <= whole.end).then_some(Rest { start, ..whole })
 }
 
-/// Whether a request with these headers may ask for another range: not where the range is part of what is signed (Azure's
-/// shared key, or an S3 signature that names it).
-fn may_change_range(headers: &[(String, String)]) -> bool {
+/// Whether a request to `url` with these headers may ask for another range: not where the range is part of what is
+/// signed (Azure's shared key, or a signature in the headers or the URL that names it).
+fn may_change_range(url: &str, headers: &[(String, String)]) -> bool {
     if header(headers, "x-ms-range").is_some() {
         return false;
     }
     let authorization = header(headers, "authorization").unwrap_or_default();
-    let signed = authorization
+    let in_header = authorization
         .split_once("SignedHeaders=")
         .map_or("", |(_, rest)| rest.split(',').next().unwrap_or_default());
-    !authorization.starts_with("SharedKey") && !signed.split(';').any(|name| name == "range")
+    // `X-Amz-SignedHeaders` of a presigned URL, `X-Goog-SignedHeaders` of Google's
+    let in_url = url.split_once('?').map_or("", |(_, query)| query).split('&');
+    let in_url = in_url
+        .filter_map(|parameter| parameter.split_once('='))
+        .find(|(name, _)| name.to_ascii_lowercase().ends_with("-signedheaders"))
+        .map_or("", |(_, names)| names);
+    let names_range = |names: &str| {
+        let names = names.to_ascii_lowercase().replace("%3b", ";");
+        names.split(';').any(|name| name.trim() == "range")
+    };
+    !authorization.starts_with("SharedKey") && !names_range(in_header) && !names_range(in_url)
 }
 
 /// What the answer to a request sent again is to the one before.
@@ -283,7 +293,7 @@ impl<'a> Watched<'a> {
     /// The request once more, on a connection of its own: for what is left of `stuck`, where that can be asked for.
     fn again(&self, stuck: &Flight<'_>) -> Flight<'a> {
         let mut headers = self.headers.to_vec();
-        let begun = stuck.arrived().filter(|_| may_change_range(self.headers));
+        let begun = stuck.arrived().filter(|_| may_change_range(self.url, self.headers));
         if let Some(Begun { rest, .. }) = &begun {
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case("range"));
             headers.push(("Range".to_string(), format!("bytes={}-{}", rest.start, rest.end)));
@@ -584,12 +594,21 @@ mod tests {
             assert_eq!(response.body[..], data(0)[5000..20_000]);
             signed.pop();
         }
+        // one in the URL
+        for query in [
+            "X-Amz-SignedHeaders=host%3Brange&X-Amz-Signature=s",
+            "a=b&X-Goog-SignedHeaders=host;range",
+        ] {
+            hang(&server, Some(1000), 1);
+            let response = request(Method::Get, &server.url(&format!("f?{query}")), &signed, &params()).unwrap();
+            assert_eq!(response.body[..], data(0)[5000..20_000]);
+        }
         // no ETag
         server.behaviour.no_validators.store(true, SeqCst);
         hang(&server, Some(1000), 1);
         let response = request(Method::Get, &server.url("f"), &signed, &params()).unwrap();
         assert_eq!(response.body[..], data(0)[5000..20_000]);
-        assert_eq!(asked(&server), ["bytes=5000-19999"; 6]);
+        assert_eq!(asked(&server), ["bytes=5000-19999"; 10]);
         server.behaviour.no_validators.store(false, SeqCst);
         // a server that takes no notice of ranges sends all, which is taken
         server.behaviour.ignore_ranges.store(true, SeqCst);
@@ -862,6 +881,20 @@ mod tests {
             assert_eq!(error.unwrap_err().0, "Timeout");
             // a PUT once more after http_timeout, as ever
             assert_eq!(asked(&server).len(), sent, "{method:?}");
+        }
+    }
+
+    #[test]
+    fn a_signed_range_is_not_changed() {
+        for (url, may) in [
+            ("http://h/f", true),
+            ("http://h/f?X-Amz-SignedHeaders=host&X-Amz-Signature=range", true),
+            ("http://h/range;range?range=1", true),
+            ("http://h/f?X-Amz-SignedHeaders=host;range", false),
+            ("http://h/f?x-amz-signedheaders=host%3brange%3bx-amz-date&a=b", false),
+            ("http://h/f?a=b&X-Goog-SignedHeaders=range", false),
+        ] {
+            assert_eq!(may_change_range(url, &range("0-9")), may, "{url}");
         }
     }
 
