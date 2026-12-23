@@ -4193,16 +4193,23 @@ pub struct EncodedAhead {
     batches: Vec<EncodedBatch>,
 }
 
-/// `WRITE_BUFFER_ROW_GROUP_COUNT` row groups of an [`EncodedAhead`]: their rows, the parts of each of their columns,
-/// and of each column of each (`tasks`), what encoding it on a thread of its own gave.
+/// `WRITE_BUFFER_ROW_GROUP_COUNT` row groups of an [`EncodedAhead`]: where each starts and ends among the rows, and
+/// each column of each, a column of all the row groups and then the next (`RowGroup::WriteToDisk`).
 #[derive(Debug)]
 struct EncodedBatch {
     bounds: Vec<(usize, usize)>,
-    parts: Vec<Vec<Vec<Part>>>,
-    tasks: Vec<(usize, usize)>,
-    deferred: Vec<Option<(ColumnOut, Deferred)>>,
-    /// per row group, the `DistinctStatistics` of each column, as appending its rows updates them in C++
-    distinct: Vec<Vec<Option<DistinctState>>>,
+    columns: Vec<EncodedColumn>,
+}
+
+/// A column of a row group of an [`EncodedBatch`].
+#[derive(Debug)]
+struct EncodedColumn {
+    /// what encoding it on a thread of its own gave
+    encoded: Option<(ColumnOut, Deferred)>,
+    /// its values, where they are still to be encoded
+    parts: Vec<Part>,
+    /// its `DistinctStatistics`, as appending its rows updates them in C++
+    distinct: Option<DistinctState>,
 }
 
 /// The encoding of [`write_ahead`], each column of each row group on a thread of its own where there are threads.
@@ -4217,71 +4224,73 @@ pub fn encode_ahead(
     let size = table.row_group_size();
     let total = rows.len();
     let types = table.types();
-    // the parts of each column of the row group of rows [start, end)
-    let parts_of = |start: usize, end: usize| -> Vec<Vec<Part>> {
-        let mut parts: Vec<Vec<Part>> = types.iter().map(|_| Vec::new()).collect();
-        let mut chunk_index = start / STANDARD_VECTOR_SIZE;
-        while chunk_index * STANDARD_VECTOR_SIZE < end {
-            let chunk = rows.chunk(chunk_index);
-            let chunk_start = chunk_index * STANDARD_VECTOR_SIZE;
-            let from = start.saturating_sub(chunk_start);
-            let to = (end - chunk_start).min(chunk.len());
-            let mut piece = chunk.clone();
-            if from > 0 || to < chunk.len() {
-                piece.slice(
-                    &SelectionVector::from_vec((from as u32..to as u32).collect()),
-                    to - from,
-                );
-            }
-            for (column, parts) in parts.iter_mut().enumerate() {
-                parts.push(Part::new(piece.column(column), to - from));
-            }
-            chunk_index += 1;
-        }
-        parts
-    };
     let bounds: Vec<(usize, usize)> = (first..total)
         .step_by(size)
         .map(|start| (start, (start + size).min(total)))
         .collect();
+    let threads = crate::execution::temporary::current().threads();
     let batches = bounds
         .chunks(WRITE_BUFFER_ROW_GROUP_COUNT)
         .map(|batch| {
-            let parts: Vec<Vec<Vec<Part>>> = batch.iter().map(|&(start, end)| parts_of(start, end)).collect();
-            // `RowGroup::WriteToDisk`: a column of all the row groups, then the next
-            let tasks: Vec<(usize, usize)> = (0..types.len())
-                .flat_map(|column| (0..batch.len()).map(move |group| (column, group)))
+            let tasks: Vec<(usize, (usize, usize))> = (0..types.len())
+                .flat_map(|column| batch.iter().map(move |&bounds| (column, bounds)))
                 .collect();
-            let deferred = encode_deferred(buffer, catalog, table, options, &parts, &tasks);
-            let distinct = parts.iter().map(|group| parts_distinct(group, &types)).collect();
+            let prepare = |(column, (start, end)): (usize, (usize, usize))| {
+                let parts = parts_of(rows, column, start, end);
+                let distinct = parts_distinct(&parts, &types[column]);
+                EncodedColumn {
+                    encoded: None,
+                    parts,
+                    distinct,
+                }
+            };
+            let threads = threads.min(tasks.len());
+            // one thread encodes them on the writer of the file, which has to hold nothing back
+            let columns = if threads < 2 {
+                tasks.into_iter().map(prepare).collect()
+            } else {
+                encode_deferred(threads, buffer, catalog, table, options, &tasks, &prepare)
+            };
             EncodedBatch {
                 bounds: batch.to_vec(),
-                parts,
-                tasks,
-                deferred,
-                distinct,
+                columns,
             }
         })
         .collect();
     EncodedAhead { first, batches }
 }
 
-/// The `DistinctStatistics` of each column of a row group, from its parts.
-fn parts_distinct(parts: &[Vec<Part>], types: &[LogicalType]) -> Vec<Option<DistinctState>> {
-    parts
-        .iter()
-        .zip(types)
-        .map(|(parts, ty)| {
-            if !type_is_supported(ty) {
-                return None;
+/// The values of `column` in rows [start, end).
+fn parts_of(rows: &ColumnDataCollection, column: usize, start: usize, end: usize) -> Vec<Part> {
+    (start / STANDARD_VECTOR_SIZE..end.div_ceil(STANDARD_VECTOR_SIZE))
+        .map(|index| {
+            let chunk = rows.chunk(index);
+            let chunk_start = index * STANDARD_VECTOR_SIZE;
+            let from = start.saturating_sub(chunk_start);
+            let to = (end - chunk_start).min(chunk.len());
+            if from == 0 && to == chunk.len() {
+                return Part::new(chunk.column(column), to);
             }
-            let mut state = DistinctState::default();
-            parts
-                .iter()
-                .all(|part| state.update(ty, &part.vector, part.count))
-                .then_some(state)
+            let mut piece = chunk.column(column).clone();
+            piece.slice(
+                &SelectionVector::from_vec((from as u32..to as u32).collect()),
+                to - from,
+            );
+            Part::new(&piece, to - from)
         })
         .collect()
+}
+
+/// The `DistinctStatistics` of a column of a row group, from its parts.
+fn parts_distinct(parts: &[Part], ty: &LogicalType) -> Option<DistinctState> {
+    if !type_is_supported(ty) {
+        return None;
+    }
+    let mut state = DistinctState::default();
+    parts
+        .iter()
+        .all(|part| state.update(ty, &part.vector, part.count))
+        .then_some(state)
 }
 
 /// The placing of [`write_ahead`]: the columns of `encoded` placed in their order, those that couldn't be encoded
@@ -4304,16 +4313,21 @@ pub fn place_ahead(
     let types = table.types();
     let first = encoded.first;
     let mut groups = Vec::new();
-    for mut batch in encoded.batches {
-        let mut columns: Vec<Vec<ColumnOut>> = batch.bounds.iter().map(|_| Vec::with_capacity(types.len())).collect();
-        for (index, &(column, group)) in batch.tasks.iter().enumerate() {
-            let out = match batch.deferred.get_mut(index).and_then(Option::take) {
-                Some((out, held)) if !held.failed => writer.place_deferred(out, held)?,
-                _ => writer.encode_column(table, column, &batch.parts[group][column])?,
+    for batch in encoded.batches {
+        let count = batch.bounds.len();
+        let mut columns: Vec<Vec<ColumnOut>> = (0..count).map(|_| Vec::with_capacity(types.len())).collect();
+        let mut distinct: Vec<Vec<Option<DistinctState>>> =
+            (0..count).map(|_| Vec::with_capacity(types.len())).collect();
+        for (index, encoded) in batch.columns.into_iter().enumerate() {
+            let (column, group) = (index / count, index % count);
+            let out = match encoded.encoded {
+                Some((out, held)) => writer.place_deferred(out, held)?,
+                None => writer.encode_column(table, column, &encoded.parts)?,
             };
             columns[group].push(out);
+            distinct[group].push(encoded.distinct);
         }
-        for ((&(start, end), columns), distinct) in batch.bounds.iter().zip(columns).zip(batch.distinct) {
+        for ((&(start, end), columns), distinct) in batch.bounds.iter().zip(columns).zip(distinct) {
             groups.push((first_id + (start - first) as u64, end - start, columns, distinct));
         }
     }
@@ -4334,23 +4348,20 @@ pub fn place_ahead(
         .collect()
 }
 
-/// The columns `tasks` (a column and a row group of `parts` each) encoded on threads at once, each with what it
-/// would place held back: `None` of one whose encoding failed. Empty if there is one thread, which encodes them on
-/// the writer of the file.
+/// The columns `tasks` (a column and the rows of a row group each) made ready by `prepare` and encoded, on `threads`
+/// threads at once, each with what it would place held back. One whose encoding failed, or needs blocks of its own,
+/// keeps its values, for the writer of the file to encode.
 fn encode_deferred(
+    threads: usize,
     buffer: &BufferManager,
     catalog: &Catalog,
     table: &TableCatalogEntry,
     options: CheckpointOptions,
-    parts: &[Vec<Vec<Part>>],
-    tasks: &[(usize, usize)],
-) -> Vec<Option<(ColumnOut, Deferred)>> {
+    tasks: &[(usize, (usize, usize))],
+    prepare: &(dyn Fn((usize, (usize, usize))) -> EncodedColumn + Sync),
+) -> Vec<EncodedColumn> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let threads = crate::execution::temporary::current().threads().min(tasks.len());
-    if threads < 2 {
-        return Vec::new();
-    }
-    let results: Vec<parking_lot::Mutex<Option<(ColumnOut, Deferred)>>> =
+    let results: Vec<parking_lot::Mutex<Option<EncodedColumn>>> =
         tasks.iter().map(|_| parking_lot::Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -4360,18 +4371,28 @@ fn encode_deferred(
                 writer.append = true;
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(column, group)) = tasks.get(index) else {
+                    let Some(&task) = tasks.get(index) else {
                         break;
                     };
+                    let mut column = prepare(task);
                     writer.deferred = Some(Deferred::default());
-                    let out = writer.encode_column(table, column, &parts[group][column]);
+                    let out = writer.encode_column(table, task.0, &column.parts);
                     let held = writer.deferred.take().expect("just set");
-                    *results[index].lock() = out.ok().map(|out| (out, held));
+                    if let Ok(out) = out
+                        && !held.failed
+                    {
+                        column.encoded = Some((out, held));
+                        column.parts = Vec::new();
+                    }
+                    *results[index].lock() = Some(column);
                 }
             });
         }
     });
-    results.into_iter().map(parking_lot::Mutex::into_inner).collect()
+    results
+        .into_iter()
+        .map(|result| result.into_inner().expect("every task was taken"))
+        .collect()
 }
 
 /// `TableStatistics` of row groups written ahead of a checkpoint: the statistics of their columns merged, as a

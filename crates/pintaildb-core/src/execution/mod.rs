@@ -1038,7 +1038,8 @@ fn physical_of(
                 data: Mutex::new(pintaildb_common::column_data::ColumnDataCollection::new(
                     types_of_columns,
                 )),
-                written: Mutex::default(),
+                unlisted: std::sync::OnceLock::new(),
+                batches: Default::default(),
                 ordered: Mutex::default(),
                 parallel_rows: Default::default(),
             })

@@ -2288,6 +2288,19 @@ impl SchemaCatalogEntry {
         self.ahead.read().clone()
     }
 
+    /// An empty table of `columns` that is not in the catalog, whose rows go to the blocks of the database as those
+    /// of a table of the schema do.
+    pub(crate) fn unlisted_table(&self, name: &str, columns: Vec<ColumnDefinition>) -> TableCatalogEntry {
+        let types = columns.iter().map(|column| column.ty.clone()).collect();
+        let rows = ColumnDataCollection::new(types);
+        let table = TableCatalogEntry::new(self.name.clone(), name.to_string(), columns, rows, Vec::new());
+        table
+            .row_group_rows
+            .store(self.row_group_size(), std::sync::atomic::Ordering::Relaxed);
+        *table.ahead.write() = Some(self.ahead.clone());
+        table
+    }
+
     /// The rows of a row group of its tables.
     pub(crate) fn row_group_size(&self) -> usize {
         self.row_group_rows.load(std::sync::atomic::Ordering::Relaxed)
