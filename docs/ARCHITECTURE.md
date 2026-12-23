@@ -283,8 +283,8 @@ while binding, so the binder optimizes those itself. `PRAGMA disable_optimizer` 
   with their sort keys. A GROUP BY with one of these, out of memory, writes all its states to 64
   partitions by group and starts anew (`PhysicalAggregate::spill_states`); a partition combines the
   states of a group in the order they were written. DISTINCT beside them spills only the rows of new
-  groups, and one group larger than the limit is an out-of-memory error: C++ spills the values of a
-  single quantile too.
+  groups, and one group larger than the limit is an out-of-memory error (newer C++ also
+  spills the values of a single quantile, item 74 of `REMAINING_WORK.md`).
 - **`starts_with`, `ends_with` and `contains`** on strings compare bytes; `LIKE 'x%'`, `'%x'` and
   `'%x%'` are rewritten to them.
 - **Merging thread states of an aggregate**: the parts a thread's state is split into carry their
