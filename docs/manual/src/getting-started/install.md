@@ -28,7 +28,7 @@ It goes to `~/.local/bin`, or to `/usr/local/bin` when run as root (`| sudo bash
 to another directory, or another release, set these for `bash`:
 
 ```bash
-wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.1.5 bash
+wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.2.0 bash
 ```
 
 On Linux x86_64 the script installs the build for x86-64-v3 processors where the processor has all of it (AVX2, BMI2,

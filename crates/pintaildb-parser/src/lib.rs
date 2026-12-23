@@ -11,6 +11,7 @@ pub mod keywords;
 pub mod matcher;
 mod pool;
 pub mod sql_formatter;
+pub mod stack;
 mod syntax_error;
 pub mod tokenizer;
 pub mod transformer;
@@ -213,7 +214,18 @@ fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatemen
     let mut pos = 0;
     // Program <- TopLevelStatement*;  TopLevelStatement <- Statement? (';'+ / EndOfInput)
     loop {
-        let end = match matcher.match_rule(statement, pos) {
+        let matched = matcher.match_rule(statement, pos);
+        if matcher.depth_exceeded {
+            return Err(Error::new(
+                ErrorKind::Parser,
+                format!(
+                    "Max expression depth limit of {} exceeded. Use \"SET max_expression_depth TO x\" to increase the \
+                     maximum expression depth.",
+                    options.max_expression_depth
+                ),
+            ));
+        }
+        let end = match matched {
             Some((end, tree)) => {
                 statements.push(tree);
                 starts.push(tokens[pos].offset);
@@ -232,16 +244,6 @@ fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatemen
                 }
             }
             TokenType::EndOfInput => break,
-            _ if matcher.depth_exceeded => {
-                return Err(Error::new(
-                    ErrorKind::Parser,
-                    format!(
-                        "Max expression depth limit of {} exceeded. Use \"SET max_expression_depth TO x\" to \
-                         increase the maximum expression depth.",
-                        options.max_expression_depth
-                    ),
-                ));
-            }
             _ => {
                 let position = matcher.max_position.max(end);
                 return Err(syntax_error::create(&tokens, pos, position));

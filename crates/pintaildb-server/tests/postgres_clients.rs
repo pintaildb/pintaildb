@@ -307,6 +307,28 @@ async fn a_statement_that_cannot_be_prepared_fails_with_its_error() {
 }
 
 #[tokio::test]
+async fn deeply_nested_queries_run_or_fail_and_the_server_goes_on() {
+    let address = start().await;
+    let client = connect(address).await;
+    let nested = |depth: usize| {
+        let (before, after) = ("SELECT a + 1 AS a FROM (".repeat(depth), ") t".repeat(depth));
+        format!("{before}SELECT 0 AS a{after}")
+    };
+    assert_eq!(simple_rows(&client, &nested(900)).await, [[Some("900".to_string())]]);
+    let prepared = client.query_one(&nested(900), &[]).await.unwrap();
+    assert_eq!(prepared.get::<_, i32>(0), 900);
+    for depth in [1100, 100_000] {
+        let error = client.simple_query(&nested(depth)).await.unwrap_err();
+        let message = error.as_db_error().unwrap().message();
+        assert!(
+            message.contains("Max expression depth limit of 1000 exceeded"),
+            "{message}"
+        );
+        assert_eq!(simple_rows(&client, "SELECT 1").await, [[Some("1".to_string())]]);
+    }
+}
+
+#[tokio::test]
 async fn prepared_statements_bind_parameters_and_return_binary_values() {
     let address = start().await;
     let client = connect(address).await;

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### New features
+
+- Experimental: on Apple silicon, `SET gpu = 'auto'` runs large aggregates over a table in a database file on the GPU
+  where that is expected to be faster: TPC-H Q1 at scale 10 takes 24 instead of 105 ms. The default is `'off'`; on Linux
+  and Windows, `'force'` tries a GPU that shares the processor's memory
+  ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
+
+## 0.2.0
+
+### Changes that may need attention
+
+- **Deeply nested queries could end the whole process, in 0.1.5 and earlier,** also a server's: a few hundred subqueries in each
+  other were enough. They run now, or give an error. Servers that run queries of users they don't trust should update. See
+  Fixes.
+- **Breaking:** `time_bucket` can give another type than before, a text as its third argument is no longer ignored, and an
+  infinite date with an infinite origin gives NULL. See Breaking changes.
+- **Remote files:** queries of S3 and other stores fail less often when the store asks for fewer requests, and read Parquet files
+  faster with few threads. See Fixes and Performance.
+- **Notebook:** browsers can open the server's notebook with `[tls]` on, which failed in every version before. See Fixes.
+
 ### Breaking changes
 
 - `time_bucket` with an origin of another type gives the type that both cast to, as in DuckDB: a DATE with a TIMESTAMP as
@@ -16,10 +36,6 @@
 
 ### New features
 
-- Experimental: on Apple silicon, `SET gpu = 'auto'` runs large aggregates over a table in a database file on the GPU
-  where that is expected to be faster: TPC-H Q1 at scale 10 takes 24 instead of 105 ms. The default is `'off'`; on Linux
-  and Windows, `'force'` tries a GPU that shares the processor's memory
-  ([#2](https://github.com/pintaildb/pintaildb/pull/2)).
 - Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, or in the
   server when none is left, where the query failed before. It still fails if rows of that part were already passed on
   ([#16](https://github.com/pintaildb/pintaildb/pull/16), [#31](https://github.com/pintaildb/pintaildb/pull/31)).
@@ -27,12 +43,20 @@
   slower than the default of 10 Gbit/s, it then keeps queries that the workers would only make slower, as far as it can
   estimate that
   ([#27](https://github.com/pintaildb/pintaildb/pull/27)).
+- Workers (experimental): the server expects files on S3 and other remote stores to be read at a speed of their own, measured,
+  and no longer as fast as a local disk, so more of the queries that several machines run faster go to the workers.
+  `storage_gbps` in `[cluster]` tells it how much one machine gets from the store
+  ([#38](https://github.com/pintaildb/pintaildb/pull/38)).
 - The server's Docker image starts without a configuration file: `docker run` gives a server with the notebook and the user
   `pintaildb`, whose password is `PINTAILDB_PASSWORD` or a random one that the log shows
   ([#25](https://github.com/pintaildb/pintaildb/pull/25)).
 
 ### Fixes
 
+- Queries of S3 and other remote files fail less often when the store asks for fewer requests (`SlowDown`, 503 or 429):
+  such a request is sent again up to five times more, after a random wait and no sooner than the store asks for. A query
+  that is stopped, or has its rows, no longer waits for its requests
+  ([#32](https://github.com/pintaildb/pintaildb/pull/32)).
 - Remote files (HTTP, S3 and others) no longer hang when one of a server's addresses does not answer: the next address is
   tried after a quarter of a second. The notebook's webhook and the server's OIDC key requests do the same
   ([#6](https://github.com/pintaildb/pintaildb/pull/6)).
@@ -65,9 +89,15 @@
 - `CALL dbgen(catalog = 'a')`, and `dsdgen` too, writes to the attached database as other statements do: a `ROLLBACK` undoes
   it, and its rows are in the file's log at once. Before, neither was so
   ([#29](https://github.com/pintaildb/pintaildb/pull/29)).
+- Deeply nested queries (subqueries, views over views, `UNION`s, `CASE`s) no longer end the process: they run, or past
+  `max_expression_depth` levels (1000 by default) they give an error, and so does a query with 100,000 parentheses
+  ([#35](https://github.com/pintaildb/pintaildb/pull/35)).
 
 ### Performance
 
+- Parquet files on S3 and other remote stores are read with more requests at once where that is faster: PintailDB finds out
+  while it reads how many the connection can take
+  ([#34](https://github.com/pintaildb/pintaildb/pull/34)).
 - `strftime` is about 5 to 10 times as fast: counting 31 million taxi rides by `strftime(pickup, '%Y-%m')` takes 0.1 instead of
   0.9 s at 8 threads ([#8](https://github.com/pintaildb/pintaildb/pull/8)).
 - `COPY ... TO` a CSV file is 1.5 to 6 times as fast for dates and timestamps with a format, and for TIMESTAMPTZ, TIME,

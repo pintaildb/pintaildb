@@ -956,6 +956,13 @@ pub fn is_builtin_type_name(name: &str) -> bool {
 
 impl Display for Expr {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // expressions and queries nest in each other
+        crate::stack::ensure(|| self.fmt_nested(f))
+    }
+}
+
+impl Expr {
+    fn fmt_nested(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match &self.kind {
             ExprKind::Constant(literal) => write!(f, "{literal}"),
             ExprKind::ColumnRef(names) => f.write_str(&join(names, ".", |n| sql_identifier(n))),
@@ -1359,6 +1366,13 @@ impl TableRef {
 
 impl Display for TableRef {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // expressions and queries nest in each other
+        crate::stack::ensure(|| self.fmt_nested(f))
+    }
+}
+
+impl TableRef {
+    fn fmt_nested(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let text = match &self.kind {
             TableRefKind::Empty => String::new(),
             TableRefKind::BaseTable { name, at_clause } => {
@@ -1649,6 +1663,13 @@ impl QueryNode {
 
 impl Display for QueryNode {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // expressions and queries nest in each other
+        crate::stack::ensure(|| self.fmt_nested(f))
+    }
+}
+
+impl QueryNode {
+    fn fmt_nested(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match &self.kind {
             QueryNodeKind::Select(node) => {
                 if let TableRefKind::Show(show) = &node.from_table.kind {

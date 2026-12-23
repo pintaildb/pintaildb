@@ -3455,3 +3455,52 @@ fn a_partition_filter_lists_only_the_directories_it_allows() {
     let (result, lists) = run(&format!("SELECT {sums} FROM {csv} WHERE y = 2005"));
     assert_eq!((result.unwrap().as_str(), lists), ("300 1500 1799", 31));
 }
+
+/// Remote files are read further ahead than their charge admits, however a query names them: by a pattern, through a
+/// view and as a prepared statement.
+#[test]
+fn files_of_a_pattern_are_read_further_ahead() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    let server = TestServer::start();
+    for part in 0..2 {
+        let path = std::env::temp_dir().join(format!("pintaildb-ahead-{}-{part}.parquet", std::process::id()));
+        let name = path.display();
+        connection
+            .query(&format!(
+                "COPY (SELECT i, hash(i) AS h FROM range(400000) r(i)) TO '{name}' (FORMAT parquet, ROW_GROUP_SIZE 4096)"
+            ))
+            .unwrap();
+        server.put(&format!("bucket/ahead/{part}.parquet"), std::fs::read(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+    }
+    let address = server.url("");
+    let address = address.trim_start_matches("http://").trim_end_matches('/');
+    // an eighth of the limit is for reading ahead: three row groups at their least charge of 16 MiB
+    connection
+        .query(&format!(
+            "SET s3_endpoint = '{address}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET enable_external_file_cache = false; SET threads = 1; SET async_threads = 64; SET memory_limit = '400MB'; \
+             CREATE VIEW ahead AS FROM 's3://bucket/ahead/*.parquet'; \
+             PREPARE ahead AS SELECT sum(h % 2 + i) FROM 's3://bucket/ahead/*.parquet'"
+        ))
+        .unwrap();
+    server.behaviour.get_delay_ms.store(20, Ordering::SeqCst);
+    let mut most = |sql: &str| {
+        server.behaviour.most_gets_in_flight.store(0, Ordering::SeqCst);
+        connection.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        server.behaviour.most_gets_in_flight.load(Ordering::SeqCst)
+    };
+    let fixed = most("SET read_ahead_depth = 3; SELECT sum(h % 2 + i) FROM ahead");
+    most("SET read_ahead_depth = -1");
+    for sql in [
+        "SELECT sum(h % 2 + i) FROM 's3://bucket/ahead/*.parquet'",
+        "SELECT sum(h % 2 + i) FROM ahead",
+        "EXECUTE ahead",
+    ] {
+        let at_once = most(sql);
+        assert!(
+            at_once > 2 * fixed,
+            "{at_once} at once, {fixed} for three row groups: {sql}"
+        );
+    }
+}

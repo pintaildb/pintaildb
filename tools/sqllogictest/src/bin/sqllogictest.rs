@@ -210,6 +210,8 @@ fn valid_cost_profile(text: &str) -> bool {
     const KEYS: &[&str] = &[
         "nodes",
         "scan_mbps",
+        "remote_mbps",
+        "storage_mbps",
         "cpu_mrows",
         "net_mbps",
         "memory_mb",

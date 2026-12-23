@@ -4856,8 +4856,11 @@ impl PhysicalParquetScan {
     /// `InitializeReadAhead`: the read-ahead of the scan over `cursor`, if the settings have one.
     fn read_ahead_scan(&self, cursor: Cursor) -> Option<Arc<ReadAheadScan>> {
         let logger = self.logger.clone().or_else(crate::logging::current_file_logger);
-        let read_ahead =
-            crate::execution::scan_read_ahead::ScanReadAhead::create(self.scan.prefetch.read_ahead, logger.clone())?;
+        // the first file, or the pattern where none is found yet
+        let first = (self.scan.files.found(0)).or_else(|| self.scan.files.paths().into_iter().next());
+        let remote = first.is_some_and(|path| pintaildb_common::file_system::is_remote(&path));
+        let config = self.scan.prefetch.read_ahead;
+        let read_ahead = crate::execution::scan_read_ahead::ScanReadAhead::create(config, remote, logger.clone())?;
         Some(Arc::new(ReadAheadScan {
             read_ahead,
             cursor: Mutex::new(cursor),

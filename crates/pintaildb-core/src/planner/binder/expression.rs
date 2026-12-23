@@ -22,6 +22,7 @@ use crate::planner::expression::{
     BoundExpr, BoundExprKind, BoundOperator, BoundSubquery, ColumnBinding, SequenceOp, SubqueryKind,
 };
 use crate::planner::subquery::flatten_subqueries;
+use crate::stack;
 use parking_lot::Mutex;
 use pintaildb_common::string_util::similarity_rating;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, bignum, bit, decimal};
@@ -1168,14 +1169,18 @@ impl Binder<'_> {
             }
         };
         let mut plan = plan;
-        flatten_subqueries(&mut plan, &mut self.next_table_index);
-        if self.options.delim_join_as_cte {
-            crate::planner::delim_join_cte::rewrite_delim_joins(&mut plan, &mut self.next_table_index);
-        }
-        let raw = plan.clone();
-        let mut plan = optimize(plan, self.options.optimizer);
-        resolve_column_bindings(&mut plan)?;
-        let volatile = plan.is_volatile();
+        let levels = self.levels_below();
+        let (raw, plan, volatile) = stack::with_levels(levels, || {
+            flatten_subqueries(&mut plan, &mut self.next_table_index);
+            if self.options.delim_join_as_cte {
+                crate::planner::delim_join_cte::rewrite_delim_joins(&mut plan, &mut self.next_table_index);
+            }
+            let raw = plan.clone();
+            let mut plan = optimize(plan, self.options.optimizer);
+            resolve_column_bindings(&mut plan)?;
+            let volatile = plan.is_volatile();
+            Ok::<_, Error>((raw, plan, volatile))
+        })?;
         let expression = BoundExpr::new(
             BoundExprKind::Subquery {
                 subquery: Arc::new(BoundSubquery {
@@ -1184,6 +1189,7 @@ impl Binder<'_> {
                     // flattening leaves a volatile one alone; `EXPLAIN (SQL)` reads it
                     raw: Some(raw),
                     correlated: bindings,
+                    levels,
                     volatile,
                     error_on_multiple_rows: self.options.scalar_subquery_error,
                     row: std::mem::take(&mut self.row_subquery),
@@ -1210,7 +1216,7 @@ impl Binder<'_> {
     /// `ExpressionBinder::Bind`. An error binding a column reference that `BindContext::BindColumn` raises is at the
     /// reference (`BindColumnRef`'s `AddQueryLocation`), unless something inside it said where.
     pub(super) fn bind_expression(&mut self, expr: &Expr) -> Result<BoundExpr> {
-        let result = self.bind_expression_located(expr);
+        let result = self.nested(|binder| binder.bind_expression_located(expr));
         match result {
             // the errors of `BindContext::BindColumn`: a column or table that isn't there, or a name that isn't one
             Err(error)
