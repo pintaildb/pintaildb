@@ -153,7 +153,7 @@ fn equal_floats_of_other_bytes() {
     for ty in ["FLOAT", "DOUBLE"] {
         connection
             .query(&format!(
-                "CREATE OR REPLACE TABLE f AS SELECT unnest([0.0, '-0.0', 'nan', '-nan', 'inf', '-inf', 1.5, NULL]::{ty}[]) AS x"
+                "CREATE OR REPLACE TABLE f AS SELECT unnest(['0.0', '-0.0', 'nan', '-nan', 'inf', '-inf', '1.5', NULL]::{ty}[]) AS x"
             ))
             .unwrap();
         for (constants, kept) in [
@@ -198,11 +198,11 @@ fn row_groups_are_skipped() {
     assert_eq!(scanned(&mut connection, &two), "2/4");
     let sql = format!("SELECT count(*) FROM t WHERE x NOT IN ({two})");
     assert_eq!(count(&mut connection, &sql), 2 * 122_880);
-    // all values of a group but one
+    // all values of a group but one, which 2,458 rows have
     let most = list(group(1).skip(1));
     assert_eq!(scanned(&mut connection, &most), "4/4");
     let sql = format!("SELECT count(*) FROM t WHERE x NOT IN ({most})");
-    assert_eq!(count(&mut connection, &sql), 3 * 122_880 + 122_880_i64.div_ceil(50));
+    assert_eq!(count(&mut connection, &sql), 3 * 122_880 + 2_458);
     drop(connection);
     let _ = std::fs::remove_dir_all(&folder);
 }
