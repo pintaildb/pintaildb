@@ -122,7 +122,8 @@ fn times(a: u64, b: u64) -> u64 {
     let x = (a << 11u) | (1lu << 63u); let y = (b << 11u) | (1lu << 63u);
     var high = mulhi(x, y); var low = x * y;
     var exponent = (a >> 52u) + (b >> 52u) - 1023lu;
-    if ((high >> 63u) == 0lu) { high = (high << 1u) | (low >> 63u); low = low << 1u; exponent = exponent - 1lu; }
+    // doubled by adding: NVIDIA's compiler (595.112) makes 0 of the high word where both are shifted
+    if ((high >> 63u) == 0lu) { high = high + high + (low >> 63u); low = low + low; exponent = exponent - 1lu; }
     return rounded(exponent, high, low != 0lu);
 }
 fn zeros_of(x: u64) -> u32 {

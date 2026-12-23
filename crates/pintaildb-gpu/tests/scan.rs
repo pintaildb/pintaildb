@@ -1126,6 +1126,63 @@ fn lists_have_their_values() {
     }
 }
 
+/// Each row a group of its own, so that a decimal the kernel gets wrong is told by its parts.
+#[test]
+fn each_decimal_is_the_cpus() {
+    let Some(gpu) = Gpu::get() else { return };
+    let scanner = gpu.scanner();
+    let numbers = [
+        1,
+        2,
+        3,
+        45,
+        125,
+        1999,
+        65_536,
+        999_999,
+        4_294_967_297,
+        (1 << 53) - 1,
+        (1 << 53) + 1,
+        i64::MAX as u64,
+    ];
+    let mut wrong = Vec::new();
+    for exponent in 0..=MAX_EXPONENT {
+        for factor in 0..=exponent {
+            let query = ScanQuery {
+                columns: 2,
+                lookup: vec![false; 2],
+                doubles: vec![true, false],
+                keys: vec![Program(vec![Op::Column(1)])],
+                sums: vec![Program(vec![Op::Column(0)])],
+                ..ScanQuery::default()
+            };
+            let mut batch = Batch::of(&query);
+            let count = numbers.len();
+            batch.vector(count).unwrap();
+            let place = scanner.block(&mut batch, &Arc::new(pack(&numbers, 64))).unwrap();
+            let form = Form::Decimals { factor, exponent };
+            batch.double((Some(place), 0), 64, 0, form, None).unwrap();
+            batch.tile(None, 0, 0, 0, 0, false, 0).unwrap();
+            let keys: Vec<u64> = (0..count as u64).collect();
+            let place = scanner.block(&mut batch, &Arc::new(pack(&keys, 7))).unwrap();
+            batch.tile(Some(place), 0, 7, 0, 0, false, 0).unwrap();
+            let mut shape = Shape::new(2);
+            shape.dims = vec![count as u64];
+            let (got, _) = scanner.submit(&query, &mut shape, batch).unwrap().wait().unwrap();
+            for (at, &number) in numbers.iter().enumerate() {
+                let (got, value) = (got[at * 2 + 1] as i64, decimal(number as i64, factor, exponent));
+                if got != double_key(value) {
+                    let bits = value.to_bits();
+                    wrong.push(format!(
+                        "{number} * 10^{factor} / 10^{exponent}: {got:#x} for {bits:#x}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// The GPU's compiler takes the largest programs that pass the checks.
 #[test]
 fn the_largest_programs_run() {
