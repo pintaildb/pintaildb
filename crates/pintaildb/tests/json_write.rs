@@ -65,3 +65,64 @@ fn lines_are_the_json_of_their_rows() {
         "SELECT * FROM (SELECT 1 AS one, [1, 2] AS l, {'x': 'y'} AS s, i, [i] AS li FROM range(9000) r(i)) WHERE i % 3 = 1",
     );
 }
+
+/// The formats of a COPY reach the dates and timestamps inside others too; an infinite one has no fields to format.
+#[test]
+fn formats_of_dates_and_timestamps() {
+    let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
+    run(
+        &mut connection,
+        "CREATE TABLE stamps AS SELECT d, t::TIMESTAMP AS us, t::TIMESTAMP::TIMESTAMP_S AS s, t::TIMESTAMP::TIMESTAMP_MS AS ms, t AS ns,
+         t::TIMESTAMP::TIMESTAMPTZ AS tz
+         FROM (VALUES (DATE '2024-02-03', TIMESTAMP_NS '2024-02-03 04:05:06.123456789'), ('infinity', 'infinity'),
+         ('-infinity', '-infinity'), (NULL, NULL)) v(d, t)",
+    );
+    let columns = "d, us, s, ms, ns, tz, [s] AS l, {'a': d, 'b': ms} AS st, union_value(k := d) AS u,
+         CASE WHEN d IS NOT NULL THEN MAP {d: tz} END AS m, CASE WHEN d IS NOT NULL THEN MAP {s: [ns]} END AS n";
+    let path = std::env::temp_dir().join(format!("pintail-json-formats-{}.json", std::process::id()));
+    let mut lines = |query: &str, format: &str| -> Vec<String> {
+        let formats = "DATEFORMAT '%d.%m.%Y', TIMESTAMPFORMAT '%H:%M:%S.%n%Z'";
+        run(
+            &mut connection,
+            &format!("COPY ({query}) TO '{}' (FORMAT {format}, {formats})", path.display()),
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        written.lines().map(str::to_string).collect()
+    };
+    let infinite = |text: &str| {
+        let all = r#""d":"X","us":"X","s":"X","ms":"X","ns":"X","tz":"X","l":["X"],"st":{"a":"X","b":"X"},"u":{"k":"X"},"m":{"X":"X"},"n":{"X":["X"]}"#;
+        all.replace('X', text)
+    };
+    let expected = [
+        [
+            r#""d":"03.02.2024","us":"04:05:06.123457000","s":"04:05:06.000000000","ms":"04:05:06.123000000","#,
+            r#""ns":"04:05:06.123456789","tz":"04:05:06.123457000UTC","l":["04:05:06.000000000"],"#,
+            r#""st":{"a":"03.02.2024","b":"04:05:06.123000000"},"u":{"k":"03.02.2024"},"#,
+            r#""m":{"03.02.2024":"04:05:06.123457000UTC"},"n":{"04:05:06.000000000":["04:05:06.123456789"]}"#,
+        ]
+        .concat(),
+        infinite("infinity"),
+        infinite("-infinity"),
+        [
+            r#""d":null,"us":null,"s":null,"ms":null,"ns":null,"tz":null,"l":[null],"#,
+            r#""st":{"a":null,"b":null},"u":{"k":null},"m":null,"n":null"#,
+        ]
+        .concat(),
+    ];
+    let json: Vec<String> = expected.iter().map(|row| format!("{{{row}}}")).collect();
+    assert_eq!(lines(&format!("SELECT {columns} FROM stamps"), "json"), json);
+
+    // the properties of GeoJSON are written the same way, and a geometry in them is GeoJSON, in a MAP too
+    let point = r#"{"type":"Point","coordinates":[1.0,2.0]}"#;
+    let geojson: Vec<String> = expected
+        .iter()
+        .map(|row| {
+            let properties = format!(r#"{row},"g":{{"1":{point}}}"#);
+            format!(r#"{{"type":"Feature","geometry":{point},"properties":{{{properties}}}}}"#)
+        })
+        .collect();
+    let geometry = "'POINT(1 2)'::GEOMETRY";
+    let query = format!("SELECT {columns}, MAP {{1: {geometry}}} AS g, {geometry} AS geom FROM stamps");
+    assert_eq!(lines(&query, "geojsonl, GEOMETRY_COLUMN 'geom'"), geojson);
+    std::fs::remove_file(path).unwrap();
+}
