@@ -2,7 +2,7 @@
 //! ([`BoundExprKind::InList`]), also within an OR with other parts: the constants are put into a lookup once, when the
 //! operator is made, and each row looks its value up, however long the list is.
 
-use super::or_filter::{AsMarks, AsSelection, Keep, is_equal_to_constant};
+use super::conjunction::{AsSelection, Keep, is_equal_to_constant};
 use crate::optimizer::can_throw;
 use crate::planner::expression::{BoundExpr, BoundExprKind, BoundOperator, in_as_comparisons};
 use crate::stack;
@@ -531,15 +531,14 @@ impl InList {
         self.select_values::<false>(values, count)
     }
 
-    /// The marks of the rows of `values[0..count]` that pass; `None` if the constants are strings.
-    pub(super) fn marks(&self, values: &Vector, count: usize) -> Option<Vec<u64>> {
-        if !self.is_negated() {
-            return self.keep_numbers::<true, _>(values, count, AsMarks);
+    /// The rows of `values[0..count]` that pass, as `keep` gives them; `None` if the constants are strings.
+    pub(super) fn keep<K: Keep>(&self, values: &Vector, count: usize, keep: K) -> Option<K::Kept> {
+        match (self.is_negated(), self.has_null) {
+            (false, _) => self.keep_numbers::<true, K>(values, count, keep),
+            (true, false) => self.keep_numbers::<false, K>(values, count, keep),
+            // no row passes a NOT IN with a NULL, which `select` knows
+            (true, true) => None,
         }
-        if self.has_null {
-            return Some(vec![0; count.div_ceil(64)]);
-        }
-        self.keep_numbers::<false, _>(values, count, AsMarks)
     }
 
     /// The rows of `values[0..count]` whose value is not NULL and is one of the constants (`FOUND`) or none of them.

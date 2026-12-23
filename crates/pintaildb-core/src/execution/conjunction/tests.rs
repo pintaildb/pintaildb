@@ -162,7 +162,7 @@ fn expression(random: &mut Random, depth: usize) -> BoundExpr {
             children: vec![expression(random, depth - 1)],
         });
     }
-    let and = random.one_in(3);
+    let and = random.one_in(2);
     let children = (0..2 + random.below(4))
         .map(|_| expression(random, depth - 1))
         .collect();
