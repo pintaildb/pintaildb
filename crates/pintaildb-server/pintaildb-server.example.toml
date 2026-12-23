@@ -108,6 +108,7 @@ listen = "127.0.0.1:31337"
 # listen = "127.0.0.1:31338"
 # secret_file = "/etc/pintaildb/cluster-secret"
 # target_ms = 1000
+# network_gbps = 10              # the network between them, in Gbit/s; on a slower one fewer queries are worth sending
 # [cluster.tls]
 # ca = "/etc/pintaildb/cluster-ca.crt"
 # cert = "/etc/pintaildb/cluster-server.crt"
