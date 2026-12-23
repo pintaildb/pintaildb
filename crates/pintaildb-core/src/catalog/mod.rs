@@ -1660,6 +1660,14 @@ impl TableCatalogEntry {
         }
     }
 
+    /// Waits while its rows in memory take more than `most` bytes and row groups that were claimed will still leave it.
+    pub fn wait_for_room(&self, most: usize) {
+        let mut claims = self.ahead_claims.state.lock();
+        while claims.placing < claims.next_turn && self.row_bytes_in_memory() > most {
+            self.ahead_claims.placed.wait(&mut claims);
+        }
+    }
+
     /// The end of an append whose threads claimed row groups: all are placed, and the next starts over.
     pub fn end_claims(&self) {
         self.wait_for_claims();
@@ -1667,7 +1675,7 @@ impl TableCatalogEntry {
     }
 
     /// Roughly what a row takes in memory, without the texts and lists that are stored apart.
-    fn row_bytes(&self) -> usize {
+    pub fn row_bytes(&self) -> usize {
         self.columns
             .iter()
             .map(|column| column.ty.physical_type().size().max(8))

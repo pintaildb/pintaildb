@@ -37,6 +37,7 @@ use crate::planner::logical::{
     BoundOrderByNode, COLUMN_IDENTIFIER_ROW_ID, COLUMN_IDENTIFIER_ROW_NUMBER, CteKey, LogicalOperator, OnConflict,
     PerfectHashGroup,
 };
+use crate::storage::buffer_pool::Offloadable;
 use crate::storage::log_writer::can_serialize;
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -10847,6 +10848,8 @@ pub struct PhysicalInsert {
 pub struct InsertBatches {
     waiting: Mutex<Waiting>,
     appending: Mutex<()>,
+    /// the rows of the table in memory while threads save them, against `memory_limit`
+    memory: Mutex<Option<Offloadable>>,
 }
 
 impl InsertBatches {
@@ -10857,16 +10860,64 @@ impl InsertBatches {
         waiting.0 = 0;
     }
 
+    /// Morsel `batch` of a thread that finished it, appended to `table` by `append` as in [`Self::finish`], and the row
+    /// groups that are full by now written. With more rows in memory than keep the threads busy, the thread waits for
+    /// some to be written before it goes on to read more.
+    fn save(
+        &self,
+        table: &TableCatalogEntry,
+        batch: usize,
+        chunks: Vec<DataChunk>,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let most = most_held(table);
+        let to_file = table.written_to_file();
+        let full = to_file && table.row_bytes_in_memory() > most;
+        self.finish(batch, chunks, full, &|chunk| {
+            if table.row_bytes_in_memory() > most {
+                write_claimed(table)?;
+                table.wait_for_room(most);
+            }
+            append(chunk)
+        })?;
+        if to_file {
+            self.count(table);
+        }
+        write_claimed(table)?;
+        table.wait_for_room(most);
+        Ok(())
+    }
+
+    /// Counts the rows of `table` in memory, for the other operators and queries to see.
+    fn count(&self, table: &TableCatalogEntry) {
+        let mut memory = self.memory.lock();
+        let memory = memory
+            .get_or_insert_with(|| Offloadable::new(temporary::current().pool().clone(), MemoryTag::InMemoryTable));
+        let limit = memory.operators_limit();
+        memory.set(table.row_bytes_in_memory(), limit);
+    }
+
+    /// The rows left are written, or are the table's to count.
+    fn count_no_more(&self) {
+        self.memory.lock().take();
+    }
+
     /// Morsel `batch` of a thread that finished it, and with it those that are next, appended in order by `append`,
-    /// each chunk of them. The rows wait for another thread that appends now where many wait already, and are left to
-    /// it otherwise.
-    fn finish(&self, batch: usize, chunks: Vec<DataChunk>, append: &dyn Fn(&DataChunk) -> Result<()>) -> Result<()> {
+    /// each chunk of them. The rows wait for another thread that appends now where many wait already or with `wait`,
+    /// and are left to it otherwise.
+    fn finish(
+        &self,
+        batch: usize,
+        chunks: Vec<DataChunk>,
+        wait: bool,
+        append: &dyn Fn(&DataChunk) -> Result<()>,
+    ) -> Result<()> {
         let waiting = {
             let mut waiting = self.waiting.lock();
             waiting.1.insert(batch, chunks);
             waiting.1.len()
         };
-        self.append_waiting(waiting > WAITING_BATCHES, append)
+        self.append_waiting(wait || waiting > WAITING_BATCHES, append)
     }
 
     /// The morsels that are next, appended in order; `wait` for another thread that appends them now, or leave
@@ -10925,27 +10976,22 @@ fn reads_file(mut op: &dyn PhysicalOperator) -> bool {
     matches!(op.name(), "READ_CSV" | "READ_PARQUET")
 }
 
-/// What the rows may take that threads have claimed to write and not placed yet: more doesn't keep more threads busy,
-/// as each claim is encoded on threads too.
-const MAX_CLAIMED_BYTES: usize = 512 << 20;
+/// What the rows of `table` in memory may take while threads save them, roughly, claimed or not: two row groups for each
+/// thread keep all of them busy, and a small `memory_limit` allows less. Wide rows stay within `MAX_BUFFERED_BYTES`.
+fn most_held(table: &TableCatalogEntry) -> usize {
+    let memory = temporary::current();
+    let groups = (2 * memory.threads()).max(8);
+    (groups * table.row_group_size())
+        .saturating_mul(table.row_bytes())
+        .min(memory.limit() / 4)
+        .min(MAX_BUFFERED_BYTES / 2)
+}
 
 /// The row groups that threads appended to `table` in full, each claimed by one thread, encoded on it, and placed in
 /// order.
 fn write_claimed(table: &TableCatalogEntry) -> Result<()> {
-    let budget = MAX_CLAIMED_BYTES.min(temporary::current().limit() / 4);
+    let budget = most_held(table);
     while table.write_claimed_row_groups(crate::storage::writer::WRITE_BUFFER_ROW_GROUP_COUNT, budget)? {}
-    Ok(())
-}
-
-/// Before threads append more to `table`: with many rows in memory, those of full row groups go to blocks first, so
-/// that wide rows keep within `MAX_BUFFERED_BYTES` whatever the number of threads, and all rows within a part of a small
-/// `memory_limit`, as far as row groups are full.
-fn make_room(table: &TableCatalogEntry) -> Result<()> {
-    let most = (MAX_BUFFERED_BYTES / 2).min(temporary::current().limit() / 4);
-    if table.row_bytes_in_memory() > most {
-        write_claimed(table)?;
-        table.wait_for_claims();
-    }
     Ok(())
 }
 
@@ -11024,11 +11070,9 @@ impl PhysicalOperator for PhysicalInsert {
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         let local: &mut Vec<DataChunk> = local.downcast_mut().expect("insert local state");
-        self.batches.finish(batch, std::mem::take(local), &|chunk| {
-            make_room(&self.table)?;
+        self.batches.save(&self.table, batch, std::mem::take(local), &|chunk| {
             self.append(chunk, false)
-        })?;
-        self.write_claimed()
+        })
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
         Ok(())
@@ -11037,6 +11081,7 @@ impl PhysicalOperator for PhysicalInsert {
         self.batches.append_waiting(true, &|chunk| self.append(chunk, false))?;
         self.write_claimed()?;
         self.table.end_claims();
+        self.batches.count_no_more();
         if let Some(action) = &self.on_conflict {
             let (count, rows) = upsert(&self.table, action, &self.pending.lock(), self.returning)?;
             *self.inserted.lock() = count;
@@ -11327,11 +11372,10 @@ impl PhysicalOperator for PhysicalCreateTableAs {
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         if let Some(chunks) = local.downcast_mut::<Vec<DataChunk>>() {
-            self.batches.finish(batch, std::mem::take(chunks), &|chunk| {
-                make_room(self.unlisted())?;
-                self.append_unlisted(chunk)
-            })?;
-            return write_claimed(self.unlisted());
+            let rows = std::mem::take(chunks);
+            return self
+                .batches
+                .save(self.unlisted(), batch, rows, &|chunk| self.append_unlisted(chunk));
         }
         let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");
         if let Some((batch, rows)) = local.take() {
@@ -11367,6 +11411,7 @@ impl PhysicalOperator for PhysicalCreateTableAs {
                 .append_waiting(true, &|chunk| self.append_unlisted(chunk))?;
             write_claimed(unlisted)?;
             unlisted.end_claims();
+            self.batches.count_no_more();
         }
         let table = self.schema.create_table(
             &self.table_name,
