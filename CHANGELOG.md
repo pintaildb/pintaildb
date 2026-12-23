@@ -18,7 +18,7 @@
 
 - Workers (experimental): when a worker dies, the part of a query that it ran runs again on the workers left, or in the
   server when none is left, where the query failed before. It still fails if rows of that part were already passed on
-  ([#16](https://github.com/pintaildb/pintaildb/pull/16), [#PRNUM](https://github.com/pintaildb/pintaildb/pull/PRNUM)).
+  ([#16](https://github.com/pintaildb/pintaildb/pull/16), [#31](https://github.com/pintaildb/pintaildb/pull/31)).
 - Workers (experimental): `network_gbps` in `[cluster]` tells the server how fast the network between its workers is. On one
   slower than the default of 10 Gbit/s, it then keeps queries that the workers would only make slower, as far as it can
   estimate that
