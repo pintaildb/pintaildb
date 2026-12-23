@@ -2066,7 +2066,8 @@ impl Group<'_> {
     /// Whether no row of the group can make `expr` true.
     fn never_true(&self, expr: &BoundExpr) -> bool {
         match &expr.kind {
-            BoundExprKind::InList { child, list } => self.all_in_list(child, list),
+            BoundExprKind::InList { child, list } if list.is_negated() => self.all_in_list(child, list),
+            BoundExprKind::InList { child, list } => self.never_true(&list.expression(child)),
             // `BarrierStats`: the statistics of what is in it
             BoundExprKind::Function { function, children, .. }
                 if function.name == "__internal_barrier" && children.len() == 1 =>

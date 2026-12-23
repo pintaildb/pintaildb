@@ -39,6 +39,8 @@
 - DOUBLE and FLOAT columns of evenly spaced decimals, such as prices in steps of 0.05, take much less space in a database file: a
   column with the numbers 0.0, 0.1, 0.2 and so on is about a quarter of its size before
   ([#37](https://github.com/pintaildb/pintaildb/pull/37)).
+- A filter `column IN (...)` of constants is faster, most of all with two to four or more than 16 of them. So are
+  `IN (SELECT ...)`, `EXISTS` and `NOT EXISTS` with up to 16,384 different values that are integers or short texts.
 
 ## 0.2.0
 

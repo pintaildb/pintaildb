@@ -166,8 +166,9 @@ pub enum BoundExprKind {
         #[serde(deserialize_with = "crate::planner::fragment::never")]
         filter: Arc<crate::execution::join_filter::TopNFilter>,
     },
-    /// `child NOT IN (...)` of constants as a filter of a physical scan, with a lookup of the constants made once
-    /// ([`crate::execution::in_list`]). Logical plans have it as a [`BoundExprKind::Operator`].
+    /// `child IN (...)` or `child NOT IN (...)` of constants as a filter of a physical plan, with a lookup of the
+    /// constants made once ([`crate::execution::in_list`]). Logical plans have it as a [`BoundExprKind::Operator`] or
+    /// as an OR of comparisons.
     #[serde(skip_serializing)]
     InList {
         #[serde(deserialize_with = "crate::planner::fragment::never")]

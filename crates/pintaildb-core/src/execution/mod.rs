@@ -1093,7 +1093,8 @@ fn physical_of(
         LogicalOperatorKind::ExpressionGet { expressions, .. } => {
             Box::new(PhysicalExpressionScan { types, expressions })
         }
-        LogicalOperatorKind::Filter { mut expressions } => {
+        LogicalOperatorKind::Filter { expressions } => {
+            let mut expressions: Vec<_> = expressions.into_iter().map(in_list::equals_with_lookup).collect();
             // several conditions all have to hold
             let condition = if expressions.len() == 1 {
                 expressions.pop().unwrap()
