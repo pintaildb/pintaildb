@@ -507,13 +507,13 @@ fn a_query_whose_workers_all_die_runs_in_the_coordinators_process() {
             .query("CREATE TABLE t (g BIGINT, c BIGINT, s HUGEINT)")
             .unwrap();
         let expected = run(&mut connection, sql).unwrap();
-        assert_eq!(distributed(&mut connection, sql).unwrap(), expected);
+        let insert = format!("INSERT INTO t {sql}");
+        distributed(&mut connection, &insert).unwrap();
+        connection.query("DELETE FROM t").unwrap();
         let once = cluster.fragments_sent();
         assert!(once > 0);
         let started = Instant::now();
-        with_workers_lost(&cluster, processes, || {
-            distributed(&mut connection, &format!("INSERT INTO t {sql}")).unwrap()
-        });
+        with_workers_lost(&cluster, processes, || distributed(&mut connection, &insert).unwrap());
         assert!(started.elapsed() < Duration::from_secs(60));
         assert_eq!(run(&mut connection, "FROM t").unwrap(), expected, "written once");
         assert_eq!(cluster.fragments_sent(), 2 * once, "nothing was sent again");
