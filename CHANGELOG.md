@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Performance
+
+- Filters that compare two columns of dates, timestamps or integers with each other, such as `shipped < received`, are faster
+  ([#44](https://github.com/pintaildb/pintaildb/pull/44)).
+
 ## 0.2.0
 
 ### Changes that may need attention

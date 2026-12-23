@@ -1483,6 +1483,13 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
             if remaining.is_empty() {
                 break;
             }
+            // a comparison of two columns tests the rows kept so far where they are, without a copy of them
+            if remaining.len() < input.len()
+                && let Some(kept) = select_column_pair(child, input, Some(&remaining))
+            {
+                remaining = kept;
+                continue;
+            }
             let (selected, count) = if remaining.len() == input.len() {
                 select(child, input)?
             } else {
@@ -1567,6 +1574,10 @@ pub fn select(expr: &BoundExpr, input: &DataChunk) -> Result<(SelectionVector, u
     }
     if let Some(selected) = select_column_constant(expr, input)? {
         return Ok(selected);
+    }
+    if let Some(kept) = select_column_pair(expr, input, None) {
+        let count = kept.len();
+        return Ok((SelectionVector::from_vec(kept), count));
     }
     let result = execute(expr, input)?;
     Ok(executor::select::<bool>(&result, input.len(), |b| b))
@@ -1706,6 +1717,82 @@ fn select_column_constant(expr: &BoundExpr, input: &DataChunk) -> Result<Option<
         PhysicalType::UInt64 => run::<u64>(values, count, op, &low, high),
         _ => None,
     })
+}
+
+/// The rows, of `rows` or else of all of `input`, for which two flat columns of integers of the same type without
+/// NULLs compare as asked (TPC-H Q12's `l_commitdate < l_receiptdate`): the comparison is known outside the loop over
+/// the rows, and no vector of booleans is made. `None` for anything else.
+fn select_column_pair(expr: &BoundExpr, input: &DataChunk, rows: Option<&[u32]>) -> Option<Vec<u32>> {
+    use pintaildb_parser::ast::ComparisonOp as C;
+    let BoundExprKind::Comparison { op, left, right } = &expr.kind else {
+        return None;
+    };
+    let (BoundExprKind::Reference(left), BoundExprKind::Reference(right)) = (&left.kind, &right.kind) else {
+        return None;
+    };
+    let (left, right) = (input.column(*left), input.column(*right));
+    let count = input.len();
+    let flat = |v: &Vector| v.vector_type() == VectorType::Flat && v.validity().count_valid(count) == count;
+    if left.logical_type() != right.logical_type() || !flat(left) || !flat(right) {
+        return None;
+    }
+    /// The rows for which `pred` holds of both columns' values: each row's index written, and kept by counting it.
+    fn kept<T: NativeType>(a: &[T], b: &[T], rows: Option<&[u32]>, pred: impl Fn(T, T) -> bool) -> Vec<u32> {
+        match rows {
+            None => {
+                let mut kept = vec![0u32; a.len()];
+                let mut n = 0;
+                for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                    kept[n] = i as u32;
+                    n += usize::from(pred(a, b));
+                }
+                kept.truncate(n);
+                kept
+            }
+            Some(rows) => {
+                let mut kept = vec![0u32; rows.len()];
+                let mut n = 0;
+                for &row in rows {
+                    kept[n] = row;
+                    n += usize::from(pred(a[row as usize], b[row as usize]));
+                }
+                kept.truncate(n);
+                kept
+            }
+        }
+    }
+    fn run<T: NativeType + PartialOrd>(
+        left: &Vector,
+        right: &Vector,
+        count: usize,
+        op: C,
+        rows: Option<&[u32]>,
+    ) -> Option<Vec<u32>> {
+        let (a, b) = (&left.data::<T>()[..count], &right.data::<T>()[..count]);
+        Some(match op {
+            C::Equal => kept(a, b, rows, |a, b| a == b),
+            C::NotEqual => kept(a, b, rows, |a, b| a != b),
+            C::LessThan => kept(a, b, rows, |a, b| a < b),
+            C::LessThanOrEqual => kept(a, b, rows, |a, b| a <= b),
+            C::GreaterThan => kept(a, b, rows, |a, b| a > b),
+            C::GreaterThanOrEqual => kept(a, b, rows, |a, b| a >= b),
+            _ => return None,
+        })
+    }
+    let op = *op;
+    // floats are left out: they order NaN as `duck_cmp` does, which plain comparisons don't
+    match left.physical_type() {
+        PhysicalType::Int8 => run::<i8>(left, right, count, op, rows),
+        PhysicalType::Int16 => run::<i16>(left, right, count, op, rows),
+        PhysicalType::Int32 => run::<i32>(left, right, count, op, rows),
+        PhysicalType::Int64 => run::<i64>(left, right, count, op, rows),
+        PhysicalType::Int128 => run::<i128>(left, right, count, op, rows),
+        PhysicalType::UInt8 => run::<u8>(left, right, count, op, rows),
+        PhysicalType::UInt16 => run::<u16>(left, right, count, op, rows),
+        PhysicalType::UInt32 => run::<u32>(left, right, count, op, rows),
+        PhysicalType::UInt64 => run::<u64>(left, right, count, op, rows),
+        _ => None,
+    }
 }
 
 /// `ExpressionExecutor::TryEvaluateScalar`: the value of an expression without columns, or

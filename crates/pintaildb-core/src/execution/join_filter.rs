@@ -706,7 +706,7 @@ impl Keys {
     #[inline(always)]
     fn select_flat_in<T: Copy + Into<i64>>(&self, values: &[T], kept: &mut Vec<u32>) {
         kept.clear();
-        kept.reserve(values.len());
+        kept.reserve(values.len() + 64);
         if let Some(bits) = &self.exact {
             // the masks of all the values first, in one loop the processor's widest copy of runs
             let mut masks = Vec::new();
@@ -824,31 +824,38 @@ fn select_blocks_in<T: NativeType>(
     }
 }
 
-/// Adds the rows of the bits of `mask`, from row `first` on, to `kept`.
+/// Adds the rows of the bits of `mask`, from row `first` on, to `kept`: written into room for 64 rows at the end of
+/// it, which it is then cut back from, rather than pushed one at a time (a push checks its room and stores its length
+/// for each row) or gathered first and copied (TPC-H Q12's range of `l_receiptdate` took 10% of its time in the two).
 #[inline(always)]
 fn push_rows(mut mask: u64, first: u32, kept: &mut Vec<u32>) {
-    match mask.count_ones() {
-        0 => {}
-        // few rows: each found in turn
-        1..=8 => {
-            while mask != 0 {
-                kept.push(first + mask.trailing_zeros());
-                mask &= mask - 1;
-            }
-        }
-        _ => push_many_rows(mask, first, kept),
+    if mask == 0 {
+        return;
     }
+    if mask == u64::MAX {
+        kept.extend(first..first + 64);
+        return;
+    }
+    let at = kept.len();
+    kept.resize(at + 64, 0);
+    let rows: &mut [u32; 64] = kept[at..].first_chunk_mut().expect("room for 64 rows");
+    let ones = mask.count_ones() as usize;
+    if ones <= 8 {
+        // few rows: each found in turn
+        for slot in &mut rows[..ones] {
+            *slot = first + mask.trailing_zeros();
+            mask &= mask - 1;
+        }
+    } else {
+        write_many_rows(mask, first, rows);
+    }
+    kept.truncate(at + ones);
 }
 
 /// [`push_rows`] of many bits, apart from it so that those of few stay small where they are used: eight rows at a
 /// time, those of a byte's bits written together before the count moves past them.
 #[inline(never)]
-fn push_many_rows(mask: u64, first: u32, kept: &mut Vec<u32>) {
-    if mask == u64::MAX {
-        kept.extend(first..first + 64);
-        return;
-    }
-    let mut rows = [0u32; 64];
+fn write_many_rows(mask: u64, first: u32, rows: &mut [u32; 64]) {
     let mut at = 0;
     for (n, byte) in mask.to_le_bytes().into_iter().enumerate() {
         let base = first + n as u32 * 8;
@@ -859,7 +866,6 @@ fn push_many_rows(mask: u64, first: u32, kept: &mut Vec<u32>) {
         }
         at += byte.count_ones() as usize;
     }
-    kept.extend_from_slice(&rows[..at]);
 }
 
 /// The positions of the bits set in each byte, lowest first; those past them are not used.
@@ -1612,7 +1618,7 @@ impl JoinFilter {
         if published.is_none() && keys.is_none() {
             return None;
         }
-        let mut kept = Vec::with_capacity(count);
+        let mut kept = Vec::with_capacity(count + 64); // room for the rows `push_rows` writes past the last
         // the keys' filter alone over a flat vector without NULLs: the values read where they are
         if let (None, Some(keys)) = (published, keys)
             && supported(values.logical_type())
