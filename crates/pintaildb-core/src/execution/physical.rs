@@ -4961,10 +4961,9 @@ const MIN_MERGE_TASK_GROUPS: usize = 8192;
 /// How many partitions the rows of an aggregate past the memory limit go into.
 const AGGREGATE_PARTITIONS: usize = 64;
 
-/// States of fewer bytes are kept rather than written to the files of so many partitions
-/// ([`PhysicalAggregate::spill_states`]), if the limit has any room for them: the first under a tight memory limit, the
-/// second under one that has room for as much of each thread.
-const MIN_SPILLED_STATES: (usize, usize) = (1 << 20, 4 << 20);
+/// States of fewer bytes, or of a thread's share of half the memory limit, are kept rather than written to the files of so
+/// many partitions ([`PhysicalAggregate::spill_states`]) while the limit has room for them.
+const MIN_SPILLED_STATES: usize = 4 << 20;
 
 /// The most bytes the state of a thread takes of the memory limit before it needs them.
 const RESERVE_AHEAD: usize = 1 << 20;
@@ -6180,14 +6179,19 @@ impl PhysicalAggregate {
         let Some(target) = target else {
             return self.charge_states(state, false);
         };
-        let (least, most) = MIN_SPILLED_STATES;
-        let limit = temporary::current().limit();
-        // (under a very tight limit less, or the threads together would leave nothing for the rest of the query)
-        if state.bytes >= (limit / 256).clamp(least.min(limit / 16), most) {
-            self.charge_states(state, true)?;
-        } else if self.charge_states(state, false).is_err() {
-            // a few rows a file, over and over, take far longer than the memory is worth, but the query goes on
-            state.full = true;
+        self.charge_states(state, true)?;
+        // a few rows a file, over and over, take far longer than the memory is worth
+        if state.full
+            && let Some(spill) = &self.spill
+        {
+            let memory = temporary::current();
+            let kept = (memory.limit() / 2 / memory.threads().max(1)).min(MIN_SPILLED_STATES);
+            let more = state.bytes.saturating_sub(state.reserved);
+            if state.bytes < kept && spill.memory.try_hold(more) {
+                state.reserved += more;
+                spill.reserved.fetch_add(more, Ordering::Relaxed);
+                state.full = false;
+            }
         }
         if state.full {
             self.spill_states(state, target)?;

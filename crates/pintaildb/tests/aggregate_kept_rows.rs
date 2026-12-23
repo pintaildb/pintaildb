@@ -327,3 +327,46 @@ fn kept_values_give_their_results() {
         assert_eq!(one(&mut c, sql), [expected], "{sql}");
     }
 }
+
+/// What a thread keeps before it writes its states follows from the limit and the threads, so each number of threads gets
+/// the results. Only where a thread has less than about half a megabyte may the partitions they each hold not fit
+/// together: that is the out-of-memory error with its advice, never a wrong result.
+#[test]
+fn tight_limits_with_many_threads() {
+    let mut spilling = Spilling::new("tight");
+    let c = &mut spilling.connection;
+    run(
+        c,
+        "CREATE TABLE t AS SELECT i * 7919 % 16000 AS k, i AS a, 'v' || i % 13 AS s FROM range(80000) r(i)",
+    );
+    let queries = [
+        "k, sum(a) AS x, min(s) AS y",
+        "k, list(a) AS x, string_agg(s, ',') AS y",
+        "k, median(a) AS x, approx_top_k(s, 2) AS y",
+        "k, corr(a, a % 1000) IS NULL AS x, list(a ORDER BY a DESC) AS y",
+    ]
+    .map(|select| {
+        format!("SELECT count(*), sum(hash(k, x::VARCHAR, y::VARCHAR)) FROM (SELECT {select} FROM t GROUP BY k)")
+    });
+    let expected = queries.each_ref().map(|query| one(c, query));
+    for megabytes in [2, 4, 8, 16, 64] {
+        run(c, &format!("SET memory_limit = '{megabytes}MB'"));
+        for threads in [1, 4, 16] {
+            run(c, &format!("SET threads = {threads}"));
+            for (query, expected) in queries.iter().zip(&expected) {
+                let at = format!("{megabytes} MB, {threads} threads: {query}");
+                match c.query(query) {
+                    Ok(result) => {
+                        let got = [0, 1].map(|column| result.value(column, 0).try_to_string().unwrap());
+                        assert_eq!(&got[..], &expected[..], "{at}");
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        assert!(matches!((megabytes, threads), (2, 4 | 16) | (4, 16)), "{at}: {error}");
+                        assert!(error.contains("Reducing the number of threads"), "{at}: {error}");
+                    }
+                }
+            }
+        }
+    }
+}
